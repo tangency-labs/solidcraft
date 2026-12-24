@@ -43826,7 +43826,8 @@ mod named_face_lookup_tests {
         let picked = Plane::from_normal(at, Vec3::Z).unwrap();
         for mesh_first in [false, true] {
             let brep = ModelBody::new("Other".into(), other.clone(), 2);
-            let st = ModelState { bodies: if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] }, ..ModelState::default() };
+            let st =
+                ModelState { bodies: if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] }.into(), ..ModelState::default() };
             for name in [Some(name.as_str()), None] {
                 let (reopened, note) = face_plane(&st, &picked, at, name).unwrap();
                 assert_eq!(reopened, picked, "mesh first: {mesh_first}, name: {name:?}");
@@ -43874,7 +43875,7 @@ mod named_face_lookup_tests {
         for failed_first in [true, false] {
             let failed = ModelBody::new("Unavailable".into(), unavailable.clone(), 1);
             let good = ModelBody::new("Support".into(), valid.clone(), 2);
-            let mut st = ModelState { bodies: if failed_first { vec![failed, good] } else { vec![good, failed] }, ..ModelState::default() };
+            let mut st = ModelState { bodies: if failed_first { vec![failed, good] } else { vec![good, failed] }.into(), ..ModelState::default() };
             let mut doc = Document::new("Unavailable support query");
             let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: None, centred: false };
             let sketch = solidcraft_sketch::Sketch::new();
