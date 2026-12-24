@@ -650,6 +650,17 @@ that cannot be read keeps its bodies, is tried again the next time, and holds up
 **Update changed linked designs when a tab comes back** (Preferences, Design,
 `update_changed_links`) turns this off.
 
+A design inserted from a parts library installed from the Workshop also remembers its **origin**:
+the library, its version, author, license and release, the file's path in it, and the SHA-256 of the
+file as it was. **Properties** shows it under **Source**, and says when the linked file has changed
+since; `component.links`, `component.metadata` and `component.properties` return it as `origin` and
+`origin_changed`. **Update Links**, **Break Link** and copies keep it. **Relink Source** replaces it
+with the new file's, or removes it. A linked assembly inserted with its components kept (`structure:
+true`) keeps theirs. `assembly.sources` lists every library the design's components came from with
+its license, and **Source and license** in the **Bill of Materials** panel and in a drawing's parts
+list adds columns for them. Nothing is looked up online. A library installed before SolidCraft
+recorded this gives no origin: remove its folder and install it again.
+
 **Insert STEP** also links `.step` and `.stp` files on disk. Its component shows the same link
 in the Browser, and **Update Links** and **Break Link** (Insert › Links) work on it. Saving the assembly stores
 the source path relative to its folder. Updates replace the imported bodies in one undo step;

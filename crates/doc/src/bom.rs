@@ -236,6 +236,11 @@ pub struct Row {
     /// Its finish: the first of its definitions' finish properties, else the first free property
     /// named `finish` (what a part had before it was a property of its own).
     pub finish: String,
+    /// The published libraries its definitions were inserted from, their versions and the licenses
+    /// they state, each once with `; ` between them. Empty when none is known.
+    pub source: String,
+    pub source_version: String,
+    pub license: String,
     /// The definitions' free properties; where several give one name, the first's.
     pub properties: BTreeMap<String, String>,
     /// The physical materials of what one of its parts stands for, each once, in body order: a
@@ -781,6 +786,9 @@ impl<'a> Tree<'a> {
             description: metadata.description().unwrap_or_default().to_string(),
             revision: metadata.revision().unwrap_or_default().to_string(),
             finish: metadata.finish().unwrap_or_default().to_string(),
+            source: String::new(),
+            source_version: String::new(),
+            license: String::new(),
             properties: BTreeMap::new(),
             // Filled in by `name_materials`.
             materials: Vec::new(),
@@ -1018,6 +1026,9 @@ impl<'a> Tree<'a> {
             description: String::new(),
             revision: String::new(),
             finish: String::new(),
+            source: String::new(),
+            source_version: String::new(),
+            license: String::new(),
             properties: BTreeMap::new(),
             count,
             // Rows with different kits are different rows, to any depth, so every part of the parent
@@ -1056,6 +1067,15 @@ impl<'a> Tree<'a> {
             .map(str::to_string)
             .or_else(|| row.properties.get(crate::metadata::FINISH).filter(|f| !f.is_empty()).cloned())
             .unwrap_or_default();
+        let (mut sources, mut versions, mut licenses) = (Vec::new(), Vec::new(), Vec::new());
+        for origin in row.components.iter().filter_map(|id| self.components.get(id)).filter_map(|c| c.origin.as_ref()) {
+            push_once(&mut sources, origin.source().to_string());
+            push_once(&mut versions, origin.version.clone());
+            if let Some(license) = &origin.license {
+                push_once(&mut licenses, license.clone());
+            }
+        }
+        (row.source, row.source_version, row.license) = (sources.join("; "), versions.join("; "), licenses.join("; "));
         Some(row)
     }
 

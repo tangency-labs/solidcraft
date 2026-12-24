@@ -1,0 +1,94 @@
+{
+  "en": {
+    "bom.column.source_version": "Source version",
+    "bom.sources": "Source and license",
+    "cmd.assembly_sources": "Sources and Licenses",
+    "ui.part_origin.changed": "The linked file has changed since it was inserted from this library.",
+    "ui.part_origin.file": "File in the library",
+    "ui.part_origin.library": "Library",
+    "ui.part_origin.release": "Release",
+    "ui.part_origin.repository": "Repository",
+    "ui.part_origin.title": "Source"
+  },
+  "en-GB": {
+    "bom.sources": "Source and licence",
+    "cmd.assembly_sources": "Sources and Licences"
+  },
+  "ar": {
+    "bom.column.source_version": "إصدار المصدر",
+    "bom.sources": "المصدر والترخيص",
+    "cmd.assembly_sources": "المصادر والتراخيص",
+    "ui.part_origin.changed": "تغيّر الملف المرتبط منذ إدراجه من هذه المكتبة.",
+    "ui.part_origin.file": "الملف في المكتبة",
+    "ui.part_origin.library": "المكتبة",
+    "ui.part_origin.release": "الإصدار المنشور",
+    "ui.part_origin.repository": "المستودع",
+    "ui.part_origin.title": "المصدر"
+  },
+  "de": {
+    "bom.column.source_version": "Quellversion",
+    "bom.sources": "Quelle und Lizenz",
+    "cmd.assembly_sources": "Quellen und Lizenzen",
+    "ui.part_origin.changed": "Die verknüpfte Datei wurde geändert, seit sie aus dieser Bibliothek eingefügt wurde.",
+    "ui.part_origin.file": "Datei in der Bibliothek",
+    "ui.part_origin.library": "Bibliothek",
+    "ui.part_origin.release": "Veröffentlichung",
+    "ui.part_origin.repository": "Repository",
+    "ui.part_origin.title": "Quelle"
+  },
+  "he": {
+    "bom.column.source_version": "גרסת המקור",
+    "bom.sources": "מקור ורישיון",
+    "cmd.assembly_sources": "מקורות ורישיונות",
+    "ui.part_origin.changed": "הקובץ המקושר השתנה מאז שהוכנס מהספרייה הזאת.",
+    "ui.part_origin.file": "הקובץ בספרייה",
+    "ui.part_origin.library": "ספרייה",
+    "ui.part_origin.release": "מהדורה שפורסמה",
+    "ui.part_origin.repository": "מאגר",
+    "ui.part_origin.title": "מקור"
+  },
+  "ja": {
+    "bom.column.source_version": "入手元のバージョン",
+    "bom.sources": "入手元とライセンス",
+    "cmd.assembly_sources": "入手元とライセンスの一覧",
+    "ui.part_origin.changed": "リンク先のファイルは、このライブラリから挿入した後に変更されています。",
+    "ui.part_origin.file": "ライブラリ内のファイル",
+    "ui.part_origin.library": "ライブラリ",
+    "ui.part_origin.release": "リリース",
+    "ui.part_origin.repository": "リポジトリ",
+    "ui.part_origin.title": "入手元"
+  },
+  "ko": {
+    "bom.column.source_version": "출처 버전",
+    "bom.sources": "출처 및 라이선스",
+    "cmd.assembly_sources": "출처 및 라이선스 목록",
+    "ui.part_origin.changed": "이 라이브러리에서 삽입한 후 링크된 파일이 변경되었습니다.",
+    "ui.part_origin.file": "라이브러리 안의 파일",
+    "ui.part_origin.library": "라이브러리",
+    "ui.part_origin.release": "릴리스",
+    "ui.part_origin.repository": "저장소",
+    "ui.part_origin.title": "출처"
+  },
+  "vi": {
+    "bom.column.source_version": "Phiên bản nguồn",
+    "bom.sources": "Nguồn và giấy phép",
+    "cmd.assembly_sources": "Các nguồn và giấy phép",
+    "ui.part_origin.changed": "Tệp liên kết đã thay đổi kể từ khi được chèn từ thư viện này.",
+    "ui.part_origin.file": "Tệp trong thư viện",
+    "ui.part_origin.library": "Thư viện",
+    "ui.part_origin.release": "Bản phát hành",
+    "ui.part_origin.repository": "Kho mã nguồn",
+    "ui.part_origin.title": "Nguồn"
+  },
+  "zh": {
+    "bom.column.source_version": "来源版本",
+    "bom.sources": "来源和许可证",
+    "cmd.assembly_sources": "来源与许可证列表",
+    "ui.part_origin.changed": "自从此库插入后，链接的文件已更改。",
+    "ui.part_origin.file": "库中的文件",
+    "ui.part_origin.library": "库",
+    "ui.part_origin.release": "发布版本",
+    "ui.part_origin.repository": "仓库",
+    "ui.part_origin.title": "来源"
+  }
+}

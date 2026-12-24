@@ -7,7 +7,7 @@ use solidcraft_engine::{
     doc::{
         drawing::{
             Sheet,
-            table::{Corner, Kind, Place},
+            table::{Corner, Kind, Place, source_columns},
         },
         ids,
     },
@@ -39,6 +39,8 @@ pub(super) struct Draft {
     row_height: String,
     /// One per column of the saved list, in its order.
     columns: Vec<ColumnDraft>,
+    /// The list has the columns that say where its parts came from ([`source_columns`]).
+    sources: bool,
     /// The definition the fields make, or why they make none.
     checked: Result<Table, String>,
 }
@@ -59,6 +61,7 @@ impl Draft {
             heading: usize::from(saved.heading == Heading::Bottom),
             row_height: saved.row_height_mm.to_string(),
             columns,
+            sources: has_sources(saved),
             checked: Ok(saved.clone()),
         }
     }
@@ -73,13 +76,22 @@ impl Draft {
             column.printed = field.shown;
             column.width_mm = if field.width.trim().is_empty() { None } else { Some(millimetres(&field.width)?) };
         }
+        if self.sources != has_sources(&self.saved) {
+            let sources = source_columns();
+            table.columns.retain(|column| !sources.iter().any(|source| source.name == column.name));
+            if self.sources {
+                // Before the column only the editor reads, which stays the last.
+                let at = table.columns.iter().position(|column| column.name == BALLOONED).unwrap_or(table.columns.len());
+                table.columns.splice(at..at, sources);
+            }
+        }
         table.validate().map_err(|e| e.to_string())?;
         Ok(table)
     }
 
     /// What is typed, to tell a change: a few short strings, so a copy each frame costs little.
-    fn typed(&self) -> (usize, String, Vec<ColumnDraft>) {
-        (self.heading, self.row_height.clone(), self.columns.clone())
+    fn typed(&self) -> (usize, String, Vec<ColumnDraft>, bool) {
+        (self.heading, self.row_height.clone(), self.columns.clone(), self.sources)
     }
 
     /// What `drawing.table.edit` is given to make the saved list into `table`: the fields that differ.
@@ -96,6 +108,11 @@ impl Draft {
         }
         set
     }
+}
+
+/// Whether `table` has a column that says where its parts came from.
+fn has_sources(table: &Table) -> bool {
+    source_columns().iter().any(|source| table.columns.iter().any(|column| column.name == source.name))
 }
 
 /// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
@@ -147,6 +164,7 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         heading: &mut draft.heading,
         row_height: &mut draft.row_height,
         columns,
+        sources: &mut draft.sources,
         hardware: &mut ticked,
         renumber: &mut renumber,
         refused: draft.checked.as_ref().err().map(String::as_str),

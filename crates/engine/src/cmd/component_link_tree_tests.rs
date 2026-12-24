@@ -4100,3 +4100,129 @@ fn update_links_keeps_the_root_component_of_a_selected_step_body() {
     assert_eq!((components(&s), placed_names(&s)), (before, placed), "{reply}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Run `test` in `dir` with parts libraries installed under `dir/libraries`, which has
+/// `maker.parts` 1.2.0 with one part, `Parts/bolt.sc`, and `record` beside it.
+fn with_library(name: &str, record: &[u8], test: impl FnOnce(&Path, &Path)) {
+    use crate::library_record::{FILE_NAME, TEST_ROOT};
+    let dir = scratch(name);
+    let root = dir.join("libraries");
+    let version = root.join("maker.parts").join("1.2.0");
+    std::fs::create_dir_all(version.join("Parts")).unwrap();
+    let bolt = version.join("Parts").join("bolt.sc");
+    save_part(&bolt, [4.0, 4.0, 10.0], "Bolt", "B-1");
+    std::fs::write(version.join(FILE_NAME), record).unwrap();
+    TEST_ROOT.set(Some(root));
+    test(&dir, &bolt);
+    TEST_ROOT.set(None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn library_record() -> Value {
+    json!({"id": "maker.parts", "name": "Maker parts", "version": "1.2.0", "author": "A Maker", "license": "MIT",
+        "repository": "https://github.com/maker/parts", "tag": "v1.2.0", "zip_sha256": "b".repeat(64)})
+}
+
+fn metadata(s: &mut Session, component: u64) -> Value {
+    run(s, "component.metadata", json!({"component": component}))
+}
+
+/// #39531: a part inserted from an installed library notes its library, version, license and the
+/// file's digest, the replies and the bill of materials give them, and the note stays when the file
+/// changes, the link is updated or broken and the part is copied. Relinking to another file clears it.
+#[test]
+fn a_part_from_an_installed_library_keeps_its_origin() {
+    with_library("origin", library_record().to_string().as_bytes(), |dir, bolt| {
+        let digest = solidcraft_doc::DesignLink::file_digest(&std::fs::read(bolt).unwrap());
+        let mut s = Session::default();
+        let c = run(&mut s, "component.insert_design", json!({"path": bolt}))["component"].as_u64().unwrap();
+        let shown = metadata(&mut s, c);
+        let origin = shown["origin"].clone();
+        assert_eq!((&origin["library"], &origin["version"], &origin["license"]), (&json!("maker.parts"), &json!("1.2.0"), &json!("MIT")));
+        assert_eq!((&origin["file"], &origin["sha256"]), (&json!("Parts/bolt.sc"), &json!(digest)));
+        assert_eq!(shown["origin_changed"], json!(false), "{shown}");
+        let link = run(&mut s, "component.links", json!({}))["links"][0].clone();
+        assert_eq!((&link["origin"], &link["origin_changed"]), (&origin, &json!(false)));
+        assert_eq!(run(&mut s, "component.properties", json!({"component": c}))["origin"], origin);
+
+        let row = run(&mut s, "assembly.bom", json!({"sources": true}))["rows"][0].clone();
+        assert_eq!((&row["source"], &row["source_version"], &row["license"]), (&json!("Maker parts"), &json!("1.2.0"), &json!("MIT")));
+        let row = run(&mut s, "assembly.bom", json!({}))["rows"][0].clone();
+        assert!(row.get("source").is_none() && row.get("license").is_none(), "off by default: {row}");
+        let csv = dir.join("parts.csv");
+        run(&mut s, "assembly.bom", json!({"sources": true, "path": csv}));
+        let csv = std::fs::read_to_string(&csv).unwrap();
+        assert!(csv.lines().next().is_some_and(|line| line.ends_with("\"source\",\"source_version\",\"license\"")), "{csv}");
+        assert!(csv.lines().nth(1).is_some_and(|line| line.ends_with("\"Maker parts\",\"1.2.0\",\"MIT\"")), "{csv}");
+
+        save_part(bolt, [4.0, 4.0, 25.0], "Bolt", "B-1");
+        assert_eq!(metadata(&mut s, c)["origin_changed"], json!(true));
+        run(&mut s, "component.update_links", json!({}));
+        let updated = metadata(&mut s, c);
+        assert_eq!((&updated["origin"], &updated["origin_changed"]), (&origin, &json!(true)), "Update Links keeps what was inserted");
+
+        // Another copy of the linked part, relinked to a file of the user's own, loses it alone.
+        let own = dir.join("own.sc");
+        save_part(&own, [5.0, 5.0, 5.0], "Own", "O-1");
+        let plain = run(&mut s, "component.insert_design", json!({"path": own}))["component"].as_u64().unwrap();
+        assert!(metadata(&mut s, plain).get("origin").is_none(), "a normal file has no origin");
+        let other = run(&mut s, "component.insert_design", json!({"path": bolt}))["component"].as_u64().unwrap();
+        run(&mut s, "component.relink", json!({"component": other, "path": own}));
+        assert!(metadata(&mut s, other).get("origin").is_none());
+        run(&mut s, "component.relink", json!({"component": plain, "path": bolt}));
+        assert_eq!(metadata(&mut s, plain)["origin"]["library"], "maker.parts");
+
+        let listed = run(&mut s, "assembly.sources", json!({}));
+        assert_eq!((&listed["sources"][0]["license"], &listed["sources"][0]["components"]), (&json!("MIT"), &json!([c, plain])), "{listed}");
+        assert_eq!((listed["sources"].as_array().unwrap().len(), &listed["unknown"]), (1, &json!(1)), "{listed}");
+
+        run(&mut s, "component.break_link", json!({"component": c}));
+        let broken = metadata(&mut s, c);
+        assert_eq!((&broken["origin"], &broken["origin_changed"]), (&origin, &Value::Null));
+    });
+}
+
+/// A linked assembly's parts keep the origins that design has for them.
+#[test]
+fn a_linked_assemblys_parts_keep_their_origins() {
+    with_library("origin-nested", library_record().to_string().as_bytes(), |dir, bolt| {
+        let unit = dir.join("unit.sc");
+        let mut source = Session::default();
+        run(&mut source, "component.insert_design", json!({"path": bolt}));
+        run(&mut source, "file.save", json!({"path": unit}));
+        let mut s = Session::default();
+        run(&mut s, "component.insert_design", json!({"path": unit, "structure": true}));
+        let (top, part) = (component(&s, "unit"), component(&s, "bolt"));
+        assert_eq!(metadata(&mut s, part)["origin"]["library"], "maker.parts");
+        assert!(metadata(&mut s, top).get("origin").is_none());
+    });
+}
+
+/// A library's record is untrusted: one that isn't sound gives no origin, and the part comes in.
+#[test]
+fn a_hostile_library_record_gives_no_origin() {
+    let changed = |key: &str, value: Value| {
+        let mut record = library_record();
+        record[key] = value;
+        record.to_string().into_bytes()
+    };
+    let records = [
+        b"not json".to_vec(),
+        vec![b'['; 10_000],
+        vec![0xff; 64],
+        changed("license", json!("x".repeat(1_000_000))),
+        changed("license", json!("x".repeat(5_000))),
+        changed("author", json!("A\u{0}B")),
+        changed("name", json!({"a": 1})),
+        changed("id", json!("someone.else")),
+        changed("version", json!("9.9.9")),
+        changed("version", Value::Null),
+    ];
+    for (n, record) in records.iter().enumerate() {
+        with_library(&format!("origin-hostile-{n}"), record, |_, bolt| {
+            let mut s = Session::default();
+            let c = run(&mut s, "component.insert_design", json!({"path": bolt}))["component"].as_u64().unwrap();
+            assert!(metadata(&mut s, c).get("origin").is_none(), "record {n}");
+        });
+    }
+}

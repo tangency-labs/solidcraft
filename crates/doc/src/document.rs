@@ -5634,6 +5634,10 @@ pub struct Component {
     /// Mass values that replace those worked out from its bodies, for robot exports.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_override: Option<PhysicalOverride>,
+    /// The published library it was inserted from, for the record: evaluation never reads it.
+    /// Read and set it with [`Document::part_origin`] and [`Document::set_part_origin`].
+    #[serde(default, deserialize_with = "crate::part_origin::read", skip_serializing_if = "Option::is_none")]
+    pub origin: Option<crate::part_origin::PartOrigin>,
 }
 
 /// An opt-in rule for deriving two custom drawing properties from a component name.
@@ -9619,7 +9623,7 @@ impl Document {
 
     /// This design with `other`'s part properties, or `None` when they are this design's
     /// already (then nothing is copied). The part properties are the fields that change no
-    /// geometry: the design's metadata, each component's metadata, free properties and name split,
+    /// geometry: the design's metadata, each component's metadata, free properties, name split and origin,
     /// each placement's bill of materials type and the saved item numbers. A field that joins them is
     /// compared and copied here, and nowhere else.
     fn with_part_properties_of(&self, other: &Document) -> Option<Document> {
@@ -9628,7 +9632,7 @@ impl Document {
                 .components
                 .iter()
                 .zip(&other.components)
-                .all(|(c, o)| c.metadata == o.metadata && c.properties == o.properties && c.name_split == o.name_split)
+                .all(|(c, o)| c.metadata == o.metadata && c.properties == o.properties && c.name_split == o.name_split && c.origin == o.origin)
             && self.occurrences.iter().zip(&other.occurrences).all(|(c, o)| c.bom_type == o.bom_type)
             && self.assembly.item_numbers == other.assembly.item_numbers;
         if same {
@@ -9643,6 +9647,7 @@ impl Document {
             c.metadata.clone_from(&o.metadata);
             c.properties.clone_from(&o.properties);
             c.name_split.clone_from(&o.name_split);
+            c.origin.clone_from(&o.origin);
         }
         for (c, o) in out.occurrences.iter_mut().zip(&other.occurrences) {
             c.bom_type = o.bom_type;

@@ -13,6 +13,7 @@ use solidcraft_doc::Occurrence;
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
 use super::edit::FailingFeature;
+use super::part_origin::PartOriginInfo;
 use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
 use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
 use crate::params;
@@ -1100,6 +1101,13 @@ pub struct PropertiesResult {
     /// when one is saved.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub physical_override: Option<PhysicalOverrideSaved>,
+    /// The published parts library it was inserted from. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PartOriginInfo>,
+    /// With `origin`: whether the linked file's bytes are no longer those that were inserted; null
+    /// when it isn't linked or the file can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_changed: Option<Option<bool>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -2459,6 +2467,13 @@ pub struct OccurrencePropertiesResult {
     /// With `with`: one row per placement measured, this one first. Left out otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub placements: Vec<PlacementRow>,
+    /// The published parts library it was inserted from. Left out when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<PartOriginInfo>,
+    /// With `origin`: whether the linked file's bytes are no longer those that were inserted; null
+    /// when it isn't linked or the file can't be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_changed: Option<Option<bool>>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

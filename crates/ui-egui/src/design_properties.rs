@@ -783,6 +783,9 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         tr!(app, "ui.properties.inertia").to_string(),
         tr!(app, "ui.properties.inertia_unavailable").to_string(),
     );
+    let source_title = tr!(app, "ui.part_origin.title").to_string();
+    let source = source_rows(app, &v["origin"]);
+    let source_changed = (v["origin_changed"] == true).then(|| tr!(app, "ui.part_origin.changed").to_string());
     let copy = shown_tensor(app, total).map(|t| tensor_text(&t));
     let copy_label = tr!(app, "ui.properties.copy_matrix").to_string();
     let copy_hint = tr!(app, "ui.properties.copy_value").to_string();
@@ -814,6 +817,17 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
                     for (name, value) in &together {
                         let cell = format!("{name}: {value}");
                         ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                    }
+                });
+            }
+            if !source.is_empty() {
+                ui_kit::section(ui, "sc_props_source", &source_title, true, |ui| {
+                    for (label, value) in &source {
+                        let name = format!("{label}: {value}");
+                        ui_kit::row(ui, label, |ui| copied |= ui_kit::copy_cell(ui, value, &name, false, &copy_hint));
+                    }
+                    if let Some(text) = &source_changed {
+                        ui_kit::text(ui, text, ui_kit::Text::Note("source_changed"));
                     }
                 });
             }
@@ -858,6 +872,24 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
     if closed || action == ui_kit::Action::Cancel {
         close_object(app);
     }
+}
+
+/// The published library a component was inserted from, as label and value: what its `origin` holds,
+/// and nothing for a component without one.
+fn source_rows(app: &SolveApp, origin: &Value) -> Vec<(String, String)> {
+    let library = if origin["name"].is_string() { "name" } else { "library" };
+    [
+        (tr!(app, "ui.part_origin.library"), library),
+        (tr!(app, "workshop.version"), "version"),
+        (tr!(app, "ui.design_properties.author"), "author"),
+        (tr!(app, "ui.design_properties.license"), "license"),
+        (tr!(app, "ui.part_origin.repository"), "repository"),
+        (tr!(app, "ui.part_origin.release"), "tag"),
+        (tr!(app, "ui.part_origin.file"), "file"),
+    ]
+    .into_iter()
+    .filter_map(|(label, key)| Some((label.to_string(), origin[key].as_str()?.to_string())))
+    .collect()
 }
 
 /// Position and rotation of an occurrence, in its parent or in the world, and a copy of the

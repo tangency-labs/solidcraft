@@ -112,6 +112,7 @@ pub mod occurrence_mirror;
 mod occurrence_tree;
 pub mod old_cap_names;
 mod params;
+pub mod part_origin;
 pub mod parting_draft;
 mod pattern_pieces;
 pub use pattern_pieces::{PatternPieces, names_follow_copies, pattern_pieces, pattern_with_names_followed};

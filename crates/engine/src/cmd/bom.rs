@@ -26,10 +26,12 @@ use crate::schema::bom::{
     BomParams, ComponentMetadataParams, ComponentMetadataResult, ComponentMetadataSetParams, ComponentMetadataSetResult, OccurrenceBomTypeParams,
     OccurrenceBomTypeResult,
 };
+use crate::schema::part_origin::{SourceInfo, SourcesParams, SourcesResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const BOM_CONTRACT: TypedContract<BomParams> = TypedContract::new();
+const SOURCES_CONTRACT: TypedContract<SourcesParams> = TypedContract::new();
 const OCCURRENCE_BOM_TYPE_CONTRACT: TypedContract<OccurrenceBomTypeParams> = TypedContract::new();
 const METADATA_CONTRACT: TypedContract<ComponentMetadataParams> = TypedContract::new();
 const METADATA_SET_CONTRACT: TypedContract<ComponentMetadataSetParams> = TypedContract::new();
@@ -45,7 +47,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "component: id or name (0 or \"root\": the design's own properties) → component, name, part_number, description, revision, \
          material (its static material or null), finish (or null), bom_type, bom_quantity (or null) and virtual (components only), metadata (as saved, other tools' keys too), \
-         properties: {name: text} (authored values), name_split?: the component's rule for drawing properties",
+         properties: {name: text} (authored values), name_split?: the component's rule for drawing properties, origin?: \
+         the installed parts library it was inserted from (library, name?, version, author?, license?, repository?, tag?, file, sha256), \
+         and with it origin_changed (whether the linked file's bytes are no longer those; null when it isn't linked or can't be read)",
         ),
     CommandSpec::new("component.metadata.set", "Change Part Properties", crate::checked!("component.metadata.set", set))
         .icon("settings")
@@ -98,8 +102,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          mass_g, what one of the row's parts weighs in grams with what is placed inside it, except what the list shows as rows of \
          their own beside it (in parts only a part's contents are rows of their own, but not a folded part's or a purchased one's, \
          and of an inseparable one's only its purchased parts are), so the rows add up to the assembly; a reference placement \
-         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); path?: write \
-         a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, and mass_g with mass) or .json file (children as \
+         adds nothing; null when nothing in it has a body, a body can't be measured or the row's definitions differ); sources?: true \
+         (each row also gives source, source_version and license: the installed parts library its parts were inserted from, \"\" when \
+         none is known, \"; \" between several); path?: write \
+         a .csv (columns item, part_number, description, revision, count, definition, material, quantity, finish, mass_g with mass, and source, source_version, license with sources) or .json file (children as \
          items 1.1, 1.2…); format?: csv|json (default from the path). Each placement counts as \
          its occurrence's bom_type, else its component's: phantom has no row (what it holds counts here; its own bodies, \
          if it has any, are a row of their own), reference counts nowhere, purchased and inseparable are one row (in flat, an inseparable one's purchased parts are listed too, under it with group_children and a part number); placements \
@@ -116,6 +122,18 @@ pub static COMMANDS: &[CommandSpec] = &[
          counted until Update Links reads them). In a numbered view each level is listed by item number \
          and a row says provisional (its number not saved yet: a row added since shows the next number at its level, saved \
          by the next change), locked and duplicate when true",
+        ),
+    CommandSpec::new("assembly.sources", "Sources and Licenses", crate::checked!("assembly.sources", list_sources))
+        .icon("bom")
+        .noundo()
+        .read_only()
+        .doc_only()
+        .contract(&SOURCES_CONTRACT)
+        .output(output_schema_for::<SourcesResult>)
+        .params(
+            "→ sources: the installed parts libraries the design's components were inserted from, one for each library and version, \
+             [{library, name?, version, author?, license?, repository?, tag?, components: ids}], unknown: how many components have no \
+             known source. A linked design brought in as one component shows its own source only, not its parts'",
         ),
     CommandSpec::new("assembly.bom.renumber", "Renumber Items", renumber).icon("bom").params(
         "component?, levels?, group_by?, group_children?, show_purchased_contents?, show_suppressed_parts?: the view, as assembly.bom takes them; \
@@ -165,6 +183,7 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
     // A bill of materials type, quantity and virtual flag are a component's; the design has none.
     // A material and a finish are a design's too: a single part has no component to hold them.
     let part = id != 0;
+    let (origin, origin_changed) = super::component_link::origin_reply(s, id);
     let reply = ComponentMetadataResult {
         component: id,
         name: name.clone(),
@@ -179,6 +198,8 @@ fn read(s: &mut Session, p: &Value) -> Result<Value> {
         metadata: m.0.clone(),
         properties,
         name_split,
+        origin,
+        origin_changed,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(cmd, e.to_string()))
@@ -411,15 +432,28 @@ fn grams(mass: Mass) -> Value {
     }
 }
 
+/// What rows give only when asked for.
+#[derive(Clone, Copy, Default)]
+struct Shown {
+    mass: bool,
+    /// Where the parts came from.
+    sources: bool,
+}
+
+/// The published library a row's parts came from, by the names its JSON and CSV give them.
+fn sources(row: &Row) -> [(&'static str, &str); 3] {
+    [("source", &row.source), ("source_version", &row.source_version), ("license", &row.license)]
+}
+
 /// The rows as `assembly.bom` gives them. In all levels they come one after another, each followed
 /// by the rows under it (items 1, 1.1, 1.1.1), as the CSV lists them: nested, 64 levels would be
 /// two containers a level, deeper than JSON readers take (serde_json stops at 128). Otherwise a
 /// row's children (a folded part's contents, one level) are listed in it.
-fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
+fn rows_json(list: &Bom, view: View, shown: Shown) -> Vec<Value> {
     if view == View::AllLevels {
-        list.rows_deep().iter().map(|(item, row)| row_json(row, item, mass, list.numbered, false)).collect()
+        list.rows_deep().iter().map(|(item, row)| row_json(row, item, shown, list.numbered, false)).collect()
     } else {
-        list.rows.iter().map(|row| row_json(row, &[row.item], mass, list.numbered, true)).collect()
+        list.rows.iter().map(|row| row_json(row, &[row.item], shown, list.numbered, true)).collect()
     }
 }
 
@@ -427,7 +461,7 @@ fn rows_json(list: &Bom, view: View, mass: bool) -> Vec<Value> {
 /// `nested`. A row listed under another reads its item as "2.1" and gives `each`, and leaves out
 /// its components and properties (the output #1888 set). Its numbering flags are given when true;
 /// provisional only in a `numbered` view (in one never numbered every number is).
-fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -> Value {
+fn row_json(row: &Row, item: &[u32], shown: Shown, numbered: bool, nested: bool) -> Value {
     let mut v = json!({"part_number": row.part_number, "description": row.description, "revision": row.revision,
         "bom_type": row.bom_type.as_str(), "count": row.count, "definition": row.names.join("; "), "material": row.materials.join("; "),
         "finish": row.finish});
@@ -439,8 +473,13 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
         v["item"] = json!(bom::item_text(item));
         v["each"] = json!(row.each);
     }
-    if mass {
+    if shown.mass {
         v["mass_g"] = grams(row.mass);
+    }
+    if shown.sources {
+        for (key, value) in sources(row) {
+            v[key] = json!(value);
+        }
     }
     match row.quantity {
         Quantity::Count => {}
@@ -472,7 +511,7 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
                 if let Some(last) = under.last_mut() {
                     *last = c.item;
                 }
-                row_json(c, &under, mass, numbered, true)
+                row_json(c, &under, shown, numbered, true)
             })
             .collect();
     }
@@ -481,14 +520,18 @@ fn row_json(row: &Row, item: &[u32], mass: bool, numbered: bool, nested: bool) -
 
 /// The bill of materials as CSV: fixed columns, every field quoted, and a field a spreadsheet
 /// would run as a formula written as text; each row followed by the rows listed under it. A column
-/// added later goes at the end, so the others keep their places. With `mass`, `mass_g` ends each
-/// row: the row's mass in grams in the text JSON writes, empty where JSON has null.
-fn csv(list: &Bom, mass: bool) -> String {
+/// added later goes at the end, so the others keep their places. With `mass`, `mass_g` follows
+/// them: the row's mass in grams in the text JSON writes, empty where JSON has null. With
+/// `sources`, `source`, `source_version` and `license` end each row.
+fn csv(list: &Bom, shown: Shown) -> String {
     let quote = solidcraft_doc::csv::quoted;
     let mut out = ["item", "part_number", "description", "revision", "count", "definition", "material", "quantity", "finish"].map(quote).join(",");
-    if mass {
+    if shown.mass {
         out.push(',');
         out.push_str(&quote("mass_g"));
+    }
+    if shown.sources {
+        out.push_str(",\"source\",\"source_version\",\"license\"");
     }
     out.push('\n');
     for (item, r) in list.rows_deep() {
@@ -500,7 +543,7 @@ fn csv(list: &Bom, mass: bool) -> String {
         };
         let fields: [&str; 9] = [&item, &r.part_number, &r.description, &r.revision, &count, &definition, &material, &quantity, &r.finish];
         out.push_str(&fields.map(quote).join(","));
-        if mass {
+        if shown.mass {
             // The text JSON writes for the same mass (`1290.0`, `1.29e-9`), so both files agree.
             let text = match grams(r.mass) {
                 number @ Value::Number(_) => serde_json::to_string(&number).unwrap_or_default(),
@@ -508,6 +551,12 @@ fn csv(list: &Bom, mass: bool) -> String {
             };
             out.push(',');
             out.push_str(&quote(&text));
+        }
+        if shown.sources {
+            for (_, value) in sources(r) {
+                out.push(',');
+                out.push_str(&quote(value));
+            }
         }
         out.push('\n');
     }
@@ -517,9 +566,15 @@ fn csv(list: &Bom, mass: bool) -> String {
 fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "assembly.bom";
     let request = request(s, p, cmd)?;
+    let sources = match p.get("sources") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`sources` is true or false")),
+    };
+    let shown = Shown { mass: request.mass, sources };
     let state = s.model.state();
     let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
-    let rows = rows_json(&list, request.view, request.mass);
+    let rows = rows_json(&list, request.view, shown);
     let mut out = Map::new();
     out.insert("component".into(), json!(request.source));
     out.insert("levels".into(), json!(request.view.as_str()));
@@ -528,6 +583,9 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     out.insert("show_purchased_contents".into(), json!(request.purchased_contents));
     out.insert("show_suppressed_parts".into(), json!(request.suppressed_parts));
     out.insert("mass".into(), json!(request.mass));
+    if sources {
+        out.insert("sources".into(), json!(true));
+    }
     if !request.suppressed_parts && s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.missing_suppressions()) {
         // Only warn for linked parts in this view. A list of another component may have none.
         let listed: std::collections::HashSet<_> = list.rows_deep().into_iter().flat_map(|(_, row)| row.components.iter().copied()).collect();
@@ -553,7 +611,7 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
             None => return Err(bad(cmd, "`path` must end in .csv or .json, or give `format`")),
         };
         let text = match format.as_str() {
-            "csv" => csv(&list, request.mass),
+            "csv" => csv(&list, shown),
             "json" => {
                 let mut file = json!({"rows": rows, "total_occurrences": list.total.occurrences});
                 if request.mass {
@@ -574,6 +632,26 @@ fn bom(s: &mut Session, p: &Value) -> Result<Value> {
     }
     out.insert("numbered".into(), json!(list.numbered));
     Ok(Value::Object(out))
+}
+
+/// `assembly.sources`: every published library the design's components came from, with its license.
+fn list_sources(s: &mut Session, _p: &Value) -> Result<Value> {
+    let sources = s.doc.part_sources().into_iter().map(|source| {
+        let origin = source.origin.clone();
+        SourceInfo {
+            library: origin.library,
+            name: origin.name,
+            version: origin.version,
+            author: origin.author,
+            license: origin.license,
+            repository: origin.repository,
+            tag: origin.tag,
+            components: source.components,
+        }
+    });
+    let unknown = s.doc.components.iter().filter(|c| c.origin.is_none()).count();
+    let reply = SourcesResult { sources: sources.collect(), unknown, param_warnings: Vec::new() };
+    serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
 /// A whole number from 1 to [`MAX_ITEM`] (`default` when not given).
@@ -632,7 +710,7 @@ pub(super) fn renumber_view(s: &mut Session, request: &Request, how: Numbering, 
     }
     let list = bom::list(&mut Tree::new(&s.doc, &state), &request).map_err(|e| bad(cmd, e.to_string()))?;
     let reply = json!({"component": request.source, "levels": request.view.as_str(), "numbered": list.numbered,
-        "rows": rows_json(&list, request.view, false), "total_occurrences": list.total.occurrences});
+        "rows": rows_json(&list, request.view, Shown::default()), "total_occurrences": list.total.occurrences});
     Ok((reply, list))
 }
 

@@ -24,6 +24,7 @@ use super::types::{Direction3, not_blank_pattern, present};
 use crate::cmd::LinkState;
 use crate::params;
 use crate::schema::component::{ExprMatrixParam, MatrixTolerance, MoveAngle};
+use crate::schema::part_origin::PartOriginInfo;
 use crate::schema::types::Point3;
 
 /// The most components `component.update_links` and `component.replace_with_link` read from a
@@ -903,6 +904,13 @@ pub enum LinkInfo {
         /// What to show about it. Left out with `state`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        /// The published library it was inserted from. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<PartOriginInfo>,
+        /// With `origin`: whether the linked file's bytes are no longer those that were inserted;
+        /// null when it can't be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_changed: Option<Option<bool>>,
     },
     /// The file is on a network location that is not allowed.
     Network {
@@ -924,6 +932,13 @@ pub enum LinkInfo {
         /// Always `not_allowed`.
         state: LinkState,
         reason: String,
+        /// The published library it was inserted from. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<PartOriginInfo>,
+        /// With `origin`: whether the linked file's bytes are no longer those that were inserted;
+        /// null when it can't be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_changed: Option<Option<bool>>,
     },
     /// The path names a device.
     Device {
@@ -943,6 +958,13 @@ pub enum LinkInfo {
         /// Always `unreadable`.
         state: LinkState,
         reason: String,
+        /// The published library it was inserted from. Left out when there is none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin: Option<PartOriginInfo>,
+        /// With `origin`: whether the linked file's bytes are no longer those that were inserted;
+        /// null when it can't be read.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        origin_changed: Option<Option<bool>>,
     },
 }
 
