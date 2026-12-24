@@ -107,16 +107,16 @@
 //! is left to the run rule above.
 //!
 //! **A chain whose end another curve needs.** A vertex V of an imported edge can stand well off
-//! the curves that end there (2.8e-2 its tolerance, 3.4e-3 its distance from T, on a torus round
-//! beside a flat strip pressed inwards). The curve of (F, T) then runs from V to a corner of T
-//! at E's end, as the copy does, while the curve of F with T's neighbour, the wall along the
-//! copy, ends at V too but is read on T's edge 2.8e-4 short of that corner. The chain's end is
-//! the first to say that V is the corner, and the wall's end joins it. With the chain dropped
-//! the wall's end is met first and V is placed inside T's edge, a second point beside the
-//! corner, which the copy's end at the corner cannot join without a tolerance that reaches past
-//! it ("a merged vertex needs tolerance 0.0138"). The chain itself is the copy (its middle
-//! 3.3e-4 from E, within E's 2.0e-3), so its closeness is not what decides this: the drop is
-//! refused because its end is one the other curves still need.
+//! the curves that end there (its tolerance 2.8e-2, its distance from T 3.4e-3, on a torus round
+//! beside a flat strip pressed inwards). The curve of (F, T) runs from V to the corner of T at
+//! E's end, as the copy does, but another curve of the coincident pair, along B's next edge at V,
+//! is read as ending on T's next edge, 2.8e-3 short of that corner. With the chain, V and the
+//! corner are one vertex definition and that curve's end joins it. Without it the end keeps a
+//! definition of its own, which splits T's next edge beside the corner; V must then be one with
+//! both points, and the tolerance the corner needs (1.38e-2, the same with the chain) reaches the
+//! split ("a merged vertex needs tolerance 0.0138", MEASURED on that cut). The chain itself is
+//! the copy (its middle about 3.3e-4 from E, within E's 2.0e-3), so its closeness is not what
+//! decides this: the drop is refused because the chain's end is one another curve still needs.
 //!
 //! | Rust | Upstream |
 //! |------|----------|

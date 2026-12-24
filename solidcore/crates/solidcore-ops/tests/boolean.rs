@@ -18594,11 +18594,11 @@ fn rib_side_slab_joins(slab: &[u8]) {
 /// tangency-labs/solidcraft#17597: Press Pull -1 mm (a cut) on the flat strip of the same part at
 /// (79.137, -180.450, 20.089), 3 mm wide between rounds that leave it smoothly on every side,
 /// its slab as SolidCraft hands it to the cut. The curve of the torus round at one end with the
-/// slab's top runs beside their common edge, whose vertex stands 3.4e-3 off the slab; the round's
-/// curve with the slab's side wall ends at that vertex 2.8e-4 short of the slab's corner. Dropped
-/// as a copy of the edge, the first curve left the second's end unrelated to the corner, and the
-/// cut was refused ("a merged vertex needs tolerance 0.0138"). The cut is one closed solid, the
-/// part less the slab.
+/// slab's top runs beside their common edge, whose vertex stands 3.4e-3 off the slab; the curve
+/// along the strip's next edge at that vertex is read as ending on the slab's edge, 2.8e-3 short
+/// of the slab's corner. Dropped as a copy of the edge, the first curve no longer brought that
+/// end to the corner, the slab's edge was split beside it, and the cut was refused ("a merged
+/// vertex needs tolerance 0.0138"). The cut is one closed solid, the part less the slab.
 #[test]
 fn a_slab_cut_out_of_a_strip_between_rounds_is_cut_out_of_the_part() {
     all_fixes();

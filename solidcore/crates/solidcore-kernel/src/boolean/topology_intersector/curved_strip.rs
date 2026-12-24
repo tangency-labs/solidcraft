@@ -51,7 +51,10 @@
 //!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
-//! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
+//! certified distance from its definition, `ε` (0 for a plain B-spline face). A round built
+//! with "Certify geometry" off states a sampled `ε`: [`drop_strip_crossings`] takes it as
+//! stated, so its certificate then holds given that bound; the rule for a detour beside a
+//! coincident copy asks for a proved one ([`detour_faces`]). The strip is
 //! the region of A's parameter plane bounded by E's trim on A, C's UV curve on A over the
 //! curve's interval, and the piece of N's trim on A between V and C's end. E's trim and
 //! N's are A's own boundary (a face is the region its trims bound), so that region is A's

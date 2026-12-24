@@ -480,9 +480,10 @@ whole chain is dropped from the pair, on both faces, when:
   where the drop would leave it with nothing to meet;
 - every other interval that ends where the chain does on F (at the same vertex of E, or at the
   same point of E) is read by the other body at the chain's end there. Where one is read
-  elsewhere, such as the curve of F with T's side wall ending inside T's edge a little short of
-  the corner the chain ends at, the chain's end is what makes E's vertex and that corner one
-  vertex, and without it the merge would place the vertex a second time beside the corner (test
+  elsewhere, such as the coincident pair's curve along B's next edge, read as ending on T's
+  next edge a little short of the corner the chain ends at, the chain's end is what brings that
+  end to the corner. Without it the end splits T's edge beside the corner, and E's vertex cannot
+  be one with both points (test
   `boolean.rs` `a_slab_cut_out_of_a_strip_between_rounds_is_cut_out_of_the_part`);
 - every detour is certified tangent: the strip of F between the detour and E's trim between
   its two ends lies within the intersection tolerance of T's surface (a plane or a cone),
