@@ -14,14 +14,23 @@
 //! face: in a hole's void, in a boss's material, where no round on the face its rim is on
 //! reaches. The round is made as before; a probe that changed side means the island was lost.
 //!
+//! A round of concave edges watches a solid boss by more probes round its far face's own rim,
+//! since it can cover the middle of a short boss and not its far side (solidcraft#36825). Such a
+//! round only adds material, so where one of those reads outside afterwards, the body as it was is
+//! joined to the rounded one, which gives the piece back (solidcraft#38335).
+//!
 //! Only rounds of one size along each edge (constant radius, chord length, and
 //! curvature-continuous, solidcraft#36692) without setbacks or edge turns are watched, and only
 //! when an island reaches into a band. Every round that keeps its islands, and every refusal, is as before.
 
 use solidcore::blend::band_islands::{chord_radius, holds_more, islands_in_band};
+use solidcore::blend::fillet_solver::p5::is_concave_edge;
+use solidcore::geom::attribute::{Attribute, AttributeHandle, Behavior};
 use solidcore::query::api_queries::face_get_boundary_loops;
 use solidcore::topology::{edge, EdgeId};
+use solidcore::{EntityRef, Point3};
 
+use super::{TurnMade, TURN_MADE_ID};
 use crate::body::Body;
 use crate::{Error, Order, PointClass, Result};
 
@@ -41,11 +50,12 @@ pub enum BandFeatureKind {
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
 /// a boss's in its material; an island whose probe reads otherwise is not watched), the round
 /// is made as before on a copy (`normal`, given the copy and its order), and the probes are
-/// classified again. An island whose probe is read on the other side was lost: the round is
-/// refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On, or one
-/// that cannot be read, keeps the round as main makes it. Otherwise the round stands, its
-/// refusal included, and `body` holds it, installed only if nothing changed it meanwhile
-/// ([`Error::ChangedMeanwhile`]).
+/// classified again. An island whose first probe is read on the other side was lost: the round is
+/// refused ([`Error::BandFeatureLost`]) and the body left as it was. A boss that lost only a
+/// piece, seen by its other probes, gets it back ([`self`]), and is refused the same way where
+/// that join fails. A probe read On, or one that cannot be read, keeps the round as main makes
+/// it. Otherwise the round stands, its refusal included, and `body` holds it, installed only if
+/// nothing changed it meanwhile ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
@@ -101,23 +111,57 @@ pub(super) fn round_over(
                 *size = chord_radius(k, b, *e, *size)?;
             }
         }
+        // (an edge that cannot be read is taken as not concave: nothing is given back)
+        let concave = picked
+            .iter()
+            .all(|&(e, _)| is_concave_edge(k, b, e).unwrap_or(false));
         let found = islands_in_band(k, b, &picked)?;
-        Ok((!found.is_empty()).then_some(found))
+        Ok((!found.is_empty()).then_some((found, concave)))
     });
-    let islands = match islands {
-        Ok(Some(islands)) => islands,
+    let (islands, concave) = match islands {
+        Ok(Some(found)) => found,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(None) | Err(_) => return Ok(None),
     };
-    // each island watched by its probe: a hole's in its void, a boss's in its material
+    // each island watched by its probes: a hole's in its void, a boss's in its material. All are
+    // read in one call: the body is prepared for classifying once, not once a probe
+    let asked: Vec<[f64; 3]> = islands
+        .iter()
+        .flat_map(|i| std::iter::once(&i.probe).chain(&i.around))
+        .map(|p| [p.x, p.y, p.z])
+        .collect();
+    let mut read = match copy.classify_points(&asked) {
+        Ok(read) => read.into_iter(),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    // (kind, the island's rim's middle, whether this is its first probe)
     let mut watched = Vec::new();
+    let mut probes: Vec<[f64; 3]> = Vec::new();
     for island in islands {
-        let kind = match copy.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(PointClass::Outside) => BandFeatureKind::Hole,
-            Ok(PointClass::Inside) => BandFeatureKind::Boss,
+        let first = read.next();
+        let around: Vec<_> = read.by_ref().take(island.around.len()).collect();
+        let kind = match first {
+            Some(Ok(PointClass::Outside)) => BandFeatureKind::Hole,
+            Some(Ok(PointClass::Inside)) => BandFeatureKind::Boss,
+            Some(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => return Err(e),
             _ => continue,
         };
-        watched.push((kind, island));
+        watched.push((kind, island.at, true));
+        probes.push([island.probe.x, island.probe.y, island.probe.z]);
+        if !concave || kind != BandFeatureKind::Boss {
+            continue;
+        }
+        for (probe, side) in island.around.iter().zip(around) {
+            match side {
+                Ok(PointClass::Inside) => {
+                    watched.push((kind, island.at, false));
+                    probes.push([probe.x, probe.y, probe.z]);
+                }
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(_) | Err(_) => {}
+            }
+        }
     }
     if watched.is_empty() {
         return Ok(None);
@@ -125,31 +169,94 @@ pub(super) fn round_over(
     // the round as before, on a fresh copy (the search above may have built trims on its own),
     // and how often the body had been opened to change when it was taken
     let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
-    let made = normal(&plain, &plain_order)?;
-    for (kind, island) in &watched {
-        // only a probe read on the other side is a loss: one read On, or not read at all
-        // (a classification that fails), keeps the round as main makes it
-        let now = match plain.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
-            Ok(now) => now,
+    let mut made = normal(&plain, &plain_order)?;
+    // only a probe read on the other side is a loss: one read On, or not read at all (a
+    // classification that fails), keeps the round as main makes it
+    let lost = |of: &Body| -> Result<Vec<(BandFeatureKind, Point3, bool)>> {
+        let read = match of.classify_points(&probes) {
+            Ok(read) => read,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => continue,
+            Err(_) => Vec::new(),
         };
-        let lost = match kind {
-            BandFeatureKind::Hole => now == PointClass::Inside,
-            BandFeatureKind::Boss => now == PointClass::Outside,
-        };
-        if lost {
-            return Err(Error::BandFeatureLost {
-                kind: *kind,
-                at: [island.at.x, island.at.y, island.at.z],
-            });
+        let mut lost = Vec::new();
+        for (&(kind, at, first), now) in watched.iter().zip(read) {
+            let other = match kind {
+                BandFeatureKind::Hole => PointClass::Inside,
+                BandFeatureKind::Boss => PointClass::Outside,
+            };
+            match now {
+                Ok(now) if now == other => lost.push((kind, at, first)),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                Ok(_) | Err(_) => {}
+            }
         }
+        Ok(lost)
+    };
+    let refused = |kind, at: Point3| Error::BandFeatureLost {
+        kind,
+        at: [at.x, at.y, at.z],
+    };
+    let gone = lost(&plain)?;
+    if let Some(&(kind, at, _)) = gone.iter().find(|&&(_, _, first)| first) {
+        return Err(refused(kind, at));
     }
+    // a boss that lost only a piece gets it back, or the round is refused
+    let plain = match gone.first() {
+        None => plain,
+        Some(&(kind, at, _)) => match give_back(&copy, &plain, &mut made.made)? {
+            Some(joined) if lost(&joined)?.is_empty() => joined,
+            _ => return Err(refused(kind, at)),
+        },
+    };
     // the result installed in one step, and only on the body as it was copied
     if !body.take_from_unchanged(&plain, seen) {
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// `rounded` with what it lost of `before`, a body a round of concave edges was made from,
+/// joined back to it. `made`, the round's faces by index in `rounded`'s list, is rewritten for
+/// the joined body. `None` where the join fails or gives another number of solids.
+fn give_back(before: &Body, rounded: &Body, made: &mut Vec<usize>) -> Result<Option<Body>> {
+    // the round's faces marked, to find them again after the join
+    crate::session::with_body("blend_band_features", rounded, |_, b| {
+        let faces = b.face_list().to_vec();
+        for &f in made.iter().filter_map(|&i| faces.get(i)) {
+            b.add_attribute(
+                EntityRef::Face(f),
+                Attribute::application(TURN_MADE_ID, Behavior::Copy, TurnMade),
+            )?;
+        }
+        Ok(())
+    })?;
+    let joined = match crate::boolean::union_copies(before, rounded) {
+        Ok(Some(joined)) => joined,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Ok(None) | Err(_) => return Ok(None),
+    };
+    if joined.solid_count()? != rounded.solid_count()? {
+        return Ok(None);
+    }
+    *made = crate::session::with_body("blend_band_features", &joined, |_, b| {
+        let mut found = Vec::new();
+        for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
+            let marks: Vec<AttributeHandle> = b
+                .entity_attributes(EntityRef::Face(f))
+                .iter()
+                .filter(|(_, a)| a.attribute_id() == TURN_MADE_ID)
+                .map(|&(h, _)| h)
+                .collect();
+            if !marks.is_empty() {
+                found.push(i);
+            }
+            for h in marks {
+                b.remove_attribute(EntityRef::Face(f), h)?;
+            }
+        }
+        Ok(found)
+    })?;
+    Ok(Some(joined))
 }
 
 #[cfg(test)]

@@ -181,3 +181,91 @@ fn rounds_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     let drilled = volume_of(&mut s, "Drilled");
     assert!((drilled - (lost - 4.0 * circle - over_hole(1.0))).abs() < 0.05, "{drilled}");
 }
+
+/// How much of a pin of radius 0.5, `height` high and `off` from the wall, lies under a circular
+/// round: the lower of the pin's height and the round's, `R - sqrt(R^2 - (R - t)^2)` at `t` from
+/// the wall (none past `R`), over the pin's circle, summed over its half angle.
+fn under_round(off: f64, height: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let t = off - 0.5 * a.det_cos();
+            let round = if t < R { R - (R * R - (R - t) * (R - t)).sqrt() } else { 0.0 };
+            2.0 * 0.25 * a.det_sin() * a.det_sin() * height.min(round) * step
+        })
+        .sum()
+}
+
+/// #36825, #38335: a pin 0.5 high whose middle is 1 from the wall. The round of [`R`] is 0.5 high
+/// at the pin's middle and `R - sqrt(R^2 - 1)` = 0.209 at its far side, so a piece of the pin
+/// stands out of it. The piece was removed with no message. The round of a concave edge only adds
+/// material, so it keeps the piece: it adds its fill less the part of the pin under it, 26.486
+/// here (26.433 without the piece). A chord of `R sqrt(2)` is the same circle.
+#[test]
+fn rounds_keep_the_piece_of_a_short_pin_that_stands_out() {
+    for (kind, size) in [("constant", R), ("chord", R * 2f64.sqrt())] {
+        for (off, height) in [(1.0, 0.5), (1.0, 0.35), (1.3, 0.3)] {
+            let mut s = Session::default();
+            block(&mut s, 0.0, "B");
+            pin(&mut s, off, height);
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            let added = volume(&mut s) - before;
+            let want = fill() - under_round(off, height);
+            assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");
+        }
+    }
+}
+
+/// #36825: a pin 0.3 high and 1.6 from the wall, where the round is only 0.168 high at its middle:
+/// its top stands clear of the round there, and it is refused by name as before.
+#[test]
+fn a_round_that_would_remove_the_middle_of_a_short_pin_is_refused() {
+    let mut s = Session::default();
+    block(&mut s, 0.0, "B");
+    pin(&mut s, 1.6, 0.3);
+    let before = volume(&mut s);
+    let e = s.execute("solid.fillet", &json!({"edges": [[5, -10, 12]], "radius": R})).unwrap_err().to_string();
+    assert!(e.contains("boss inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
+
+/// #36825: a pin the round covers all over builds as before with every type, however little the
+/// round clears its far side by: 0.18 high under 0.209 there, and 0.39 under 0.429. The round adds
+/// its fill less the pin.
+#[test]
+fn rounds_over_a_pin_they_cover_all_over_build_as_before() {
+    for (kind, size) in [("constant", R)].into_iter().chain(sizes()) {
+        for (off, height) in [(1.0, 0.18), (0.6, 0.39)] {
+            let mut s = Session::default();
+            block(&mut s, 0.0, "B");
+            pin(&mut s, off, height);
+            let before = volume(&mut s);
+            run(&mut s, "solid.fillet", json!({"edges": [[5, -10, 12]], "radius": size, "type": kind}));
+            let added = volume(&mut s) - before;
+            let want = fill() - PI * 0.25 * height;
+            assert!((added - want).abs() < 1e-5, "{kind}, {off} from the wall, {height} high: {added} against {want}");
+        }
+    }
+}
+
+/// `fillet-short-pin-piece-lost-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save`): the pin of the tests above, 0.5 high and 1 from the wall, and a constant round, which
+/// removed its piece with no error, `9000 + (1 - pi/4) 2.5^2 20`. Opened, it is shown as saved.
+/// The rebuild says it came out differently and keeps the saved one. Undo shows the rebuild, with
+/// the piece: the pin's volume and what the round adds round it more.
+#[test]
+fn a_round_0_69_0_lost_a_piece_of_a_pin_to_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-short-pin-piece-lost-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - (9000.0 + fill())).abs() < 1e-5, "as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Pinned") && said.contains("came out differently"), "{said}");
+    assert!((volume(&mut s) - (9000.0 + fill())).abs() < 1e-5, "kept: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    let want = 9000.0 + PI * 0.25 * 0.5 + fill() - under_round(1.0, 0.5);
+    assert!((volume(&mut s) - want).abs() < 1e-5, "the piece there: {} against {want}", volume(&mut s));
+}
