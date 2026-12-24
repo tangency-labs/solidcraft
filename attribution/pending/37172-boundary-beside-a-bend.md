@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/boundary-beside-a-bend-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: a boundary surface between two flat sheets cut along one bent curve, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

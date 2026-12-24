@@ -3128,6 +3128,8 @@ fn sampled_trim_raise_distance(
         Ok(lowered_covers_rounding(b, e, need, zone)?
             && sampled_other_trims_gap(k, b, eu)?.is_some_and(|gap| 2.0 * gap <= zone))
     };
+    // (but for rounding)
+    let doubles = seen < upstream && upstream >= tol * (1.0 - 1e-9);
     let record_limit = crate::curve::from_parameters::MAX_TOLERANCE;
     let record_zone_limit = crate::curve::from_parameters::zone_tolerance(record_limit);
     let distance = if seen > upstream {
@@ -3143,9 +3145,11 @@ fn sampled_trim_raise_distance(
         seen
     } else if seen < upstream && covers(tol.max(need))? {
         seen
-    } else if let Some(zone) = rounded_up_zone(b, e, need, tol)?.filter(|_| seen < upstream) {
+    } else if let Some(zone) = rounded_up_zone(b, e, need, tol)?.filter(|_| doubles) {
         // (the tolerance an import gives an edge off its face is twice its gap, the same as
-        // `2 s` but for rounding: upstream's raise would double it, #38238)
+        // `2 s` but for rounding: upstream's raise would double it, #38238. A smaller raise is
+        // taken, as for a stitched blend's edges: left narrower, they were raised by the sewn
+        // body's next import, past the tolerance the body has to cover them, #39099)
         if covers(zone)? {
             0.5 * zone
         } else {

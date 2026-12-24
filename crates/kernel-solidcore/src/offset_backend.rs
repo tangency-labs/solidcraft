@@ -361,6 +361,9 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
                 // largest radius that fits: trying thinner walls instead cost a whole shell
                 // each, minutes on a dense body (T-5017: 16 minutes after a 4 s refusal).
                 Some(f) if fold_bound(&f, thickness).is_some() => first,
+                // Two faces whose offsets are measured apart at a corner (#37063): refused at once,
+                // as proofs do not bring them together.
+                Some(f) if gap_left_open(&f).is_some() => gap_refusal(thickness, &f, first, |t| attempt(t).is_ok()),
                 Some(f) if shell_may_be_thinner(&f) && crate::rigor::certified_retry_follows() => {
                     crate::rigor::worded_by_rigor();
                     first
@@ -400,7 +403,8 @@ pub(crate) fn fold_bound(e: &SmError, thickness: f64) -> Option<f64> {
 
 /// A refusal a thinner wall can cure: a fold, or a result that is not a solid.
 fn shell_may_be_thinner(e: &SmError) -> bool {
-    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. } | SmError::Status(_))
+    matches!(e, SmError::WallFolds { .. } | SmError::NotSolid | SmError::Refused(_) | SmError::RefusedWithDiagnostic { .. })
+        || e.is_generic_kernel_failure()
 }
 
 /// The walls tried under a refused one of `thickness`: from just under the wall the kernel
@@ -464,18 +468,64 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     }
 }
 
-/// `failure` with the unsettled face it names ([`not_settled`]) numbered as the body numbers it,
-/// where the kernel's copy has its faces in another order.
+/// The refusal of a shell of `thickness` that parts two faces at a corner ([`gap_left_open`]):
+/// both faces, the gap, and what helps. `first` where `failure` is another refusal.
+pub(crate) fn gap_refusal(thickness: f64, failure: &SmError, first: KernelError, builds: impl Fn(f64) -> bool + Sync) -> KernelError {
+    let Some(OpenGap { face, beside }) = gap_left_open(failure) else { return first };
+    let mm = crate::blend::trimmed_mm;
+    let named = |face: Option<usize>, other: &str| face.map_or_else(|| other.to_owned(), |i| format!("face {i}"));
+    // Tried however wide the gap is: it does not shrink in step with the wall, so its size does not
+    // say which walls build.
+    let thinner = first_that_builds(&thinner_walls(thickness, None), builds).map_or_else(String::new, |w| format!("; a wall of {} mm builds", mm(w)));
+    KernelError::Invalid(format!(
+        "shell: {} and {} no longer meet at their corner when they are moved in by {} mm{thinner}; \
+         shell the body first, and round or shape that corner after the Shell",
+        named(face, "a face"),
+        named(beside, "the face beside it"),
+        mm(thickness),
+    ))
+}
+
+/// Two faces whose offsets part at a corner they share.
+pub(crate) struct OpenGap {
+    face: Option<usize>,
+    beside: Option<usize>,
+}
+
+/// The gap of a refusal that leaves one open between two faces' offsets; `None` for any other.
+pub(crate) fn gap_left_open(failure: &SmError) -> Option<OpenGap> {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    match failure {
+        SmError::Refused(Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, .. } })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::LoopGapOpen { beside, .. } }, .. } => {
+            Some(OpenGap { face: *face, beside: *beside })
+        }
+        _ => None,
+    }
+}
+
+/// `failure` with the faces the shell's refusal names ([`not_settled`], [`gap_left_open`])
+/// numbered as the body numbers them, where the kernel's copy has its faces in another order.
 fn naming_the_body_s_face(mut failure: SmError, order: Option<&Order>) -> SmError {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
-    if let SmError::Refused(Ops::OffsetRefused { face, why: Why::NotCertified { .. } })
-    | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::NotCertified { .. } }, .. } = &mut failure
-    {
-        *face = face.and_then(|i| match order {
+    let of_body = |face: Option<usize>| {
+        face.and_then(|i| match order {
             Some(order) if order.faces.is_empty() => Some(i),
             Some(order) => order.faces.get(i).copied(),
             None => None,
-        });
+        })
+    };
+    if let SmError::Refused(Ops::OffsetRefused { face, why }) | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why }, .. } =
+        &mut failure
+    {
+        match why {
+            Why::NotCertified { .. } => *face = of_body(*face),
+            Why::LoopGapOpen { beside, .. } => {
+                *face = of_body(*face);
+                *beside = of_body(*beside);
+            }
+            _ => {}
+        }
     }
     failure
 }
@@ -560,7 +610,11 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
-    let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
+    let r = match tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e)) {
+        Ok(r) => r,
+        Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(e),
+        Err(e) => return crate::swept_face::instead(NAME, b, &picked.input, distance)?.map(|moved| (moved, picked.input)).ok_or(e),
+    };
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
     if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
