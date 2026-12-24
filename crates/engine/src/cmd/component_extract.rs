@@ -1752,7 +1752,11 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
     }
     let mut stack: Vec<std::path::PathBuf> = s.design_path().into_iter().map(|own| absolute(Path::new(own))).collect();
     match bring_history(s, comp, link, &mut stack, &mut out) {
-        Ok(next) => {
+        Ok(mut next) => {
+            // Break Link selects nothing of its own (bringing the history in selects the component,
+            // as a paste does): what was picked stays, less what it removed.
+            next.selection = next.surviving_picks(&s.selection);
+            next.selection_all_bodies = s.selection_all_bodies;
             s.accept_computed(next)?;
             out.history = true;
         }

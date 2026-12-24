@@ -3836,3 +3836,62 @@ fn a_break_link_cancelled_or_whose_design_is_closed_changes_nothing() {
     assert!(h.app.session.doc.features.is_empty(), "nothing lands in the blank design");
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// What is picked while one link is broken stays picked, though breaking it brings in the history
+/// of another component; a pick of the Import it removes does not stay.
+#[test]
+fn a_pick_made_during_break_link_stays_unless_break_link_removed_it() {
+    for import in [false, true] {
+        let (mut h, components, folder) = two_linked_plates(if import { "picks-import" } else { "picks-other" });
+        h.app.tree.picked_components = vec![components[0]];
+        let pick = if import {
+            solidcraft_engine::Sel::Feature { id: h.app.session.doc.links[&components[0]].feature }
+        } else {
+            solidcraft_engine::Sel::Occurrence { path: vec![h.app.session.doc.occurrence_of(components[1]).unwrap().id] }
+        };
+        let release = hold_work(&mut h);
+        h.app.start("component.break_link");
+        h.app.session.selection = vec![pick.clone()];
+        drop(release);
+        until_settled(&mut h);
+        assert_eq!(linked(&h, components), [false, true], "{:?}", status(&h));
+        assert_eq!(h.app.session.selection, if import { Vec::new() } else { vec![pick] });
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}
+
+/// Links held back by an open sketch are broken in the order asked for, whether the second was
+/// asked for before an Undo in that sketch or after it, and Undo takes them back in reverse.
+#[test]
+fn break_links_held_by_a_sketch_keep_their_order() {
+    for before_undo in [true, false] {
+        let (mut h, components, folder) = two_linked_plates(if before_undo { "held-before" } else { "held-after" });
+        let ask = |h: &mut Harness, component: u64| crate::break_links::start(&mut h.app, vec![component], false);
+        let release = hold_work(&mut h);
+        ask(&mut h, components[0]);
+        if before_undo {
+            ask(&mut h, components[1]);
+        }
+        let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+        h.app.run_heavy("edit.undo", json!({})).unwrap();
+        drop(release);
+        for _ in 0..100 {
+            h.frames(1);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(h.app.session.active_sketch, sketch, "still drawing");
+        assert_eq!(linked(&h, components), [true, true]);
+        if !before_undo {
+            ask(&mut h, components[1]);
+        }
+        h.app.finish_sketch();
+        until_settled(&mut h);
+        assert_eq!(linked(&h, components), [false, false], "{:?}", status(&h));
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(linked(&h, components), [false, true], "the second asked for is undone first");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(linked(&h, components), [true, true]);
+        let _ = std::fs::remove_dir_all(folder);
+    }
+}

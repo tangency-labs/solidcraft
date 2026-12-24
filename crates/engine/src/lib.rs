@@ -1543,16 +1543,17 @@ impl ComputedCommands {
     }
 
     /// Carry what is selected in `session` now through commands that selected nothing themselves:
-    /// a pick made while they ran stays, and is no reason to compute them again.
+    /// a pick made while they ran stays, unless they removed what it names, and is no reason to
+    /// compute them again.
     pub fn keep_live_selection(&mut self, session: &Session) {
         let (source, computed) = (&mut self.source, &mut self.computed);
-        if computed.selection != source.selection || computed.selection_all_bodies != source.selection_all_bodies {
+        if computed.selection_all_bodies != source.selection_all_bodies || computed.selection != computed.surviving_picks(&source.selection) {
             return;
         }
-        for copy in [source, computed] {
-            copy.selection.clone_from(&session.selection);
-            copy.selection_all_bodies = session.selection_all_bodies;
-        }
+        computed.selection = computed.surviving_picks(&session.selection);
+        computed.selection_all_bodies = session.selection_all_bodies;
+        source.selection.clone_from(&session.selection);
+        source.selection_all_bodies = session.selection_all_bodies;
     }
 
     fn selection_is_current(&self, session: &Session) -> bool {
@@ -3827,6 +3828,22 @@ impl Session {
     pub fn clear_selection(&mut self) {
         self.selection.clear();
         self.selection_all_bodies = false;
+    }
+
+    /// `picks` without those naming a feature, placement, joint origin or body this design no
+    /// longer has.
+    pub(crate) fn surviving_picks(&self, picks: &[Sel]) -> Vec<Sel> {
+        let world = picks.iter().any(|pick| pick.body_name().is_some()).then(|| self.world_state().ok()).flatten();
+        let survives = |pick: &&Sel| match pick {
+            Sel::Feature { id } => self.doc.feature(*id).is_some(),
+            Sel::Occurrence { path } => self.occurrence_placement(path).is_ok(),
+            Sel::JointOrigin { name } => self.doc.assembly.origins.iter().any(|origin| origin.name == *name),
+            other => match (other.body_name(), &world) {
+                (Some(name), Some(world)) => world.body(name).is_some(),
+                _ => true,
+            },
+        };
+        picks.iter().filter(survives).cloned().collect()
     }
 
     /// Whether anything is selected: a list of items or the whole-body scope.

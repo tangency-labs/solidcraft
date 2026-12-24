@@ -412,7 +412,9 @@ impl SolveApp {
         // A manual history action takes over from playback. Playback takes its state out
         // while submitting its own next step, then puts it back to wait for that step.
         crate::timeline::stop_playback(self);
-        if self.deferred.is_some() {
+        // One computed whole goes behind those asked for before it that still wait to land.
+        let behind = computes_whole(id) && self.deferred_queue.iter().any(|(queued, _, asked)| computes_whole(queued) && *asked < serial);
+        if self.deferred.is_some() || behind {
             if replaced_by_a_later_one(id) && self.deferred_queue.last().is_some_and(|(q, _, _)| q == id) {
                 self.deferred_queue.pop();
             }
@@ -627,7 +629,8 @@ impl SolveApp {
                 }
                 if let Some(mut job) = self.deferred.take() {
                     let (id, params) = std::mem::take(&mut job.command);
-                    self.deferred_queue.push((id, params, job.serial));
+                    // In front: those asked for after it stay behind it.
+                    self.deferred_queue.insert(0, (id, params, job.serial));
                 }
             }
             if let Some(mut job) = self.deferred.take() {
