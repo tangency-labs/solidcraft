@@ -459,3 +459,50 @@ fn plane_at_angle_keeps_its_pivot_in_the_middle_of_an_edge() {
     d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
     assert_eq!(sent(&h, &d)["pivot"], json!({"type": "origin"}));
 }
+
+/// A Plane at Angle about a sketch line keeps its side as the line turns past 135 degrees
+/// (#38476) and its Pivot in the middle of an edge (#39319): both hold through an edit that
+/// changes nothing, and another Pivot leaves the side alone.
+#[test]
+fn an_edited_plane_about_a_sketch_line_keeps_its_side_and_its_pivot() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "A", "expression": "134 deg"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "l", "expression": "40 mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": "l", "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.line", json!({"points": [["0 mm", "0 mm"], ["20 mm*cos(A)", "20 mm*sin(A)"]], "ids": ["hinge"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let middle = json!({"type": "snap", "kind": "middle", "at": [20, 0, 0], "of": {"type": "edge", "at": [20, 0, 0]}});
+    let axis = json!({"sketch": sketch, "curve": "hinge"});
+    let params = json!({"base": "XY", "axis": axis, "angle": "30 deg", "direction_only": true, "pivot": middle});
+    let id = h.app.run("construct.plane.at_angle", params).unwrap()["feature"].as_u64().unwrap();
+    // Z turned by 30 degrees about the line as it is drawn, through `pivot`.
+    let check = |h: &Harness, line: f64, pivot: Vec3, when: &str| {
+        let plane = solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.0 == id).unwrap().2;
+        let (sin, cos) = line.to_radians().sin_cos();
+        let normal = Vec3::new(0.5 * sin, -0.5 * cos, 0.75_f64.sqrt());
+        assert!(plane.normal().dist(normal) < 1e-6, "{when}: {:?}, not {normal:?}", plane.normal());
+        assert!((pivot - plane.origin).dot(normal).abs() < 1e-6, "{when}: {plane:?} misses {pivot:?}");
+    };
+    check(&h, 134.0, Vec3::new(20.0, 0.0, 0.0), "made");
+    h.app.run("parameters.change", json!({"name": "A", "expression": "136 deg"})).unwrap();
+    h.app.run("parameters.change", json!({"name": "l", "expression": "80 mm"})).unwrap();
+    check(&h, 136.0, Vec3::new(40.0, 0.0, 0.0), "the line turned, the box longer");
+    let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    let handle = crate::dialogs::angle_axis(&h.app, &d).unwrap().1;
+    assert!(handle.y > 0.6, "the handle turns the way the plane does: {handle:?}");
+    let redefine = |h: &mut Harness, d: &crate::dialogs::Dialog| {
+        let params = crate::dialogs::apply_commands(&h.app, d).unwrap()[0].1["params"].clone();
+        h.app.run("timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": params})).unwrap();
+        params
+    };
+    let kept = redefine(&mut h, &d);
+    assert_eq!((&kept["pivot"]["type"], &kept["pivot"]["kind"]), (&json!("snap"), &json!("middle")), "{kept}");
+    check(&h, 136.0, Vec3::new(40.0, 0.0, 0.0), "edited with nothing changed");
+    h.app.run("parameters.change", json!({"name": "l", "expression": "60 mm"})).unwrap();
+    check(&h, 136.0, Vec3::new(30.0, 0.0, 0.0), "the pivot still follows after the edit");
+    d.active = d.inputs.iter().position(|i| i.label == "Pivot").unwrap();
+    d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
+    redefine(&mut h, &d);
+    check(&h, 136.0, Vec3::ZERO, "edited with the origin as the pivot");
+}
