@@ -12846,6 +12846,35 @@ fn letters_another_feature_uses_are_not_called_loose() {
     assert!(feature_warning(&s, "Raised").contains(quiet), "{}", feature_warning(&s, "Raised"));
 }
 
+/// A later Join with no targets joins every body it touches and names none of them: a slab over the
+/// whole text takes the new letters in, so they are not loose. Suppressed, it leaves them loose.
+#[test]
+fn letters_a_join_of_all_bodies_takes_in_are_not_called_loose() {
+    let mut s = Session::default();
+    let link = lettered_plate(&mut s, "KLM");
+    run(&mut s, "solid.combine", json!({"target": "Body1", "tools": ["Body2", "Body3"], "operation": "join", "name": "Word"}));
+    retext(&mut s, &link, "KLMNO");
+    let quiet = "letters left as separate bodies";
+    assert!(feature_warning(&s, "Word").contains(quiet));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "Slab"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slab", "distance": 1, "operation": "join", "name": "Cover"}));
+    // As a design that keeps no targets has it: every body takes part.
+    let mut doc = (*s.doc).clone();
+    let cover = doc.features.iter_mut().find(|f| f.name == "Cover").unwrap();
+    let solidcraft_doc::FeatureKind::Extrude { targets, target_features, .. } = &mut cover.kind else { panic!("{:?}", cover.kind) };
+    targets.clear();
+    target_features.clear();
+    let mut s = Session::new(doc);
+    let state = s.model.state();
+    assert!(state.body("Body4").is_none() && state.body("Body5").is_none(), "the slab joined them");
+    assert!(!feature_warning(&s, "Word").contains(quiet), "{}", feature_warning(&s, "Word"));
+    run(&mut s, "timeline.suppress", json!({"feature": "Cover", "suppressed": true}));
+    s.refresh();
+    assert!(feature_warning(&s, "Word").contains("`Body4`, `Body5`"), "{}", feature_warning(&s, "Word"));
+}
+
 /// Letters left apart on purpose and bodies that are no letters are not named, and neither is
 /// anything when the Combine follows the Extrude itself or the text is extruded with Join, which
 /// is what the note advises: the plate then takes every letter of the longer text.

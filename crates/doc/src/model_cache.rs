@@ -2477,6 +2477,7 @@ impl Model {
                 r.warning = crate::eval::without_slow_cut_note(r.warning.take());
             }
         }
+        crate::eval::note_loose_letters(doc, &mut results);
         let has_capture_position = stepper.is_some();
         let resolved_occurrences = stepper.map(|s| s.into_resolved_occurrences(&before)).unwrap_or_default();
         let unkept = results.iter().filter(|r| r.unkept).count();

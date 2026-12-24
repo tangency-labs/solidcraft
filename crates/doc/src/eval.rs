@@ -14038,6 +14038,7 @@ impl Model {
         }
         self.poses = poses;
         self.component_keys = component_keys;
+        note_loose_letters(doc, &mut out);
         self.results = out;
         if self.stamped_records.as_ref() != Some(&doc.body_components) {
             self.stamped_records = Some(doc.body_components.clone());
@@ -14765,6 +14766,7 @@ impl Model {
                 r.warning = with_retained_notes(doc, r.warning.take(), f, &r.state);
             }
         }
+        note_loose_letters(doc, &mut self.results);
         self.refingerprint(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
@@ -36683,9 +36685,9 @@ const MAX_LOOSE_LETTERS_NAMED: usize = 8;
 /// that no feature uses, and nothing failed.
 ///
 /// Only bodies made after every picked one count, when two or more are picked and no feature of
-/// the timeline names them: letters left apart in the middle of a word, or used elsewhere, are
-/// meant. One Combine says it, the last of those that pick the most letters. `st` is the state
-/// after `f`.
+/// the timeline names or changed them: letters left apart in the middle of a word, or used
+/// elsewhere, are meant. One Combine says it, the last of those that pick the most letters. `st`
+/// is the state after the whole timeline: a later Join of all bodies takes letters it never names.
 fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<String> {
     use solidcraft_sketch::LinkSource;
     use std::collections::HashSet;
@@ -36728,6 +36730,7 @@ fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<St
             .iter()
             .skip(last + 1)
             .filter(|b| st.body(b).is_some_and(|body| body.feature == g.id && !body.envelope))
+            .filter(|b| !st.feature_bodies.iter().any(|(id, changed)| *id != g.id && changed.contains(b)))
             .map(String::as_str)
             .collect();
         if loose.is_empty() {
@@ -36746,12 +36749,31 @@ fn loose_letters_note(doc: &Document, f: &Feature, st: &ModelState) -> Option<St
     None
 }
 
+/// Give each Combine the loose-letter note it has now, in place of any it held. It depends on the
+/// features after the Combine too, so it is worked out over all `results` once they are complete:
+/// a Combine taken over as it was gains or loses its note with a change further on.
+pub(crate) fn note_loose_letters(doc: &Document, results: &mut [FeatureResult]) {
+    let Some(last) = results.iter().rev().find(|r| !r.skipped).map(|r| r.state.clone()) else { return };
+    for (f, r) in doc.features.iter().zip(results.iter_mut()) {
+        if !matches!(f.kind, FeatureKind::Combine { .. }) || r.skipped || r.error.is_some() {
+            continue;
+        }
+        r.warning = without_loose_letters(r.warning.take());
+        if let Some(note) = loose_letters_note(doc, f, &last) {
+            append_warning(&mut r.warning, note);
+        }
+    }
+}
+
+fn without_loose_letters(warning: Option<String>) -> Option<String> {
+    Some(without_notes(warning?, LOOSE_LETTERS_START, LOOSE_LETTERS_END)).filter(|kept| !kept.is_empty())
+}
+
 /// `warning` without the notes worked out again for every result: the retained-outline notes and
 /// the loose letters of a text. They are never kept in a cached result, since they follow the
 /// sketches' names and links, and the timeline, as they are now.
 pub(crate) fn without_retained_notes(warning: Option<String>) -> Option<String> {
-    let kept = without_notes(warning?, RETAINED_NOTE_START, RETAINED_NOTE_END);
-    let kept = without_notes(kept, LOOSE_LETTERS_START, LOOSE_LETTERS_END);
+    let kept = without_notes(without_loose_letters(warning)?, RETAINED_NOTE_START, RETAINED_NOTE_END);
     (!kept.is_empty()).then_some(kept)
 }
 
@@ -36786,11 +36808,12 @@ pub(crate) fn without_slow_cut_note(warning: Option<String>) -> Option<String> {
     (!kept.is_empty()).then_some(kept)
 }
 
-/// `warning` with the retained-outline and loose-letter notes the feature has now (replacing any
-/// it held), read from `st`, the state after it: a saved model or a rename cannot leave an old one.
+/// `warning` with the retained-outline notes the feature has now (replacing any it held), read
+/// from `st`, the state after it: a saved model or a rename cannot leave an old one. The loose
+/// letters follow once every result is there ([`note_loose_letters`]).
 pub(crate) fn with_retained_notes(doc: &Document, warning: Option<String>, f: &Feature, st: &ModelState) -> Option<String> {
     let mut warning = without_retained_notes(warning);
-    for note in retained_outline_notes(doc, f, st).into_iter().chain(loose_letters_note(doc, f, st)) {
+    for note in retained_outline_notes(doc, f, st) {
         append_warning(&mut warning, note);
     }
     warning
