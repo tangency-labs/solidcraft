@@ -98,7 +98,8 @@ use crate::sweep::skin_ends::{
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::skin_through_stack::{
-    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, Stack, WALLS_CROSS,
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, MappedSkin, Stack,
+    WALLS_CROSS,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -814,9 +815,6 @@ impl SectionPlanes {
         Ok(behind)
     }
 }
-
-/// A layer's skin and where each section's knots went in it.
-type MappedSkin = (BSplineSurface, Option<Vec<Option<KnotMap>>>);
 
 /// What [`through_stack`] finds of the skins it is given.
 enum ThroughStack {

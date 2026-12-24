@@ -665,6 +665,9 @@ fn eased(a: f64, b: f64) -> f64 {
     }
 }
 
+/// A layer's skin and where each section's knots went in it.
+pub(crate) type MappedSkin = (BSplineSurface, Option<Vec<Option<KnotMap>>>);
+
 /// Sections made compatible for [`skinned_surfaces_through_stack`]: one wall of the loft.
 struct Layer {
     /// The parameter of each section, and the gaps between them.
@@ -706,7 +709,7 @@ pub(crate) fn skinned_surfaces_through_stack(
     stack: &Stack<'_>,
     ease: f64,
     want_maps: bool,
-) -> Result<Vec<(BSplineSurface, Option<Vec<Option<KnotMap>>>)>> {
+) -> Result<Vec<MappedSkin>> {
     let layers = layers
         .iter()
         .map(|sections| layer_of(sections, stack, want_maps))
@@ -858,7 +861,7 @@ fn skin_of(
     longer: &[f64],
     stack: &Stack<'_>,
     ease: f64,
-) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+) -> Result<MappedSkin> {
     let Layer {
         ts,
         gaps,
@@ -944,6 +947,7 @@ fn skin_of(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kernel::KernelOptions;
 
     /// The closed square of half side `half` about `(x, 0)` at height `z`.
     fn square(x: f64, half: f64, z: f64) -> BSplineCurve {
@@ -966,7 +970,7 @@ mod tests {
     /// side 4 whose middle lies at `x` on the middle plane: past 6 the bore runs out through the
     /// block's side there, though each wall alone is a wall of a solid.
     fn cross(x: f64) -> [bool; 3] {
-        let k = Kernel::new();
+        let k = Kernel::new(&KernelOptions::default());
         let stack = Stack {
             origin: Point3::new(0.0, 0.0, 0.0),
             unit: Vec3::new(0.0, 0.0, 1.0),
