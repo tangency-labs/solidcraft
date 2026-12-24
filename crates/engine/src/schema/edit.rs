@@ -1915,6 +1915,11 @@ pub struct TimelineRedefineParams {
     /// Default: none.
     #[serde(default)]
     pub params: Option<CommandParams>,
+    /// Read every axis, direction, origin and translation in `params` in the world, also one
+    /// with the same numbers as the saved one. Default: false, which keeps a value sent back as
+    /// `timeline.inspect` prints it (in the component's coordinates) as saved.
+    #[serde(default)]
+    pub world: Option<bool>,
 }
 
 /// What `timeline.redefine` returns.
@@ -1928,7 +1933,9 @@ pub struct TimelineRedefined {
     pub restored: usize,
     /// Whether the feature is after the history marker, so the edit is not built yet.
     pub rolled_back: bool,
-    /// What the feature's command noticed building it. Absent when there is nothing.
+    /// What the feature's command noticed building it. Also, where a value in `params` reads
+    /// differently in the world and in the component's coordinates: that it was kept as saved, or
+    /// that it was within 1e-9 of the saved one and read in the world. Absent when there is nothing.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
     /// With `rolled_back`: that the feature is not built, and what to do about it. Also that a
@@ -2098,7 +2105,7 @@ mod tests {
         );
         assert_keys(input_schema_for::<TimelineReorderParams>(), &["active", "after", "allow_errors", "before", "feature", "position"]);
         assert_keys(input_schema_for::<TimelineReorderManyParams>(), &["active", "after", "allow_errors", "before", "features", "position"]);
-        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params"]);
+        assert_keys(input_schema_for::<TimelineRedefineParams>(), &["command", "feature", "params", "world"]);
         assert_keys(input_schema_for::<SelectModeParams>(), &["mode"]);
     }
 

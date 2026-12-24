@@ -2,19 +2,24 @@
 //! curves drawn above it and projected down onto it (`sweep::project_curves`), its regions'
 //! areas and the points inside them, the regions kept and discarded, and the refusals; and
 //! bodies cut along curves dropped square onto their faces (`trim_by_dropped_curves`), keeping
-//! the regions points pick.
+//! the regions points pick; and edges of sheets and solids cut at parameters and points
+//! (`split_edges`), where a cut falls (`edge_cut_lands`), and the refusals.
 // The tests index and unwrap as tests do.
 #![allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::f64::consts::PI;
 
 use solidcore::math::det;
+use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::history::{Change, FaceOrigin};
 use solidcore_ops::sweep::{extrude, planar_faces, project_curves, Curve, DraftCorner};
 use solidcore_ops::trim::split_sheet;
 use solidcore_ops::trim::{
-    remove_faces, split_face_by_curves, trim_by_dropped_curves, trim_sheet, Region, MAX_PICKS,
+    edge_cut_lands, remove_faces, split_edges, split_edges_at, split_face_by_curves,
+    trim_by_dropped_curves, trim_sheet, CutAt, CutMade, EdgeCut, Lands, Region, MAX_PICKS,
 };
-use solidcore_ops::{Body, Error, Order};
+use solidcore_ops::{make_box, make_cylinder, Body, CheckLevel, Error, Order};
+use solidcore_record::brep::Brep as Record;
 
 const DOWN: [f64; 3] = [0.0, 0.0, -1.0];
 const TOL: f64 = 1e-6;
@@ -320,7 +325,7 @@ fn a_complete_sheet_splits_a_sheet_into_every_region() {
 /// faces with an open rim.
 #[test]
 fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
-    let closed = solidcore_ops::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let closed = make_box([0.0; 3], [10.0; 3]).unwrap();
     let plane = planar_faces(&polygon(&[
         [-5.0, -5.0, 4.0],
         [15.0, -5.0, 4.0],
@@ -342,13 +347,93 @@ fn a_complete_sheet_splits_a_closed_sheet_into_open_regions() {
     assert_eq!(closed.counts().unwrap()[0], 6, "the target stays as it was");
 }
 
+/// A closed sheet that holds nothing (the box [0, 10]^3 with its inside void) is trimmed as an
+/// open one: by the plane z = 4 it keeps its bottom and the four walls' lower 40 each, 260, or
+/// its top and the walls' upper 60 each, 340, five faces with an open rim. It cuts as a sheet
+/// too: the plane, 20 x 20, keeps the 100 inside the box or the 300 outside. The same box as a
+/// solid stays refused, as the body and as the cutter.
+#[test]
+fn a_closed_sheet_with_nothing_inside_trims_and_is_trimmed() {
+    let solid = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let (mut record, _) = solid.to_record().unwrap();
+    assert_eq!(record.regions.len(), 2);
+    record.regions[1].void = true;
+    let (closed, _) = Body::from_record(&record, true).unwrap();
+    let plane = planar_faces(&polygon(&[
+        [-5.0, -5.0, 4.0],
+        [15.0, -5.0, 4.0],
+        [15.0, 15.0, 4.0],
+        [-5.0, 15.0, 4.0],
+    ]))
+    .unwrap();
+    for (at, want) in [([5.0, 5.0, 0.0], 260.0), ([5.0, 5.0, 10.0], 340.0)] {
+        let kept = trim_sheet(&closed, &plane, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 5, "a box's open half");
+        assert!(!kept.is_manifold_solid().unwrap(), "open again");
+    }
+    for (at, want) in [([5.0, 5.0, 4.0], 100.0), ([-4.0, -4.0, 4.0], 300.0)] {
+        let kept = trim_sheet(&plane, &closed, &[at]).unwrap();
+        assert!(rel(area(&kept), want) < 1e-9, "{} vs {want}", area(&kept));
+        assert_eq!(kept.counts().unwrap()[0], 1);
+    }
+    for (a, b) in [(&solid, &plane), (&plane, &solid)] {
+        assert_eq!(
+            trim_sheet(a, b, &[[5.0, 5.0, 4.5]]).err(),
+            Some(Error::Argument)
+        );
+    }
+}
+
+/// A body of an open and a closed sheet is one to trim and to cut with. Two boxes that hold
+/// nothing, [0, 10]^3 and the same 20 along x, are one body of 1200; a square across the first
+/// alone at z = 4 takes its lower 260 away and leaves 340 beside the other's 600. That body is
+/// trimmed again on either piece, and cuts a wide sheet with both. With material in the closed
+/// box it is refused, as the body and as the cutter.
+#[test]
+fn an_open_and_a_closed_sheet_in_one_body_trim_and_are_trimmed() {
+    let boxes = [0.0, 20.0].map(|x| make_box([x, 0.0, 0.0], [10.0; 3]).unwrap());
+    let both = solidcore_ops::stitch::gather(&[&boxes[0], &boxes[1]]).unwrap();
+    let void = |b: &Body, void: bool| {
+        let (mut record, _) = b.to_record().unwrap();
+        assert!(record.regions.len() > 1);
+        for region in record.regions.iter_mut().skip(1) {
+            region.void = void;
+        }
+        Body::from_record(&record, true).unwrap().0
+    };
+    let across = |x0: f64, x1: f64, z: f64| {
+        let at = [[x0, -5.0, z], [x1, -5.0, z], [x1, 15.0, z], [x0, 15.0, z]];
+        planar_faces(&polygon(&at)).unwrap()
+    };
+    let (top, other) = ([5.0, 5.0, 10.0], [25.0, 5.0, 10.0]);
+    let mixed = trim_sheet(&void(&both, true), &across(-5.0, 15.0, 4.0), &[top, other]).unwrap();
+    assert!(rel(area(&mixed), 940.0) < 1e-9, "{}", area(&mixed));
+    assert_eq!(mixed.counts().unwrap()[0], 11);
+    for (cutter, want) in [
+        (across(-5.0, 15.0, 6.0), 100.0 + 160.0 + 600.0),
+        (across(15.0, 35.0, 6.0), 340.0 + 100.0 + 160.0),
+        (across(-5.0, 35.0, 6.0), 2.0 * (100.0 + 160.0)),
+    ] {
+        let again = trim_sheet(&mixed, &cutter, &[top, other]).unwrap();
+        assert!(rel(area(&again), want) < 1e-9, "{} vs {want}", area(&again));
+    }
+    let wide = across(-5.0, 35.0, 6.0);
+    let inside = trim_sheet(&wide, &mixed, &[[5.0, 5.0, 6.0], [25.0, 5.0, 6.0]]).unwrap();
+    assert!(rel(area(&inside), 200.0) < 1e-9, "{}", area(&inside));
+    let filled = void(&mixed, false);
+    for (a, b) in [(&filled, &wide), (&wide, &filled)] {
+        assert_eq!(trim_sheet(a, b, &[top]).err(), Some(Error::Argument));
+    }
+}
+
 /// A split refuses what a whole-sheet trim refuses: a cutter that separates nothing, a solid
 /// cutter and the same sheet twice. A closed target the cutter misses separates nothing.
 #[test]
 fn whole_sheet_split_refuses_non_cuts_and_solid_cutters() {
     let target = planar_faces(&square(0.0, 10.0, 0.0)).unwrap();
     let far = planar_faces(&square(0.0, 10.0, 20.0)).unwrap();
-    let solid = solidcore_ops::make_box([0.0; 3], [1.0; 3]).unwrap();
+    let solid = make_box([0.0; 3], [1.0; 3]).unwrap();
     for (a, b) in [(&target, &far), (&solid, &far)] {
         assert_eq!(split_sheet(a, b).err(), Some(Error::CurveDoesNotCut));
     }
@@ -384,7 +469,7 @@ fn whole_sheet_trim_refuses_non_cuts_and_ambiguous_or_hostile_picks() {
         trim_sheet(&target, &far, &[[2.0, 1.0, 0.0]]).err(),
         Some(Error::CurveDoesNotCut)
     );
-    let solid = solidcore_ops::make_box([0.0; 3], [1.0; 3]).unwrap();
+    let solid = make_box([0.0; 3], [1.0; 3]).unwrap();
     for (a, b) in [(&target, &solid), (&solid, &cutter), (&target, &target)] {
         assert_eq!(
             trim_sheet(a, b, &[[2.0, 1.0, 0.0]]).err(),
@@ -660,7 +745,7 @@ fn a_dropped_curve_past_a_faces_boundary_is_cut_at_the_boundary() {
 #[test]
 fn a_slot_across_a_closed_faces_seam_cuts_like_one_clear_of_it() {
     let (r, a, d) = (10.0_f64, 3.0_f64, 20.0_f64);
-    let can = solidcore_ops::make_cylinder([0.0; 3], r, 40.0).unwrap();
+    let can = make_cylinder([0.0; 3], r, 40.0).unwrap();
     assert_eq!(can.counts().unwrap()[0], 3, "a wall and two ends");
     let inside = slot_area_on_cylinder(r, a, d);
     // the slot of [`slot`] turned about Z to face the wall along the unit n
@@ -810,4 +895,299 @@ fn a_cut_that_splits_a_shared_edge_leaves_its_faces_joined() {
         assert_eq!(kept.counts().unwrap()[0], 3, "{p:?}");
         assert!(rel(area(&kept), 200.0) < 1e-9, "{p:?}: {}", area(&kept));
     }
+}
+
+/// The wall of a cylinder of radius 10 about z from z = 0 to 40 (its caps taken out): an open
+/// sheet of one face, with its seam and a closed circle at each end. Its record order, its
+/// record, and the record indices of its circle at z = 0 and of its seam.
+fn open_cylinder() -> (Body, Order, Record, usize, usize) {
+    let solid = make_cylinder([0.0; 3], 10.0, 40.0).unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let caps: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| solid.face_plane_normal(&order, f).unwrap().is_some())
+        .collect();
+    let wall = remove_faces(&solid, &order, &caps).unwrap();
+    let (r, o) = wall.to_record().unwrap();
+    assert_eq!(r.faces.len(), 1, "one face");
+    let seam = (0..r.edges.len())
+        .find(|&e| r.edges[e].uses.len() == 2)
+        .unwrap();
+    let circle = (0..r.edges.len())
+        .find(|&e| {
+            let [s, z] = r.edges[e].vertices;
+            r.edges[e].uses.len() == 1 && s == z && r.vertices[s as usize].point[2].abs() < 1e-9
+        })
+        .unwrap();
+    (wall, o, r, circle, seam)
+}
+
+/// Record edge `e`'s parameter at fraction `f` of its interval.
+fn param(r: &Record, e: usize, f: f64) -> f64 {
+    let [lo, hi] = r.edges[e].interval;
+    lo + f * (hi - lo)
+}
+
+/// Record edge `e`'s point at its parameter `t`.
+fn edge_point(r: &Record, e: usize, t: f64) -> [f64; 3] {
+    let p = ExactCurve::new(r.edges[e].parameters())
+        .unwrap()
+        .point(t)
+        .unwrap();
+    [p.x, p.y, p.z]
+}
+
+#[allow(clippy::disallowed_methods)] // the test's distance, not ops computing geometry
+fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// A box of sides 8, 16 and 32 (powers of two, so a straight edge's point at the middle of its
+/// interval and that parameter map to each other exactly), and its record.
+fn power_of_two_box() -> (Body, Order, Record) {
+    let b = make_box([0.0; 3], [8.0, 16.0, 32.0]).unwrap();
+    let (r, o) = b.to_record().unwrap();
+    (b, o, r)
+}
+
+/// A sheet's edges cut at their own parameters: an open cylinder's circle at z = 0 four times,
+/// out of order, one parameter repeated and two in one piece, and its seam once. Each new
+/// vertex is its curve's point at its parameter, the repeat falls on the first cut's vertex,
+/// each cut edge's pieces run in increasing parameter between its cuts, both uses of the seam
+/// are cut, every face is kept and each piece comes from its edge. The result is a valid sheet
+/// (no solid contract), and a second run gives the same record.
+#[test]
+fn a_sheets_edges_are_cut_at_their_parameters() {
+    let (b, o, r, circle, seam) = open_cylinder();
+    let t = [0.6, 0.2, 0.6, 0.3].map(|f| param(&r, circle, f));
+    let mid = param(&r, seam, 0.5);
+    let on = |edge, t| EdgeCut {
+        edge,
+        at: CutAt::Parameter(t),
+    };
+    let cuts = [
+        on(circle, t[0]),
+        on(circle, t[1]),
+        on(seam, mid),
+        on(circle, t[2]),
+        on(circle, t[3]),
+    ];
+    let first = split_edges(&b, &o, &cuts).unwrap();
+    let (cut, history) = first.split.as_ref().unwrap();
+    let (cr, _) = cut.to_record().unwrap();
+    let new = |i: usize| match first.cuts[i] {
+        CutMade::Vertex(v) => v,
+        m => panic!("cut {i}: {m:?}"),
+    };
+    // the curve's point at the parameter, to the rounding of two evaluations of one curve at
+    // radius 10 (hundreds of ulps of 10, far below the edge's tolerance)
+    for (i, e, t) in [
+        (0, circle, t[0]),
+        (1, circle, t[1]),
+        (2, seam, mid),
+        (4, circle, t[3]),
+    ] {
+        let p = cr.vertices[new(i)].point;
+        assert!(dist(p, edge_point(&r, e, t)) < 1e-12, "cut {i}: {p:?}");
+    }
+    assert_eq!(first.cuts[3], CutMade::OnVertex(new(0)), "the repeat");
+    let mut cut_edges = vec![circle, seam];
+    cut_edges.sort_unstable();
+    assert_eq!(
+        first.pieces.iter().map(|(e, _)| *e).collect::<Vec<_>>(),
+        cut_edges
+    );
+    for (e, pieces) in &first.pieces {
+        let [lo, hi] = r.edges[*e].interval;
+        let bounds = if *e == circle {
+            vec![lo, t[1], t[3], t[0], hi]
+        } else {
+            vec![lo, mid, hi]
+        };
+        assert_eq!(pieces.len(), bounds.len() - 1, "{e}: {pieces:?}");
+        for (p, w) in pieces.iter().zip(bounds.windows(2)) {
+            assert_eq!(p.interval, [w[0], w[1]], "{e}: {pieces:?}");
+            assert_eq!(history.edges[p.edge], vec![*e], "{e}: {pieces:?}");
+            if *e == seam {
+                assert_eq!(cr.edges[p.edge].uses.len(), 2, "both uses of the seam cut");
+            }
+        }
+    }
+    assert_eq!(history.faces.len(), 1);
+    assert_eq!(history.faces[0].change, Change::Kept);
+    assert_eq!(history.faces[0].origins, vec![FaceOrigin::Face(0)]);
+    assert_eq!(history.edges.len(), r.edges.len() + 4);
+    assert!(history.edges.iter().all(|h| h.len() == 1), "{history:?}");
+    assert!(!cut.is_manifold_solid().unwrap());
+    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+    let again = split_edges(&b, &o, &cuts).unwrap();
+    assert_eq!(again.cuts, first.cuts);
+    assert_eq!(again.pieces, first.pieces);
+    assert_eq!(again.split.unwrap().0.to_record().unwrap().0, cr);
+}
+
+/// Every edge of a solid cut at its middle parameter is the cut [`split_edges_at`] makes at that
+/// parameter's point, whichever way the record's parameter runs along each line (with its
+/// vector, or negated against it): the same record and history, a proved solid, every face
+/// kept, both pieces from the edge.
+#[test]
+fn a_solids_edges_cut_at_a_parameter_are_the_cuts_at_their_points() {
+    let (b, o, r) = power_of_two_box();
+    for e in 0..r.edges.len() {
+        let t = param(&r, e, 0.5);
+        let at = [EdgeCut {
+            edge: e,
+            at: CutAt::Parameter(t),
+        }];
+        let by_t = split_edges(&b, &o, &at).unwrap();
+        let (cut, history) = by_t.split.unwrap();
+        cut.check_solid().unwrap();
+        assert!(
+            history
+                .faces
+                .iter()
+                .all(|f| f.change == Change::Kept && f.origins.len() == 1),
+            "edge {e}: {history:?}"
+        );
+        assert_eq!(by_t.pieces.len(), 1, "edge {e}");
+        let (cut_edge, pieces) = &by_t.pieces[0];
+        assert_eq!((*cut_edge, pieces.len()), (e, 2), "edge {e}");
+        assert!(
+            pieces.iter().all(|p| history.edges[p.edge] == vec![e]),
+            "edge {e}"
+        );
+        let Ok(Some((by_point, point_history))) =
+            split_edges_at(&b, &o, &[(e, edge_point(&r, e, t))])
+        else {
+            panic!("edge {e}: the point cut");
+        };
+        assert_eq!(
+            cut.to_record().unwrap().0,
+            by_point.to_record().unwrap().0,
+            "edge {e}"
+        );
+        assert_eq!(history, point_history, "edge {e}");
+    }
+}
+
+/// Where a lone cut falls is where `split_edges` puts it, asked without cutting: over
+/// parameters inside the edge and at multiples of its end vertex's tolerance from both ends,
+/// the query and the cut agree, half that tolerance from an end falls on that end, and every
+/// cut made gives a valid solid (no piece shorter than its edge's tolerance). A second cut half
+/// the tolerance from the end, on the piece a first cut left, falls on that end too. (The
+/// split's own near-end test, which the ends' points within the edge's tolerance never reach
+/// on this box, is `split_lands`' test in the kernel.)
+#[test]
+fn a_cut_falls_where_the_query_says() {
+    let (b, o, r) = power_of_two_box();
+    let e = 0;
+    let [lo, hi] = r.edges[e].interval;
+    let [s, z] = r.edges[e].vertices.map(|v| v as usize);
+    // the edge is straight: parameter per unit of length
+    let per = (hi - lo) / dist(r.vertices[s].point, r.vertices[z].point);
+    let tol = r.vertices[z].tolerance;
+    let mid = param(&r, e, 0.5);
+    let on = |t| EdgeCut {
+        edge: e,
+        at: CutAt::Parameter(t),
+    };
+    let mut ts = vec![(mid, None), (param(&r, e, 0.25), None)];
+    for k in [1e-6, 0.25, 0.5, 0.99, 1.01, 2.0, 4.0] {
+        // half the end vertex's tolerance from an end, along the edge: on that end
+        let (start, end) = if k == 0.5 {
+            (Some(Lands::AtStart(s)), Some(Lands::AtEnd(z)))
+        } else {
+            (None, None)
+        };
+        ts.extend([(lo + k * tol * per, start), (hi - k * tol * per, end)]);
+    }
+    for (t, want) in ts {
+        let lands = edge_cut_lands(&b, &o, e, t).unwrap();
+        if let Some(want) = want {
+            assert_eq!(lands, want, "{t}");
+        }
+        let one = split_edges(&b, &o, &[on(t)]).unwrap();
+        match lands {
+            Lands::Inside => {
+                assert!(one.split.is_some(), "{t}");
+                assert!(matches!(one.cuts[..], [CutMade::Vertex(_)]), "{t}");
+            }
+            Lands::AtStart(v) | Lands::AtEnd(v) => {
+                assert!(one.split.is_none(), "{t}");
+                assert_eq!(one.cuts, vec![CutMade::OnVertex(v)], "{t}");
+            }
+        }
+    }
+    assert_eq!(b.to_record().unwrap().0, r, "the queries edit nothing");
+    let two = split_edges(&b, &o, &[on(mid), on(hi - 0.5 * tol * per)]).unwrap();
+    assert!(matches!(two.cuts[0], CutMade::Vertex(_)), "{:?}", two.cuts);
+    let CutMade::OnVertex(v) = two.cuts[1] else {
+        panic!("{:?}", two.cuts);
+    };
+    let (cut, _) = two.split.unwrap();
+    assert_eq!(
+        cut.to_record().unwrap().0.vertices[v].point,
+        r.vertices[z].point
+    );
+}
+
+/// Point cuts that cut nothing: one within its tolerance of the edge's start falls on the
+/// start (passed over by [`split_edges_at`], as it always has been), one off the edge is
+/// missed.
+#[test]
+fn point_cuts_at_an_end_or_off_the_edge_cut_nothing() {
+    let (b, o, r) = power_of_two_box();
+    let e = 0;
+    let [s, z] = r.edges[e].vertices.map(|v| v as usize);
+    let (a, c) = (r.vertices[s].point, r.vertices[z].point);
+    let tol = r.edges[e].tolerance.max(r.tolerance);
+    let length = dist(a, c);
+    let near: [f64; 3] = std::array::from_fn(|i| a[i] + 0.5 * tol * (c[i] - a[i]) / length);
+    // at least sqrt(3) from every point of the box
+    let off = [-1.0, -1.0, -1.0];
+    let point = |p| EdgeCut {
+        edge: e,
+        at: CutAt::Point(p),
+    };
+    let none = split_edges(&b, &o, &[point(near), point(off)]).unwrap();
+    assert!(none.split.is_none());
+    assert_eq!(none.cuts, vec![CutMade::OnVertex(s), CutMade::Missed]);
+    assert!(none.pieces.is_empty());
+    assert!(matches!(
+        split_edges_at(&b, &o, &[(e, near), (e, off)]),
+        Ok(None)
+    ));
+}
+
+/// Bad cuts are refused before anything is cut, and the operand stands.
+#[test]
+fn bad_edge_cuts_are_refused() {
+    let (b, o, r) = power_of_two_box();
+    let [lo, hi] = r.edges[0].interval;
+    let mid = param(&r, 0, 0.5);
+    let on = |edge, at| EdgeCut { edge, at };
+    let refused = |cuts: &[EdgeCut]| matches!(split_edges(&b, &o, cuts), Err(Error::Argument));
+    assert!(refused(&[]), "no cut");
+    assert!(
+        refused(&vec![on(0, CutAt::Parameter(mid)); 4097]),
+        "too many"
+    );
+    assert!(
+        refused(&[on(r.edges.len(), CutAt::Parameter(mid))]),
+        "no such edge"
+    );
+    assert!(refused(&[on(0, CutAt::Parameter(f64::NAN))]), "NaN");
+    assert!(refused(&[on(0, CutAt::Point([0.0, f64::NAN, 0.0]))]), "NaN");
+    assert!(refused(&[on(0, CutAt::Parameter(lo))]), "at an end");
+    assert!(
+        refused(&[on(0, CutAt::Parameter(hi + (hi - lo)))]),
+        "outside"
+    );
+    for t in [f64::NAN, lo, hi] {
+        assert_eq!(edge_cut_lands(&b, &o, 0, t), Err(Error::Argument), "{t}");
+    }
+    assert_eq!(
+        edge_cut_lands(&b, &o, r.edges.len(), mid),
+        Err(Error::Argument)
+    );
+    assert_eq!(b.to_record().unwrap().0, r, "the operand stands");
 }

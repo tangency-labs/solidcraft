@@ -3,6 +3,7 @@ use super::*;
 use solidcraft_feature_forms::{
     hierarchy::{AlignedLoop, Hierarchy},
     symmetry::Symmetry,
+    topology_tools::BridgeOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,11 +64,13 @@ impl Form {
         let hierarchy = candidate.hierarchy.take().ok_or_else(|| error("missing qualified quad cap hierarchy"))?;
         self.adopt_hierarchy(hierarchy, true)
     }
-    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize]) -> Result<()> {
+    /// Bridge the two openings picked by `edges` or `vertices`. The opening whose first point has the
+    /// lower number is the first of `options`' pairing. With symmetry on the copies of the two
+    /// openings are bridged too, or the bridge is one that is its own copy.
+    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize], options: BridgeOptions) -> Result<()> {
         if self.hierarchy.as_ref().is_some_and(Hierarchy::has_quad_cap_history) {
             return Err(error("Bridge would replace the reserved or retired quad cap face slots"));
         }
-        let local = self.hierarchy.is_some();
         let (cage, remap) = if let Some(h) = &self.hierarchy {
             h.materialize().map_err(error)?
         } else {
@@ -108,10 +111,11 @@ impl Form {
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
         let bridged = match &self.symmetry {
             // The partners in the cage the bridge is built on, which is not the refined Form's own.
-            Some(symmetry) => cage.bridge_symmetric([a, b], local, &symmetry.rederive(&cage).map_err(error)?),
-            None => cage.bridge_transition([a, b], local),
+            Some(symmetry) => cage.bridge_symmetric([a, b], options, &symmetry.rederive(&cage).map_err(error)?),
+            None => cage.bridge_with([a, b], options),
         };
-        // The bridge only adds faces between kept points, so the materialized numbers stay.
+        // The bridge only adds faces between kept points and puts its rings, and with symmetry
+        // those of its copies, after them, so the materialized numbers stay.
         self.adopt_base(bridged.map_err(error)?, Some(&remap))
     }
 }

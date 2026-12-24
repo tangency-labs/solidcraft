@@ -438,6 +438,42 @@ pub(crate) fn locate_projected_edge_from(b: &ModelBody, saved_body: &str, name: 
     })
 }
 
+/// As [`locate_projected_edge`], for the edge of a fillet or chamfer: also by the name its wall had
+/// before it became part of another face (see [`recover_edge_of_merged_face`]).
+pub(crate) fn locate_rounded_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    locate_projected_edge(b, name, near).or_else(|miss| recover_edge_of_merged_face(b, name, near).ok_or(miss))
+}
+
+/// A saved edge whose wall has since become part of another face (#37119). A round wall built up
+/// by several joined extrudes is one face: 0.18.2 could name it after a later extrude
+/// (`F4:side:a1`), where builds now name it after the first and keep the later names as aliases.
+/// [`locate_edge`] doesn't read aliases, as the face is more than the one named. The edge is found
+/// only when all of these hold: no face answers exactly to the lost name; exactly one edge lies
+/// between a face holding that name as an alias and a face answering exactly to the other name;
+/// and the saved point lies on that edge, clear of its ends. Where the lost name lists the faces
+/// around it, they must still bound the merged face. Two such edges, and the name stays lost.
+fn recover_edge_of_merged_face(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+    if b.body.is_mesh() || !near.is_finite() {
+        return None;
+    }
+    let parts = split_top_level_bars(strip_edge_number(name));
+    let [x, y] = parts.as_slice() else { return None };
+    let faces = naming::names(b);
+    let answers = |f: usize, n: &str| crate::history_names::matches(&faces, f, n).is_some_and(exactly);
+    let gone = |n: &str| (0..faces.faces.len()).all(|f| !answers(f, n));
+    // Which of the two names is the lost one, and which face still answers to the other.
+    let (lost, kept) = match (gone(x), gone(y)) {
+        (true, false) => (*x, *y),
+        (false, true) => (*y, *x),
+        _ => return None,
+    };
+    let fits = |merged: u32, other: u32| crate::history_names::merged_from(&faces, merged as usize, lost) && answers(other as usize, kept);
+    let topology = b.body.topology();
+    let mut between = (0..topology.edge_count()).filter(|&e| topology.edge_face_pair(e).is_some_and(|[p, q]| fits(p, q) || fits(q, p)));
+    let edge = between.next().filter(|_| between.next().is_none())?;
+    (exact_edge_through(b, near) == Some(edge)).then_some(EdgeHit { edge, point: near, verified: false, on_point: true })
+}
+
 /// The number of face `name` names on body `b` by position (`<body>:face:<k>`): a body past the
 /// naming depth limit names its faces so (see `naming::names`). `None` for any other name.
 fn positional_face(b: &ModelBody, name: &str) -> Option<usize> {
@@ -1211,6 +1247,54 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
 /// faces around it now evaluate whole at the saved point.
 pub(crate) fn locate_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit, String> {
     locate_vertex(b, name, near).or_else(|miss| recover_numbered_projected_vertex(b, name, near).ok_or(miss))
+}
+
+/// A saved vertex where two pieces of one face met a second face
+/// (`F4:end|F4:side:l1#[F4:side:l2]|F4:side:l1#[F4:side:l4]`), when the feature that made the
+/// faces now builds each whole ([`built_whole_by_its_maker`]; #16806: a loft split its wall at a
+/// circle's quarter point, and makes one smooth wall now). That vertex is gone: its point lies
+/// inside the edge between the two whole faces. The name of that edge, when exactly one edge
+/// between them has the saved point `at` on its exact curve, clear of the edge's ends. No vertex
+/// is taken for the one that is gone, so the caller keeps the saved point itself.
+pub(crate) fn vertex_inside_whole_edge(b: &ModelBody, name: &str, at: Vec3) -> Option<String> {
+    if b.body.is_mesh() || !at.is_finite() || b.body.face_count() > MAX_PROJECTION_RECOVERY_FACES || legacy_name(name).is_some() {
+        return None;
+    }
+    let (wanted, numbered) = parse_vertex_wanted(name);
+    let [p, q, r] = wanted.as_slice() else { return None };
+    if numbered {
+        return None;
+    }
+    // Two different pieces of one face, and one other face.
+    let (piece, other_piece, other) = match [p, q, r].map(|part| strip_piece(part)) {
+        [a, b, c] if a == b && a != c => (p, q, r),
+        [a, b, c] if a == c && a != b => (p, r, q),
+        [a, b, c] if b == c && a != b => (q, r, p),
+        _ => return None,
+    };
+    let (split, second) = (strip_piece(piece), strip_piece(other));
+    if piece == other_piece || piece == split || other_piece == split {
+        return None;
+    }
+    let names = naming::names(b);
+    let whole = |stem: &str| -> Option<u32> {
+        let &[face] = faces_with_stem(b, stem).as_slice() else { return None };
+        (names.faces.get(face)?.as_str() == stem && built_whole_by_its_maker(b, stem)).then(|| u32::try_from(face).ok()).flatten()
+    };
+    let (split_face, second_face) = (whole(split)?, whole(second)?);
+    let tolerance = saved_point_tolerance(b);
+    let topology = b.body.topology();
+    let mut found = None;
+    for edge in 0..topology.edge_count() {
+        let between = topology.edge_face_pair(edge).is_some_and(|pair| pair == [split_face, second_face] || pair == [second_face, split_face]);
+        // An edge that cannot be measured may hold the point too: then no edge is the only one.
+        if between && solidcraft_kernel::edge_distance(&b.body, edge, at).ok().flatten()? <= tolerance && found.replace(edge).is_some() {
+            return None;
+        }
+    }
+    let edge = found?;
+    let inside = topology.edge_vertices(edge)?.iter().all(|v| b.body.vertex_point(*v as usize).is_some_and(|end| end.dist(at) > tolerance));
+    inside.then(|| format!("{split}|{second}"))
 }
 
 fn recover_numbered_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> Option<VertexHit> {
@@ -2087,20 +2171,23 @@ impl FaceHit {
     /// an exact interior point of the trimmed face. `None` for a mesh
     /// body or when the exact query refuses.
     pub fn exact_pick(&self, st: &ModelState, p: Vec3) -> Option<Vec3> {
-        use solidcraft_kernel::{Members, point_closest};
-        let b = st.bodies.get(self.body)?;
-        let topology = b.body.topology();
-        let tolerance = on_tolerance(b);
-        let nearest = point_closest(p, &b.body, Members::Faces(&[self.face])).ok()??;
-        if nearest.distance <= tolerance {
-            return Some(p);
-        }
-        let edges: Vec<usize> = (0..topology.edge_count())
-            .filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == self.face)))
-            .collect();
-        let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
-        if clear { Some(nearest.to) } else { b.body.point_inside_face(self.face).ok() }
+        exact_pick_on(st.bodies.get(self.body)?, self.face, p)
     }
+}
+
+/// [`FaceHit::exact_pick`] for face `face` of body `b`.
+pub(crate) fn exact_pick_on(b: &ModelBody, face: usize, p: Vec3) -> Option<Vec3> {
+    use solidcraft_kernel::{Members, point_closest};
+    let topology = b.body.topology();
+    let tolerance = on_tolerance(b);
+    let nearest = point_closest(p, &b.body, Members::Faces(&[face])).ok()??;
+    if nearest.distance <= tolerance {
+        return Some(p);
+    }
+    let edges: Vec<usize> =
+        (0..topology.edge_count()).filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == face))).collect();
+    let clear = edges.is_empty() || point_closest(nearest.to, &b.body, Members::Edges(&edges)).ok()??.distance > tolerance;
+    if clear { Some(nearest.to) } else { b.body.point_inside_face(face).ok() }
 }
 
 /// How near an exact face or edge of body `b` a pick lies for it to be on it: the body's own tolerance
