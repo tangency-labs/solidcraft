@@ -486,6 +486,12 @@ impl SurfaceEval {
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given
     /// (not unwrapped to it).
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        if let SurfaceEval::Eval(e @ EvalSurface::Nurbs(n), dom) = self {
+            // The spline's kept grid is over its own domain ([`uv::project`]).
+            if *dom == uv::domain(e) {
+                return uv::project_with(e, dom, n.starts(), p, near, accept);
+            }
+        }
         self.project_with(&uv::Starts::default(), p, near, accept)
     }
 
