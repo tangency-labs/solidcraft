@@ -24,8 +24,7 @@
 //! surface's whole box, which an operation that continues or edits a whole surface needs
 //! ([`Surface::is_whole_box`]). It is never an inside-out surface: its normal points out from the
 //! axis, as an extruded arc's does, and a face the B-spline turned the other way is turned over
-//! instead (an inside-out cylinder continued round its axis was not proved on its own form, and
-//! was recorded as a spline). A wall whose arcs are
+//! instead. A wall whose arcs are
 //! eccentric, turned or tilted against each other, any wall across more than two sections or
 //! curved across them, and one whose replacement fails stay the B-spline they were.
 

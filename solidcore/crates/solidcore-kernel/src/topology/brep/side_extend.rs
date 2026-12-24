@@ -22,6 +22,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3};
 use crate::query::api_queries::edge_closest_point;
 use crate::surface::extend::{Continuity, Extended};
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1::{edges as brep_edges, faces as brep_faces};
@@ -286,9 +287,11 @@ impl Wall {
         let made = was
             .surf
             .extended_by_distance_at(k, &was.dom, at, side, how, distance)?;
-        let Some(ext) = made else {
+        let Some(mut ext) = made else {
             return Ok(None);
         };
+        // on the same parameters, so the sides and lengths read on it hold
+        ext.surface = AnalyticSupport::framed_at_its_start(k, ext.surface)?;
         let new_dom = ext.surface.natural_uv_domain_with_nurb(k)?;
         Ok(Some(Self {
             was,

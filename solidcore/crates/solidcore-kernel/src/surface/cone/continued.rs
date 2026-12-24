@@ -124,6 +124,7 @@ mod tests {
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::geom::vector2d::Point2;
     use crate::geom::vector3d::Vec3;
+    use crate::surface::surface::SurfaceKind;
 
     fn k() -> Kernel {
         Kernel::default()
@@ -222,6 +223,53 @@ mod tests {
         let b = step_box(&d);
         // r at the side's middle (height 2) is 5/3
         assert!((b.min().x - (10.0 - (0.5 * 3.0 / 5.0f64).to_degrees())).abs() < 1e-12);
+    }
+
+    /// A quarter of a cylinder of radius 2, and of a cone of radius 1 to 2, continued back past
+    /// its start by 1, starts between the quarters of its frame, where its form does not prove its
+    /// label. Turned to its start (1 / 2 radian back at the cylinder's radius 2, 1 / 1.5 at the
+    /// cone's middle radius 1.5) the label is proved, on the same form.
+    #[test]
+    fn continued_past_its_start_its_label_is_proved_on_a_frame_turned_there() {
+        let k = k();
+        for (bot, back, cylinder) in [(2.0, 0.5, true), (1.0, 1.0 / 1.5, false)] {
+            let (mut c, dom) = cone(bot, 2.0, 3.0, [0.0, 90.0], [0.0, 3.0], false);
+            c.cylinder = cylinder;
+            let s = side_of(&c, &dom, false, false);
+            let d = c.continued(&k, &dom, s, 1.0).unwrap();
+            let form = d.rev.base.copy();
+            let d = Surface::from(d);
+            let proved = |s: &Surface| {
+                let label = AnalyticSupport::of(s).unwrap();
+                label.build(&k, form.copy()).is_ok()
+            };
+            assert!(!proved(&d), "{bot}");
+            let framed = AnalyticSupport::framed_at_its_start(&k, d.clone()).unwrap();
+            assert!(proved(&framed), "{bot}");
+            let SurfaceKind::Cone(turned) = framed.kind() else {
+                panic!("{bot}: no cone");
+            };
+            let (sin, cos) = det::sin_cos(back);
+            let x = turned.rev.position.x_axis();
+            assert!((x - Vec3::new(cos, -sin, 0.0)).length() < 1e-12, "{x:?}");
+            assert_eq!(turned.cylinder, cylinder);
+            let whole = d.natural_uv_domain_with_nurb(&k).unwrap();
+            assert!(framed.is_whole_box(&k, &whole).unwrap(), "{bot}");
+            for (u, v) in [(0.0, 0.0), (0.3, 0.6), (1.0, 1.0)] {
+                let uv = whole.evaluate(u, v);
+                let (p, q) = (
+                    framed.evaluate_point(&k, uv).unwrap(),
+                    d.evaluate_point(&k, uv).unwrap(),
+                );
+                assert!((p - q).length() < 1e-12, "{bot}: {p:?} {q:?}");
+            }
+            // one whose label stands is given back with its frame
+            let kept = AnalyticSupport::framed_at_its_start(&k, Surface::from(c.clone())).unwrap();
+            assert_eq!(
+                AnalyticSupport::of(&kept),
+                AnalyticSupport::of(&Surface::from(c))
+            );
+        }
     }
 
     #[test]

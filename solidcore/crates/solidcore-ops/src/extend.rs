@@ -58,6 +58,7 @@ pub use solidcore::query::edge_turn::PastCorner;
 /// Why the kernel refuses an extension as too far ([`Error::TooFar`]).
 pub use solidcore::surface::extend::ExtendRefusal;
 use solidcore::surface::extend::{Continuity, Extended};
+use solidcore::surface::implicit::AnalyticSupport;
 use solidcore::surface::side::BoxSide;
 use solidcore::surface::surface::Surface;
 use solidcore::topology::brep::p1 as brep_p1;
@@ -687,6 +688,8 @@ fn surface_grown(
     let grown_dom = grown.natural_uv_domain_with_nurb(k)?;
     let grown_eval = grown.copy(k)?;
     let grown = grown.copy_and_add_analytics(k)?;
+    // a cylinder or cone grown back past its start keeps its label, on the same parameters
+    let grown = AnalyticSupport::framed_at_its_start(k, grown)?;
     let (mut r, nf) = sheet_on(k, grown, b.tolerance())?;
     // the face and each side stand for the face and side they continue
     copy_attributes(b, EntityRef::Face(f), &mut r, EntityRef::Face(nf))?;
