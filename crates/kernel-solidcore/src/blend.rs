@@ -1297,7 +1297,7 @@ pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn
     attempts::run("app.fit.fillet_max", || {
         let widest = largest_that_fits(radius, hint, blend)?;
         let off = match &widest.found {
-            Some((r, rounded)) => leaves_a_sliver(body, rounded) && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
+            Some((r, rounded)) => leaves_a_sliver(body, rounded)? && cuts_across(body, edges, rounded, *r, solidcore_ops::fit_step(radius), blend)?,
             None => false,
         };
         if !off {
@@ -1322,11 +1322,12 @@ const SLIVER: f64 = 0.1;
 
 /// Whether `rounded` has less than [`SLIVER`] of the volume of `body`; not where one of them cannot
 /// be measured.
-fn leaves_a_sliver(body: &Body, rounded: &Body) -> bool {
-    match (crate::measure(body), crate::measure(rounded)) {
-        (Ok(was), Ok(now)) => now.volume < SLIVER * was.volume,
-        _ => false,
+fn leaves_a_sliver(body: &Body, rounded: &Body) -> Result<bool> {
+    let measured = (crate::measure(body), crate::measure(rounded));
+    if cancelled() {
+        return Err(crate::watch::cancelled_error("the search for the largest size that fits"));
     }
+    Ok(matches!(measured, (Ok(was), Ok(now)) if now.volume < SLIVER * was.volume))
 }
 
 /// Whether `rounded`, the fillet of `edges` at the radius `r` that a search in steps of `step` ended
