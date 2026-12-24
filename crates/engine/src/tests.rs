@@ -2272,6 +2272,7 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod component_frames;
+mod cone_top_past_a_corner_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
@@ -2317,7 +2318,6 @@ mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
 mod offset_face_ring_saved;
 mod offset_over_features;
-mod cone_top_past_a_corner_saved;
 mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
