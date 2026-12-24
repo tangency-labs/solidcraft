@@ -145,6 +145,20 @@ const HERMITE_WEIGHT: f64 = 0.05;
 /// but rounding decides those points and the fill comes out wrinkled: one refused only because it
 /// folds is asked again at the first of these ([`iso_fill`]).
 const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
+/// How much heavier than its least the fairing is where it is weighed by the middle control
+/// point's energy ([`Weigh::Typical`]): at the least itself one round hole in 1400 still came out
+/// 5 % too large (#38491).
+const TYPICAL_FAIRING: f64 = 10.0;
+
+/// What the fairing of a fill is weighed by.
+#[derive(Clone, Copy, PartialEq)]
+enum Weigh {
+    /// The sum of its control points' energies.
+    Sum,
+    /// The same sum with all of them as the middle one, for a fill where a few narrow spans make up
+    /// most of the sum ([`solidcore_nurbs::form_fill::typical_energy`]); other fills are refused.
+    Typical,
+}
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
 /// above one (each order's right-hand side reads the lower derivatives of the last solution).
 const ROUNDS_PER_ORDER: usize = 2;
@@ -1633,7 +1647,7 @@ pub fn iso_fill(
     // The fill, its spaces refined until it holds what it must; `align` as in [`Quilt::laid`],
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     let only_folds = std::cell::Cell::new(false);
-    let mut attempt = |align: bool, heavier: f64| -> SplineResult<IsoFill> {
+    let mut attempt = |align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
         loop {
@@ -1652,7 +1666,7 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            let (quilt, report, along) = solve(quilt, &stations, spec, heavier)?;
+            let (quilt, report, along) = solve(quilt, &stations, spec, heavier, weigh)?;
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1691,15 +1705,21 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, wanted, shared);
         }
     };
+    // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
+    // rounding, and the fill wrinkles without being refused (#38491). Where the better weight finds
+    // no fill, the plain one still may.
+    if let Ok(made) = attempt(false, 1.0, Weigh::Typical) {
+        return Ok(made);
+    }
     // Near breaks are kept while the fit works with them: making them one changes the fill.
-    let first = match attempt(false, 1.0) {
+    let first = match attempt(false, 1.0, Weigh::Sum) {
         Err(first) => first,
         made => return made,
     };
     let folds_only = only_folds.get();
     if cornered
         && sides.len() <= 4
-        && let Ok(made) = attempt(true, 1.0)
+        && let Ok(made) = attempt(true, 1.0, Weigh::Sum)
     {
         return Ok(made);
     }
@@ -1707,7 +1727,7 @@ pub fn iso_fill(
     // edges moved by a rounding error then fill. A heavier fairing settles it on the coarsest
     // space, and what the fill must hold is checked as before.
     let [heavier, _] = HEAVIER_FAIRING;
-    if folds_only && let Ok(made) = attempt(false, heavier) {
+    if folds_only && let Ok(made) = attempt(false, heavier, Weigh::Sum) {
         return Ok(made);
     }
     Err(first)
@@ -1887,7 +1907,7 @@ fn stations(
 
 /// The fill's free control points by least squares (module docs), the fairing
 /// `heavier` times its least weight (more where that is singular), and what they achieve.
-fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -> SplineResult<(Quilt, Achieved, Along)> {
+fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64, weigh: Weigh) -> SplineResult<(Quilt, Achieved, Along)> {
     if quilt.unknowns == 0 {
         let located = spec.points.iter().map(|point| nearest(&quilt, *point)).collect::<Vec<_>>();
         let count = quilt.patches.iter().map(|patch| station_count(&patch.spaces[0])).max().unwrap_or(0);
@@ -1900,6 +1920,20 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
     }
     let fairing = stations.iter().map(Station::order).max().unwrap_or(1).max(1) + 1;
     let energy: Vec<Vec<(usize, usize, f64)>> = quilt.patches.iter().map(|p| energy(p, fairing)).collect::<SplineResult<_>>()?;
+    let own = energy
+        .iter()
+        .enumerate()
+        .flat_map(|(p, e)| e.iter().filter(move |(x, y, _)| x == y).map(move |(x, _, e)| (p, *x, *e)))
+        .filter(|(p, x, _)| quilt.terms(*p, *x).is_some())
+        .map(|(_, _, e)| 3.0 * e);
+    // The energy the fairing's weight is a share of, over the three coordinates.
+    let energy_scale = match weigh {
+        Weigh::Sum => own.sum::<f64>(),
+        Weigh::Typical => match solidcore_nurbs::form_fill::typical_energy(own.collect()) {
+            Some(typical) => typical / TYPICAL_FAIRING,
+            None => return invalid("no narrow spans to weigh apart"),
+        },
+    };
     let mut located: Vec<(usize, [f64; 2])> = Vec::new();
     let mut report = Achieved::default();
     let mut along = Along::default();
@@ -1955,7 +1989,7 @@ fn solve(mut quilt: Quilt, stations: &[Station], spec: &IsoSpec, heavier: f64) -
             on_each_axis(&mut rows, &[(*patch, on.row(uv[0], uv[1], 0, 0)?)], *p - origin, 1.0);
         }
 
-        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, regularization * k, origin);
+        let weighted = |k: f64| least_squares(&quilt, &rows, &energy, energy_scale, regularization * k, origin);
         // Only a solve that fails is weighted again: every other fill keeps its points.
         let solved = match weighted(heavier) {
             Ok(solved) => solved,
@@ -2160,7 +2194,14 @@ fn gram(s: &Space, m: usize) -> SplineResult<Vec<Vec<Vec<f64>>>> {
 /// point moves alike. Solved about the world origin instead, a fill a metre from it came out
 /// microns from the same fill near it, and millimetres off a kilometre out (the energy that
 /// decides the free points is weak against the rounding of coordinates that large).
-fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>], regularization: f64, origin: Vec3) -> SplineResult<Vec<Vec3>> {
+fn least_squares(
+    quilt: &Quilt,
+    rows: &[Row],
+    energy: &[Vec<(usize, usize, f64)>],
+    energy_scale: f64,
+    regularization: f64,
+    origin: Vec3,
+) -> SplineResult<Vec<Vec3>> {
     let dim = 3 * quilt.unknowns;
     let mut a = if quilt.spokes.is_empty() { Normal::new(dim, bandwidth(quilt, rows, energy))? } else { Normal::blocks(block_owners(quilt))? };
     let mut b = vec![0.0; dim];
@@ -2195,13 +2236,7 @@ fn least_squares(quilt: &Quilt, rows: &[Row], energy: &[Vec<(usize, usize, f64)>
         }
     }
     // The energy decides what the rows leave free; with no rows it is all there is.
-    let energy_trace: f64 = energy
-        .iter()
-        .enumerate()
-        .flat_map(|(p, e)| e.iter().filter(move |(x, y, _)| x == y && quilt.terms(p, *x).is_some()))
-        .map(|(_, _, e)| 3.0 * e)
-        .sum();
-    let lambda = if condition_trace > 0.0 && energy_trace > 0.0 { regularization * condition_trace / energy_trace } else { 1.0 };
+    let lambda = if condition_trace > 0.0 && energy_scale > 0.0 { regularization * condition_trace / energy_scale } else { 1.0 };
     for (p, entries) in energy.iter().enumerate() {
         for &(f, g, e) in entries {
             let Some(xs) = quilt.terms(p, f) else { continue };

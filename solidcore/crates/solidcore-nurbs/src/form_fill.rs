@@ -92,6 +92,25 @@ pub fn guide_regularization(
     UNCONSTRAINED.min(0.01 * tolerance / distance(min, max).max(tolerance))
 }
 
+/// How far the sum of a fill's fairing energies (one per control point) may exceed what it would
+/// be with all of them as the middle one, before the largest decide it.
+const UNEVEN: f64 = 3.0;
+
+/// The sum a fill's fairing energies `own` (each control point's own, positive) would have with
+/// all of them as the middle one, where a few large ones make up most of their real sum: `None`
+/// where they don't.
+///
+/// The fairing's weight is a share of that sum. A control point's energy goes with the third
+/// power of its spans' inverse width, so on edges with a few narrow spans those alone make the sum,
+/// and all the others are held a thousand times too weakly.
+pub fn typical_energy(mut own: Vec<f64>) -> Option<f64> {
+    let sum: f64 = own.iter().sum();
+    let middle = own.len() / 2;
+    own.sort_unstable_by(f64::total_cmp);
+    let typical = own.get(middle)? * own.len() as f64;
+    (typical > 0.0 && UNEVEN * typical < sum).then_some(typical)
+}
+
 /// Cartesian net plus its separately retained positive weights.
 pub struct CoonsNet {
     /// U-varying-fastest Cartesian controls.
@@ -248,4 +267,25 @@ pub fn coons(degree: [usize; 2], knots: [&[f64]; 2], sides: [&[[f64; 4]]; 4]) ->
         weights,
         rational,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typical_energy;
+
+    /// Nine energies of 1 and one of 1000 add up to 1009, and to 10 with all as the middle one.
+    /// Energies alike, one of 20 among ten (a sum of 29, under three times 10), and none at all
+    /// have no such few.
+    #[test]
+    fn a_few_large_energies_are_told_from_their_sum() {
+        let with = |x: f64| {
+            let mut own = vec![1.0; 9];
+            own.insert(4, x);
+            own
+        };
+        assert_eq!(typical_energy(with(1000.0)), Some(10.0));
+        for own in [with(1.0), with(20.0), Vec::new(), vec![0.0; 4]] {
+            assert_eq!(typical_energy(own.clone()), None, "{own:?}");
+        }
+    }
 }
