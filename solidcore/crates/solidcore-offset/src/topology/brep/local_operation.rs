@@ -1554,9 +1554,11 @@ pub fn local_operation(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
-    local_operation_for_thread(k, b, faces, surfaces, notifications, false)
+    local_operation_for_thread(k, b, faces, surfaces, notifications, false).map(drop)
 }
 
+/// [`local_operation`], and whether it moved a skin of the body over another whole
+/// ([`OffsetExecutive::skin_swallowed`]).
 pub(crate) fn local_operation_for_thread(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1564,7 +1566,7 @@ pub(crate) fn local_operation_for_thread(
     surfaces: Vec<Surface>,
     notifications: &mut OffsetNotifications<'_>,
     rounded_seam_joined: bool,
-) -> Result<()> {
+) -> Result<bool> {
     if surfaces.len() < faces.len() {
         return Err(SolidError::topology(
             OP,
@@ -1617,7 +1619,7 @@ pub(crate) fn local_operation_for_thread(
         r => r,
     };
     let refused = match first {
-        Ok(Some(())) => return Ok(()),
+        Ok(Some(swallowed)) => return Ok(swallowed),
         Ok(None) => {
             return Err(broken(
                 "unturned local_operation_on returned None without cone-seam clearing",
@@ -1647,7 +1649,7 @@ pub(crate) fn local_operation_for_thread(
             attempt,
             rounded_seam_joined,
         ) {
-            Ok(Some(())) => return Ok(()),
+            Ok(Some(swallowed)) => return Ok(swallowed),
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(None) | Err(_) => {}
         }
@@ -1673,10 +1675,18 @@ enum Attempt<'a> {
     TrimsOffTheirSeam,
 }
 
-/// One `attempt` of [`local_operation`]. (not upstream) A refusal or a failure leaves `b` as it
-/// came in, the caches its surfaces had included (the operation runs on its copy), and the
-/// caller's notification stores as they were; a panic puts them back too before it goes on, as
-/// `with_rollback_untouched` puts the body back.
+/// What one run of a local operation came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Run {
+    /// The body is built. `swallowed`: a skin that another moved over whole was taken out.
+    Built { swallowed: bool },
+    /// The body is built and sound with every skin, but one moved over another whole.
+    SkinsNested,
+}
+
+/// One `attempt` of [`local_operation`], run again to take out the skins another moved over whole
+/// (#37378) where the body passed every check with them. Whether any was taken out; `None` as
+/// [`local_operation_on`]'s.
 fn attempted(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1685,7 +1695,42 @@ fn attempted(
     notifications: &mut OffsetNotifications<'_>,
     attempt: Attempt<'_>,
     rounded_seam_joined: bool,
-) -> Result<Option<()>> {
+) -> Result<Option<bool>> {
+    let again = surfaces.clone();
+    let mut run = |surfaces, drop_swallowed| {
+        attempted_once(
+            k,
+            b,
+            faces,
+            surfaces,
+            &mut *notifications,
+            attempt,
+            rounded_seam_joined,
+            drop_swallowed,
+        )
+    };
+    let done = match run(surfaces, false)? {
+        Some(Run::SkinsNested) => run(again, true)?,
+        done => done,
+    };
+    Ok(done.map(|r| matches!(r, Run::Built { swallowed: true })))
+}
+
+/// One run of [`attempted`]. (not upstream) A refusal or a failure leaves `b` as it
+/// came in, the caches its surfaces had included (the operation runs on its copy), and the
+/// caller's notification stores as they were; a panic puts them back too before it goes on, as
+/// `with_rollback_untouched` puts the body back.
+#[allow(clippy::too_many_arguments)]
+fn attempted_once(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    surfaces: Vec<Surface>,
+    notifications: &mut OffsetNotifications<'_>,
+    attempt: Attempt<'_>,
+    rounded_seam_joined: bool,
+    drop_swallowed: bool,
+) -> Result<Option<Run>> {
     use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
     let records = notifications.records.clone();
     let attributes = notifications.attributes.clone();
@@ -1700,12 +1745,13 @@ fn attempted(
                     &mut *notifications,
                     attempt,
                     rounded_seam_joined,
+                    drop_swallowed,
                 )
             },
-            |r| matches!(r, Ok(Some(()))),
+            |r| matches!(r, Ok(Some(Run::Built { .. }))),
         )
     }));
-    if !matches!(done, Ok(Ok(Some(())))) {
+    if !matches!(done, Ok(Ok(Some(Run::Built { .. })))) {
         *notifications.records = records;
         *notifications.attributes = attributes;
     }
@@ -1758,6 +1804,7 @@ fn away_from_axis(
 /// [`local_operation`] on the copy of `b` it edits. [`Attempt::SeamsTurnedClear`] turns
 /// periodic cone, cylinder and torus seams clear first and returns `Ok(None)` without running
 /// the executive if no seam was turned.
+#[allow(clippy::too_many_arguments)]
 fn local_operation_on(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1766,7 +1813,8 @@ fn local_operation_on(
     notifications: &mut OffsetNotifications<'_>,
     attempt: Attempt<'_>,
     rounded_seam_joined: bool,
-) -> Result<Option<()>> {
+    drop_swallowed: bool,
+) -> Result<Option<Run>> {
     // (not upstream) the input as it was before anything changes, its standing measured only
     // where the final gate (`refuse_unsound`) needs it to hold the operation to what it adds
     let mut input = InputStanding::of(b)?;
@@ -2008,6 +2056,9 @@ fn local_operation_on(
         })?;
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
+    if drop_swallowed {
+        executive.set_drop_swallowed();
+    }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
     executive.find_carries_round(k, b)?;
     executive.set_eliminated_bands(&bands);
@@ -2040,6 +2091,7 @@ fn local_operation_on(
     if let Attempt::BluntEndsExact(made) = attempt {
         made.set(executive.blunt_end_made());
     }
+    let swallowed = executive.skin_swallowed();
     drop(executive);
     let new_brep = offset.and_then(|mut new_brep| {
         // the offset B-rep's objects carry what the offset gave them
@@ -2103,7 +2155,11 @@ fn local_operation_on(
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
     refuse_unsound(k, b, &mut input)?;
-    Ok(Some(()))
+    Ok(Some(if swallowed && !drop_swallowed {
+        Run::SkinsNested
+    } else {
+        Run::Built { swallowed }
+    }))
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it

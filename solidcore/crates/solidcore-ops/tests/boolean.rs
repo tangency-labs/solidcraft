@@ -119,6 +119,32 @@ fn subtract_extrusions_with_a_shared_tangent_edge() {
             "{width} {delta}: {volume} vs {expected}"
         );
     }
+
+    // The same cuts of bodies read back from their records, which hold each
+    // swept wall as a plain B-spline surface (#36877). The section and the
+    // overlap are unchanged, so the volume is the one worked out above.
+    let reload = |body: Body| {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    for delta in [0., 0.01, 3e-5] {
+        let sag = 0.2 + delta;
+        let cut = boolean(
+            reload(roof(36., sag, -10., 5.)),
+            reload(roof(30., 0.2, -20., 0.)),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+        let section = |w: f64| 10. * w - sag * w * w * w / 2700.;
+        let expected = 10. * section(36.) - 5. * section(30.);
+        let volume = cut.volume(1e-9).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-8,
+            "reloaded {delta}: {volume} vs {expected}"
+        );
+    }
 }
 
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
