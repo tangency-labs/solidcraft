@@ -693,6 +693,60 @@ fn model_datums_and_a_position_frame_attach_to_faces_by_name_save_reopen_and_und
     assert_eq!(s.doc.annotations, before);
 }
 
+/// #39544: the leader of a model annotation stays on its face when a change moves the face, makes it
+/// smaller or cuts a hole where it ended: it ends at the point of the face nearest the picked one, which
+/// itself stays as it was picked. On a face that is lost it stays at the picked point.
+#[test]
+fn a_model_annotations_leader_stays_on_its_face_when_the_face_changes() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "height", "expression": "10", "unit": "mm"}));
+    run(&mut s, "parameters.add", json!({"name": "length", "expression": "80", "unit": "mm"}));
+    run(&mut s, "solid.box", json!({"length": "length", "width": 40, "height": "height", "body_name": "Plate"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 10]}, "at": [60, 19]}));
+    let flatness = json!({"plane": plane, "controls": {"face": [15, 0, 5]}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    run(&mut s, "annotation.frame.add", flatness);
+    let picked = s.doc.annotations.clone();
+    // Where datum A's leader and the flatness frame's end, and the faces' normals there.
+    let ends = |s: &Session| {
+        let plane = &s.doc.annotations.planes[0];
+        [&plane.datums[0].controls, &plane.frames[0].controls].map(|controls| {
+            let (status, end) = s.doc.resolve_model_controls(&s.model, plane, controls);
+            (matches!(status, solidcraft_doc::drawing::dimension::Status::Ok), end.map(|end| (end.at, end.normal)))
+        })
+    };
+    let check = |s: &Session, datum: [f64; 3], frame: [f64; 3], why: &str| {
+        for ((found, end), (at, normal)) in ends(s).into_iter().zip([(datum, [0.0, 0.0, 1.0]), (frame, [0.0, -1.0, 0.0])]) {
+            let (end, out) = end.unwrap_or_else(|| panic!("{why}: no end"));
+            assert!(found && end.dist(Vec3::from(at)) < 1e-6, "{why}: {end:?}, not {at:?}");
+            assert!(out.is_some_and(|out| out.dist(Vec3::from(normal)) < 1e-9), "{why}: {out:?}, not {normal:?}");
+        }
+        assert_eq!(s.doc.annotations, picked, "{why}: the picked points are kept");
+    };
+    check(&s, [60.0, 20.0, 10.0], [15.0, 0.0, 5.0], "as picked");
+    // The top face moves up 20 mm: straight above the picked point. The front face grows round its own.
+    run(&mut s, "parameters.change", json!({"name": "height", "expression": "30 mm"}));
+    check(&s, [60.0, 20.0, 30.0], [15.0, 0.0, 5.0], "a higher plate");
+    run(&mut s, "edit.undo", json!({}));
+    // The plate ends at x = 50, 10 mm short of the picked point: the nearest one is on that end.
+    run(&mut s, "parameters.change", json!({"name": "length", "expression": "50 mm"}));
+    check(&s, [50.0, 20.0, 10.0], [15.0, 0.0, 5.0], "a shorter plate");
+    run(&mut s, "edit.undo", json!({}));
+    // A hole of radius 6 round (58, 20) takes the picked point, 2 mm from its axis towards +x: the nearest
+    // point left of the face is on the rim that way, at x = 58 + 6.
+    let hole = json!({"radius": 6, "height": 12, "base": [58, 20, -1], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": "Hole"});
+    run(&mut s, "solid.cylinder", hole);
+    check(&s, [64.0, 20.0, 10.0], [15.0, 0.0, 5.0], "a hole there");
+    // The picked points are what is saved, and the ends are found again from them.
+    let reopened: solidcraft_doc::Document = serde_json::from_str(&serde_json::to_string(&*s.doc).unwrap()).unwrap();
+    assert_eq!(reopened.annotations, picked);
+    // Without the plate there is no face: lost, and still at the picked points.
+    let base = s.doc.features[0].id;
+    run(&mut s, "timeline.suppress", json!({"feature": base, "suppressed": true}));
+    let lost = [[60.0, 20.0, 10.0], [15.0, 0.0, 5.0]].map(|at| (false, Some((Vec3::from(at), None))));
+    assert_eq!(ends(&s), lost);
+}
+
 /// Annotate mode: what is done in it is one undo step at Finish; Cancel puts the design back as
 /// it was when the mode began, in one step Undo brings back; another edit finishes it first.
 #[test]

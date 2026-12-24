@@ -36,7 +36,7 @@ use solidcraft_theme::Tokens;
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind as DialogKind, tool_body::ToolBody};
 use crate::drawing_workspace::gdt::{self, Draft, Given, Kind};
-use crate::model_annotations;
+use crate::model_annotations::{self, End};
 use crate::selection::{self, SelInput};
 use crate::tool_form::Field;
 use crate::viewport::{Hit, Proj};
@@ -460,14 +460,18 @@ pub(crate) fn picked(d: &mut Dialog, hit: &Hit) {
 
 /// Where the leader ends on the model: the point clicked for the pick in Feature, else that pick's
 /// own point; a placed one being edited keeps its own until Feature picks again.
-fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<Vec3> {
-    match selection::items(inputs, 0).first() {
-        Some(sel) => match (&k.clicked, sel) {
-            (Some((clicked, [x, y, z])), _) if clicked == sel => Some(Vec3::new(*x, *y, *z)),
-            (_, Sel::Face { point, .. } | Sel::Edge { point, .. }) => Some(*point),
-            _ => None,
-        },
-        None => k.editing.and_then(|id| model_annotations::end_of(app, id)),
+fn leader_end(app: &SolveApp, k: &Tool, inputs: &[SelInput]) -> Option<End> {
+    let Some(sel) = selection::items(inputs, 0).first() else { return k.editing.and_then(|id| model_annotations::end_of(app, id)) };
+    let clicked = k.clicked.as_ref().filter(|(clicked, _)| clicked == sel).map(|(_, [x, y, z])| Vec3::new(*x, *y, *z));
+    match sel {
+        Sel::Face { body, index, point } => {
+            // Only a flat face can be seen edge-on.
+            let world = crate::open_meshing::shown_world(app);
+            let plane = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
+            Some(End::Face { at: clicked.unwrap_or(*point), normal: plane.map(|p| p.normal()) })
+        }
+        Sel::Edge { point, .. } => Some(End::Point(clicked.unwrap_or(*point))),
+        _ => clicked.map(End::Point),
     }
 }
 
@@ -830,8 +834,8 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let Some(at) = proj.to_screen(plane.to_world(local)) else { return };
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
-    let end = leader_end(app, k, &d.inputs).and_then(|e| proj.to_screen(e));
-    model_annotations::paint_box(painter, rect, end, kind, &layout, Tokens::get().accent, 1.0, scale);
+    let end = leader_end(app, k, &d.inputs).and_then(|end| model_annotations::drawn_end(painter, proj, kind, &end, rect));
+    model_annotations::paint_box(painter, rect, end, &layout, Tokens::get().accent, 1.0, scale);
     crate::scenario::publish_rect("viewport:model_gdt_preview", rect);
 }
 

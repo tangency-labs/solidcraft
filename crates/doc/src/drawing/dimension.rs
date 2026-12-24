@@ -97,6 +97,7 @@ use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
 use super::{Drawing, Units, add_by_id, in_id_order, require};
+use crate::annotations::LeaderEnd;
 use crate::config::MAX_REFERENCE_NAME_BYTES;
 use crate::construct::{MAX_VERTEX_EDGES, point_tolerance, shared_ends};
 use crate::display_units::{NumberFormat, decimal_text, format_value, unit_scale};
@@ -1617,6 +1618,12 @@ impl Document {
         Lookup::new(self, model).finds_one(reference)
     }
 
+    /// The one face `face` names on `model` (this design's), at the point of it nearest `near`: where
+    /// a leader that ended at `near` ends now. None when the name finds no face, or several.
+    pub fn point_on_face(&self, model: &Model, face: &ModelFace, near: Vec3) -> Option<LeaderEnd> {
+        Lookup::new(self, model).point_on_face(face, near)
+    }
+
     /// Whether `reference` names, on `model`, the wall or a rim of one whole round hole or boss:
     /// the faces a face's name finds are all walls of one, or the edges an edge's name finds are all
     /// pieces of its rims ([`Lookup::whole_round`]). Its axis is then a derived feature of size a
@@ -2724,6 +2731,21 @@ impl<'a> Lookup<'a> {
                 body.is_some_and(|b| faces_named(b, &face.name).0.len() == 1)
             }
         }
+    }
+
+    /// [`Document::point_on_face`]: the kernel's closest point on the face as it is trimmed, and the
+    /// face's normal there, both exact. `near` itself when the kernel finds no closest point.
+    fn point_on_face(&mut self, face: &ModelFace, near: Vec3) -> Option<LeaderEnd> {
+        let (body, frame) = self.body(&face.body, face.origin_feature, &face.path).ok()?;
+        let b = self.state.bodies.get(body)?;
+        let (named, _) = faces_named(b, &face.name);
+        let &[index] = named.as_slice() else { return None };
+        let found = mat_inverse(&frame)
+            .and_then(|back| solidcraft_kernel::point_closest(apply_point(&back, near), &b.body, solidcraft_kernel::Members::Faces(&named)).ok())
+            .flatten();
+        let Some(found) = found else { return Some(LeaderEnd { at: near, normal: None }) };
+        let normal = b.body.face_normal_at(index, found.to).ok().flatten();
+        Some(LeaderEnd { at: apply_point(&frame, found.to), normal: normal.map(|n| apply_vector(&frame, n)) })
     }
 
     /// [`Document::whole_round`]: the faces or edges `reference` finds, on its body, are walls of one

@@ -32,12 +32,12 @@ use crate::Session;
 /// (D27), so a frame is 7 mm high.
 pub const TEXT_HEIGHT_MM: f64 = 3.5;
 /// A leader's line width: thin (ISO 128 line group 0.5).
-const LEADER_MM: f64 = 0.25;
+pub const LEADER_MM: f64 = 0.25;
 /// A frame's arrowhead: 3 mm long, its sides 20° apart.
 const ARROW_MM: f64 = 3.0;
 const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
 /// A datum triangle's height and half its base.
-const TRIANGLE_MM: f64 = 2.5;
+pub const TRIANGLE_MM: f64 = 2.5;
 
 /// A tolerance as the frame writes it: up to four decimals with no trailing zeros, a point for the
 /// decimal sign, and the value it reads as.

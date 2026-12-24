@@ -139,6 +139,15 @@ impl ModelControls {
     }
 }
 
+/// Where the leader of an annotation on the model ends, in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeaderEnd {
+    pub at: Vec3,
+    /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
+    /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
+    pub normal: Option<Vec3>,
+}
+
 /// A feature control frame on the model: the drawing frame's content, hosted on a plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -428,18 +437,19 @@ impl Document {
         }
     }
 
-    /// Where what `controls` names on `plane` stands with the model now, and the model point its
-    /// leader ends on when it ends on one: an edge's middle (or `along` it), a face's picked point.
-    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<Vec3>) {
+    /// Where what `controls` names on `plane` stands with the model now, and where its leader ends
+    /// on the model when it ends on it: an edge's middle (or `along` it), the point of a face nearest
+    /// the picked one. A face not found keeps the picked point.
+    pub fn resolve_model_controls(&self, model: &Model, plane: &AnnotationPlane, controls: &ModelControls) -> (Status, Option<LeaderEnd>) {
         match controls {
-            ModelControls::Edge { edge, along } => self.edge_along(model, edge, *along),
-            ModelControls::Face { face, at } => {
-                if self.finds_one(model, Reference::Face(face)) {
-                    (Status::Ok, Some(*at))
-                } else {
-                    (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(*at))
-                }
+            ModelControls::Edge { edge, along } => {
+                let (status, at) = self.edge_along(model, edge, *along);
+                (status, at.map(|at| LeaderEnd { at, normal: None }))
             }
+            ModelControls::Face { face, at } => match self.point_on_face(model, face, *at) {
+                Some(end) => (Status::Ok, Some(end)),
+                None => (Status::lost(format!("face `{}` is not found as one face", face.name)), Some(LeaderEnd { at: *at, normal: None })),
+            },
             ModelControls::Dimension { constraint } => {
                 if plane.sketch.constraints.iter().any(|c| &c.id == constraint) {
                     (Status::Ok, None)
