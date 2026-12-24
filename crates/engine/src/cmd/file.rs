@@ -10759,6 +10759,31 @@ Shape { geometry Box { size 2 2 2 } }",
         }
     }
 
+    /// #39255: a design 0.71.0 saved with a STEP ball inserted, one hole touching the sphere's seam
+    /// and one across it, opens and rebuilds to the same ball, 3739.898 mm³ (√20 and 4 mm from the
+    /// centre to the holes' axes, integrated). It rebuilt as the walls of the two holes, with no volume.
+    #[test]
+    fn a_design_saved_with_a_ball_whose_hole_touches_its_seam_opens_as_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ball.sc");
+        std::fs::write(&path, include_bytes!("../tests/fixtures/ball-two-holes-touching-seam-0.71.0.sc")).unwrap();
+        let is_whole = |s: &Session, when: &str| {
+            let now = volumes(s);
+            assert!(now.len() == 1 && (now[0].1 - 3_739.897_664).abs() < 1e-5, "{when}: {now:?}");
+        };
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        is_whole(&opened, "as saved");
+        let said = opened.settle_recheck(true);
+        assert!(said.is_empty(), "{said:?}");
+        is_whole(&opened, "rebuilt beside the window");
+        opened.execute("timeline.compute_all", &json!({})).unwrap();
+        is_whole(&opened, "computed anew");
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path, "reuse_import": false})).unwrap();
+        is_whole(&scripted, "by a script");
+    }
+
     /// An edit made before the rebuild beside the window lands keeps the model another build saved
     /// with its undo step. Once this build's rebuild is taken, undo and redo never bring that model
     /// back: the step is evaluated by this build, so a save never writes the other build's bodies
