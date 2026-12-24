@@ -3775,7 +3775,8 @@ impl CircularCrossSectionFsg {
     /// WR-698): a ball of one radius between faces that are NURBS surfaces is the round by
     /// its definition, the order-1 section's `Build` with the rails and uv curves
     /// replaced ([`GnSectionFsg::build_given_ball`]), unless the rails or the centre line
-    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before), a face is
+    /// turn at a knot (`sm_FilletCurveCorners`: the pieces are built as before) or the radius
+    /// law has a corner there however slight ([`round_corners`](super::touch_circle::round_corners), not the fork's), a face is
     /// not an offset of a NURBS surface (or is a blend by its definition, unless the ball is
     /// of one radius and the face a round of one radius between NURBS faces: c5b6bb7,
     /// WR-714), the circle is
@@ -3816,9 +3817,7 @@ impl CircularCrossSectionFsg {
             rolled_on, ArcSection, GnLawRound, GnSectionFsg,
         };
         use crate::blend::fillet_section::shared_profile::SharedProfile;
-        use crate::blend::fillet_standard_solver::touch_circle::{
-            corner_angle, fillet_curve_corners,
-        };
+        use crate::blend::fillet_standard_solver::touch_circle::round_corners;
         use crate::surface::surface::SurfaceKind;
         // (not upstream: the definition is the rolling ball's; a round square to its edge
         // is the skin of its stations' circles)
@@ -3826,8 +3825,7 @@ impl CircularCrossSectionFsg {
             return Ok(None);
         }
         let [rail1, rail2] = rails;
-        let corners =
-            fillet_curve_corners(center_line, rail1, rail2, corner_angle(ball.ang_tol_rad))?;
+        let corners = round_corners(center_line, rail1, rail2, points, ball)?;
         if !corners.is_empty() {
             return Ok(None);
         }
