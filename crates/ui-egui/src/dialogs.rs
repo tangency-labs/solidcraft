@@ -2340,7 +2340,14 @@ impl Dialog {
             // a click gives the input that takes it (#31406, #39318). In a window with an input of
             // curves (Sweep's Path), a line is a curve, not the axis or direction.
             let selected = sel;
-            let as_clicked = (!d.inputs.iter().any(|i| fits(i.accept, selected)))
+            // Align Scan is left out: one line or point is none of its datums, and would stay beside
+            // the plane or axis picked next. Loft's sections never take a sketch's own origin.
+            let not_taken = match (&d.kind, selected) {
+                (Kind::ScanAlign(_), _) => true,
+                (Kind::Loft { .. }, Sel::ExternalSketchPoint { id, .. }) => id == "origin",
+                _ => false,
+            };
+            let as_clicked = (!not_taken && !d.inputs.iter().any(|i| fits(i.accept, selected)))
                 .then(|| d.inputs.iter().find_map(|i| finished_sketch_pick(s, i.accept, selected)))
                 .flatten();
             let curves_only = matches!(selected, Sel::ExternalSketchCurve { .. }) && d.inputs.iter().any(|i| i.accept & CURVES != 0);
@@ -5124,13 +5131,15 @@ fn profiles_used(s: &Session, sketch: u64) -> bool {
 /// The pick a click gives an input that takes `accept` for a curve or point of a finished sketch
 /// that was selected before the window opened (`SelInput::accepts`): any curve where curves are
 /// taken, a straight one where axes are (a circle is no axis), and a point where sketch points
-/// are, but not as a face place (a Single hole's). An edit starts from what its feature saved, so
-/// a selected line or point fills none of its empty axis and point inputs.
+/// are, but not as a face place (a Single hole's). A joint's alignment is no such axis: it takes a
+/// line only once its side is picked. An edit starts from what its feature saved, so a selected
+/// line or point fills none of its empty axis and point inputs.
 fn finished_sketch_pick(s: &Session, accept: Accept, sel: &Sel) -> Option<Sel> {
     let editing = REFILL.with(std::cell::Cell::get);
     match sel {
         Sel::ExternalSketchCurve { sketch, id }
-            if accept & CURVES != 0 || (!editing && accept & AXES != 0 && straight_sketch_curve(s, *sketch, id)) =>
+            if accept & CURVES != 0
+                || (!editing && accept & AXES != 0 && accept != crate::dialogs_assembly::ALIGNMENTS && straight_sketch_curve(s, *sketch, id)) =>
         {
             Some(selection::curve_pick(id, *sketch, s.active_sketch))
         }
