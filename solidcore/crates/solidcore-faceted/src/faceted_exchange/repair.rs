@@ -1095,6 +1095,11 @@ fn on_line(points: &[V3], (start, along): (V3, V3), c: u32) -> bool {
 /// Most times [`strip_facets`] works out a strip's line again as facets join it.
 const MOST_JOIN_ROUNDS: usize = 32;
 
+/// Most low facets that may run one side for [`strip_facets`] to follow it: past two solids that
+/// touch there, the strip stays as it is ([`Strip::unsure`]). It bounds the work where any number
+/// of strips meet at one side.
+const MOST_LOW_AT_A_SIDE: usize = 4;
+
 /// Which of `tris` belong to a strip: the facets of no area ([`no_area`]), and those less than
 /// [`SAME_CORNER`] high that share a side with a strip and lie along its line. Coordinates given
 /// to three or four decimals make some facets of one strip 0.1 to 1 µm high; left beside the
@@ -1134,8 +1139,7 @@ fn strip_facets(
     }
     for strip in strips.into_values() {
         stop()?;
-        // The low facets along `t`'s sides. Each side is looked at once: any number of facets
-        // can run one.
+        // The low facets along `t`'s sides. Each side is looked at once.
         let mut seen: BTreeSet<(u32, u32)> = BTreeSet::new();
         let mut beside = |t: Tri| -> Vec<usize> {
             sides(t)
@@ -1143,6 +1147,7 @@ fn strip_facets(
                 .map(|(a, b)| key(a, b))
                 .filter(|side| seen.insert(*side))
                 .filter_map(|side| low.get(&side))
+                .filter(|runs| runs.len() <= MOST_LOW_AT_A_SIDE)
                 .flatten()
                 .copied()
                 .collect()
