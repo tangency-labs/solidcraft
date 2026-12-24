@@ -8033,6 +8033,50 @@ fn align_matching_frames_moves_the_component_the_from_pick_is_on() {
     assert_eq!(align_components(&h.app, d), Ok(vec![vec![head, ext]]));
 }
 
+/// Object Type says what OK moves after Match, an axis or the angle changes with the picks made:
+/// an angle moves the body, and matching frames the component takes one.
+#[test]
+fn align_object_type_follows_match_axes_and_angle() {
+    let (mut h, ..) = toolhead_fixture();
+    h.app.start("solid.align");
+    h.frames(2);
+    for (input, at) in [(1, cad_values::Vec3::new(5.0, 5.0, 10.0)), (2, cad_values::Vec3::new(20.0, 10.0, 2.5))] {
+        let face = crate::dialogs::face_sel(&h.app.session, at).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.active = input;
+        d.pick(&h.app.session, face);
+    }
+    let says = |h: &mut Harness, want: bool, what: &str| {
+        h.frames(2);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(matches!(d.kind, Kind::Align { components, .. } if components == want), "{what}: the window");
+        let (cmd, p) = crate::dialogs_align::command(&h.app, d).unwrap();
+        assert_eq!(cmd, if want { "occurrence.align" } else { "solid.align" }, "{what}: {p}");
+    };
+    let set = |h: &mut Harness, all_axes: bool, text: &str| {
+        if let Some(Kind::Align { axes, angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            (*axes, *angle) = ([true, true, all_axes], text.into());
+        }
+    };
+    let toggle = |h: &mut Harness| h.step(&json!({"click": {"handle": "dialog:align:match"}})).unwrap();
+    says(&mut h, true, "picked");
+    toggle(&mut h);
+    says(&mut h, true, "Match on");
+    set(&mut h, true, "30 deg");
+    says(&mut h, true, "Match on, an angle");
+    toggle(&mut h);
+    says(&mut h, false, "Match off, an angle");
+    toggle(&mut h);
+    says(&mut h, true, "Match on again");
+    toggle(&mut h);
+    set(&mut h, true, "");
+    says(&mut h, true, "the angle cleared");
+    set(&mut h, false, "");
+    says(&mut h, false, "an axis off");
+    set(&mut h, true, "");
+    says(&mut h, true, "the axis on again");
+}
+
 /// The shared-subassembly warning looks at the component the From pick moves, with nothing in
 /// Components.
 #[test]

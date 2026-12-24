@@ -2111,7 +2111,13 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
             None => flip_field,
         }],
     );
+    let was_matching = crate::dialogs_align::frames::enabled(d);
     let matching = align_frame_rows(app, d, host);
+    // What moves can change with Match: the rows below are for what it is now.
+    if matching != was_matching {
+        d.follow_align_values(&app.session);
+    }
+    let components = if let Kind::Align { components: now, .. } = &d.kind { *now } else { components };
     // A turn about the target's direction after the move (#6257).
     let may_turn = !matching || crate::dialogs_align::frames::axes(d)[3..].contains(&true);
     let enter =
@@ -2119,6 +2125,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
+    let typing = host.editing_value("angle") && !enter;
     if host.expanded("align_options", "Options", false) {
         if !components && !matching {
             let [x, y, z] = &mut xyz;
@@ -2137,6 +2144,10 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     }
     if let Kind::Align { axes, .. } = &mut d.kind {
         *axes = xyz;
+    }
+    // Not while the angle is typed: emptied to type another, it would take its own row away.
+    if !typing {
+        d.follow_align_values(&app.session);
     }
     // A part inside a subassembly placed more than once sits where that shared definition says:
     // aligning it moves it in every placement.

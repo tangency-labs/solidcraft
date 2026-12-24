@@ -1080,6 +1080,8 @@ pub struct Dialog {
     pub(crate) other_objects: [Vec<Sel>; 4],
     /// Align's rows: what [`align_facts`] last answered, and for which picks and values.
     align_facts: Option<(String, bool, bool)>,
+    /// Match, axes and angle of Align as its Object Type last followed them.
+    align_followed: Option<(bool, [bool; 3], String)>,
     /// The placements a pattern's body objects make up whole, for its offer to pattern those
     /// components instead ([`crate::pattern_components`]).
     pub(crate) whole_components: Option<crate::pattern_components::WholeCache>,
@@ -1596,6 +1598,7 @@ impl Dialog {
             chain_applied,
             other_objects: Default::default(),
             align_facts: None,
+            align_followed: None,
             whole_components: None,
             skipped_pattern_slots: Vec::new(),
             skipped_pattern_members: Vec::new(),
@@ -3901,6 +3904,17 @@ impl Dialog {
         }
         crate::dialogs_assembly::resolve_alignment_order(s, self, None);
         self.follow_align_from(s);
+    }
+
+    /// [`Self::follow_align_from`] when Align's Match, axes or angle changed: they decide with the
+    /// picks, and the rows change them without one.
+    pub(crate) fn follow_align_values(&mut self, s: &Session) {
+        let Kind::Align { axes, angle, .. } = &self.kind else { return };
+        let now = (crate::dialogs_align::frames::enabled(self), *axes, angle.clone());
+        if self.align_followed.as_ref() != Some(&now) {
+            self.align_followed = Some(now);
+            self.follow_align_from(s);
+        }
     }
 
     /// Align with nothing picked to move: Object Type follows the From and To picks, so the
