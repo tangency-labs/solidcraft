@@ -951,12 +951,15 @@ Two whole balls that lie a hair apart meet in a circle that can run beside the p
 length of the seams of both, though these bound nothing. For balls of radius 5 a distance `d` apart
 square to their pole axis the circle passes `d / 2` from all four poles: at 3e-5 its pieces ended on
 one pole of each ball, too far apart to be one vertex, and none was imprinted; from 1.02e-5 to 1e-3
-most results failed the check. Apart along the pole axis the same balls were built right. So before
-the merge such a pair is turned, each ball about its own centre, until the poles of both lie on the
+most results failed the check. Apart along the pole axis the same balls were built right. So such a
+pair is turned, each ball about its own centre, until the poles of both lie on the
 line through the centres and both seams in one half-plane (`boolean/ball_seats.rs`): the same point
 sets, and a circle of latitude on each ball, whichever way they lie apart and whichever comes first.
-The step takes only two operands that are each one whole ball, where they lie within 64 tolerances
-of each other everywhere or the circle passes a pole within 1/2048 of the radius. A ball that is
+The step takes only two operands that are each one whole ball. Within 64 tolerances of each other
+everywhere they are turned before the first try. Where the circle passes a pole within 1/2048 of the
+radius they are first built as they lie, so that the edges of a neck that builds stay as they were,
+and turned where that is refused, fails the check or does not measure what two such balls give. A
+result that is one of the balls whole, where the volumes tell them apart, is refused. A ball that is
 already cut keeps its poles where they are, and can still fail so (tangency-labs/solidcraft#33616).
 
 A proto vertex can also stand on a seam that no curve meets. Near a tangent touch a crossing is

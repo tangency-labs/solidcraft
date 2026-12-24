@@ -1,7 +1,7 @@
 //! Not upstream (tangency-labs/solidcraft#33616): two whole balls whose surfaces meet in a
 //! circle beside a pole of either, or that lie a hair apart, are turned about their own centres
-//! before the boolean, so that the poles of both lie on the line through the centres
-//! ([`seat_balls_on_their_centre_line`]).
+//! for the boolean, so that the poles of both lie on the line through the centres
+//! ([`BallPair`]).
 //!
 //! **The case.** Two balls of radius 5, the second moved `d` along y, their poles on z. Their
 //! surfaces meet in the circle in the plane `y = d / 2`, which passes `d / 2` from all four
@@ -24,11 +24,15 @@
 //! ball comes first, so either order gives the same two seats.
 //!
 //! **When.** Only two operands that are each one whole ball ([`whole_ball`]), and only where
-//! the circle needs it ([`seats_on_the_centre_line`]); every other pair keeps its seams.
+//! the circle needs it ([`seats_on_the_centre_line`]); every other pair keeps its seams. A pair a
+//! hair apart is turned first. Where only the circle passes beside a pole, many pairs build as
+//! they lie, and turned their neck is in fewer edges: a fillet a saved design has on one of them
+//! then finds no edge. So those are built as they lie first, and turned only where that is
+//! refused or its result is not the one wanted ([`BallPair::judge`]).
 //!
 //! | Rust | What |
 //! |------|------|
-//! | [`seat_balls_on_their_centre_line`] | the step: both balls turned, or neither |
+//! | [`BallPair`] | a pair of the case: how to lay the balls, and whether a result is right |
 //! | [`whole_ball`] | a B-rep that is one whole sphere and nothing else |
 //! | [`MeetingCircle`] | the circle two spheres meet in, in closed form |
 //! | [`seats_on_the_centre_line`] | whether the balls are turned, and to what |
@@ -36,13 +40,17 @@
 //! Deviations: none (not a port). No recursion.
 
 use crate::error::Result;
+use crate::geom::a_object::BooleanOperation;
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::tol::{UNINIT_TOL, USE_DEFAULT};
 use crate::kernel::Kernel;
-use crate::math::{det, Point3, Vec3};
+use crate::mass::integrator::properties::brep_volume_default;
+use crate::math::{det, Point3, Vec3, PI};
 use crate::query::face::p1::probe;
 use crate::surface::surface::SurfaceKind;
+use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5;
+use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::{edge, vertex, Brep};
 
 /// How many tolerances two balls may lie apart, everywhere, to count as a hair apart. The
@@ -63,6 +71,13 @@ const POLE_REACH: f64 = 1.0 / 2048.0;
 /// Sines and unit vectors' differences up to this count as none: rounding, for directions.
 const ALIGNED: f64 = 1.0e-9;
 
+/// The accuracy a result's volume is measured to ([`BallPair::judge`]), as a part of it.
+const MEASURED: f64 = 1.0e-9;
+
+/// How far a right result may measure off its closed form, as a part of the larger ball: its
+/// faces are the exact spheres, so only the edges, each within its tolerance, can be off.
+const VOLUME_SLACK: f64 = 1.0e-6;
+
 /// A whole ball: its sphere, and where its poles and its seam lie.
 #[derive(Debug, Clone, Copy)]
 struct Ball {
@@ -72,6 +87,13 @@ struct Ball {
     radius: f64,
     /// The frame at the centre with its poles on z and its seam in the half-plane of x.
     seat: Axis2Placement,
+}
+
+impl Ball {
+    /// Its volume.
+    fn volume(&self) -> f64 {
+        4.0 / 3.0 * PI * self.radius * self.radius * self.radius
+    }
 }
 
 /// The circle two spheres meet in.
@@ -118,6 +140,24 @@ impl MeetingCircle {
         })
     }
 
+    /// The volume of `operation` of `balls`, this circle's, whose boundary is the two spheres'.
+    ///
+    /// The part in both is the cap of the first ball past the circle's plane, `r - h` high for
+    /// the plane's height `h` above its centre along `axis`, and the cap of the second before it,
+    /// `s + h'` high for `h'` above its own. A cap `t` high of a ball of radius `r` holds
+    /// `pi t^2 (3 r - t) / 3`.
+    fn volume(&self, balls: &[Ball; 2], operation: BooleanOperation) -> f64 {
+        let cap = |radius: f64, height: f64| PI * height * height * (3.0 * radius - height) / 3.0;
+        let [a, b] = balls;
+        let both =
+            cap(a.radius, a.radius - self.heights[0]) + cap(b.radius, b.radius + self.heights[1]);
+        match operation {
+            BooleanOperation::Union => a.volume() + b.volume() - both,
+            BooleanOperation::Difference => a.volume() - both,
+            _ => both,
+        }
+    }
+
     /// The distance from the nearer pole of `ball` to the circle, its plane at `height` above
     /// the ball's centre.
     ///
@@ -139,6 +179,13 @@ impl MeetingCircle {
     fn seated_gap(&self, radius: f64, height: f64) -> f64 {
         det::hypot(radius - height.abs(), self.radius)
     }
+}
+
+/// How far a point of either sphere of `balls`, which meet in `circle`, lies from the other at
+/// most: `d + |r - s|` ([`seats_on_the_centre_line`]).
+fn farthest_apart(circle: &MeetingCircle, balls: &[Ball; 2]) -> f64 {
+    let [a, b] = balls;
+    circle.between + (a.radius - b.radius).abs()
 }
 
 /// The seats that put the poles of both `balls` on the line through their centres and their
@@ -164,7 +211,7 @@ fn seats_on_the_centre_line(balls: &[Ball; 2], tol: f64) -> Option<[Axis2Placeme
     let circle = MeetingCircle::of(balls)?;
     let [a, b] = balls;
     let hair = HAIR * tol;
-    let farthest = circle.between + (a.radius - b.radius).abs();
+    let farthest = farthest_apart(&circle, balls);
     if farthest.is_nan() || farthest <= tol {
         return None;
     }
@@ -259,56 +306,222 @@ fn whole_ball(k: &Kernel, b: &mut Brep) -> Result<Option<Ball>> {
     }))
 }
 
-/// Turns two whole balls about their own centres so that the poles of both lie on the line
-/// through the centres, where the circle their surfaces meet in passes beside a pole or the
-/// balls lie a hair apart (the module's case). The balls are the same point sets to rounding,
-/// their entities and attributes the same. Any other pair is left as it is, and so are both
-/// balls when either cannot be read or turned: the step only ever helps the boolean, so a
-/// failure of it is no failure of the boolean.
-///
-/// # Errors
-///
-/// A cancellation.
-pub(crate) fn seat_balls_on_their_centre_line(
-    k: &mut Kernel,
-    first: &mut Brep,
-    second: &mut Brep,
-) -> Result<()> {
-    // one face each, before anything is read
-    if first.face_list().len() != 1 || second.face_list().len() != 1 {
-        return Ok(());
+/// Sets how the spheres of `b`'s faces take a point's latitude
+/// ([`crate::surface::sphere::Sphere::set_latitude_from_axis`]).
+fn set_latitudes_from_axis(b: &mut Brep, on: bool) -> Result<()> {
+    for f in b.face_list().to_vec() {
+        if let Some(surface) = b.face_mut(f)?.surface.as_mut() {
+            // (asked first: `kind_mut` is for a surface about to change)
+            if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
+                if let SurfaceKind::Sphere(sphere) = surface.kind_mut() {
+                    sphere.set_latitude_from_axis(on);
+                }
+            }
+        }
     }
-    let (Some(Some(a)), Some(Some(b))) =
-        (probe(whole_ball(k, first))?, probe(whole_ball(k, second))?)
-    else {
-        return Ok(());
+    Ok(())
+}
+
+/// Whether `b`'s first face is on a sphere that takes a point's latitude from its axis.
+fn latitude_from_axis(b: &Brep) -> Result<bool> {
+    let Some(&face) = b.face_list().first() else {
+        return Ok(false);
     };
-    let own = [first.tolerance(), second.tolerance()]
-        .into_iter()
-        .filter(|t| t.is_finite() && *t > UNINIT_TOL && *t != USE_DEFAULT)
-        .fold(0.0, f64::max);
-    let tol = if own > 0.0 {
-        own
-    } else {
-        k.tolerances.zone_tol_3d
-    };
-    let Some([to_a, to_b]) = seats_on_the_centre_line(&[a, b], tol) else {
-        return Ok(());
-    };
-    let turn_a = Axis2Placement::from_to(&a.seat, &to_a);
-    let turn_b = Axis2Placement::from_to(&b.seat, &to_b);
-    // both or neither: the second is turned inside the first one's rollback
-    let turned = first.with_rollback(
-        |first| {
-            p5::transform(k, first, &turn_a, None, false)?;
-            second.with_rollback(
-                |second| p5::transform(k, second, &turn_b, None, false),
-                Result::is_ok,
-            )
-        },
-        Result::is_ok,
-    );
-    probe(turned).map(|_| ())
+    Ok(b.face(face)?.surface.as_ref().is_some_and(
+        |s| matches!(s.kind(), SurfaceKind::Sphere(sphere) if sphere.latitude_from_axis),
+    ))
+}
+
+/// How the balls of a [`BallPair`] are laid for one try at the boolean.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lay {
+    /// As they are.
+    AsGiven,
+    /// As they are, every latitude taken from the distance to the sphere's axis, which a boolean
+    /// refused with the other latitudes may build with.
+    LatitudeFromAxis,
+    /// Turned about their centres, their poles on the line through them.
+    Turned,
+}
+
+/// What a try's result is ([`BallPair::judge`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    /// Valid, with the volume the two balls give.
+    Right,
+    /// One of the balls given back whole, where the result is another body.
+    GivenBack,
+    /// Neither.
+    Wrong,
+}
+
+/// Two whole balls of the module's case: they lie a hair apart, or meet in a circle that passes
+/// beside a pole of either.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct BallPair {
+    /// The balls as they lie.
+    balls: [Ball; 2],
+    /// The circle they meet in.
+    circle: MeetingCircle,
+    /// Their seats on the line through their centres.
+    seats: [Axis2Placement; 2],
+    /// Whether they lie a hair apart everywhere.
+    hair: bool,
+    /// Whether they are given with their latitudes taken from the axis already.
+    from_axis: bool,
+}
+
+impl BallPair {
+    /// The pair `first` and `second` are, `None` for any other operands, and for balls that
+    /// cannot be read: trying them turned only ever helps the boolean.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    pub(crate) fn of(k: &Kernel, first: &mut Brep, second: &mut Brep) -> Result<Option<Self>> {
+        // one face each, before anything is read
+        if first.face_list().len() != 1 || second.face_list().len() != 1 {
+            return Ok(None);
+        }
+        let (Some(Some(a)), Some(Some(b))) =
+            (probe(whole_ball(k, first))?, probe(whole_ball(k, second))?)
+        else {
+            return Ok(None);
+        };
+        let own = [first.tolerance(), second.tolerance()]
+            .into_iter()
+            .filter(|t| t.is_finite() && *t > UNINIT_TOL && *t != USE_DEFAULT)
+            .fold(0.0, f64::max);
+        let tol = if own > 0.0 {
+            own
+        } else {
+            k.tolerances.zone_tol_3d
+        };
+        let balls = [a, b];
+        let (Some(circle), Some(seats)) = (
+            MeetingCircle::of(&balls),
+            seats_on_the_centre_line(&balls, tol),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            balls,
+            circle,
+            seats,
+            hair: farthest_apart(&circle, &balls) <= HAIR * tol,
+            from_axis: latitude_from_axis(first)? || latitude_from_axis(second)?,
+        }))
+    }
+
+    /// The ways to lay the balls, in the order they are tried. A hair apart no fillet fits on
+    /// their neck, so they are turned first; elsewhere what builds as the balls lie is kept.
+    pub(crate) const fn lays(&self) -> &'static [Lay] {
+        match (self.hair, self.from_axis) {
+            (true, _) => &[Lay::Turned, Lay::AsGiven],
+            (false, true) => &[Lay::AsGiven, Lay::Turned],
+            (false, false) => &[Lay::AsGiven, Lay::LatitudeFromAxis, Lay::Turned],
+        }
+    }
+
+    /// Lays the balls `first` and `second`, copies of the pair's own, as `lay` says. The balls
+    /// are the same point sets to rounding, their entities and attributes the same.
+    ///
+    /// # Errors
+    ///
+    /// Those of the turn.
+    pub(crate) fn lay(
+        &self,
+        k: &mut Kernel,
+        lay: Lay,
+        first: &mut Brep,
+        second: &mut Brep,
+    ) -> Result<()> {
+        match lay {
+            Lay::AsGiven => Ok(()),
+            Lay::LatitudeFromAxis => {
+                set_latitudes_from_axis(first, true)?;
+                set_latitudes_from_axis(second, true)
+            }
+            Lay::Turned => {
+                let [a, b] = &self.balls;
+                let [to_a, to_b] = &self.seats;
+                let turn_a = Axis2Placement::from_to(&a.seat, to_a);
+                let turn_b = Axis2Placement::from_to(&b.seat, to_b);
+                p5::transform(k, first, &turn_a, None, false)?;
+                p5::transform(k, second, &turn_b, None, false)
+            }
+        }
+    }
+
+    /// `result` of balls laid as `lay` says, its spheres taking a point's latitude as they were
+    /// given.
+    ///
+    /// # Errors
+    ///
+    /// Those of reading the faces.
+    pub(crate) fn lay_back(&self, lay: Lay, result: &mut Brep) -> Result<()> {
+        if lay == Lay::LatitudeFromAxis {
+            set_latitudes_from_axis(result, false)?;
+        }
+        Ok(())
+    }
+
+    /// What `result` is as `operation` of the pair. It is right where it passes the whole check
+    /// with the tolerances a boolean's result gets, and measures what the two balls give
+    /// ([`MeetingCircle::volume`]). A result that cannot be checked or measured is not.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation.
+    pub(crate) fn judge(
+        &self,
+        k: &mut Kernel,
+        result: &Brep,
+        operation: BooleanOperation,
+    ) -> Result<Verdict> {
+        if result.face_list().is_empty() {
+            return Ok(Verdict::Wrong);
+        }
+        let Some(mut copy) = probe(brep_copy(k, result))? else {
+            return Ok(Verdict::Wrong);
+        };
+        if probe(update_tolerances_after_boolean(k, &mut copy))?.is_none() {
+            return Ok(Verdict::Wrong);
+        }
+        let Some(measured) = probe(brep_volume_default(k, &mut copy, MEASURED))? else {
+            return Ok(Verdict::Wrong);
+        };
+        let verdict = self.of_volume(measured, operation);
+        if verdict != Verdict::Right {
+            return Ok(verdict);
+        }
+        let valid = probe(check_brep(k, &mut copy, CheckLevel::Level2))?
+            .is_some_and(|check| check.is_valid());
+        Ok(if valid {
+            Verdict::Right
+        } else {
+            Verdict::Wrong
+        })
+    }
+
+    /// The verdict of a result that measures `measured`: a ball given back where it is nearer to
+    /// that ball's volume than to its own, and the two differ by more than is measured.
+    fn of_volume(&self, measured: f64, operation: BooleanOperation) -> Verdict {
+        let own = self.circle.volume(&self.balls, operation);
+        let balls = self.balls.map(|ball| ball.volume());
+        let larger = balls[0].max(balls[1]);
+        let off = (measured - own).abs();
+        let given_back = balls.into_iter().any(|ball| {
+            (ball - own).abs() > 10.0 * MEASURED * larger && (measured - ball).abs() < off
+        });
+        if given_back {
+            Verdict::GivenBack
+        } else if off <= VOLUME_SLACK * larger {
+            Verdict::Right
+        } else {
+            Verdict::Wrong
+        }
+    }
 }
 
 #[cfg(test)]
@@ -433,5 +646,55 @@ mod tests {
         // 9e-5 apart: 5 * 3e-5 / 9e-5 = 1.7 up, less than half, turned
         let b = ball(Vec3::new(0.0, 9e-5, 0.0), 5.0 - 3e-5);
         assert!(seats_on_the_centre_line(&[a, b], TOL).is_some());
+    }
+
+    /// Balls of radius 5 with centres 6 apart: each cap past the middle plane is 2 high and holds
+    /// `pi 4 (15 - 2) / 3 = 52 pi / 3`, the ball `500 pi / 3`. So both hold `104 pi / 3`, the
+    /// union `896 pi / 3` and a difference `396 pi / 3`. A result that measures a whole ball is
+    /// one given back.
+    #[test]
+    fn the_volume_of_two_balls_tells_one_given_back() {
+        let balls = [ball(Vec3::ZERO, 5.0), ball(Vec3::new(6.0, 0.0, 0.0), 5.0)];
+        let circle = MeetingCircle::of(&balls).unwrap();
+        let pair = BallPair {
+            balls,
+            circle,
+            seats: [balls[0].seat, balls[1].seat],
+            hair: false,
+            from_axis: false,
+        };
+        for (operation, thirds) in [
+            (BooleanOperation::Intersection, 104.0),
+            (BooleanOperation::Union, 896.0),
+            (BooleanOperation::Difference, 396.0),
+        ] {
+            let own = thirds * PI / 3.0;
+            assert!((circle.volume(&balls, operation) - own).abs() < 1e-11 * own);
+            assert_eq!(pair.of_volume(own, operation), Verdict::Right);
+            assert_eq!(
+                pair.of_volume(500.0 * PI / 3.0, operation),
+                Verdict::GivenBack
+            );
+            assert_eq!(pair.of_volume(own * 1.001, operation), Verdict::Wrong);
+        }
+        // 1.45e-5 apart the union is `pi r^2 d` more than one ball, 2.2e-6 of it
+        let b = ball(Vec3::new(1.45e-5, 0.0, 0.0), 5.0);
+        let balls = [balls[0], b];
+        let near = BallPair {
+            balls,
+            circle: MeetingCircle::of(&balls).unwrap(),
+            hair: true,
+            ..pair
+        };
+        let one = 500.0 * PI / 3.0;
+        assert_eq!(
+            near.of_volume(one, BooleanOperation::Union),
+            Verdict::GivenBack
+        );
+        let union = one + PI * 25.0 * 1.45e-5;
+        assert_eq!(
+            near.of_volume(union, BooleanOperation::Union),
+            Verdict::Right
+        );
     }
 }
