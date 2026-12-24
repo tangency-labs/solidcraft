@@ -2588,7 +2588,13 @@ fn extrude_body_name_row_shows_for_new_body_and_a_typed_name_is_sent() {
     // Editing shows the name the body has, and keeps it.
     open(&mut h);
     assert!(shows(&h));
-    assert_eq!(sent(&h).as_deref(), Some("Main"));
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("body_name"), Some(&json!("Main")));
+    // An unchanged name is not sent, so the feature keeps its own (#29701).
+    assert_eq!(sent(&h), None);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(h.app.session.world_state().unwrap().body("Main").is_some());
+    open(&mut h);
     // Join and Cut hide the row and send no name.
     for operation in [1, 2] {
         if let Some(Kind::Extrude { operation: op, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
@@ -3261,6 +3267,31 @@ fn rib_and_web_take_a_name_as_the_feature_is_made() {
     }
 }
 
+#[test]
+fn rib_draft_and_pull_survive_opening_the_feature_editor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XY", "offset": 15, "name": "R"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[10, 20], [30, 20]], "ids": ["l1"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app
+            .run(command, json!({"sketch":"R", "curves":["l1"], "direction":"normal", "thickness":2, "draft":"2 deg", "pull":"Z", "name":"Fin"}))
+            .unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Fin"}})).unwrap();
+        h.frames(6);
+        let d = h.app.dialog.as_ref().unwrap();
+        let crate::dialogs::Kind::Rib { draft, pull, .. } = &d.kind else { panic!("rib") };
+        assert!(!draft.is_empty());
+        assert_eq!(serde_json::from_str::<Value>(pull).unwrap(), json!([0.0, 0.0, 1.0]));
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        let fin = h.app.session.doc.find_feature("Fin").unwrap();
+        assert!(matches!(fin.kind, FeatureKind::Rib { draft: Some(_), pull: Some(_), .. }));
+    }
+}
+
 /// The distance typed in the Extrude window.
 fn window_distance(h: &Harness) -> String {
     match h.app.dialog.as_ref().map(|d| &d.kind) {
@@ -3339,7 +3370,7 @@ fn extrude_from_the_parent_onto_a_moved_parts_face_joins_it() {
 }
 
 /// An extrude made without picking profiles, from a square with a round hole, saves the default
-/// as a rule (`drawn_material`) that follows the sketch (#33362). Edited with its picks
+/// as a rule (`drawn_material_filled`) that follows the sketch (#33362). Edited with its picks
 /// unchanged, it keeps the rule, so a later redraw of the outline still builds; picking a profile
 /// saves that pick instead.
 #[test]
@@ -3355,13 +3386,13 @@ fn an_unchanged_edit_keeps_the_default_profile_rule() {
         let FeatureKind::Extrude { profiles, .. } = &h.app.session.doc.find_feature("Depth").unwrap().kind else { panic!("extrude") };
         profiles.clone()
     };
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     open(&mut h);
     let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
-    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material"}), "{:?}", commands[0]);
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type":"drawn_material_filled"}), "{:?}", commands[0]);
     h.step(&json!({"widget":"OK"})).unwrap();
     h.frames(4);
-    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterialFilled);
     // Picking the plate's region again is a pick: it is saved as that pick.
     let id = h.app.session.doc.find_feature("Depth").unwrap().id;
     let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
