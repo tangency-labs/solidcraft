@@ -2069,7 +2069,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(joint) = t.doc.assembly.joints.iter().find(|j| j.id == id && !j.suppressed) else { continue };
             let Some(value) = want.iter().find(|(j, _)| *j == id).and_then(|(_, q)| q.get(index)) else { continue };
             let Some(past) = super::limit_warnings::beyond(joint, index, *value) else { continue };
-            let said = || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
+            let said =
+                || format!("joint `{}` ({}), the first at step {}: {}", joint.name, past.name, (step * 1000.0).round() / 1000.0, past.phrase());
             limited.entry((id, index)).or_insert_with(|| (0, said())).0 += 1;
         }
         let (r, sol) = drive_with_contact(&mut t, &want, &keyed(&m))?;
@@ -2110,7 +2111,9 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     warnings.extend(
-        limited.into_values().map(|(n, said)| format!("{n} of {samples} samples ask for a value beyond the limits of {said}; it is held at the limit")),
+        limited
+            .into_values()
+            .map(|(n, said)| format!("{n} of {samples} samples ask for a value beyond the limits of {said}; it is held at the limit")),
     );
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
