@@ -29,6 +29,12 @@
 //! kernel's distance to the face as it is trimmed), and the faces of the regions no point
 //! picks are taken out.
 //!
+//! Edges are cut at parameters or points by the kernel's split (`MakeVertexSplitEdge`), on a
+//! sheet or a solid ([`split_edges`]), with each cut's vertex and each cut edge's pieces named
+//! by record index; where a cut would fall is the split's own near-end test, asked without
+//! cutting ([`edge_cut_lands`]). [`split_edges_at`] is the boolean's crease split, kept on its
+//! own solid-only contract.
+//!
 //! Faces are record indices ([`Order`]). Ops sequences the kernel's calls and compares what they
 //! return; it computes nothing. Every operation works on a copy: its operands are unchanged.
 
@@ -39,16 +45,20 @@ use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
+use solidcore::curve::from_parameters::RecordParameters;
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::are_same_to_tol;
 use solidcore::kernel::Kernel;
 use solidcore::query::api_queries::face_internal_point;
+use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p10::merge_curves_on_surface;
 use solidcore::topology::brep::p2::{is_manifold_solid, is_sheets};
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_mapped, edit_brep, with_kernel_callbacks,
 };
 use solidcore::topology::brep::p5::remove_faces_notified;
+use solidcore::topology::brep::p9::{split_lands, SplitLands};
+use solidcore::topology::edgeuse::p1::edge_is_lamina;
 use solidcore::topology::face::p4 as face_p4;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::topology::{edge, vertex, Brep, EdgeId, FaceId, NamingScheme, VertexId};
@@ -269,13 +279,43 @@ pub fn split_face_by_curves(
     Ok((b, regions))
 }
 
+/// Whether `b` is one or more sheets, each open or closed: [`is_sheets`], or a body whose edges
+/// are lamina or manifold and that bounds empty space only (every region beside the infinite one
+/// void), as open sheets joined all round make one, alone or beside open ones. A body with
+/// material is neither.
+fn is_sheets_open_or_closed(k: &mut Kernel, b: &Brep) -> solidcore::Result<bool> {
+    if is_sheets(k, b)? {
+        return Ok(true);
+    }
+    let infinite = b.infinite_region();
+    let regions = brep_p1::regions(b, None)?;
+    if regions.len() < 2 {
+        return Ok(false);
+    }
+    for r in regions {
+        if Some(r) != infinite && b.region(r)?.is_void() != 1 {
+            return Ok(false);
+        }
+    }
+    if is_manifold_solid(b)? {
+        return Ok(true);
+    }
+    for e in brep_p1::edges(b, None)? {
+        if !edge_is_lamina(b, e)? && !edge::is_manifold(b, e)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Sheet `body` imprinted with the complete bounded cutting `sheet` in a copy: the copy, its
 /// record order, the connected region of each record face (named by the region's lowest
 /// face), and the copy's tolerance. Faces are in one region when they meet at an edge the
 /// imprint did not make; the imprint's common edges delimit the regions. Original face joins
-/// remain traversable unless the cutter meets them. With `closed`, `body` may also be one
-/// closed manifold shell (a closed sheet), whose regions are cut the same way. Both operands
-/// are unchanged.
+/// remain traversable unless the cutter meets them. Either operand may be a closed sheet
+/// ([`is_sheets_open_or_closed`]). With `closed`, `body` may also be a closed manifold body
+/// that holds material (a closed sheet a caller keeps as one), whose regions are cut the same
+/// way. Both operands are unchanged.
 ///
 /// # Errors
 /// [`Error::Argument`] for the same operand twice or an operand that is not one or more sheets
@@ -303,14 +343,14 @@ fn sheet_regions(
     let (cut, common, tolerance) = run_on(name, &[("brep", body), ("sheet", sheet)], |k| {
         let mut a = {
             let b = body.lock();
-            if !(is_sheets(k, &b)? || (closed && is_manifold_solid(&b)?)) {
+            if !(is_sheets_open_or_closed(k, &b)? || (closed && is_manifold_solid(&b)?)) {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
         };
         let mut t = {
             let b = sheet.lock();
-            if !is_sheets(k, &b)? {
+            if !is_sheets_open_or_closed(k, &b)? {
                 return Ok(Err(Error::Argument));
             }
             brep_copy(k, &b)?
@@ -368,7 +408,8 @@ fn sheet_regions(
 /// connected regions nearest `points`. Intersections are the boolean's common edges, not
 /// extended face surfaces; original face joins remain traversable unless the cutter meets
 /// them ([`sheet_regions`]). Picks use distances to exact trimmed faces, with the body's own
-/// tolerance deciding an ambiguous pick on the cut. Both operands and their provenance are
+/// tolerance deciding an ambiguous pick on the cut. Either may be a closed sheet (a closed
+/// body with nothing inside), which a trim opens. Both operands and their provenance are
 /// preserved.
 ///
 /// # Errors
@@ -787,6 +828,10 @@ pub fn remove_extending_neighbours_capping_round_ends(
     remove_extended_feature_capped(body, order, faces, false, distance, &caps)
 }
 
+/// One try of [`remove_extending_neighbours_retrying`], by its place in their order: the healed
+/// body and its history, or `None` where that try does not close the loop.
+pub type ExtensionTry<'a> = dyn Fn(&usize) -> Option<(Body, History)> + Sync + 'a;
+
 /// [`remove_extending_neighbours`], and where solidcore's own distance leaves the patch open
 /// (a long round's loop extends a curved neighbour round past where it meets the others),
 /// [`remove_extending_neighbours_by`] a quarter, a sixteenth and a sixty-fourth of the body's
@@ -797,38 +842,62 @@ pub fn remove_extending_neighbours_capping_round_ends(
 /// try that fails is followed by a shorter one, one that does not close ends the search. `None`
 /// where no try closes the loop; a try that fails is passed over like one that does not close.
 ///
+/// The four tries without caps share nothing (each edits a copy of `body`), so `first` makes
+/// them: given their places in that order and the try itself, it answers with what the first
+/// place that closes the loop gives, made in turn (`places.iter().find_map(attempt)`) or beside
+/// each other.
+///
 /// # Errors
 /// [`Error::Cancelled`] when the work is cancelled; the error of the body's box.
 pub fn remove_extending_neighbours_retrying(
     body: &Body,
     order: &Order,
     faces: &[usize],
+    first: impl FnOnce(&[usize], &ExtensionTry<'_>) -> Option<(Body, History)>,
 ) -> Result<Option<(Body, History)>> {
     let passed_over = |e: Error| match e {
         Error::Cancelled => Err(e),
         _ if crate::cancel::is_cancelled() => Err(Error::Cancelled),
-        _ => Ok(None),
+        _ => Ok(()),
     };
-    if let Some(removed) = remove_extending_neighbours(body, order, faces).or_else(passed_over)? {
+    // (the box read once, by the first try that needs it)
+    let shorter: std::sync::OnceLock<Result<[f64; 3]>> = std::sync::OnceLock::new();
+    let shorter = || {
+        shorter
+            .get_or_init(|| {
+                read_body("remove_extending_neighbours_retrying", body, |k, b| {
+                    solidcore::blend::feature_executive::shorter_ext_dists(k, b)
+                })
+            })
+            .clone()
+    };
+    let attempt = |&place: &usize| {
+        let removed = match place.checked_sub(1) {
+            None => remove_extending_neighbours(body, order, faces),
+            Some(i) => match shorter() {
+                Ok(distances) => {
+                    let d = *distances.get(i)?;
+                    remove_extending_neighbours_by(body, order, faces, d)
+                }
+                Err(_) => return None,
+            },
+        };
+        removed.ok().flatten()
+    };
+    if let Some(removed) = first(&[0, 1, 2, 3], &attempt) {
         return Ok(Some(removed));
     }
-    let shorter = read_body("remove_extending_neighbours_retrying", body, |k, b| {
-        solidcore::blend::feature_executive::shorter_ext_dists(k, b)
-    })?;
-    for d in shorter {
-        if let Some(removed) =
-            remove_extending_neighbours_by(body, order, faces, d).or_else(passed_over)?
-        {
-            return Ok(Some(removed));
-        }
+    if crate::cancel::is_cancelled() {
+        return Err(Error::Cancelled);
     }
+    let shorter = shorter()?;
     for d in [None].into_iter().chain(shorter.map(Some)) {
         match remove_extending_neighbours_capping_round_ends(body, order, faces, d) {
             Ok(Some(removed)) => return Ok(Some(removed)),
             // no round end to cap, or capped it does not close: a shorter distance changes
             // neither
             Ok(None) => return Ok(None),
-            Err(e) => passed_over(e).map(drop)?,
+            Err(e) => passed_over(e)?,
         }
     }
     Ok(None)
@@ -1077,8 +1146,310 @@ pub fn remove_ring_groove(
     Ok(Some((Body::held(solid, proof), history)))
 }
 
-/// Most cuts one [`split_edges_at`] takes.
+/// Most cuts one [`split_edges`] or [`split_edges_at`] takes.
 const MAX_EDGE_CUTS: usize = 4096;
+
+/// Where a cut goes on its edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CutAt {
+    /// The edge's own parameter: its record's `interval` parameter (the `nurbs` form's, where
+    /// the record has one), strictly inside the operand edge's record interval. It is mapped
+    /// once onto the kernel's parameter (`RecordParameters`: a line's record parameter is its
+    /// STEP parameter, the kernel's its NURB parameter), by the same map [`edge_cut_lands`]
+    /// uses. The pieces of a cut edge keep its parameter, so a later cut needs no other map.
+    Parameter(f64),
+    /// A point: cut at the parameter of the nearest point of the piece of the edge it lies on,
+    /// within that piece's tolerance (as [`split_edges_at`] cuts).
+    Point([f64; 3]),
+}
+
+/// One cut: an operand edge and where on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeCut {
+    /// The operand edge, its index in the order given.
+    pub edge: usize,
+    /// Where on it.
+    pub at: CutAt,
+}
+
+/// What one cut did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutMade {
+    /// A new vertex, a record index of the result.
+    Vertex(usize),
+    /// The cut fell on a vertex already there: by the kernel's own test ([`edge_cut_lands`]),
+    /// or, for a point, within the tolerance of a piece that holds it of that piece's end.
+    OnVertex(usize),
+    /// A point farther than its tolerance from every piece of its edge ([`CutAt::Point`] only).
+    Missed,
+}
+
+/// A piece of a cut operand edge in the result.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Piece {
+    /// The piece, a record index of the result.
+    pub edge: usize,
+    /// Its interval in the result's record: on the operand edge's record parameter.
+    pub interval: [f64; 2],
+}
+
+/// What [`split_edges`] made.
+pub struct EdgesSplit {
+    /// The cut body and its history, in its record order; `None` where no cut made a vertex
+    /// (every cut [`CutMade::OnVertex`] or [`CutMade::Missed`]): the operand stands.
+    pub split: Option<(Body, History)>,
+    /// One per cut, in the order given. Vertex indices are the result's (the operand's when
+    /// `split` is `None`).
+    pub cuts: Vec<CutMade>,
+    /// Each operand edge a cut made a vertex on (its operand index, ascending), with its pieces
+    /// in the result in increasing parameter.
+    pub pieces: Vec<(usize, Vec<Piece>)>,
+}
+
+/// Where a cut on an operand edge would fall ([`edge_cut_lands`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lands {
+    /// Strictly inside the edge: a cut there makes a new vertex.
+    Inside,
+    /// On the edge's start vertex, a record index of the operand.
+    AtStart(usize),
+    /// On the edge's end vertex, a record index of the operand.
+    AtEnd(usize),
+}
+
+/// A copy of `body` (a sheet or a solid) with each cut made, in the order given: an edge may be
+/// cut several times, each cut going on the piece that holds it. Each new vertex is the edge
+/// curve's point at the cut's parameter, and the two pieces keep the edge's curve, its
+/// parameter and its tolerance; faces, surfaces and other edges are not changed. History in
+/// the result's record order: every face kept, each piece from its edge. A cut that falls on a
+/// vertex already there is [`CutMade::OnVertex`] and edits nothing: one whose point meets an
+/// end vertex of its piece within the larger of the edge's and the body's tolerance (as point
+/// cuts always have), else one the split's own near-end test puts on an end. A point off its
+/// edge is [`CutMade::Missed`].
+///
+/// So a piece is never shorter than its edge's tolerance where its end vertices' tolerances are
+/// at least the edge's: the first rule keeps the cut farther than the edge's tolerance from
+/// both ends' points, and the split keeps it at least each end vertex's tolerance along the
+/// curve. A piece can come out shorter than the edge's tolerance (and fail the validity
+/// check's edge length test) only beside an end vertex whose tolerance is below the edge's,
+/// the cut within the gap between that vertex's point and its curve's end; on a curved piece,
+/// also by the difference between the split's 10-sample length and the check's 5-sample one.
+/// A solid result with such a piece is refused by its contract; a sheet's runs no check.
+///
+/// The result contract: a manifold solid in (`is_manifold_solid`) is finished as
+/// [`split_edges_at`] finishes it, a proved solid; anything else must have faces. No proof of
+/// the input is made. The operand is unchanged, on success and on every error.
+///
+/// # Errors
+/// [`Error::Argument`] for no cuts, more than [`MAX_EDGE_CUTS`], an edge index past the edges,
+/// a parameter or point that is not finite, or a parameter not strictly inside its operand
+/// edge's record interval; [`Error::NotSolidBecause`] for a solid input whose result is not a
+/// proved solid; the kernel's errors.
+pub fn split_edges(body: &Body, order: &Order, cuts: &[EdgeCut]) -> Result<EdgesSplit> {
+    let finite = |c: &EdgeCut| match c.at {
+        CutAt::Parameter(t) => t.is_finite(),
+        CutAt::Point(p) => p.iter().all(|x| x.is_finite()),
+    };
+    if cuts.is_empty()
+        || cuts.len() > MAX_EDGE_CUTS
+        || cuts
+            .iter()
+            .any(|c| c.edge >= order.edges.len() || !finite(c))
+    {
+        return Err(Error::Argument);
+    }
+    // each parameter strictly inside its operand edge's record interval, and its kernel
+    // parameter, read from the operand
+    let parameters = cuts
+        .iter()
+        .filter_map(|c| match c.at {
+            CutAt::Parameter(s) => Some((c.edge, s)),
+            CutAt::Point(_) => None,
+        })
+        .map(|(i, s)| Ok((order::edge(order, i)?, s)))
+        .collect::<Result<Vec<_>>>()?;
+    let mut kernel_parameters = if parameters.is_empty() {
+        Vec::new()
+    } else {
+        read_body("split_edges", body, |k, b| {
+            let mut maps = BTreeMap::new();
+            let mut out = Vec::new();
+            for &(e, s) in &parameters {
+                let Some(t) = kernel_parameter(k, b, e, s, &mut maps)? else {
+                    return Ok(None);
+                };
+                out.push(t);
+            }
+            Ok(Some(out))
+        })?
+        .ok_or(Error::Argument)?
+    }
+    .into_iter();
+    let (result, mapped) = body.copy_with_order(order)?;
+    let solid = read_body("split_edges", &result, |_, b| is_manifold_solid(b))?;
+    let mut picked = Vec::new();
+    for c in cuts {
+        let at = match c.at {
+            CutAt::Parameter(_) => {
+                let t = kernel_parameters
+                    .next()
+                    .ok_or_else(|| Error::Internal("split_edges: a parameter unmapped".into()))?;
+                KernelCutAt::Parameter(t)
+            }
+            CutAt::Point([x, y, z]) => KernelCutAt::Point(solidcore::math::Point3::new(x, y, z)),
+        };
+        picked.push((order::edge(&mapped, c.edge)?, at));
+    }
+    let mut done = None;
+    let recorded = history::recorded_if_changed_in_order(&result, &mapped, Made::Plain, || {
+        let cut = with_body("split_edges", &result, |k, b| cut_edges(k, b, &picked))?;
+        let made = cut.made;
+        done = Some(cut);
+        Ok(made)
+    })?;
+    let cut = done.ok_or_else(|| Error::Internal("split_edges: the cut gave no answer".into()))?;
+    let Some((history, record, out)) = recorded else {
+        // nothing cut: the operand stands, its vertices named in its own order
+        return Ok(EdgesSplit {
+            split: None,
+            cuts: cuts_made(&cut.cuts, &mapped.vertices)?,
+            pieces: Vec::new(),
+        });
+    };
+    let expect = if solid { Expect::SOLID } else { Expect::FACES };
+    let (brep, proof) = run_taking("finish_split_edges", &[("brep", &result)], |k| {
+        finish_proved(k, result.take_held().0, expect)
+    })??;
+    let made = cuts_made(&cut.cuts, &out.vertices)?;
+    let pieces = pieces_made(&cut, cuts, &picked, &record, &out.edges)?;
+    Ok(EdgesSplit {
+        split: Some((Body::held(brep, proof), history)),
+        cuts: made,
+        pieces,
+    })
+}
+
+/// Each cut's outcome, its vertex named by its index in `vertices` (a record order's).
+fn cuts_made(made: &[KernelCutMade], vertices: &[VertexId]) -> Result<Vec<CutMade>> {
+    let mut at: BTreeMap<VertexId, usize> = BTreeMap::new();
+    for (i, &v) in vertices.iter().enumerate() {
+        at.entry(v).or_insert(i);
+    }
+    let index = |v: VertexId| {
+        at.get(&v).copied().ok_or_else(|| {
+            Error::Internal("split_edges: a cut's vertex is not in the record".into())
+        })
+    };
+    made.iter()
+        .map(|m| match *m {
+            KernelCutMade::Vertex(v) => index(v).map(CutMade::Vertex),
+            KernelCutMade::OnVertex(v) => index(v).map(CutMade::OnVertex),
+            KernelCutMade::Missed => Ok(CutMade::Missed),
+            KernelCutMade::Unanswered => Err(Error::Internal(
+                "split_edges: the kernel's split named no vertex".into(),
+            )),
+        })
+        .collect()
+}
+
+/// The pieces of each operand edge a cut made a vertex on (operand index ascending), each a
+/// record index of `edges` (the result's record order) with its interval in `record` (the
+/// result's), in increasing parameter.
+fn pieces_made(
+    cut: &EdgesCut,
+    cuts: &[EdgeCut],
+    picked: &[(EdgeId, KernelCutAt)],
+    record: &solidcore_record::brep::Brep,
+    edges: &[EdgeId],
+) -> Result<Vec<(usize, Vec<Piece>)>> {
+    // the result's record edges of each kernel edge (more than one where the record splits an
+    // edge only sheet faces use more than twice)
+    let mut at: BTreeMap<EdgeId, Vec<usize>> = BTreeMap::new();
+    for (r, &e) in edges.iter().enumerate() {
+        at.entry(e).or_default().push(r);
+    }
+    let operands: BTreeMap<usize, EdgeId> = cuts
+        .iter()
+        .zip(picked)
+        .map(|(c, &(e, _))| (c.edge, e))
+        .collect();
+    let mut out = Vec::new();
+    for (i, e) in operands {
+        let Some(list) = cut.pieces.get(&e).filter(|l| l.len() > 1) else {
+            continue;
+        };
+        let mut of = Vec::new();
+        for x in list {
+            let Some(records) = at.get(x) else {
+                return Err(Error::Internal(
+                    "split_edges: a piece is not in the record".into(),
+                ));
+            };
+            for &edge in records {
+                let Some(piece) = record.edges.get(edge) else {
+                    return Err(Error::Internal(
+                        "split_edges: a piece is not in the record".into(),
+                    ));
+                };
+                of.push(Piece {
+                    edge,
+                    interval: piece.interval,
+                });
+            }
+        }
+        of.sort_by(|a, b| {
+            a.interval[0]
+                .total_cmp(&b.interval[0])
+                .then(a.interval[1].total_cmp(&b.interval[1]))
+                .then(a.edge.cmp(&b.edge))
+        });
+        out.push((i, of));
+    }
+    Ok(out)
+}
+
+/// Where a cut at `t` on operand edge `edge` (its index in `order`) would fall, without
+/// cutting, decided as [`split_edges`] decides it: on an end vertex whose point meets the
+/// curve's point at `t` within the larger of the edge's and the body's tolerance (the rule
+/// point cuts follow), else by the split's own near-end test ([`split_lands`]). So
+/// a lone cut by [`split_edges`] at `t` makes a new vertex where this answers
+/// [`Lands::Inside`] and is [`CutMade::OnVertex`] of the end vertex this names otherwise. It
+/// edits nothing, not even the inexact mark the split puts on an end it reaches by length.
+///
+/// It answers for the uncut edge only. Among several cuts on one edge, each falls on the piece
+/// an earlier cut left, whose ends include the earlier cuts' vertices: two parameters closer
+/// than the tolerance both answer [`Lands::Inside`] here, while [`split_edges`] makes the
+/// second [`CutMade::OnVertex`] of the first's vertex. A caller placing several cuts merges
+/// those closer than the tolerance itself.
+///
+/// # Errors
+/// [`Error::Argument`] for an edge index past the edges, or a `t` that is not finite or not
+/// strictly inside the edge's record interval; the kernel's errors.
+pub fn edge_cut_lands(body: &Body, order: &Order, edge: usize, t: f64) -> Result<Lands> {
+    if edge >= order.edges.len() || !t.is_finite() {
+        return Err(Error::Argument);
+    }
+    let e = order::edge(order, edge)?;
+    read_body("edge_cut_lands", body, |k, b| {
+        let Some(t) = kernel_parameter(k, b, e, t, &mut BTreeMap::new())? else {
+            return Ok(None);
+        };
+        let index = |v: VertexId| {
+            order.vertices.iter().position(|&w| w == v).ok_or_else(|| {
+                SolidError::invalid_input(
+                    "trim::edge_cut_lands",
+                    "the record order names no vertex at the edge's end",
+                )
+            })
+        };
+        Ok(Some(match parameter_lands(k, b, e, t)? {
+            SplitLands::Inside => Lands::Inside,
+            SplitLands::AtStart(v) => Lands::AtStart(index(v)?),
+            SplitLands::AtEnd(v) => Lands::AtEnd(index(v)?),
+        }))
+    })?
+    .ok_or(Error::Argument)
+}
 
 /// Each edge given (by its index in `order`) cut at the point given with it, a point of the
 /// edge strictly inside it: a vertex put there and the edge made two pieces on its own curve.
@@ -1087,6 +1458,10 @@ const MAX_EDGE_CUTS: usize = 4096;
 /// edge history in record order, each piece from its edge; `None` where no point cut an edge
 /// (each at an end of its edge, or off it by more than the edge's tolerance). The operand is
 /// unchanged.
+///
+/// Its result is always a proved solid, so a sheet is refused: the boolean's crease split
+/// runs it after every boolean and passes over its errors, so it keeps its own path (a sheet
+/// cut is [`split_edges`]'s).
 ///
 /// # Errors
 /// [`Error::Argument`] for no cuts, more than [`MAX_EDGE_CUTS`], an edge index past the edges
@@ -1110,12 +1485,14 @@ pub fn split_edges_at(
         .map(|&(i, [x, y, z])| {
             Ok((
                 order::edge(&mapped, i)?,
-                solidcore::math::Point3::new(x, y, z),
+                KernelCutAt::Point(solidcore::math::Point3::new(x, y, z)),
             ))
         })
         .collect::<Result<Vec<_>>>()?;
     let history = history::recorded_if_changed(&result, &mapped, Made::Plain, || {
-        with_body("split_edges_at", &result, |k, b| cut_edges(k, b, &picked))
+        with_body("split_edges_at", &result, |k, b| {
+            cut_edges(k, b, &picked).map(|cut| cut.made)
+        })
     })?;
     let Some(history) = history else {
         return Ok(None);
@@ -1126,66 +1503,243 @@ pub fn split_edges_at(
     Ok(Some((Body::held(solid, proof), history)))
 }
 
-/// [`split_edges_at`]'s edit: each edge of `cuts` cut at its point, on the piece of it the point
-/// lies on, strictly inside that piece (its ends' points more than the piece's tolerance away).
-/// Whether any cut was made.
+/// Where one cut goes on its edge of the copy.
+#[derive(Clone, Copy, Debug)]
+enum KernelCutAt {
+    /// A kernel parameter of the edge ([`kernel_parameter`]).
+    Parameter(f64),
+    Point(solidcore::math::Point3),
+}
+
+/// What one cut did on the copy, by kernel vertex.
+#[derive(Clone, Copy, Debug)]
+enum KernelCutMade {
+    Vertex(VertexId),
+    OnVertex(VertexId),
+    Missed,
+    /// The kernel's split neither cut nor named the end it fell on (never seen: its parameter
+    /// is inside the piece's interval and editing is on).
+    Unanswered,
+}
+
+/// What [`cut_edges`] did.
+struct EdgesCut {
+    /// Whether a cut made a vertex.
+    made: bool,
+    /// Each cut's outcome, in order.
+    cuts: Vec<KernelCutMade>,
+    /// Each edge given and its pieces, in the order the cuts made them.
+    pieces: BTreeMap<EdgeId, Vec<EdgeId>>,
+}
+
+impl crate::session::Answer for EdgesCut {}
+
+/// [`split_edges`]' and [`split_edges_at`]'s edit: each edge of `cuts` cut on the piece of it
+/// the cut is on. A point goes on the piece nearest it within the piece's tolerance, strictly
+/// inside it (its ends' points more than the piece's tolerance away), at the parameter of its
+/// nearest point; a parameter goes on the piece whose interval holds it, and falls on an end
+/// vertex of that piece where its curve point meets it as a point cut's would ([`end_met`]).
+/// Either is cut by the kernel's split, which refuses a parameter near an end and names that
+/// end.
 fn cut_edges(
     k: &mut Kernel,
     b: &mut Brep,
-    cuts: &[(EdgeId, solidcore::math::Point3)],
-) -> solidcore::Result<bool> {
+    cuts: &[(EdgeId, KernelCutAt)],
+) -> solidcore::Result<EdgesCut> {
     // each edge given and the pieces the cuts so far made of it
     let mut pieces: BTreeMap<EdgeId, Vec<EdgeId>> = BTreeMap::new();
     let mut made = false;
+    let mut outcomes = Vec::new();
     let editing = b.editing_enabled();
     b.set_editing_enabled(true);
     let mut run = || -> solidcore::Result<()> {
-        for &(e, p) in cuts {
+        for &(e, at) in cuts {
             let on: Vec<EdgeId> = pieces.entry(e).or_insert_with(|| vec![e]).clone();
-            let mut best: Option<(EdgeId, f64, f64)> = None;
-            for x in on {
-                let Some(c) = solidcore::query::edge::closest_point(k, b, x, p)? else {
+            let picked = match at {
+                KernelCutAt::Point(p) => point_on(k, b, &on, p)?,
+                KernelCutAt::Parameter(t) => {
+                    let x = parameter_on(b, &on, t)?;
+                    match parameter_end(k, b, x, t)? {
+                        Some(v) => Err(KernelCutMade::OnVertex(v)),
+                        None => Ok((x, t)),
+                    }
+                }
+            };
+            let (x, t) = match picked {
+                Ok(xt) => xt,
+                Err(outcome) => {
+                    outcomes.push(outcome);
                     continue;
-                };
-                let tol = b.edge(x)?.tolerance.max(b.tolerance());
-                let (s, z) = edge::start_end_vertices(b, x)?;
-                let mut off_ends = true;
-                for v in [s, z].into_iter().flatten() {
-                    off_ends &= solidcore::query::vertex_meet::points_meet(
-                        vertex::point(b, v)?,
-                        tol,
-                        p,
-                        0.0,
-                    )
-                    .is_none();
                 }
-                if c.distance <= tol && off_ends && best.is_none_or(|(_, _, d)| c.distance < d) {
-                    best = Some((x, c.parameter, c.distance));
-                }
-            }
-            let Some((x, t, _)) = best else {
-                continue;
             };
             let out = with_kernel_callbacks(k, b, |k, b, env| {
                 solidcore::topology::brep::p9::make_vertex_split_edge(k, b, x, t, env, &curve_ref)
             })?;
             b.refresh_cached_topology();
-            if let (true, Some(two)) = (out.split, out.edges) {
-                if let Some(list) = pieces.get_mut(&e) {
-                    for n in two {
-                        if !list.contains(&n) {
-                            list.push(n);
+            let outcome = match (out.split, out.edges) {
+                (true, Some(two)) => {
+                    if let Some(list) = pieces.get_mut(&e) {
+                        for n in two {
+                            if !list.contains(&n) {
+                                list.push(n);
+                            }
                         }
                     }
+                    made = true;
+                    out.vertex
+                        .map_or(KernelCutMade::Unanswered, KernelCutMade::Vertex)
                 }
-                made = true;
-            }
+                (true, None) => KernelCutMade::Unanswered,
+                (false, _) => out
+                    .vertex
+                    .map_or(KernelCutMade::Unanswered, KernelCutMade::OnVertex),
+            };
+            outcomes.push(outcome);
         }
         Ok(())
     };
     let r = run();
     b.set_editing_enabled(editing);
-    r.map(|()| made)
+    r.map(|()| EdgesCut {
+        made,
+        cuts: outcomes,
+        pieces,
+    })
+}
+
+/// The piece of `on` a point cut goes on, and its parameter there: of the pieces within their
+/// tolerance of `p` whose ends are not, the nearest (the first of equals). Where there is
+/// none, what the cut is: on the end vertex of the first piece within its tolerance of `p`
+/// whose end is too (that piece's start before its end), else missed.
+fn point_on(
+    k: &Kernel,
+    b: &Brep,
+    on: &[EdgeId],
+    p: solidcore::math::Point3,
+) -> solidcore::Result<std::result::Result<(EdgeId, f64), KernelCutMade>> {
+    let mut best: Option<(EdgeId, f64, f64)> = None;
+    let mut at_end = None;
+    for &x in on {
+        let Some(c) = solidcore::query::edge::closest_point(k, b, x, p)? else {
+            continue;
+        };
+        let (tol, met) = end_met(b, x, p)?;
+        if c.distance <= tol {
+            if met.is_none() {
+                if best.is_none_or(|(_, _, d)| c.distance < d) {
+                    best = Some((x, c.parameter, c.distance));
+                }
+            } else if at_end.is_none() {
+                at_end = met;
+            }
+        }
+    }
+    Ok(match (best, at_end) {
+        (Some((x, t, _)), _) => Ok((x, t)),
+        (None, Some(v)) => Err(KernelCutMade::OnVertex(v)),
+        (None, None) => Err(KernelCutMade::Missed),
+    })
+}
+
+/// The tolerance a point cut on piece `x` is held to, the larger of the edge's and the body's,
+/// and the end vertex of `x` a cut at `p` falls on: the first of its start and end whose point
+/// meets `p` within that tolerance (`points_meet`). The rule point cuts have always followed
+/// ([`split_edges_at`]); parameter cuts and [`edge_cut_lands`] follow it too, at the curve's
+/// point ([`parameter_end`]). A cut it lets through is farther than the edge's tolerance from
+/// both of its piece's end vertices, so neither new piece is shorter than its tolerance (the
+/// validity check's edge length test), to the gap between an end vertex and its curve's end.
+fn end_met(
+    b: &Brep,
+    x: EdgeId,
+    p: solidcore::math::Point3,
+) -> solidcore::Result<(f64, Option<VertexId>)> {
+    let tol = b.edge(x)?.tolerance.max(b.tolerance());
+    let (s, z) = edge::start_end_vertices(b, x)?;
+    let mut met = None;
+    for v in [s, z].into_iter().flatten() {
+        let meets =
+            solidcore::query::vertex_meet::points_meet(vertex::point(b, v)?, tol, p, 0.0).is_some();
+        if meets && met.is_none() {
+            met = Some(v);
+        }
+    }
+    Ok((tol, met))
+}
+
+/// The end vertex of piece `x` a cut at its kernel parameter `t` falls on by [`end_met`], at the
+/// edge curve's point at `t`.
+fn parameter_end(k: &Kernel, b: &Brep, x: EdgeId, t: f64) -> solidcore::Result<Option<VertexId>> {
+    let curve =
+        b.edge(x)?.curve.as_ref().ok_or_else(|| {
+            SolidError::invalid_input("trim::split_edges", "an edge without a curve")
+        })?;
+    Ok(end_met(b, x, curve.evaluate_point(k, t)?)?.1)
+}
+
+/// Where a cut at kernel parameter `t` on the uncut edge `e` falls, as [`cut_edges`] decides it:
+/// on an end vertex by [`parameter_end`] (the start where it is both ends' vertex), else by
+/// the split's own test ([`split_lands`]).
+fn parameter_lands(k: &Kernel, b: &Brep, e: EdgeId, t: f64) -> solidcore::Result<SplitLands> {
+    match parameter_end(k, b, e, t)? {
+        Some(v) if edge::start_vertex(b, e)? == Some(v) => Ok(SplitLands::AtStart(v)),
+        Some(v) => Ok(SplitLands::AtEnd(v)),
+        None => split_lands(k, b, e, t),
+    }
+}
+
+/// The piece of `on` a cut at kernel parameter `t` goes on: of the pieces starting at or before
+/// `t`, the one starting last (so the upper of two at a cut already made there), and the first
+/// piece for a `t` before every start. The pieces part the edge's kernel interval, and `t` maps
+/// a record parameter strictly inside the edge's record interval. Only a line's map rounds: a
+/// conic's and a spline's record parameter is the kernel's, and the record moves a spline's
+/// interval ends onto its knots only inward, so its record interval lies inside the kernel's.
+/// So `t` is inside the kernel interval, or past an end by a line map's rounding, where the
+/// split's own test puts it on that end.
+fn parameter_on(b: &Brep, on: &[EdgeId], t: f64) -> solidcore::Result<EdgeId> {
+    let mut at: Option<(EdgeId, f64)> = None;
+    let mut first: Option<(EdgeId, f64)> = None;
+    for &x in on {
+        let start = b.edge(x)?.interval.min();
+        if start <= t && at.is_none_or(|(_, s)| start > s) {
+            at = Some((x, start));
+        }
+        if first.is_none_or(|(_, s)| start < s) {
+            first = Some((x, start));
+        }
+    }
+    at.or(first)
+        .map(|(x, _)| x)
+        .ok_or_else(|| SolidError::invalid_input("trim::split_edges", "a cut edge without pieces"))
+}
+
+/// The kernel parameter of record parameter `s` on edge `e` (the record's parameters of each
+/// edge read once, in `maps`): the one map [`split_edges`] and [`edge_cut_lands`] both use, so
+/// they always agree. `None` where `s` is not strictly inside the edge's record interval.
+fn kernel_parameter(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    s: f64,
+    maps: &mut BTreeMap<EdgeId, RecordParameters>,
+) -> solidcore::Result<Option<f64>> {
+    let edge = b.edge(e)?;
+    let curve = edge
+        .curve
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input("trim::split_edges", "an edge without a curve"))?;
+    let map = if let Some(map) = maps.get(&e) {
+        *map
+    } else {
+        let map = RecordParameters::of(k, curve, &edge.interval)?;
+        maps.insert(e, map);
+        map
+    };
+    let [lo, hi] = map.interval;
+    let inside = lo < s && s < hi;
+    if !inside {
+        return Ok(None);
+    }
+    map.kernel(k, curve, s).map(Some)
 }
 
 /// Try an annular closure on the selected faces of the copy.

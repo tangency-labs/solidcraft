@@ -711,7 +711,7 @@ fn fillet_window_rounds_the_corner_between_two_picked_lines() {
 }
 
 /// #35963: a radius that needs the whole of a 5 mm wall removes the wall, and the status line names
-/// it and what was held on it, with an Undo button. A radius that leaves a part of it says nothing.
+/// it and the constraint that went with it, with an Undo button. A point held on the wall stays held. A radius that leaves a part of it says nothing.
 #[test]
 fn fillet_window_says_which_line_its_radius_used_up() {
     for (radius, used_up) in [("4.9 mm", false), ("5 mm", true)] {
@@ -720,6 +720,8 @@ fn fillet_window_says_which_line_its_radius_used_up() {
         h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"ids":["floor"]})).unwrap();
         h.app.run("sketch.line", json!({"points":["floor.end",[30,5]],"ids":["wall"]})).unwrap();
         h.app.run("sketch.point", json!({"point":"on:wall:30,2"})).unwrap();
+        let beside = h.app.run("sketch.point", json!({"point":[26,3]})).unwrap()["point"].clone();
+        h.app.run("sketch.dimension", json!({"entities":[beside,"wall"],"value":4})).unwrap();
         h.settle();
         h.step(&json!({"start":"sketch.fillet"})).unwrap();
         {
@@ -739,7 +741,7 @@ fn fillet_window_says_which_line_its_radius_used_up() {
         assert_eq!(h.app.status_undo, used_up, "{radius}: {:?}", h.app.status);
         if used_up {
             let (msg, _, error) = h.app.status.clone().expect("the fillet says what it removed");
-            assert!(!error && msg.contains("line wall") && msg.contains("Coincident"), "{msg}");
+            assert!(!error && msg.contains("line wall") && msg.contains("Dimension") && !msg.contains("Coincident"), "{msg}");
         }
     }
 }
