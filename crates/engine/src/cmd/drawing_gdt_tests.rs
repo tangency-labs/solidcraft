@@ -1132,6 +1132,48 @@ fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_fac
     }
 }
 
+/// #36555: past 400 steps a face is named only by its place on its body (`Cleat:face:0`), which says
+/// no step. What is saved on it is then the step's that made the body, also while that is suppressed:
+/// a datum, the length of an edge, a height between two faces, and a distance between two corners that
+/// runs between no faces.
+#[test]
+fn a_query_by_step_finds_what_is_on_a_body_named_past_the_naming_depth() {
+    let cube = |id: u64, name: String, corner: [u64; 3], size: [&str; 3]| {
+        let [length, width, height] = size;
+        json!({
+            "id": id, "name": name, "type": "box", "body_names": [name], "corner": corner,
+            "length": length, "width": width, "height": height, "operation": "new_body"
+        })
+    };
+    let mut features: Vec<Value> = (0..400).map(|i| cube(i + 1, format!("B{i}"), [20 * i, 0, 0], ["10"; 3])).collect();
+    features.push(cube(401, "Cleat".into(), [0, 100, 0], ["50", "20", "20"]));
+    let mut doc = solidcraft_doc::Document::new("Long");
+    doc.features = serde_json::from_value(Value::Array(features)).unwrap();
+    doc.next_id = 402;
+    let mut s = Session::new(doc);
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [25, 110, 20]}, "at": [25, 40]}));
+    let corner = |x: u32, z: u32| json!({"vertex": [x, 100, z], "body": "Cleat"});
+    for (entities, kind, text_at) in [
+        (json!([{"edge": [25, 100, 20], "body": "Cleat"}]), "auto", [25, 30]),
+        (json!([corner(0, 0), corner(0, 20)]), "vertical", [-20, 10]),
+        (json!([corner(0, 0), corner(50, 20)]), "aligned", [30, 5]),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": text_at}));
+    }
+    let all = run(&mut s, "annotation.query", json!({"members": true}));
+    assert_eq!(all["total"], 4, "{all}");
+    for target in all["items"].as_array().unwrap().iter().flat_map(|item| item["targets"].as_array().unwrap()) {
+        assert!(target["name"].as_str().unwrap().starts_with("Cleat:face:"), "{target}");
+        assert_eq!(target["made_by"], 401, "{target}");
+    }
+    let of = |s: &mut Session, step: &str| ids(&run(s, "annotation.query", json!({"feature": step})));
+    assert_eq!(of(&mut s, "Cleat"), ids(&all));
+    assert!(of(&mut s, "B0").is_empty());
+    run(&mut s, "timeline.suppress", json!({"feature": "Cleat"}));
+    assert_eq!(of(&mut s, "Cleat"), ids(&all), "suppressed");
+}
+
 /// #36555: a height taken from two corners is the step's that made the faces it runs between, not the
 /// one's that cut the corners there; with a corner gone it is found by either.
 #[test]

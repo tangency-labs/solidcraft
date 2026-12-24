@@ -139,15 +139,28 @@ impl Row<'_> {
     fn makers(&self, s: &Session) -> BTreeSet<u64> {
         let (plane, now) = (self.host.plane, &self.host.now);
         let between = self.record.constraint().map(|c| faces_between(s, plane, now, c)).unwrap_or_default();
-        let mut makers: BTreeSet<u64> = between.iter().filter_map(|face| made_by(s, &face.name)).collect();
+        let mut makers: BTreeSet<u64> = between.iter().map(|face| made_by(s, &face.name).unwrap_or(face.origin_feature)).collect();
         for (target, _) in self.targets(s) {
             if target.kind != "vertex" {
-                makers.extend(made_by(s, &target.name));
+                makers.extend(self.maker(s, &target));
             } else if between.is_empty() {
+                makers.extend(self.maker(s, &target));
                 makers.extend(features_named(&target.name));
             }
         }
         makers
+    }
+
+    /// The feature that made `target`, one of [`Row::targets`]: the one its name says. A name that
+    /// says none, as past the naming depth, where a face is only a place on its body
+    /// (`Cleat:face:0`), leaves the feature that made the body: the one the reference was saved
+    /// with, or for a dimension, whose links save none, the body's.
+    fn maker(&self, s: &Session, target: &ReferenceResult) -> Option<u64> {
+        made_by(s, &target.name).or_else(|| match self.record.controls() {
+            Some(ModelControls::Face { face, .. }) => Some(face.origin_feature),
+            Some(ModelControls::Edge { edge, .. }) => Some(edge.origin_feature),
+            _ => body_maker(s, &target.body),
+        })
     }
 
     /// The faces, edges and corners it is on, each with how it stands: what it measures, for one on
@@ -256,13 +269,20 @@ fn parts(s: &Session, reference: &ReferenceResult) -> Vec<ReferencePart> {
     }
 }
 
-/// The feature that made the face or edge called `name`. An edge between two features' faces came
-/// with the later one: a hole's rim is the hole's, not the plate's.
+/// The feature that made the face or edge called `name`, when the name says. An edge between two
+/// features' faces came with the later one: a hole's rim is the hole's, not the plate's.
 fn made_by(s: &Session, name: &str) -> Option<u64> {
     let read = EdgeName::parse(name).ok()?;
     // A deleted feature is no longer in the timeline: the edge went with it.
     let at = |id: &u64| s.doc.features.iter().position(|f| f.id == *id).unwrap_or(usize::MAX);
     read.faces.iter().filter_map(FaceName::feature).map(|f| f.0).max_by_key(at)
+}
+
+/// The feature that made body `name`. A suppressed one's body isn't in the model, but the feature
+/// keeps its name.
+fn body_maker(s: &Session, name: &str) -> Option<u64> {
+    let made = s.model.state().body(name).map(|b| b.feature);
+    made.or_else(|| s.doc.features.iter().find(|f| f.body_names.iter().any(|own| own == name)).map(|f| f.id))
 }
 
 fn query(s: &mut Session, p: &Value) -> Result<Value> {
@@ -414,7 +434,7 @@ fn requirement(s: &Session, row: Row<'_>, wrong: &mut Findings<'_>, members: boo
         .map(|(reference, status)| {
             let gone = kind_of(status, "its reference");
             let status = gone.as_ref().and_then(|(kind, _)| standing(*kind)).unwrap_or(StatusWord::Ok);
-            TargetResult { made_by: made_by(s, &reference.name), reference, status, why: gone.map(|(_, why)| why) }
+            TargetResult { made_by: row.maker(s, &reference), reference, status, why: gone.map(|(_, why)| why) }
         })
         .filter(|target| members || target.status != StatusWord::Ok)
         .collect();

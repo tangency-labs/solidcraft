@@ -256,7 +256,7 @@ pub struct RequirementFinding {
 pub struct TargetResult {
     #[serde(flatten)]
     pub reference: ReferenceResult,
-    /// The feature that made it, by id.
+    /// The feature that made it, by id: the one that made its body, where its name doesn't say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub made_by: Option<u64>,
     pub status: StatusWord,
