@@ -44,11 +44,6 @@ impl HPoint {
             w,
         }
     }
-    /// How far two homogeneous points are apart: the sum of the four coordinates' differences.
-    pub fn apart(&self, o: &HPoint) -> f64 {
-        let d = *self - *o;
-        d.x.abs() + d.y.abs() + d.z.abs() + d.w.abs()
-    }
     /// The Cartesian point, if the weight is usable.
     pub fn project(self) -> Option<Vec3> {
         let p = Vec3::new(self.x / self.w, self.y / self.w, self.z / self.w);

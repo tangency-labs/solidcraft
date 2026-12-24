@@ -140,7 +140,7 @@ use cad_values::Vec3;
 use solidcore_nurbs::form_fill::level::level_ends;
 use solidcore_nurbs::form_fill::ring::RingEdge;
 use solidcore_nurbs::form_fill::weights_agree;
-use solidcore_nurbs::knot_cut::gather_knots;
+use solidcore_nurbs::knot_cut::{gather_knots, one_point_within};
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;
@@ -353,7 +353,8 @@ fn on_unit(edge: &IsoEdge, scale: f64, [a, b]: [f64; 2], reverse: bool) -> Splin
 fn piece_on_unit(p: usize, knots: &[f64], h: &[HPoint], [a, b]: [f64; 2], reverse: bool) -> SplineResult<Curve> {
     let (mut knots, mut points) = segment(p, knots, h, a, b)?;
     // A knot a rounding error inside an end of the piece is that end.
-    gather_knots(p, &mut knots, &mut points, &[], BREAK_TOL * (b - a), HPoint::apart);
+    let one_point = one_point_within(&points, ONE_POINT);
+    gather_knots(p, &mut knots, &mut points, &[], BREAK_TOL * (b - a), one_point);
     let map = |k: f64| if reverse { (b - k) / (b - a) } else { (k - a) / (b - a) };
     let mut knots: Vec<f64> = knots.iter().map(|k| map(*k)).collect();
     if reverse {
@@ -398,6 +399,10 @@ const NEAR_BREAK: f64 = 1e-3;
 /// so little moves the curve by that share of its length, well within a face's tolerance.
 const MOST_CUT_TOL: f64 = 1e-9;
 
+/// How far (mm) a side may move where a knot gathered on a cut takes a control point with it: a
+/// tenth of the kernel's distance for one point.
+const ONE_POINT: f64 = 1e-7;
+
 /// `c` with each knot within [`BREAK_TOL`] of one of `breaks` (increasing) moved onto it, and
 /// each within it of an end of the domain onto the end; the ends themselves never move. Knots
 /// that then repeat more often than the degree allows go with their control points (solidcore's
@@ -410,7 +415,8 @@ fn snapped(c: &Curve, breaks: &[f64]) -> SplineResult<Curve> {
 fn snapped_within(c: &Curve, breaks: &[f64], tol: f64) -> SplineResult<Curve> {
     let p = c.space.degree();
     let (mut knots, mut points) = (c.space.knots().to_vec(), c.points.clone());
-    if !gather_knots(p, &mut knots, &mut points, breaks, tol, HPoint::apart) {
+    let one_point = one_point_within(&points, ONE_POINT);
+    if !gather_knots(p, &mut knots, &mut points, breaks, tol, one_point) {
         return Ok(c.clone());
     }
     Ok(Curve { space: Space::new(p, knots)?, points })

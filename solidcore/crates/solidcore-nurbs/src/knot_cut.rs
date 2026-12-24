@@ -2,6 +2,10 @@
 //! controls given as plain numbers (NURBS Book eq. 5.10, §5.3). Moved unchanged from solidcore's
 //! `eval::pcurve`, which re-exports these and turns a [`SegmentError`] into its `SolidError`.
 
+use cad_geom::bezier::HPoint;
+use cad_geom::vec_geom::Vec3Geom as _;
+use cad_values::Vec3;
+
 /// Most knots a cut takes. A record spline of `131_072` controls has at most degree 16, so at
 /// most `131_089` knots; `262_144` covers that.
 pub const MAX_KNOTS: usize = 1 << 18;
@@ -318,26 +322,25 @@ pub fn drop_unsupported_knots<T>(degree: usize, knots: &mut Vec<f64>, points: &m
 /// For knots that a map of the parameter left a rounding error beside the place they belong on.
 /// Moving a knot by at most `tol` moves the curve by at most about `tol` times its speed. Knots
 /// that meet on one place can repeat there more often than a continuous spline's may (`degree`
-/// times inside, `degree + 1` at an end). The spans between them had shrunk to `tol`, so on a curve
-/// of bounded speed the control points those spans had to themselves are one point to the same
-/// rounding: the extra knots go with those points, the curve's own first and last points always
-/// kept. A curve can also run a real distance within so short a span (a corner drawn in `1e-13`
-/// of the parameter). Then a point is there to be lost, and nothing is gathered. Measured by
-/// `apart`, the distance of two control points (of homogeneous ones, with the weight): each point
-/// that goes must be within `2 degree tol / (hi - lo)` times the length of the control polygon of
-/// the one kept for it, twice what the curve's mean speed (at most `degree` steps of the polygon
-/// per span) covers in `tol`.
+/// times inside, `degree + 1` at an end). The spans between them had shrunk to `tol`, and the
+/// extra knots go with the control points those spans had to themselves, the curve's own first
+/// and last points always kept. On a curve of bounded speed these points are the one kept beside
+/// them, to the same rounding. A curve can also run a real distance within so short a span (a
+/// corner drawn in `1e-13` of the parameter), so `one_point` is asked of each point that goes
+/// and the one kept for it, and where it says no nothing is gathered ([`one_point_within`] for
+/// homogeneous points).
 ///
-/// Returns whether anything changed. Left alone: such a curve, counts that do not match the degree, knots that
-/// are not finite, descend or are not clamped, a domain not wider than `4 tol`, and a vector that
-/// already repeats a knot more often than that (a spline that may truly jump there).
+/// Returns whether anything changed. Left alone: such a curve, counts that do not match the
+/// degree, knots that are not finite, descend or are not clamped, a domain not wider than
+/// `4 tol`, and a vector that already repeats a knot more often than that (a spline that may
+/// truly jump there).
 pub fn gather_knots<T>(
     degree: usize,
     knots: &mut Vec<f64>,
     points: &mut Vec<T>,
     places: &[f64],
     tol: f64,
-    apart: impl Fn(&T, &T) -> f64,
+    one_point: impl Fn(&T, &T) -> bool,
 ) -> bool {
     let (Some(&lo), Some(&hi)) = (knots.first(), knots.last()) else {
         return false;
@@ -380,11 +383,6 @@ pub fn gather_knots<T>(
     // passes through at the run's left is `at - 1`, and the `n` after it have no span left. At
     // the start the curve's own first point is point 0, and at the end its own last one is the
     // one kept instead.
-    let length: f64 = points
-        .windows(2)
-        .map(|w| if let [a, b] = w { apart(a, b) } else { 0.0 })
-        .sum();
-    let near = 2.0 * degree as f64 * tol / (hi - lo) * length;
     let mut drop_knots = vec![false; knots.len()];
     let mut drop_points = vec![false; points.len()];
     for (at, end, n) in excess_knots(degree, &moved) {
@@ -393,11 +391,11 @@ pub fn gather_knots<T>(
             Some(RunEnd::Finish) => (at.saturating_sub(1), points.len() - 1),
             None => (at, at.saturating_sub(1)),
         };
-        let one_point = points.get(kept).is_some_and(|kept| {
-            let mut going = points.iter().skip(from).take(n);
-            going.all(|p| apart(p, kept) <= near)
-        });
-        if n > 0 && !one_point {
+        let Some(kept) = points.get(kept) else {
+            return false;
+        };
+        let mut going = points.iter().skip(from).take(n);
+        if !going.all(|p| one_point(p, kept)) {
             return false;
         }
         for flag in drop_knots.iter_mut().skip(at).take(n) {
@@ -413,6 +411,31 @@ pub fn gather_knots<T>(
     let mut flags = drop_points.into_iter();
     points.retain(|_| !flags.next().unwrap_or(false));
     true
+}
+
+/// Whether putting one control point `(w' P', w')` of the rational curve on `points` in the place
+/// of another `(w P, w)` moves the curve by at most `most`, at every parameter.
+///
+/// With `N` the point's basis function and `W'` the new denominator, the curve `C` moves by
+/// `N (w' (P' - P) + (w' - w) (P - C)) / W'`. The weights are positive, so `N w' <= W'` and
+/// `W'` is at least the least weight; `C` and `P` lie in the hull of the control points, no
+/// farther apart than the control polygon is long. So the move is at most
+/// `|P' - P| + |w' - w| / w_min * length`. A weight that is not positive, or a point that is not
+/// finite, is no point's equal.
+pub fn one_point_within(points: &[HPoint], most: f64) -> impl Fn(&HPoint, &HPoint) -> bool {
+    let least = points.iter().map(|p| p.w).fold(f64::INFINITY, f64::min);
+    let places: Vec<Vec3> = points.iter().filter_map(|p| p.project()).collect();
+    let whole = least > 0.0 && places.len() == points.len();
+    let length: f64 = places
+        .windows(2)
+        .map(|w| if let [a, b] = w { a.dist(*b) } else { 0.0 })
+        .sum();
+    move |a, b| {
+        let (Some(p), Some(q)) = (a.project(), b.project()) else {
+            return false;
+        };
+        whole && p.dist(q) + (a.w - b.w).abs() / least * length <= most
+    }
 }
 
 /// Which end of the knot vector a run of equal knots is.
@@ -446,7 +469,9 @@ fn excess_knots(
 
 #[cfg(test)]
 mod unsupported_knot_tests {
-    use super::{drop_unsupported_knots, gather_knots};
+    use super::{drop_unsupported_knots, gather_knots, one_point_within};
+    use cad_geom::bezier::HPoint;
+    use cad_values::Vec3;
 
     /// The curve at `t`, by the basis recurrence on the span that holds `t`.
     fn at(degree: usize, knots: &[f64], points: &[f64], t: f64) -> f64 {
@@ -539,7 +564,8 @@ mod unsupported_knot_tests {
                 .collect();
             let (mut k, mut p) = (knots.clone(), points.clone());
             assert!(
-                gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12, |a, b| (a - b).abs()),
+                gather_knots(degree, &mut k, &mut p, &[0.5], 1e-12, |a, b| (a - b).abs()
+                    <= 1e-10),
                 "{knots:?}"
             );
             assert_eq!(k, want);
@@ -559,12 +585,12 @@ mod unsupported_knot_tests {
     /// spline, or has nothing beside a place, is left as it is.
     #[test]
     fn gathering_leaves_the_ends_and_what_it_cannot_take() {
-        let apart = |a: &i32, b: &i32| f64::from((a - b).abs());
+        let one_point = |a: &i32, b: &i32| a == b;
         let knots = vec![0., 0., 0., 0.25, 1., 1., 1.];
         let points = vec![1, 2, 3, 4];
         for places in [&[1e-13, 1.0 - 1e-13][..], &[], &[0.5]] {
             let (mut k, mut p) = (knots.clone(), points.clone());
-            assert!(!gather_knots(2, &mut k, &mut p, places, 1e-12, apart));
+            assert!(!gather_knots(2, &mut k, &mut p, places, 1e-12, one_point));
             assert_eq!((&k, &p), (&knots, &points));
         }
         for bad in [
@@ -575,7 +601,7 @@ mod unsupported_knot_tests {
         ] {
             let (mut k, mut p) = (bad.clone(), points.clone());
             assert!(
-                !gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12, apart),
+                !gather_knots(2, &mut k, &mut p, &[0.25 + 1e-13], 1e-12, one_point),
                 "{bad:?}"
             );
             assert_eq!(p, points);
@@ -585,7 +611,7 @@ mod unsupported_knot_tests {
             vec![0., 0., 0.5, 0.5, 0.5 + 1e-13, 1., 1.],
             vec![0, 1, 2, 3, 4],
         );
-        assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, apart));
+        assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, one_point));
         assert_eq!(p.len(), 5);
     }
 
@@ -601,15 +627,32 @@ mod unsupported_knot_tests {
             (vec![0., 0., 0.5, 0.5 + e, 1., 1.], vec![0., 0., 1., 0.]),
         ];
         for (knots, points) in cases {
-            let apart = |a: &f64, b: &f64| (a - b).abs();
+            let one_point = |a: &f64, b: &f64| (a - b).abs() <= 1e-10;
             let (mut k, mut p) = (knots.clone(), points.clone());
-            assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, apart));
+            assert!(!gather_knots(1, &mut k, &mut p, &[0.5], 1e-12, one_point));
             assert_eq!((&k, &p), (&knots, &points));
             // Degree 1: point i is at the knot i + 1.
             let mut even: Vec<f64> = knots[1..knots.len() - 1].to_vec();
-            assert!(gather_knots(1, &mut k, &mut even, &[0.5], 1e-12, apart));
+            assert!(gather_knots(1, &mut k, &mut even, &[0.5], 1e-12, one_point));
             assert_eq!((k.len(), even.len()), (knots.len() - 1, points.len() - 1));
         }
+    }
+
+    /// The bound is a length, however long the curve is elsewhere, and counts the weight: 1e-9 of
+    /// it on a polygon 200 long moves the curve by up to 2e-7.
+    #[test]
+    fn one_point_is_judged_by_how_far_the_curve_moves() {
+        let h = |x: f64, w: f64| HPoint::weighted(Vec3::new(x, 0.0, 0.0), w);
+        // A corner 1 high beside a segment 1e12 long.
+        let long = [h(0.0, 1.0), h(1.0, 1.0), h(0.0, 1.0), h(1e12, 1.0)];
+        assert!(!one_point_within(&long, 1e-7)(&long[1], &long[0]));
+        assert!(one_point_within(&long, 1e-7)(&long[2], &long[0]));
+        let points = [h(0.0, 1.0), h(0.0, 1.0 + 1e-9), h(200.0, 1.0)];
+        assert!(!one_point_within(&points, 1e-7)(&points[1], &points[0]));
+        assert!(one_point_within(&points, 3e-7)(&points[1], &points[0]));
+        // No bound without positive weights.
+        let bad = [h(0.0, 1.0), h(0.0, 1.0), h(1.0, -1.0)];
+        assert!(!one_point_within(&bad, 1e-7)(&bad[1], &bad[0]));
     }
 
     #[test]
