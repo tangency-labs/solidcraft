@@ -1776,9 +1776,10 @@ mod tests {
         assert_eq!(notes_in(&own), 1, "a first save asks nothing and keeps them");
         save_as_to(&mut h, &own);
         assert!(h.app.copy_notes.is_none(), "nor does a save onto its own file");
-        copy_to(&mut h, &h.dir.join("Copy.sc"));
+        let copy = h.dir.join("Copy.sc");
+        copy_to(&mut h, &copy);
         assert!(h.app.copy_notes.is_some() && h.app.saving.is_none() && h.app.file_picker_busy(), "a copy waits for the answer");
-        assert!(!h.dir.join("Copy.sc").exists());
+        assert!(!copy.exists());
         assert_eq!(crate::documents::control(&mut h.app, &json!({}))["saved_notes"], true);
     }
 
@@ -1826,9 +1827,10 @@ mod tests {
         assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
         assert_eq!((notes(&h.app), h.app.session.path.as_deref()), (1, original.to_str()));
 
+        let hosted = h.dir.join("Host.sc");
         let writes = browser_writes(&mut h.app);
         for written in [false, true] {
-            copy_to(&mut h, &h.dir.join("Host.sc"));
+            copy_to(&mut h, &hosted);
             answer(&mut h.app, Answer::LeaveOut);
             let (_, bytes, done) = writes.borrow_mut().pop().unwrap();
             assert!(solidcraft_engine::io::read_design(&bytes).unwrap().design_notes.entries.is_empty());
