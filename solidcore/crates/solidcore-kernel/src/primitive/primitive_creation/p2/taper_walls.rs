@@ -2385,6 +2385,7 @@ fn split_event(
         // moving in at constant speeds cross at a point moving at constant velocity)
         let lines = |w: usize| at_ref(sections.walls, w).map(|w| !w.arc && !w.point);
         let straight_corner = lines(piece.a)? && lines(piece.b)?;
+        let mut path: Vec<(f64, Option<Point3>)> = Vec::new();
         let in_loop = loop_of(live, next, c)?;
         for (s, &member) in in_loop.iter().enumerate() {
             if !member || s == c || s == before {
@@ -2427,11 +2428,18 @@ fn split_event(
                     crosses = true;
                 }
             } else {
-                for k in 1..=SECTION_STEPS {
-                    let f = from + (top - from) * f64::from(k) / f64::from(SECTION_STEPS);
-                    let Some(g) = side(f)? else {
+                // (the corner's way up is the same for every stretch: followed once)
+                if path.is_empty() {
+                    for k in 1..=SECTION_STEPS {
+                        let f = from + (below - from) * f64::from(k) / f64::from(SECTION_STEPS);
+                        path.push((f, sections.at(corner, f)?));
+                    }
+                }
+                for &(f, q) in &path {
+                    let Some(q) = q.filter(|_| f_lo < top) else {
                         break;
                     };
+                    let g = across(wall, f, q, n);
                     if g * g0 <= 0.0 {
                         f_hi = f;
                         crosses = true;
