@@ -13035,6 +13035,30 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
 
+/// A session that keeps failed features (#34504, Allow acceptance of failed features) keeps a new
+/// fillet that fails, in its failed state with the body as it was before it, and its reply says
+/// why; the design saves and reopens with it failing. Off, the fillet is refused.
+#[test]
+fn a_session_that_keeps_failed_features_keeps_a_new_fillet_that_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let too_big = json!({"edges": [[20, 0, 20]], "radius": 100, "name": "Round"});
+    let before = s.doc.clone();
+    assert!(s.execute("solid.fillet", &too_big).is_err());
+    assert_eq!(s.doc, before, "off, the fillet is refused");
+    s.set_keep_failed_features(true);
+    let reply = run(&mut s, "solid.fillet", too_big);
+    let id = reply["feature"].as_u64().unwrap();
+    let error = reply["error"].as_str().map(str::to_string);
+    assert!(error.is_some(), "{reply}");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), error);
+    assert_eq!(reply["created_bodies"], json!([]));
+    assert_eq!(reply["changed_bodies"], json!([]));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let round = reopened.doc.find_feature("Round").map(|f| f.id);
+    assert!(round.and_then(|round| reopened.model.result(round)).is_some_and(|r| r.error.is_some()), "it reopens failing");
+}
+
 /// #31189: a triangular tool of the plate's height against its slanted wall, its side along that
 /// wall 8e-6 outside the plate's and its other side 9° off, leaving the corner the two share
 /// 8e-6 below it. The caps of the two are flush.
