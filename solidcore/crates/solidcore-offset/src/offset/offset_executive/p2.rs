@@ -111,7 +111,7 @@ use crate::topology::brep::p3 as bp3;
 use crate::topology::brep::p4::{shrink_geometry, stitch_faces_with_context};
 use crate::topology::brep::p7::{make_face_with_curves_with_kernel_context, FaceCurvesInput};
 use crate::topology::brep::p9::CurveIdentity;
-use crate::topology::brep::validation::{lost_manifold, standing};
+use crate::topology::brep::validation::{empty_parameters, lost_manifold, standing};
 use crate::topology::proto_topology::p1::CopyBrepMap;
 
 /// Not upstream (#26520): the UV trim curves the face `f` holds on the edge uses `keep`
@@ -513,6 +513,68 @@ fn make_shell_edges_exact(
         key_of: notifications.result_key_of,
     };
     make_edges_on_analytics_exact(kernel, shell, &mut stores)
+}
+
+/// Not upstream (solidcraft#35926): each vertex of `b` with its tolerance.
+fn vertex_balls(b: &Brep) -> Result<Vec<(crate::math::Point3, f64)>> {
+    bp1::vertices(b, None)?
+        .into_iter()
+        .map(|v| b.vertex(v).map(|r| (r.point, r.tolerance)))
+        .collect()
+}
+
+/// Not upstream (solidcraft#35926): the vertices of `result`, just merged, that the merge
+/// made: no vertex of the offset before it (`before`, each with its tolerance) lies within
+/// the two vertices' tolerances of one.
+fn vertices_made(result: &Brep, before: &[(crate::math::Point3, f64)]) -> Result<Vec<VertexId>> {
+    let mut made = Vec::new();
+    for (v, (point, tolerance)) in bp1::vertices(result, None)?
+        .into_iter()
+        .zip(vertex_balls(result)?)
+    {
+        if !before
+            .iter()
+            .any(|&(q, t)| point.distance(q) <= tolerance + t)
+        {
+            made.push(v);
+        }
+    }
+    Ok(made)
+}
+
+/// Not upstream (solidcraft#35926): joins away, in a shell's cavity `result` once its merged
+/// faces are stitched, each vertex of `made` (made by the merge, [`vertices_made`]) left only
+/// splitting one curve. Where the merge finds two copies of one arc (a wall's section by a
+/// step wall, built once on each face) coincident only away from their common end, it splits
+/// both at a vertex a few microns from that end (2.4 µm on a quarter ring rounded on its open
+/// end, with a wall of 0.5); the stitch sews the copies' pieces and leaves the vertex on the
+/// edge between the two faces, marking nothing. Beside a tangent edge of the input the shell's
+/// difference takes it for a crossing and imprints a closed edge there, leaving the round with
+/// no area. The images of the offset's own vertices (an input's rim split among them) are no
+/// vertices the merge made, and all stay. A vertex goes only where the kernel finds it a join
+/// of nothing between two pieces of one curve
+/// ([`crate::topology::vertex::is_topological_vertex_between_curves`]: exactly two edges,
+/// leaving it in one direction, on no pole or seam) and joining them grows no tolerance
+/// ([`crate::topology::brep::p5::remove_topological_joins_between_curves`], which leaves the
+/// body as it was otherwise), one vertex at a time.
+fn join_merge_splits(kernel: &mut Kernel, result: &mut Brep, made: &[VertexId]) -> Result<()> {
+    let live: BTreeSet<VertexId> = bp1::vertices(result, None)?.into_iter().collect();
+    let mut splits = Vec::new();
+    for &v in made {
+        if live.contains(&v)
+            && crate::topology::vertex::is_topological_vertex_between_curves(kernel, result, v)?
+        {
+            splits.push(v);
+        }
+    }
+    if splits.is_empty() {
+        return Ok(());
+    }
+    for v in splits {
+        crate::topology::brep::p5::remove_topological_joins_between_curves(kernel, result, &[v])?;
+    }
+    result.refresh_cached_topology();
+    Ok(())
 }
 
 /// Not upstream (solidcraft#31383): squeezes the edges of a shell that are shorter than their
@@ -2330,6 +2392,13 @@ impl OffsetExecutive {
             }
             collapse_short_shell_edges(kernel, &mut shell, notifications)?;
             make_shell_edges_exact(kernel, &mut shell, notifications)?;
+            // (not upstream, solidcraft#35746) a shell whose difference leaves a face of no
+            // area (its domain a point) or an edge with an empty interval is closed and
+            // manifold, yet has no valid record: refused by name, not left to fail as an
+            // export later
+            if let Some(what) = empty_parameters(&shell)? {
+                return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
+            }
             Ok(shell)
         })();
         if result.is_err() {
@@ -3162,7 +3231,16 @@ impl OffsetExecutive {
                 (BTreeMap::new(), BTreeMap::new())
             };
 
+            // (not upstream, solidcraft#35926) where the vertices stood before the merge
+            let before_merge = match self.offset_brep() {
+                Some(offset) if self.shell_cavity => Some(vertex_balls(offset)?),
+                _ => None,
+            };
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
+            let made_by_merge = match before_merge {
+                Some(before) => vertices_made(&result, &before)?,
+                None => Vec::new(),
+            };
             // (WR-341: this also runs for a solid input whatever `m_bCreateOffsetSolid`
             // says: a sheet's side walls, built for an offset solid, run from the sheet
             // itself and would be taken for excess; a solid has none. A local operation has no
@@ -3192,6 +3270,7 @@ impl OffsetExecutive {
                 let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                 return Err(Failure::new(OP_EXTENDED, OffsetFailure::Unsound { what }).into_error());
             }
+            join_merge_splits(kernel, &mut result, &made_by_merge)?;
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the
@@ -6251,6 +6330,7 @@ pub(super) fn configured_shell_executive(
     let mut executive = configured_executive(original, options.offset);
     executive.set_shell_faces(faces);
     executive.set_create_offset_solid(options.create_offset_solid);
+    executive.shell_cavity = true;
     executive
 }
 

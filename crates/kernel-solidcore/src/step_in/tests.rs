@@ -2087,6 +2087,44 @@ fn a_ball_with_holes_written_without_a_seam_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// The ball written as a half circle turned about the line through its ends, with two flat cuts at
+/// a right angle to each other beside that line and no seam: it is the sphere less a cap at each
+/// cut, 4/3 π 6.5³ − 2 π 1.3² (3 · 6.5 − 1.3) / 3, whether the half circle starts at +x (the
+/// surface's normal then points into the ball, so its face is written `.F.`) or at −x. Read as the
+/// inside of its cuts, it had no volume.
+#[test]
+fn a_ball_written_as_a_turned_half_circle_with_two_cuts_at_a_right_angle_imports_whole() {
+    use std::f64::consts::PI;
+    for (start, sense) in [("1.,0.,0.", "F"), ("-1.,0.,0.", "T")] {
+        let mut file = PoleLoopBall::bounded_by_rims([0.0; 3], 6.5);
+        file.cut([0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.2);
+        file.cut([0.0, 1.0, 0.0], [1.0, 0.0, 0.0], 5.2);
+        let text = file.file();
+        let line = text.lines().find(|l| l.contains("=SPHERICAL_SURFACE(")).unwrap();
+        let ball = line.split_once('=').unwrap().0;
+        let turned = format!(
+            "#9001=CARTESIAN_POINT('',(0.,0.,0.));\n\
+             #9002=DIRECTION('',(0.,1.,0.));\n\
+             #9003=DIRECTION('',({start}));\n\
+             #9004=AXIS2_PLACEMENT_3D('',#9001,#9002,#9003);\n\
+             #9005=CIRCLE('',#9004,6.5);\n\
+             #9006=TRIMMED_CURVE('',#9005,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({PI:?})),.T.,.PARAMETER.);\n\
+             #9007=DIRECTION('',(1.,0.,0.));\n\
+             #9008=AXIS1_PLACEMENT('',#9001,#9007);\n\
+             {ball}=SURFACE_OF_REVOLUTION('',#9006,#9008);"
+        );
+        let text = text.replace(line, &turned).replace(&format!(",{ball},.T.)"), &format!(",{ball},.{sense}.)"));
+        assert!(text.contains(&format!(",{ball},.{sense}.)")), "from {start}: the ball's face");
+        let imp = step_import(&text).unwrap();
+        assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "from {start}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned") || w.contains("left out")), "from {start}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        let volume = 4.0 / 3.0 * PI * 274.625 - 2.0 * PI * 1.69 * 18.2 / 3.0;
+        assert_eq!(m.faces, 3, "from {start}: {:?}", imp.warnings);
+        assert!(rel(m.volume, volume) < 1e-6, "from {start}: volume {} against {volume}", m.volume);
+    }
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
@@ -7662,6 +7700,48 @@ fn edges_written_off_their_spline_face_carry_their_gap_as_their_tolerance() {
         Err(e) => e.to_string().contains("off the face's surface"),
     };
     assert!(refused, "{far:?}");
+}
+
+/// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
+/// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
+/// corner is joined to it.
+///
+/// The kernel's body tolerance is half the file's, 1e-5, and its check takes an edge under 1000
+/// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
+/// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
+/// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
+/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
+/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
+///
+/// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
+/// its area times the gap, `400 x gap`.
+#[test]
+fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
+    let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
+    assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
+    let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
+    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
+        let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
+        let part = &imp.bodies[0].body;
+        let says = |words: &str| imp.warnings.iter().any(|w| w.contains(words));
+        assert_eq!(says("edges lie off their faces' surfaces"), gap > 0.0, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("rebuild the faces there so that they meet"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(says("needs repair"), !sound, "{height}: {:?}", imp.warnings);
+        assert_eq!(crate::validation::check_kept(part).is_ok(), sound, "{height}: the part's own check");
+        let joined = boolean(part, &post, BoolOp::Union).and_then(|made| {
+            let made = made.expect("two solids that overlap");
+            crate::validation::check_kept(&made).map(|()| made)
+        });
+        if !sound {
+            let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
+            continue;
+        }
+        let made = joined.unwrap_or_else(|e| panic!("{height}: {e}"));
+        let volume = measure(&made).unwrap().volume;
+        assert!((volume - 4250.0).abs() <= 400.0 * gap + 1e-6, "{height}: {volume}");
+    }
 }
 
 #[test]
@@ -14573,44 +14653,81 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
     });
 }
 
-/// #38418, `box_top_face_above_its_edges.step`: a 20 x 20 x 10 mm box whose top plane stands
-/// 0.0055 mm above the four edges round it, in a file stating 0.00002 mm. A 5 x 5 x 20 box in its
-/// corner is joined to it.
-///
-/// The kernel's body tolerance is half the file's, 1e-5, and its check takes an edge under 1000
-/// times that, 0.01. The reader gives an edge three times its gap, 1.5 times as the kernel holds
-/// it: 0.00825 at 0.0055, which the check takes, and 0.01005 at 0.0067, which it does not. The
-/// check's own trim raised the first to twice the gap, 0.011, and the part was refused with no
-/// advice. Now the reader gives that part the tolerance its edges need, 1.02 x 0.011 / 1000 =
-/// 1.122e-5, and it is joined; the part 0.0067 off is refused and says what to do.
-///
-/// By hand: `20 x 20 x 10 + 5 x 5 x (20 - 10) = 4250`. The top plane moves the volume by at most
-/// its area times the gap, `400 x gap`.
+/// Two free curves and the sets listing them: a trimmed line with no name of its own, in a
+/// set named "Guides", and a line named "Spine" that two sets list. The set also lists a point.
+const FREE_CURVES: &str = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n\
+     #102=DIRECTION('',(1.,0.,0.));\n\
+     #103=VECTOR('',#102,1.);\n\
+     #104=LINE('',#101,#103);\n\
+     #105=TRIMMED_CURVE('',#104,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+     #106=LINE('Spine',#101,#103);\n\
+     #107=GEOMETRIC_CURVE_SET('Guides',(#101,#105,#106));\n\
+     #108=GEOMETRIC_SET('',(#106));\n\
+     #109=SHAPE_REPRESENTATION('',(#107,#108),$);\n";
+
 #[test]
-fn a_box_with_its_top_face_above_its_edges_joins_or_says_that_it_cannot() {
-    let text = include_str!("../../../../tests/step-regressions/box_top_face_above_its_edges.step");
-    assert_eq!(text.matches("10.0055000000").count(), 1, "the top plane's height");
-    let post = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(5.0, 5.0, 20.0)).unwrap();
-    for (height, gap, sound) in [("10.0000000000", 0.0, true), ("10.0055000000", 0.0055, true), ("10.0067000000", 0.0067, false)] {
-        let imp = step_import(&text.replace("10.0055000000", height)).unwrap();
-        assert_eq!(imp.bodies.len(), 1, "{height}: {:?}", imp.warnings);
-        let part = &imp.bodies[0].body;
-        let says = |words: &str| imp.warnings.iter().any(|w| w.contains(words));
-        assert_eq!(says("edges lie off their faces' surfaces"), gap > 0.0, "{height}: {:?}", imp.warnings);
-        assert_eq!(says("rebuild the faces there so that they meet"), !sound, "{height}: {:?}", imp.warnings);
-        assert_eq!(says("needs repair"), !sound, "{height}: {:?}", imp.warnings);
-        assert_eq!(crate::validation::check_kept(part).is_ok(), sound, "{height}: the part's own check");
-        let joined = boolean(part, &post, BoolOp::Union).and_then(|made| {
-            let made = made.expect("two solids that overlap");
-            crate::validation::check_kept(&made).map(|()| made)
-        });
-        if !sound {
-            let why = joined.err().map(|e| e.to_string()).unwrap_or_default();
-            assert!(why.contains("SMLib's check refuses the result"), "{height}: {why}");
-            continue;
-        }
-        let made = joined.unwrap_or_else(|e| panic!("{height}: {e}"));
-        let volume = measure(&made).unwrap().volume;
-        assert!((volume - 4250.0).abs() <= 400.0 * gap + 1e-6, "{height}: {volume}");
-    }
+fn a_file_of_free_curves_alone_is_refused_saying_so() {
+    // Two curves by hand: #105 (its basis #104 is not listed itself) and #106, listed twice and
+    // counted once. #101 is a point.
+    let text = format!("{HEAD}{FREE_CURVES}{TAIL}");
+    let error = step_import(&text).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file holds only free curves"), "{error}");
+    assert!(error.contains("2 free curve(s) (\"Guides\", \"Spine\")"), "{error}");
+}
+
+#[test]
+fn free_curves_beside_a_solid_are_warned_of_and_an_edges_curve_is_not_counted() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    // #13 is the circle the ball's one edge lies on: listed in a set, it is still the edge's.
+    let edges_only = "#110=GEOMETRIC_CURVE_SET('Seam',(#13));\n#111=SHAPE_REPRESENTATION('',(#110),$);\n";
+    let plain = step_import(&ball.replace(TAIL, &format!("{edges_only}{TAIL}"))).unwrap();
+    assert!(!plain.warnings.iter().any(|w| w.contains("free curve")), "{:?}", plain.warnings);
+
+    let imp = step_import(&ball.replace(TAIL, &format!("{edges_only}{FREE_CURVES}{TAIL}"))).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // 4/3 pi 2^3
+    let volume = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!(rel(volume, 32.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {volume}");
+    let said: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("free curve")).collect();
+    assert_eq!(said.len(), 1, "{:?}", imp.warnings);
+    assert!(said[0].starts_with("2 free curve(s) (\"Guides\", \"Spine\") not imported"), "{said:?}");
+}
+
+#[test]
+fn free_curves_in_a_complex_set_or_a_bounded_surface_curve_are_counted() {
+    // The set of a complex instance keeps its list in the GEOMETRIC_SET record. #121 is one
+    // more curve, made from #104, which no set lists itself: #105, #106 and #121 are three.
+    let more = "#120=(GEOMETRIC_CURVE_SET()GEOMETRIC_REPRESENTATION_ITEM()GEOMETRIC_SET((#105,#106,#121))REPRESENTATION_ITEM('Rails'));\n\
+                #121=BOUNDED_SURFACE_CURVE('',#104,(),.CURVE_3D.);\n\
+                #122=SHAPE_REPRESENTATION('',(#120),$);\n";
+    let lines = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n#102=DIRECTION('',(1.,0.,0.));\n#103=VECTOR('',#102,1.);\n\
+                 #104=LINE('',#101,#103);\n#105=LINE('',#101,#103);\n#106=LINE('Spine',#101,#103);\n";
+    let error = step_import(&format!("{HEAD}{lines}{more}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("3 free curve(s) (\"Rails\", \"Spine\""), "{error}");
+}
+
+#[test]
+fn an_edges_curve_under_a_surface_and_a_trimmed_curve_is_not_free() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    assert!(ball.contains("#13,.T.);"), "{ball}");
+    let wrapped = "#120=SURFACE_CURVE('',#121,(),.CURVE_3D.);\n\
+                   #121=TRIMMED_CURVE('',#13,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(180.)),.T.,.PARAMETER.);\n\
+                   #122=GEOMETRIC_CURVE_SET('Seam',(#13,#121,#120));\n\
+                   #123=SHAPE_REPRESENTATION('',(#122),$);\n";
+    let text = ball.replace("#13,.T.);", "#120,.T.);").replace(TAIL, &format!("{wrapped}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("free curve")), "{:?}", imp.warnings);
+}
+
+#[test]
+fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
+    let plane = "#130=AXIS2_PLACEMENT_3D('',#101,$,$);\n#131=PLANE('',#130);\n#132=SHAPE_REPRESENTATION('',(#131),$);\n";
+    let error = step_import(&format!("{HEAD}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file has no solids)"), "{error}");
+
+    // An earlier cause, which sorts after the count, is still the one given.
+    let head = HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "HAND_MADE");
+    let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }
