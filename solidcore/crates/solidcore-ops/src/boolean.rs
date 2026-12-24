@@ -864,15 +864,13 @@ impl Witnesses {
         // a result that cannot be read is no evidence
         let mut kept = vertices(k, result).ok()?;
         kept.truncate(MAX_OUTSIDE_KEPT);
+        let near = |p: &[f64; 3], q: &[f64; 3]| {
+            solidcore::Vec3::from(*p).distance(solidcore::Vec3::from(*q)) <= 1e-6
+        };
         for check in &self.0 {
             let own: Vec<_> = kept
                 .iter()
-                .filter(|(at, _)| {
-                    check
-                        .points
-                        .iter()
-                        .any(|(p, _)| p.iter().zip(at).all(|(p, at)| (p - at).abs() <= 1e-6))
-                })
+                .filter(|(at, _)| check.points.iter().any(|(p, _)| near(p, at)))
                 .map(|&(at, tol)| (at, tol.max(OUTSIDE_KEPT_DEPTH)))
                 .collect();
             let located = locate_points_with_tolerances(k, &check.against, &own);
