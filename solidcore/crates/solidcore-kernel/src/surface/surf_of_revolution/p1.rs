@@ -261,7 +261,7 @@ pub(crate) fn gen_adjust_step_interval(k: &Kernel, c: &mut Curve, ivl: &Extent1d
 
 /// `GetOrCreateGwNurbPointer` of a generator: makes the NURB of an analytic kind when
 /// missing (status ignored).
-fn gen_ensure_nurb(k: &Kernel, c: &mut Curve) -> Result<()> {
+pub(crate) fn gen_ensure_nurb(k: &Kernel, c: &mut Curve) -> Result<()> {
     match c.kind_mut() {
         CurveKind::BSpline(_) => Ok(()),
         CurveKind::Ellipse(e) => {
@@ -3315,6 +3315,158 @@ mod tests {
                                     x.x
                                 ));
                             }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
+    /// The largest distance, in radius and height, of the points `P + d N` of `s`'s profile for
+    /// `v` in `[low, high]` from the profile of `off` (the true offset's points, against `off`'s
+    /// meridian at its first angle as 50000 chords). Unlike [`distance_from_the_true_offset`] it
+    /// measures a stretch of the profile only, away from where it touches the axis. The chords
+    /// are within `L^2 k / (8 n^2)` of the meridian, 2e-8 for the length `L < 8` and the
+    /// curvature `k <= 4` of the profiles here.
+    fn distance_to_the_offset_profile(
+        s: &SurfOfRevolution,
+        off: &Surface,
+        d: f64,
+        low: f64,
+        high: f64,
+    ) -> f64 {
+        let k = k();
+        let domain = s.step_uv_domain();
+        let side = if s.swap_uv() { -d } else { d };
+        let u = domain.min().x;
+        let at = |v| s.evaluate_step_point(&k, Point2::new(u, v)).unwrap();
+        let nat = off.natural_uv_domain_with_nurb(&k).unwrap();
+        let meridian: Vec<(f64, f64)> = (0..=50000)
+            .map(|i| {
+                let (a, b) = (0.0, f64::from(i) / 50000.0);
+                let (a, b) = if s.swap_uv() { (b, a) } else { (a, b) };
+                off.evaluate_point(&k, nat.evaluate(a, b)).unwrap()
+            })
+            .map(|p| (det::hypot(p.x, p.y), p.z))
+            .collect();
+        let mut worst = 0.0_f64;
+        for i in 0..=60 {
+            let v = low + (high - low) * f64::from(i) / 60.0;
+            let p = at(v);
+            let h = 1e-5;
+            let tangent = (at(v + h) - at(v - h)) * (0.5 / h);
+            let n = Vec3::Z.cross(p).cross(tangent);
+            let q = p + side / n.length() * n;
+            let (r, z) = (det::hypot(q.x, q.y), q.z);
+            let nearest = meridian.windows(2).fold(f64::INFINITY, |best, w| {
+                let ((r0, z0), (r1, z1)) = (w[0], w[1]);
+                let (dr, dz) = (r1 - r0, z1 - z0);
+                let t = (((r - r0) * dr + (z - z0) * dz) / (dr * dr + dz * dz)).clamp(0.0, 1.0);
+                best.min(det::hypot(r - r0 - t * dr, z - z0 - t * dz))
+            });
+            worst = worst.max(nearest);
+        }
+        worst
+    }
+
+    /// [`generator_side`](super::super::p2::generator_side) reads a line or circle from the
+    /// NURB it makes for it, measured from the axis through `origin`: a lazy line (no NURB yet)
+    /// behind the axis, ahead of it and across it, from two axes; a line that ends on an axis a
+    /// million along x, 1.2e-10 past it by rounding (the spacing of doubles there), within the
+    /// zero of its size; and a whole circle about `(-3, 0, 1)` in the x-z plane, behind the
+    /// axis with radius 1 and across it with radius 4.
+    #[test]
+    fn a_line_or_circle_generator_s_side_is_read_from_its_nurb() {
+        let k = k();
+        let side = |c: Curve, origin: Vec3| {
+            super::super::p2::generator_side(&k, &c, origin, Vec3::X).unwrap()
+        };
+        let line = |a: Vec3, b: Vec3| {
+            let l = Line::from_points(a, b, 3);
+            assert!(l.base().gw_nurb().is_none());
+            Curve::from(l)
+        };
+        for o in [Vec3::ZERO, Vec3::new(10.0, 0.0, 5.0)] {
+            let at = |x: f64, z: f64| o + Vec3::new(x, 0.0, z);
+            assert_eq!(side(line(at(-1.0, 0.0), at(-2.0, 1.0)), o), -1.0, "{o:?}");
+            assert_eq!(side(line(at(1.0, 0.0), at(2.0, 1.0)), o), 1.0, "{o:?}");
+            assert_eq!(side(line(at(-1.0, 0.0), at(2.0, 1.0)), o), 1.0, "{o:?}");
+        }
+        let far = Vec3::new(1.0e6, 0.0, 0.0);
+        let grazing = line(
+            far + Vec3::new(1.0e-10, 0.0, 0.0),
+            far + Vec3::new(-1.0, 0.0, 1.0),
+        );
+        assert_eq!(side(grazing, far), -1.0);
+        let circle = |radius: f64| {
+            let whole = Extent1d::from_min_max(0.0, 360.0);
+            let centre = Vec3::new(-3.0, 0.0, 1.0);
+            let options = EllipseOptions::default();
+            let c = Ellipse::new_circle(&k, centre, Vec3::X, Vec3::Z, whole, radius, &options);
+            Curve::from(c.unwrap())
+        };
+        assert_eq!(side(circle(1.0), Vec3::ZERO), -1.0);
+        assert_eq!(side(circle(4.0), Vec3::ZERO), 1.0);
+    }
+
+    /// The side a generator lies on is read from the whole generator, not from its ends and
+    /// middle. Two quartic profiles `x(t) = x0 + c t (1 - t) (2t - 1)^2`, `z = 4t`, have their
+    /// ends and middle at `x0`. The first (`x0 = 0`, `c = -16`) lies behind the axis and touches
+    /// it only at those three points. The second (`x0 = -0.2`, `c = 16`) lies on both sides and
+    /// is ahead of the axis only between them. A generator on both sides keeps the side of +x,
+    /// right for its part ahead of the axis. Each whole profile is swept, and its offset is
+    /// measured over a stretch away from the axis: the first over `t` in `[0.1, 0.4]` (`x` from
+    /// -1 to -0.15), the second over `[0.05, 0.35]`, wholly ahead (`x` from 0.12 to 0.8). Read
+    /// from the three points, the first took the side of +x and the second that of -x, and each
+    /// offset lay about 2 |d| from the true one there.
+    #[test]
+    fn a_generator_s_side_is_read_between_its_ends_and_middle() {
+        let k = k();
+        // the Bernstein coefficients of `t (1 - t) (2t - 1)^2` are 0, 1/4, -1/3, 1/4, 0
+        let quartic = |x: [f64; 5]| {
+            let z = [0.0, 1.0, 2.0, 3.0, 4.0];
+            let net = x
+                .iter()
+                .zip(z)
+                .map(|(&x, z)| CPoint::new(x, 0.0, z, NOW))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NurbCurve::new(net, 4, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 4, false))
+        };
+        let profiles = [
+            (
+                "behind",
+                quartic([0.0, -4.0, 16.0 / 3.0, -4.0, 0.0]),
+                0.1,
+                0.4,
+            ),
+            (
+                "on both sides",
+                quartic([-0.2, 3.8, -0.2 - 16.0 / 3.0, 3.8, -0.2]),
+                0.05,
+                0.35,
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (name, profile, low, high) in &profiles {
+            for (from, to) in [(0.0, 360.0), (80.0, 170.0), (200.0, 260.0)] {
+                for swap in [false, true] {
+                    let domain = Extent2d::from_bounds(from, 0.0, to, 1.0);
+                    let gen = profile.clone();
+                    let mut s =
+                        SurfOfRevolution::new(&k, gen, Vec3::ZERO, Vec3::X, Vec3::Y, domain, swap)
+                            .unwrap();
+                    s.make_nurb(&k).unwrap();
+                    let surface = Surface::from(s.clone());
+                    for d in [0.1, -0.1] {
+                        let off = surface.create_offset_surface(&k, d, 1e-6).unwrap().unwrap();
+                        let e = distance_to_the_offset_profile(&s, &off, d, *low, *high);
+                        if e.is_nan() || e > 1e-6 {
+                            wrong.push(format!(
+                                "{name}, [{from}, {to}], swapped {swap}, by {d}: {e:.3e} off"
+                            ));
                         }
                     }
                 }
