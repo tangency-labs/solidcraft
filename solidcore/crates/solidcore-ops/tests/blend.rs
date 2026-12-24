@@ -4623,8 +4623,10 @@ fn plate_with_a_post_in_its_corner(r: f64) -> (Body, f64) {
 /// the top and with the chamfer, and the upper piece of the upright edge at the post (cut where
 /// the contact line on the wall meets it) come: five more edges. The vertex at y = 60 becomes
 /// the two contact lines' ends, and the contact lines' other ends are new: three more vertices.
+/// The blend reports the chamfer and its flat end as the faces it made, both planes.
 #[test]
 fn a_chamfer_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
+    use solidcore::topology::face::p2 as face;
     use solidcore_ops::PointClass::{Inside, Outside};
     all_fixes();
     for r in [4.0, 6.0, 10.0] {
@@ -4635,7 +4637,7 @@ fn a_chamfer_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
             assert!(rel(before, plate) < 1e-9, "{label}: plate {before}");
             let [faces, edges, vertices] = b.counts().unwrap();
             let e = edge_at(&b, [20.0, 40.0 + 0.5 * r, 8.0]);
-            blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
+            let made = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled)
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             let report = b.check(CheckLevel::All).unwrap();
             assert!(report.is_valid(), "{label}: {report}");
@@ -4666,6 +4668,17 @@ fn a_chamfer_ends_where_its_edge_ends_at_a_wall_that_turns_back_beside_it() {
                 [faces + 2, edges + 5, vertices + 3],
                 "{label}: counts"
             );
+            // the faces made are the chamfer and its flat end, both planes
+            let (_, brep) = kernel_copy(&b);
+            assert_eq!(made.made.len(), 2, "{label}: made {:?}", made.made);
+            for &i in &made.made {
+                let surface = face::surface(&brep, brep.face_list()[i]).unwrap().unwrap();
+                assert!(
+                    matches!(surface.kind(), SurfaceKind::Plane(_)),
+                    "{label}: made face {i} is a {}",
+                    surface_kind_name(surface)
+                );
+            }
         }
     }
 }
