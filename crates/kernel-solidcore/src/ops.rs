@@ -200,7 +200,7 @@ fn carry_imported_sources(body: Body, operands: &[&Body], allowed: impl Fn(usize
 /// piece can still put it right, and what comes out (`body` of it) is kept only where it is shown
 /// to hold every piece and nothing else. Four quarters of a ball join only that way (#38366).
 /// `None` where it was refused for anything else, `join` makes nothing, or that is not shown.
-pub fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Option<T> {
+pub fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Result<T> {
     crate::smlib_boolean::joined_whole(pieces, refused, join, body)
 }
 

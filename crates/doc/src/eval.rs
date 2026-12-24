@@ -17422,7 +17422,17 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
             let acc = match union_all(&operands) {
                 Ok(acc) => acc,
                 Err(e) => {
-                    let one_at_a_time = || others.iter().try_fold(base.clone(), |acc, other| union(&acc, other)).ok();
+                    let said = std::cell::RefCell::new(String::new());
+                    let one_at_a_time = || {
+                        let mut volumes = Vec::new();
+                        let made = others.iter().try_fold(base.clone(), |acc, other| {
+                            let next = union(&acc, other)?;
+                            volumes.push(kernel::measure(&next.body).map(|m| m.volume));
+                            Ok::<_, DocError>(next)
+                        });
+                        said.replace_with(|before| format!("{before} | {volumes:?} {:?}", made.as_ref().err().map(ToString::to_string)));
+                        made.ok()
+                    };
                     if let Some(acc) = one_at_a_time() {
                         acc
                     } else {
@@ -17430,12 +17440,12 @@ fn join_union_batch(base: &Traced, others: &[Traced], try_apart: bool) -> Result
                         // holds, and the next piece still puts it right (#38366): once more
                         // whatever each two hold, kept only where the whole holds every piece.
                         let pieces: Vec<&Body> = operands.iter().map(|t| &t.body).collect();
-                        let whole = if let DocError::Kernel(refused) = &e {
+                        if let DocError::Kernel(refused) = &e {
                             kernel::ops::joined_whole(&pieces, refused, one_at_a_time, |t| &t.body)
+                                .map_err(|p| DocError::Kernel(kernel::KernelError::Failed(format!("{p}; tries{}", said.borrow()))))?
                         } else {
-                            None
-                        };
-                        whole.ok_or(e)?
+                            return Err(e);
+                        }
                     }
                 }
             };

@@ -94,20 +94,32 @@ mod smlib {
     }
 
     /// [`crate::ops::joined_whole`].
-    pub(crate) fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Option<T> {
+    pub(crate) fn joined_whole<T>(pieces: &[&Body], refused: &KernelError, join: impl FnOnce() -> Option<T>, body: fn(&T) -> &Body) -> Result<T> {
         if !matches!(refused, KernelError::Failed(why) if why == LOST_MATERIAL) {
-            return None;
+            return Err(KernelError::Failed(format!("PROBE refused otherwise: {refused}")));
         }
-        let made = solidcore_ops::session::whatever_a_pair_holds(join)?;
-        let held = pieces.iter().map(|p| p.smlib()).collect::<Result<Vec<_>>>().ok()?;
+        let Some(made) = solidcore_ops::session::whatever_a_pair_holds(join) else {
+            return Err(KernelError::Failed("PROBE no join".into()));
+        };
+        let held = pieces.iter().map(|p| p.smlib()).collect::<Result<Vec<_>>>()?;
         let held: Vec<&solidcraft_smlib::Brep> = held.iter().map(|p| &**p).collect();
         let whole = |union: &Body| union.smlib().is_ok_and(|u| matches!(u.holds_every_piece(&held), Ok(true)));
         // The faces of one surface become one at the feature's end. Until then the pieces of a
         // ball can meet at its poles in edges that measure as a different body (four quarters,
         // 0.5 % less), so a union not shown whole as it stands is asked again as it is kept.
         let union = body(&made);
-        let kept = whole(union) || crate::boolean_record::healed(union).is_ok_and(|healed| whole(&healed));
-        kept.then_some(made)
+        let healed = crate::boolean_record::healed(union);
+        let kept = whole(union) || healed.as_ref().is_ok_and(whole);
+        if kept {
+            return Ok(made);
+        }
+        let says = |b: &Body| {
+            let holds = b.smlib().map(|u| u.holds_every_piece(&held));
+            format!("volume {:?}, faces {}, holds {holds:?}", b.measured_volume(), b.kernel_record().faces.len())
+        };
+        let volumes: Vec<_> = pieces.iter().map(|p| p.measured_volume()).collect();
+        let healed = healed.map_or_else(|e| format!("refused: {e}"), |h| says(&h));
+        Err(KernelError::Failed(format!("PROBE pieces {volumes:?}; made {}; healed {healed}", says(union))))
     }
 
     /// The refusal of `result`, the answer of `a` op `b`, where one of `dips` shows it is wrong

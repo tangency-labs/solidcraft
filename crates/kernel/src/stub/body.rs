@@ -2468,8 +2468,8 @@ pub mod ops {
 
     /// The union of pieces made one at a time where their union in one call lost material: none,
     /// since the stub joins nothing.
-    pub fn joined_whole<T>(_pieces: &[&Body], _refused: &KernelError, _join: impl FnOnce() -> Option<T>, _body: fn(&T) -> &Body) -> Option<T> {
-        None
+    pub fn joined_whole<T>(_pieces: &[&Body], _refused: &KernelError, _join: impl FnOnce() -> Option<T>, _body: fn(&T) -> &Body) -> Result<T> {
+        refused("join")
     }
 }
 
