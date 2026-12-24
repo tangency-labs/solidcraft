@@ -2,8 +2,9 @@
 //! A direction fixes two turns. A second independent one fixes the remaining roll.
 //! After that, the incidence conditions are linear in the translation. A fit must
 //! satisfy every condition, including the dependent ones, within the supplied tolerance.
-//! Directions that are parallel but for noise (an imported face written with few digits) count as
-//! one: they fix no roll, and may miss each other by the supplied lean.
+//! A direction parallel to the first but for noise (an imported face written with few digits)
+//! counts as that one: it fixes no roll, sends the part to no far-off place where the two meet, and
+//! may miss by the supplied lean.
 //! What the pairs leave free is a set of slides and turns in the target's frame ([`Free`]).
 
 use crate::affine::{self, IDENTITY, Matrix, apply_point};
@@ -469,6 +470,14 @@ fn solve(
 
     let axis = turn.first.map(|(_, b)| b).filter(|_| turn.fixed.is_none());
     let first = turn.first.map(|(_, u)| u);
+    // Two planes, or two axes, that lean apart by noise meet somewhere far away. Take the first
+    // direction for such a one, so that the part does not slide there. The check at the end tells
+    // whether the pair fits where the part is.
+    let meant = |d: V| {
+        first
+            .filter(|_| noise(first, d, lean).is_some())
+            .unwrap_or(d)
+    };
     let (rotation, turns) = turn.matrix()?;
     let anchor = pairs.first()?.0.origin();
     let mut shift = sub(anchor, apply_point(&rotation, anchor));
@@ -485,7 +494,7 @@ fn solve(
                 }
             }
             if basis.len() < 3
-                // A tiny independent normal component can fix a long slide.
+                // What is left of a normal that does lean fixes a slide, however long.
                 && length(free) > affine::FRAME_LEAN
                 && let Some((_, unit)) = length_and_unit(free)
             {
@@ -495,13 +504,9 @@ fn solve(
         };
         match b {
             Reference::Point(_) => [X, Y, Z].into_iter().for_each(constrain),
-            Reference::Plane(_, n) => constrain(n),
+            Reference::Plane(_, n) => constrain(meant(n)),
             Reference::Line(_, d) => {
-                // Two axes that lean apart by noise meet somewhere far away. Do not slide there.
-                let along = first
-                    .filter(|_| noise(first, d, lean).is_some())
-                    .unwrap_or(d);
-                let [_, x, y] = unit_ortho_vectors(along, None).ok()?;
+                let [_, x, y] = unit_ortho_vectors(meant(d), None).ok()?;
                 constrain(x);
                 constrain(y);
             }

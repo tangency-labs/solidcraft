@@ -418,7 +418,7 @@ impl Draft {
     pub(crate) fn commands(&self, app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
         let (mut moving, m) = self.placement(app, d, preview)?;
         let matrix = crate::dialogs_move::matrix_rows(&m);
-        // As with Move, draw all the visible bodies in one layer. On OK move the
+        // As with Move, preview all the visible bodies with a single command. On OK move the
         // actual placements as one dialog transaction, leaving their definitions alone.
         if preview {
             moving.bodies.retain(|name| app.body_visible(name));
