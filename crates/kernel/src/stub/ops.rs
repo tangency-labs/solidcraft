@@ -10,7 +10,7 @@ use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
+use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
 use super::body::{Body, SplitTool, refused};
 use super::unanswered;
@@ -120,7 +120,7 @@ pub fn chamfer_sides(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<Body> {
+pub fn chamfer_sides_carrying_face(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> Result<Body> {
     refused("chamfer sides carrying face")
 }
 
@@ -769,6 +769,12 @@ pub fn boundary_join(_target: &Body, _made: &Body) -> Result<Body> {
 /// Always, in the stub build.
 pub fn curve_chain_of_edges(_body: &Body, _edges: &[usize], _angle: f64) -> Result<Vec<usize>> {
     refused("curve chain of edges")
+}
+
+/// The open loop edge `edge` of `body` lies on: every edge of one face running on from it round to
+/// it again. Never in the stub build, which has no record to walk: a pick takes the edge alone.
+pub fn open_loop_of_edge(_body: &Body, _edge: usize) -> Option<Vec<usize>> {
+    None
 }
 
 /// Choose the per-profile axis sign whose positive rotation follows the sketch normal.
@@ -1510,6 +1516,16 @@ pub fn loft_section_closed(_chain: &[Seg2]) -> bool {
     unanswered("loft_section_closed", false)
 }
 
+/// The flat region closed 3D sketch loops bound: their plane, the region there, which segments
+/// run on from the one before as one curve, and the drawn curve each segment of each loop comes
+/// from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn flat_space_region(_outer: &PointPath, _holes: &[PointPath]) -> Result<(Plane, Region2, Vec<bool>, Vec<Vec<usize>>)> {
+    refused("flat space region")
+}
+
 /// Whether a section of a loft through 3D sketch curves is closed: a planar one whose ends
 /// meet at the sketch chain's join tolerance, a 3D one whose path ends where it starts.
 ///
@@ -2173,7 +2189,7 @@ pub fn chamfer_max_why(_body: &Body, _edges: &[Vec3], _distance: f64, _hint: Opt
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _flip: bool) -> Result<FitSearch> {
+pub fn chamfer_sides_max_why(_body: &Body, _edges: &[Vec3], _d1: f64, _side: ChamferSide, _first: impl Into<FirstFace>) -> Result<FitSearch> {
     refused("chamfer sides max why")
 }
 
@@ -2623,8 +2639,13 @@ pub fn sewn_seams(_sewn: &Body) -> Result<Vec<Vec<usize>>> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _flip: bool) -> Result<Option<usize>> {
+pub fn sewn_seam_changing_chamfer_side(_sewn: &Body, _seams: &[Vec<Vec3>], _first: impl Into<FirstFace>) -> Result<Option<usize>> {
     refused("chamfer sides")
+}
+
+/// `f` as it is: the stub refuses every round before any size is named.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    f()
 }
 
 /// `f` as it is: the stub refuses every blend.
