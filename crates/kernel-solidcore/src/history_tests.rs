@@ -72,6 +72,24 @@ fn bodies_without_reported_history_have_none() {
     assert!(bare.history().is_none());
 }
 
+/// Items numbered across four operands of 6, 0, 2 and 4 faces and 12, 0, 3 and 9 edges. Faces 0 to 5
+/// are operand 0's, 6 and 7 operand 2's, 8 to 11 operand 3's; edges 0 to 11, 12 to 14 and 15 to 23
+/// likewise. The operand with none is passed over, and an item past the end names no operand (4).
+#[test]
+fn a_parts_items_are_found_in_their_operands_by_their_number() {
+    let a = box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 1.0)).unwrap();
+    let mut part = solidcore_record::brep::part::compound(&[a.record(), a.record()]).unwrap();
+    part.faces = vec![11, 8, 7, 6, 5, 0, 12];
+    part.edges = vec![23, 15, 14, 12, 11, 0, 24];
+    let h = super::of_part(&part, &[(6, 12), (0, 0), (2, 3), (4, 9)]);
+    let faces: Vec<FaceOrigin> = h.faces.iter().flat_map(|f| f.origins.clone()).collect();
+    assert_eq!(faces, [face(3, 3), face(3, 0), face(2, 1), face(2, 0), face(0, 5), face(0, 0), face(4, 0)]);
+    let edges: Vec<EdgeOrigin> = h.edges.iter().flat_map(|e| e.origins.clone()).collect();
+    let expected = [(3, 8), (3, 0), (2, 2), (2, 0), (0, 11), (0, 0), (4, 0)].map(|(operand, edge)| EdgeOrigin::Edge { operand, edge });
+    assert_eq!(edges, expected);
+    assert!(h.operands == 4 && h.faces.iter().all(|f| f.change == Change::Kept));
+}
+
 #[test]
 fn check_refuses_a_history_that_does_not_describe_the_body() {
     let a = box_solid(Vec3::ZERO, Vec3::new(4.0, 3.0, 1.0)).unwrap();

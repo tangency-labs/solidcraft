@@ -154,6 +154,7 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::hermite_curve::HermiteCurve;
 use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -2590,7 +2591,15 @@ impl FilletBrep {
         }
 
         // when a new 3DCurve was constructed by surf/surf intersection
-        if let Some(c) = new_curves {
+        if let Some(mut c) = new_curves {
+            if let Some(uv) = c.uv_curve1.as_mut() {
+                let capped = corner.map_or(Ok(false), |id| {
+                    Ok::<_, SolidError>(corners.corner(id)?.end_cap.is_some())
+                })?;
+                if capped {
+                    self.keep_rib_on_rails_side_of_seam(k, g1, [start_fv, end_fv], uv, approx_tol)?;
+                }
+            }
             // save 3DCurve and UVTrimCurves, and set the owner
             set_edge_curve(self.brep_mut(), e, c.curve_3d)?;
             self.set_uv(prim, c.uv_curve1)?;
@@ -2603,6 +2612,61 @@ impl FilletBrep {
         // connect the sideFilletEdge to the FilletSurfaceFace
         self.geom_mut(g1)?.add_side_fillet_edgeuse(prim);
         Ok(())
+    }
+
+    /// Not upstream: the rib of an End's plane where the round meets itself. A round carried
+    /// on round its whole circle closes there, so the rib lies on the surface's seam and has a
+    /// uv at both ends of its length: `uv`, its curve on the round of geometry `g`, goes to the
+    /// end where the rail of `ends` ends (the rails run the surface's u, so the low end where
+    /// the rail starts and the high end where it stops). A rib off the seam is one curve only
+    /// and stays as it is.
+    ///
+    /// # Errors
+    /// Those of the topology walks, the evaluations and the move.
+    fn keep_rib_on_rails_side_of_seam(
+        &self,
+        k: &Kernel,
+        g: FilletGeomId,
+        ends: [VertexId; 2],
+        uv: &mut Curve,
+        tol: f64,
+    ) -> Result<()> {
+        let mut at_high = None;
+        for fv in ends {
+            let Some(rail) = self.first_rail_at(fv)? else {
+                continue;
+            };
+            let (prim, mate) = self.p5_prim_mate(rail, OP_SIDE)?;
+            let starts = eu_vertex(self.brep(), prim, OP_SIDE)? == fv;
+            let stops = eu_vertex(self.brep(), mate, OP_SIDE)? == fv;
+            if starts != stops {
+                at_high = Some(stops);
+                break;
+            }
+        }
+        let (Some(at_high), Some(surface)) = (at_high, self.geom(g)?.fillet_surface(None)?) else {
+            return Ok(());
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let (low, high) = (domain.min().x, domain.max().x);
+        let step = if at_high { high - low } else { low - high };
+        let interval = uv.natural_interval();
+        for part in [0.0, 0.5, 1.0] {
+            let p = uv.evaluate_point(k, interval.evaluate(part))?;
+            let here = surface.evaluate_point(k, Point2::new(p.x, p.y))?;
+            let moved = Point2::new((p.x + step).max(low).min(high), p.y);
+            // the same point at the other end, and not the one end's own
+            if (moved.x - p.x).abs() < 0.5 * (high - low)
+                || surface.evaluate_point(k, moved)?.distance(here) > tol
+            {
+                return Ok(());
+            }
+        }
+        uv.transform(
+            k,
+            &Axis2Placement::new(Vec3::new(step, 0.0, 0.0), Vec3::X, Vec3::Y),
+            None,
+        )
     }
 
     /// The side cut of fillet edge `ends` as the fillet surface's intersection with the

@@ -337,3 +337,29 @@ fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
     assert_eq!(b.shell_count(), 1);
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
+
+/// #38112: `chamfer-past-an-earlier-chamfer-0.69.0.sc`, saved by SolidCraft 0.69.0, is a block 40 x
+/// 30 x 10 whose back half stands 15 higher (21000), the step's upright edge at x = 40 chamfered
+/// 2, then in a second Chamfer the step's foot and the front half's top edge at x = 40, 2 each.
+///
+/// The upright's takes 2 * 15 = 30, and its flat is the plane x - y = 23. The other two end on that
+/// plane: the foot's fill, a section of 2 with its centroid at y = 14 1/3, runs 37 1/3 to it and
+/// adds 74 2/3, and the front's, its centroid at x = 39 1/3, runs 16 1/3 and takes 32 2/3. That was
+/// 0.69.0's 21012, with a notch in the floor beside the fill's end: the tetrahedron (36, 13, 10),
+/// (38, 13, 10), (38, 15, 10) and (37, 14, 11), where the three flats meet, 2/3. The corner closes
+/// now, as it does with the three edges in one Chamfer. The design opens as saved, the note says
+/// that Base came out differently, and Undo shows the closed corner.
+#[test]
+fn a_chamfer_past_an_earlier_chamfer_saved_by_0_69_0_says_it_came_out_differently() {
+    let (saved, rebuilt) = (21012.0, 21012.0 + 2.0 / 3.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-an-earlier-chamfer-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Base came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
