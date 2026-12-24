@@ -33352,7 +33352,21 @@ fn a_round_keeps_the_far_side_of_a_short_boss() {
                 .unwrap();
             round.sort_unstable();
             round.dedup();
-            assert_eq!(made, round, "{what}");
+            // Temporary: what each face told as the round's is, and those of the step without a boss
+            let bare = stepped_block();
+            let foot = edge_at(&bare, [5.0, 10.0, 20.0]);
+            let alone = blend(&bare, kind, &[foot], &[size], &[], Corners::Filled)
+                .unwrap()
+                .made;
+            let (_, order) = rounded.to_record().unwrap();
+            let told: Vec<String> = (0..rounded.counts().unwrap()[0])
+                .map(|f| {
+                    let area = rounded.face_area(&order, f, 1e-6);
+                    let inside = rounded.face_internal_point(&order, f);
+                    format!("{f}: area {area:?}, at {inside:?}")
+                })
+                .collect();
+            assert_eq!(made, round, "{what}, alone {alone:?}, faces {told:#?}");
         }
     }
 }
