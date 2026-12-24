@@ -2442,9 +2442,8 @@ fn strip_region(
 }
 
 /// Whether `s` is a plane, a cone or cylinder, a sphere or a torus: a surface whose distance from
-/// another such is smooth and of low order ([`on_boundary_pair_deleted`],
-/// [`crate::query::edge`]'s halved step).
-pub(crate) fn analytic_surface(s: &crate::surface::surface::Surface) -> bool {
+/// another such is smooth and of low order ([`on_boundary_pair_deleted`]).
+fn analytic_surface(s: &crate::surface::surface::Surface) -> bool {
     use crate::surface::surface::p2::SurfaceKind;
     matches!(
         s.kind(),

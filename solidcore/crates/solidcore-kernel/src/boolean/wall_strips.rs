@@ -794,6 +794,38 @@ fn meridian(
     Ok(meridian.map(|m| (origin, axis, m)))
 }
 
+/// Whether one of two faces lies on a torus and the other on a surface that goes round the same
+/// axis: a cone or cylinder about it, a plane square to it, a sphere centred on it or another
+/// torus about it. Only two such cross in circles about the axis, with a thin band between them
+/// that a torus's seam can end. The axes are one to a hundredth of the contact tolerance, as in
+/// [`coaxial_band_witness`].
+///
+/// # Errors
+///
+/// Those of reading the faces.
+pub(crate) fn torus_shares_axis(
+    k: &Kernel,
+    a: (&Brep, FaceId),
+    b: (&Brep, FaceId),
+) -> Result<bool> {
+    let within = contact_tol_3d(k) / 100.0;
+    for ((tube, f), (other, g)) in [(a, b), (b, a)] {
+        if !matches!(
+            tube.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Torus(_))
+        ) {
+            continue;
+        }
+        let Some((origin, axis, _)) = meridian(tube, f, None, within)? else {
+            continue;
+        };
+        if meridian(other, g, Some((origin, axis)), within)?.is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
 /// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
 /// takes, a hundred intersection tolerances off its middle, away from the other band; `None`

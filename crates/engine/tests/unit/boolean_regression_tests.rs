@@ -8296,3 +8296,26 @@ fn a_ball_sunk_a_hair_into_a_plate_joins_it() {
     let (got, expected) = (volume(&s, "P"), 545_097_335.529);
     assert!((got - expected).abs() < 1e-6 * expected, "{got}, expected {expected}");
 }
+
+/// #38422: a ball sunk 0.0000046 mm into the top of a torus's tube, off its axis, joins it, and one
+/// sunk 0.0000024 mm is cut out of it, as in 0.71.0. The two cross in one small loop there. The
+/// volumes are 2 pi^2 R r^2 of the torus and 4/3 pi s^3 of the ball; what they share is under
+/// 1e-7 mm³.
+#[test]
+fn a_ball_sunk_a_hair_into_the_top_of_a_torus_joins_and_cuts_it() {
+    for (operation, major, minor, radius, up, expected) in [
+        ("join", 580.668, 75.079, 70.175, 145.253_995_424_199_27, 66_056_791.826_444),
+        ("cut", 139.805, 42.996, 60.488, 103.483_997_611_181_98, 5_101_625.248_067),
+    ] {
+        let mut s = crate::session();
+        for (command, params) in [
+            ("solid.torus", json!({"center": [0, 0, 0], "major": major, "minor": minor, "operation": "new", "body_name": "P"})),
+            ("solid.sphere", json!({"center": [major, 0, up], "radius": radius, "operation": "new", "body_name": "Z"})),
+            ("solid.combine", json!({"target": "P", "tools": ["Z"], "operation": operation})),
+        ] {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{operation}, {command}: {e}"));
+        }
+        let got = volume(&s, "P");
+        assert!((got - expected).abs() < 1e-6 * expected, "{operation}: {got}, expected {expected}");
+    }
+}

@@ -71,7 +71,7 @@
 //! - **Loops.** The step-off loops of both classifications keep upstream's bound (20
 //!   rounds of growing step-offs). No recursion.
 
-use crate::boolean::merge::p4::analytic_surface;
+use crate::boolean::wall_strips::torus_shares_axis;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::p2::euclidian_step_off;
 use crate::curve::curve::Curve;
@@ -584,24 +584,9 @@ fn on_plane(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
         .is_kind_of(PLANE_TYPE)
 }
 
-/// Whether the face surface of a loop edge use is exact ([`analytic_surface`]), not fitted.
-fn on_exact_surface(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
-    let face = eu1::face(brep, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
-    Ok(brep
-        .face(face)?
-        .surface
-        .as_ref()
-        .is_some_and(analytic_surface))
-}
-
-/// Whether the face surface of a loop edge use is a torus.
-fn on_torus(brep: &Brep, eu: EdgeuseId) -> Result<bool> {
-    let face = eu1::face(brep, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))?;
-    Ok(brep
-        .face(face)?
-        .surface
-        .as_ref()
-        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Torus(_))))
+/// The face of a loop edge use.
+fn face_of(brep: &Brep, eu: EdgeuseId) -> Result<FaceId> {
+    eu1::face(brep, eu)?.ok_or_else(|| null(OP_RADIAL, "edge use without face"))
 }
 
 /// Whether the faces of two loop edge uses may lie on different surfaces, so that their
@@ -1132,15 +1117,13 @@ const OVERSTEP_HALVINGS: u32 = 8;
 /// every face, and the faces that part before the end take the main exit; where none is seen
 /// to, the reading is the one the overlong step gave.
 ///
-/// Only between two exact surfaces ([`on_exact_surface`]), whose distance is the shapes' own. A
-/// fitted surface is off the one it stands for by its fit's error, so its distance from that one
-/// holds the error too, and passing the tolerance somewhere before a face ends shows no parting:
-/// a twisted sweep's skinned arc wall and the cylinder it was swept along are one there. Its
-/// coincidence is read at the step that leaves the face.
-///
-/// And only where one of the two is a torus ([`on_torus`]), whose thin faces end at its seam. A
-/// ball sunk 1e-5 into a plate crosses it in one small circle, where the overlong step's reading
-/// is the right one and a halved step's leaves an edge of more than two faces.
+/// Only between a torus, whose thin faces end at its seam, and a surface that goes round its axis
+/// ([`torus_shares_axis`]): the two then cross in circles about the axis, with the thin face
+/// between them. Elsewhere the overlong step's reading is the right one. A ball sunk 1e-5 into a
+/// plate, or into the top of a torus's tube, crosses it in one small loop, and a halved step's
+/// reading leaves an edge of more than two faces there. And a fitted surface is off the one it
+/// stands for by its fit's error, so passing the tolerance somewhere before a face ends shows no
+/// parting: a twisted sweep's skinned arc wall and the cylinder it was swept along are one there.
 struct Overstep {
     /// The class the overlong step gave.
     reading: RadialSectorClass,
@@ -1390,16 +1373,18 @@ fn sector_classify(
             };
             if let Some((reading, face_eu)) = coincident {
                 // (not upstream) a coincidence held back while the steps grew: the faces may
-                // part between the last step on them all and this one, where both surfaces are
-                // exact and one is a torus ([`Overstep`])
+                // part between the last step on them all and this one, where a torus meets a
+                // surface about its axis ([`Overstep`])
                 let classify_brep = other_brep.as_deref().unwrap_or(&*brep);
                 if held
                     && !lamina_edge
                     && !sector_left
                     && !radial_left
-                    && on_exact_surface(brep, face_eu)?
-                    && on_exact_surface(classify_brep, classify_eu)?
-                    && (on_torus(brep, face_eu)? || on_torus(classify_brep, classify_eu)?)
+                    && torus_shares_axis(
+                        k,
+                        (&*brep, face_of(brep, face_eu)?),
+                        (classify_brep, face_of(classify_brep, classify_eu)?),
+                    )?
                 {
                     let mut over = Overstep {
                         reading,
