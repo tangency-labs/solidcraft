@@ -359,8 +359,10 @@ pub(super) fn blend_into_walls(
     // (solidcraft#22150) no wall on a flat face is in the way, or carrying those on does not
     // build it: a groove's side is planned from its distance to the edge, and the round can stay
     // clear of it and run into the bore's floor. A round's only: a chamfer past the face it runs
-    // along keeps its refusal
-    if answer.is_some() || kind != Blend::Round || no_room || square_runs {
+    // along keeps its refusal. A lone round that keeps the far edge of the face it is wider than
+    // ([`EdgeOverflow`]) does not run past it: the run-outs tried next keep that edge
+    let keep_edges = edges.len() == 1 && options.edge_overflow.keeps_edges();
+    if answer.is_some() || kind != Blend::Round || no_room || square_runs || keep_edges {
         return Ok(answer);
     }
     past_bores(part, edges, size, options, split)
