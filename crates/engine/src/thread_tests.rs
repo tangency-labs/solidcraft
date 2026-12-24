@@ -4683,7 +4683,8 @@ fn a_thread_is_redefined_with_the_marker_before_its_body() {
                     assert_eq!(s.doc.to_json(), before, "{case}");
                 }
 
-                run(&mut s, "timeline.roll_to", json!({"position":s.doc.features.len()}));
+                let end = s.doc.features.len();
+                run(&mut s, "timeline.roll_to", json!({"position": end}));
                 let solidcraft_doc::FeatureKind::Thread { face, designation, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Thread") };
                 assert!(face.0.dist(Vec3::new(4.0, 0.0, 2.0)) < 1e-8, "{case}: {face:?}");
                 assert_eq!(designation.as_deref(), Some("M8x1"), "{case}");

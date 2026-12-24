@@ -928,7 +928,8 @@ fn an_edit_with_the_marker_before_the_body_keeps_its_picks_on_a_moved_part() {
             }
             run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": edited}));
             assert_eq!(s.doc.marker, marker, "{command}");
-            run(&mut s, "timeline.roll_to", json!({"position": s.doc.features.len()}));
+            let end = s.doc.features.len();
+            run(&mut s, "timeline.roll_to", json!({"position": end}));
             assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}, marker {marker:?}: {:?}", s.model.results);
             let definition = run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone();
             (definition, world_bbox(&s, "Block"), volume(&mut s))
@@ -986,7 +987,8 @@ fn an_edited_construction_feature_keeps_its_pick_names_with_the_marker_before_th
                 }
                 run(&mut s, "timeline.redefine", json!({"feature": id, "command": command, "params": edited}));
                 assert_eq!(s.doc.marker, marker, "{command} of {owner}");
-                run(&mut s, "timeline.roll_to", json!({"position": s.doc.features.len()}));
+                let end = s.doc.features.len();
+                run(&mut s, "timeline.roll_to", json!({"position": end}));
                 assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command} of {owner}: {:?}", s.model.results);
                 run(&mut s, "timeline.inspect", json!({"feature": id}))["definition"].clone()
             };
