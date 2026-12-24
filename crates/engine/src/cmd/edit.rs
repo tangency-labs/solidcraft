@@ -234,7 +234,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
-        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), warning?"),
+        .params("feature: id|name, command: the feature's command id, params: its parameters (the feature is rebuilt in place; an axis, direction, origin or translation equal to the saved one, in the component's coordinates as timeline.inspect prints it, is kept as saved, any other is read as the command reads it), world?: bool (default false: true reads every one in the world, also where it matches the saved numbers) → feature, recomputed, restored, rolled_back: bool (the feature is after the history marker, so the edit is not built yet; `note` then says so), warning? (also says which values were kept as saved, or read in the world within 1e-9 of the saved ones, where the two readings differ)"),
     CommandSpec::new("timeline.dependents", "Feature Dependents", crate::checked!("timeline.dependents", dependents))
         .icon("graph")
         .noundo()
@@ -550,6 +550,22 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
 fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+    // An open Edit Face is no part of the step, so its moves would name a parameter that is gone.
+    if snap.part.is_none()
+        && let Some(form) = &s.forms_prototype
+        && let Some(name) = form.driven_name_lost(&s.doc, &snap.doc)
+    {
+        return Err(bad(cmd, format!("the open Edit Face uses the parameter `{name}`, which this step adds or renames: finish or cancel it first")));
+    }
+    if snap.part.is_none()
+        && let Some(form) = &s.forms_prototype
+        && let Some(by) = form.driven_unit_lost(&s.doc, &snap.doc)
+    {
+        return Err(bad(
+            cmd,
+            format!("the open Edit Face moves points by `{by}`, and this step changes the unit it is read in: finish or cancel it first"),
+        ));
+    }
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
@@ -1494,10 +1510,13 @@ fn step_marker(s: &mut Session, cmd: &str, direction: i32) -> Result<Value> {
     let n = s.doc.features.len();
     let at = s.doc.marker.unwrap_or(n);
     let to = if direction < 0 { at.saturating_sub(1) } else { at.saturating_add(1).min(n) };
-    s.doc_mut().marker = match to {
-        k if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match to {
+            k if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
@@ -1513,6 +1532,15 @@ fn roll_to_start(s: &mut Session, _p: &Value) -> Result<Value> {
 /// for the same reason.
 fn roll_to_end(s: &mut Session, _p: &Value) -> Result<Value> {
     move_marker(s, &json!({"position": "end"}), "timeline.roll_to_end")
+}
+
+/// Put the history marker at `marker`. A marker that stays leaves the design untouched: borrowing it
+/// mutably would copy it, and the command would then count as a change that adds an undo step and
+/// ends what Redo can bring back (#33710).
+fn set_marker(s: &mut Session, marker: Option<usize>) {
+    if s.doc.marker != marker {
+        s.doc_mut().marker = marker;
+    }
 }
 
 /// `timeline.rollback` and `timeline.roll_to`, refusing in the name of the one asked for (#4712).
@@ -1546,10 +1574,13 @@ fn move_marker(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
             }
         },
     };
-    s.doc_mut().marker = match pos {
-        Some(k) if k < n => Some(k),
-        _ => None,
-    };
+    set_marker(
+        s,
+        match pos {
+            Some(k) if k < n => Some(k),
+            _ => None,
+        },
+    );
     s.clear_selection();
     reply(cmd, TimelineMarkerResult { marker: s.doc.marker.unwrap_or(n), features: n, param_warnings: Vec::new() })
 }
@@ -2606,6 +2637,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // A Coil's sizing record (#31021) says how the dialog sized it. It stays only while it still
+    // gives the coil this edit leaves: the record's centre-line height equal to turns times pitch.
+    // An edit of either given input (or of the section or diameter an overall height reads)
+    // leaves it stale, and the next dialog OK would size the coil again from the old height.
+    // The record goes; the dialog reopens on the turns and pitch the feature now has.
+    let coil_record_stale = !super::features_more::coil_sizing_holds(s, &nf.kind);
+    if coil_record_stale && let FeatureKind::Coil { sizing, .. } = &mut nf.kind {
+        *sizing = None;
+    }
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
     super::features::check_drawn_material(&nf.kind, cmd)?;
@@ -2738,6 +2778,10 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(field) = unknown_field(set, Some(&before), Some(&after), &v, &mut Vec::new(), 0) {
         return Err(bad(cmd, unknown_field_message(&field, &before, &f.kind)));
     }
+    // A value the edit gives is checked as one given to the feature's own command (#37974). One the
+    // feature was saved with stays as it is, so its other values can still be edited.
+    super::features::check_changed_values(&f.kind, &nf.kind, cmd)?;
+    let _saved = super::features::SavedValues::keep(f.kind.values().into_iter().map(|(_, value)| value));
     super::features::normalize_pattern_exclusions(
         s,
         &mut nf.kind,
@@ -2888,7 +2932,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             Some(exprs) => {
                 let mut v = [0.0; 3];
                 for (slot, e) in v.iter_mut().zip(exprs.iter()) {
-                    *slot = s.doc.eval(e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("`at`: {err}")))?;
+                    *slot = crate::cmd::features::typed_value(&s.doc, e, solidcraft_doc::expr::Kind::Length)
+                        .map_err(|err| bad(cmd, format!("`at`: {err}")))?;
                 }
                 v.into()
             }
@@ -5384,6 +5429,21 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     Ok(())
 }
 
+/// Give `new` the values of `old` at the places `kept` names (JSON pointers into the definition):
+/// what was sent back as `timeline.inspect` printed it stays exactly as saved, expressions too.
+fn keep_saved_values(old: &FeatureKind, new: &mut FeatureKind, kept: &Value) -> std::result::Result<(), String> {
+    let why = |e: serde_json::Error| e.to_string();
+    let before = serde_json::to_value(old).map_err(why)?;
+    let mut after = serde_json::to_value(&*new).map_err(why)?;
+    for at in kept.get("at").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if let (Some(saved), Some(slot)) = (before.pointer(at), after.pointer_mut(at)) {
+            *slot = saved.clone();
+        }
+    }
+    *new = serde_json::from_value(after).map_err(why)?;
+    Ok(())
+}
+
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -5444,6 +5504,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
+    let kept_vectors = params.as_object_mut().and_then(|o| o.remove(crate::frames::KEPT_VECTORS));
     rename_the_one_body_first(s, cmd, id, &params)?;
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
@@ -5967,17 +6028,22 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // A hole's and a primitive's `targets` are the bodies it takes part in: an edit that names
     // them changes them (#17623), rather than the old participants overriding them. An explicitly
     // empty `targets: []` on a Hole clears stored participants back to automatic scoping (#25466).
-    let targets_are_participants = matches!(
-        old.kind,
-        FeatureKind::Hole { .. }
-            | FeatureKind::Box { .. }
-            | FeatureKind::Cylinder { .. }
-            | FeatureKind::Sphere { .. }
-            | FeatureKind::Torus { .. }
-            | FeatureKind::Cone { .. }
-            | FeatureKind::Wedge { .. }
-    ) && params.get("participants").is_none()
-        && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
+    // A hole's `body` given alone is the one body drilled, as `solid.hole` reads it (#36994).
+    let hole_body = matches!(old.kind, FeatureKind::Hole { .. })
+        && params.get("participants").is_none()
+        && params.get("body").and_then(Value::as_str).is_some_and(|b| !b.trim().is_empty());
+    let targets_are_participants = hole_body
+        || matches!(
+            old.kind,
+            FeatureKind::Hole { .. }
+                | FeatureKind::Box { .. }
+                | FeatureKind::Cylinder { .. }
+                | FeatureKind::Sphere { .. }
+                | FeatureKind::Torus { .. }
+                | FeatureKind::Cone { .. }
+                | FeatureKind::Wedge { .. }
+        ) && params.get("participants").is_none()
+            && params.get("targets").and_then(Value::as_array).is_some_and(|t| !t.is_empty() || matches!(old.kind, FeatureKind::Hole { .. }));
     // An extrude's explicit All (`all_bodies_touched` with no targets) takes every body it
     // touches: the old participants are no scope of its, and none are kept.
     let all_touched = params.get("all_bodies_touched").and_then(Value::as_bool) == Some(true)
@@ -6109,6 +6175,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // table row maps them: their constructors take them into the component's frame.
         let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
             .then(crate::frames::world_geometry);
+        // A dialog sends every value of the feature, also those it was saved with and nobody
+        // touched (#38118). The ones it changes are checked against them below.
+        let _saved = super::features::SavedValues::keep(old.kind.values().into_iter().map(|(_, value)| value));
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
@@ -6126,6 +6195,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         None => bad(cmd, format!("`{cid}` did not make a feature")),
     })?;
     let mut new = trial.doc.feature(made).cloned().ok_or_else(|| bad(cmd, format!("`{cid}` did not make a feature")))?;
+    if let Some(kept) = &kept_vectors {
+        keep_saved_values(&old.kind, &mut new.kind, kept).map_err(|why| bad(cmd, why))?;
+    }
+    super::features::check_changed_values(&old.kind, &new.kind, cmd)?;
     let shown_by_join = newly_shown_by_join(s, &trial, &model_before, idx);
     // A pattern of components redefined by component name (as the Pattern dialog sends it) keeps
     // each old seed whose component stays in the new list. A component it copied from two of its
@@ -6671,6 +6744,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         s.model.result(id).and_then(|r| r.warning.clone())
     };
+    // And what became of a value that reads two ways in a moved component.
+    let vectors = kept_vectors.as_ref().and_then(|k| k.get("warning")).and_then(Value::as_str).map(str::to_string);
+    let warning = [warning, vectors].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
