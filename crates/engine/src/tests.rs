@@ -2463,6 +2463,7 @@ mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
 mod draft_hair_hole_saved;
 mod drafted_off_xy_saved;
+mod ellipse_rim_chamfer_saved;
 mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_half_pocket_saved;
@@ -2533,6 +2534,7 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
+mod rib_round_at_boss_seam_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
@@ -2543,6 +2545,7 @@ mod round_under_taller_wall_saved;
 mod rounded_boxes_join;
 mod rounded_loft_face;
 mod seam_point_follows_height_saved;
+mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
 mod shell_hollow_touching_pocket_saved;
@@ -15438,6 +15441,66 @@ fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
         let along = 90.0 + 5.0 * std::f64::consts::PI + 50.0;
         assert!(chain > cut(1.0, along) && chain < cut(2.0, along), "{chain}");
         assert!(chain > alone * 1.2, "{chain} vs {alone}");
+    }
+}
+
+#[test]
+fn issue_32976_variable_fillet_on_crossing_cylinders_knife_edge() {
+    let make_wedge = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 8, "width": 10, "height": 8, "corner": [2, 10, 2]}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "Z", "operation": "intersect"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 18, "height": 20, "base": [0, 0, 0], "axis": "X", "operation": "cut"}));
+        s
+    };
+
+    // High-ratio linear (6:1, 10:1) and smooth multi-station variable fillets on the knife edge.
+    for params in [
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 0.3, "radius2": 0.05, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "start": [10, 15, 10]}),
+        json!({"edges": [[6.09, 16.94, 6.09]], "type": "variable", "radius": 1.0, "radius2": 0.1, "mid": [[0.5, 0.3]], "smooth": true, "start": [10, 15, 10]}),
+    ] {
+        let mut s = make_wedge();
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", params);
+        let after = volume(&mut s);
+        assert!(after < before, "expected fillet to remove material: before={before} after={after}");
+    }
+
+    // Equal-radius variable chain into an earlier 0.5 mm top-rim round builds as one chain
+    // without warning that an edge was left sharp.
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let before = volume(&mut s);
+        let out = run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.1, "radius2": 0.1, "start": [10, 15, 10]}),
+        );
+        let w = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(w.is_empty(), "expected no warning on full-chain equal-radius variable fillet, got: {w}");
+        assert!(volume(&mut s) < before);
+    }
+
+    // When both edges of the tangent chain are explicitly picked and the varying chain cannot be
+    // built (and the continuation edge also fails on its own), return the chain's own refusal
+    // rather than a misleading single-edge "not blended with it" error.
+    {
+        let mut s = make_wedge();
+        run(&mut s, "solid.fillet", json!({"edges": [[6.0, 14.9666, 10.0]], "radius": 0.5}));
+        let res = s.execute(
+            "solid.fillet",
+            &json!({"edges": [[5.6911, 17.0766, 5.6911], [9.1290, 15.5132, 9.8457]], "type": "variable", "radius": 0.2, "radius2": 0.05, "start": [10, 15, 10]}),
+        );
+        let Err(crate::EngineError::Other(msg)) = res else {
+            panic!("expected chain refusal for 0.2 -> 0.05 chain into earlier 0.5 mm round, got: {res:?}");
+        };
+        assert!(
+            msg.contains("the variable fillet is larger than the faces beside its edges allow"),
+            "expected chain size refusal rather than fallback error, got: {msg}"
+        );
+        assert!(!msg.contains("not blended with it"), "picked chain must not report single-edge 'not blended' error: {msg}");
     }
 }
 
