@@ -5651,7 +5651,8 @@ pub struct SimpleShell {
 /// Where an edge of the wall still closes to nothing without those cuts and walls were to end on
 /// an open face they run smoothly into, the shell is made once more, last, with those walls ending
 /// square at the face's edges ([`OpenSplits::Square`]), kept only where it passes the full check,
-/// and reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
+/// lost no hollow and its walls are nowhere thinner than asked but where they end
+/// ([`crate::offset::wall_room::square_ends_hold`]), and reported so ([`SimpleShell::square_ends`]): a block open at a round along its edge, the
 /// wall too thick for the two walls beside it to reach the round (solidcraft#36737).
 ///
 /// # Errors
@@ -5774,9 +5775,11 @@ fn is_edge_vanishes(e: &SolidError) -> bool {
 }
 
 /// [`shell_brep_simple_reporting`]'s last try: the walls that run smoothly into an open face end
-/// square at its edges. `None` where no wall does, or that shell is refused, fails the full check
-/// or lost the hollow behind an open face, or, with the short walls left to the merge
-/// (`short_walls_left`), its wall is somewhere thinner than asked.
+/// square at its edges, the insets cut where they cross again, then without those cuts. `None` where
+/// no wall does, or both shells are refused, fail the full check, lost the hollow behind an open
+/// face, or have an end that does not hold ([`crate::offset::wall_room::square_ends_hold`]), or,
+/// with the short walls left to the merge (`short_walls_left`), a wall somewhere thinner than
+/// asked.
 fn shell_with_square_ends(
     kernel: &mut Kernel,
     original: &Brep,
@@ -5791,22 +5794,33 @@ fn shell_with_square_ends(
         Err(e) if e.is_cancelled() => return Err(e),
         Ok(false) | Err(_) => return Ok(None),
     }
-    let mut made =
-        match shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square) {
+    // with the insets cut where they cross again, as the tries before; then, where one was, without
+    for cutting in [true, false] {
+        kernel.inset_crossings.set_cut(cutting);
+        let tried = shell_trying_clearances(kernel, original, options, faces, OpenSplits::Square);
+        let cut = kernel.inset_crossings.set_cut(false);
+        let kept = tried.and_then(|made| {
+            let shell = &made.shell;
+            let mut copy = shell.clone_standing_for_self()?;
+            let checked = crate::error::ignored(standing(kernel, &mut copy))?;
+            let whole = checked.is_some_and(|s| s.check.failures().next().is_none())
+                && !wall_room::opening_lost(kernel, original, shell, faces, wall)?
+                && wall_room::square_ends_hold(kernel, original, shell, faces, wall)?
+                && (!short_walls_left
+                    || wall_room::wall_kept(kernel, original, shell, faces, wall)?);
+            Ok(whole.then_some(made))
+        });
+        match kept {
+            Ok(Some(mut made)) => {
+                made.square_ends = true;
+                return Ok(Some(made));
+            }
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => return Ok(None),
-            Ok(made) => made,
-        };
-    let mut copy = made.shell.clone_standing_for_self()?;
-    let checked = crate::error::ignored(standing(kernel, &mut copy))?;
-    if checked.is_none_or(|s| s.check.failures().next().is_some())
-        || wall_room::opening_lost(kernel, original, &made.shell, faces, wall)?
-        || short_walls_left && !wall_room::wall_kept(kernel, original, &made.shell, faces, wall)?
-    {
-        return Ok(None);
+            _ if !cut => break,
+            _ => {}
+        }
     }
-    made.square_ends = true;
-    Ok(Some(made))
+    Ok(None)
 }
 
 /// [`shell_brep_simple_reporting`]'s shell, with an inset's crossings taken as the kernel says.

@@ -55,6 +55,9 @@ use crate::{Result, SolidError};
 use solidcore_kernel::{count_apart, Beside};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod square_ends;
+pub(crate) use square_ends::square_ends_hold;
+
 const OP: &str = "offset::wall_room::shell_wall_room";
 
 /// The B-rep id every shape and face key here names the one body by.
