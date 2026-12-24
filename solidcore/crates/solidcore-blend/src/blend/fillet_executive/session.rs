@@ -4835,6 +4835,11 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 corner,
                 extended_surfaces,
             )? {
+                // a look for a run-on that failed is why there is no other mitre to try
+                let undecided = corner.end_face_mitre.as_ref();
+                if let Some(error) = undecided.and_then(|mitre| mitre.undecided.clone()) {
+                    return Err(error);
+                }
                 note_end_face_mitre_refusal(executive, target, corner.filleted_vertex(), step);
                 return Err(crate::blend::blend_corner::end_face_mitre::refused(
                     crate::blend::blend_corner::end_face_mitre::OP_PLACE,
@@ -12085,6 +12090,34 @@ impl CornerAdjustmentAccess<FilletObject> for SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's: where the crease of the Mitre turn that ends on its end face leaves a
+        // round before that face, the round's rail ends there, placed from the rails' crossing
+        // and the other, which runs on alone, is traced as far as it then goes
+        let runs_on = crate::blend::blend_corner::end_face_mitre::place_run_on(
+            k,
+            pseudo,
+            corner,
+            &SweptSessionSolvers {
+                solvers: solvers.as_slice(),
+                executive: None,
+            },
+        )?;
+        if let Some((solver, reach)) = runs_on {
+            let base = solvers
+                .get_mut(solver.0 as usize)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| invalid("corner solver is not live"))?
+                .base_mut();
+            if base.trace_reach_along < reach {
+                // (the directions are kept where an oblique side edge set them already)
+                let along = if base.trace_reach_along > 0.0 {
+                    base.trace_along
+                } else {
+                    [[true; 2]; 2]
+                };
+                base.set_trace_reach_along(reach, along);
+            }
+        }
         let mut context = SessionNx2Adjust {
             k,
             target,
