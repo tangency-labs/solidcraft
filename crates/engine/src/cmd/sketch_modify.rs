@@ -5514,8 +5514,9 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         }
         let mut found = intersections(&piece_shape(x), &piece_shape(y));
         if found.is_empty() {
-            // Copies of an almost tangent pair always meet, but rounding can hide it: a round there
-            // would turn all the way about the corner (#38542). The offset's refresh does the same.
+            // At a smooth corner that is almost tangent the copies always meet, but rounding can hide
+            // it: a round there would turn all the way about the corner (#38542). The offset's
+            // refresh does the same.
             found = intersections_within(&piece_shape(x), &piece_shape(y), TOL * 10.0);
         }
         let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
