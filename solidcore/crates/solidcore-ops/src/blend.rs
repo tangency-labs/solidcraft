@@ -5643,7 +5643,8 @@ fn blend_routes(
                     } | Error::BlendFailed { .. }
                 );
             if past_end_face {
-                let note = crate::session::note();
+                // given up, the refusal is answered with its own note, code and words
+                let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
                 match crate::attempts::run_opt("ops.blend.round_past_end_face", || {
                     past_end_face::round_past_end_face(body, order, edges, &each, options, split)
                 }) {
@@ -5657,7 +5658,10 @@ fn blend_routes(
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
-                    Ok(None) | Err(_) => crate::session::note_back(note),
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::failure_back(failed);
+                    }
                 }
             }
             // a polygon face its blends take whole exactly at its limit (a point or a segment
