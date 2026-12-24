@@ -5518,7 +5518,7 @@ mod tests {
     fn a_law_extension_of_an_offset_sheets_arc() {
         let s = square();
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 8.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None, one_curve: Vec::new() };
         let disc = crate::trim(&s, &cut, Vec3::new(1.0, 1.0, 0.0)).unwrap();
         assert!(rel(area(&disc), 16.0 * PI) < 1e-6, "{}", area(&disc));
         let off = crate::offset_surface(&disc, &[0], 2.0, 1e-3).unwrap();
@@ -5663,7 +5663,7 @@ mod tests {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
         let line = vec![Seg2::Line { a: Vec2::new(17.0, -5.0), b: Vec2::new(17.0, 15.0) }];
-        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None };
+        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None, one_curve: Vec::new() };
         let out = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&curves))).unwrap();
         assert!(rel(area(&out), 170.0) < 1e-9, "{}", area(&out));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&curves))).unwrap();
@@ -5878,7 +5878,7 @@ mod tests {
     /// trimmed face, 400 − 25π/4, its corner (20, 20) and the edges there as the plate's.
     fn bitten_plate() -> Body {
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None, one_curve: Vec::new() };
         let out = crate::trim(&plate(), &cut, Vec3::new(15.0, 15.0, 0.0)).unwrap();
         assert!(rel(area(&out), 400.0 - 6.25 * PI) < 1e-6, "{}", area(&out));
         out
