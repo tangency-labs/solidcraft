@@ -1173,9 +1173,16 @@ What the port does today:
   tolerance across both faces' box, the sine of their angle times its diagonal: they part nowhere
   either face reaches (a ring's and a tube's rib sides drawn at one angle from rounded points,
   1.3e-7 rad apart over 80 mm, taken for strips, lost the ring's rib side from the union;
-  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). The two faces must also bound
-  their bodies on the same side (outward normals within a quarter turn), so that each body runs
-  on into the other past the strip, as
+  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). That diagonal counts the length along
+  the crossing too, where the gap does not change: two walls 4 thick, their end corners 2.5e-6
+  off each other's sides, passed for crossing planes from 40 high (#38927). So where the radial
+  sector reads the two planes as one surface (under 0.001° apart, their faces nowhere parting by
+  the coincidence tolerance) and the strip lies on one side of the other plane, it is a strip
+  only if the planes cross through both faces, in an edge the intersection made between two
+  pieces of each. Where that line is an edge a body already had (the walls' common corner), the
+  pair is the coincident case of §5 (`two_walls_meeting_at_a_rounded_corner`). The two faces must
+  also bound their bodies on the same side (outward normals within a quarter turn), so that each
+  body runs on into the other past the strip, as
   the block's top runs into the box: two faces facing each other across such a strip are two
   bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
   `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance

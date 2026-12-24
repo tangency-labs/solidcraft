@@ -99,7 +99,10 @@
 //! docs/booleans.md §5, and so are two whose gap changes by no more than the intersection
 //! tolerance across both faces' box (the sine of their angle times its diagonal): they part
 //! nowhere either face reaches (two ribs' sides drawn at one angle from rounded points, 1.3e-7
-//! rad apart, which taken for strips lost the ring's rib side from a union). And the two faces
+//! rad apart, which taken for strips lost the ring's rib side from a union). So are two that the
+//! radial sector reads as one surface and that cross in no edge the intersection made
+//! ([`crosses_through`]): two walls sharing a corner, each one's end within the tolerance of the
+//! other's side at any height (#38927). And the two faces
 //! must bound their bodies on the same side (outward normals within a quarter turn): each body
 //! then runs on into the other
 //! past the strip, as the block's top runs into the box. Two faces facing each other are two
@@ -137,6 +140,8 @@ use crate::error::Result;
 use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
+use crate::query::edge::PLANES_TOGETHER_ANGLE;
+use crate::query::face::p1::faces_on_other_surfaces;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::{self, p4 as face4};
@@ -473,6 +478,51 @@ fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     Ok(Some((plane.position().origin(), normal * (sense / length))))
 }
 
+/// Whether the line `crossing`, an edge of the plane face `f` of `a`, is an edge of the plane
+/// face `g` of `b` too (its ends within `reach`), and both faces' planes run on past it in
+/// another face of their body: the two faces' planes cross there inside a face each body had.
+///
+/// # Errors
+///
+/// Those of the queries of the faces, edges and vertices.
+fn crosses_through(
+    a: &Brep,
+    f: FaceId,
+    b: &Brep,
+    g: FaceId,
+    crossing: (Point3, Point3),
+    reach: f64,
+) -> Result<bool> {
+    for (brep, face) in [(a, f), (b, g)] {
+        let Some((_, normal)) = outward_plane(brep, face)? else {
+            return Ok(false);
+        };
+        let mut runs_on = false;
+        for e in face4::edges(brep, face, None, false, None)? {
+            let (Some(s), Some(z)) = edge::start_end_vertices(brep, e)? else {
+                continue;
+            };
+            let (s, z) = (brep.vertex(s)?.point, brep.vertex(z)?.point);
+            let near = |p: Point3, q: Point3| p.distance(q) <= reach;
+            let (start, end) = crossing;
+            if !(near(s, start) && near(z, end) || near(s, end) && near(z, start)) {
+                continue;
+            }
+            for next in edge::faces(brep, e, None)? {
+                if next != face {
+                    runs_on |= outward_plane(brep, next)?.is_some_and(|(_, n)| {
+                        n.dot(normal) > 0.0 && n.cross(normal).length() <= PARALLEL
+                    });
+                }
+            }
+        }
+        if !runs_on {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Where face `f` of `source` is a plane strip along a plane face of `opposite` that it crosses
 /// at a small angle (the module's proof, "A plane crossing a plane at a small angle"): the point
 /// whose class it takes, a hundred intersection tolerances off a point of the face (its
@@ -625,6 +675,23 @@ fn plane_strip_witness(
         let foot = inside - offset(&inside) * normal;
         if !points_in_face(k, source, f, &[inside], contact)?
             || !points_in_face(k, opposite, g, &[foot], contact)?
+        {
+            continue;
+        }
+        // the radial sector reads both faces as one surface at the strip's edges (two planes
+        // this near parallel whose faces nowhere part by the coincidence tolerance): a strip
+        // only where the planes cross through both faces, in an edge the intersection made.
+        // Where that line is an edge either body had, it made none and the pair is coincident
+        // (docs/booleans.md §5), which the sector decides for both faces alike (two walls' ends
+        // 2.5e-6 off each other's sides, #38927). A face with corners past the plane on both
+        // sides has no crossing among its edges, and is classified as before.
+        let one_sided = !offsets
+            .iter()
+            .any(|d| d * far < 0.0 && !within_contact_tol(d.abs(), 0.0, size));
+        if one_sided
+            && own.cross(normal).length() < PLANES_TOGETHER_ANGLE
+            && !faces_on_other_surfaces(k, source, f, opposite, g)?
+            && !crosses_through(source, f, opposite, g, (start, end), reach)?
         {
             continue;
         }

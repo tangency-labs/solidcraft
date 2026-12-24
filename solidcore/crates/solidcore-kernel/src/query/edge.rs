@@ -92,6 +92,11 @@ use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p2::{evaluate_binormal_step_off_into, BinormalEval, StepOffOptions};
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
+/// The angle (0.001°, radians) under which the sector test reads two planes at an edge as one
+/// surface, unless their faces are proved to part
+/// ([`crate::query::face::p1::faces_on_other_surfaces`]).
+pub(crate) const PLANES_TOGETHER_ANGLE: f64 = 0.001 * PI / 180.0;
+
 /// The angle (10°, radians) every face at an edge must leave the classified face's binormal by
 /// for the sector test to decide at the edge, without stepping off it.
 pub(crate) const SECTOR_CLEAR_ANGLE: f64 = 10.0 * PI / 180.0;
@@ -1516,7 +1521,7 @@ fn sector_classify(
             num_consecutive_coincidences = 0;
         }
 
-        if all_planes && (ang2 < deg2rad(0.001) || ang3 < deg2rad(0.001)) {
+        if all_planes && (ang2 < PLANES_TOGETHER_ANGLE || ang3 < PLANES_TOGETHER_ANGLE) {
             coincidence = true;
         }
 
