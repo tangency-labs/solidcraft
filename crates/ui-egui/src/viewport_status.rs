@@ -381,10 +381,10 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context, viewport: egui::Rect
             // A list of findings or values can be long and scrolls in part of the view. Settings and a
             // colour key are short, and a key cut off leaves a colour unexplained (#39158): they get
             // the room below the pill, less the card's lower margin and a gap.
-            let part = free.height() * 0.6;
             let listed = !description.findings.is_empty() || !description.readout.is_empty();
             let below = floor - ui.cursor().top() - solidcraft_theme::Tokens::get().space_24;
-            let max_height = if listed { part } else { part.max(below) };
+            // (in a very low window some of the card shows, over the navigation bar if it must)
+            let max_height = if listed { free.height() * 0.6 } else { below.max(free.height() * 0.3) };
             ui.push_id(session_uid, |ui| {
                 edits.extend(ui_kit::details(ui, id, description, max_height, focus.as_deref()).into_iter().map(|event| (id.to_owned(), event)));
             });
