@@ -422,7 +422,14 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
     if !matches!(failed, solidcore_ops::SolidTest::Invalid | solidcore_ops::SolidTest::VolumeNegative) {
         return None;
     }
-    let mut record = r.clone();
+    let turned = turned_over(body).ok()?;
+    turned.ops_body()?.0.check_solid().ok()?;
+    Some(turned)
+}
+
+/// `body` with every face used on its other side, its volume negated.
+pub(crate) fn turned_over(body: &Body) -> Result<Body> {
+    let mut record = body.record().clone();
     for shell in &mut record.shells {
         if let b::Shell::Faces { faces, .. } = shell {
             for side in faces {
@@ -431,10 +438,8 @@ fn turned_outward_of(body: &Body) -> Option<Body> {
         }
     }
     // The edges' uses follow the faces' sides: canonical order walks them again.
-    let record = record.canonical().ok()?.brep;
-    let turned = Body::from_record(record).ok()?.with_color(body.color());
-    turned.ops_body()?.0.check_solid().ok()?;
-    Some(turned)
+    let record = record.canonical().map_err(|e| KernelError::Invalid(format!("turning a body over: {e}")))?.brep;
+    Ok(Body::from_record(record)?.with_color(body.color()))
 }
 
 fn largest_tolerance(r: &Brep) -> f64 {

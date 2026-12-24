@@ -215,7 +215,8 @@ fn the_pieces_of_a_stitched_hollow_solid_keep_their_voids() {
         [("a box", boxed, cube(6.0, 2.0), [8.0, 4800.0]), ("a ball", hollow(&round(10.0), &round(8.0)), round(1.0), [shell / 488.0, shell])]
     {
         let sewn = crate::stitch(&[&outer, &inner], 0.0).unwrap();
-        let mut got: Vec<f64> = solid_pieces(&sewn).unwrap().unwrap().iter().map(|p| crate::measure_mass(p).unwrap().volume).collect();
+        let mut got: Vec<f64> =
+            pieces_with_voids(&sewn).unwrap_or_else(|e| panic!("{what}: {e}")).iter().map(|p| crate::measure_mass(p).unwrap().volume).collect();
         got.sort_by(f64::total_cmp);
         assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{what}: {got:?} against {want:?}");
         assert!(!pieces_overlap(&sewn).unwrap(), "{what}");

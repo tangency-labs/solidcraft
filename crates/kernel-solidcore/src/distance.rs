@@ -890,29 +890,30 @@ fn solid_pieces(body: &Body) -> Result<Option<Vec<Body>>> {
             log::debug!("overlap: a body could not be cut into its solids: {e}");
             Ok(None)
         }
-        Ok(pieces) => Ok(pieces),
+        Ok(pieces) => Ok(Some(pieces)),
     }
 }
 
-/// [`solid_pieces`], any failure an error.
+/// [`solid_pieces`], an error where they can't be told.
 ///
 /// The record of a stitched hollow solid can list a void's shell as a material region of its own,
 /// so [`Body::lumps`] gives the solid without its void and the shell alone, facing inward (a
 /// negative volume). Such a shell is put back with the smallest solid around it.
-fn pieces_with_voids(body: &Body) -> Result<Option<Vec<Body>>> {
+fn pieces_with_voids(body: &Body) -> Result<Vec<Body>> {
     let lumps = body.lumps()?;
     if lumps.len() < 2 {
-        return Ok(Some(lumps));
+        return Ok(lumps);
     }
-    let volumes = lumps.iter().map(Body::validated_volume).collect::<Result<Vec<f64>>>()?;
+    let volumes = lumps.iter().map(signed_volume).collect::<Result<Vec<f64>>>()?;
     let (sum, size) = volumes.iter().fold((0.0f64, 0.0f64), |(sum, size), v| (sum + v, size + v.abs()));
     // A piece missing, or one measured the wrong way round.
-    let astray = (sum - body.validated_volume()?).abs();
+    let whole = body.validated_volume()?;
+    let astray = (sum - whole).abs();
     if !astray.is_finite() || astray > 1e-6 * size {
-        return Ok(None);
+        return Err(KernelError::Failed(format!("the pieces' volumes {volumes:?} do not add up to the body's, {whole}")));
     }
     if volumes.iter().all(|v| *v > 0.0) {
-        return Ok(Some(lumps));
+        return Ok(lumps);
     }
     let (mut solids, voids): (Vec<_>, Vec<_>) = volumes.into_iter().zip(&lumps).enumerate().partition(|(_, (volume, _))| *volume > 0.0);
     solids.sort_by(|(_, (a, _)), (_, (b, _))| a.total_cmp(b));
@@ -926,10 +927,19 @@ fn pieces_with_voids(body: &Body) -> Result<Option<Vec<Body>>> {
                 break;
             }
         }
-        let Some(group) = around else { return Ok(None) };
+        let Some(group) = around else { return Err(KernelError::Failed("no solid lies around a void".into())) };
         group.push(k);
     }
-    body.parts(&groups).map(Some)
+    body.parts(&groups)
+}
+
+/// The volume `piece` encloses, negative where its shell faces inward: the integration of a curved
+/// one refuses that, so it is measured turned over.
+fn signed_volume(piece: &Body) -> Result<f64> {
+    match piece.validated_volume() {
+        Err(e) if !stop(&e) => Ok(-crate::repair::turned_over(piece)?.validated_volume()?),
+        volume => volume,
+    }
 }
 
 /// Whether the shell of `void`, on which `points` lie, is in the material of `solid`: it may touch
