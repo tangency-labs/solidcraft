@@ -2395,7 +2395,8 @@ fn seed_cloned_capture_bases(
 }
 
 /// The placements the active configuration of `doc` suppresses, of the components it places
-/// elsewhere too.
+/// elsewhere too. Not the copies of a pattern: its list has one for each place, so the pattern
+/// would place one that is left out again.
 fn suppressed_placements(doc: &Document) -> BTreeSet<u64> {
     let suppressed = &doc.configs.suppressed_occurrences;
     if suppressed.is_empty() {
@@ -2412,7 +2413,14 @@ fn suppressed_placements(doc: &Document) -> BTreeSet<u64> {
             _ => None,
         })
         .collect();
-    let out = |id: &u64| suppressed.contains(id) && columns.contains(id);
+    let copies: BTreeSet<u64> = doc
+        .features
+        .iter()
+        .filter_map(|f| if let FeatureKind::Pattern { occurrences, .. } = &f.kind { Some(occurrences) } else { None })
+        .flatten()
+        .copied()
+        .collect();
+    let out = |id: &u64| suppressed.contains(id) && columns.contains(id) && !copies.contains(id);
     doc.occurrences.iter().filter(|o| out(&o.id) && placed.contains(&o.component)).map(|o| o.id).collect()
 }
 

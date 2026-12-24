@@ -526,12 +526,44 @@ pub(super) fn recover_lost_joint_faces(s: &mut Session, old: &ModelState, import
     rename_joint_faces_on(s, old, &linked, own, true, None)
 }
 
+/// The motion link `l` of `doc`, by its joints.
+fn link_name(doc: &Document, l: &solidcraft_doc::joints::MotionLink) -> String {
+    let joint_name = |id: u64| doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| format!("#{id}"), |j| j.name.clone());
+    format!("motion link {} -> {}", joint_name(l.a), joint_name(l.b))
+}
+
+/// The motion links of `now` whose gear or rack circle, roller, or cam tip or profile gave them
+/// their motion in the design `before` (`old`: its model), and does not any more, or gives
+/// another one.
+fn lost_couplings(before: &Document, old: &ModelState, now: &Session) -> Vec<String> {
+    use solidcraft_doc::joints::coupling_values;
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-3 * (1e-3 + a.abs());
+    let state = now.model.state();
+    let mut lost = Vec::new();
+    for was in before.assembly.links.iter().filter(|l| l.coupling.is_some()) {
+        let Some(Ok((ratio, lift))) = coupling_values(before, old, was) else { continue };
+        let key = (was.a, was.ia, was.b, was.ib);
+        let Some(link) = now.doc.assembly.links.iter().find(|l| (l.a, l.ia, l.b, l.ib) == key) else { continue };
+        // A cam's lift is compared as a whole: near a turning point its samples are near 0.
+        let kept = coupling_values(&now.doc, &state, link).is_some_and(|v| {
+            v.is_ok_and(|(r, l)| {
+                let reach = lift.iter().fold(1.0_f64, |m, v| m.max(v.abs()));
+                same(ratio, r) && l.len() == lift.len() && l.iter().zip(&lift).all(|(a, b)| (a - b).abs() <= 1e-3 * reach)
+            })
+        });
+        if !kept {
+            lost.push(link_name(before, was));
+        }
+    }
+    lost
+}
+
 /// [`rename_joint_faces`] onto the bodies `linked`; with `lost_only`, only for the origins that
 /// no longer resolve. With `held`, the design as it was with `old` for its model, a side or origin
 /// on a face or edge that its new name doesn't find where it stood (the part that has the face is
-/// placed inside the component now) becomes a frame there, as a link that starts to keep its
-/// design's components makes it, and is added to the list. Returns the joints, joint origins and
-/// motion links whose names changed.
+/// placed inside the component now), or the tip of a cam's follower, becomes a frame there, as a
+/// link that starts to keep its design's components makes it, and is added to the list. Returns
+/// the joints, joint origins and motion links whose names changed.
 fn rename_joint_faces_on(
     s: &mut Session,
     old: &ModelState,
@@ -613,6 +645,14 @@ fn rename_joint_faces_on(
                 held.push(format!("joint {}", j.name));
             }
         }
+        for (l, was) in asm.links.iter_mut().zip(&doc.assembly.links) {
+            if let (Some(Coupling::Cam(cam)), Some(Coupling::Cam(was))) = (&mut l.coupling, &was.coupling)
+                && let (Some(tip), Some(was)) = (&mut cam.tip, &was.tip)
+                && hold(tip, was)
+            {
+                held.push(format!("the cam follower's tip of {}", link_name(&doc, l)));
+            }
+        }
         for (o, was) in asm.origins.iter_mut().zip(&doc.assembly.origins) {
             if hold(&mut o.origin, &was.origin) {
                 held.push(format!("joint origin {}", o.name));
@@ -622,13 +662,7 @@ fn rename_joint_faces_on(
     let joints = asm.joints.iter().filter(|j| doc.assembly.joints.iter().any(|was| was.id == j.id && was != *j)).map(|j| format!("joint {}", j.name));
     let origins = asm.origins.iter().filter(|o| !doc.assembly.origins.iter().any(|was| was == *o)).map(|o| format!("joint origin {}", o.name));
     // A motion link whose gear or rack circle, cam tip or cam profile was renamed, by its joints.
-    let joint_name = |id: u64| asm.joints.iter().find(|j| j.id == id).map_or_else(|| format!("#{id}"), |j| j.name.clone());
-    let links = asm
-        .links
-        .iter()
-        .zip(&doc.assembly.links)
-        .filter(|(now, was)| now != was)
-        .map(|(l, _)| format!("motion link {} -> {}", joint_name(l.a), joint_name(l.b)));
+    let links = asm.links.iter().zip(&doc.assembly.links).filter(|(now, was)| now != was).map(|(l, _)| link_name(&doc, l));
     let moved: Vec<String> = joints.chain(origins).chain(links).collect();
     // Let go of the copy before the design is written, so it is not copied again.
     drop(doc);
@@ -2051,59 +2085,92 @@ fn placed_inside(s: &Session, comp: u64, at: &[u64], ids: &BTreeSet<u64>) -> std
 
 /// Which of `placed`, the bodies the history builds in `next`, each of `old_bodies` is, the linked
 /// bodies in `s`. The link has a body for each placement of a part, the history one body for the
-/// part, so each linked body is one placement and no two are the same one: by name where the
-/// history gives a body the name it has here, else the same solid at the same place. A linked body
-/// with none is an error.
+/// part, so each linked body is one placement and no two are the same one: the body that has the
+/// name it has here, if that is the same solid at the same place, else another one that is (names
+/// can be exchanged here). One that none is (this design cut it, say) is told by its name alone:
+/// the caller compares the whole design. A linked body with none is an error.
 fn placements_of_linked(s: &Session, old_bodies: &[&ModelBody], next: &Session, placed: &[PlacedBody]) -> std::result::Result<Vec<usize>, String> {
+    // Each is measured once, however many there are to compare.
+    let shape = |b: &ModelBody, frame: &Mat| {
+        let there = solidcraft_kernel::transform_matrix(&b.body, *frame).map_err(|e| e.to_string())?;
+        Shape::of(&there).map_err(|e| e.to_string())
+    };
+    let olds: Vec<(&ModelBody, Mat)> =
+        old_bodies.iter().map(|b| (*b, s.doc.model_body_offset(b).copied().unwrap_or(solidcraft_doc::IDENTITY))).collect();
+    let ours: Vec<Option<Shape>> = on_all_cores(&olds, |(b, offset)| shape(b, offset)).into_iter().map(Result::ok).collect();
+    let state = next.model.state();
+    let built = |p: &PlacedBody| state.body(&p.name).ok_or_else(|| format!("no body {}", p.name));
+    let theirs: Vec<Option<Shape>> = on_all_cores(placed, |p| shape(built(p)?, &p.frame)).into_iter().map(Result::ok).collect();
+    let same = |old: usize, new: usize| match (ours.get(old), theirs.get(new)) {
+        (Some(Some(a)), Some(Some(b))) => a.matches(b),
+        _ => false,
+    };
     let own_names: std::collections::HashMap<&str, usize> =
         placed.iter().enumerate().filter(|(_, p)| p.first).map(|(i, p)| (p.name.as_str(), i)).collect();
-    let mut found: Vec<Option<usize>> = old_bodies.iter().map(|old| own_names.get(old.name.as_str()).copied()).collect();
+    let named = |old: &ModelBody| own_names.get(old.name.as_str()).copied();
+    let mut found: Vec<Option<usize>> = old_bodies.iter().enumerate().map(|(i, old)| named(old).filter(|at| same(i, *at))).collect();
     let taken: BTreeSet<usize> = found.iter().flatten().copied().collect();
-    let state = next.model.state();
-    let left: Vec<(&ModelBody, Mat)> = old_bodies
-        .iter()
-        .zip(&found)
-        .filter(|(_, found)| found.is_none())
-        .map(|(old, _)| (*old, s.doc.model_body_offset(old).copied().unwrap_or(solidcraft_doc::IDENTITY)))
-        .collect();
-    if !left.is_empty() {
-        let free: Vec<(usize, &ModelBody, Mat)> =
-            placed.iter().enumerate().filter(|(i, _)| !taken.contains(i)).filter_map(|(i, p)| state.body(&p.name).map(|b| (i, b, p.frame))).collect();
-        // Each is measured once, however many there are to compare.
-        let shape = |b: &ModelBody, frame: &Mat| {
-            let there = solidcraft_kernel::transform_matrix(&b.body, *frame).map_err(|e| e.to_string())?;
-            Shape::of(&there).map_err(|e| e.to_string())
-        };
-        let theirs = on_all_cores(&free, |(_, b, frame)| shape(b, frame));
-        // One that can't be measured is none of the linked bodies.
-        let mut free: Vec<(usize, Shape)> = free.iter().zip(theirs).filter_map(|((i, ..), shape)| shape.ok().map(|shape| (*i, shape))).collect();
-        let ours = on_all_cores(&left, |(b, frame)| shape(b, frame));
-        for ((slot, (old, _)), shape) in found.iter_mut().filter(|slot| slot.is_none()).zip(&left).zip(ours) {
-            let shape = shape.map_err(|e| e.to_string())?;
-            let at = free
-                .iter()
-                .position(|(_, other)| shape.matches(other))
-                .ok_or_else(|| format!("the history doesn't build body {} as this design has it", old.name))?;
-            *slot = Some(free.remove(at).0);
+    let mut free: Vec<usize> = (0..placed.len()).filter(|at| !taken.contains(at)).collect();
+    for (i, slot) in found.iter_mut().enumerate().filter(|(_, slot)| slot.is_none()) {
+        if let Some(at) = free.iter().position(|at| same(i, *at)) {
+            *slot = Some(free.remove(at));
         }
     }
-    Ok(found.into_iter().flatten().collect())
+    let mut out = Vec::with_capacity(old_bodies.len());
+    for (old, slot) in old_bodies.iter().zip(found) {
+        let at = slot.or_else(|| named(old).filter(|at| free.contains(at)));
+        out.push(at.ok_or_else(|| format!("the history doesn't build body {} as this design has it", old.name))?);
+    }
+    Ok(out)
 }
 
-/// Whether the linked body `other`, now a further placement of the body that `first` is the first
-/// placement of, had a material or colours here that `first` hadn't: the two share them now.
-/// `moved` takes `other`'s geometry onto `first`'s.
-fn looked_different(doc: &Document, first: &ModelBody, other: &ModelBody, moved: &Mat) -> bool {
-    let faces = |b: &ModelBody| doc.appearances.faces.iter().filter(|f| f.body == b.name).collect::<Vec<_>>();
-    let (ours, theirs) = (faces(first), faces(other));
-    let near = at_point_tolerance(first);
-    doc.materials.get(&first.name) != doc.materials.get(&other.name)
-        || doc.appearances.bodies.get(&first.name) != doc.appearances.bodies.get(&other.name)
-        || ours.len() != theirs.len()
-        || !theirs.iter().all(|f| {
-            let at = solidcraft_doc::apply_point(moved, f.point);
-            ours.iter().any(|o| o.look == f.look && o.point.dist(at) <= near)
-        })
+/// A design with a linked design's history built in place of the linked bodies.
+struct BuiltIn {
+    next: Session,
+    /// The reply of the copy, and the names the parameters it brought got, by their old ones.
+    copy: Value,
+    parameters: BTreeMap<String, String>,
+    /// The features that came in, in timeline order.
+    features: Vec<u64>,
+    /// The bodies they build where they are placed, and which of those each linked body is.
+    placed: Vec<PlacedBody>,
+    found: Vec<usize>,
+    /// The names the linked bodies have here, by the names the history gives them.
+    renames: BTreeMap<String, String>,
+}
+
+/// `t` with the history of `part` in component `comp` (placed at `path`), at `at` in the timeline;
+/// `t` is `s` without the linked bodies `old_bodies`.
+fn build_in(
+    s: &Session,
+    t: &Session,
+    part: &Session,
+    comp: u64,
+    path: &[u64],
+    at: usize,
+    old_bodies: &[&ModelBody],
+) -> std::result::Result<BuiltIn, String> {
+    let origin = crate::cmd::component_clone::Source::other_design(part);
+    let (mut next, copy, copied) = crate::cmd::component_clone::build_into(t, &origin, 0, comp, path.to_vec()).map_err(refusal)?;
+    let features: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
+    super::move_features_to(next.doc_mut(), &features, at);
+    next.refresh();
+    let placed = placed_inside(&next, comp, path, &features.iter().copied().collect())?;
+    let found = placements_of_linked(s, old_bodies, &next, &placed)?;
+    let renames = old_bodies
+        .iter()
+        .zip(&found)
+        .filter_map(|(old, i)| placed.get(*i).filter(|p| p.first && p.name != old.name).map(|p| (p.name.clone(), old.name.clone())))
+        .collect();
+    Ok(BuiltIn { next, copy, parameters: copied.parameters, features, placed, found, renames })
+}
+
+/// What `e` says, without the command it is about.
+fn refusal(e: EngineError) -> String {
+    match e {
+        EngineError::BadParams { msg, .. } => msg,
+        other => other.to_string(),
+    }
 }
 
 /// `s` with the history of the design `comp` is linked to (`link`) in place of the linked
@@ -2123,10 +2190,7 @@ fn bring_history(
 ) -> std::result::Result<Session, String> {
     let part = open_linked(s, link, stack, out)?;
     let cmd = "component.break_link";
-    let text = |e: EngineError| match e {
-        EngineError::BadParams { msg, .. } => msg,
-        other => other.to_string(),
-    };
+    let text = refusal;
     let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
     let old_state = s.model.state();
     let mesh = link_mesh_feature(s, comp, link).map(|(f, _)| f);
@@ -2144,23 +2208,49 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin = crate::cmd::component_clone::Source::other_design(&part);
-    let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path.clone()).map_err(text)?;
-    let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
-    let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
-    super::move_features_to(next.doc_mut(), &new_ids, at);
-    next.refresh();
     // The bodies keep the names they have here: those the copy named otherwise (renamed here, or
     // numbered apart from another body) are found by their shape and renamed.
-    let mut placed = placed_inside(&next, comp, &path, &ids)?;
-    let found = placements_of_linked(s, &old_bodies, &next, &placed)?;
-    let renames: BTreeMap<String, String> = old_bodies
-        .iter()
-        .zip(&found)
-        .filter_map(|(old, i)| placed.get(*i).filter(|p| p.first && p.name != old.name).map(|p| (p.name.clone(), old.name.clone())))
-        .collect();
-    for (from, to) in &renames {
+    let mut built = build_in(s, &t, &part, comp, &path, at, &old_bodies)?;
+    let linked_name = |name: &String| old_bodies.iter().any(|b| b.name == *name);
+    let exchanged = built.renames.keys().any(linked_name);
+    if exchanged {
+        // The history gives one linked body the name another has here. What this design records
+        // under that name is the other's, and the renames below would take it along: it first goes
+        // to the name the history gives the body it is about.
+        let renames = std::mem::take(&mut built.renames);
+        let gone: BTreeSet<String> = renames.keys().filter(|name| linked_name(name) && !renames.values().any(|to| to == *name)).cloned().collect();
+        let back: Vec<(String, String)> = renames.iter().map(|(from, to)| (to.clone(), from.clone())).collect();
+        let d = t.doc_mut();
+        let reserved = d.reserved_body_names.clone();
+        d.forget_bodies(&gone);
+        d.rename_body_keys_batch(&back);
+        d.reserved_body_names = reserved;
+        t.refresh();
+        built = build_in(s, &t, &part, comp, &path, at, &old_bodies)?;
+        if built.renames != renames {
+            return Err("the names of its bodies were exchanged here, and the history can't be told which is which".into());
+        }
+    }
+    let BuiltIn { mut next, copy, parameters, features: new_ids, mut placed, found, renames } = built;
+    let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
+    let steps: Vec<(String, String)> = if exchanged {
+        // Through names nothing has, as each new name can be another body's until that is renamed.
+        let state = next.model.state();
+        let free = (1..).map(|n| format!("Break Link {n}")).filter(|name| state.body(name).is_none() && !linked_name(name));
+        let through: Vec<String> = free.take(renames.len()).collect();
+        let (aside, back) = (renames.keys().cloned().zip(through.iter().cloned()), through.iter().cloned().zip(renames.values().cloned()));
+        aside.chain(back).collect()
+    } else {
+        renames.iter().map(|(from, to)| (from.clone(), to.clone())).collect()
+    };
+    for (from, to) in &steps {
         next.execute("body.rename", &json!({"body": from, "name": to})).map_err(text)?;
+    }
+    if exchanged {
+        // To this design no body was renamed: nothing it hides or draws by name is to follow.
+        let d = next.doc_mut();
+        d.body_name_log = s.doc.body_name_log.clone();
+        d.drawings = s.doc.drawings.clone();
     }
     for p in &mut placed {
         if let Some(name) = renames.get(&p.name) {
@@ -2176,21 +2266,25 @@ fn bring_history(
     let firsts: BTreeMap<&str, (&ModelBody, &PlacedBody)> =
         matched.iter().filter(|(_, p)| p.first).map(|(old, p)| (p.name.as_str(), (*old, *p))).collect();
     let further: Vec<(&ModelBody, &PlacedBody)> = matched.iter().filter(|(_, p)| !p.first).copied().collect();
-    let mut relooked = Vec::new();
+    let mut merged = Vec::new();
     for (old, p) in &further {
         let Some((first, at)) = firsts.get(p.name.as_str()) else { continue };
         // From the further placement's geometry to the body's, and out to the first one's.
         let moved = onto(old, p).zip(onto(first, at).and_then(|m| solidcraft_doc::mat_inverse(&m))).map(|(m, out)| solidcraft_doc::mat_mul(&out, &m));
-        if moved.is_none_or(|m| looked_different(&s.doc, first, old, &m)) {
-            relooked.push(format!("{} (as {})", old.name, first.name));
+        let unlike = match moved {
+            Some(m) => s.doc.body_records_unlike(&first.name, &old.name, &m, at_point_tolerance(first)),
+            None => vec!["what is set on it"],
+        };
+        if !unlike.is_empty() {
+            merged.push(format!("{} (as {}: {})", old.name, first.name, unlike.join(", ")));
         }
     }
     // Said only once the history is in.
     let mut warnings = Vec::new();
-    if !relooked.is_empty() {
+    if !merged.is_empty() {
         warnings.push(format!(
-            "these bodies are further placements of one body now, so they show its material and colours, not the ones set on them here: {}",
-            relooked.join(", ")
+            "these bodies are further placements of one body now, so what is set on that body counts for them, not what was set on them here: {}",
+            merged.join("; ")
         ));
     }
     // This design's looks and materials of the linked bodies stay, over the design's own.
@@ -2208,7 +2302,7 @@ fn bring_history(
         }
         // The face looks given here are found again where they are; the design's own copies of
         // them go.
-        let ours = s.doc.appearances.faces.len();
+        let ours = t.doc.appearances.faces.len();
         let names: BTreeSet<&str> = old_bodies.iter().map(|b| b.name.as_str()).collect();
         let mut index = 0;
         d.appearances.faces.retain(|f| {
@@ -2251,9 +2345,19 @@ fn bring_history(
     let mut held = Vec::new();
     rename_joint_faces_on(&mut next, &old_state, &now, &own, false, Some((&*s.doc, &mut held)));
     if !held.is_empty() {
+        let (stay, follow) =
+            if held.len() == 1 { ("stays where it is, as a frame", "follows") } else { ("stay where they are, as frames", "follow") };
         warnings.push(format!(
-            "{name}: {} stay where they are, as frames on its occurrence, and no longer follow the faces they were picked on: pick those again on the component that now has them",
+            "{name}: {} {stay} on its occurrence, and no longer {follow} the faces or edges picked: pick those again on the component that now has them",
             held.join(", ")
+        ));
+    }
+    let lost = lost_couplings(&s.doc, &old_state, &next);
+    if !lost.is_empty() {
+        let (find, its) = if lost.len() == 1 { ("no longer finds", "its") } else { ("no longer find", "their") };
+        warnings.push(format!(
+            "{name}: {} {find} the circle or edges that gave {its} motion: pick those again on the component that now has them",
+            lost.join(", ")
         ));
     }
     // What this design shows of the linked bodies by another name now: a further placement is
@@ -2269,7 +2373,28 @@ fn bring_history(
             }
         }
     }
+    {
+        // A rename above takes a selection or contact saved under the new name for one of a body
+        // that is gone. The saved ones are of the linked bodies, by the names they had.
+        let d = next.doc_mut();
+        d.named_selections = s.doc.named_selections.clone();
+        d.assembly.intended_contacts = s.doc.assembly.intended_contacts.clone();
+        for side in d.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
+            if let solidcraft_doc::motion::ContactSide::Body(name) = side
+                && let Some(new) = shown.get(name.as_str())
+            {
+                name.clone_from(new);
+            }
+        }
+    }
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &now, &ids, &shown);
+    if exchanged {
+        let (now, was) = (&mut next.visibility, &s.visibility);
+        now.hidden_bodies.clone_from(&was.hidden_bodies);
+        now.locked_bodies.clone_from(&was.locked_bodies);
+        now.before_isolate.clone_from(&was.before_isolate);
+        now.opacity = was.opacity.clone();
+    }
     crate::cmd::browser::follow_moved_bodies(&mut next, &shown);
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
@@ -2277,9 +2402,9 @@ fn bring_history(
     out.warnings.extend(warnings);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
     out.components = copy["components"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
-    out.parameters = copied.parameters.values().cloned().collect();
+    out.parameters = parameters.values().cloned().collect();
     out.renamed_parameters =
-        copied.parameters.iter().filter(|(from, to)| from != to).map(|(from, to)| RenamedParameter { from: from.clone(), to: to.clone() }).collect();
+        parameters.iter().filter(|(from, to)| from != to).map(|(from, to)| RenamedParameter { from: from.clone(), to: to.clone() }).collect();
     out.notices.extend(copy["notices"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     Ok(next)
 }
@@ -5061,11 +5186,109 @@ mod tests {
         let out = run(&mut s, "component.break_link", json!({"component": comp}));
         assert_eq!(out["history"], true, "{out}");
         let said = out["warnings"].to_string();
-        assert!(said.contains("joint Hold stay where they are") && said.contains("(as PB)"), "{out}");
+        assert!(said.contains("joint Hold stays where it is, as a frame") && said.contains("PB (Rig:1/Plate:2) (as PB: material"), "{out}");
         let joint = run(&mut s, "joint.inspect", json!({"joint": "Hold"}));
         assert_eq!((&joint["joints"][0]["a"]["resolves"], &joint["joints"][0]["errors"]), (&json!(true), &json!([])), "{joint}");
         run(&mut s, "joint.solve", json!({}));
         assert_eq!(shapes(&s), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// All that a further placement had set on it goes with its name, so Break Link says what: here
+    /// each thing that is set by body name, on the second plate alone, then on the first alone.
+    #[test]
+    fn break_link_says_what_was_set_on_one_placement_of_a_part() {
+        let dir = folder("break-link-placement-records");
+        for on_second in [true, false] {
+            let (mut s, comp) = insert_rig(&dir, &[second_plate()]);
+            let (body, y) = if on_second { ("PB (Rig:1/Plate:2)", 60) } else { ("PB", 10) };
+            run(&mut s, "body.mass", json!({"body": body, "include": false}));
+            run(&mut s, "body.collision", json!({"body": body, "shape": "none"}));
+            run(&mut s, "body.print_face", json!({"body": body, "point": [20, y, 0]}));
+            run(&mut s, "config.configure", json!({"materials": [body]}));
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!(out["history"], true, "{out}");
+            let said = out["warnings"].to_string();
+            for what in ["PB (Rig:1/Plate:2) (as PB: ", "left out of the mass", "collision shape", "print face", "configuration columns"] {
+                assert!(said.contains(what), "second {on_second}, {what}: {out}");
+            }
+            assert!(!said.contains("appearance") && !said.contains("plastic rule"), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same set on both placements is still set on both, so there is nothing to say; and an
+    /// intended contact with the second plate is still with that one.
+    #[test]
+    fn break_link_keeps_an_intended_contact_with_a_further_placement() {
+        let dir = folder("break-link-placement-contact");
+        let (mut s, comp) = insert_rig(&dir, &[second_plate()]);
+        let second = "PB (Rig:1/Plate:2)";
+        run(&mut s, "body.mass", json!({"body": "PB", "include": false}));
+        run(&mut s, "body.mass", json!({"body": second, "include": false}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 60, 5], "body_name": "Pin"}));
+        run(&mut s, "assembly.intended_contact.add", json!({"a": second, "b": "Pin", "reason": "press fit"}));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{out}");
+        let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+        let (a, b) = (&listed["contacts"][0]["a"], &listed["contacts"][0]["b"]);
+        assert_eq!((&a["found"], &b["found"], &b["name"]), (&json!(true), &json!(true), &json!("Pin")), "{listed}");
+        // The second plate's middle is 60 mm along Y.
+        assert_eq!(centroids(&s)[a["name"].as_str().unwrap()][1], 60_000, "{listed}");
+        run(&mut s, "edit.undo", json!({}));
+        let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+        assert_eq!((&listed["contacts"][0]["a"]["name"], &listed["contacts"][0]["a"]["found"]), (&json!(second), &json!(true)), "undone: {listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two linked bodies whose names were exchanged here: each keeps its name, and what is set on
+    /// it, though the history gives that name to the other. For parts placed once, and beside one
+    /// placed twice.
+    #[test]
+    fn break_link_keeps_what_is_set_on_bodies_whose_names_were_exchanged() {
+        let dir = folder("break-link-exchanged-names");
+        let cube = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Cube"}));
+        for more in [vec![cube.clone()], vec![second_plate(), cube]] {
+            let (mut s, comp) = insert_rig(&dir, &more);
+            for (from, to) in [("PB", "T"), ("Cube", "PB"), ("T", "Cube")] {
+                run(&mut s, "body.rename", json!({"body": from, "name": to}));
+            }
+            // The first plate is called Cube now, and the cube PB.
+            run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": "Steel"}));
+            run(&mut s, "body.mass", json!({"body": "PB", "include": false}));
+            run(&mut s, "browser.visibility", json!({"items": ["PB"], "visible": false}));
+            let (vol, before) = (volumes(&s), shapes(&s));
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!(out["history"], true, "{out}");
+            assert_eq!(shapes(&s), before);
+            // 40 x 20 x 5 and 10 x 10 x 10 mm.
+            assert_eq!((volumes(&s)["Cube"], volumes(&s)["PB"]), (4_000_000, 1_000_000));
+            assert_eq!(s.doc.materials.get("Cube").map(String::as_str), Some("Steel"));
+            assert_ne!(s.doc.materials.get("PB").map(String::as_str), Some("Steel"));
+            assert!(s.doc.massless_bodies.contains("PB") && !s.doc.massless_bodies.contains("Cube"), "{:?}", s.doc.massless_bodies);
+            assert!(!s.body_visible("PB") && s.body_visible("Cube"));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((s.doc.links.len(), volumes(&s)), (1, vol), "undone");
+            assert!(!s.body_visible("PB") && s.body_visible("Cube"), "undone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first placement's name given to the second one here: the history still comes in, and
+    /// each plate keeps its place.
+    #[test]
+    fn break_link_keeps_the_history_when_a_further_placement_has_the_parts_name() {
+        let dir = folder("break-link-taken-name");
+        let (mut s, comp) = insert_rig(&dir, &[second_plate()]);
+        run(&mut s, "body.rename", json!({"body": "PB", "name": "Foo"}));
+        run(&mut s, "body.rename", json!({"body": "PB (Rig:1/Plate:2)", "name": "PB"}));
+        run(&mut s, "body.mass", json!({"body": "PB", "include": false}));
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], true, "{out}");
+        assert!(out["warnings"].to_string().contains("PB (as Foo: left out of the mass)"), "{out}");
+        assert_eq!(shapes(&s), plates(&[(20, 10), (20, 60)]));
+        assert_eq!(centroids(&s)["Foo"][1], 10_000);
+        assert!(s.doc.massless_bodies.is_empty(), "{:?}", s.doc.massless_bodies);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

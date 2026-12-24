@@ -524,6 +524,14 @@ impl Document {
         }
         Ok(result)
     }
+    /// The cells of the columns [`Self::remove_configuration_bodies`] removes for `body`, row by row:
+    /// its material's and its appearance's.
+    pub(crate) fn configuration_cells(&self, body: &str) -> [Option<Vec<&str>>; 2] {
+        let cells = |column: usize| self.configs.rows.iter().map(|row| row.cells.get(column).map_or("", String::as_str)).collect::<Vec<&str>>();
+        let of = |is: fn(&Column) -> Option<&String>| self.configs.columns.iter().position(|c| is(c).is_some_and(|b| b == body)).map(cells);
+        [of(|c| if let Column::Material(b) = c { Some(b) } else { None }), of(|c| if let Column::Appearance(b) = c { Some(b) } else { None })]
+    }
+
     /// Maintain columns and row cell alignment when component definitions are deleted.
     pub fn remove_configuration_bodies(&mut self, gone: &std::collections::BTreeSet<String>) {
         let keep: Vec<bool> =
