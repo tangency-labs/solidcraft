@@ -11519,6 +11519,187 @@ fn plane_touching_a_cone_rim_keeps_its_exact_hyperbola() {
     );
 }
 
+/// A prism of height 3.039 on z = 0 over the triangle of the flats at the distances
+/// `flats[i].1` from the axis, facing the directions `flats[i].0` (radians, anticlockwise).
+#[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it
+fn triangle_prism(flats: [(f64, f64); 3]) -> Body {
+    let corner = |i: usize| {
+        let ((a, da), (b, db)) = (flats[i % 3], flats[(i + 1) % 3]);
+        let ((sa, ca), (sb, cb)) = (det::sin_cos(a), det::sin_cos(b));
+        let sine = ca * sb - sa * cb;
+        [(da * sb - db * sa) / sine, (ca * db - cb * da) / sine, 0.0]
+    };
+    let profile = [0, 1, 2].map(|i| Curve::Line {
+        start: corner(i),
+        end: corner(i + 1),
+    });
+    let up = [0.0, 0.0, 1.0];
+    extrude(&profile, up, 3.039, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// A round blank of radius 6.825 on z = 0 whose foot is turned down to a cone: radius 3.25 at
+/// the bottom, widening by `slope` per unit of height.
+fn blank_with_a_cone_foot(slope: f64) -> Body {
+    let points = [
+        [0.0, 0.0, 0.0],
+        [3.25, 0.0, 0.0],
+        [6.825, 0.0, 3.575 / slope],
+        [6.825, 0.0, 7.0],
+        [0.0, 0.0, 7.0],
+    ];
+    let profile = [0, 1, 2, 3, 4].map(|i| Curve::Line {
+        start: points[i],
+        end: points[(i + 1) % 5],
+    });
+    revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap()
+}
+
+/// The volume of [`triangle_prism`] outside [`blank_with_a_cone_foot`], and inside it, by hand.
+///
+/// In the direction t the prism reaches out to R = d / cos(t - a), a and d the angle and the
+/// distance of the flat there; the cone's radius at height z is 3.25 + slope z, so at t the
+/// prism is outside it up to Z, where that reaches R, or the prism's top. Over the height the
+/// sector's area outside, (R^2 - (3.25 + slope z)^2) / 2, sums to
+/// (R^2 Z - ((3.25 + slope Z)^3 - 3.25^3) / (3 slope)) / 2, and over t, flat by flat, by
+/// Simpson's rule (400 steps and 2000 give the same to 1e-5 mm^3 and better). The whole prism
+/// is its triangle, the sum of d^2 (tan - tan) / 2 between each flat's corners, times its height.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn outside_and_inside_the_cone(flats: [(f64, f64); 3], slope: f64) -> (f64, f64) {
+    const STEPS: u32 = 2000;
+    let (r, height) = (3.25, 3.039);
+    // where flat i ends and flat i + 1 starts, as an angle from flat i's direction
+    let end = |i: usize| {
+        let ((a, da), (b, db)) = (flats[i % 3], flats[(i + 1) % 3]);
+        let (s, c) = det::sin_cos(b - a);
+        det::atan2(db - da * c, da * s)
+    };
+    let (mut outside, mut triangle) = (0.0, 0.0);
+    for i in 0..3 {
+        let ((a, d), (before, _)) = (flats[i], flats[(i + 2) % 3]);
+        let turn = (a - before).rem_euclid(TAU);
+        let (from, to) = (end(i + 2) - turn, end(i));
+        let sector = |t: f64| {
+            let reach = d / det::cos(t);
+            let z = ((reach - r) / slope).min(height);
+            let top = r + slope * z;
+            0.5 * (reach * reach * z - (top * top * top - r * r * r) / (3.0 * slope))
+        };
+        let step = (to - from) / f64::from(STEPS);
+        for j in 0..=STEPS {
+            let weight = match j {
+                0 | STEPS => 1.0,
+                j if j % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            outside += weight * step / 3.0 * sector(from + f64::from(j) * step);
+        }
+        triangle += 0.5 * d * d * (det::tan(to) - det::tan(from));
+    }
+    (outside, triangle * height - outside)
+}
+
+/// The prism cut by the blank and intersected with it: both valid and of the volumes by hand.
+/// Where the cone's rim meets the flats (within the tolerance, 1e-5) what the cut leaves is
+/// the three corners, each a solid; past it a strip joins them past the rim, one solid.
+fn check_prism_and_cone(flats: [(f64, f64); 3], slope: f64, touching: bool, label: &str) {
+    let (outside, inside) = outside_and_inside_the_cone(flats, slope);
+    let prism = triangle_prism(flats);
+    let blank = blank_with_a_cone_foot(slope);
+    for (op, want, solids) in [
+        (BooleanOp::Intersect, inside, 1),
+        (BooleanOp::Subtract, outside, if touching { 3 } else { 1 }),
+    ] {
+        let body = boolean(prism.copy().unwrap(), blank.copy().unwrap(), op)
+            .unwrap_or_else(|e| panic!("{label} {op:?}: {e:?}"))
+            .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label} {op:?}: {}", report.text);
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "{label} {op:?}: volume {got}, by hand {want}"
+        );
+        assert_eq!(body.solid_count().unwrap(), solids, "{label} {op:?}");
+    }
+}
+
+/// #37653: a triangular prism whose flats a cone's bottom rim touches, or misses by a gap e up
+/// to a few tolerances. The rim, the prism's bottom edge and the hyperbola the cone leaves on
+/// the flat pass within e, e / slope and sqrt(e^2 + (e / slope)^2) of each other. Read pair by
+/// pair, the first two pairs met and the third did not, and a corner stayed whole (162.618
+/// instead of 154.266, 4.18 over) or the boolean refused. The corners come off at every gap.
+#[test]
+#[allow(clippy::disallowed_methods)] // the angle's tangent, for the test's operand
+fn a_cone_just_touching_a_prisms_flats_cuts_every_corner() {
+    all_fixes();
+    let third = TAU / 3.0;
+    let slope = det::tan(PI / 3.0);
+    // by hand, at e = 0: 12.5279 outside the cone and 154.2657 inside it
+    let exact = [0.5, 1.5, 2.5].map(|i| (i * third, 3.25));
+    let (outside, inside) = outside_and_inside_the_cone(exact, slope);
+    assert!((outside - 12.5279).abs() < 1e-4 && (inside - 154.2657).abs() < 1e-4);
+    for e in [0.0, 0.9e-5, 1.05e-5, 1.25e-5, 1.5e-5, 1.9e-5, 2.5e-5] {
+        // one flat at the rim exactly, the two others the gap outside it
+        let flats = [
+            (0.5 * third, 3.25 + e),
+            (1.5 * third, 3.25),
+            (2.5 * third, 3.25 + e),
+        ];
+        check_prism_and_cone(flats, slope, e < 1e-5, &format!("60 degrees, e = {e:e}"));
+    }
+    // a cone of 45 degrees, where the hyperbola stands as far off the edge as the rim does
+    for e in [0.8e-5, 1.05e-5] {
+        let flats = [
+            (0.5 * third, 3.25 + e),
+            (1.5 * third, 3.25),
+            (2.5 * third, 3.25 + e),
+        ];
+        check_prism_and_cone(flats, 1.0, e < 1e-5, &format!("45 degrees, e = {e:e}"));
+    }
+}
+
+/// #37653, with a flat across the direction the cone's rim starts and ends in: the vertex there
+/// is no corner of the material, so it holds the rim to the flat no farther than the rim's own
+/// contact does.
+#[test]
+#[allow(clippy::disallowed_methods)] // the angle's tangent, for the test's operand
+fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
+    all_fixes();
+    let third = TAU / 3.0;
+    let slope = det::tan(PI / 3.0);
+    for e in [0.9e-5, 1.25e-5, 1.9e-5] {
+        let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+        check_prism_and_cone(flats, slope, e < 1e-5, &format!("seam, e = {e:e}"));
+    }
+}
+
+/// #37653's prism with a cylinder in the cone's place, which came out right at every gap: what
+/// the two share is the cylinder over the prism's height, pi 3.25^2 3.039.
+#[test]
+fn a_cylinder_just_touching_a_prisms_flats_keeps_its_volume() {
+    all_fixes();
+    let third = TAU / 3.0;
+    let want = PI * 3.25 * 3.25 * 3.039;
+    for e in [0.0, 0.9e-5, 1.05e-5, 1.25e-5, 1.5e-5, 1.9e-5, 2.5e-5] {
+        let flats = [
+            (0.5 * third, 3.25 + e),
+            (1.5 * third, 3.25),
+            (2.5 * third, 3.25 + e),
+        ];
+        let rod = solidcore_ops::make_cylinder([0.0; 3], 3.25, 5.0).unwrap();
+        let body = boolean(triangle_prism(flats), rod, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "e = {e:e}: {}", report.text);
+        let got = body.volume(1e-9).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "e = {e:e}: volume {got}, by hand {want}"
+        );
+    }
+}
+
 /// The material outside a round of radius `r` in the corner between the planes `y = 50` and
 /// `z = 100`, as a bar along x: its cylinder is tangent to both planes.
 #[allow(clippy::disallowed_methods)] // the test's operand geometry, not ops computing it

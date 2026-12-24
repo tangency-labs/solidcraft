@@ -68,6 +68,42 @@ impl<'a> NativeSupport<'a> {
         })
     }
 
+    /// [`Self::curve`], and a straight line by the two ends of its trim: for a curve tested
+    /// against a rim's marker vertex and the whole rim
+    /// (`intersect::point_class::PeriodicTrimWitness`), so that a line proved clear of the
+    /// rim is not held to it by the vertex where the rim's parameter starts (#37653).
+    pub(crate) fn straight_or_curve(curve: &'a Curve, interval: &Extent1d) -> Option<Self> {
+        if curve.dim() != 3 || !matches!(curve.kind(), CurveKind::Line(_)) {
+            return Self::curve(curve, interval);
+        }
+        let hull = curve.hull_points_over(interval)?;
+        if hull.len() != 2
+            || !hull.iter().all(|(p, e)| {
+                [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0
+            })
+        {
+            return None;
+        }
+        Some(Self {
+            geometry: Geometry::Hull(hull),
+            owner_zone: curve.owner_zone_tol_3d(),
+        })
+    }
+
+    /// The direction from this straight line square across to `point`; `None` for any other
+    /// geometry, or a point on the line.
+    fn across_to(&self, point: Point3) -> Option<Vec3> {
+        let Geometry::Hull(hull) = &self.geometry else {
+            return None;
+        };
+        let [(a, _), (b, _)] = hull.as_slice() else {
+            return None;
+        };
+        let along = (*b - *a).unitize().ok()?;
+        let to = point - *a;
+        (to - along * to.dot(along)).unitize().ok()
+    }
+
     /// A radial or projection lower bound proves the native supports farther apart
     /// than their coincidence reach. Unknown data and unsupported pairs give no proof.
     pub(crate) fn disjoint(&self, k: &Kernel, zone: f64, other: &Self, other_zone: f64) -> bool {
@@ -78,6 +114,14 @@ impl<'a> NativeSupport<'a> {
             if a.disjoint(k, zone, b, other_zone) {
                 return true;
             }
+        }
+        // the way square across a line to the other's centre, where one of them is a line
+        let across = other
+            .origin()
+            .and_then(|o| self.across_to(o))
+            .or_else(|| self.origin().and_then(|o| other.across_to(o)));
+        if across.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n)) {
+            return true;
         }
         let normal = match (&self.geometry, &other.geometry) {
             (Geometry::Ellipse(ellipse, _), _) | (_, Geometry::Ellipse(ellipse, _)) => {
@@ -102,7 +146,19 @@ impl<'a> NativeSupport<'a> {
             }
             _ => None,
         };
-        let Some(normal) = normal else { return false };
+        normal.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n))
+    }
+
+    /// Whether the projections onto the direction `normal` are farther apart than the
+    /// supports' coincidence reach at the zones `zone` and `other_zone`.
+    fn separated_along(
+        &self,
+        k: &Kernel,
+        zone: f64,
+        other: &Self,
+        other_zone: f64,
+        normal: Vec3,
+    ) -> bool {
         let Some(axis) = unit(xyz(normal)) else {
             return false;
         };

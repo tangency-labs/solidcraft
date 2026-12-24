@@ -2274,7 +2274,8 @@ pub fn change_edge_point_class_to_near_vertex<O: ClassObject>(
         let Some(curve) = cc.curve().and_then(|curve| geometry.curve(curve)) else {
             return Ok(true);
         };
-        let Some(support) = crate::curve::contact::NativeSupport::curve(curve, &cc.interval())
+        let Some(support) =
+            crate::curve::contact::NativeSupport::straight_or_curve(curve, &cc.interval())
         else {
             return Ok(true);
         };

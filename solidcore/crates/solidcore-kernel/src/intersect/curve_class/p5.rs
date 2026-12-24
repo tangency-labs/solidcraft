@@ -1019,7 +1019,8 @@ impl<O: ClassObject> CurveClassification<O> {
             if ordinary_contact {
                 if let Some(marker) = periodic_trim_witness(k, geometry, vertex)? {
                     let curve = self.curve_geometry(geometry)?;
-                    if NativeSupport::curve(curve, &self.interval()).is_some_and(|source| {
+                    let support = NativeSupport::straight_or_curve(curve, &self.interval());
+                    if support.is_some_and(|source| {
                         marker.excluded_by(
                             k,
                             &source,
@@ -2108,17 +2109,17 @@ fn edge_end_vertex_snap<O: ClassObject>(
         if snap_dist < cc_vtx_xsect_tol {
             if classification.native_material_contacts() {
                 if let Some(marker) = periodic_trim_witness(k, geometry, vtx)? {
-                    if NativeSupport::curve(source, &classification.interval()).is_some_and(
-                        |support| {
-                            marker.excluded_by(
-                                k,
-                                &support,
-                                source_zone,
-                                vtx_zone,
-                                classification.native_foreign_support(),
-                            )
-                        },
-                    ) {
+                    let support =
+                        NativeSupport::straight_or_curve(source, &classification.interval());
+                    if support.is_some_and(|support| {
+                        marker.excluded_by(
+                            k,
+                            &support,
+                            source_zone,
+                            vtx_zone,
+                            classification.native_foreign_support(),
+                        )
+                    }) {
                         continue;
                     }
                 }

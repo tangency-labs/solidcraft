@@ -3562,15 +3562,10 @@ pub fn face_intersect_breps_cached(
         )));
         cc2.set_tangency_partner(Some(IntersectObject::Topology(EntityRef::Face(f), false)));
         // (#37653) so does each classification of an edge copied from the other face, that edge
+        let edge_of = |e: EdgeId, side: bool| IntersectObject::Topology(EntityRef::Edge(e), side);
         match copied_edge {
-            Some((0, e)) => cc2.set_source_edge(Some(IntersectObject::Topology(
-                EntityRef::Edge(e),
-                false,
-            ))),
-            Some((_, e)) => cc1.set_source_edge(Some(IntersectObject::Topology(
-                EntityRef::Edge(e),
-                other_side,
-            ))),
+            Some((0, e)) => cc2.set_source_edge(Some(edge_of(e, false))),
+            Some((_, e)) => cc1.set_source_edge(Some(edge_of(e, other_side))),
             None => {}
         }
         let own_edge_0 = copied_edge.and_then(|(s, e)| (s == 0).then_some(e));

@@ -665,6 +665,25 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   cylinder's seam moves these controls. If the projected ellipse fits within both
   parameter bounds, the face keeps its exact rational trim. Its annular area then
   agrees with the two spatial boundary circles at every seam orientation.
+- curves that only come near each other (`settle_grazes`, `intersect/curve_class/near_miss.rs`,
+  which `intersect_edges` and `intersect_edges_mut` ask). Three surfaces that nearly share a
+  tangent line meet in three curves that pass close by each other without crossing: a cone's
+  bottom rim a gap e inside a prism's flat, the prism's bottom edge there, and the hyperbola
+  the cone leaves on the flat, e / tan(half angle) above that edge. Each pair of the three is
+  classified in another face pair, at the sum of the zone tolerances and with a separation
+  proof for some kinds of curve only (above), so at e = 1.25e-5 and 60° the rim met the edge
+  and the edge met the hyperbola while the hyperbola was proved clear of the rim. No set of
+  vertices has that, and a corner of the prism stayed whole or the boolean refused (#37653).
+  Across the common tangent the three curves are the corners of the triangle the surfaces'
+  tangent planes make. Each face pair reads that triangle from the three surfaces and groups
+  its corners: two are one place within the coincidence reach of each other, or where each is
+  within it of the third. A grouping cannot hold two pairs together and the third apart. A
+  contact that stands is put at the curves' closest approach, since the solve accepts any
+  point within its tolerance, which on two nearly tangent curves can be 4e-3 mm away.
+  Curves that cross or touch, runs, seams, gap repairs, blends, surfaces of no analytic kind
+  and edges that do not lie where their surfaces meet are left to the classifier as before.
+  A straight curve is now proved clear of a rim's start vertex and the whole rim as other
+  curves are (`NativeSupport::straight_or_curve`, `curve/contact.rs`).
 
 Still on the intersection tolerance:
 - an intersection curve along an edge (`edge_solutions`, `intersect/curve_class/p9.rs`).
