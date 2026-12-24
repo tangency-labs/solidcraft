@@ -681,6 +681,34 @@ pub fn extent_along(points: &[Vec2], dir: Vec2) -> Option<(Vec2, Vec2)> {
     ends
 }
 
+/// Do the segments `p` and `q` lie on one line: both ends of `q` within `tol` of the line of `p`?
+pub fn on_one_line(p: (Vec2, Vec2), q: (Vec2, Vec2), tol: f64) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    (p.1 - p.0)
+        .normalized()
+        .is_some_and(|u| (q.0 - p.0).cross(u).abs() <= tol && (q.1 - p.0).cross(u).abs() <= tol)
+}
+
+/// The whole circle `s` with its seam toward `p`, still a whole turn the same way round; `None`
+/// when `s` is not a whole circle.
+pub fn whole_circle_from(s: Seg2, p: Vec2) -> Option<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    match s {
+        Seg2::Arc {
+            center,
+            radius,
+            sweep,
+            ..
+        } if sweep.abs() >= std::f64::consts::TAU - 1e-6 => Some(Seg2::Arc {
+            center,
+            radius,
+            start: (p - center).angle(),
+            sweep,
+        }),
+        _ => None,
+    }
+}
+
 /// Where the line through `origin` along the unit direction `d` meets the circle at `centre` of
 /// radius `radius`: its two meetings, the first one back along `d`, or `None` where the line
 /// misses the circle. Worked from the centre's distance across the line, so a centre far along

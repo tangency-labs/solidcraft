@@ -562,14 +562,33 @@ fn join_point(a: Seg2, b: Seg2, tol: f64) -> Option<Vec2> {
 /// meet and each circle segment's loop where its side meets the arc, so a side lay 3e-6 mm apart
 /// in the two loops and the holes they bound did not merge. The point is where the arc pieces
 /// end, on their circle (the middle of their ends when those differ, as two arcs of one circle
-/// join), or the middle of the lines' ends at a node of lines only. `None` where a node has a
-/// free-form piece or arcs of more than one circle: its corners are closed loop by loop.
-fn node_joints(n: usize, edges: &[Edge], alive: &[bool]) -> Vec<Option<Vec2>> {
+/// join), or the middle of the lines' ends at a node of lines only. Where a free-form curve
+/// passes through arcs of one circle or lines of one line, the point is their exact crossing
+/// ([`exact_junction`]). `None` for any other node with a free-form piece and for arcs of more
+/// than one circle: its corners are closed loop by loop. With each point, how far a loop's end
+/// may be moved to it.
+fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Vec<Option<(Vec2, f64)>> {
     let mut line_ends: Vec<Vec<Vec2>> = vec![Vec::new(); n];
     let mut arc_ends: Vec<Vec<(Vec2, Vec2, f64)>> = vec![Vec::new(); n];
     let mut open = vec![false; n];
-    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+    // The free-form pieces at each node, the analytic ones running into it, and the curve of
+    // every free-form piece there, pruned ones too: a curve passing through has two.
+    let mut free: Vec<Vec<Piece>> = vec![Vec::new(); n];
+    let mut carriers: Vec<Vec<Seg2>> = vec![Vec::new(); n];
+    let mut fragments: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (e, &live) in edges.iter().zip(alive) {
         for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
+            if let (false, Some((ci, ..)), Some(v)) = (e.analytic, e.tag, fragments.get_mut(node)) {
+                v.push(ci);
+            }
+            if !live {
+                continue;
+            }
+            if e.analytic
+                && let Some(v) = carriers.get_mut(node)
+            {
+                v.push(if node == e.v { e.seg } else { e.seg.reversed() });
+            }
             match e.seg {
                 Seg2::Line { .. } if e.analytic => {
                     if let Some(v) = line_ends.get_mut(node) {
@@ -581,33 +600,128 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool]) -> Vec<Option<Vec2>> {
                         v.push((end, center, radius));
                     }
                 }
-                _ => {
-                    if let Some(o) = open.get_mut(node) {
-                        *o = true;
+                _ => match e.tag.filter(|_| !e.analytic) {
+                    Some(tag) => {
+                        if let Some(v) = free.get_mut(node) {
+                            v.push(tag);
+                        }
                     }
-                }
+                    None => {
+                        if let Some(o) = open.get_mut(node) {
+                            *o = true;
+                        }
+                    }
+                },
             }
         }
     }
-    (0..n)
+    let mut joints: Vec<Option<(Vec2, f64)>> = (0..n)
         .map(|k| {
             if open.get(k).copied().unwrap_or(true) {
                 return None;
             }
+            let through = free.get(k)?;
+            if !through.is_empty() {
+                // A curve with one piece here ends here.
+                let pieces = fragments.get(k)?;
+                if through.iter().any(|&(ci, ..)| pieces.iter().filter(|&&c| c == ci).count() < 2) {
+                    return None;
+                }
+                return exact_junction(carriers.get(k)?, through, exact).map(|p| (p, CROSSING_REACH));
+            }
             let arcs = arc_ends.get(k)?;
             let Some(&(first, center, radius)) = arcs.first() else {
-                return line_ends.get(k).filter(|ends| ends.len() > 1).and_then(|ends| middle_of(ends.iter().copied()));
+                let ends = line_ends.get(k).filter(|ends| ends.len() > 1)?;
+                return middle_of(ends.iter().copied()).map(|p| (p, TANGENT_JOIN_TOL));
             };
             if !arcs.iter().all(|&(_, c, r)| same_circle(center, radius, c, r, MERGE_TOL)) {
                 return None;
             }
             if arcs.iter().all(|&(p, ..)| p.dist(first) <= 1e-12) {
-                return Some(first);
+                return Some((first, TANGENT_JOIN_TOL));
             }
             let mid = middle_of(arcs.iter().map(|&(p, ..)| p))?;
-            Some(center + Vec2::from_angle((mid - center).angle()) * radius)
+            Some((center + Vec2::from_angle((mid - center).angle()) * radius, TANGENT_JOIN_TOL))
         })
-        .collect()
+        .collect();
+    // A crossing that lands no nearer its own node than another cut of the same curve, circle or
+    // line is that other cut's: the loops close their own corners there.
+    let mut at_node: Vec<Option<Vec2>> = vec![None; n];
+    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+        for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
+            if let Some(slot) = at_node.get_mut(node) {
+                slot.get_or_insert(end);
+            }
+        }
+    }
+    let mut grid = PointGrid::new(CROSSING_REACH, n);
+    for (k, p) in at_node.iter().enumerate() {
+        if let Some(p) = *p {
+            grid.insert(p, k);
+        }
+    }
+    for (k, joint) in joints.iter_mut().enumerate() {
+        let (Some((point, reach)), Some(Some(from))) = (*joint, at_node.get(k)) else { continue };
+        let moved = point.dist(*from);
+        if reach <= TANGENT_JOIN_TOL {
+            continue;
+        }
+        let curve = free.get(k).and_then(|through| through.first()).map(|&(ci, ..)| ci);
+        let carrier = carriers.get(k).and_then(|c| c.first()).copied();
+        // Is node `j` on the curve or the carrier that cross at node `k`?
+        let competes = |j: usize| {
+            curve.is_some_and(|ci| fragments.get(j).is_some_and(|f| f.contains(&ci)))
+                || carrier.is_some_and(|a| carriers.get(j).is_some_and(|c| c.iter().any(|&b| same_carrier(a, b))))
+        };
+        if grid.any_near(point, |j| j != k && competes(j) && at_node.get(j).copied().flatten().is_some_and(|p| p.dist(point) <= moved + MERGE_TOL)) {
+            *joint = None;
+        }
+    }
+    joints
+}
+
+/// How far a junction of chords may lie from the crossing of the exact curves.
+const CROSSING_REACH: f64 = 1e-2;
+
+/// Where the one free-form curve passing through node `k` crosses the circle or line every other
+/// piece there lies on, found as [`restore_exact`] finds it for the loops that run along the
+/// curve, so a loop that doesn't is cut at the same point (#34743). `carriers` are the other
+/// pieces, each running into the node. `None` where that is not one crossing: there are two
+/// curves or two carriers.
+fn exact_junction(carriers: &[Seg2], through: &[Piece], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Option<Vec2> {
+    let &(curve, ..) = through.first()?;
+    if through.iter().any(|&(ci, ..)| ci != curve) {
+        return None;
+    }
+    let (&first, rest) = carriers.split_first()?;
+    if !rest.iter().all(|&s| same_carrier(first, s)) {
+        return None;
+    }
+    let from = first.end();
+    let into = Run::Plain(vec![first]);
+    let mut found: Option<Vec2> = None;
+    for &(ci, k, ..) in through {
+        let seg = exact.get(&ci).and_then(|e| e.get(k)).copied()?;
+        let along = Run::Exact { seg, t0: seg.closest_param(from), t1: 1.0, fixed: (false, false), plain: Vec::new(), chords: (false, false) };
+        let Some((p, _, t)) = refine_crossing(&into, &along, from) else { continue };
+        if !(-1e-9..=1.0 + 1e-9).contains(&t) || p.dist(from) >= CROSSING_REACH {
+            continue;
+        }
+        if found.is_some_and(|q| q.dist(p) > MERGE_TOL) {
+            return None;
+        }
+        found = Some(p);
+    }
+    found
+}
+
+/// Do two analytic pieces lie on one circle or on one line?
+fn same_carrier(a: Seg2, b: Seg2) -> bool {
+    match (a, b) {
+        (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c, radius: r, .. }) => same_circle(center, radius, c, r, MERGE_TOL),
+        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => cad_geom::sketch::on_one_line((a, b), (c, d), MERGE_TOL),
+        _ => false,
+    }
 }
 
 /// The middle of `points` (their sum over their count; for two, `(a + b) * 0.5`), `None` for none.
@@ -616,7 +730,13 @@ fn middle_of(points: impl Iterator<Item = Vec2>) -> Option<Vec2> {
     (count > 0).then(|| sum * (1.0 / f64::from(count)))
 }
 
-fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_analytic: &[bool], joints: &[Option<Vec2>], tol: f64) -> Vec<Seg2> {
+fn close_graph_joints(
+    mut segs: Vec<Seg2>,
+    edge_nodes: &[(usize, usize)],
+    edge_analytic: &[bool],
+    joints: &[Option<(Vec2, f64)>],
+    tol: f64,
+) -> Vec<Seg2> {
     let n = segs.len();
     for i in 0..n {
         let j = (i + 1) % n;
@@ -625,7 +745,7 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
             continue;
         }
         let (Some(a), Some(b)) = (segs.get(i).copied(), segs.get(j).copied()) else { continue };
-        if let Some(point) = joints.get(*end_node).copied().flatten() {
+        if let Some((point, reach)) = joints.get(*end_node).copied().flatten() {
             // An arc's end within round-off of the node's point stays as it is, so a corner
             // already closed keeps its bits.
             let at = |s: Seg2, p: Vec2| -> Vec2 { if matches!(s, Seg2::Arc { .. }) && p.dist(point) <= 1e-12 { p } else { point } };
@@ -636,7 +756,17 @@ fn close_graph_joints(mut segs: Vec<Seg2>, edge_nodes: &[(usize, usize)], edge_a
             }
             // A pair the node's point is not within `tol` of both ends of is closed on its own,
             // below, as before.
-            if moved_end <= tol && moved_start <= tol {
+            if moved_end <= reach && moved_start <= reach {
+                // A whole circle is one segment, both sides of its corner: its seam moves and
+                // it stays a whole turn.
+                if i == j
+                    && let Some(turned) = cad_geom::sketch::whole_circle_from(a, point)
+                {
+                    if let Some(slot) = segs.get_mut(i) {
+                        *slot = turned;
+                    }
+                    continue;
+                }
                 let moved = |s: Seg2, p: Vec2, end: Vec2| if p == end { s } else { with_end(s, end) };
                 let started = |s: Seg2, p: Vec2, start: Vec2| if p == start { s } else { set_start(s, start) };
                 // A line meeting an arc ends where the arc's moved end lands on its circle.
@@ -2838,7 +2968,7 @@ fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
         // whether it is thinner than [`LOBE_WIDTH`].
         let mut lobe_twins: HashSet<usize> = HashSet::new();
         let mut traced: Vec<(usize, Vec<usize>, bool)> = Vec::new();
-        let joints = node_joints(n, &edges, &alive);
+        let joints = node_joints(n, &edges, &alive, &exact);
         let mut outgoing: Vec<Vec<usize>> = vec![Vec::new(); n];
         for (ei, a) in alive.iter().enumerate() {
             if !*a {
