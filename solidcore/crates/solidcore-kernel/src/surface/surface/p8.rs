@@ -21,7 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
-//! The partial coincidence check distinguishes cones and tori by their analytic
+//! The partial coincidence check excludes isolated tangent rulings of parallel
+//! extrusions (#32311) and distinguishes cones and tori by their analytic
 //! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
@@ -138,6 +139,21 @@ use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
 use crate::surface::surface_cache::BezierPatch;
 use std::borrow::Cow;
 use std::sync::OnceLock;
+
+thread_local! {
+    /// The point inversions near a singularity this thread ran that built iso curves: a count of
+    /// work read by tests, the same on every machine. Only counting: nothing reads it to decide
+    /// anything.
+    static SINGULAR_INVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many point inversions near a singularity ([`Surface::invert_point_near_singularity`]) this
+/// thread has run so far that built iso curves (a count of work, never of time). Tests read it
+/// before and after a call to see the work the call did; nothing else reads it.
+#[must_use]
+pub fn singular_inversions() -> u64 {
+    SINGULAR_INVERSIONS.with(std::cell::Cell::get)
+}
 
 /// A surface's solve cache kept by a caller across [`Surface::global_line_intersect_held`]
 /// calls (upstream keeps one cache on each surface): `None` until the first call
@@ -531,6 +547,22 @@ fn boundary_intersections(
 }
 
 // ---- SmSurface members ------------------------------------------------------------------------
+
+// A common ruling can pass both the curvature and binormal tests even
+// when the profiles separate across the overlap. Only use the generator
+// proof on the domain it covers.
+fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool {
+    let (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) = (a.kind(), b.kind())
+    else {
+        return false;
+    };
+    let ((Some(c), ea), (Some(d), eb)) = (a.canonical(), b.canonical()) else {
+        return false;
+    };
+    a.step_uv_domain().u_interval() == c.natural_interval()
+        && b.step_uv_domain().u_interval() == d.natural_interval()
+        && crate::surface::bspline_coincide::extrusion::tangent_end(c, ea, d, eb, tol).is_some()
+}
 
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers
 /// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
@@ -1127,7 +1159,9 @@ impl Surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
 
-        if cone_and_torus_are_distinct(self, other) {
+        if cone_and_torus_are_distinct(self, other)
+            || extrusions_touch_only_at_boundary(self, other, tol_3d)
+        {
             return Ok(res);
         }
 
@@ -3988,6 +4022,8 @@ impl Surface {
                 reason,
             });
         }
+
+        SINGULAR_INVERSIONS.with(|n| n.set(n.get().wrapping_add(1)));
 
         let sing_dir;
         let degen_param; // the one that doesn't move the point

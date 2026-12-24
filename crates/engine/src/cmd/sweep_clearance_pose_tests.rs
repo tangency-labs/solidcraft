@@ -69,6 +69,15 @@ fn outcome(r: Result<Value>) -> (Outcome, u64) {
             if let Some(o) = v.as_object_mut() {
                 o.remove("elapsed_ms");
                 o.remove("measurements");
+                // What the reference does not say: the nearest points and the note on sampling.
+                o.remove("sampling");
+                for pair in o.get_mut("pairs").and_then(Value::as_array_mut).into_iter().flatten() {
+                    if let Some(pair) = pair.as_object_mut() {
+                        for k in ["from", "to"] {
+                            pair.remove(k);
+                        }
+                    }
+                }
             }
             (Ok(v), m)
         }
@@ -134,7 +143,7 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .iter()
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
-            Seen::Gap(d) => format!("{a} {b} gap {:x}", d.to_bits()),
+            Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })
         .collect();
@@ -1290,6 +1299,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             b: st.b,
             min_clearance: st.min.map(|(least, _)| least),
             at: st.min.map(|(_, at)| at),
+            from: None,
+            to: None,
             overlap_intervals: st.intervals,
             first_contact,
             unchecked_steps: st.unchecked,
@@ -1310,6 +1321,8 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         measurements,
         refinement_truncated,
         elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        sampling: String::new(),
+        not_checked: Vec::new(),
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
