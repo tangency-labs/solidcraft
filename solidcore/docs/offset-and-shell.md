@@ -490,6 +490,19 @@ The ball's seam may cross a rail, whose pieces are then mated one after the othe
 crosses one of the two ends, or the face itself, the face is offset as any other and the offset is
 refused as before: whether that happens depends on how the block is turned about the ball's axis.
 
+The end of a variable round is left out for another reason: it is not used up, the end's wall
+holds all of it (`offset_executive/round_end.rs`). A corner in the radius parts the round, and at
+a dip the ball's own zone lies between the pieces. With the corner nearer to the end plane E than
+the wall is thick, E' passes the whole last piece and the zone. A point at depth h under E with
+the outward normal n lies beyond E' where h < d (1 − n·e). The rule is linear in n·e between the
+zone's edges and the depth is greatest at the piece's inner edge, so it is read along the edges
+of both faces, with a margin of ten tolerances. The faces get no offset, the piece before them is
+mated to E across them, and the walls' edges along the piece are squeezed out as a strip's ends
+are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A corner that stands on E'
+itself leaves a sliver of the zone and is still refused
+(`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
+touch a further face.
+
 ### 5.2 Mitres and the reach, as they run today
 
 ![A convex edge between faces F and G with sector angle α. Each face's offset by d is drawn; F's offset is extended past F's edge until it meets G's offset at M. The reach r from the edge to M's foot is marked, and one more d past it.](offset-and-shell/mitre-reach.svg)
