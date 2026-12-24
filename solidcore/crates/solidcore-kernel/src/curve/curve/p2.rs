@@ -204,7 +204,7 @@ use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::context::{Context, IdentitySlot};
 use crate::geom::extent1d::Extent1d;
-use crate::geom::extent2d::Extent2d;
+use crate::geom::extent2d::{Extent2d, SS_NONE};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::geom_utility::p1::{
     line_line_closest_point, point_project_to_plane, segment_point_angle_deg_to_perp,
@@ -217,7 +217,8 @@ use crate::geom::global_solver::{
     PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject};
+use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
+use crate::geom::tol::{xsect_tol_3d, zone_tol_3d, SmallTopoType};
 use crate::geom::tree::{AuxDataType, NodeData, Tree, TreeNode};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{acos, Point3, Vec3};
@@ -229,6 +230,7 @@ use crate::nurbs::b_spline_curve::{
 };
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::math::gamma;
 use crate::surface::surface::p2::{Surface, SurfaceEvaluate};
 use crate::topology::database_io::DatabaseReader;
 
@@ -1774,6 +1776,19 @@ impl Curve {
         non_zero_tangents: bool,
         out: &mut [Vec3],
     ) -> Result<()> {
+        if let CurveKind::Line(l) = &self.kind {
+            let num_derivs = out
+                .len()
+                .checked_sub(1)
+                .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // Charged first, as `Curve::evaluate` charges: a proof-work kernel stops (and stops
+            // its work) on an order past what it pays for. Then the order limit `Curve::evaluate`
+            // enforces, before anything is written.
+            self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
+            l.evaluate_into(t, num_derivs, out);
+            return Ok(());
+        }
         let base = match &self.kind {
             CurveKind::BSpline(c) => Some(c),
             CurveKind::Hyperbola(c) => Some(c.base()),
@@ -2356,7 +2371,7 @@ impl Curve {
             k,
             trim_interval,
             mode,
-            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize),
+            zone_tol_3d(k, SmallTopoType::NormalSize),
         )
     }
 
@@ -2383,7 +2398,7 @@ impl Curve {
             k,
             trim_interval,
             mode,
-            crate::geom::tol::zone_tol_3d(k, crate::geom::tol::SmallTopoType::NormalSize),
+            zone_tol_3d(k, SmallTopoType::NormalSize),
             true,
         )
     }
@@ -2764,6 +2779,8 @@ impl Curve {
 
         let mut max_dist = 0.0;
         let mut guess_uv: Option<Point2> = None;
+        let mut natural_domain = None;
+        let mut pole_sides = None;
 
         // Init Max parameters to something.
         let mut max_param = interval.mid();
@@ -2806,8 +2823,17 @@ impl Curve {
                     });
                 }
 
-                // Set surface guess for next iteration.
-                guess_uv = Some(uv);
+                // Set surface guess for next iteration. (not upstream, #28764) unless the
+                // drop is on a pole: there the collapsed parameter can come back as anything,
+                // and a guess on the wrong side of the face keeps the next drops at the pole
+                // when it is a local minimum (a blunt nose turned about its axis), measuring
+                // a gap where the curve lies on the surface.
+                guess_uv = if on_pole(k, surface, domain, uv, &mut natural_domain, &mut pole_sides)?
+                {
+                    None
+                } else {
+                    Some(uv)
+                };
             }
         }
 
@@ -3277,6 +3303,45 @@ fn surface_knot_count<S: SurfaceEvaluate>(k: &Kernel, surface: &S, v: bool) -> R
         SurfParamType::U
     };
     Ok(surface.knots(k, param, None)?.0.len())
+}
+
+/// Not upstream (#28764): whether `uv` is on a pole of `surface`: on a side of its natural
+/// domain (to `SM_EFF_ZERO`, `GetPoint2dBoundaries`' default) that the surface's own singularity
+/// test finds collapsed, singular or approximately ([`SurfaceEvaluate::pole_sides`]), so that the
+/// parameter along that side says nothing about where on the surface a drop landed. The test
+/// measures the side's row against the surface's derivatives, never against its distance from
+/// the origin, so a part far from it is judged as it is at the origin.
+fn on_pole<S: SurfaceEvaluate>(
+    k: &Kernel,
+    surface: &S,
+    query_domain: &Extent2d,
+    uv: Point2,
+    natural_domain: &mut Option<Extent2d>,
+    pole_sides: &mut Option<u32>,
+) -> Result<bool> {
+    if query_domain.point_boundaries(uv, EFF_ZERO) == SS_NONE {
+        return Ok(false);
+    }
+
+    let natural_domain = if let Some(domain) = *natural_domain {
+        domain
+    } else {
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        *natural_domain = Some(domain);
+        domain
+    };
+    let sides = natural_domain.point_boundaries(uv, EFF_ZERO);
+    if sides == SS_NONE {
+        return Ok(false);
+    }
+    let pole_sides = if let Some(sides) = *pole_sides {
+        sides
+    } else {
+        let sides = surface.pole_sides(k)?;
+        *pole_sides = Some(sides);
+        sides
+    };
+    Ok((sides & pole_sides) != SS_NONE)
 }
 
 /// `SmSurface::DropPoint`: the surface parameters and distance of the drop, `None`
@@ -4804,6 +4869,75 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
     }
 }
 
+impl<O: SolutionObject> CurvePropertyGs<'_, O> {
+    /// Not upstream (tangency-labs/solidcraft#31834): for
+    /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
+    /// than two bodies' tolerances together over the middle of the way between two of its
+    /// single crossings with it, so that they are two crossings and not one contact.
+    ///
+    /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
+    /// agree within 1e-4 of the curve's interval. On a circle of radius `r` that is an arc whose
+    /// sagitta grows with `r`: a plane 1e-4 below the top of a circle of radius 8000 crosses it
+    /// at two points 2.5 apart, 5.6e-5 of the interval, and one of the two was lost, with it one
+    /// of the two circles the plane cuts from a torus.
+    ///
+    /// **What proves it.** The limit is the intersection tolerance ([`xsect_tol_3d`]), or the
+    /// solve's own where that is larger. A point of the curve between the two crossings that is
+    /// farther from the plane than the limit proves that the curve leaves the plane's tolerance
+    /// band between them, so they are not one contact. A reading counts only where it passes the
+    /// limit by more than its rounding: the evaluated point's
+    /// ([`Curve::point_error_bound`]) and the four rounded terms of its distance from the plane
+    /// ([`gamma`]: Higham, *Accuracy and Stability of Numerical Algorithms*, §3.1). Nothing is
+    /// ever read from a point that is not past the limit: with any such reading, or a curve
+    /// kind without a rounding bound, the two stay one solution, as before.
+    ///
+    /// Any one reading is a proof. All of 1/4, 1/2 and 3/4 of the way are asked for only to keep
+    /// more thin stretches as they were: with the middle alone, a plane 2.02e-5 to 2.2e-5
+    /// inside a torus of tube radius 8000 gave both circles and the boolean then refused, where
+    /// it had left the torus whole. It fits how a boolean places faces, by stepping off the
+    /// crossing into the stretch beside it, where faces no farther apart than the limit read as
+    /// lying on each other.
+    ///
+    /// On a closed curve two crossings either side of its ends have parameters a whole interval
+    /// apart and are never called identical, so the way between them never runs through the
+    /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
+    fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        if self.property != CurvePropertyType::PlaneIntersection
+            || sol1.solution_type != SolutionType::SingleValue
+            || sol2.solution_type != SolutionType::SingleValue
+        {
+            return Ok(false);
+        }
+        let (Some(curve), Some(offset)) = (self.curve, self.property_value) else {
+            return Ok(false);
+        };
+        let (k, normal) = (self.kernel, self.opt(0)?);
+        let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
+        let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
+        for f in [0.25, 0.5, 0.75] {
+            let t = t1 + (t2 - t1) * f;
+            let Some(point) = ignored(curve.evaluate_point(k, t))? else {
+                return Ok(false);
+            };
+            let Some(error) = curve.point_error_bound(t) else {
+                return Ok(false);
+            };
+            let gap = (point.dot(normal) + offset).abs();
+            // (`error` is a bound on each coordinate's)
+            let terms = (point.x * normal.x).abs()
+                + (point.y * normal.y).abs()
+                + (point.z * normal.z).abs()
+                + offset.abs();
+            let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
+            let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
+            if !(gap.is_finite() && gap > bound + rounding) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
 impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
     fn solver(&self) -> &GlobalSolver<'t, O> {
         &self.base
@@ -4829,6 +4963,10 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
     /// `SmGlobalSolver::IdenticalSolutions` (not overridden upstream), with the
     /// solution curve's natural interval read from the curve the tree decomposes (see
     /// `TreeCurves`), as for `CcGlobalSolver`.
+    ///
+    /// Not upstream (tangency-labs/solidcraft#31834): two crossings of a plane it calls
+    /// identical stay one unless the curve leaves the plane between them
+    /// (`curve_leaves_plane_between`).
     fn identical_solutions(
         &self,
         sol1: &Solution<O>,
@@ -4838,7 +4976,11 @@ impl<'t, O: SolutionObject + 't> GlobalSolve<'t, O> for CurvePropertyGs<'t, O> {
             trees: [self.base.trees[0], None],
             curves: [self.curve, None],
         };
-        self.base.identical_solutions_in(sol1, sol2, &domains)
+        let (pair, preferred) = self.base.identical_solutions_in(sol1, sol2, &domains)?;
+        if pair == SolutionPairType::Identical && self.curve_leaves_plane_between(sol1, sol2)? {
+            return Ok((SolutionPairType::DiffParameters, None));
+        }
+        Ok((pair, preferred))
     }
 }
 
@@ -5532,6 +5674,88 @@ mod tests {
         );
     }
 
+    /// #28764 (review): a drop's side is a pole only where the surface's own singularity test finds
+    /// its row collapsed, wherever the part lies. A unit square moved 1e9 from the origin has no
+    /// pole (a tolerance growing with the distance from the origin, 15 there, called its unit
+    /// sides collapsed), and a patch whose `v = 0` row is one point has its pole there as well.
+    #[test]
+    fn a_pole_is_judged_by_the_surface_not_by_its_distance_from_the_origin() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = Kernel::default();
+        for o in [Vec3::ZERO, Vec3::new(1e9, 1e9, 1e9)] {
+            let square = BSplineSurface::create_bilinear_surface(
+                o,
+                o + Vec3::X,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut square_natural_domain, mut square_pole_sides) = (None, None);
+            for uv in [
+                Point2::new(0.5, 0.0),
+                Point2::new(0.0, 0.5),
+                Point2::new(1.0, 1.0),
+            ] {
+                assert!(
+                    !on_pole(
+                        &k,
+                        &square,
+                        &square.natural_uv_domain(),
+                        uv,
+                        &mut square_natural_domain,
+                        &mut square_pole_sides
+                    )
+                    .unwrap(),
+                    "square at {o:?}: {uv:?} called a pole"
+                );
+            }
+            let pole = BSplineSurface::create_bilinear_surface(
+                o,
+                o,
+                o + Vec3::Y,
+                o + Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap();
+            let (mut pole_natural_domain, mut pole_pole_sides) = (None, None);
+            assert!(
+                on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "pole at {o:?} missed"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 0.5),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "inside at {o:?} called a pole"
+            );
+            assert!(
+                !on_pole(
+                    &k,
+                    &pole,
+                    &pole.natural_uv_domain(),
+                    Point2::new(0.3, 1.0),
+                    &mut pole_natural_domain,
+                    &mut pole_pole_sides,
+                )
+                .unwrap(),
+                "far side at {o:?} called a pole"
+            );
+        }
+    }
+
     #[test]
     fn split_and_surface_distance() {
         let k = Kernel::default();
@@ -5949,6 +6173,30 @@ mod tests {
                 opt_vectors: &vecs,
             };
             gs_on.solve_it(&req_on, &mut sols_on).unwrap();
+        }
+    }
+
+    #[test]
+    fn evaluate_into_line_matches_evaluate_bit_for_bit() {
+        let k = Kernel::default();
+        let line = Curve::from(Line::from_points(
+            Point3::new(1.25, -2.5, 3.75),
+            Point3::new(11.25, 7.5, -6.25),
+            3,
+        ));
+        for t in [0.0, 0.25, 0.5, 1.0] {
+            for nd in 0..=3 {
+                let want = line.evaluate(&k, t, nd, true, false).unwrap();
+                let mut got = vec![Vec3::new(99.0, 99.0, 99.0); nd + 1];
+                line.evaluate_into(&k, t, true, false, &mut got).unwrap();
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(
+                        [g.x.to_bits(), g.y.to_bits(), g.z.to_bits()],
+                        [w.x.to_bits(), w.y.to_bits(), w.z.to_bits()]
+                    );
+                }
+            }
         }
     }
 }
