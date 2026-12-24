@@ -221,3 +221,29 @@ fn a_split_along_a_flush_side_that_dips_gives_no_material_twice() {
         assert!((pieces.iter().sum::<f64>() - 84.785045).abs() < 1e-4, "{pieces:?}");
     }
 }
+
+/// #37415: a box less a plate whose lower side starts flush with the box's top, rises from it by
+/// 0.0021 and then dips into it by 0.08. The right body was refused: it was held against a point of the
+/// rise in the plane of the plate's end face, where it was read as inside. The volume is the box's less
+/// the integral of the spline's negative part (by Gauss's rule over 1500 pieces), 2 high.
+#[test]
+fn a_box_cut_by_a_side_that_rises_before_it_dips_is_not_refused() {
+    let volume = solidcraft_kernel::rigor::following_designs(|| {
+        combined(&[
+            ("sketch.create", json!({"plane": "XY", "name": "S"})),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0, 0], [1.2521888463635782, 0], [2.5043776927271564, 0], [3.7565665390907346, 0.02665775190716007], [5.008755385454313, -0.08055816559637684]], "degree": 4, "knots": [0, 0, 0, 0, 0, 1, 1, 1, 1, 1]}),
+            ),
+            ("sketch.line", json!({"points": [[0, 0], [0, 3], [5.008755385454313, 3], [5.008755385454313, -0.08055816559637684]]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 2, "operation": "new", "body_name": "Plate"})),
+            (
+                "solid.box",
+                json!({"corner": [-1, -5, -1], "length": 7.008755385454313, "width": 5, "height": 4, "operation": "new", "body_name": "Box"}),
+            ),
+            ("solid.combine", json!({"target": "Box", "tools": ["Plate"], "operation": "cut"})),
+        ])
+    });
+    assert!(volume.as_ref().is_ok_and(|v| (v - 140.061494380979).abs() < 2e-6), "{volume:?}");
+}

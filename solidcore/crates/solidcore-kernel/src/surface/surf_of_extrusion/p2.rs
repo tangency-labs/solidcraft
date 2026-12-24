@@ -638,13 +638,20 @@ impl SurfOfExtrusion {
 
     /// Notes the points where `gen`, this extrusion's generator, dips through `plane`, a plane
     /// along the extrusion that it runs flush with ([`flush_dips`]), for the body made to be held
-    /// against: each on the generator and halfway along the sweep. None where the operation takes
-    /// no further crossings.
+    /// against: each at [`HELD_ALONG`] of `heights`, the interval of the sweep. None where the
+    /// operation takes no further crossings.
     ///
     /// # Errors
     ///
     /// Those of the generator's evaluation.
-    fn note_flush_dips(&self, k: &Kernel, gen: &Curve, plane: &Plane, tol: f64) -> Result<()> {
+    fn note_flush_dips(
+        &self,
+        k: &Kernel,
+        gen: &Curve,
+        plane: &Plane,
+        tol: f64,
+        heights: &Extent1d,
+    ) -> Result<()> {
         let readings = k.contact_readings();
         let nurb = match gen.kind() {
             CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
@@ -655,16 +662,16 @@ impl SurfOfExtrusion {
         };
         let position = plane.position();
         let at = (position.origin(), position.z_axis());
-        let mut dips = flush_dips(k, gen, nurb, at, tol)?;
-        let half = 0.5 * self.extrusion_vec;
-        let inside: Vec<Dip> = dips
-            .iter()
-            .map(|d| Dip {
-                at: [d.at[0] + half.x, d.at[1] + half.y, d.at[2] + half.z],
-                ..*d
-            })
-            .collect();
-        dips.extend(inside);
+        let mut dips = Vec::new();
+        for d in flush_dips(k, gen, nurb, at, tol)? {
+            for part in HELD_ALONG {
+                let up = self.extrusion_vec * heights.evaluate(part);
+                dips.push(Dip {
+                    at: [d.at[0] + up.x, d.at[1] + up.y, d.at[2] + up.z],
+                    ..d
+                });
+            }
+        }
         readings.crossings().note_dips(&dips);
         Ok(())
     }
@@ -1256,7 +1263,12 @@ impl SurfOfExtrusion {
                     )
                 })
                 .collect();
-            self.note_flush_dips(k, gen, plane, tol)?;
+            let heights = if self.swap_uv {
+                uv_domain.u_interval()
+            } else {
+                uv_domain.v_interval()
+            };
+            self.note_flush_dips(k, gen, plane, tol, &heights)?;
             // Not upstream (#37415): a range the profile leaves is cut down to what lies on the
             // plane. It proves no patch, and the general intersection it was left to lost the
             // crossings the analysis had found.
@@ -2124,6 +2136,12 @@ pub(crate) fn missed_wall_lines(
         Ok(lines) => Ok(lines),
     }
 }
+
+/// Where along a sweep a body is held against the dips of its profile, as parts of the sweep
+/// ([`SurfOfExtrusion::note_flush_dips`]). Never at an end: a point in the plane of the wall's end
+/// faces can be put on the wrong side of a right body, as its test ray runs along them. And at no
+/// simple fraction, where a face of the other body is likelier to lie.
+const HELD_ALONG: [f64; 2] = [0.318, 0.618];
 
 /// The body of [`missed_wall_lines`], with every failure.
 fn wall_lines(

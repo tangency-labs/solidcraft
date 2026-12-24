@@ -21468,8 +21468,8 @@ fn plates_over_splines_that_start_flush_with_a_box_are_cut_joined_and_overlapped
 }
 
 /// Boxes less the plates over splines that rise from their tops by 0.0021 and 0.00043 and then dip
-/// into them: right bodies, whose edge along the flush start may be as thick as the rise. Held
-/// against the splines' farthest points, as the app holds them, they are kept
+/// into them. The right bodies are kept when held against the splines' farthest points, as the app
+/// holds them
 /// (tangency-labs/solidcraft#37415). The volumes are the boxes' less the integrals of the splines'
 /// negative parts, by Gauss's rule over 1500 pieces with de Boor's rule, not by the kernel.
 #[test]

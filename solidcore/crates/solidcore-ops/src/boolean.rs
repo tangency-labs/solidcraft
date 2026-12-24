@@ -26,9 +26,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
-use solidcore::geom::tol::{
-    brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType, ZONE_TOL_3D,
-};
+use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
@@ -209,8 +207,7 @@ fn operation(op: BooleanOp) -> BooleanOperation {
 /// The first of `points` that shows `result` is not `a` op `b` (`None`: the result is empty), where the
 /// boundary of one of the two goes through the other's material or its void, clear of its boundary.
 /// The result's boundary, its material or its void is known there from the two alone. A point that
-/// does not lie so, or that the kernel cannot place, shows nothing. Nor does one that should be
-/// clear of the result and is within the tolerance of its boundary only, not on a face of it.
+/// does not lie so, or that the kernel cannot place, shows nothing.
 ///
 /// # Errors
 /// Those of [`Body::locate_points`].
@@ -256,45 +253,11 @@ pub fn refuting_point(
                 Some(Ok(found)) => found,
             },
         };
-        let differs = if *found == PointLocation::OnBoundary {
-            // An edge drawn beside a dip has a tolerance as wide as the dip is deep, so the point
-            // is within it wherever the result's faces run: they are measured instead
-            // (tangency-labs/solidcraft#37415).
-            match (
-                result.map(|r| passes_by(r, *point)).transpose()?.flatten(),
-                known,
-            ) {
-                (Some(true) | None, _) => *found != known,
-                (Some(false), PointLocation::OnBoundary) => true,
-                (Some(false), _) => false,
-            }
-        } else {
-            *found != known
-        };
-        if differs {
+        if *found != known {
             return Ok(Some(*point));
         }
     }
     Ok(None)
-}
-
-/// Whether a face of `body` passes through `point`, to twice the kernel's zone tolerance, whatever
-/// tolerances its edges have. `None` where that cannot be measured.
-///
-/// # Errors
-///
-/// That of stopped work.
-fn passes_by(body: &Body, point: [f64; 3]) -> Result<Option<bool>> {
-    let count = body.counts()?[0];
-    let faces: Vec<usize> = (0..count).collect();
-    match body.closest_to_points(&body.own_order(), &faces, &[point]) {
-        Ok(found) => Ok(found
-            .first()
-            .and_then(Option::as_ref)
-            .map(|c| c.distance <= 2.0 * ZONE_TOL_3D)),
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(None),
-    }
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
