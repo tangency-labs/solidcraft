@@ -1409,7 +1409,11 @@ impl<O: ClassObject> CurveClassification<O> {
                 // which touch at one point (docs/booleans.md §6), and the heuristic still
                 // shortens it towards that point. And the vertex must stay a vertex of its own
                 // (`run_vertex_is_crowded`): where the curve's next point on either side of it
-                // lies within the imprint's combine radius, the heuristic removes the run.
+                // lies within the imprint's combine radius, the heuristic removes the run. A closed
+                // edge has no other edge past its vertex whose class the run could take: the
+                // curve runs on along the same edge. Kept there, the runs on both sides of a
+                // rim's vertex left the rest of a loop that touches the rim to join the vertex to
+                // itself, which is refused (`SelfLoopLeavesReach`).
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1419,6 +1423,7 @@ impl<O: ClassObject> CurveClassification<O> {
                         || cm_len < EFF_ZERO_SQRT)
                     && (on_surface
                         || mate_mid.point_class() != PointClassType::Face
+                        || closed_edge(geometry, edge_obj)?
                         || tgt_class.run_vertex_is_crowded(
                             k,
                             geometry,
@@ -4399,6 +4404,16 @@ fn native_curve_in_strip(
         }
         _ => None,
     }
+}
+
+/// Not upstream: whether edge handle `edge` starts and ends at one vertex; `false` for a handle
+/// the adapter does not resolve to a B-rep edge.
+fn closed_edge<O: ClassObject>(geometry: &impl ClassGeometry<O>, edge: O) -> Result<bool> {
+    let Some((b, EntityRef::Edge(e))) = geometry.topology_entity(edge) else {
+        return Ok(false);
+    };
+    let start = edge::vertex(b, e)?;
+    Ok(start.is_some() && edge::other_vertex(b, e, start)? == start)
 }
 
 /// Not upstream (tangency-labs/solidcore#3339): whether edge handle `edge` is a seam, an

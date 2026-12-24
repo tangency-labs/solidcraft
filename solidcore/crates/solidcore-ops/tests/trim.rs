@@ -602,6 +602,49 @@ fn a_slot_dropped_onto_a_half_cylinder_cuts_out_its_closed_form_area() {
     );
 }
 
+/// A closed cylinder wall cut by a tilted flat whose highest point on the wall is `near` above the
+/// rim (below it, where negative), at the rim's vertex. What is kept has the area under the
+/// ellipse, 2 pi r times its height on the axis, to the wall's tolerance along the cut (the piece
+/// the rim takes off the ellipse is far smaller). The runs of the ellipse along the rim on either
+/// side of the vertex were each kept as a cut, and the rest was refused as a loop back to it.
+#[test]
+fn a_flat_that_just_grazes_a_cylinder_walls_rim_cuts_the_wall_below_it() {
+    for (r, height, middle) in [
+        (0.8840707967188265, 2.3637329342608737, 1.6566587078393782),
+        (5.0, 12.0, 7.0),
+        (20.0, 30.0, 16.0),
+    ] {
+        for gap in [0.0, 1e-7, 1e-6, 5e-6, 2e-5] {
+            for near in [gap, -gap] {
+                let rise = (height - middle + near) / r;
+                let wall = line([r, 0.0, 0.0], [r, 0.0, height]);
+                let wall = solidcore_ops::sweep::revolve(
+                    &[wall],
+                    [0.0; 3],
+                    [0.0, 0.0, 1.0],
+                    2.0 * PI,
+                    false,
+                )
+                .unwrap();
+                let corner = |x: f64, y: f64| [x, y, middle + rise * x];
+                let b = 3.0 * r;
+                let flat = planar_faces(&polygon(&[
+                    corner(-b, -b),
+                    corner(b, -b),
+                    corner(b, b),
+                    corner(-b, b),
+                ]))
+                .unwrap();
+                let kept = trim_sheet(&wall, &flat, &[[-r, 0.0, 0.0]])
+                    .unwrap_or_else(|e| panic!("{r} {near:e}: {e:?}"));
+                let (got, want) = (area(&kept), 2.0 * PI * r * middle);
+                let slack = 2e-5 * 2.0 * PI * r * (1.0 + rise);
+                assert!((got - want).abs() < slack, "{r} {near:e}: {got} vs {want}");
+            }
+        }
+    }
+}
+
 /// The drop is square to the surface, not along the sketch's normal: the same slot drawn twice
 /// as far from the axis lands on a narrower arc (atan(a / 2d) for atan(a / d)), where a
 /// projection along y would land on the same one. With d = 40 the inside is
