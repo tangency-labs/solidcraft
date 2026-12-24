@@ -810,6 +810,14 @@ fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing
         checked["counts"],
         json!([{"kind": "lost", "count": 1}, {"kind": "missing_datum", "count": 1}, {"kind": "other_component", "count": 1}])
     );
+    // #36558: whether a tolerance to that datum fits isn't told from another component's face, though
+    // the plate's front is square to the box's top. The face itself still can't name it.
+    for (at, unchecked, rule) in [(json!([60, 20, 30]), true, json!(null)), (json!([120, 0, 5]), false, json!("self_datum"))] {
+        let params = json!({"plane": plane, "controls": {"face": at}, "characteristic": "parallelism", "datums": [{"letters": "B"}]});
+        let choices = run(&mut s, "annotation.choices", params);
+        let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+        assert_eq!((own.get("unchecked").is_some(), &own["rule"]), (unchecked, &rule), "{at}: {own}");
+    }
     // Read-only: nothing changed, no undo step; one component's check lists only its own.
     assert_eq!((s.doc.annotations.clone(), s.undo.len()), (before, steps));
     assert_eq!(run(&mut s, "annotation.check", json!({"component": plate}))["findings"], json!([]));
@@ -1089,6 +1097,86 @@ fn choices_answer_for_a_pick_only_when_it_is_given_and_look_through_the_componen
         let refusal = refused(&mut s, "annotation.choices", params.clone());
         assert!(refusal.contains(why), "{params}: {refusal}");
     }
+}
+
+/// #36558: a dimension's direction and a face's are compared as the part is placed, so turning the part
+/// changes no answer; and the face a datum is on is known by either way to name where it is.
+#[test]
+fn the_rules_answer_the_same_for_a_turned_part_and_know_its_face_with_or_without_a_path() {
+    let mut s = Session::default();
+    let block = run(&mut s, "component.create", json!({"name": "Block"}));
+    let (occurrence, component) = (block["occurrence"].clone(), block["component"].clone());
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 42, "base": [40, -1, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": component, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [60, 20, 0]}, "at": [0, -10]}));
+    // The hole runs along the bottom, datum A, and the height is square to it.
+    let mut expected = Vec::new();
+    for (entities, kind, breaks) in [
+        (json!([{"edge": [46, 0, 15], "body": "Box"}]), "diameter", "perpendicularity"),
+        (json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]), "vertical", "perpendicularity"),
+    ] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": [-20, 15]}));
+        let size = s.doc.annotations.planes[0].sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+        for characteristic in ["parallelism", "perpendicularity"] {
+            let params = json!({"plane": plane, "controls": {"dimension": size}, "at": [90, 10], "characteristic": characteristic, "tolerance_mm": 0.1, "datums": [{"letters": "A"}]});
+            let frame = run(&mut s, "annotation.frame.add", params)["id"].clone();
+            if characteristic == breaks {
+                expected.push(("angle_mismatch".to_owned(), frame));
+            }
+        }
+    }
+    let found = |s: &mut Session| -> Vec<(String, Value)> {
+        let checked = run(s, "annotation.check", json!({}));
+        assert!(checked.get("unchecked").is_none(), "{checked}");
+        checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].as_str().unwrap().to_owned(), f["object"]["id"].clone())).collect()
+    };
+    assert_eq!(found(&mut s), expected);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": occurrence, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world", "move_grounded": true}),
+    );
+    assert_eq!(found(&mut s), expected, "turned");
+    // The bottom is at y = 0 now. Named with its path it is datum A all the same.
+    for face in [json!([60, 0, 20]), json!({"point": [60, 0, 20], "path": [occurrence]})] {
+        let params = json!({"plane": plane, "controls": {"face": face}, "characteristic": "parallelism", "datums": [{"letters": "A"}]});
+        let choices = run(&mut s, "annotation.choices", params);
+        let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+        assert_eq!(own["rule"], "self_datum", "{face}: {own}");
+    }
+}
+
+/// #36558: a datum that isn't found could be the feature itself, so that rule doesn't pass; and the
+/// choices for a pick are read off the model as it is now, never as it was before an edit.
+#[test]
+fn a_datum_not_found_leaves_self_datum_unchecked_and_choices_bring_the_model_up_to_date() {
+    let mut s = model_fixture();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let sketch = s.active_sketch.unwrap();
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 100], [40, 100]]}))["curves"][0].as_str().unwrap().to_owned();
+    run(&mut s, "sketch.finish", json!({}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    for at in [[60, 20, 0], [46, 20, 15]] {
+        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [0, -10]}));
+    }
+    let top = json!({"face": [60, 20, 30]});
+    let datums = json!([{"letters": "A"}, {"letters": "B"}]);
+    let params = json!({"plane": plane, "controls": top, "at": [90, 10], "characteristic": "surface_profile", "tolerance_mm": 0.1, "datums": datums});
+    let frame = run(&mut s, "annotation.frame.add", params)["id"].clone();
+    assert!(run(&mut s, "annotation.check", json!({})).get("unchecked").is_none());
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    let checked = run(&mut s, "annotation.check", json!({}));
+    let unchecked = checked["unchecked"].as_array().unwrap();
+    assert_eq!((unchecked.len(), &unchecked[0]["rule"], &unchecked[0]["object"]["id"]), (1, &json!("self_datum"), &frame), "{checked}");
+    assert!(unchecked[0]["why"].as_str().unwrap().contains("datum B"), "{checked}");
+
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.drag", json!({"entity": format!("{line}.end"), "from": [40, 100], "to": [45, 103], "live": true}));
+    assert!(s.model.is_stale(), "an unfinished drag");
+    run(&mut s, "annotation.choices", json!({"plane": plane, "controls": top, "characteristic": "flatness"}));
+    assert!(!s.model.is_stale());
 }
 
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
