@@ -1475,9 +1475,10 @@ const MEETING_GRID: usize = 17;
 /// surface with no imprint and no split, for where SMLib refuses both: solidcore's grid read
 /// ([`solidcore_ops::Body::crossings_on_grid`], on a [`MEETING_GRID`] grid of the box of the
 /// piece's trims, then of its record's own box), clear of the face's body's edges `edges` by
-/// `clear`, normals apart by more than 1° ([`CROSSING_COS`]). The piece's normal there comes from its own parameters, not from
-/// a point dropped onto its surface, which a piece of a surface that curls back through the face
-/// carries twice ([`solidcore_ops::Body::edge_crosses_face_at_middle`]).
+/// `clear`, normals apart by more than 1° ([`CROSSING_COS`]). The piece's normal there comes from
+/// its own parameters, not from a point dropped onto its surface, which a piece of a surface that
+/// curls back through the face carries twice
+/// ([`solidcore_ops::Body::edge_crosses_face_at_middle`]).
 fn sampled_meetings(
     piece: &Body,
     other: solidcore_ops::FaceIn<'_>,
@@ -3762,8 +3763,8 @@ mod tests {
     ///
     /// Natural continues the cubic, x = 45t − 78t² + 37t³ and y = 36t² − 30t³, past t = 1. It is at
     /// one point at t and s where, with p = t + s and q = ts, 45 − 78p + 37(p² − q) = 0 and
-    /// 36p − 30(p² − q) = 0: p = 45/33.6 and q = p² − 1.2p, so t ≈ 0.1579 and s ≈ 1.1814, 5.5 mm of
-    /// arc past the edge. The grid's lines lay over the whole spline, t = 0 to 1.358 at 16 mm, and
+    /// 36p − 30(p² − q) = 0: p = 45/33.6 and q = p² − 1.2p, so t ≈ 0.1579 and s ≈ 1.1814, 5.41 mm
+    /// of arc past the edge. The grid's lines lay over the whole spline, t = 0 to 1.358 at 16 mm, and
     /// none fell between the edge and the crossing clear of the edge. Tangent's crossing, 5.62 mm
     /// below the edge, was missed so at 60 mm; at 100 and 150 mm only that grid has a line short
     /// of it, so these stay refused.
