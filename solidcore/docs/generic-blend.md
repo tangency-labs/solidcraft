@@ -818,10 +818,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
   between faces across picked edges of it are blended, and the result is taken only where it lies
   within the part as it was, so the heal's fill is all taken off again. It is not taken either where an edge
-  nobody picked, in line with a picked one past an opening, went with it. Every face is the kernel's
-  own. A chamfer cuts back from each picked edge, not from where the neighbours would meet, so its
+  nobody picked, in line with a picked one past an opening, went with it. An edge of the face picked
+  besides, with no new edge that answers it (a strip's end edge), is gone with the face where the
+  result keeps nothing its own round would take over its length; where some of that is left, the
+  refusal stands. Every face is the kernel's own. A chamfer cuts back from each picked edge, not from where the neighbours would meet, so its
   refusal stands. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
-  `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
+  `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`,
+  `a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge`.
   Two rounds that meet at a turn of a fraction of a degree, just where their common face bends (a
   flat top running on into a round), are tangent to it and to each other where their shared edge
   starts, and two curves of their intersection cross there. Where the intersector finds no curve
