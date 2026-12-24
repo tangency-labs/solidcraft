@@ -2506,7 +2506,10 @@ fn a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":200, "direction":"symmetric", "operation":"intersect"}));
     let before = volume(&mut s);
-    run(&mut s, "solid.fillet", json!({"edges":[[20,0,65]], "radius":2}));
-    let added = volume(&mut s) - before;
-    assert!((added - 1.081_357).abs() < 1e-5, "{added}");
+    for (radius, want) in [(2.0, 1.081_357), (0.5, 0.067_703)] {
+        run(&mut s, "solid.fillet", json!({"edges":[[20,0,65]], "radius":radius}));
+        let added = volume(&mut s) - before;
+        assert!((added - want).abs() < 1e-5, "radius {radius}: {added}");
+        run(&mut s, "edit.undo", json!({}));
+    }
 }
