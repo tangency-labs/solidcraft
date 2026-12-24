@@ -915,8 +915,10 @@ them nowhere: the edges between them vanish, and the local operation, which keep
 refused. The arcs, all moved together, then move by one ring between the two radii
 (`local_operation::cut_cylinder_wall`). The ring is taken away where the move removes material. Where
 it adds material, the holes are first cut from the ring, so they go on through what is added. The
-same holds for a boss with such holes on its rim. The general move is always tried first. Test:
-`offset/tests.rs` `a_wall_cut_by_holes_on_its_rim_moves_past_them`.
+same holds for a boss with such holes on its rim. Where the wall's seam stands in an arc, the arc is
+two faces, and both have to be picked. The general move is always tried first. Tests:
+`offset/tests.rs` `a_wall_cut_by_holes_on_its_rim_moves_past_them` and
+`a_wall_cut_by_holes_and_split_by_its_seam_moves_past_the_holes`.
 
 ## 7. Shell and thicken
 

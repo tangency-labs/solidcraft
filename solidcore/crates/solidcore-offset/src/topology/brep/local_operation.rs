@@ -344,7 +344,7 @@ pub fn offset_complete_cylinders(
 /// [`cut_cylinder_wall`]: what moving all its arcs together needs.
 #[derive(Debug, Clone)]
 pub struct CutCylinderWall {
-    /// The arcs.
+    /// The arcs' faces.
     faces: Vec<FaceId>,
     /// The wall's axis, its origin at the wall's lower end.
     frame: Axis2Placement,
@@ -369,8 +369,12 @@ pub struct CutCylinderWall {
 ///
 /// The body is only read: the general move that is tried first starts from it as it was.
 ///
-/// `None` for anything else: an arc of the wall that is not among `faces`, an arc that ends on
-/// anything but such a hole, or a moved wall that touches a hole within the body's tolerance.
+/// The wall's seam, where no hole takes it, splits an arc into two faces: `faces` that share an
+/// edge along the axis are one arc, and the holes stand at that arc's two ends.
+///
+/// `None` for anything else: an arc of the wall, or a part of one, that is not among `faces`, an
+/// arc that ends on anything but such a hole, or a moved wall that touches a hole within the
+/// body's tolerance.
 ///
 /// # Errors
 ///
@@ -401,11 +405,13 @@ pub fn cut_cylinder_wall(
         let d = p - origin;
         d - axis * d.dot(axis)
     };
-    // the wall's two ends, the points on it its arcs end at, and the holes there
+    // the wall's two ends, the points on it its arcs end at (each with its face's place in
+    // `faces`), the holes there, and the faces that go on into each other
     let mut ends: Option<[f64; 2]> = None;
-    let mut cuts: Vec<(Vec3, FaceId)> = Vec::new();
+    let mut cuts: Vec<(Vec3, usize)> = Vec::new();
+    let mut joined: Vec<(usize, usize)> = Vec::new();
     let mut holes: Vec<(Point3, f64)> = Vec::new();
-    for &f in faces {
+    for (i, &f) in faces.iter().enumerate() {
         let Some((at, radius, side)) = cylinder_wall(k, b, f)? else {
             return Ok(None);
         };
@@ -437,15 +443,25 @@ pub fn cut_cylinder_wall(
                 _ => return Ok(None),
             };
             let (from, to) = (height_of(p), height_of(q));
-            if let Some((hole, r, false)) = cylinder_wall(k, b, *g)? {
+            if let Some(j) = faces.iter().position(|had| had == g) {
+                // the arc goes on in another of `faces`
+                if (across(p) - across(q)).length() > tol {
+                    return Ok(None);
+                }
+                sides.push([from.min(to), from.max(to)]);
+                joined.push((i, j));
+            } else if let Some((hole, r, false)) = cylinder_wall(k, b, *g)? {
                 let on_axis = hole.origin() - axis * height_of(hole.origin());
-                if hole.z_axis().cross(axis).length() > EFF_ZERO_SQRT
+                // the wall itself, going on in a face that is not among `faces`
+                let same_wall = across(on_axis).length() <= tol && (r - old).abs() <= tol;
+                if same_wall
+                    || hole.z_axis().cross(axis).length() > EFF_ZERO_SQRT
                     || (across(p) - across(q)).length() > tol
                 {
                     return Ok(None);
                 }
                 sides.push([from.min(to), from.max(to)]);
-                cuts.push((across(p), f));
+                cuts.push((across(p), i));
                 if !holes
                     .iter()
                     .any(|(c, had)| (*c - on_axis).length() <= tol && (had - r).abs() <= tol)
@@ -465,38 +481,52 @@ pub fn cut_cylinder_wall(
                 heights.push(from);
             }
         }
-        // every rim at one of the two ends, and two cuts from end to end
+        // every rim at one of the two ends, and two sides, each a hole or the next face, from end
+        // to end
         let low = heights.iter().copied().fold(f64::INFINITY, f64::min);
         let high = heights.iter().copied().fold(f64::NEG_INFINITY, f64::max);
         let [lo, hi] = *ends.get_or_insert([low, high]);
         let is = |h: f64, end: f64| (h - end).abs() <= tol;
         let same_ends = hi - lo > tol && is(low, lo) && is(high, hi);
         let rims_there = heights.iter().all(|&h| is(h, lo) || is(h, hi));
-        let two_cuts = sides.len() == 2 && sides.iter().all(|&[s, t]| is(s, lo) && is(t, hi));
-        if !(same_ends && rims_there && two_cuts) {
+        let two_sides = sides.len() == 2 && sides.iter().all(|&[s, t]| is(s, lo) && is(t, hi));
+        if !(same_ends && rims_there && two_sides) {
             return Ok(None);
         }
     }
     let Some([lo, hi]) = ends else {
         return Ok(None);
     };
+    // each face's arc, named by the first of its faces
+    let mut arc_of: Vec<usize> = (0..faces.len()).collect();
+    for &(i, j) in &joined {
+        let (Some(&one), Some(&other)) = (arc_of.get(i), arc_of.get(j)) else {
+            return Ok(None);
+        };
+        for a in &mut arc_of {
+            if *a == one.max(other) {
+                *a = one.min(other);
+            }
+        }
+    }
+    let whole = arc_of.iter().enumerate().filter(|&(i, &a)| i == a).count();
     // Round the wall from cut to cut: each stretch lies in one hole, from where its circle enters
-    // the wall's to where it leaves it, or it is one of `faces`, from its one end to its other. So
-    // no other arc of the wall is left standing where it was.
+    // the wall's to where it leaves it, or it is one arc of `faces`, from its one end to its
+    // other. So no other arc of the wall is left standing where it was.
     let (x, y) = (frame.x_axis(), frame.y_axis());
-    let mut turns: Vec<(f64, FaceId)> = cuts
+    let mut turns: Vec<(f64, usize)> = cuts
         .iter()
-        .map(|&(c, f)| (det::atan2(c.dot(y), c.dot(x)), f))
+        .filter_map(|&(c, i)| Some((det::atan2(c.dot(y), c.dot(x)), *arc_of.get(i)?)))
         .collect();
     turns.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut next = turns.iter().copied().skip(1).collect::<Vec<_>>();
     next.extend(
         turns
             .first()
-            .map(|&(turn, f)| (turn + core::f64::consts::TAU, f)),
+            .map(|&(turn, arc)| (turn + core::f64::consts::TAU, arc)),
     );
     let mut arcs = 0_usize;
-    for (&(from, f), &(to, g)) in turns.iter().zip(&next) {
+    for (&(from, one), &(to, other)) in turns.iter().zip(&next) {
         let one_hole = holes.iter().any(|(c, r)| {
             let off = |turn: f64| {
                 let (sin, cos) = det::sin_cos(turn);
@@ -507,7 +537,7 @@ pub fn cut_cylinder_wall(
         if one_hole {
             continue;
         }
-        if f != g {
+        if one != other {
             return Ok(None);
         }
         arcs += 1;
@@ -517,7 +547,7 @@ pub fn cut_cylinder_wall(
         let apart = across(*c).length();
         (apart + r - new).abs() <= tol || ((apart - r).abs() - new).abs() <= tol
     });
-    if arcs != faces.len() || touches {
+    if arcs != whole || touches {
         return Ok(None);
     }
     let base = origin + axis * lo;

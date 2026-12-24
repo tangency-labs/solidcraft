@@ -5262,6 +5262,8 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
 /// stand whole in the plate, or are gone where the bore swallows them. The general move keeps
 /// every edge and was refused there. The volume follows from the area two circles share. A move
 /// of 1.75, where the wall only touches the holes, gives that volume or leaves the body as it was.
+/// The wall's seam stands at angle 0: with the first hole at 0.3 it splits an arc into two faces,
+/// with the first hole at 0 that hole takes it and every arc is one face.
 #[test]
 #[allow(clippy::disallowed_methods)] // the closed form's angles, not ops geometry
 fn a_wall_cut_by_holes_on_its_rim_moves_past_them() {
@@ -5283,65 +5285,161 @@ fn a_wall_cut_by_holes_on_its_rim_moves_past_them() {
         let (sin, cos) = det::sin_cos(turn);
         [r * cos, r * sin]
     };
-    for boss in [false, true] {
-        for holes in [1_u32, 2, 4] {
-            let n = f64::from(holes);
-            let step = 2.0 * PI / n;
-            let part = || {
-                let (lump, op) = if boss {
-                    (0.0, crate::BooleanOp::Union)
-                } else {
-                    (-1.0, crate::BooleanOp::Subtract)
-                };
-                let plate = if boss {
-                    make_box([-20.0, -20.0, -5.0], [40.0, 40.0, 5.0]).unwrap()
-                } else {
-                    make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 7.0]).unwrap()
-                };
-                let round = make_cylinder([0.0, 0.0, lump], big, 7.0 - 2.0 * lump).unwrap();
-                let mut b = crate::boolean::boolean(plate, round, op).unwrap().unwrap();
-                for i in 0..holes {
-                    let [x, y] = spot(big, 0.3 + f64::from(i) * step);
-                    let hole = make_cylinder([x, y, lump], small, 9.0).unwrap();
-                    b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
-                        .unwrap()
-                        .unwrap();
-                }
-                b
-            };
-            let volume_at = |r: f64| {
-                if boss {
-                    8000.0 + 7.0 * (PI * r * r - n * shared(r))
-                } else {
-                    7.0 * (1600.0 - PI * r * r - n * (PI * small * small - shared(r)))
-                }
-            };
-            for d in [0.5, 1.76, 2.5, 5.0, -0.5, -1.76, -2.5, 1.75, -1.75] {
-                let what = format!("boss {boss}, {holes} holes, moved {d}");
-                let b = part();
-                let start = volume(&b);
-                assert!(
-                    rel(start, volume_at(big)) < 1e-9,
-                    "{what}: starts at {start}"
-                );
-                let o = order(&b);
-                let arcs: Vec<usize> = (0..holes)
-                    .map(|i| {
-                        let [x, y] = spot(big, 0.3 + (f64::from(i) + 0.5) * step);
-                        through(&b, &o, [x, y, 3.5])
-                    })
-                    .collect();
-                let moved = offset_faces(&b, &o, &arcs, d);
-                let r = if boss { big + d } else { big - d };
-                let touching = (d.abs() - small).abs() < 1e-12;
-                assert!(moved.is_ok() || touching, "{what}: {moved:?}");
-                let want = volume_at(if moved.is_ok() { r } else { big });
-                let got = volume(&b);
-                assert!(rel(got, want) < 1e-9, "{what}: V {got} vs {want}");
-                assert_eq!(b.solid_count().unwrap(), 1, "{what}");
-                let report = b.check(crate::CheckLevel::All).unwrap();
-                assert!(report.is_valid(), "{what}: {}", report.text);
+    // half the angle a hole takes from the wall, and a little more: a point just beside it
+    let beside = 2.0 * det::asin(0.5 * small / big) + 0.02;
+    for (boss, holes, first) in [false, true]
+        .into_iter()
+        .flat_map(|boss| [1_u32, 2, 4].map(|holes| (boss, holes)))
+        .flat_map(|(boss, holes)| [0.3, 0.0].map(|first| (boss, holes, first)))
+    {
+        let n = f64::from(holes);
+        let step = 2.0 * PI / n;
+        let (lump, op) = if boss {
+            (0.0, crate::BooleanOp::Union)
+        } else {
+            (-1.0, crate::BooleanOp::Subtract)
+        };
+        let plate = if boss {
+            make_box([-20.0, -20.0, -5.0], [40.0, 40.0, 5.0]).unwrap()
+        } else {
+            make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 7.0]).unwrap()
+        };
+        let round = make_cylinder([0.0, 0.0, lump], big, 7.0 - 2.0 * lump).unwrap();
+        let mut part = crate::boolean::boolean(plate, round, op).unwrap().unwrap();
+        for i in 0..holes {
+            let [x, y] = spot(big, first + f64::from(i) * step);
+            let hole = make_cylinder([x, y, lump], small, 9.0).unwrap();
+            part = crate::boolean::boolean(part, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        let volume_at = |r: f64| {
+            if boss {
+                8000.0 + 7.0 * (PI * r * r - n * shared(r))
+            } else {
+                7.0 * (1600.0 - PI * r * r - n * (PI * small * small - shared(r)))
             }
+        };
+        let what = format!("boss {boss}, {holes} holes from {first}");
+        let start = volume(&part);
+        assert!(
+            rel(start, volume_at(big)) < 1e-9,
+            "{what}: starts at {start}"
+        );
+        // every face of the wall: a point at each end of each arc
+        let o = order(&part);
+        let mut wall: Vec<usize> = (0..holes)
+            .flat_map(|i| {
+                let hole = first + f64::from(i) * step;
+                [hole + beside, hole + step - beside]
+            })
+            .map(|turn| {
+                let [x, y] = spot(big, turn);
+                through(&part, &o, [x, y, 3.5])
+            })
+            .collect();
+        wall.sort_unstable();
+        wall.dedup();
+        let split = usize::from(first > 0.0);
+        assert_eq!(
+            wall.len(),
+            holes as usize + split,
+            "{what}: the wall's faces"
+        );
+        for d in [0.5, 1.76, 2.5, 5.0, -0.5, -1.76, -2.5, 1.75, -1.75] {
+            let what = format!("{what}, moved {d}");
+            let b = part.copy().unwrap();
+            let o = order(&b);
+            let moved = offset_faces(&b, &o, &wall, d);
+            let r = if boss { big + d } else { big - d };
+            let touching = (d.abs() - small).abs() < 1e-12;
+            assert!(moved.is_ok() || touching, "{what}: {moved:?}");
+            let want = volume_at(if moved.is_ok() { r } else { big });
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{what}: V {got} vs {want}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{what}");
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{what}: {}", report.text);
+        }
+    }
+}
+
+/// A plate of 40 x 40 x 7 with a bore of radius 8 and four holes of radius 1.75 on its rim, at 45
+/// degrees and every 90 from there: the wall's seam stands at 0 degrees, in the middle of an arc,
+/// so the wall is five faces.
+fn plate_with_four_holes_on_its_bore() -> Body {
+    let mut b = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 7.0]).unwrap();
+    let at = 8.0 * core::f64::consts::FRAC_1_SQRT_2;
+    let holes = [[at, at], [-at, at], [-at, -at], [at, -at]].map(|[x, y]| (x, y, 1.75));
+    for (x, y, r) in [(0.0, 0.0, 8.0)].into_iter().chain(holes) {
+        let hole = make_cylinder([x, y, -1.0], r, 9.0).unwrap();
+        b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    b
+}
+
+/// The five faces of the bore's wall in [`plate_with_four_holes_on_its_bore`]: the two halves of
+/// the arc the seam splits, then the other three arcs.
+fn wall_of_five_faces(b: &Body, o: &Order) -> [usize; 5] {
+    let (x, y) = (8.0 * 0.96, 8.0 * 0.28); // 0.96^2 + 0.28^2 = 1, 16.3 degrees
+    [[x, y], [x, -y], [0.0, 8.0], [-8.0, 0.0], [0.0, -8.0]].map(|[x, y]| through(b, o, [x, y, 3.5]))
+}
+
+/// The wall of [`plate_with_four_holes_on_its_bore`], all five faces picked, moved past the holes.
+/// Moved in, the bore's radius falls to 6.24 or 5.5, under the 6.25 the holes reach in to: the
+/// plate less the smaller bore and four whole holes, `7 (1600 - pi (r^2 + 12.25))`. Moved out, it
+/// grows to 9.76 or 10.5, over the 9.75 they reach out to, and swallows them:
+/// `7 (1600 - pi r^2)`.
+#[test]
+fn a_wall_cut_by_holes_and_split_by_its_seam_moves_past_the_holes() {
+    all_fixes();
+    let part = plate_with_four_holes_on_its_bore();
+    let o = order(&part);
+    let wall = wall_of_five_faces(&part, &o);
+    let mut faces = wall.to_vec();
+    faces.sort_unstable();
+    faces.dedup();
+    assert_eq!(faces.len(), 5, "the wall's faces: {wall:?}");
+    for (d, r, holes) in [
+        (1.76, 6.24_f64, 12.25),
+        (2.5, 5.5, 12.25),
+        (-1.76, 9.76, 0.0),
+        (-2.5, 10.5, 0.0),
+    ] {
+        let b = part.copy().unwrap();
+        offset_faces(&b, &order(&b), &faces, d).unwrap_or_else(|e| panic!("moved {d}: {e:?}"));
+        let want = 7.0 * (1600.0 - PI * (r * r + holes));
+        let got = volume(&b);
+        assert!(rel(got, want) < 1e-9, "moved {d}: V {got} vs {want}");
+        assert_eq!(b.solid_count().unwrap(), 1, "moved {d}");
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "moved {d}: {}", report.text);
+    }
+}
+
+/// The same wall with one half of the split arc not picked: moved past the holes the rest would
+/// leave that half standing, so the move is refused and the body stays as it was.
+#[test]
+fn a_wall_cut_by_holes_does_not_move_without_half_of_the_arc_its_seam_splits() {
+    all_fixes();
+    let part = plate_with_four_holes_on_its_bore();
+    let before = volume(&part);
+    let counts = part.counts().unwrap();
+    let wall = wall_of_five_faces(&part, &order(&part));
+    for left_out in [0, 1] {
+        for d in [2.5, -2.5] {
+            let what = format!("half {left_out} not picked, moved {d}");
+            let b = part.copy().unwrap();
+            let picked: Vec<usize> = (0..wall.len())
+                .filter(|&i| i != left_out)
+                .map(|i| wall[i])
+                .collect();
+            let moved = offset_faces(&b, &order(&b), &picked, d);
+            assert!(moved.is_err(), "{what}: {moved:?}");
+            assert!(rel(volume(&b), before) < 1e-12, "{what}: the body stays");
+            assert_eq!(b.counts().unwrap(), counts, "{what}: the body stays");
         }
     }
 }
