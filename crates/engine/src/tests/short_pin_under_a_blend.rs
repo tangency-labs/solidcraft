@@ -175,3 +175,41 @@ fn blends_0_70_0_left_a_shaft_above_a_pin_in_say_so_when_opened() {
         assert!((volume_of(&mut s, name) - whole).abs() < 1e-5, "{name} rebuilt: {} against {whole}", volume_of(&mut s, name));
     }
 }
+
+/// A tube on the floor whose tip runs into a wall that leans over it, its bore open at the top and
+/// cut on up through the wall, and a chamfer beside a hole that crosses its outer edge. The bore runs
+/// at an angle to the wall. Built with the wall carried on past the foot, the opening left for it was
+/// square to the wall and took 0.35 mm³ too much out of the chamfer, with no message. Refused, as
+/// before the space above pins was filled, or right: the chamfer first, the tube and holes after it.
+#[test]
+fn a_bore_at_an_angle_to_the_wall_takes_nothing_out_of_the_chamfer() {
+    let block = |s: &mut Session| {
+        run(s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+        run(s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-14.2, 22], [-10, 10], [-30, 10]], "closed": true}));
+        run(s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+    };
+    let tube = |s: &mut Session| {
+        for (radius, height, base, operation) in [
+            (0.306, 1.6272, [13.8278, -10.4703, 9.0], "join"),
+            (0.153, 49.74912, [13.8278, -10.4703, 10.25088], "cut"),
+            (0.933, 60.0, [29.8551, -13.6731, -5.0], "cut"),
+        ] {
+            run(s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "operation": operation}));
+        }
+    };
+    let chamfer = json!({"edges": [[3, -10, 10]], "distance": 2.793});
+    let (mut s, mut after) = (Session::default(), Session::default());
+    block(&mut after);
+    run(&mut after, "solid.chamfer", chamfer.clone());
+    tube(&mut after);
+    block(&mut s);
+    tube(&mut s);
+    let before = volume(&mut s);
+    match s.execute("solid.chamfer", &chamfer) {
+        Ok(_) => {
+            let (built, expected) = (volume(&mut s), volume(&mut after));
+            assert!((built - expected).abs() < 1e-5, "{built} against {expected}");
+        }
+        Err(_) => assert!((volume(&mut s) - before).abs() < 1e-9),
+    }
+}

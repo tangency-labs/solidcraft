@@ -496,6 +496,17 @@ pub fn reading_way(a: Vec2, b: Vec2) -> Option<Vec2> {
     )
 }
 
+/// The point `length` from `from` towards `to`: where an arrow of a fixed length drawn from
+/// `from` at `to` ends (a widget's arrow on the screen, its length in pixels). `from` itself when
+/// `to` is not [`EPS`] away from it or a number is not finite.
+#[must_use]
+pub fn point_toward(from: Vec2, to: Vec2, length: f64) -> Vec2 {
+    match (to - from).normalized() {
+        Some(way) if length.is_finite() => from + way * length,
+        _ => from,
+    }
+}
+
 /// The unit directions leaving a run of points at its two ends, `(first, last)`, along its end
 /// segments. `chord` (from the first point towards the last) stands in where an end segment has no
 /// length or there is none.
@@ -849,6 +860,17 @@ mod tests {
         assert_eq!(
             reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 0.)),
             None
+        );
+    }
+
+    #[test]
+    fn point_toward_stops_at_its_length_and_stays_put_without_a_direction() {
+        let p = |x, y| Vec2::new(x, y);
+        assert_eq!(point_toward(p(1.0, 1.0), p(4.0, 5.0), 10.0), p(7.0, 9.0));
+        assert_eq!(point_toward(p(1.0, 1.0), p(1.0, 1.0), 10.0), p(1.0, 1.0));
+        assert_eq!(
+            point_toward(p(1.0, 1.0), p(f64::NAN, 5.0), 10.0),
+            p(1.0, 1.0)
         );
     }
 
