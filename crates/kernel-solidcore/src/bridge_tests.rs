@@ -522,6 +522,114 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
 
+/// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
+/// turned by `turn` about the axis (its rims' vertices with it).
+fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
+    let low = cylinder(Vec3::ZERO, Vec3::Z, 4.0, 10.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 10.0 + gap), Vec3::Z, 18.0, 10.0).unwrap();
+    (low, crate::transform(&high, Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap())
+}
+
+/// The two rims of [`coaxial_cylinders`] blended at 41 stations (Blend Surface's own count) and
+/// stitched: its faces and its volume, checked closed.
+fn coaxial_blend(gap: f64, turn: f64, orders: [Continuity; 2]) -> (usize, f64) {
+    let (low, high) = coaxial_cylinders(gap, turn);
+    let (rim_low, rim_high) = ([Vec3::new(4.0, 0.0, 10.0)], [Vec3::new(18.0, 0.0, 10.0 + gap)]);
+    let (made, _) = blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0, 0.0], None, None, 41, true)
+        .unwrap_or_else(|e| panic!("gap {gap}, turned {turn}, {orders:?}: {e}"));
+    assert!(!made.is_surface(), "gap {gap}, turned {turn}, {orders:?}: not closed");
+    (made.face_count(), made.volume_at(1e-6).unwrap())
+}
+
+/// Rims whose vertices stand at one angle pair vertex to vertex at any size: the second rim's
+/// stations start on its vertex itself, not a rounding error to one side of it (#38505).
+#[test]
+fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
+    for gap in [2.0, 5.0, 10.0, 20.0, 30.0] {
+        let (low, high) = coaxial_cylinders(gap, 0.0);
+        let line = |body: &Body, pick: Vec3| ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let low = line(&low, Vec3::new(4.0, 0.0, 10.0));
+        let high = line(&high, Vec3::new(18.0, 0.0, 10.0 + gap));
+        let paired = pair_with(&low.stations(41, 0.0, false).unwrap(), &high, None).unwrap();
+        assert_eq!(paired[0].p, high.samples[0].p, "gap {gap}: the blend's seam is off the rim's vertex");
+    }
+}
+
+/// #38505: a G0 blend between coaxial round rims is the cone between them, at every distance
+/// (5 was refused; 2, 10 and 20 were not), and whatever the angle between the rims' vertices.
+///
+/// Volume: pi 4^2 10 + pi 18^2 10 + pi gap / 3 (4^2 + 4 18 + 18^2) = 3400 pi + 412 pi gap / 3.
+/// The rims are cubics through 40 even steps of 2 pi / 40 round the circle, off it by at most
+/// R h^4 / 384 = 18 (0.15708)^4 / 384 = 2.9e-5 mm, so the blend holds within
+/// 2 pi 18 (2.9e-5) 20 = 0.066 mm3 of the cone's volume at the widest gap. The sliver between a
+/// cubic and its circle, at most 2 pi 18 (2.9e-5) = 0.0033 mm2, is in neither face: summed over
+/// the faces as flux of p / 3, with p at most 44 mm, it can leave out 0.049 mm3 more.
+#[test]
+fn a_blend_between_coaxial_round_rims_is_the_cone_between_them() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for (gap, turn) in [(2.0, 0.0), (5.0, 0.0), (10.0, 0.0), (20.0, 0.0), (5.0, FRAC_PI_2), (5.0, 1.0)] {
+        let (faces, volume) = coaxial_blend(gap, turn, [Continuity::G0; 2]);
+        let want = 3400.0 * PI + 412.0 * PI * gap / 3.0;
+        assert_eq!(faces, 5, "gap {gap}, turned {turn}: two walls, two caps and the blend");
+        assert!((volume - want).abs() < 0.12, "gap {gap}, turned {turn}: volume {volume}, {want} by the frustum");
+    }
+}
+
+/// The same rims 5 apart joined G1: each cross-section leaves both walls straight along the axis.
+///
+/// Its Bezier has the control points (r, z) = (4, 10), (4, 10 + a), (18, 15 - a), (18, 15) with
+/// a = chord / 9, chord = sqrt(14^2 + 5^2). So r = 4 + 14 s with s = 3 v^2 - 2 v^3, and
+/// dz/dv = 3 a (1 - v)^2 + 6 (5 - 2 a) v (1 - v) + 3 a v^2. The integrals over v of dz, s dz and
+/// s^2 dz are 5, 5/2 and 5/3 + 4 a / 35, so the volume under the blend is
+/// pi (16 5 + 112 5/2 + 196 (5/3 + 4 a / 35)) = pi (360 + 980/3 + 22.4 a), and the two cylinders
+/// add 3400 pi. The cubic round the rims keeps within 2 pi 18 (2.9e-5) 5 = 0.017 mm3 of it, and
+/// the sliver beside it (as for the cone, p at most 31 mm) within 0.034 mm3 more.
+#[test]
+fn a_tangent_blend_between_coaxial_round_rims_holds_its_sections_volume() {
+    use std::f64::consts::PI;
+    let a = 221f64.sqrt() / 9.0;
+    let want = PI * (3400.0 + 360.0 + 980.0 / 3.0 + 22.4 * a);
+    let (faces, volume) = coaxial_blend(5.0, 0.0, [Continuity::G1; 2]);
+    assert_eq!(faces, 5);
+    assert!((volume - want).abs() < 0.06, "volume {volume}, {want} by its cross-section");
+}
+
+/// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
+/// long edges only is refused with the two picks named, the gap measured and the edge between
+/// them pointed out; picking that edge too chains all three.
+#[test]
+fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.019, 12.0), (20.0, 12.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+    let (left, right, tiny) = (Vec3::new(10.0, 11.0, 5.0), Vec3::new(30.0095, 11.0, 5.0), Vec3::new(20.0095, 12.0, 5.0));
+    let Err(e) = chain(&block, &[left, right]) else { panic!("two edges 0.019 mm apart were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edges 1 and 2 (numbered from 1 in the order picked) end 0.019 mm apart; the body's edge between them is not picked: pick it too to join them"
+    );
+    // The pick numbers follow the order picked, the first pick of an edge given twice included.
+    let Err(e) = chain(&block, &[right, right, left]) else { panic!("picks that do not run on were chained") };
+    assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
+    assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
+}
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}
+
 #[test]
 fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
@@ -589,4 +697,30 @@ fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     let q_end = p_start + (single_end - p_start) * 0.75;
     let (_, d_end) = single.nearest_with_distance(q_end);
     assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
+}
+
+#[test]
+fn support_station_does_not_permanently_shrink_walk_step() {
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let f = face_at(&cyl, Vec3::new(10.0, 0.0, 10.0));
+    let mut support = Support::of(cyl.record(), f, 100.0).unwrap();
+    let orig_range = support.range;
+    let mut walk = Walk::new(100.0);
+    let initial_step = walk.step;
+    assert!((initial_step - 0.1).abs() < 1e-12, "{initial_step}");
+
+    // Narrow v-range forces pick(h) to shrink `h` several times for this station.
+    support.range[1] = (0.0, 0.01);
+    let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, &mut walk, true).unwrap();
+    assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
+    assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
+
+    // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
+    support.range = orig_range;
+    let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, &mut walk, true).unwrap();
+    assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
+    assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
+    assert_eq!(walk.step, initial_step);
 }

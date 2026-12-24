@@ -12,7 +12,7 @@
 //! most [`BLEND_MAX_DEPTH`] deep, with an explicit depth refused past it.
 
 use super::bead::BeadFace;
-use super::chamfer::{ChamferDefinition, ChamferSize};
+use super::chamfer::{ChamferDefinition, ChamferSize, StationSize};
 use super::corner::{CornerDefinition, SetbackFill};
 use super::exact::{ExactClass, ExactRound};
 use super::record::{
@@ -84,6 +84,12 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
     let d = pb.definition();
     let [s0, s1] = pb.supports();
     let supports = [support_record(k, s0, depth)?, support_record(k, s1, depth)?];
+    if let Some(StationSize::Angle(_)) = d.chamfer.and_then(ChamferDefinition::station_size) {
+        return Err(SolidError::Unsupported {
+            operation: OP_TO,
+            reason: "a chamfer of a distance and an angle held at every station has no record",
+        });
+    }
     let radius = match &d.law {
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
@@ -875,7 +881,7 @@ pub fn exact_from_record(k: &Kernel, rec: &ExactRoundRecord) -> Result<Surface> 
                 None => analytic(SupportKind::Torus, form)?,
             }
         }
-        ExactNetKindRecord::Revolution => AnalyticSupport::derive_revolution(k, &form)?,
+        ExactNetKindRecord::Revolution => AnalyticSupport::derive_labelled_revolution(k, &form)?,
         // (its sphere is the point class's ball, read from the supports below)
         ExactNetKindRecord::BallPatch | ExactNetKindRecord::BSpline => Surface::from(form),
     };
@@ -1179,10 +1185,12 @@ fn definition_surface_proved(
             let mut definition = OffsetDefinition::from_record(k, d)?;
             let sheet = form.into_owned();
             // a net the certificate refuses for its own reason (a rational one) refuses typed; a net
-            // proved past the stored bound is not certified within it
+            // proved past the stored bound is not certified within it, unless the bound is the one
+            // stated for these numbers before the proof counted its rounding (#28777): it takes
+            // the bound proved now
             let proved = proved_offset(k, d, &definition, &sheet)?;
             #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(proved <= d.bound) {
+            if !(proved <= d.bound) && !definition.take_proof_of_old_bound(k, &sheet, proved)? {
                 return Ok(Err(proved));
             }
             // As the procedural arm: a fast read marks the stated bound; a certifying read does not.
@@ -1223,7 +1231,8 @@ fn proof_key(k: &Kernel, kind: Proof, record: &dyn std::fmt::Debug) -> Option<Co
 
 /// The proof `prove` gives for `record` (`kind` says what it proves; [`proof_key`]), from the
 /// kernel's certificates when it finished that proof before, else proved now and kept. Only
-/// a proof that finished is kept, never a refusal or a cancel.
+/// a proof that finished is kept, never a refusal or a cancel ([`recertify_remembered`] keeps a
+/// procedural blend's refusal apart).
 fn proved_remembered(
     k: &Kernel,
     kind: Proof,
@@ -1247,16 +1256,32 @@ const PROOF_PROCEDURAL: Proof = Proof::ProceduralBlend;
 /// What it proves for an exact round's record.
 const PROOF_EXACT: Proof = Proof::ExactRound;
 
-/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's the kernel's certificates ([`crate::geom::certificates`]) when it
-/// recertified the same `record` (the one `pb` was made from) before.
+/// `pb`'s [`ProceduralBlend::recertify`], from the kernel's certificates
+/// ([`crate::geom::certificates`]) when it recertified the same `record` (the one `pb` was made
+/// from) before. A record it could not prove is not tried again either (#38239): a blend's result is read once to be judged and once
+/// to be kept, and a proof that fails takes the longest, every frame and every level.
 fn recertify_remembered(
     k: &Kernel,
     pb: &ProceduralBlend,
     record: &ProceduralBlendRecord,
 ) -> Result<f64> {
-    proved_remembered(k, PROOF_PROCEDURAL, record, || {
+    let key = proof_key(k, PROOF_PROCEDURAL, record);
+    let rigor = certificates::Rigor::of(k);
+    // (a kernel with "Certify geometry" off proves nothing, so it neither refuses nor asks)
+    let refusal = key.filter(|_| rigor == certificates::Rigor::Proved);
+    certificates::proved_once(k, key, rigor, || {
+        if refusal.is_some_and(|key| certificates::lock(k).refuses(key)) {
+            return Err(SolidError::invalid_input(
+                OP_ADOPT,
+                "the net was not proved within its bound of its definition before",
+            ));
+        }
         k.work_counters.add_blend_recertified();
-        pb.recertify(k)
+        let proved = pb.recertify(k);
+        if let (Some(key), Err(SolidError::InvalidInput { .. })) = (refusal, &proved) {
+            certificates::lock(k).refuse(key);
+        }
+        proved
     })
 }
 

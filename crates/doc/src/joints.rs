@@ -1008,6 +1008,12 @@ pub struct Joint {
     /// The assembly constraint it was made as; `None` for a joint made as a joint.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub constraint: Option<Constraint>,
+    /// A mate between two planar faces asked to centre them: the two faces' centres meet, as a
+    /// Planar joint puts them, so the part moves sideways as well as across the gap. Off by
+    /// default: a mate only closes the gap along the faces' normal and keeps the part's in-plane
+    /// position (#14939).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub center_faces: bool,
     /// Per value: what a simulator reads (`JointDynamics`). The joint solver does not use them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<Option<JointDynamics>>,
@@ -4836,7 +4842,12 @@ fn build<'a>(
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
-            if !(keep_first && nth == 0) {
+            // A flexible subassembly joined to nothing but its own parts stays where the design
+            // has it, so its joints move those parts as they do in the subassembly's own design:
+            // it is not afloat, whichever joint comes first (#36275). Its parts are the solver's
+            // copies: the subassembly's is the group's one occurrence the design has.
+            let on_its_own = group.len() > 1 && worlds.has(hold) && group.iter().filter(|occ| worlds.has(**occ)).count() == 1;
+            if !(on_its_own || keep_first && nth == 0) {
                 afloat.insert(hold);
             }
         }
@@ -5234,8 +5245,8 @@ pub use reach::ball_values_from_rotation_vector;
 #[path = "joints_face.rs"]
 mod face;
 pub use face::{
-    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at,
-    round_end_at, round_ends_at, round_face_end_near,
+    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, face_names_holding, named_face_spot, pin_end,
+    round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end,
 };
 #[path = "joints_relations.rs"]
 mod relations;
@@ -5720,15 +5731,21 @@ mod tests {
             b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
             for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
                 let pick = Vec3::new(23.0, 20.0, z);
-                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new() };
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY, pieces: Vec::new(), whole_of_piece: false };
                 let end = nf.round(pick).unwrap();
                 assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
                 assert_eq!(end.z, axis);
                 // Named-face lookup projects onto display triangles. Even if that
                 // projection shifts axially, the saved pick must choose the end.
                 for shift in [-0.01, 0.01] {
-                    let projected =
-                        face::NamedFace { body: nf.body, face: nf.face, point: pick + Vec3::Z * shift, offset: nf.offset, pieces: Vec::new() };
+                    let projected = face::NamedFace {
+                        body: nf.body,
+                        face: nf.face,
+                        point: pick + Vec3::Z * shift,
+                        offset: nf.offset,
+                        pieces: Vec::new(),
+                        whole_of_piece: false,
+                    };
                     let end = projected.round(pick).unwrap();
                     assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
                     assert_eq!(end.z, axis);
@@ -5768,6 +5785,34 @@ mod tests {
         let direction = face::x_axis(&doc, &st, 0, Some(&reference), Vec3::new(5.0, 4.0, 2.0)).unwrap().unwrap();
         // Projection from (5, 4, 2) onto the Z axis gives (0, 0, 2).
         assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
+    }
+
+    /// A hole that opens into a cross bore has a circle at its top only: its origin still names
+    /// the face and that end, so it follows the plate (#34468).
+    #[test]
+    fn round_origin_names_the_circular_end_of_a_hole_into_a_cross_bore() {
+        let cut = |a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body| {
+            solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 6.0)).unwrap();
+        let cross = solidcraft_kernel::cylinder(Vec3::new(30.0, -1.0, 3.0), Vec3::Y, 1.55, 22.0).unwrap();
+        let drill = solidcraft_kernel::cylinder(Vec3::new(30.0, 10.0, 3.0), Vec3::Z, 1.25, 4.0).unwrap();
+        let shape = cut(&cut(&plate, &cross), &drill);
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 1.25).abs() < 1e-9))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Plate".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(31.25, 10.0, 5.8);
+        let Some(Snap::CircleCenter { face: Some(face), end: Some(end), .. }) = face::single_rim_end(&doc, &st, 0, pick, &names[wall]) else {
+            panic!("the circular end is named");
+        };
+        let round = face::named_round(&doc, &st, 0, pick, &face, Some(&end)).unwrap().unwrap();
+        assert!(round.centre.dist(Vec3::new(30.0, 10.0, 6.0)) < 1e-8);
+        assert!(round.z.dist(Vec3::Z) < 1e-8);
     }
 
     thread_local! {
@@ -5981,6 +6026,7 @@ mod tests {
                 base_exprs: Vec::new(),
                 starts_at: None,
                 constraint: None,
+                center_faces: false,
                 dynamics: Vec::new(),
             })
             .collect();

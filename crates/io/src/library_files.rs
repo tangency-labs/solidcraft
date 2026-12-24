@@ -29,7 +29,7 @@ pub fn transfer(source: &str, destination: &str, original: &[u8], contents: &[u8
             }
         }
         if !exact_destination {
-            let current = crate::vfs::read(&source.to_string_lossy(), crate::MAX_DESIGN_BYTES)?;
+            let current = crate::limits::read(&source.to_string_lossy(), crate::limits::Kind::Design)?;
             if current != original || contents != original {
                 return Err(Error::other("The original changed or needs rewritten contents; refresh and retry"));
             }
@@ -68,7 +68,7 @@ pub fn transfer(source: &str, destination: &str, original: &[u8], contents: &[u8
     std::fs::File::open(parent)?.sync_all()?;
     if moving {
         // If another program saved while we copied, keep both files and report it.
-        let current = crate::vfs::read(&source.to_string_lossy(), crate::MAX_DESIGN_BYTES)?;
+        let current = crate::limits::read(&source.to_string_lossy(), crate::limits::Kind::Design)?;
         if current != original {
             return Err(Error::other("The original changed while copying. Both files were kept; refresh and retry"));
         }
@@ -115,4 +115,41 @@ pub fn trash(path: &str) -> std::io::Result<()> {
     }
     #[cfg(target_arch = "wasm32")]
     Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "System Trash requires the desktop app"))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    struct ResetTestCap;
+    impl Drop for ResetTestCap {
+        fn drop(&mut self) {
+            crate::limits::test_cap::set(None);
+        }
+    }
+
+    #[test]
+    fn transfer_move_honors_design_limit_and_names_it() {
+        let _reset = ResetTestCap;
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("Part.sc");
+        let destination = dir.path().join("Moved.sc");
+        let bytes: &[u8] = b"0123456789abcdef";
+        std::fs::write(&source, bytes).unwrap();
+        crate::limits::test_cap::set(Some(8));
+        let error = transfer(source.to_str().unwrap(), destination.to_str().unwrap(), bytes, bytes, true).unwrap_err().to_string();
+        assert!(
+            error.contains("too large") && error.contains("1 MB") && error.contains("design files") && error.contains(crate::limits::how_to_raise()),
+            "{error}"
+        );
+        assert!(source.exists() && destination.exists());
+        assert_eq!(std::fs::read(&source).unwrap(), bytes);
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+        std::fs::remove_file(&destination).unwrap();
+        crate::limits::test_cap::set(Some(bytes.len()));
+        transfer(source.to_str().unwrap(), destination.to_str().unwrap(), bytes, bytes, true).unwrap();
+        assert!(!source.exists());
+        assert_eq!(std::fs::read(&destination).unwrap(), bytes);
+    }
 }
