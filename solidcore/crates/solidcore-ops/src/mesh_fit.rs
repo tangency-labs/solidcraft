@@ -7,9 +7,7 @@
 use solidcore::mesh_reconstruction::{
     reconstruct_with_diagnostics, ReconstructionError, MAX_TRIANGLES,
 };
-pub use solidcore::mesh_reconstruction::{
-    ReconstructionKind, FACE_ORDER_VERSION, FOLDED_FACE_ORDER_VERSION,
-};
+pub use solidcore::mesh_reconstruction::{ReconstructionKind, FACE_ORDER_VERSION};
 use solidcore::SolidError;
 use solidcore_convert::vec3;
 use solidcore_record::{brep::Brep, Vec3};
@@ -27,9 +25,12 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation certified by the kernel.
     pub kind: ReconstructionKind,
-    /// The version of the order the solid's faces are in ([`FACE_ORDER_VERSION`], or
-    /// [`FOLDED_FACE_ORDER_VERSION`] where the sides of a fold were joined into one face).
-    pub face_order: u32,
+    /// The face of `body` each number names, by number. A face's number is its place in `body`
+    /// in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were joined into one
+    /// face: the faces keep the numbers they have without the join, so `None` stands for a side
+    /// that is gone, and a joined face may have several numbers. Applications name faces by these
+    /// numbers.
+    pub face_numbers: Vec<Option<u32>>,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -79,12 +80,21 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let (kind, face_order) = (body.kind, body.face_order);
-    let (body, _) = Body::new(body.body).to_record()?;
+    let kind = body.kind;
+    let kept = body.face_numbers;
+    let (body, order) = Body::new(body.body).to_record()?;
+    let face_numbers = if let Some(kept) = kept {
+        let places = order.record_faces();
+        kept.into_iter()
+            .map(|face| face.and_then(|face| places.get(&face).copied()))
+            .collect()
+    } else {
+        (0..).take(body.faces.len()).map(Some).collect()
+    };
     Ok(MeshReconstruction {
         body,
         kind,
-        face_order,
+        face_numbers,
     })
 }
 
@@ -191,6 +201,7 @@ mod tests {
         let analytic = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
         assert_eq!(analytic.kind, ReconstructionKind::Analytic);
         assert_eq!(analytic.body.faces.len(), 6);
+        assert_eq!(analytic.face_numbers, [0, 1, 2, 3, 4, 5].map(Some));
         analytic.body.validate_built().unwrap();
         let (body, _) = Body::from_record(&analytic.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 24.).abs() < 1e-7);
@@ -216,6 +227,7 @@ mod tests {
         let faceted = reconstruct_mesh(&points, &triangles, 0.05).unwrap();
         assert_eq!(faceted.kind, ReconstructionKind::Faceted);
         assert_eq!(faceted.body.faces.len(), 8);
+        assert_eq!(faceted.face_numbers, [0, 1, 2, 3, 4, 5, 6, 7].map(Some));
         faceted.body.validate_built().unwrap();
         assert!(
             (crate::faceted::faceted_volume(&faceted.body)
@@ -227,6 +239,94 @@ mod tests {
         );
         let (body, _) = Body::from_record(&faceted.body, true).unwrap();
         assert!((body.mass_properties(1e-7).unwrap().volume - 4. / 3.).abs() < 1e-7);
+    }
+
+    /// A pyramid on a flat base with a fold, 6 mm high: its triangle `[0, 2, 3]` lies on `[0, 1, 2]`
+    /// and faces up, into the solid. No two triangles lie on one plane and share an edge but at the
+    /// fold, so without the join each is a face, numbered by its place in the mesh; a cavity's
+    /// faces come after the outer shell's also where the mesh lists them first. With the join a
+    /// number names the face its triangle is part of, and the number of the triangle facing up
+    /// names none. In the second base another triangle, `[3, 2, 5]`, folds back down below that
+    /// one: the base has the numbers of both that face down.
+    #[test]
+    fn a_joined_fold_leaves_every_face_the_number_it_had() {
+        let corners = [
+            [0., 0., 0.],
+            [5., 8., 0.],
+            [10., 0., 0.],
+            [5., 2., 0.],
+            [5., 4., 6.],
+            [6., 1., 0.],
+            // The cavity's.
+            [4.8, 4.4, 1.],
+            [5.2, 4.4, 1.],
+            [5., 4.8, 1.],
+            [5., 4.5, 1.4],
+        ];
+        let up = [0, 2, 3];
+        let once: &[[u32; 3]] = &[up, [0, 1, 2], [1, 0, 4], [2, 1, 4], [3, 2, 4], [0, 3, 4]];
+        let twice: &[[u32; 3]] = &[
+            up,
+            [0, 1, 2],
+            [3, 2, 5],
+            [1, 0, 4],
+            [2, 1, 4],
+            [5, 2, 4],
+            [3, 5, 4],
+            [0, 3, 4],
+        ];
+        let cavity: &[[u32; 3]] = &[[6, 7, 8], [7, 6, 9], [8, 7, 9], [6, 8, 9]];
+        for (outer, inner, faces) in [(once, &[][..], 5), (twice, &[], 6), (once, cavity, 9)] {
+            for first in 0..outer.len() {
+                let mut outer = outer.to_vec();
+                outer.rotate_left(first);
+                let mesh = [inner, &outer].concat();
+                let used: Vec<u32> = (0..10)
+                    .filter(|v| mesh.iter().flatten().any(|u| u == v))
+                    .collect();
+                let positions: Vec<_> = used
+                    .iter()
+                    .map(|&v| Vec3::from(corners[v as usize]))
+                    .collect();
+                let place =
+                    |v: u32| u32::try_from(used.iter().position(|&u| u == v).unwrap()).unwrap();
+                let triangles: Vec<_> = mesh.iter().map(|t| t.map(place)).collect();
+                let made = reconstruct_mesh(&positions, &triangles, 0.05).unwrap();
+                assert_eq!(made.kind, ReconstructionKind::Faceted);
+                assert_eq!(made.body.faces.len(), faces);
+                // The one face with all three corners of a triangle.
+                let face_of = |t: [u32; 3]| {
+                    let mut on = (0..made.body.faces.len() as u32).filter(|&f| {
+                        let bounds =
+                            |e: &&solidcore_record::brep::Edge| e.uses.iter().any(|u| u.face == f);
+                        let ends: Vec<_> = made
+                            .body
+                            .edges
+                            .iter()
+                            .filter(bounds)
+                            .flat_map(|e| e.vertices.map(|v| made.body.vertices[v as usize].point))
+                            .collect();
+                        t.iter().all(|&v| {
+                            let corner = corners[v as usize];
+                            let apart = |(a, b): (f64, f64)| (a - b).abs() > 1e-9;
+                            ends.iter()
+                                .any(|end| !end.iter().copied().zip(corner).any(apart))
+                        })
+                    });
+                    let face = on
+                        .next()
+                        .unwrap_or_else(|| panic!("no face at {t:?}: {mesh:?}"));
+                    assert_eq!(on.next(), None, "{t:?}: {mesh:?}");
+                    face
+                };
+                let numbers: Vec<_> = [&outer, inner]
+                    .concat()
+                    .into_iter()
+                    .map(|t| (t != up).then(|| face_of(t)))
+                    .collect();
+                assert_eq!(made.face_numbers, numbers, "{mesh:?}");
+            }
+        }
     }
 
     #[test]

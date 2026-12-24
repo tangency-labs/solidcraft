@@ -10,6 +10,11 @@ use solidcore_record::brep::Brep;
 
 use crate::Backend;
 
+/// Version of the kernel's face, edge and vertex construction order for a fitted mesh. A kernel
+/// that answers [`MeshFit::reconstruct_mesh`] builds in this order; applications include the
+/// version in source-bound geometry identities rather than assuming an unstated order.
+pub const FACE_ORDER_VERSION: u32 = 1;
+
 /// How the kernel represented a fitted source mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReconstructionKind {
@@ -26,10 +31,12 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// The representation the kernel certified.
     pub kind: ReconstructionKind,
-    /// The version of the order the kernel built the solid's faces, edges and vertices in.
-    /// Applications include it in source-bound geometry identities rather than assuming an
-    /// unstated order: the same mesh gets another version where a kernel's order for it changed.
-    pub face_order: u32,
+    /// The face of `body` each number names, by number. A face's number is its place in `body`
+    /// in the order of [`FACE_ORDER_VERSION`], except where a fold's sides were joined into one
+    /// face: the faces keep the numbers they have without the join, so `None` stands for a side
+    /// that is gone, and a joined face may have several numbers. Applications name faces by these
+    /// numbers.
+    pub face_numbers: Vec<Option<u32>>,
 }
 
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).

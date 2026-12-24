@@ -25,8 +25,8 @@ use solidcore_kernel::{Brep, Result};
 use super::geometry::{MeshPlane, normalize};
 use super::topology::{self, Face, Region, Side};
 use super::{
-    FACE_ORDER_VERSION, FOLDED_FACE_ORDER_VERSION, MAX_WALL_WORK, MeshReconstruction,
-    ReconstructionError, ReconstructionKind, TriMesh, invalid, mesh_size, native,
+    MAX_WALL_WORK, MeshReconstruction, ReconstructionError, ReconstructionKind, TriMesh, invalid,
+    mesh_size, native,
 };
 
 const COPLANAR: f64 = 1e-7;
@@ -35,6 +35,8 @@ const INVALID_GEOMETRY: &str = "faceted solid failed geometry validation";
 const INNER_SHELL_INSIDE: usize = 12;
 type Owners = BTreeMap<(u32, u32), usize>;
 type SourceShells = (Vec<Vec<usize>>, Vec<f64>, Vec<Vec<usize>>);
+/// Each triangle's planar group, and each group's plane: its unit normal and distance along it.
+type Planar = (Vec<Option<usize>>, Vec<(Vec3, f64)>);
 
 fn point(mesh: &TriMesh, i: u32) -> Result<Vec3> {
     mesh.positions
@@ -52,8 +54,7 @@ fn sides([a, b, c]: [u32; 3]) -> [(u32, u32); 3] {
     [(a, b), (b, c), (c, a)]
 }
 
-/// Retain the original triangle shell, sharing the source's exact edge topology. The faces are
-/// numbered in [`FOLDED_FACE_ORDER_VERSION`]'s order when a fold was joined.
+/// Retain the original triangle shell, sharing the source's exact edge topology.
 pub(super) fn build(
     k: &mut Kernel,
     mesh: &TriMesh,
@@ -101,12 +102,17 @@ pub(super) fn build(
             }
         }
     }
-    let face_order = if cancel_folds(k, mesh, &touching, &mut groups, &mut planes)? {
-        FOLDED_FACE_ORDER_VERSION
-    } else {
-        FACE_ORDER_VERSION
-    };
+    let joined = cancel_folds(k, mesh, &touching, &groups, &planes)?;
     split_touching_loop_groups(k, mesh, &mut groups, &mut planes)?;
+    // The faces as they are without the join, whose numbers the solid's faces keep.
+    let mut apart = None;
+    if let Some((mut joined, mut joined_planes)) = joined {
+        split_touching_loop_groups(k, mesh, &mut joined, &mut joined_planes)?;
+        apart = Some((
+            std::mem::replace(&mut groups, joined),
+            std::mem::replace(&mut planes, joined_planes),
+        ));
+    }
     let mut uses = BTreeMap::<(usize, (u32, u32)), Vec<(u32, u32)>>::new();
     for (i, &t) in mesh.triangles.iter().enumerate() {
         let g = groups
@@ -201,6 +207,9 @@ pub(super) fn build(
         }
     }
     let rebuilt = polygonal_volume(k, &polygons, &shells)?;
+    let numbers = apart
+        .map(|apart| kept_numbers(&regions, &triangles, &apart, &(groups, planes)))
+        .transpose()?;
     let mut body = topology::build(k, faces, &shells, &regions)?;
     validate(k, &mut body)?;
     no_unsure_region(&body)?;
@@ -213,11 +222,60 @@ pub(super) fn build(
     {
         return Err(invalid("faceted volume differs from the source mesh").into());
     }
+    let face_numbers = numbers.map(|numbers| {
+        let faces = body.face_list();
+        numbers
+            .into_iter()
+            .map(|face| face.and_then(|face| faces.get(face).copied()))
+            .collect()
+    });
     Ok(MeshReconstruction {
         body,
         kind: ReconstructionKind::Faceted,
-        face_order,
+        face_numbers,
     })
+}
+
+/// The face each number names in a solid with joined folds, by number: the numbers are those of
+/// the faces `apart`, before the join, so a face no fold touches keeps its own. They count in the
+/// order a record lists the faces ([`super::FACE_ORDER_VERSION`]): shell by shell as the regions
+/// list them, each shell's faces in the order of their groups. A joined face has the number of
+/// every part that faces as it does; a part facing the other way is gone, and its number is `None`.
+fn kept_numbers(
+    regions: &[Region],
+    triangles: &[Vec<usize>],
+    (apart, apart_planes): &Planar,
+    (groups, planes): &Planar,
+) -> Result<Vec<Option<usize>>> {
+    let at = |groups: &[Option<usize>], t: usize| {
+        groups
+            .get(t)
+            .copied()
+            .flatten()
+            .ok_or_else(|| invalid("missing facet group"))
+    };
+    let normal = |planes: &[(Vec3, f64)], g: usize| {
+        planes
+            .get(g)
+            .map(|plane| plane.0)
+            .ok_or_else(|| invalid("missing facet plane"))
+    };
+    let mut listed = BTreeSet::new();
+    let mut numbers = Vec::new();
+    for &shell in regions.iter().flat_map(|region| &region.shells) {
+        if !listed.insert(shell) {
+            continue;
+        }
+        let mut faces = BTreeMap::new();
+        for &t in triangles.get(shell).into_iter().flatten() {
+            faces.insert(at(apart, t)?, at(groups, t)?);
+        }
+        for (part, face) in faces {
+            let same_way = normal(apart_planes, part)?.dot(normal(planes, face)?) > 0.;
+            numbers.push(same_way.then_some(face));
+        }
+    }
+    Ok(numbers)
 }
 
 /// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
@@ -737,14 +795,14 @@ fn coplanar_area(mesh: &TriMesh, (n, distance): (Vec3, f64), t: usize) -> Result
 /// ([`net_region`]) the sum covers the region once and everything else zero times, so the region
 /// is the face. Without that proof all the groups that meet at the folds stay as they are: the
 /// boundary crosses or touches itself, encloses two regions apart, or has a part too thin.
-/// Returns whether any groups were joined, which moves the numbers of the groups after them.
+/// Returns the groups and planes with the joins made, `None` when there are none.
 fn cancel_folds(
     k: &Kernel,
     mesh: &TriMesh,
     touching: &BTreeMap<(u32, u32), Vec<usize>>,
-    groups: &mut [Option<usize>],
-    planes: &mut Vec<(Vec3, f64)>,
-) -> Result<bool> {
+    groups: &[Option<usize>],
+    planes: &[(Vec3, f64)],
+) -> Result<Option<Planar>> {
     let group = |t: usize| {
         groups
             .get(t)
@@ -776,7 +834,7 @@ fn cancel_folds(
         }
     }
     if folds.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     let mut members = BTreeMap::<usize, Vec<usize>>::new();
     for t in 0..mesh.triangles.len() {
@@ -829,7 +887,7 @@ fn cancel_folds(
         }
     }
     if into.is_empty() {
-        return Ok(false);
+        return Ok(None);
     }
     // Close the gaps the joined groups leave in the numbering. The first group of a fold has the
     // lowest number of it, so its place is known when the others are read.
@@ -846,11 +904,11 @@ fn cancel_folds(
         };
         places.push(place);
     }
-    for slot in groups.iter_mut() {
-        *slot = slot.and_then(|g| places.get(g).copied());
-    }
-    *planes = kept;
-    Ok(true)
+    let joined = groups
+        .iter()
+        .map(|slot| slot.and_then(|g| places.get(g).copied()))
+        .collect();
+    Ok(Some((joined, kept)))
 }
 
 /// `plane`, turned to the side the triangles' signed areas add up on, when all of them lie on it

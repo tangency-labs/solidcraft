@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use solidcore_kernel::kernel::Kernel;
 use solidcore_kernel::math::{Vec2, Vec3};
 use solidcore_kernel::prism::profile::{Loop2, Region2, Seg2};
-use solidcore_kernel::{Brep, Result, SolidError};
+use solidcore_kernel::{Brep, FaceId, Result, SolidError};
 
 use self::geometry::{
     MeshPlane, PlanarVector, circle, corners, distance_to_segment, nest_regions, normalize,
@@ -91,13 +91,8 @@ fn invalid(message: &'static str) -> SolidError {
 
 /// Version of this producer's face, edge and vertex construction order.
 /// Bump this when either representation changes that order; applications include the
-/// version a result names ([`MeshReconstruction::face_order`]) in source-bound geometry
-/// identities rather than assuming an unstated order.
+/// version in source-bound geometry identities rather than assuming an unstated order.
 pub const FACE_ORDER_VERSION: u32 = 1;
-
-/// The order of a faceted solid in which the sides of a fold were joined into one face: the faces
-/// after it have lower numbers than in [`FACE_ORDER_VERSION`]'s order, which kept the sides apart.
-pub const FOLDED_FACE_ORDER_VERSION: u32 = 2;
 
 /// How the converter represented the source mesh.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,9 +110,11 @@ pub struct MeshReconstruction {
     pub body: Brep,
     /// Whether analytic reconstruction was certified or the source facets were retained.
     pub kind: ReconstructionKind,
-    /// The version of the order the solid's faces are in: [`FACE_ORDER_VERSION`] or
-    /// [`FOLDED_FACE_ORDER_VERSION`].
-    pub face_order: u32,
+    /// The face each number of [`FACE_ORDER_VERSION`]'s order names, by number, where the sides of
+    /// a fold were joined into one face: every face keeps the number it has without the join, so
+    /// `None` stands for a side that is gone, and a joined face may have several. Without a join
+    /// (`None` for the whole) the faces are numbered by their places in the body's record.
+    pub face_numbers: Option<Vec<Option<FaceId>>>,
 }
 
 /// Why [`reconstruct_with_diagnostics`] gave no solid: a kernel failure, or the faceted
@@ -216,7 +213,7 @@ pub fn reconstruct_with_diagnostics(
             return Ok(MeshReconstruction {
                 body: result,
                 kind: ReconstructionKind::Analytic,
-                face_order: FACE_ORDER_VERSION,
+                face_numbers: None,
             });
         }
     }
@@ -224,14 +221,14 @@ pub fn reconstruct_with_diagnostics(
         return Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
-            face_order: FACE_ORDER_VERSION,
+            face_numbers: None,
         });
     }
     if let Ok(body) = crossed::reconstruct(k, &mesh, tolerance)? {
         return Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
-            face_order: FACE_ORDER_VERSION,
+            face_numbers: None,
         });
     }
     faceted::build(k, &mesh)

@@ -9,6 +9,9 @@ use solidcraft_kernel_api::mesh_fit::{MeshFitError, MeshReconstruction, MeshRepa
 
 use super::Solidcore;
 
+// The construction order kernel-api names is solidcore's.
+const _: () = assert!(solidcraft_kernel_api::mesh_fit::FACE_ORDER_VERSION == mesh_fit::FACE_ORDER_VERSION);
+
 /// solidcore's failure in its own words: a cancellation apart, everything else as it says it.
 fn failed(error: Error) -> MeshFitError {
     match error {
@@ -24,7 +27,7 @@ impl MeshFit for Solidcore {
             mesh_fit::ReconstructionKind::Analytic => ReconstructionKind::Analytic,
             mesh_fit::ReconstructionKind::Faceted => ReconstructionKind::Faceted,
         };
-        Ok(MeshReconstruction { body: fitted.body, kind, face_order: fitted.face_order })
+        Ok(MeshReconstruction { body: fitted.body, kind, face_numbers: fitted.face_numbers })
     }
 
     fn repair_mesh(&self, positions: &[Vec3], triangles: &[[u32; 3]], stop: &dyn Fn() -> bool) -> Result<MeshRepair, MeshFitError> {

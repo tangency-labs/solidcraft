@@ -963,7 +963,6 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
             assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
             assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
             assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
-            assert_eq!(result.face_order, FOLDED_FACE_ORDER_VERSION, "{name}");
             assert_volume(&mut k, &mut { result.body }, 10. * (8. - corner), 1e-7);
         }
     }
@@ -1039,13 +1038,9 @@ fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
                 assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
                 assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
                 assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
-                // About the point inside the square nothing folds, so its names stay.
-                let numbered = if (x, y) == (3., 4.) {
-                    FACE_ORDER_VERSION
-                } else {
-                    FOLDED_FACE_ORDER_VERSION
-                };
-                assert_eq!(result.face_order, numbered, "{name}");
+                // About the point inside the square nothing folds.
+                let folds = (x, y) != (3., 4.);
+                assert_eq!(result.face_numbers.is_some(), folds, "{name}");
                 assert_volume(&mut k, &mut { result.body }, 200., 1e-7);
             }
         }
