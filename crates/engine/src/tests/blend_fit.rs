@@ -2451,8 +2451,8 @@ fn a_round_past_a_dipping_wall_saved_by_0_69_0_opens_unchanged() {
 /// `dipping-wall-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0 from
 /// `a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge`'s bracket, its
 /// foot rounded by the parameter R, set from 7.5 to 9 after: the release refused that, so it saved
-/// the bracket without the round, 1073.3335 mm³. Opened now, it is shown and kept as saved, the
-/// rebuild says it came out differently, and Undo shows the round built.
+/// the bracket without the round, 1073.3335 mm³. Opened now, it is shown as saved, the rebuild
+/// says the round builds now and shows it, and Undo shows the bracket as saved.
 #[test]
 fn a_round_refused_past_a_dipping_wall_saved_by_0_69_0_now_builds() {
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -2462,9 +2462,9 @@ fn a_round_refused_past_a_dipping_wall_saved_by_0_69_0_now_builds() {
     let (counts, saved) = closed_counts(&mut opened);
     assert_eq!(counts, [8, 18, 12]);
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently"), "{said}");
+    crate::tests::rebuilt_then_undone(&mut opened, &said, "Wall");
     assert!((volume(&mut opened) - saved).abs() < 1e-9 * saved, "kept as saved");
-    run(&mut opened, "edit.undo", json!({}));
+    run(&mut opened, "edit.redo", json!({}));
     assert_eq!(feature_error(&opened, "Foot round"), None);
     let (counts, volume) = closed_counts(&mut opened);
     assert_eq!(counts, [12, 28, 18]);
