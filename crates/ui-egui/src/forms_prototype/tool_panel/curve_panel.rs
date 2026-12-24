@@ -10,9 +10,10 @@ const REACH: f32 = 10.0;
 /// A handle on its way with the pointer.
 struct Drag {
     handle: usize,
-    /// Where the handle was when the drag began, how far beside it the pointer took it on
-    /// screen, and in which view.
+    /// Where the handle was when the drag began, where the pointer took it and how far beside
+    /// it that was on screen, and in which view.
     from: Vec3,
+    pressed: Pos2,
     grab: egui::Vec2,
     proj: Proj,
 }
@@ -154,7 +155,7 @@ fn press(state: &mut State, proj: &Proj, pos: Pos2) {
     let (Some(inputs), Some(&from)) = (state.curve.as_mut(), places.get(handle)) else { return };
     let Some(at) = proj.to_screen(from) else { return };
     (inputs.positions, inputs.controls) = (Some(places), controls);
-    inputs.drag = Some(Drag { handle, from, grab: pos - at, proj: *proj });
+    inputs.drag = Some(Drag { handle, from, pressed: pos, grab: pos - at, proj: *proj });
 }
 /// The control point of the Form that each handle of the newest preview sits at.
 fn stations(state: &State) -> Vec<usize> {
@@ -164,14 +165,17 @@ fn stations(state: &State) -> Vec<usize> {
     list("stations").into_iter().filter_map(|station| chain.get(station).copied()).collect()
 }
 /// Move the taken handle with the pointer, in the plane through it that faces the view: the
-/// handle stays as far beside the pointer on screen as it was taken. With symmetry on, a handle
-/// at a point on the plane stays on the plane, and the handles at the partners of the taken
-/// handle's point go with it as its images.
+/// handle stays as far beside the pointer on screen as it was taken. With the pointer where it
+/// took the handle, the handle is where it was, to the bit: a press that goes nowhere is no edit,
+/// which the way through the screen and back would make it. With symmetry on, a handle at a
+/// point on the plane stays on the plane, and the handles at the partners of the taken handle's
+/// point go with it as its images.
 fn drag(app: &SolveApp, state: &mut State, pos: Pos2) {
     let at = stations(state);
     let Some(inputs) = state.curve.as_mut() else { return };
     let (Some(drag), Some(positions)) = (&inputs.drag, inputs.positions.as_mut()) else { return };
-    let hit = crate::gizmo::on_plane(&drag.proj, pos - drag.grab, drag.from, drag.proj.cam.back());
+    let hit =
+        if pos == drag.pressed { Some(drag.from) } else { crate::gizmo::on_plane(&drag.proj, pos - drag.grab, drag.from, drag.proj.cam.back()) };
     if let (Some(to), Some(place)) = (hit, positions.get_mut(drag.handle)) {
         *place = to;
     }
@@ -180,25 +184,29 @@ fn drag(app: &SolveApp, state: &mut State, pos: Pos2) {
         *positions = symmetric;
     }
 }
+/// One frame of the pointer, which is at `hover` at its end: a press on a handle takes it (the
+/// button went down in the frame, `pressed`), the taken handle goes with the pointer, and a
+/// release lets it go (the button is not `down` at the frame's end). The frame of the release
+/// still tells where the pointer went last, which can be farther than the frame before saw it:
+/// the handle goes there before it is let go.
+fn track(app: &SolveApp, proj: &Proj, state: &mut State, hover: Option<Pos2>, pressed: bool, down: bool) {
+    if let Some(pos) = hover {
+        if pressed {
+            press(state, proj, pos);
+        }
+        drag(app, state, pos);
+    }
+    if !down && let Some(inputs) = state.curve.as_mut() {
+        inputs.drag = None;
+    }
+}
 /// Draw the curve and its handles, and drag a handle with the pointer.
 pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate::navigation::CameraInput, state: &mut State) {
     if state.curve.is_none() {
         return;
     }
     let over = input.hover.filter(|_| input.inside && input.mode.is_none());
-    if input.primary_pressed
-        && let Some(pos) = over
-    {
-        press(state, proj, pos);
-    }
-    if !input.primary_down
-        && let Some(inputs) = state.curve.as_mut()
-    {
-        inputs.drag = None;
-    }
-    if let Some(pos) = input.hover {
-        drag(app, state, pos);
-    }
+    track(app, proj, state, input.hover, input.primary_pressed && over.is_some(), input.primary_down);
     let tokens = Tokens::get();
     let curve = state.report.as_ref().map(|report| places(report, "curve")).unwrap_or_default();
     for pair in curve.windows(2) {
@@ -380,6 +388,51 @@ mod tests {
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect()["undo"], 0);
+    }
+
+    /// Frame by frame: where the pointer is at the frame's end, whether the button went down in
+    /// the frame, and whether it is down at its end.
+    ///
+    /// A press that goes nowhere is no edit: let go in its own frame, or held over the next, it
+    /// leaves the handles the fitted ones, to the bit. The pointer goes on between the last frame
+    /// that sees the button down and the frame of the release, which has the button up and tells
+    /// where the pointer went: the handle is let go there, not where the frame before saw it,
+    /// and Apply keeps that place.
+    #[test]
+    fn a_released_handle_stays_where_the_pointer_let_it_go() {
+        let (mut app, row) = sheet();
+        let proj = front(&mut app);
+        start(&mut app, Mode::EditCurve);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        state.controls = true;
+        state.curve.as_mut().unwrap().count = "4".into();
+        previewed(&mut app, &mut state);
+        let shows = |x: f64, z: f64| proj.to_screen(Vec3::new(x, 0.0, z));
+        let fitted = handles(&state);
+        track(&app, &proj, &mut state, shows(-10.0, 0.0), true, false);
+        assert!(!dragging(&state));
+        assert_eq!(handles(&state), fitted);
+        // The handle at x = -10 is taken, held, and seen at (-9, 0, 1) with the button down.
+        track(&app, &proj, &mut state, shows(-10.0, 0.0), true, true);
+        track(&app, &proj, &mut state, shows(-10.0, 0.0), false, true);
+        assert!(dragging(&state));
+        assert_eq!(handles(&state), fitted);
+        track(&app, &proj, &mut state, shows(-9.0, 1.0), false, true);
+        let seen = handles(&state).into_iter().find(|handle| handle.z > 0.5).unwrap();
+        assert!(seen.dist(Vec3::new(-9.0, 0.0, 1.0)) < 1e-3, "{seen:?}");
+        // The button comes up at (-8, 0, 3.2).
+        track(&app, &proj, &mut state, shows(-8.0, 3.2), false, false);
+        assert!(!dragging(&state));
+        let left = handles(&state).into_iter().find(|handle| handle.z > 0.5).unwrap();
+        assert!(left.dist(Vec3::new(-8.0, 0.0, 3.2)) < 1e-3, "{left:?}");
+        // The pointer going on with the button up takes no handle along.
+        track(&app, &proj, &mut state, shows(-5.0, 6.0), false, false);
+        assert_eq!(handles(&state).into_iter().find(|handle| handle.z > 0.5), Some(left));
+        previewed(&mut app, &mut state);
+        assert!(place(&app, row[1]).dist(left) < 1e-9, "{:?}", place(&app, row[1]));
+        app.forms_prototype.tool_panel = Some(state);
+        assert!(run(&mut app, "form.prototype.tool.apply", json!({})));
+        assert!(place(&app, row[1]).dist(left) < 1e-9, "{:?}", place(&app, row[1]));
     }
 
     /// With symmetry about the plane x = 0 the row is its own mirror image, and so are its

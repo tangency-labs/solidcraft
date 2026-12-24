@@ -302,6 +302,40 @@ fn frozen_points_of_the_chain_stay_and_a_chain_of_frozen_points_is_refused() {
     assert_eq!(form(&s).inspect(), before);
 }
 
+/// Freezing holds the control point, not the surface, in Edit by Curve as in every edit: the
+/// frozen middle point of the row is told as held and its control stays where it is, to the bit,
+/// while the surface there follows the controls moved beside it.
+///
+/// A point of the evaluated Form inside the flat sheet is (16 × its control + 4 × each of the
+/// four beside it + each of the four diagonal ones) / 36, and the rows beside the chain stay.
+/// With surface points, the point at x = -10 needs its control 9/4 of its 3.2 mm up, 7.2 mm, and
+/// a ninth of that, 0.8 mm, lifts the surface at the frozen point. With control points the
+/// control goes its 3.2 mm, which lifts the point of the surface by 4/9 of it and the surface at
+/// the frozen point by 1/9: 1.422222 and 0.355556 mm. Those are the points of the limit surface,
+/// which the display level (1, 2 or 3 here) does not change.
+#[test]
+fn a_frozen_point_keeps_its_control_and_the_surface_there_follows_its_neighbours() {
+    for (levels, points, controls, surface) in [
+        (1, "surface", [0.0, 7.2, 0.0, 0.0, 0.0], [0.0, 3.2, 0.8, 0.0, 0.0]),
+        (2, "surface", [0.0, 7.2, 0.0, 0.0, 0.0], [0.0, 3.2, 0.8, 0.0, 0.0]),
+        (3, "surface", [0.0, 7.2, 0.0, 0.0, 0.0], [0.0, 3.2, 0.8, 0.0, 0.0]),
+        (1, "control", [0.0, 3.2, 0.0, 0.0, 0.0], [0.0, 1.422222, 0.355556, 0.0, 0.0]),
+    ] {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"plane","dimensions":[40,40,1],"segments":[4,4,1],"levels":levels})).unwrap();
+        let (ids, _) = row(&s, 0.0);
+        let request = lift_request(&mut s, 3.2, points);
+        s.execute("form.prototype.freeze", &json!({"vertices":[ids[2]]})).unwrap();
+        let frozen = form(&s).control_positions()[ids[2]];
+        let reply = s.execute("form.prototype.edit_curve", &request).unwrap();
+        let case = format!("{points}, {levels} levels");
+        assert_eq!(reply["edit_curve"]["held"], json!([ids[2]]), "{case}");
+        assert_eq!(form(&s).control_positions()[ids[2]], frozen, "{case}");
+        assert_eq!(ids.iter().map(|&id| at(&s, id)[2]).collect::<Vec<_>>(), controls, "{case}");
+        assert_eq!(ids.iter().map(|&id| on_surface(&s, id)[2]).collect::<Vec<_>>(), surface, "{case}");
+    }
+}
+
 #[test]
 fn the_rim_of_a_form_surface_stays() {
     let mut s = Session::default();
@@ -311,6 +345,7 @@ fn the_rim_of_a_form_surface_stays() {
     s.execute("form.surface", &json!({"body":"Support","face":top})).unwrap();
     // Three by three guides: 4 is the one inside, the others lie on the rim of the face.
     let original = form(&s).control_positions();
+    let surface = form(&s).surface.vertices.clone();
     let through = json!({"edges":[[3, 4], [4, 5]],"handles":3,"points":"control"});
     let fit = s.execute("form.prototype.edit_curve", &through).unwrap();
     assert_eq!(fit["edit_curve"]["held"], json!([3, 5]));
@@ -324,6 +359,9 @@ fn the_rim_of_a_form_surface_stays() {
     let after = form(&s).control_positions();
     assert!(after[4].dist(original[4] + Vec3::Z) < 1e-9, "{:?}", after[4]);
     assert!((0..9).filter(|&id| id != 4).all(|id| after[id] == original[id]));
+    // The rim is the face's: its points of the evaluated Form stay too, whatever the guide does.
+    let moved: Vec<f64> = (0..9).map(|id| form(&s).surface.vertices[id].dist(surface[id])).collect();
+    assert!(moved[4] > 0.1 && (0..9).filter(|&id| id != 4).all(|id| moved[id] < 1e-9), "{moved:?}");
     // A chain along the rim has no point to move.
     let before = form(&s).inspect();
     assert_eq!(

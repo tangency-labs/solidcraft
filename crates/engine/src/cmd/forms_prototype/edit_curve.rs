@@ -10,6 +10,11 @@
 //! rim of a Form Surface stay, symmetry partners follow, and surface points are solved for. The
 //! whole move is one undoable edit.
 //!
+//! What stays of a frozen point is what Freeze holds in every edit: its control point. The
+//! surface there follows the controls moved beside it, with surface points carried too: its own
+//! control is frozen, so holding its place on the surface as well would leave the solve nothing
+//! to hold it with but the chain's other points, taken off their curve.
+//!
 //! A chain that the Form's symmetry takes onto itself (a ring across the mirror plane) has
 //! handles that are images of each other, so its curve is its own image and its points go
 //! where the curve says. One that holds partners of its points without being its own image is

@@ -426,7 +426,11 @@ nothing.
 Frozen points and the rim of a Form Surface stay where they are, the panel
 says how many, and a chain of nothing but such points is refused. So is a
 chain over the upper rim of a trim wall, which moves only as a whole. Soft
-selection takes no part.
+selection takes no part. Freezing holds the control point: the surface through
+a frozen point still follows the points moved beside it, and the panel says
+so. In a row of five points of a flat sheet with the middle one frozen, lifting
+the surface point beside it by 3.2 mm lifts the surface at the frozen point by
+0.8 mm.
 
 With symmetry on, the mirror image of each moved point follows it, so a chain
 on one side of the plane shapes both sides, and a handle whose point lies on
@@ -436,7 +440,10 @@ around a fuselage or a run across the plane, has handles that lie alike on
 both sides and are mirror images of each other: drag one and its mirror image
 goes with it, the curve stays its own mirror image, and the points follow it
 or go onto it exactly. For that the handles sit on mirrored points, on a ring
-at its points on the plane where the usual places do not mirror. Where such a
+at its points on the plane where the usual places do not mirror, and two edges
+of the chain that are mirror images of each other count with the same length,
+their mean, so that mirrored points have mirrored places along the curve also
+where they are mirror images only nearly. Where such a
 chain has no point on the plane it takes an even number of handles: the tool
 starts with 4 on an open one, and an odd count is refused in words. A chain
 that holds partners of its own points without being its own mirror image (a
@@ -462,7 +469,9 @@ Scripts use `form.prototype.edit_curve` with `edges`, `points`, `on_curve`
 count: the fitted curve) or `positions` (a place for each handle). The
 result's `edit_curve` lists the chain's `vertices` in order,
 `closed`, the `handles`, the `stations` (which point of the chain each handle
-started on), the drawn `curve` and the `held` points. The command changes
+started on), the drawn `curve` and the `held` points (the frozen and rim
+points that the curve does not move; of a frozen point the control point
+stays). The command changes
 nothing, and makes no Undo step, when no point would move by more than
 1e-9 mm. The places along the curve come from the chain as it is, so the tool
 opened again on an edited chain fits a new curve to the new shape; it does not

@@ -17,7 +17,8 @@
 //! and the last point of an open chain, the others spread evenly by count. Where a symmetry
 //! takes the chain onto itself, the handles sit at points that it takes onto each other (see
 //! [`stations`]), so that handles which are images of each other carry a curve that is its own
-//! image.
+//! image. For that the parameters are images of each other too: edges of the chain that the
+//! symmetry takes onto each other count with one length, their mean ([`parameters`]).
 //!
 //! The spline is linear in its handles, so the curve at a chain point's parameter is
 //! `sum(weight[j] * handle[j])` with weights that depend on the parameters alone and sum to
@@ -144,6 +145,54 @@ impl Image {
             Self::Mirrored(sum) => (sum + points - point).checked_rem(points).unwrap_or(0),
         }
     }
+
+    /// Where the edge from point `edge` to the next goes: onto the edge between the images of
+    /// its two points. Mirrored, those are the point `sum - edge` and the one before it.
+    fn edge(self, edge: usize, points: usize) -> usize {
+        match self {
+            Self::Mirrored(sum) => (sum + points)
+                .saturating_sub(edge + 1)
+                .checked_rem(points)
+                .unwrap_or(0),
+            other => other.at(edge, points),
+        }
+    }
+
+    /// The `lengths` of the edges of a chain of `points` with those alike that are images of
+    /// each other: each has the mean of all the edges it goes onto in turn. The points of such
+    /// edges can be images of each other only nearly; with lengths that are equal exactly, the
+    /// places along the chain are images of each other to rounding.
+    fn alike(self, lengths: &[f64], points: usize) -> Vec<f64> {
+        let mut alike = lengths.to_vec();
+        if self == Self::Same {
+            return alike;
+        }
+        let mut done = vec![false; lengths.len()];
+        for first in 0..lengths.len() {
+            if done.get(first).copied().unwrap_or(true) {
+                continue;
+            }
+            // The edges this one goes onto in turn, from the lowest of them, until it is back:
+            // no more than there are edges.
+            let mut images = vec![first];
+            let mut edge = self.edge(first, points);
+            while edge != first && images.len() < lengths.len() {
+                images.push(edge);
+                edge = self.edge(edge, points);
+            }
+            let sum: f64 = images.iter().filter_map(|&edge| lengths.get(edge)).sum();
+            let mean = sum / images.len() as f64;
+            for edge in images {
+                if let Some(length) = alike.get_mut(edge) {
+                    *length = mean;
+                }
+                if let Some(done) = done.get_mut(edge) {
+                    *done = true;
+                }
+            }
+        }
+        alike
+    }
 }
 
 /// The refusal of an odd number of handles on a chain mirrored onto itself between its points.
@@ -252,7 +301,12 @@ pub fn stations(
 /// The parameter of each chain point: its length along the chain from the first point as a
 /// fraction of the whole, and for a closed chain the whole (1) once more for the way back to
 /// the first point.
-fn parameters(chain: &[Vec3], closed: bool) -> Result<Vec<f64>> {
+///
+/// Where the chain's symmetry takes it onto itself (`image`), edges that are images of each
+/// other count with one length, their mean ([`Image::alike`]): the parameters of points that
+/// are images of each other are then images too, to rounding, and so are the weights of
+/// handles that are, also where the points are images of each other only nearly.
+fn parameters(chain: &[Vec3], closed: bool, image: Image) -> Result<Vec<f64>> {
     let back = chain.first().filter(|_| closed);
     let lengths: Vec<f64> = chain
         .iter()
@@ -266,6 +320,8 @@ fn parameters(chain: &[Vec3], closed: bool) -> Result<Vec<f64>> {
     {
         return Err(bad("two neighbouring points of the chain are in one place"));
     }
+    let lengths = image.alike(&lengths, chain.len());
+    let total: f64 = lengths.iter().sum();
     let mut along = 0.0;
     let mut out = vec![0.0];
     for length in lengths {
@@ -388,7 +444,7 @@ impl Carrier {
         if !chain.iter().copied().all(bounded) {
             return Err(bad("the chain's points lie outside the editable range"));
         }
-        let mut parameters = parameters(chain, closed)?;
+        let mut parameters = parameters(chain, closed, Image::of(image, chain.len(), closed)?)?;
         parameters.truncate(chain.len());
         // A closed curve begins at its first handle: the parameters from there, once around.
         let begin = stations
@@ -1405,6 +1461,106 @@ mod tests {
                 false
             )),
             "the curve has another number of handles than it was fitted with"
+        );
+    }
+
+    /// Edges of a chain that its symmetry takes onto each other count with one length, their
+    /// mean, so the places along the chain are images of each other where the points are so
+    /// only nearly.
+    ///
+    /// Five points on a line at 0, 0.9, 2, 3 and 4 mm, turned end for end: the edges of 0.9 and
+    /// 1 mm are images of each other and count 0.95 mm each, those of 1.1 and 1 mm count
+    /// 1.05 mm, and the points are 0, 0.95, 2, 3.05 and 4 mm along the 4 mm.
+    ///
+    /// A ring of six points with edges of 3, 1, 1, 2, 2 and 3 mm, 12 mm around. Mirrored
+    /// `i -> 1 - i`, its first edge and its fourth are their own images, the second goes onto
+    /// the sixth (1 and 3 mm: 2 mm each) and the third onto the fifth (1 and 2 mm: 1.5 mm
+    /// each). Turned three points on, each edge goes onto the one across: 2.5, 1.5 and 2 mm,
+    /// twice. Turned two points on, every other edge is an image, 3, 1 and 2 mm and 1, 2 and
+    /// 3 mm: 2 mm each. Without symmetry the edges count as they are.
+    #[test]
+    fn edges_that_are_images_of_each_other_count_with_one_length() {
+        let along = |chain: &[Vec3], closed: bool, image: Image, whole: f64| -> Vec<f64> {
+            parameters(chain, closed, image)
+                .unwrap()
+                .into_iter()
+                .map(|t| t * whole)
+                .collect()
+        };
+        let agree = |found: Vec<f64>, expected: &[f64]| {
+            assert_eq!(found.len(), expected.len(), "{found:?}");
+            for (found, expected) in found.iter().zip(expected) {
+                assert!((found - expected).abs() < 1e-12, "{found} for {expected}");
+            }
+        };
+        let line = [0.0, 0.9, 2.0, 3.0, 4.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        agree(
+            along(&line, false, Image::Mirrored(4), 4.0),
+            &[0.0, 0.95, 2.0, 3.05, 4.0],
+        );
+        agree(
+            along(&line, false, Image::Same, 4.0),
+            &[0.0, 0.9, 2.0, 3.0, 4.0],
+        );
+        let ring = [[0, 0], [3, 0], [3, 1], [2, 1], [2, 3], [0, 3]]
+            .map(|[x, y]| Vec3::new(f64::from(x), f64::from(y), 0.0));
+        for (image, expected) in [
+            (Image::Mirrored(1), [0.0, 3.0, 5.0, 6.5, 8.5, 10.0, 12.0]),
+            (Image::Turned(3), [0.0, 2.5, 4.0, 6.0, 8.5, 10.0, 12.0]),
+            (Image::Turned(2), [0.0, 2.0, 4.0, 6.0, 8.0, 10.0, 12.0]),
+            (Image::Same, [0.0, 3.0, 4.0, 5.0, 7.0, 9.0, 12.0]),
+        ] {
+            agree(along(&ring, true, image, 12.0), &expected);
+        }
+    }
+
+    /// Five points on a line at 0, 0.9, 2, 3 and 4 mm, turned end for end, and four handles, at
+    /// the points 0, 1, 3 and 4. The edges count 0.95, 1.05, 1.05 and 0.95 mm, so the handles
+    /// are steps of 0.95, 2.1 and 0.95 mm apart and the middle point is half way along the long
+    /// step. For the natural spline that is 1 at the second handle and 0 at the others, the
+    /// second derivatives M1 and M2 at the two handles between the ends obey
+    /// `3.05/3 M1 + 0.35 M2 = -1/2.1 - 1/0.95` and `0.35 M1 + 3.05/3 M2 = 1/2.1`, so
+    /// `M1 + M2 = -(1/0.95) / (4.1/3) = -3/3.895`, and at the middle point the spline is
+    /// `1/2 - 2.1²/16 (M1 + M2) = 1/2 + 1323/6232 = 4439/6232`. The third handle is the image
+    /// of the second and weighs as much there, and the weights sum to 1, which leaves
+    /// -1323/6232 for each end. So the second handle lifted by 62.32 mm lifts the middle point
+    /// by 44.39 mm, the third does the same, and either end lowers it by 13.23 mm.
+    ///
+    /// With the edges counted as they are, 0.9, 1.1, 1 and 1 mm, the middle point is not half
+    /// way between the two handles, and the second handle lifts it otherwise than its image.
+    #[test]
+    fn handles_that_are_images_of_each_other_move_a_point_between_them_alike() {
+        let chain = [0.0, 0.9, 2.0, 3.0, 4.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        let image = [4, 3, 2, 1, 0];
+        let rest = fitted(&chain, false, 4, Some(&image)).unwrap();
+        assert_eq!(rest.stations, [0, 1, 3, 4]);
+        // How far each handle, lifted by 62.32 mm, lifts each point of the chain.
+        let lifts: Vec<Vec<f64>> = (0..4)
+            .map(|lifted| {
+                let mut handles = rest.handles.clone();
+                handles[lifted].z += 62.32;
+                let moved = through(&chain, false, Some(&image), &rest.handles, &handles, false);
+                let moved = moved.unwrap();
+                for (point, given) in moved.points.iter().zip(chain) {
+                    assert!(point.x == given.x && point.y == given.y, "{point:?}");
+                }
+                moved.points.iter().map(|point| point.z).collect()
+            })
+            .collect();
+        let expected = [
+            [62.32, 0.0, -13.23, 0.0, 0.0],
+            [0.0, 62.32, 44.39, 0.0, 0.0],
+            [0.0, 0.0, 44.39, 62.32, 0.0],
+            [0.0, 0.0, -13.23, 0.0, 62.32],
+        ];
+        assert_eq!(lifts.iter().flatten().count(), 20, "{lifts:?}");
+        assert!(
+            lifts
+                .iter()
+                .flatten()
+                .zip(expected.iter().flatten())
+                .all(|(a, b)| (a - b).abs() < 1e-9),
+            "{lifts:?}"
         );
     }
 }

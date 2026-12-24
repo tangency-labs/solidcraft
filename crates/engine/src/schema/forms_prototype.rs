@@ -509,8 +509,9 @@ pub struct EditCurveReply {
     pub stations: Vec<usize>,
     /// The curve as a polyline (mm), from the first handle; a closed curve ends where it begins.
     pub curve: Vec<[f64; 3]>,
-    /// Points of the chain that stay where they are: frozen points and the fixed rim of a Form
-    /// Surface.
+    /// Points of the chain that the curve does not move: frozen points and the fixed rim of a
+    /// Form Surface. A frozen point keeps its control point, as in every edit; the surface there
+    /// still follows the points moved beside it, with `points: surface` too.
     pub held: Vec<usize>,
 }
 #[derive(Deserialize, JsonSchema)]
