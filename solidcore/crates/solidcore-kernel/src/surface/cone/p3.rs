@@ -998,7 +998,12 @@ impl Cone {
                 let vec = center - bottom;
                 let t = vec.dot(axis);
                 let radius = (self.top_radius() - bot_radius) * t / height + bot_radius;
-                sqrt(radius * radius - (vec.length_squared() - t * t))
+                // The centre's distance from the axis, squared, from the vector across it.
+                // Not upstream (#34987): upstream takes `|vec|^2 - t^2`, whose rounding is that
+                // of the height squared: at a height of 20 the minor radius of a section 2e-5
+                // below the apex, 1.5e-5, came out up to 1e-9 wrong.
+                let across = vec - t * axis;
+                sqrt(radius * radius - across.length_squared())
             };
             // The upstream call deliberately uses the natural domain here.
             let intervals = ellipse_trim_intervals(
