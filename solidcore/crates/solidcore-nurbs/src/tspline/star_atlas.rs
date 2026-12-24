@@ -724,10 +724,11 @@ impl StarData {
                 continue;
             }
             let (ws, wt) = (s1 - s0, t1 - t0);
-            let side = |x: f64, hi: f64| if x >= hi { Limit::Left } else { Limit::Right };
             // the fraction first: 1 at a high side, where 9 w / w can round past the last knot
             let (u, v) = (9.0 * ((s - s0) / ws), 9.0 * ((t - t0) / wt));
-            let [a, au, av] = tensor_sums(f, u, v, [side(s, s1), side(t, t1)], n);
+            // read off the face's own place: just before a high side can round to 9 too
+            let side = |x: f64| if x >= 9.0 { Limit::Left } else { Limit::Right };
+            let [a, au, av] = tensor_sums(f, u, v, [side(u), side(v)], n);
             return Some([a, au * (9.0 / ws), av * (9.0 / wt)]);
         }
         None
