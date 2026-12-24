@@ -733,7 +733,8 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the reference `at` of `dimension`, just repaired, is what the sketch dimension whose
 /// tolerance it follows measures there: what Model Dimensions finds for that one now ([`shown_as`]),
 /// on a view looking along `basis`. The value can't tell, as another hole of the size reads the
-/// same. A circle, or its centre, is found at either rim of the wall the sketch made ([`one_wall`]).
+/// same. A circle, or its centre, is also found at the other rim of a cylinder the sketch made
+/// ([`one_wall`]); on a cone, a loft between two circles say, only where that one measures it.
 fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, basis: &cad_values::Plane) -> bool {
     let Some(ModelDimension::Sketch { sketch, constraint }) = &dimension.tolerance_from else { return false };
     let mut kind = dimension.kind.clone();
@@ -741,7 +742,7 @@ fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, basis: &cad
     let radial = matches!(dimension.kind, DimensionKind::Radial { .. });
     let circle = repaired.circle(radial);
     shown_as(s, *sketch, constraint, basis).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
-        (Some(a), Some(b)) => one_wall(s, *sketch, &a, b),
+        (Some(a), Some(b)) => a == *b || one_wall(s, *sketch, &a, b),
         _ => found == repaired,
     })
 }

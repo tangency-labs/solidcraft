@@ -1122,3 +1122,45 @@ fn a_hole_cut_into_an_older_body_keeps_the_tolerance_of_its_place() {
         assert_eq!(texts, ["⌀20.00 H7", "40.00 ±0.05"].map(|t| (t.to_string(), String::new())), "rounded: {rounded}: {reply}");
     }
 }
+
+/// A cone lofted between a ⌀30 and a ⌀20 circle, each with a fit, and made anew, so both dimensions are
+/// lost. Each repaired onto its own circle, the very edge its sketch dimensions, keeps its fit, though a
+/// cone has no cylinder for the two rims to share. Onto the other circle it doesn't.
+#[test]
+fn a_circle_of_a_cone_repaired_onto_itself_keeps_the_sketchs_tolerance() {
+    let mut s = Session::default();
+    for (name, z, radius, fit) in [("Low", 0, 15, "H7"), ("High", 20, 10, "H8")] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": radius}))["created"]["curves"][0].clone();
+        let dimension = json!({"entities": [circle], "type": "diameter", "value": 2 * radius, "tolerance": {"fit": fit}});
+        run(&mut s, "sketch.dimension", dimension);
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let cone = json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "operation": "new", "body_name": "Cone"});
+    run(&mut s, "solid.loft", cone.clone());
+    let loft = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Loft { .. })).unwrap().id;
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({}));
+    let [low, high]: [Value; 2] = drawn_by(&reply).try_into().unwrap();
+    assert_eq!([&low, &high].map(|d| said(&mut s, d)), ["⌀30.00 H7", "⌀20.00 H8"].map(|t| (t.to_string(), String::new())), "{reply}");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": loft}));
+        run(s, "solid.loft", cone);
+    });
+    // Points of the two circles off their quarter turns: 9² + 12² = 15² and 6² + 8² = 10².
+    let (on_low, on_high) = (json!([9, 12, 0]), json!([6, 8, 20]));
+    for (dimension, rim, text, own) in [
+        (&low, &on_low, "⌀30.00 H7", true),
+        (&high, &on_high, "⌀20.00 H8", true),
+        (&low, &on_high, "⌀20.00", false),
+        (&high, &on_low, "⌀30.00", false),
+    ] {
+        let lost = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension}));
+        assert_eq!(lost["status"], "lost", "{lost}");
+        let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": dimension, "slot": "edge", "pick": {"edge": rim}}));
+        assert_eq!(repaired["text"].as_str().map(diameter_sign).as_deref(), Some(text), "{repaired}");
+        assert_eq!(repaired["record"].get("tolerance_from").is_some(), own, "{repaired}");
+        assert_eq!(repaired["warnings"].to_string().contains("no longer shows the tolerance"), !own, "{repaired}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
