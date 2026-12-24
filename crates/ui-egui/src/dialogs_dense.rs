@@ -4603,8 +4603,8 @@ mod tests {
         );
         // One that no smaller radius builds either is not told to try a smaller radius: the kernel
         // tried them down to its least.
-        let none = "not supported yet: the fillet is larger than the faces beside its edges allow; no smaller radius builds either \
-                    (down to 0.001 mm: the operation failed: not supported yet: the fillet is larger than the faces beside its edges allow)";
+        let none = "the fillet is larger than the faces beside its edges allow; no smaller radius builds either \
+                    (down to 0.001 mm: the operation failed: the fillet is larger than the faces beside its edges allow)";
         assert_eq!(
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
@@ -4664,7 +4664,7 @@ mod tests {
         );
         assert_eq!(
             crate::dialogs::fillet_plain_error(
-                "not supported yet: the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",
+                "the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",
                 false
             ),
             Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 1.5 })
