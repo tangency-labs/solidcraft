@@ -640,6 +640,40 @@ pub struct TimelineDeleteResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Show bodies kept as they were saved as this version of SolidCraft rebuilds them. When a design
+/// opens and a body comes out differently from the saved one, the saved one is kept by two features
+/// (`Remove <body>` and `<body> Saved Model`), and edits of earlier features do not show in it. This
+/// deletes the two, as one undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct TimelineUseRebuiltParams {
+    /// The bodies, by name. Every body kept as it was saved when absent.
+    #[serde(default)]
+    #[schemars(length(min = 1))]
+    pub bodies: Option<Vec<String>>,
+}
+
+/// What `timeline.use_rebuilt` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TimelineUseRebuiltResult {
+    /// The bodies shown as rebuilt now.
+    pub bodies: Vec<String>,
+    /// Saved bodies taken away with them, since the design no longer builds these.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub no_longer_built: Vec<String>,
+    /// Bodies that are still kept as they were saved.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub still_saved: Vec<String>,
+    /// The features that kept them as they were saved, deleted, by id.
+    pub deleted: Vec<u64>,
+    /// Later features that worked before and fail now. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failing: Option<Vec<FailingFeature>>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// A feature that worked before a change and now fails to build.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FailingFeature {
@@ -1488,9 +1522,9 @@ impl JsonSchema for CommandParams {
 }
 
 /// Make a new timeline folder holding features, joints and other folders, inside another folder
-/// or at the top level. The features and joints leave any other folder they were in. Each folder
-/// must hold one unbroken run of features, so the features given must be next to each other in
-/// the history. One undo step.
+/// or at the top level. Features that are all in one folder get theirs inside that folder. The
+/// features and joints leave any other folder they were in. Each folder must hold one unbroken
+/// run of features, so the features given must be next to each other in the history. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TimelineGroupParams {
@@ -1509,7 +1543,8 @@ pub struct TimelineGroupParams {
     /// The folder's name. Default: `Folder` and the number of folders there will be.
     #[serde(default)]
     pub name: Option<FolderName>,
-    /// The folder to put the new one in, by id. Default: the top level. `null` is read as absent.
+    /// The folder to put the new one in, by id; `null` is the top level. Default: the innermost
+    /// folder that already holds all of `features` and `groups`, or the top level when none does.
     #[serde(default)]
     pub parent: Option<ParentFolder>,
 }
@@ -2054,6 +2089,7 @@ mod tests {
         assert_keys(input_schema_for::<TimelineComputeAllParams>(), &[]);
         assert_keys(input_schema_for::<TimelineDeleteParams>(), &["feature", "features", "groups"]);
         assert_keys(input_schema_for::<TimelineRenameParams>(), &["feature", "name"]);
+        assert_keys(input_schema_for::<super::TimelineUseRebuiltParams>(), &["bodies"]);
         assert_keys(input_schema_for::<TimelineRollbackParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineRollToParams>(), &["feature", "position"]);
         assert_keys(input_schema_for::<TimelineStepParams>(), &[]);
