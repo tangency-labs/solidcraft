@@ -1369,7 +1369,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// (`sm_TestManifoldTangentRollover`), has a face beyond that carries the ball at every one
 /// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
-/// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
+/// rolls, unless the one side was a ledge rolled off by a hair: then the other rolls alone. The
+/// ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
 /// is as before after. `alone` as in [`sides_wholly_off`]; the flag returned with the rolls says
 /// that a side rolls over and the probe read past a face's end to find it ([`Sides`]).
@@ -1421,7 +1422,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, trial)? {
+            if carried(k, on, solver, inputs, &sides, trial, true)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1452,7 +1453,7 @@ fn rails_wholly_past(
                 } else {
                     &mut *target
                 };
-                if carried(k, on, solver, inputs, &sides, trial)? {
+                if carried(k, on, solver, inputs, &sides, trial, true)? {
                     if let Some(slot) = out.get_mut(rail) {
                         *slot = Some(rollover);
                     }
@@ -1468,7 +1469,32 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, out)? {
+        if !carried(k, on, solver, inputs, &sides, out, true)? {
+            // rolling the other side can bring the ball back over the ledge: a boss's foot
+            // whose round touches the round of its top rests on the ledge, though beside the
+            // boss's wall carried on it would hang past the rim (#39329). A ledge that is
+            // rolled off only by the angle tolerance ([`rolls_off_coaxial_ledge`]) then is not,
+            // and the other side rolls alone
+            for rail in 0..2 {
+                let (mut ledge, mut other) = (none, out);
+                if let (Some(ledge), Some(other)) = (ledge.get_mut(rail), other.get_mut(rail)) {
+                    *ledge = other.take();
+                }
+                if rolls_off_coaxial_ledge(target, inputs, &ledge)?
+                    && !carried(
+                        k,
+                        copy_of(&mut copy, target)?,
+                        solver,
+                        inputs,
+                        &sides,
+                        ledge,
+                        false,
+                    )?
+                {
+                    let past_a_wall = sides.past_a_wall && other.iter().any(Option::is_some);
+                    return Ok((other, past_a_wall));
+                }
+            }
             return Ok((none, false));
         }
     }
@@ -1996,7 +2022,9 @@ fn end_on_far_edge(
 /// every one of `sides`'s sections: solved with each such side's offset surface on its face
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
 /// lies on that face, and that face's offset by the ball does not fold there ([`offset_folds`]).
-/// A trial that fails is not carried ([`probe`]). The solver is as before after.
+/// A trial that fails is not carried ([`probe`]). The solver is as before after. `slight`:
+/// whether a ball may hang past a coaxial ledge by as little as the angle tolerance
+/// ([`rolls_off_coaxial_ledge`]), not the tangency tolerance.
 ///
 /// # Errors
 /// [`SolidError::Unported`] and a cancellation from the trial; those of saving and restoring
@@ -2008,11 +2036,14 @@ fn carried(
     inputs: &Inputs,
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
+    slight: bool,
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
-    let trial = probe(carried_rolled(k, target, solver, inputs, sides, rollovers));
+    let trial = probe(carried_rolled(
+        k, target, solver, inputs, sides, rollovers, slight,
+    ));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
@@ -2146,6 +2177,7 @@ fn carried_rolled(
     inputs: &Inputs,
     sides: &Sides,
     rollovers: [Option<Rollover>; 2],
+    slight: bool,
 ) -> Result<bool> {
     // each rolled side's fan, for an edge the ball rolls onto
     let mut fans: [Option<RolledFan>; 2] = [None, None];
@@ -2216,7 +2248,7 @@ fn carried_rolled(
     // before.
     let one_edge = rollovers.iter().flatten().count() == 1;
     let fan_margin = if one_edge
-        && (sides.onto_edge_only || rolls_off_coaxial_ledge(target, inputs, &rollovers)?)
+        && (sides.onto_edge_only || slight && rolls_off_coaxial_ledge(target, inputs, &rollovers)?)
     {
         inputs.tangency.min(ANG_TOL_RAD)
     } else {
