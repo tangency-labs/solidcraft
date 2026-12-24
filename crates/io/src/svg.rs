@@ -709,12 +709,13 @@ fn switch_candidate(name: &str) -> bool {
     )
 }
 
-/// Whether the conditions an element states hold (SVG 1.1, 5.8.2), for a `switch` to choose it.
-/// No extension is supported, so `requiredExtensions` (even an empty one) fails. `systemLanguage` holds
+/// Whether the conditions of element `name` hold (SVG 1.1, 5.8.2), for a `switch` to choose it. A
+/// `foreignObject` never does, whatever it states: the reader does not draw what it holds, and draw.io
+/// writes each label as one, with the same words as a `text` after it. No extension is supported, so `requiredExtensions` (even an empty one) fails. `systemLanguage` holds
 /// when it lists English, the one language the reader has; an empty list fails. `requiredFeatures`
 /// always holds, as it does in SVG 2.
-fn conditions_hold(a: &[(String, String)]) -> bool {
-    if attr(a, "requiredExtensions").is_some() {
+fn conditions_hold(name: &str, a: &[(String, String)]) -> bool {
+    if name == "foreignObject" || attr(a, "requiredExtensions").is_some() {
         return false;
     }
     let Some(languages) = attr(a, "systemLanguage") else { return true };
@@ -740,7 +741,7 @@ fn unheld_switches(text: &str) -> HashSet<usize> {
                     && !*holds
                     && switch_candidate(&name)
                 {
-                    *holds = conditions_hold(&attrs(e));
+                    *holds = conditions_hold(&name, &attrs(e));
                 }
                 if matches!(ev, Ok(Event::Start(_))) {
                     if open.len() > MAX_DEPTH {
@@ -1037,8 +1038,6 @@ struct Reference {
     hidden: bool,
 }
 
-/// The state of reading an SVG document: the file, the elements its references point at, and the
-/// geometry read so far.
 /// An open `switch`: how deep its children stand and what it has drawn.
 struct Switch {
     depth: usize,
@@ -1049,6 +1048,8 @@ struct Switch {
     fallback: Option<usize>,
 }
 
+/// The state of reading an SVG document: the file, the elements its references point at, and the
+/// geometry read so far.
 struct SvgReader<'a> {
     /// The file.
     text: &'a str,
@@ -1234,7 +1235,7 @@ impl SvgReader<'_> {
                 Some(s) if s.depth == stack.len() && skip_from.is_none() && switch_candidate(&name) => {
                     let draws = match s.fallback {
                         Some(before) => self.out.g.len() == before,
-                        None => !s.chosen && conditions_hold(&a),
+                        None => !s.chosen && conditions_hold(&name, &a),
                     };
                     s.chosen |= draws;
                     !draws
@@ -1750,6 +1751,24 @@ mod tests {
         // A child that holds is drawn alone, without a warning; so is a switch that draws nothing.
         assert_eq!(drawing(&format!("<switch>{}{}</switch>", line(10, de), line(20, ""))), (1, Vec::new()));
         assert_eq!(drawing(&format!("<switch><g {de}/></switch>{}", line(10, ""))), (1, Vec::new()));
+        // A draw.io label is a `switch` of a `foreignObject`, which is not drawn, and the `text` that says the same.
+        let feature = "http://www.w3.org/TR/SVG11/feature#Extensibility";
+        let label = |conditions: &str| {
+            format!(
+                r#"<rect x="0" y="0" width="80" height="60"/><g><switch><foreignObject width="100%" height="100%" {conditions}><div xmlns="http://www.w3.org/1999/xhtml">Pump</div></foreignObject><text x="40" y="34" font-size="12px" text-anchor="middle">Pump</text></switch></g>"#
+            )
+        };
+        for conditions in [format!(r#"requiredFeatures="{feature}""#), String::new()] {
+            let d =
+                read_svg_drawing(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96">{}</svg>"#, label(&conditions))).unwrap();
+            let texts = d.geometry.iter().filter(|g| matches!(g, Geom2::Text { .. })).count();
+            assert_eq!((d.geometry.len(), texts, d.left_out.warnings()), (5, 1, Vec::new()), "{conditions}");
+        }
+        // draw.io ends a file with a `switch` of an empty group, which keeps the note after it out.
+        let closing = format!(
+            r#"<switch><g requiredFeatures="{feature}"/><a transform="translate(0,-5)" xlink:href="https://www.drawio.com/doc"><text x="50%" y="100%">Text is not SVG - cannot display</text></a></switch>"#
+        );
+        assert_eq!(drawing(&format!("{}{closing}", line(10, ""))), (1, Vec::new()));
         // Outside a switch every child is drawn.
         assert_eq!(ends(&format!("{}{}", line(10, ""), line(20, ""))), [10.0, 20.0]);
     }
