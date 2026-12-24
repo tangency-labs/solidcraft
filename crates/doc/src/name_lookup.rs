@@ -4001,10 +4001,16 @@ fn numbered_whole_face<'n>(body: &ModelBody, name: &'n str, pick: Vec3) -> Optio
 /// (`F4:bore:side:0`). The wall is found again when it is the only face of that stem, a
 /// cylinder or cone, and the saved pick lies on it (#16602). `None` for any other name.
 fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Option<(usize, Vec3)> {
+    let face = renumbered_round_face(body, name)?;
+    pick.is_finite().then(|| on_face(body, face, pick)).flatten()
+}
+
+/// [`recover_renumbered_round_face`] without a pick: the only face of the wall's stem, if it is round.
+/// The caller has to know by other means that it is the face saved.
+pub(crate) fn renumbered_round_face(body: &ModelBody, name: &str) -> Option<usize> {
     let (stem, index) = name.rsplit_once(':')?;
     if body.body.is_mesh()
         || body.body.face_count() > MAX_PROJECTION_RECOVERY_FACES
-        || !pick.is_finite()
         || !stem.ends_with(":side")
         || index.is_empty()
         || !index.bytes().all(|digit| digit.is_ascii_digit())
@@ -4031,7 +4037,7 @@ fn recover_renumbered_round_face(body: &ModelBody, name: &str, pick: Vec3) -> Op
         exact.surface,
         solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
     );
-    (round && names.info.get(face)?.verified).then(|| on_face(body, face, pick)).flatten()
+    (round && names.info.get(face)?.verified).then_some(face)
 }
 
 /// The point of face `face` nearest `pick`, when `pick` lies on that face itself (the exact

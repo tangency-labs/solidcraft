@@ -919,9 +919,40 @@ fn a_joint_saved_on_a_piece_of_a_hole_wall_is_found_on_the_whole_wall() {
     assert_eq!(resolve(&s, "F2:bore:side:0#2", off), resolve(&s, &wall, off));
     let lost = resolve(&s, "F2:bore:side:1", off).err().unwrap_or_default();
     assert!(lost.contains("no longer exists"), "{lost}");
+    // With the end it was saved with gone, neither end stands for it on a piece's wall.
+    let snap: Snap = serde_json::from_value(json!({"type": "circle_center", "pick": on, "face": "F2:bore:side:1", "end": "F9:+x"})).unwrap();
+    let origin = solidcraft_doc::joints::JointOrigin::new(0, snap);
+    let ended = solidcraft_doc::joints::resolve_origin(&s.doc, &s.model.state(), &origin).unwrap_err().to_string();
+    assert!(ended.contains("`F9:+x` no longer exists"), "{ended}");
     run(&mut s, "timeline.delete", json!({"feature": 2}));
     let gone = resolve(&s, "F2:bore:side:1", on).err().unwrap_or_default();
     assert!(gone.contains("no longer exists"), "{gone}");
+}
+
+/// `countersunk-joint-0.30.1.sc`, saved by the 0.30.1 release: a plate `T` = 14.03 mm thick with a
+/// countersunk 6.5 mm through hole at (32.36, 25.55), 12.5 mm at 90 degrees, and a screw jointed to
+/// each half of its wall at z = 8.4: `J0` saved as `F4:bore:side:1` ending at `F4:csink:side:1`, `J1`
+/// as `side:0` of both. The countersink is (12.5 - 6.5) / 2 = 3 mm deep, so both screws sit at
+/// z = T - 3 looking up. In a plate 25.43 mm thick the saved point is nearer the other side of the
+/// plate, and the joint went there (#39106 review).
+#[test]
+fn a_joint_saved_by_0_30_1_under_a_countersink_stays_there_in_a_thicker_plate() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/countersunk-joint-0.30.1.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let seats = |s: &mut Session, thickness: f64| {
+        let joints = run(s, "joint.inspect", json!({}))["joints"].clone();
+        for joint in ["J0", "J1"] {
+            let a = &joints.as_array().unwrap().iter().find(|j| j["name"] == joint).unwrap()["a"];
+            let at =
+                |key: &str| Vec3::from(serde_json::from_value::<[f64; 3]>(a["frame"][key].clone()).unwrap_or_else(|e| panic!("{joint}: {e}: {a}")));
+            assert!(near(at("origin"), Vec3::new(32.36, 25.55, thickness - 3.0)), "{joint}, {thickness} thick: {a}");
+            assert!(near(at("z"), Vec3::Z), "{joint}, {thickness} thick: {a}");
+        }
+    };
+    seats(&mut s, 14.03);
+    run(&mut s, "parameters.change", json!({"name": "T", "expression": "25.43 mm"}));
+    seats(&mut s, 25.43);
 }
 
 #[test]
