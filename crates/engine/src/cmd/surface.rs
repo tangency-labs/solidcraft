@@ -7133,6 +7133,47 @@ mod tests {
         assert!(s.execute("surface.offset", &json!({"distance": 1})).is_err());
     }
 
+    /// Either face of a thickened spline wall offsets, as the app builds it ("Certify geometry"
+    /// off), and a distance of 0 copies it (#38550). The sheet is the natural cubic spline through
+    /// the five points (chord-length parameters), 25 high: its length by Simpson's rule on each
+    /// span is 201.314103 mm, and its tangent turns by -0.339232 rad from end to end. A parallel
+    /// curve t to the wall's side is `length + t * turn` long, so the sheet there has the area
+    /// `25 * (201.314103 - 0.339232 t)`. The first face is at t = 0 and faces away from the wall
+    /// (t = -distance), the second at t = 4 (t = 4 + distance). An edge fitted within 1e-5 mm along
+    /// 450 mm of edges moves an area by less than 0.005 mm².
+    #[test]
+    fn offset_surface_takes_either_face_of_a_thickened_spline_wall() {
+        solidcraft_kernel::rigor::following_designs(|| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [50, 6], [100, 0], [150, 4], [200, 0]], "ids": ["s1"]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "distance": 25, "curves": ["s1"], "body_name": "Sheet"}));
+            run(&mut s, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 4, "body_name": "Part"}));
+            let first = [50.0, 6.0, 12.5];
+            let second = [8.012920415032935, -2.611931508804293, 7.340704945978244];
+            let cases = [
+                (first, -2.0, 5015.891),
+                (first, 0.0, 5032.853),
+                (second, -4.0, 5032.853),
+                (second, -2.0, 5015.891),
+                (second, -1.5, 5011.651),
+                (second, -1.0, 5007.410),
+                (second, -0.5, 5003.170),
+                (second, 0.0, 4998.929),
+                (second, 1.0, 4990.449),
+            ];
+            for (i, (at, distance, want)) in cases.into_iter().enumerate() {
+                let name = format!("O{i}");
+                run(&mut s, "surface.offset", json!({"body": "Part", "faces": [at], "distance": distance, "body_name": name}));
+                let m = run(&mut s, "inspect.measure", json!({}));
+                let body = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name.as_str()).unwrap();
+                let got = body["area_mm2"].as_f64().unwrap_or_else(|| panic!("{at:?} by {distance}: not measured: {body}"));
+                assert!((got - want).abs() < 0.01, "{at:?} by {distance}: {got} against {want}");
+            }
+        });
+    }
+
     /// Offset Surface's corners (#32027), row 17 of its matrix: a block's top and side (100 ×
     /// 60 × 20) offset 5 out move as one sheet by default, extended to their mitre at x = 105,
     /// z = 25: (105 + 25) · 60 = 7800, one shell. `apart` moves each face on its own (7200, two
