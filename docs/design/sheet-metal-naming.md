@@ -1,8 +1,9 @@
 # Sheet metal names: sheets report history, the engine names
 
-Applies to the surface-first sheet model on `fix-6748-develop` (#6748, #9245). The plan of record
-for names is [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990); read the two
-together. Status: this is how the branch names a sheet's faces now. A sheet build reports what
+What a sheet is, and that its solid is never built from its flat, is
+[`sheet-kinds.md`](sheet-kinds.md) (#6748). This page is only about names, in main's sheet code as
+#9245 left it. The plan of record for names is
+[`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990); read the two together. Status: this is how the branch names a sheet's faces now. A sheet build reports what
 each face was made for (`sheet_face_names.rs`: `FaceNamer::part` gives a `SheetPart`, `ranked`
 its place among the faces made for that part), and `lineage::sheet_lineage` with
 `history_names.rs` names the face from that; edges are the engine's (`sheet::sheet_edge_names`),

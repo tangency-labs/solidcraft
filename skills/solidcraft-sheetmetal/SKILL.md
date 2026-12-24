@@ -6,9 +6,7 @@ description: Use when building or changing a sheet metal part in SolidCraft thro
 # SolidCraft sheet metal
 
 ## Overview
-A sheet metal part is a flat sheet plus bends: base first, then flanges. Work the numbers first (rule, flat size, stock, angles, heights, segments), build in `batch` calls, then check with `measure`, `sheet.flat_pattern`, `sheet.export_bend_table`. Contract, bend arithmetic, recipes: `reference.md`.
-
-`segments` needs `feat/sheet-flange-segments`.
+A sheet metal part is 3D panels of one thickness, joined at edges that bend; its flat comes from them. Base first, then flanges. Work the numbers first (rule, flat size, stock, angles, heights, segments), build in `batch` calls, then verify. Contract, bend arithmetic, recipes: `reference.md`. Changing the code: `docs/design/sheet-kinds.md` first.
 
 ## Before the first call
 1. `skill_reference {"skill":"solidcraft-sheetmetal"}`; elsewhere read `reference.md`.

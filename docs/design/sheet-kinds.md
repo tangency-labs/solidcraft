@@ -1,16 +1,93 @@
-# One kind of sheet
+# The sheet metal plan: #6748, the way it was asked for
 
-This is the plan for sheet metal. All sheet metal work follows it. Written 2026-12-17 and checked
-against upstream main at `033a332f90` on 2026-12-21. Step 18 is merged; the other steps are not on
-main yet.
-It lists the fifteen sheet metal feature kinds main has and what each one does to a sheet. It then
-shows where they repeat each other, let an index decide what something is, store things for an
-export, or build one body out of many parts. Last, it sets out the one kind that replaces them, and
-the small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names
-come from history, never from an index) and
+**This plan delivers [#6748](https://github.com/tangency-labs/solidcraft/issues/6748) as it is written.
+All sheet metal work follows it. Nothing less counts as done.**
+
+> **The folded sheet is the master.** It is one 3D surface made of panels, and its faces, edges and corners
+> hold the attributes. **The solid is each panel thickened from that surface. The flat pattern is that
+> surface unrolled.** Both are derived, neither is stored, and neither is ever built from the other.
+
+#6748 was agreed on 2026-11-13. #9245 was merged as its delivery on 2026-11-18, and it isn't: its solid is
+"sewn from the pieces of its flat pattern". So #6748 is still open and main is still flat-first. This page is
+how it gets done.
+
+### Settled
+
+These are not open questions, in an issue, a review or an agent's plan.
+
+1. **The solid is never made from the flat.** Not from its pieces, its outline or its coordinates, and not
+   from "the same pieces carried into space". Not for simple parts, not for speed, not for now.
+2. **A part doesn't need a flat to exist.** If it can't unfold, it builds, and a warning says it has no flat.
+   Only the flat pattern, the DXF and the bend table are refused.
+3. **The masters are faces and edges in space.** You can look at them, pick them and measure them. A list of 2D
+   outlines, each with a surface type beside it, is not a surface, whatever the code calls it. Main's
+   `SurfaceSheet` and `sheet_surface_fold.rs` have "surface" in their names and are the flat-first builder.
+4. **A panel can have any shape.** Free-form panels are not a later phase, a special case or "non-blocking".
+   They come first, because they are the parts a flat-first engine can't make.
+5. **No shape gets a route of its own.** A plane, a tube, a cone, a sphere and a free-form panel go through the
+   same lines.
+6. **The flat is for what is done on the flat:** drawing on it, nesting, cutting, bend tables, reliefs worked out
+   there. All of it writes to the masters or only reads.
+
+**The test for any change:** delete the flat's code. Does the folded solid still build, the same? If it
+doesn't, the change isn't this plan. From step 54 on, CI asks it: the solid's builder can't depend on the
+flat's crate, and eight parts have to pass (see "3D first"). "Surface-first" in a title, a description or an agent's report
+proves nothing. A part that builds does.
+
+**If anything disagrees with this section, this section and #6748 win.** That goes for the rest of this page,
+an issue, a comment, a review and the code on main. Fix the other one. A change that breaks one of the six
+isn't merged with a note to fix it later.
+
+### Every promise in #6748, and the step that keeps it
+
+#6748 closes when every row here is done and h0witzer has opened the parts.
+
+| #6748 says | Step |
+|---|---|
+| The folded sheet is stored as one 3D surface made of panels, which holds the attributes | 55 |
+| Where two panels meet there is one sharp edge, and it carries a bend, a rip or a closure | 55; the closures are the whole and partial lap, 27 |
+| The solid is each panel thickened from that surface, set back at its sharps and cut by its attributes, plus each bend's zone | 56, 57, 58 |
+| The flat pattern is the development of the neutral surface | 60 |
+| Neither view is stored | 59, 47 |
+| Bends, rips, reliefs and closures are derived every time, never drawn | 57 |
+| Planes, rolled walls, cones, lofted transitions and free-form panels | 56, 60 |
+| The material lies outside, inside or centered on the faces picked, in Convert as in the flanges | 62 |
+| Any sharp can be switched between bend, rip and closure after creation, whichever feature made its panels | 61 |
+| Corners between flanges of separate features close like any other | 57, 27 |
+| A ring closes with one rip | 56. The user picks the rip. Until then the part is closed and has no flat |
+| A bend whose radius changes along its length is a cone | 63 |
+| Convert takes any body of one even thickness, STEP parts with curved walls too | 56, 28, 64 |
+| Holes, pockets, bores, perforations and labels become attributes of their panels | 58; 2, 13 to 16, 38 and 39 |
+| Attributes keep their place on the folded part when a value changes, and the flat adapts | 58 |
+| Cuts are made square to the panel instead of refused | 58, 37 |
+| Solid features are read back: a through fillet, a flush tab, two sheets combined along an edge | 37, 45. Tabs and through fillets are on main |
+| Mirror and Pattern act on the 3D surface | 46 |
+| An operation works in either view and writes to the masters | 31, 60 |
+| Planes, bends, rolls and cones keep exact flats. The same masters always give the same flat | 60 |
+| Commands keep their parameters. Sketches, holes, assembly joints and tags on a sheet are found after the switch | 59 |
+
+h0witzer has ruled on #6748 since. That is the only way it changes, and this is all of it:
+
+- **Added:** a panel curved two ways gets a flat too, flattened as well as it can be, with its stretch stated. A
+  flat that runs over itself gets a note. Walls of one body that run through each other are refused.
+- **Narrowed:** #6748 kept any pocket as an attribute. Now a cut that stops inside the thickness is cut through,
+  unless it is an engraving or a counterbore made on purpose, or comes after Secondary Operations.
+- **Changed:** a ring isn't ripped by itself. The user picks the rip, and until then it has no flat.
+
+#6748 leaves bends along a curved edge, such as a flange on the rim of a rolled wall, for later, and so does this
+plan. That edge can be a rip or a closure.
+
+### What else is on this page
+
+Written 2026-12-17, checked against upstream main at `033a332f90` on 2026-12-21, and put in this order on
+2026-12-24. It says what #9245 built instead and what keeps that from happening again. It lists the fifteen
+sheet metal feature kinds main has and what each one does to a sheet, and where they repeat each other, let an
+index decide what something is, store things for an export, or build one body out of many parts. Then it sets
+out the one kind that replaces them, and the small changes that get there. Read it with
+[`sheet-metal-naming.md`](sheet-metal-naming.md) (names come from history, never from an index) and
 [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
 
-## Why
+## Why one kind of sheet
 
 Between 2026-11-19 and 2026-12-21, 174 pull requests with "sheet metal" in the title merged, from 42
 authors, with no shared plan. Each fixed the route its author was looking at. Main now has fifteen
@@ -132,7 +209,7 @@ The checks' expected numbers change only in a change that does nothing else and 
 |---|---|---|
 | 1 | Two panels cut from spheres, sharing a curved edge that is ripped: two solids of the volume worked out by hand, no flat, the warning | Refused: "a body with no face that is a plane, a cylinder or a cone" |
 | 2 | A closed tube, R30 outside, 2 mm, 100 mm long: 36,442.5 mm³, with the warning. Slit by the user, it unfolds | A slit nobody asked for, 36,249.1 mm³, no message |
-| 3 | K-factor changed from 0.25 to 0.5: no point of the 3D part moves, perforation included. (Fold and Jog bend a blank of a drawn size, so there it does) | Perforation holes move up to 9.8 mm |
+| 3 | K-factor changed from 0.25 to 0.5: no panel, bend, cut or corner of the 3D part moves. Perforation doesn't move on the panel it is anchored to, and past a bend it moves by the change in that bend's length: 0.785 mm for 90°, 2 mm thick. (Fold and Jog bend a blank of a drawn size, so there the part does move) | Perforation holes move up to 9.8 mm |
 | 4 | A 1 mm rip between a flat and a curved wall, five radii and angles: 1 mm where the metal is closest | Down to 0.39 mm |
 | 5 | Two walls that run through each other: refused, naming both | Built, no message |
 | 6 | Two flanges in a slot too narrow for their flat: built, with the note. One of them ripped off, the note goes | Built, no message |
@@ -625,11 +702,12 @@ There is one `FeatureKind::Sheet`, with three parts, each optional:
    functions and stitched into the masters (see "Where the surfaces come from").
    - A **sketch**. A closed region gives a plane. An open chain gives each piece pushed out
      along a straight run: a line a plane, an arc a bend or a roll (see "Bend or roll, read once"),
-     and free-form curves once developables land (#15743).
+     and a free-form curve a free-form panel (step 56). #15743 is about its flat, not about whether it
+     builds.
    - An **edge** of the sheet, with a profile pushed along it: one line at an angle and length,
      or a sketch chain.
    - A **body**: its faces as they are (Convert, picked or all but the skipped ones), or one side
-     of a thin solid (Recognize).
+     of a thin solid (Recognize). A lofted wall is the app's own surface loft, taken this way.
 2. **Edges:** attributes to set. The edges new surfaces make take the rule's defaults: a sharp
    corner bends, a tangent join is a seam, and every other edge is free or ripped. Any edge can be
    given another attribute. A line drawn across a panel splits the panel there first, and that is
@@ -732,10 +810,12 @@ as engravings and its countersinks as seats, as main does. The rule above is for
 live sheet.
 
 **Perforation.** A pattern of holes, cut into the folded body, through bends too, so it shows in
-3D and is measured, and cut into the flat view the same way. The pattern is laid out on the
-developed surface. It runs on unbroken across bends on the flat. Its origin is anchored to a panel
-face in 3D (panel key, side, a chart point and a direction), never to the flat's corner. One pattern
-record covers three uses:
+3D and is measured, and cut into the flat view the same way. Its origin is anchored to a panel
+face in 3D (panel key, side, a chart point and a direction), never to the flat's corner. From there it
+is walked out over the masters: across the panel, then through each bend by that bend's own length, so
+it runs on unbroken there as it does on the blank. The solid needs no flat for it. Holes on the panel it
+is anchored to never move when a bend changes. Holes past a bend move by the change in that bend's
+length and no more, as they do in the shop. One pattern record covers three uses:
 
 - **Stock:** the whole sheet, bought perforated, with no laser work. The pattern runs straight
   through every bend, as a press brake bends perforated stock. The holes are in the body and the
@@ -914,12 +994,13 @@ number, or comment `/claim` on the issue first. The claim bot records it, and a 
 draft PR follows. Within a track, take the steps in order unless one says what it needs. Tracks
 touch different files and can go side by side. Steps 38 to 51 were added on 2026-12-21. They keep the
 numbers they were given, so the issues already linked stay right, and each sits in the track it
-belongs to. Steps 52 and 53 came the same day. None of these has an issue yet.
+belongs to. Steps 52 and 53 came the same day, and 54 to 64 on 2026-12-24. None of these has an issue yet.
 
 **The engine comes first.** Steps 54 to 60, in order. Until step 56 passes its checks, no other step
 starts. Open changes that are finished still land, and so do fixes for crashes and lost data. After step
 56 the front-end steps (the one kind, names, exports) go on beside the engine. Steps that would write more
-into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for the new one.
+into the folding builder (5, 6, 7, 30, 33, 34, 37 and 38) wait for step 59 and are written for the new one,
+and so do 61 to 64.
 
 **What the rest waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
@@ -943,12 +1024,25 @@ the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 4
 58. Cuts and perforation, made on the masters in space: across bends, on curved walls and at a slant. Check 3.
 59. The switch. Every sheet is built from its masters, and the folding builder is deleted in the same change:
     no flag, no fallback. Every part in the test suite is compared with what main built, and each difference is
-    listed with its reason. Check 8. **Stop and look.**
+    listed with its reason. A saved design with a hole on a sheet's face, a sketch on a flange, an assembly
+    joint on a flange's edge and a tag finds all four. Check 8. **Stop and look.**
 60. The flat from the masters, with the link both ways. The warning, and the note where a flat overlaps itself.
+    Planes, bends, rolls and cones unroll exactly. The same masters give the same flat every time.
     A panel curved two ways is flattened as well as it can be, with its stretch stated (#29493). Check 6.
     **Stop and look:** a pumpkin of free-form panels, in 3D and as cut files.
 
 Two builders exist only from step 56 to step 59, and the new one takes only parts main refuses or slits.
+
+**What #6748 still asks for after that.** Each needs step 59.
+
+61. Any edge between two panels can be switched between a bend, a seam, a rip and a lap at any time, whichever
+    feature made the panels. Turning a bend into a rip parts the body there, and turning a rip into a bend
+    joins it. Needs 33 as well.
+62. Convert and Thicken put the material outside, inside or centered on the faces picked, as Contour already
+    does. Centered moves the faces by half the thickness once, in the feature, and stores that real side.
+63. A bend can have one radius at each end. Its zone is the cone tangent to both panels, and it unrolls exactly.
+64. Recognize reads any body of one even thickness, free-form walls too. Convert and Thicken take those walls
+    from step 56.
 
 ### Cuts (`sheet_surface_cuts.rs`)
 

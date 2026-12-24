@@ -3,7 +3,7 @@
 SolidCraft: clean-room Rust parametric CAD. Hard rules and skill router. Humans: CONTRIBUTING.md.
 
 ## Start here
-Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, `good first issue`, `needs-triage`. Architecture: `docs/architecture.md`.
+Work: ROADMAP.md, CONTRIBUTING.md, `help wanted`, `good first issue`, `needs-triage`. Architecture: `docs/architecture.md`.
 
 ## Hard rules (what enforces each)
 - Title-bar items, new modes, non-kit UI, gamed checks: never accepted; ask the owner first: `.agents/skills/solidcraft-contributing/SKILL.md`.
@@ -17,6 +17,7 @@ Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, 
 - All geometry maths goes in `solidcore/`, from every crate; feature crates keep only choices: `.agents/skills/solidcraft-layers/SKILL.md`.
 - Only `crates/kernel` uses truck; solidcore only via the adapter, except `cad-values`, `cad-mesh` and its open maths crates: `cargo xtask layers`/`app-geometry`, `solidcore/docs/layers.md`.
 - One outer UI container, one camera path (`navigation::handle`), colours from theme tokens: `cargo xtask ui-containers`.
+- Sheet metal: never build the solid from the flat (#6748): `docs/design/sheet-kinds.md`.
 - Rust-only app code; builds for wasm: `cargo xtask wasm`, `cargo xtask web-offline-test`.
 - Name: SolidCraft; old name: `docs/compatibility.md`.
 - Sort message catalogs, `mod` lines and languages: `cargo xtask lists`. No generated-file edits (`docs/features.md`, `THIRD-PARTY-LICENSES.txt`).
@@ -25,10 +26,10 @@ Work: ROADMAP.md, CONTRIBUTING.md ("Where help is wanted most"), `help wanted`, 
 - New UI strings go in `assets/locales/pending/<slug>.json`, ATTRIBUTION rows in `attribution/pending/<slug>.md`: `cargo xtask lists`.
 - UX defaults change only after a maintainer talk (legacy value, tool options, `Changes a default:`); "fixes" check settings: `.agents/skills/solidcraft-repro-first/SKILL.md`.
 - Regression tests in existing area files, never per-bug files (#3226).
-- Check open PRs, claim by draft (lowest number wins), one topic, English, newcomer-readable title, own screenshots for visible UI/model changes: `.agents/skills/solidcraft-contributing/SKILL.md`.
-- Before pushing: `cargo xtask ci`, which runs what your change needs. `cargo xtask skills` checks router and both skill folders.
+- Check open PRs, claim by draft (lowest number wins), one topic, English, newcomer-readable title, screenshots of visible changes: `.agents/skills/solidcraft-contributing/SKILL.md`.
+- Before pushing: `cargo xtask ci` runs what your change needs; `cargo xtask skills` checks skills.
 
-## Skills: read the one for your task
+## Skills: read your task's
 Dev: `.agents/skills/` (`.claude/skills` symlink; Windows: Developer Mode, `git config core.symlinks true`). MCP: `skills/`.
 
 | Skill | When |

@@ -15,8 +15,10 @@ needed most.
 Before choosing a task, check the [command inventory](docs/features.md) and
 [roadmap](docs/roadmap-detail.md) for implemented capabilities and current priorities.
 
-Sheet metal work follows [the sheet metal plan](docs/design/sheet-kinds.md). Read it first, and name
-the step your pull request takes.
+Sheet metal work follows [the sheet metal plan](docs/design/sheet-kinds.md), which delivers #6748. The
+masters are surfaces in 3D. The solid is built from them, and so is the flat pattern, and neither is ever
+built from the other. Main doesn't do that yet, so don't take its code as the pattern. Read the top of the
+plan first, and name the step your pull request takes.
 
 Questions, ideas or want to say what you're working on? Join the [Discord](https://discord.gg/FtU4NQNVDH).
 
