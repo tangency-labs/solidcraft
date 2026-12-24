@@ -347,6 +347,7 @@ is the row's icon, as it is the entry's icon today.
 | Look | Drawn by the timeline's one code path for rows: the plugin's icon and label, a plugin badge, and the usual failed, suppressed and rolled-back states. |
 | The selection | A form that reads the selection when a pick field is left empty gets it at confirm instead: when a feature entry's form is confirmed, each empty pick field takes the current selection's items of the kinds its `accept` lists, and the row stores them as persistent names like any other pick. So a row stores picks either way, and the plugin's run reads them from its parameters. A required pick field still empty after that is refused at confirm, naming the field. |
 | Editing | Edit on the row opens the entry's form, filled with the stored parameters, through the same mechanism that reopens a native command's form. OK changes the stored parameters as one undo step, and the timeline rebuilds from that row through its normal path: everything after it is rebuilt, nothing is removed. |
+| Picks and Preview while editing | The form works on the model as it is just before the row, as a native feature's edit does. Stored picks are checked there, new picks are made there, and Preview runs there. So a face the row itself has cut is whole again while its form is open, and a pick inside an opening the row made still finds its face. |
 
 ### Running on rebuild
 
@@ -359,7 +360,7 @@ plugin builds its result with ordinary model commands through `run`, as a one-sh
 | Output | The commands a run issues become the row's own steps, kept inside the row. Each run replaces the row's previous steps and nothing else, so edits the row makes to existing bodies (a cut, a lengthened board) are replayed in place, as a native cut's are. |
 | Names | Each of the row's steps gets an ordinary numeric feature id from the design, stored with the plain version. A later run gives its first step the id the previous run's first step had, its second step the second id, and so on; only steps beyond the previous count get new ids, and ids of steps a run no longer issues are retired, never reused. So a run that issues the same kinds of command in the same order gives its faces and edges the same names, and a chamfer or pattern after the row that points at them keeps working when the parameters change, under the existing naming rules. |
 | What a run may do | Read the model and run model commands. Nothing else: no dialogs, forms, files, plugin storage writes or notices, and no `selection.get`: the selection is not an input a rebuild can repeat. A run is a pure function of its inputs, so rebuilding twice gives the same result. |
-| Limits | The same fuel, memory and host-call limits as an ordinary call. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
+| Limits | The same fuel, memory and host-call limits as an ordinary call: what the approved manifest asks for in `runtime.limits` (`host_calls`, 256 when it names none), within the ceilings the user set in Preferences > Plugins. Each run of a row has the whole budget, also when several rows rebuild together. A run that traps, runs out, or issues a command that fails leaves the row failed with the plugin's message and none of its steps applied. Later rows rebuild as they do after any failed feature. Nothing crashes, and the design still saves and opens. |
 
 ### Listing a plugin's rows
 
@@ -371,8 +372,9 @@ Every plugin row always carries both versions, saved together every time a run s
 
 - **The smart version**: the parameters, as the form left them. Someone with the plugin sees and
   edits the row as a thread with a size and a pitch.
-- **The plain version**: the exact model commands the last successful run issued, with their
-  worked-out values and their feature ids. These are ordinary SolidCraft steps, which section 4
+- **The plain version**: the exact model commands the last successful run issued, in order,
+  with their worked-out values and their feature ids. Queries (`model.faces`,
+  `inspect.classify_points`) change nothing and are not stored. These are ordinary SolidCraft steps, which section 4
   already asks a plugin's output to be.
 
 A run that fails never touches the plain version: none of its commands are kept, not even the
@@ -388,6 +390,21 @@ version untouched for the next person who has it.
 
 It is the same idea as live text and outlined text in design tools: the editable form travels with
 its plain result, and someone without the font still sees the right shapes.
+
+**What a stored step made.** Each step lists the ids it made, each with its kind. This phase writes
+one kind, `feature`, and refuses a run that inserts a component, naming the command. Components
+from a parts library (elbows and valves in a pipe run) can then come later as another kind, with
+rows saved before that unchanged. A build that finds a kind it doesn't know shows the row as saved,
+read-only, and keeps the stored step when it saves.
+
+**Sketches inside a row.** The row's own sketches are hidden unless the run shows them, so helper
+sketches never fill the view. During a run, `browser.visibility` may name only what the row itself
+made. That choice is stored with the plain version; for anything else the call is refused.
+
+**Size.** The plain version is saved in the design file, which is compressed, and has no limit of its
+own per command. One row's plain version may take up to 16 MiB before compression, enough for many
+sketches inserted as DXF text. A run that goes over fails with the size and the limit. Nothing is
+ever cut short.
 
 ### Which version you get
 
@@ -418,8 +435,8 @@ Undo brings the rows back.
 
 `recorded_mesh`, `suppress_with_warning` and `error_on_rebuild` (the plain version is the only
 fallback); rows that insert components or
-library parts (the routing case); re-running when the plugin's own design data changes rather
-than the timeline (the PCB case); more host calls per run than an ordinary call; installing the version a
+library parts (the routing case; the stored steps keep room for them, above); re-running when the plugin's own design data changes rather
+than the timeline (the PCB case); more host calls per run than an ordinary call may ask for in its manifest; installing the version a
 row was made with; skipping a run whose inputs have not changed; turning features a plugin made before rows existed (for example a timeline folder with the parameters kept in plugin storage) into a row, so until then a plugin keeps its own update entry for those designs; and the web build. Each
 is a later step on the same row.
 
@@ -454,6 +471,15 @@ helical groove into a picked cylindrical face from a size and a pitch.
 11. **Hostile parameters.** The row's stored parameters edited to nonsense in the file never panic
    on open or rebuild.
 12. **Listing rows.** `features.list` from the plugin's panel returns its own rows with their parameters and states, including a failed one with its message, and none of another plugin's rows; called during a run it is refused.
+13. **Editing works on the model before the row.** With the groove cut through the picked point, Edit
+   opens with the pick valid, Preview shows one groove and not two, and Cancel leaves the model as it was.
+14. **What the plain version holds.** A run with queries, a helper sketch and an extrude stores the two
+   edits and no query. The sketch is hidden with and without the plugin. Hiding a body from before the
+   row is refused.
+15. **Room and limits.** A stored step with an unknown kind of id opens as saved and is still in the
+   file after a save. A run that inserts a component is refused, and so is one over 16 MiB, each with a
+   message. A manifest that asks for 400 host calls gets them on a rebuild when the user's ceiling
+   allows it.
 
 The public plugins that offered to test this in #20885 (the joinery and woodwork plugins, whose
 output is already native features) are the first real test beds once the host side exists.
