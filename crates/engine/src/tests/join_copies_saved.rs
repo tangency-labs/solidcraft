@@ -445,3 +445,179 @@ fn a_wheel_whose_names_could_not_be_told_keeps_them_when_only_the_count_changes(
         }
     }
 }
+
+/// The document of a fixture alone, as a `.json` design in `dir`, and that fixture's path.
+fn without_its_model(dir: &std::path::Path, fixture: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut text = String::new();
+    std::io::Read::read_to_string(&mut zip.by_name("document.json").unwrap(), &mut text).unwrap();
+    let plain = dir.join("wheel.json");
+    std::fs::write(&plain, text).unwrap();
+    (plain, path)
+}
+
+/// Whether the join and the pattern of a wheel both store which piece keeps the name.
+fn names_stored(s: &Session) -> bool {
+    let mut splits = s.doc.features.iter().filter(|f| ["J", "Pat"].contains(&f.name.as_str()));
+    splits.all(|f| f.name_kept_by.as_ref().is_some_and(|kept| kept.len() == 1))
+}
+
+/// #37253: a design with no saved bodies, opened a second time, takes the model this build kept at the
+/// first. The step to check is said again and the names are stored, in a window's steps and by
+/// `doc.open`, so once saved they stay when the count changes.
+#[test]
+fn a_wheel_opened_again_from_the_model_kept_here_stores_its_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut first = Session::default();
+    run(&mut first, "doc.open", json!({"path": plain}));
+    assert!(names_stored(&first));
+    crate::wait_for_kept_designs();
+    for stepped in [true, false] {
+        let mut s = Session::default();
+        let reply = if stepped {
+            let steps = crate::OpenSteps::start(&json!({"path": plain}), Default::default()).unwrap().expect("a design");
+            assert!(steps.done(), "the kept model is taken");
+            steps.finish(&mut s).unwrap()
+        } else {
+            run(&mut s, "doc.open", json!({"path": plain}))
+        };
+        assert!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), "stepped {stepped}: {reply}");
+        assert!(names_stored(&s) && !s.is_dirty() && s.undo.is_empty(), "stepped {stepped}");
+        let again = dir.path().join(format!("again-{stepped}.json"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        let reply = run(&mut reopened, "doc.open", json!({"path": again}));
+        assert!(reply.get("warnings").is_none(), "{reply}");
+        let before = hub_and_rim(&reopened).map(|(name, _)| name);
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            assert_eq!(hub_and_rim(&reopened).map(|(name, _)| name), before, "stepped {stepped}, {count} spokes");
+        }
+    }
+}
+
+/// #37253: a design rebuilt beside the window that has no saved body to keep. The file's model
+/// that only says the names (as one saved while its checks ran does) gives them, with nothing to say. With none, the step to check is said. The names are stored each time, and by a save when
+/// the rebuild was dropped.
+#[test]
+fn a_rebuild_with_no_body_to_keep_stores_the_names_of_the_pieces() {
+    use crate::cmd::open_saved_model::Recheck;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let bytes = std::fs::read(&path).unwrap();
+    let stale = || solidcraft_io::read_design_with_stale_model(&bytes).unwrap().1;
+    let mut unchecked = stale();
+    unchecked.records["unchecked"] = json!(true);
+    for (names, sure) in [(Some(stale()), true), (Some(unchecked), true), (None, false)] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        s.recheck = Recheck::start_named(s.doc.clone(), names.map(std::sync::Arc::new), s.model.state(), s.validation());
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("check that Mv, made on one of them"), !sure, "{said}");
+        let records: Vec<_> = s.doc.features.iter().map(|f| (&f.name, &f.name_kept_by)).collect();
+        assert!(names_stored(&s) && !s.doc.pieces_named_before, "sure {sure}, before {}: {records:?}", s.doc.pieces_named_before);
+        if sure {
+            let [(hub, low), (rim, up)] = hub_and_rim(&s);
+            assert!(said.is_empty() && !s.is_dirty(), "{said}");
+            assert!(hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6, "hub {hub} at {low}, rim {rim} at {up}");
+        }
+    }
+    let mut dropped = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut dropped, "doc.open", json!({"path": path}));
+    dropped.drop_recheck();
+    run(&mut dropped, "file.save_as", json!({"path": dir.path().join("dropped.sc")}));
+    assert!(names_stored(&dropped) && !dropped.doc.pieces_named_before);
+}
+
+/// #37253: a design the first build that stores the names saved without them is looked at again, and
+/// one it saved with them is left alone, with nothing said.
+#[test]
+fn a_wheel_saved_without_its_names_by_the_first_build_that_stores_them_gets_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (plain, _) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": plain}));
+    let saved = dir.path().join("saved.json");
+    run(&mut s, "file.save_as", json!({"path": saved}));
+    let mut design: serde_json::Value = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let marks = design["format_pending"].as_array_mut().expect("changes no release has a number for");
+    marks.retain(|mark| mark != "join-piece-names-settled");
+    // With both records, with the pattern's alone (the join's came out of the later one), with none.
+    for (without, stored) in [(None, true), (Some("J"), true), (Some("Pat"), false)] {
+        for f in design["features"].as_array_mut().unwrap() {
+            if without.is_some_and(|name| f["name"] == name) {
+                f.as_object_mut().unwrap().remove("name_kept_by");
+            }
+        }
+        let first = dir.path().join(format!("first-{}.json", without.unwrap_or("both")));
+        std::fs::write(&first, design.to_string()).unwrap();
+        let mut opened = Session::default();
+        let reply = run(&mut opened, "doc.open", json!({"path": first}));
+        assert_eq!(reply["warnings"].to_string().contains("check that Mv, made on one of them"), !stored, "{reply}");
+        assert!(names_stored(&opened) && !opened.is_dirty());
+    }
+}
+
+/// #37253: a design saved while its checks still ran (right after a STEP file was inserted, say) keeps
+/// the names it was saved with as any other does, in a window's `doc.open` and in its steps: nothing is
+/// said or unsaved, and once saved the Move stays on the rim when the count changes.
+#[test]
+fn a_wheel_saved_while_its_checks_ran_keeps_the_name_and_the_move_on_the_rim() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let (_, path) = without_its_model(dir.path(), "spoked-wheel-9-0.69.0.sc");
+    let mut from = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+    let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let mut marked = false;
+    for i in 0..from.len() {
+        let mut entry = from.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut manifest: serde_json::Value = serde_json::from_slice(&data).unwrap();
+            manifest["model"]["unchecked"] = json!(true);
+            data = serde_json::to_vec(&manifest).unwrap();
+            marked = true;
+        }
+        to.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        to.write_all(&data).unwrap();
+    }
+    assert!(marked);
+    let bytes = to.finish().unwrap().into_inner();
+    let (_, stale) = solidcraft_io::read_design_with_stale_model(&bytes).unwrap();
+    assert!(stale.is_unchecked());
+    let path = dir.path().join("early.sc");
+    std::fs::write(&path, bytes).unwrap();
+    let on_the_rim = |s: &Session, when: &str| {
+        let [(hub, low), (rim, up)] = hub_and_rim(s);
+        assert!(
+            hub == "Wheel (1)" && low.abs() < 1e-6 && rim == "Wheel" && (up - 10.0).abs() < 1e-6,
+            "{when}: hub {hub} at {low}, rim {rim} at {up}"
+        );
+    };
+    for stepped in [false, true] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        if stepped {
+            let mut steps = crate::OpenSteps::start(&json!({"path": path}), Default::default()).unwrap().expect("a design");
+            while steps.step() {}
+            steps.finish(&mut s).unwrap();
+        } else {
+            run(&mut s, "doc.open", json!({"path": path}));
+        }
+        assert!(s.rechecking(), "stepped {stepped}: rebuilt beside the window");
+        let said = s.settle_recheck(true);
+        assert!(said.is_empty() && !s.is_dirty() && s.undo.is_empty(), "stepped {stepped}: {said:?}");
+        on_the_rim(&s, "opened");
+        let again = dir.path().join(format!("again-{stepped}.json"));
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut reopened = Session::default();
+        run(&mut reopened, "doc.open", json!({"path": again}));
+        for count in [10, 8] {
+            run(&mut reopened, "timeline.edit", json!({"feature": "Pat", "set": {"pattern.count": count}}));
+            on_the_rim(&reopened, &format!("stepped {stepped}, {count} spokes"));
+        }
+    }
+}

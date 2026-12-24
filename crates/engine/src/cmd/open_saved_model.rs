@@ -1236,6 +1236,9 @@ pub struct Recheck {
     on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// The other build's model the design opened with, which this rebuild is compared with.
     saved: Option<Arc<SavedModel>>,
+    /// The model that says how the design's pieces were named ([`super::piece_names`]): `saved`, or
+    /// one that no body is kept from, as a model saved while its checks ran is.
+    names: Option<Arc<SavedModel>>,
     /// Set when the design was edited before the rebuild of it as it opened had ended.
     early: Option<Arc<Early>>,
     /// Bodies the rebuild of the design as it opened found different from what it showed, and how,
@@ -1352,7 +1355,24 @@ impl Recheck {
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
     ) -> Option<Arc<Recheck>> {
-        Recheck::start_after(doc, saved.map(Arc::new), None, shown, validation)
+        let saved = saved.map(Arc::new);
+        Recheck::start_after(doc, saved.clone(), saved, None, shown, validation)
+    }
+
+    /// [`Recheck::start`] with no model to keep a body from: `names` only says how the design's
+    /// pieces were named.
+    pub(crate) fn start_named(
+        doc: Arc<Document>,
+        names: Option<Arc<SavedModel>>,
+        shown: Arc<ModelState>,
+        validation: solidcraft_kernel::Validation,
+    ) -> Option<Arc<Recheck>> {
+        Recheck::start_after(doc, None, names, None, shown, validation)
+    }
+
+    /// The model that says how the design's pieces were named, for a rebuild started in this one's place.
+    pub(crate) fn names(&self) -> Option<Arc<SavedModel>> {
+        self.names.clone()
     }
 
     /// [`Recheck::start`], for a design edited (`early`) before its first rebuild ended: with no
@@ -1360,6 +1380,7 @@ impl Recheck {
     fn start_after(
         doc: Arc<Document>,
         saved: Option<Arc<SavedModel>>,
+        names: Option<Arc<SavedModel>>,
         early: Option<Arc<Early>>,
         shown: Arc<ModelState>,
         validation: solidcraft_kernel::Validation,
@@ -1369,6 +1390,7 @@ impl Recheck {
         let on_end: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> = Default::default();
         let display: Arc<RebuiltDisplay> = Arc::default();
         let (watched, design, ended, slot, against) = (progress.clone(), doc.clone(), on_end.clone(), done.clone(), saved.clone());
+        let named = names.clone();
         let edited = early.clone();
         let drawn = display.clone();
         let rebuild = move || {
@@ -1386,10 +1408,7 @@ impl Recheck {
                 solidcraft_doc::progress::watch(watched.clone(), || Session::opened_validating((*design).clone(), kept.as_ref(), validation));
             let mut opened = opened;
             // The pieces a join split a body into, named as the saved design has them.
-            let to_check = match &against {
-                Some(saved) => solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, Some(saved))),
-                None => Vec::new(),
-            };
+            let to_check = solidcraft_doc::progress::watch(watched.clone(), || super::piece_names::settle(&mut opened, named.as_deref()));
             let realigned = (*opened.doc != *design).then(|| opened.doc.clone());
             let design = opened.doc;
             let model = opened.model;
@@ -1449,7 +1468,7 @@ impl Recheck {
             }
         };
         let waiting: Box<dyn FnOnce() + Send> = Box::new(spawn);
-        Some(Arc::new(Recheck { doc, saved, early, progress, done, display, on_end, told: Vec::new(), waiting: Mutex::new(Some(waiting)) }))
+        Some(Arc::new(Recheck { doc, saved, names, early, progress, done, display, on_end, told: Vec::new(), waiting: Mutex::new(Some(waiting)) }))
     }
 
     /// This rebuild, not started yet, with what one before it found (see [`Recheck::told`]).
@@ -1583,6 +1602,22 @@ impl Session {
         }
     }
 
+    /// The names of the pieces joins split bodies into are settled ([`super::piece_names`]), in the undo
+    /// and redo steps too, so what to check is said once.
+    fn pieces_named(&mut self) {
+        for step in self.undo.iter_mut().chain(&mut self.redo).filter(|step| step.doc.pieces_named_before) {
+            Arc::make_mut(&mut step.doc).pieces_named_before = false;
+        }
+        if !self.doc.pieces_named_before {
+            return;
+        }
+        let saved = Arc::ptr_eq(&self.saved, &self.doc);
+        self.doc_mut().pieces_named_before = false;
+        if saved {
+            self.saved = self.doc.clone();
+        }
+    }
+
     /// Take the names of the pieces joins split bodies into, stored in `from`, this design as the
     /// rebuild beside the window has it ([`super::piece_names`]), into the design and its undo and
     /// redo steps, so no step brings the other names back.
@@ -1628,6 +1663,8 @@ impl Session {
             Some(None) => return Vec::new(),
             Some(Some(rebuilt)) => rebuilt,
         };
+        // The rebuild settled the names of the pieces, so one started after it doesn't again.
+        self.pieces_named();
         // Any change to the design meanwhile (a feature, a parameter, the timeline marker, a link)
         // can change what it builds, and the design the bodies were kept in is the one rebuilt.
         if !Arc::ptr_eq(&recheck.doc, &self.doc) && edited(&recheck.doc, &self.doc) {
@@ -1643,7 +1680,7 @@ impl Session {
                 Some(Arc::new(Early { saved, opened: recheck.doc.clone(), rebuilt: state, bodies, refused }))
             });
             if early.is_some() {
-                self.recheck = Recheck::start_after(self.doc.clone(), None, early, self.model.state(), self.validation());
+                self.recheck = Recheck::start_after(self.doc.clone(), None, None, early, self.model.state(), self.validation());
                 let later = if wait { self.settle_recheck(true) } else { Vec::new() };
                 return to_check.into_iter().chain(later).collect();
             }
