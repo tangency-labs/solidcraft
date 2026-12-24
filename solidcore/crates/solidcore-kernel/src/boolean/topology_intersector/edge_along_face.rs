@@ -90,7 +90,8 @@
 //! dip: the cut gave the whole plate back, a valid body. A fitted edge crosses the face again and
 //! again. One interval alone can be either. So where only one leaves E and returns to it, an
 //! operation that can be done again draws it as it is, and falls back to this rule where the
-//! result does not stand ([`crate::kernel::RunsBeside`]). Any other operation follows the rule.
+//! result does not stand or is wrong at the dip ([`crate::kernel::AddedCrossings::further`]). Any
+//! other operation follows the rule.
 //!
 //! What is ARGUED, not proven: that the intervals classified as on E cover E's stretches
 //! once each (they are the curves of G with E's two faces, which meet E where E crosses G;
@@ -144,7 +145,7 @@ use crate::error::Result;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{Dip, Kernel};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -369,7 +370,12 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
             continue;
         }
         // (#37415) one dip of an edge drawn that way is no weaving (module docs, "One dip")
-        if returning == 1 && k.contact_readings().beside().draw() {
+        let readings = k.contact_readings();
+        if returning == 1 && readings.adds_further() {
+            readings.crossings().note_further();
+            if let Some(dip) = deepest(k, &*brep, e, &runs, gap / body_tol)? {
+                readings.crossings().note_dips(&[dip]);
+            }
             continue;
         }
 
@@ -390,6 +396,35 @@ pub(super) fn merge_runs_beside_edges<O: ClassObject + Ord>(
         }
     }
     Ok(merged)
+}
+
+/// The point of the edge `e` at the middle of the longest of `runs`, the curves beside it, which
+/// lie up to `tolerances` tolerances from it (module docs, "One dip"): where the edge, drawn as a
+/// dip, lies through the other operand's face.
+///
+/// # Errors
+///
+/// Those of the edge's evaluation.
+fn deepest<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    e: O,
+    runs: &[Run],
+    tolerances: f64,
+) -> Result<Option<Dip>> {
+    let length = |r: &Run| (r.3[1] - r.3[0]).abs();
+    let longest = runs.iter().max_by(|a, b| length(a).total_cmp(&length(b)));
+    let (Some(&(_, _, _, [a, b])), Some((eb, id))) = (longest, edge_of(g, e)) else {
+        return Ok(None);
+    };
+    let Some(curve) = edge::curve(eb, id)? else {
+        return Ok(None);
+    };
+    let p = curve.evaluate_point(k, 0.5 * (a + b))?;
+    Ok(Some(Dip {
+        at: [p.x, p.y, p.z],
+        tolerances,
+    }))
 }
 
 /// An edge's ends, with its B-rep and the edge.

@@ -1146,7 +1146,7 @@ impl Plane {
     ) -> Result<Vec<Solution<CurveHandle>>> {
         let readings = k.contact_readings();
         let nurb = match curve.kind() {
-            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
             _ => None,
         };
         let Some(nurb) = nurb else {
@@ -1227,7 +1227,7 @@ impl Plane {
             );
         }
         if !added.is_empty() {
-            readings.crossings().note();
+            readings.crossings().note_further();
             readings.crossings().note_dips(&dips);
         }
         Ok(added)

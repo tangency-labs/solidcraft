@@ -653,7 +653,7 @@ impl SurfOfExtrusion {
     ) -> Result<Vec<f64>> {
         let readings = k.contact_readings();
         let nurb = match gen.kind() {
-            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
             _ => None,
         };
         let Some(nurb) = nurb else {
@@ -673,7 +673,12 @@ impl SurfOfExtrusion {
             }
         }
         if cut {
-            readings.crossings().note();
+            readings.crossings().note_further();
+            // (every dip of the profile, for the body made to be held against)
+            let natural = gen.natural_interval();
+            let (_, dips) =
+                crossings_left_out(k, gen, nurb, &natural, at, tol, |_| false, |_| false)?;
+            readings.crossings().note_dips(&dips);
             *ranges = kept;
         }
         Ok(contacts)
@@ -702,7 +707,7 @@ impl SurfOfExtrusion {
     ) -> Result<Vec<f64>> {
         let readings = k.contact_readings();
         let nurb = match gen.kind() {
-            CurveKind::BSpline(b) if readings.adds_crossings() => b.gw_nurb(),
+            CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
             _ => None,
         };
         let Some(nurb) = nurb else {
@@ -739,7 +744,7 @@ impl SurfOfExtrusion {
             known,
         )?;
         if !left_out.is_empty() {
-            readings.crossings().note();
+            readings.crossings().note_further();
             readings.crossings().note_dips(&dips);
         }
         Ok(left_out.into_iter().map(|crossing| crossing.t).collect())

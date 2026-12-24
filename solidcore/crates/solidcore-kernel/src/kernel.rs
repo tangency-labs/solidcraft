@@ -177,45 +177,6 @@ pub struct ContactReadings {
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,
-    beside: RunsBeside,
-}
-
-/// The curves that leave a spline edge of one body and come back to it a few thousandths beside
-/// it, where a flat or another exact face of the other body cuts the edge's faces (not upstream,
-/// tangency-labs/solidcraft#37415). Where the edge was fitted to a tolerance they are the fit's
-/// error, and the edge is taken for all of them (`boolean::topology_intersector::edge_along_face`).
-/// Where it was drawn that way they bound a shallow dip that belongs in the result. Which it is
-/// cannot be told from the edge. So an operation that is done again when its result is refused
-/// draws them first where only one leaves the edge and returns. A clone notes into the same record.
-#[derive(Clone, Debug, Default)]
-pub struct RunsBeside {
-    drawn: bool,
-    given: Arc<AtomicBool>,
-}
-
-impl RunsBeside {
-    /// A single such curve is drawn where it runs.
-    #[must_use]
-    pub fn drawn() -> Self {
-        Self {
-            drawn: true,
-            ..Self::default()
-        }
-    }
-
-    /// Whether some such curve was drawn.
-    #[must_use]
-    pub fn any(&self) -> bool {
-        self.given.load(Ordering::Relaxed)
-    }
-
-    /// Whether a single such curve is drawn; notes that one was.
-    pub(crate) fn draw(&self) -> bool {
-        if self.drawn {
-            self.given.store(true, Ordering::Relaxed);
-        }
-        self.drawn
-    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -225,9 +186,26 @@ impl RunsBeside {
 /// notes into the same record.
 #[derive(Clone, Debug, Default)]
 pub struct AddedCrossings {
-    left_out: bool,
+    which: WhichCrossings,
     added: Arc<AtomicBool>,
+    added_further: Arc<AtomicBool>,
     dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// Which crossings an operation's intersections add ([`AddedCrossings`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WhichCrossings {
+    /// None: as the solves left them.
+    LeftOut,
+    /// Those of an edge with a flat face.
+    #[default]
+    Edges,
+    /// Those, and the places where a flat face meets a side whose profile dips through it: the
+    /// lines of the side's section by the face, the ends of the profile's pieces on a face square
+    /// to the side, and a dip that runs so near the side's edge that it would be taken for the
+    /// edge (tangency-labs/solidcraft#37415). Only for an operation that is done again without
+    /// them where its result does not stand.
+    Further,
 }
 
 /// A place where a curve of one body that goes through a plane of the other, by a crossing that was
@@ -246,7 +224,17 @@ impl AddedCrossings {
     #[must_use]
     pub fn left_out() -> Self {
         Self {
-            left_out: true,
+            which: WhichCrossings::LeftOut,
+            ..Self::default()
+        }
+    }
+
+    /// The crossings of flat faces with whole sides are added too, for an operation that is done
+    /// again with the default ones where [`Self::any_further`] and its result does not stand.
+    #[must_use]
+    pub fn further() -> Self {
+        Self {
+            which: WhichCrossings::Further,
             ..Self::default()
         }
     }
@@ -255,7 +243,7 @@ impl AddedCrossings {
     #[must_use]
     pub fn watched(&self) -> Self {
         Self {
-            left_out: self.left_out,
+            which: self.which,
             ..Self::default()
         }
     }
@@ -263,6 +251,18 @@ impl AddedCrossings {
     /// Notes that some crossing was added.
     pub fn note(&self) {
         self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Notes that some crossing was added that only [`Self::further`] adds.
+    pub fn note_further(&self) {
+        self.note();
+        self.added_further.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added that only [`Self::further`] adds.
+    #[must_use]
+    pub fn any_further(&self) -> bool {
+        self.added_further.load(Ordering::Relaxed)
     }
 
     /// Whether some crossing was added.
@@ -320,23 +320,14 @@ impl ContactReadings {
         &self.crossings
     }
 
-    /// These readings, drawing a curve beside an edge as `beside` says and noting it there.
-    #[must_use]
-    pub fn with_beside(self, beside: &RunsBeside) -> Self {
-        Self {
-            beside: beside.clone(),
-            ..self
-        }
-    }
-
-    /// What these do with a curve that runs beside an edge.
-    pub(crate) const fn beside(&self) -> &RunsBeside {
-        &self.beside
-    }
-
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
     pub(crate) const fn adds_crossings(&self) -> bool {
-        !self.crossings.left_out
+        !matches!(self.crossings.which, WhichCrossings::LeftOut)
+    }
+
+    /// Whether the crossings of flat faces with whole sides are added ([`AddedCrossings::further`]).
+    pub(crate) const fn adds_further(&self) -> bool {
+        matches!(self.crossings.which, WhichCrossings::Further)
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
