@@ -1198,3 +1198,75 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
 }
+
+/// #36862: an operation refused after a crossing was added is done once more with none added, and
+/// its answer then is the answer, a refusal too. A result, a refusal without such a crossing
+/// and stopped work are final.
+#[test]
+fn an_operation_refused_with_an_added_crossing_is_done_again_without() {
+    let runs = |crossing: bool, answers: [Result<u8>; 2]| {
+        let mut answers = answers.into_iter();
+        let mut ran = 0;
+        let answer = settling_crossings(|| {
+            ran += 1;
+            if crossing && ran == 1 {
+                CONTACTS.with(|c| c.borrow().crossings().note());
+            }
+            answers.next().unwrap()
+        });
+        (answer, ran)
+    };
+    let refused = || Err(Error::Empty);
+    assert!(matches!(runs(true, [refused(), Ok(2)]), (Ok(2), 2)));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Argument)]),
+        (Err(Error::Argument), 2)
+    ));
+    assert!(matches!(
+        runs(true, [refused(), Err(Error::Cancelled)]),
+        (Err(Error::Cancelled), 2)
+    ));
+    assert!(matches!(runs(true, [Ok(1), Ok(2)]), (Ok(1), 1)));
+    assert!(matches!(
+        runs(true, [Err(Error::Cancelled), Ok(2)]),
+        (Err(Error::Cancelled), 1)
+    ));
+    assert!(matches!(
+        runs(false, [refused(), Ok(2)]),
+        (Err(Error::Empty), 1)
+    ));
+}
+
+/// #36862: an answer that stands but is wrong at a dip beside an added crossing is made again
+/// without, and refused where that one is wrong at a dip far from thin. A dip within 100 tolerances
+/// is held against neither.
+#[test]
+fn an_answer_wrong_at_a_dip_is_made_again_without_the_crossing() {
+    use solidcore::kernel::Dip;
+    let run = |tolerances: f64, wrong: &[u8]| {
+        let mut ran = 0_u8;
+        settling_contacts_held(
+            || {
+                ran += 1;
+                CONTACTS.with(|c| {
+                    let c = c.borrow();
+                    if ran == 1 {
+                        c.crossings().note();
+                        c.crossings().note_dips(&[Dip {
+                            at: [0.0; 3],
+                            tolerances,
+                        }]);
+                    }
+                });
+                ran
+            },
+            |_| true,
+            |r, dips| (!dips.is_empty() && wrong.contains(r)).then_some(100 + r),
+        )
+    };
+    assert_eq!(run(5000.0, &[]), 1);
+    assert_eq!(run(5000.0, &[1]), 2);
+    assert_eq!(run(5000.0, &[1, 2]), 102);
+    assert_eq!(run(500.0, &[1, 2]), 2);
+    assert_eq!(run(50.0, &[1, 2]), 1);
+}
