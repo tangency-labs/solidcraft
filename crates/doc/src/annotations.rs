@@ -139,17 +139,6 @@ impl ModelControls {
     }
 }
 
-/// Where the leader of an annotation on the model ends, in the design's frame.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct LeaderEnd {
-    pub at: Vec3,
-    /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
-    /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
-    pub normal: Option<Vec3>,
-    /// On a face that is found: its index in its body.
-    pub face: Option<usize>,
-}
-
 /// A feature control frame on the model: the drawing frame's content, hosted on a plane.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -176,6 +165,17 @@ impl ModelFrame {
             datums: self.datums.clone(),
         }
     }
+}
+
+/// Where the leader of an annotation on the model ends, in the design's frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LeaderEnd {
+    pub at: Vec3,
+    /// On a face: its unit normal there, out of the material (a surface body's: to the side the face
+    /// faces). None on an edge, on a face not found, and where a face has none, as at a cone's tip.
+    pub normal: Option<Vec3>,
+    /// On a face that is found: its index in its body.
+    pub face: Option<usize>,
 }
 
 /// A datum feature on the model: the drawing datum's content, hosted on a plane.
