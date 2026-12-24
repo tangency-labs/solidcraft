@@ -144,7 +144,7 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     rows.heading("graphics", "navbar.graphics")?;
     let current = state.preset;
     let mut preset = Rows::new(rows.id.child("preset")?);
-    for id in ["performance", "quality"] {
+    for id in ["default", "performance", "quality"] {
         preset.row(id, choice(&format!("ui.graphics_{id}"), "", command("view.graphics_preset", json!({"preset":id})), current == id))?;
     }
     if current == "custom" {

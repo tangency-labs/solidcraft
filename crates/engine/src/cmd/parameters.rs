@@ -278,8 +278,11 @@ fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::Para
 fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
     let mut users = pending_move_users(s, name);
     users.extend(pending_joint_base_users(s, name));
-    if !users.is_empty() {
-        let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    let mut list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
+    if s.forms_prototype.as_ref().is_some_and(|form| form.driven_uses(name)) {
+        list.push("the open Edit Face".into());
+    }
+    if !list.is_empty() {
         return Err(bad(cmd, format!("`{name}` is used by {}", list.join(", "))));
     }
     Ok(())
@@ -313,6 +316,9 @@ fn rename_pending<'a>(s: &mut Session, lookup: &dyn Fn(&str) -> Option<&'a str>)
                 *slot = updated.into();
             }
         }
+    }
+    if let Some(form) = s.forms_prototype.as_deref_mut() {
+        n += form.rename_driven(lookup)?;
     }
     Ok(n)
 }
@@ -350,6 +356,9 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         return Err(bad(cmd, "`expression` must be a number or text"));
     };
+    if let Some(e) = e.as_deref().filter(|_| !is_text(s, &name, str_(p, "unit"))) {
+        crate::cmd::features::typed(e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     // `name = expression` names the value being changed (#4071): the parameter (a dimension's
     // `d7`, a feature input's) is renamed, references following, and takes the expression. A
     // text parameter's text is only text.
@@ -640,6 +649,9 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
         if let Some((new, _)) = expr::definition(&e).filter(|_| !is_text(s, name.trim(), None)) {
             return Err(bad(cmd, format!("`changes.{name}`: `{new} = …` would rename `{name}`; change it on its own to rename it")));
         }
+        if !is_text(s, name.trim(), None) {
+            crate::cmd::features::typed(&e).map_err(|why| bad(cmd, format!("`changes.{name}`: {why}")))?;
+        }
         list.push((name.trim().to_string(), e));
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
@@ -727,7 +739,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn group_input<T: serde::de::DeserializeOwned>(cmd: &str, p: &Value) -> Result<T> {
-    serde_json::from_value(p.clone()).map_err(|why| bad(cmd, why.to_string()))
+    crate::schema::read(cmd, p)
 }
 
 fn create_group(s: &mut Session, p: &Value) -> Result<Value> {
@@ -777,6 +789,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.add";
     let name = param_name(cmd, p)?.to_string();
     let e = expr_arg(p, "expression").or_else(|| expr_arg(p, "value")).ok_or_else(|| bad(cmd, "`expression` must be a number or text"))?;
+    if !str_(p, "unit").is_some_and(solidcraft_doc::text_params::is_text_unit) {
+        crate::cmd::features::typed(&e).map_err(|why| bad(cmd, why.to_string()))?;
+    }
     let solved = s.solved_sketches();
     s.doc_mut().add_user_param(&name, &e, str_(p, "unit"), str_(p, "comment"))?;
     s.settle_value_edit(&solved)?;
@@ -1072,7 +1087,7 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let defaults = expr::Defaults::for_unit(unit.unwrap_or(""), doc_len);
     let refs = expr::references(&e);
     let lookup = |n: &str| vals.get(n).copied().ok_or_else(|| solidcraft_doc::DocError::Expr(format!("unknown parameter `{n}`")));
-    let r = expr::eval_with_defaults(&e, &lookup, defaults).and_then(|v| match kind {
+    let r = crate::cmd::features::typed(&e).and_then(|()| expr::eval_with_defaults(&e, &lookup, defaults)).and_then(|v| match kind {
         Some(k) => v.to_kind_in(k, defaults).map(|x| (x, k)),
         None => v.kind().map(|k| (v.v, k)).ok_or_else(|| solidcraft_doc::DocError::Expr(format!("the result is {}", v.describe()))),
     });

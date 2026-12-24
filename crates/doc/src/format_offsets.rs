@@ -440,8 +440,12 @@ mod tests {
         ] {
             assert!(validate_raw(&design(bad.clone())).is_err(), "accepted {bad}");
         }
-        let read: ProfileSel = serde_json::from_value(json!({"type":"drawn_material"})).unwrap();
-        assert_eq!(read, ProfileSel::DrawnMaterial);
-        assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type":"drawn_material"}));
+        for (tag, sel) in [("drawn_material", ProfileSel::DrawnMaterial), ("drawn_material_filled", ProfileSel::DrawnMaterialFilled)] {
+            let read: ProfileSel = serde_json::from_value(json!({"type": tag})).unwrap();
+            assert_eq!(read, sel);
+            assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type": tag}));
+            assert!(validate_raw(&design(json!({"type": tag}))).is_ok());
+            assert!(validate_raw(&design(json!({"type": tag, "extra": true}))).is_err());
+        }
     }
 }

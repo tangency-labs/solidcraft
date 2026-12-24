@@ -724,22 +724,25 @@ fn chain_distance(poly: &[Vec3], p: Vec3) -> f64 {
     best
 }
 
-/// The side of the face's own parameter rectangle the picked chain (as a polyline) sits nearest.
+/// The side of the face's own parameter rectangle the picked chain (as a polyline) sits nearest
+/// and runs along (#34799).
 fn nearest_side(face: &Patch, poly: &[Vec3]) -> Result<Side> {
-    /// Samples of each side used to tell which one the chain runs along.
-    const SAMPLES: usize = 17;
-    let mut best: Option<(f64, Side)> = None;
-    for side in Side::ALL {
-        let mut total = 0.0;
-        for k in 0..SAMPLES {
-            total += chain_distance(poly, face.at(side, k as f64 / (SAMPLES - 1) as f64)?);
-        }
-        let mean = total / SAMPLES as f64;
-        if best.is_none_or(|(b, _)| mean < b) {
-            best = Some((mean, side));
-        }
+    use solidcore_ops::eval_surface::{MatchSide, MatchSideError};
+
+    match face.surface.match_side(face.ranges, poly) {
+        Ok(MatchSide::U0) => Ok(Side::U0),
+        Ok(MatchSide::U1) => Ok(Side::U1),
+        Ok(MatchSide::V0) => Ok(Side::V0),
+        Ok(MatchSide::V1) => Ok(Side::V1),
+        Err(MatchSideError::DegenerateTarget) => Err(KernelError::Invalid("the picked chain has no length".into())),
+        Err(MatchSideError::NoAlignedSide) => Err(KernelError::Invalid(
+            "no side of the face runs along the picked target edges: pick target edges aligned with the side to move".into(),
+        )),
+        Err(MatchSideError::Ambiguous) => Err(KernelError::Invalid(
+            "the picked target edges sit equally close to more than one side of the face: pick edges nearer the side to move".into(),
+        )),
+        Err(MatchSideError::Eval) => Err(KernelError::Failed("match: a side has no point there".into())),
     }
-    best.map(|(_, s)| s).ok_or_else(|| KernelError::Failed("match: the face has no sides".into()))
 }
 
 /// The face's own edges that run along a side of its parameter rectangle, chained head to tail.
