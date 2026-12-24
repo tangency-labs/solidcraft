@@ -1800,7 +1800,14 @@ fn shape_from(p: &mut WeldPanelState, s: &solidcraft_engine::doc::weld::WeldSett
         // a count stays a count; the lengths in the panel's unit (item 18)
         *field = if key == "n" { value.to_string() } else { format!("{}", (value / p.unit.1 * 1e6).round() / 1e6) };
     }
-    p.size_by_leg = s.size_by_leg;
+    // where only the leg or only the throat is saved, the weld is built by that one whatever the
+    // flag says (`fillet_size`): the other's box holds what the panel opens with, not a size of
+    // this weld (#37345)
+    p.size_by_leg = match (s.size.contains_key("z"), s.size.contains_key("a")) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => s.size_by_leg,
+    };
     // a leg of its own opens a fillet sized by its legs; a row width opens a surfacing layer as
     // separate rows
     p.unequal_legs = s.size.contains_key("z1") || s.size.contains_key("z2");
