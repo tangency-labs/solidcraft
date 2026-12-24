@@ -111,11 +111,7 @@ fn a_loose_cylinder_the_check_takes_at_its_files_accuracy_is_cut_in_half() {
         let mut s = Session::default();
         run(&mut s, "file.insert_step", json!({"path": path}));
         let whole = volume(&mut s);
-        run(
-            &mut s,
-            "solid.box",
-            json!({"corner": [0, -10, -1], "length": 15, "width": 20, "height": 12, "operation": "cut", "targets": ["box"]}),
-        );
+        run(&mut s, "solid.box", json!({"corner": [0, -10, -1], "length": 15, "width": 20, "height": 12, "operation": "cut", "targets": ["box"]}));
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
         let half = volume(&mut s);
         assert!(whole > least && whole < most + 1e-6, "{whole}");
