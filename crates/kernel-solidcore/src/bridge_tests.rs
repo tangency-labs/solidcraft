@@ -521,3 +521,134 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
+
+/// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
+/// long edges only is refused with the two picks named, the gap measured and the edge between
+/// them pointed out; picking that edge too chains all three.
+#[test]
+fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (40.0, 0.0), (40.0, 10.0), (20.019, 12.0), (20.0, 12.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let block = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 5.0).unwrap().remove(0);
+    let (left, right, tiny) = (Vec3::new(10.0, 11.0, 5.0), Vec3::new(30.0095, 11.0, 5.0), Vec3::new(20.0095, 12.0, 5.0));
+    let Err(e) = chain(&block, &[left, right]) else { panic!("two edges 0.019 mm apart were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edges 1 and 2 (numbered from 1 in the order picked) end 0.019 mm apart; the body's edge between them is not picked: pick it too to join them"
+    );
+    // The pick numbers follow the order picked, the first pick of an edge given twice included.
+    let Err(e) = chain(&block, &[right, right, left]) else { panic!("picks that do not run on were chained") };
+    assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
+    assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
+}
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}
+
+#[test]
+fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
+    // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let top = face_at(&cyl, Vec3::new(0.0, 0.0, 20.0));
+    let loop_chain = loop_of(&cyl, top);
+    let built = ChainLine::of(&cyl, &loop_chain).unwrap();
+    assert!(built.closed);
+    let prev = built.samples[built.samples.len() - 2];
+    let closing = built.samples[built.samples.len() - 1];
+    assert_eq!(closing.edge, prev.edge);
+    assert_eq!(closing.t, prev.t);
+
+    // 2. Two half-circle edges with distinct intervals [0, pi] and [pi, 2*pi] and a small
+    // closing gap (> 1e-12): evaluating at the seam must never interpolate t backwards from
+    // 2*pi toward 0 on the last edge.
+    let circle = solidcore_record::brep::Curve::Circle {
+        frame: solidcore_record::brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius: 1.0,
+    };
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let c0 = ExactCurve::read(&circle).unwrap();
+    let c1 = ExactCurve::read(&circle).unwrap();
+    let gap = 1e-5;
+    let p_start = Vec3::new(1.0, 0.0, 0.0);
+    let p_mid = Vec3::new(-1.0, 0.0, 0.0);
+    let p_end = Vec3::new(1.0, -gap, 0.0);
+    let line = ChainLine {
+        curves: vec![(c0, [0.0, pi]), (c1, [pi, tau])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: p_mid, s: pi, edge: 1, t: pi },
+            Sample { p: p_end, s: tau - gap, edge: 1, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 1, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let st = line.at(tau - 0.5 * gap).unwrap();
+    assert_eq!(st.edge, 1);
+    assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
+    let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
+    assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+
+    // 3. Single closed circular edge with interval [0, 2*pi - gap] and a closing sample at
+    // p_start: nearest-point refinement on the closing window must measure against both the
+    // end parameter and the start seam endpoint.
+    let single_curve = ExactCurve::read(&circle).unwrap();
+    let single_end = single_curve.point(tau - gap).unwrap();
+    let single = ChainLine {
+        curves: vec![(single_curve, [0.0, tau - gap])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: single_end, s: tau - gap, edge: 0, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 0, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let seam_gap = p_start.dist(single_end);
+    let q_start = p_start + (single_end - p_start) * 0.25;
+    let (_, d_start) = single.nearest_with_distance(q_start);
+    assert!(d_start.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_start:?}");
+    let q_end = p_start + (single_end - p_start) * 0.75;
+    let (_, d_end) = single.nearest_with_distance(q_end);
+    assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
+}
+
+#[test]
+fn support_station_does_not_permanently_shrink_walk_step() {
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let f = face_at(&cyl, Vec3::new(10.0, 0.0, 10.0));
+    let mut support = Support::of(cyl.record(), f, 100.0).unwrap();
+    let orig_range = support.range;
+    let mut walk = Walk::new(100.0);
+    let initial_step = walk.step;
+    assert!((initial_step - 0.1).abs() < 1e-12, "{initial_step}");
+
+    // Narrow v-range forces pick(h) to shrink `h` several times for this station.
+    support.range[1] = (0.0, 0.01);
+    let down = |_n: Vec3| Ok(Vec3::new(0.0, 0.0, -1.0));
+    let (near_corner, _) = support.station(Vec3::new(10.0, 0.0, 0.005), &down, &mut walk, true).unwrap();
+    assert!(near_corner.bend.is_finite() && near_corner.bend_change.is_finite());
+    assert_eq!(walk.step, initial_step, "walk.step must remain local per station");
+
+    // Subsequent interior station still uses the initial step and reads exact cylinder curvature.
+    support.range = orig_range;
+    let around = |_n: Vec3| Ok(Vec3::new(0.0, 1.0, 0.0));
+    let (interior, _) = support.station(Vec3::new(10.0, 0.0, 10.0), &around, &mut walk, true).unwrap();
+    assert!((interior.bend - Vec3::new(-0.1, 0.0, 0.0)).len() < 1e-5, "{:?}", interior.bend);
+    assert!(interior.bend_change.is_finite() && (interior.bend_change - Vec3::new(0.0, -0.01, 0.0)).len() < 1e-4, "{:?}", interior.bend_change);
+    assert_eq!(walk.step, initial_step);
+}
