@@ -614,7 +614,8 @@ impl<'a> SweepStore<'a> {
     /// `SmMerge::PiecewiseMerge(pOptSkipPairs, bUseExistingTopology,
     /// bCreateNewBrepsForFaces, rpResult)` with the surface pairs whose SSI is skipped
     /// (`SmTArrayRelation` of surfaces, as the driver's surface identities; `None` is
-    /// a `NULL` relation, as [`SweepAccess::piecewise_merge`] passes).
+    /// a `NULL` relation, as [`SweepAccess::piecewise_merge`] passes), the surfaces `first`
+    /// merged before the others.
     ///
     /// # Errors
     /// Those of [`crate::boolean::merge::p3::piecewise_merge`]; `SM_ERR_NULL_POINTER`
@@ -623,14 +624,16 @@ impl<'a> SweepStore<'a> {
         &mut self,
         id: SweepMergeId,
         skip_pairs: Option<&Relation<ObjectRef, ObjectRef>>,
+        first: &[ObjectRef],
         use_existing_topology: bool,
         create_new_breps_for_faces: bool,
     ) -> Result<BrepId> {
         self.run_merge(id, |k, driver| {
-            crate::boolean::merge::p3::piecewise_merge(
+            crate::boolean::merge::p3::piecewise_merge_starting_with(
                 k,
                 driver,
                 skip_pairs,
+                first,
                 use_existing_topology,
                 create_new_breps_for_faces,
             )?
@@ -1206,7 +1209,13 @@ impl SweepAccess for SweepStore<'_> {
         use_existing_topology: bool,
         create_new_breps_for_faces: bool,
     ) -> Result<BrepId> {
-        self.piecewise_merge_skipping(id, None, use_existing_topology, create_new_breps_for_faces)
+        self.piecewise_merge_skipping(
+            id,
+            None,
+            &[],
+            use_existing_topology,
+            create_new_breps_for_faces,
+        )
     }
     fn union(&mut self, id: SweepMergeId) -> Result<BrepId> {
         self.run_merge(id, |k, driver| driver.union(k))
