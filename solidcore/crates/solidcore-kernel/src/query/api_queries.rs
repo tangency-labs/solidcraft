@@ -2060,6 +2060,23 @@ impl NearFace {
     }
 }
 
+/// The edge of face `face` its point at `uv` lies on, with the parameter there; `None` for a
+/// point inside the face or at a vertex.
+fn edge_at(k: &Kernel, brep: &mut Brep, face: FaceId, uv: Point2) -> Result<Option<(EdgeId, f64)>> {
+    let tol = crate::geom::tol::ZONE_TOL_3D;
+    let mut pc = PointClassification::<EntityRef>::new(tol);
+    let options = crate::query::face::p2::PointClassifyOptions {
+        src_zone_tol_3d: tol,
+        do_boundary_intersections: true,
+        ..crate::query::face::p2::PointClassifyOptions::default()
+    };
+    crate::query::face::p2::point_classify(k, brep, face, uv, &mut pc, options)?;
+    Ok(match (pc.point_class(), pc.object()) {
+        (PointClassType::Edge, Some(EntityRef::Edge(e))) => Some((e, pc.t_param())),
+        _ => None,
+    })
+}
+
 /// Whether `point`, whose nearest point of the B-rep is that of face `n` at `uv`, lies in the
 /// material (not upstream). No face lies between the two, so it is on the side of the face it
 /// stands off from. `None` where it does not stand along the face's normal there, as off an
@@ -2224,8 +2241,9 @@ pub fn nearest_face_distances(
         Ok(FaceAnswer::At(found.start.solution_value, foot))
     };
     let mut out: Vec<Option<NearestFace>> = Vec::new();
-    // The points nearest to an edge: their place in `out`, the edge and its parameter.
-    let mut off_edges: Vec<(usize, EdgeId, f64, Point3)> = Vec::new();
+    // The points no face tells the side of, nearest to an edge perhaps: their place in `out`,
+    // the face and where on it their nearest point is.
+    let mut open: Vec<(usize, FaceId, Foot, Point3)> = Vec::new();
     // The face nearest the last point, with the parameters there where they are known, and
     // whether that point lay on it.
     let (mut last, mut start, mut on) = (0, None, false);
@@ -2248,25 +2266,17 @@ pub fn nearest_face_distances(
         let mut unanswered = f64::INFINITY;
         // (nothing is nearer than 0: a point on the first face looks at no box)
         if least(best) > slack {
-            // The local solve stopped at the border of the face: the solve over the face names the
-            // edge there, at the same distance to rounding.
-            let border = matches!((best, near.get(last)), (Some((_, _, Foot::Face(uv))), Some(n)) if n.on_border(uv));
             let mut ask = |at: usize, gap: f64, best: &mut Nearest| -> Result<()> {
                 let known = Some(least(*best)).filter(|d| d.is_finite());
                 match solve(at, j, p, known)? {
                     FaceAnswer::At(d, foot) if d < least(*best) => *best = Some((d, at, foot)),
-                    FaceAnswer::At(d, foot)
-                        if border && at == last && d <= least(*best) + slack =>
-                    {
-                        *best = Some((least(*best), at, foot));
-                    }
                     FaceAnswer::At(..) | FaceAnswer::NotNearer => {}
                     FaceAnswer::Missing => unanswered = unanswered.min(gap),
                 }
                 Ok(())
             };
             let gap = to_box(last);
-            if border || gap < least(best) - slack {
+            if gap < least(best) - slack {
                 ask(last, gap, &mut best)?;
             }
             let mut rest: Vec<(f64, usize)> = (0..near.len())
@@ -2286,13 +2296,13 @@ pub fn nearest_face_distances(
         let mut material = None;
         // (a point on an edge has no parameters of its own: the face's last ones stay near)
         if let Some((d, at, foot)) = best {
-            let told = d > zone && slack <= zone;
-            match (foot, near.get(at)) {
-                (Foot::Face(uv), Some(n)) if told => {
+            if let (Some(n), true) = (near.get(at), d > zone && slack <= zone) {
+                if let Foot::Face(uv) = foot {
                     material = probe(material_beside(k, &objects, id, n, uv, p))?.flatten();
                 }
-                (Foot::Edge(e, t), _) if told => off_edges.push((out.len(), e, t, p)),
-                _ => {}
+                if material.is_none() {
+                    open.push((out.len(), n.face, foot, p));
+                }
             }
             start = match foot {
                 Foot::Face(uv) => Some(uv),
@@ -2306,8 +2316,16 @@ pub fn nearest_face_distances(
                 .map(|(distance, _, _)| NearestFace { distance, material }),
         );
     }
-    for (at, e, t, p) in off_edges {
+    for (at, face, foot, p) in open {
         k.check_cancelled(OP)?;
+        let edge = match foot {
+            Foot::Edge(e, t) => Some((e, t)),
+            Foot::Face(uv) => probe(edge_at(k, brep, face, uv))?.flatten(),
+            Foot::Vertex => None,
+        };
+        let Some((e, t)) = edge else {
+            continue;
+        };
         let side = probe(crate::query::edge_turn::material_off(k, brep, e, t, p))?.flatten();
         if let Some(Some(nearest)) = out.get_mut(at) {
             nearest.material = side;
