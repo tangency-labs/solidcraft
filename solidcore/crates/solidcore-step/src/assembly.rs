@@ -48,6 +48,7 @@ mod frames;
 mod reseam;
 pub(crate) mod seams;
 mod slivers;
+mod stacked;
 mod touching;
 mod tracked;
 mod walls;
@@ -1581,6 +1582,14 @@ impl<'t> Assembly<'t> {
             notes.push(format!(
                 "face #{origin}: its loops touch at ({x}, {y}, {z}) mm and are left as written{more}: they make no single loop through that point (three or more of their edges' ends meet there, or the loops touch at another point as well). A face whose loops share a vertex fails the body's check, so features on the body are refused until the loops are moved apart in the source model"
             ));
+        }
+        if matches!(kind, Kind::Surface | Kind::Model) {
+            let parted = self.part_stacked_faces(&pcs, &face_forms)?;
+            if parted > 0 {
+                notes.push(format!(
+                    "{parted} edges shared by faces that lie on each other copied, so that each such face has its own there and the faces are separate sheets along it"
+                ));
+            }
         }
         let flipped = turned.iter().filter(|t| **t).count();
         if flipped > 0 {

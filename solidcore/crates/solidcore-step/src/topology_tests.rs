@@ -4471,6 +4471,47 @@ fn a_void_of_no_volume_is_left_out() {
     }
 }
 
+/// A surface model of three rectangles on one edge, two of them in the plane z = 0 on the same side
+/// of it (10 by 10, and 10 by 10 or 10 by 5) and the third a wall standing on it. The two have no
+/// radial order, and where they are alike the surface was left out whole. The first and the wall
+/// share the edge, and the second has its own: 4 + 4 + 4 edge uses, two of them on one edge, are 11
+/// edges.
+#[test]
+fn faces_of_a_surface_that_lie_on_each_other_are_separate_along_their_edge() {
+    for depth in [10.0, 5.0] {
+        let mut w = W::default();
+        let (a, b): (V, V) = ([0.0; 3], [10.0, 0.0, 0.0]);
+        let (a, b) = ((w.vertex(a), a), (w.vertex(b), b));
+        let shared = w.line_edge(a, b, true, 1.0);
+        // each rectangle: the edge, run `forward`, then over the two far corners back
+        let rectangle = |w: &mut W, far: [V; 2], forward: bool, z: V| {
+            let far = far.map(|p| (w.vertex(p), p));
+            let (start, end) = if forward { (a, b) } else { (b, a) };
+            let edges = [w.line_edge(end, far[0], true, 1.0), w.line_edge(far[0], far[1], true, 1.0), w.line_edge(far[1], start, true, 1.0)];
+            let mut uses = vec![w.oe(shared, forward)];
+            uses.extend(edges.map(|e| w.oe(e, true)));
+            let bound = w.bound(&uses, true, true);
+            let plane = w.plane([0.0; 3], z, [1.0, 0.0, 0.0]);
+            w.face(&[bound], plane, true)
+        };
+        let up = [0.0, 0.0, 1.0];
+        let faces = [
+            rectangle(&mut w, [[10.0, 10.0, 0.0], [0.0, 10.0, 0.0]], true, up),
+            rectangle(&mut w, [[10.0, depth, 0.0], [0.0, depth, 0.0]], true, up),
+            rectangle(&mut w, [[0.0, 0.0, 6.0], [10.0, 0.0, 6.0]], false, [0.0, 1.0, 0.0]),
+        ];
+        let shell = w.add(format!("OPEN_SHELL('',({}))", list(&faces)));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('',(#{shell}))"));
+        let s = one_solid(&w.file(&[model]));
+        assert!(s.sheet, "{depth} deep");
+        assert_eq!(counts(&s.brep), [1, 1, 3, 11, 8], "{depth} deep");
+        let mut uses: Vec<usize> = s.brep.edges.iter().map(|e| e.uses.len()).collect();
+        uses.sort_unstable();
+        assert_eq!(uses, [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 2]);
+        assert!(s.notes.iter().any(|n| n.starts_with("1 edges shared by faces that lie on each other")), "{:?}", s.notes);
+    }
+}
+
 /// Sixty faces left out for one reason are one note, naming ten of them; a face with a reason of its
 /// own and the other notes keep their text and order.
 #[test]
