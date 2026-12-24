@@ -688,6 +688,28 @@ struct Standing {
     boss: bool,
     /// Its faces (a boss's outside, not its bore's), and the pieces the round's edges cut them in.
     faces: BTreeSet<FaceId>,
+    /// Those of a boss's faces that a hole which is not kept opens in ([`holed`]).
+    holed: BTreeSet<FaceId>,
+}
+
+/// Not the fork's: which of `faces`, a boss's, have an inner loop that is no smaller boss's foot
+/// (not every edge of it is concave): a hole opens there. A round over the whole boss would fill it.
+fn holed(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<BTreeSet<FaceId>> {
+    let mut found = BTreeSet::new();
+    for &f in faces {
+        for l in face::p2::loops(b, f, false, None)? {
+            if loopuse::is_outer_loop(b, l)? {
+                continue;
+            }
+            let edges: Vec<EdgeId> = loopuse::loop_edges(b, l)?.into_iter().flatten().collect();
+            for e in edges {
+                if !is_concave_edge(k, b, e)? {
+                    found.insert(f);
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Not the fork's: about how many points of the faces a round takes [`points_on`] reads, and the
@@ -1290,9 +1312,15 @@ impl FilletSession<'_> {
                 }
                 let walls = faces_across(self.objects.target, site.support, &site.rim)?;
                 let faces = feature_faces(self.objects.target, site.support, &walls)?;
+                let holed = if boss {
+                    holed(k, self.objects.target, &faces)?
+                } else {
+                    BTreeSet::new()
+                };
                 standing.push(Standing {
                     boss,
                     faces: faces.into_iter().collect(),
+                    holed,
                 });
             }
         }
@@ -1353,6 +1381,8 @@ impl FilletSession<'_> {
                     standing.push(Standing {
                         boss,
                         faces: walls.iter().copied().collect(),
+                        // (its holes go on up through the round)
+                        holed: BTreeSet::new(),
                     });
                     for (top, mouth) in mouths {
                         // (the bore's own wall cuts the round below its mouth)
@@ -1838,14 +1868,15 @@ impl FilletSession<'_> {
             return Err(not_built(KeepStop::RoundNotClosed));
         }
         // not the fork's: what the round takes of a tube, or of a boss beside it, must end up
-        // inside the round; a hole beside it that the round does not go on up must not go at all
+        // inside the round; a hole beside it that the round does not go on up must not go at all,
+        // in the floor or in a boss
         let mut taken: Vec<Point3> = Vec::new();
         for one in &standing {
             let faces: BTreeSet<FaceId> = one.faces.intersection(&gone).copied().collect();
             if faces.is_empty() {
                 continue;
             }
-            if !one.boss {
+            if !one.boss || !one.holed.is_disjoint(&gone) {
                 return Err(self.feature_lost());
             }
             taken.extend(points_on(k, self.objects.target, &faces)?);

@@ -32891,24 +32891,33 @@ fn a_round_never_drops_a_tube_that_touches_its_edge() {
 /// #37977: a boss with no hole, or a blind hole, beside a tube in the band of a round of 6, and of
 /// a round between two setbacks of 6, whose caller watches neither: kept or the round is refused,
 /// never made without it. A point 1 under the boss's top stays in the part, and one 1 over the
-/// hole's floor stays out of it.
+/// hole's floor stays out of it. The same for a hole of radius 0.45 from 0.25 up in a boss 0.7
+/// tall, all under the round, which is `6 - sqrt(36 - 3.2^2)`, 0.925, high over the boss's far
+/// side: a point 0.25 over its floor stays out.
 #[test]
 fn a_round_beside_a_tube_never_drops_a_closed_boss_or_a_blind_hole() {
     use solidcore_ops::BooleanOp::{Subtract, Union};
     use solidcore_ops::PointClass::{Inside, Outside};
     all_fixes();
-    for (from, height, op, probe, side) in [
-        (0.0, 12.0, Union, [3.0, 10.0, 11.0], Inside),
-        (-3.0, 5.0, Subtract, [3.0, 10.0, -2.0], Outside),
+    let boss = |x, r, height| (make_cylinder([x, 10.0, 0.0], r, height).unwrap(), Union);
+    let hole = |x, from, r| (make_cylinder([x, 10.0, from], r, 5.0).unwrap(), Subtract);
+    for (part, probe, side) in [
+        (0, [3.0, 10.0, 11.0], Inside),
+        (1, [3.0, 10.0, -2.0], Outside),
+        (2, [1.7, 10.0, 0.5], Outside),
     ] {
         for setbacks in [false, true] {
-            let b = solidcore_ops::boolean::boolean(
-                wall_and_tube(3.0, 12.0, false),
-                make_cylinder([3.0, 10.0, from], 1.0, height).unwrap(),
-                op,
-            )
-            .unwrap()
-            .unwrap();
+            let tools = match part {
+                0 => vec![boss(3.0, 1.0, 12.0)],
+                1 => vec![hole(3.0, -3.0, 1.0)],
+                _ => vec![boss(1.7, 1.1, 0.7), hole(1.7, 0.25, 0.45)],
+            };
+            let mut b = wall_and_tube(3.0, 12.0, false);
+            for (tool, op) in tools {
+                b = solidcore_ops::boolean::boolean(b, tool, op)
+                    .unwrap()
+                    .unwrap();
+            }
             let before = volume(&b);
             let foot = edge_at(&b, [0.0, 15.0, 0.0]);
             let made = if setbacks {
@@ -32916,7 +32925,7 @@ fn a_round_beside_a_tube_never_drops_a_closed_boss_or_a_blind_hole() {
             } else {
                 blend(&b, Blend::Round, &[foot], &[6.0], &[], Corners::Filled).is_ok()
             };
-            let what = format!("{op:?}, setbacks {setbacks}, made {made}");
+            let what = format!("part {part}, setbacks {setbacks}, made {made}");
             assert_eq!(b.classify_point(probe).unwrap(), side, "{what}");
             if !made {
                 assert_eq!(volume(&b).to_bits(), before.to_bits(), "{what}");
