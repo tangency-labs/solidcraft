@@ -16512,6 +16512,31 @@ fn a_closed_cavity_warning_ends_when_a_later_feature_opens_or_fills_the_cavity()
     assert_eq!((warning(&model, cube), warning(&model, ball)), (None, None), "the ball's cavity is filled");
 }
 
+/// #39695: a cavity whose every face a later, larger cut made anew is still closed, so its cut still
+/// says so: the larger cut leaves as many cavities as there were and says nothing itself.
+#[test]
+fn a_closed_cavity_warning_stays_when_a_larger_cut_takes_every_face_of_the_cavity() {
+    let boxed = |corner: Vec3, size: &str, operation| FeatureKind::Box {
+        corner: point_expr(corner),
+        length: size.into(),
+        width: size.into(),
+        height: size.into(),
+        operation,
+        centred: false,
+        turn: None,
+    };
+    let mut doc = Document::new("grown cavity");
+    doc.add_feature(boxed(Vec3::ZERO, "60", Operation::NewBody), Some("Block")).unwrap();
+    let small = doc.add_feature(boxed(Vec3::new(20.0, 20.0, 20.0), "20", Operation::Cut), Some("Small")).unwrap();
+    doc.add_feature(boxed(Vec3::new(15.0, 15.0, 15.0), "30", Operation::Cut), Some("Large")).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    assert_eq!(model.state().bodies[0].body.shell_count(), 2, "the grown cavity is closed");
+    let warning = model.result(small).unwrap().warning.clone();
+    assert!(warning.as_deref().is_some_and(|w| w.contains("leaves a closed cavity inside `")), "{warning:?}");
+}
+
 /// Only the note on the body asked for goes; what stands before and after it stays as it was.
 #[test]
 fn a_settled_cavity_note_leaves_the_other_warnings() {

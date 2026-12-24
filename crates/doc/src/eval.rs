@@ -16178,13 +16178,14 @@ fn void_face_names(b: &ModelBody) -> Vec<std::collections::BTreeSet<String>> {
     voids.into_iter().map(|faces| faces.into_iter().filter_map(name).collect()).collect()
 }
 
-/// Whether the voids `now` has and the same body in `was` had not are all gone from a model whose
-/// closed voids have the faces `closed`. Not when a void's faces cannot be told.
-fn voids_gone(was: &ModelState, now: &ModelBody, closed: &[std::collections::BTreeSet<String>]) -> bool {
-    let old = was.bodies.iter().find(|b| b.name == now.name).map(void_face_names).unwrap_or_default();
+/// The voids `now` has and the same body in `was` had not, as [`void_face_names`] gives them.
+fn voids_made(was: &ModelState, now: &ModelBody) -> Vec<std::collections::BTreeSet<String>> {
     let mut made = void_face_names(now);
-    made.retain(|void| old.iter().all(|o| o.is_disjoint(void)));
-    !made.is_empty() && made.iter().all(|void| !void.is_empty() && closed.iter().all(|c| !c.is_empty() && c.is_disjoint(void)))
+    if !made.is_empty() {
+        let old = was.bodies.iter().find(|b| b.name == now.name).map(void_face_names).unwrap_or_default();
+        made.retain(|void| old.iter().all(|o| o.is_disjoint(void)));
+    }
+    made
 }
 
 impl Model {
@@ -16206,36 +16207,66 @@ impl Model {
         }
         let last = self.evaluated_state();
         let none_closed = last.bodies.iter().all(|b| closed_voids(b).is_empty());
-        // Worked out only for a cut whose body was changed since.
-        let closed: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
-        let mut before = Some(self.empty.clone());
-        for r in &mut self.results {
-            let was = before.take();
-            before = (!r.unkept).then(|| r.state.clone());
+        // Each cut with the note, and the model before it where that is known.
+        let mut cuts: Vec<(usize, Option<&Arc<ModelState>>, &FeatureResult)> = Vec::new();
+        let mut before = Some(&self.empty);
+        for (i, r) in self.results.iter().enumerate() {
+            let was = before;
+            before = (!r.unkept).then_some(&r.state);
             // (a feature whose state the file left out has its note too: a model with no closed
             // void left has settled it, whichever void it was)
-            if !noted(r) || (r.unkept && !none_closed) {
-                continue;
+            if noted(r) && (none_closed || !r.unkept) {
+                cuts.push((i, was, r));
             }
-            let Some(whole) = r.warning.clone() else { continue };
-            let mut left = Some(whole.clone());
-            let state = if r.unkept { &last } else { &r.state };
-            for now in &state.bodies {
-                if !whole.contains(&cavity_note_start(&now.name)) {
-                    continue;
+        }
+        let on = |r: &FeatureResult, b: &ModelBody| r.warning.as_deref().is_some_and(|w| w.contains(&cavity_note_start(&b.name)));
+        // Both worked out only for a cut whose body was changed since.
+        let closed: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
+        let told: std::cell::OnceCell<Vec<std::collections::BTreeSet<String>>> = std::cell::OnceCell::new();
+        let told_by_cuts = || {
+            let mut voids = Vec::new();
+            for &(_, was, r) in &cuts {
+                let Some(was) = was else { continue };
+                for now in r.state.bodies.iter().filter(|b| on(r, b)) {
+                    voids.extend(voids_made(was, now));
                 }
-                let unchanged = || last.bodies.iter().any(|b| b.name == now.name && b.body.same_shape(&now.body));
-                let settled = none_closed
-                    || was.as_ref().is_some_and(|was| {
-                        !unchanged() && voids_gone(was, now, closed.get_or_init(|| last.bodies.iter().flat_map(void_face_names).collect()))
-                    });
-                if settled {
+            }
+            voids
+        };
+        let gone = |was: &ModelState, state: &ModelState, now: &ModelBody| {
+            if last.bodies.iter().any(|b| b.name == now.name && b.body.same_shape(&now.body)) {
+                return false;
+            }
+            let made = voids_made(was, now);
+            if made.is_empty() || made.iter().any(std::collections::BTreeSet::is_empty) {
+                return false;
+            }
+            let closed = closed.get_or_init(|| last.bodies.iter().flat_map(void_face_names).collect());
+            if closed.iter().any(|c| c.is_empty() || made.iter().any(|void| !c.is_disjoint(void))) {
+                return false;
+            }
+            // A closed void that was not there after this cut and that no other cut tells of may be
+            // this cavity with every face of it made anew (a larger cut round it, a feature that
+            // keeps no face names), so the cut goes on telling of it.
+            let there: Vec<_> = state.bodies.iter().flat_map(void_face_names).collect();
+            closed.iter().all(|c| there.iter().chain(told.get_or_init(told_by_cuts)).any(|known| !known.is_disjoint(c)))
+        };
+        let mut settled: Vec<(usize, Option<String>)> = Vec::new();
+        for &(i, was, r) in &cuts {
+            let state = if r.unkept { &last } else { &r.state };
+            let mut left = r.warning.clone();
+            for now in state.bodies.iter().filter(|b| on(r, b)) {
+                if none_closed || was.is_some_and(|was| gone(was, state, now)) {
                     left = left.and_then(|w| without_cavity_note(&w, &now.name));
                 }
             }
-            if left.as_ref() != Some(&whole) {
-                r.warning = left;
-                r.unsettled_warning = Some(whole);
+            if left != r.warning {
+                settled.push((i, left));
+            }
+        }
+        for (i, left) in settled {
+            if let Some(r) = self.results.get_mut(i) {
+                r.unsettled_warning = std::mem::replace(&mut r.warning, left);
             }
         }
     }
