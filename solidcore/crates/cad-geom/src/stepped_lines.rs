@@ -40,6 +40,25 @@ pub fn offset_from_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [
     sub(v, scaled(along, distance_along(point, origin, along)))
 }
 
+/// The point of the line through `origin` in the unit direction `along` nearest `point`.
+#[must_use]
+pub fn nearest_on_line(point: [f64; 3], origin: [f64; 3], along: [f64; 3]) -> [f64; 3] {
+    add(origin, scaled(along, distance_along(point, origin, along)))
+}
+
+/// Whether a point moved along a line from `from` to `to` starts on one of `cuts` or passes one,
+/// each within `tolerance`. Ending on a cut is not passing it, and a point that moves no more
+/// than `tolerance` passes none.
+#[must_use]
+pub fn cut_in_the_way(from: f64, to: f64, cuts: &[f64], tolerance: f64) -> bool {
+    let length = (to - from).abs();
+    length > tolerance
+        && cuts.iter().any(|cut| {
+            let gone = if to > from { cut - from } else { from - cut };
+            gone >= -tolerance && gone < length - tolerance
+        })
+}
+
 /// Whether two stretches share more than `tolerance` of their length.
 #[must_use]
 pub fn spans_overlap(a: [f64; 2], b: [f64; 2], tolerance: f64) -> bool {
@@ -156,6 +175,25 @@ mod tests {
         assert_eq!(ahead([1.0, 2.0, 3.0], X), [2.0, 2.0, 3.0]);
         assert!(spans_overlap([0.0, 41.0], [40.0, 80.0], 1e-4));
         assert!(!spans_overlap([0.0, 40.0], [40.0, 80.0], 1e-4));
+    }
+
+    #[test]
+    fn a_move_passes_a_cut_it_starts_on_or_crosses_not_one_it_ends_on() {
+        // A cut at 60. A rib from 59 to 62 is halfway at 60.5: its side at 59 passes the cut, the
+        // one at 62 stops short of it.
+        let passes = |from, to| cut_in_the_way(from, to, &[20.0, 60.0], 1e-4);
+        assert!(passes(59.0, 60.5));
+        assert!(!passes(62.0, 60.5));
+        // A rib from 60 to 63, and one from 57 to 60: the side on the cut leaves it.
+        assert!(passes(60.0, 61.5) && passes(60.0, 58.5));
+        // A rib from 58.5 to 61.5: both sides end on the cut.
+        assert!(!passes(58.5, 60.0) && !passes(61.5, 60.0));
+        // A side that does not move along the cuts' line, on a cut or not.
+        assert!(!passes(60.0, 60.0) && !passes(30.0, 30.0));
+        assert_eq!(
+            nearest_on_line([7.0, 3.5, 2.0], [1.0, 0.0, 0.0], X),
+            [7.0, 0.0, 0.0]
+        );
     }
 
     #[test]

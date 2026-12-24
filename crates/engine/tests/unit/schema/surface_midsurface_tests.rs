@@ -1169,6 +1169,97 @@ fn a_floor_beside_a_wall_that_thickens_is_covered_once() {
     }
 }
 
+/// The midsurface of body `P` built unstitched with `extra` parameters: the areas of its level
+/// sheets (each face lying in a plane of constant z), smallest first, the area of all its upright
+/// ones together, and the reply's warning. Every body passes the kernel's check.
+fn level_and_upright(s: &mut Session, extra: Value) -> (Vec<f64>, f64, String) {
+    let mut p = json!({"body": "P", "body_name": "Mid", "stitch": false});
+    if let (Some(p), Some(extra)) = (p.as_object_mut(), extra.as_object()) {
+        p.extend(extra.clone());
+    }
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let state = s.model.state();
+    let (mut level, mut upright) = (Vec::new(), 0.0);
+    for b in state.bodies.iter().filter(|b| b.name.starts_with("Mid")) {
+        assert_eq!(solidcraft_kernel::failing_check(&b.body), Ok(solidcraft_kernel::Checked::Passed), "{}", b.name);
+        let boxes = b.body.face_boxes().unwrap_or_else(|| panic!("{} has no boxes", b.name));
+        for (f, x) in boxes.iter().enumerate() {
+            let area = b.body.face_area(f).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("{}: face {f} has no area", b.name));
+            if x.max.z - x.min.z < 1e-3 {
+                level.push(area);
+            } else {
+                upright += area;
+            }
+        }
+    }
+    level.sort_by(f64::total_cmp);
+    (level, upright, reply.get("warning").and_then(Value::as_str).unwrap_or_default().to_string())
+}
+
+/// A floor 200 x 100 x 3 and a wall flush at y = -0.49, 3 thick and 30 high, but 10 thick and 45
+/// high from x = 60 to 124, with a rib 3 thick and 30 high from the flush side out to y = -25.49,
+/// from x = `rib`.
+fn ribbed_stepped_wall(rib: f64) -> Session {
+    design(&[
+        ("solid.box", json!({"corner": [0, -50, 0], "length": 200, "width": 100, "height": 3, "body_name": "P"})),
+        ("solid.box", json!({"corner": [0, -0.49, 3], "length": 60, "width": 3, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [60, -0.49, 3], "length": 64, "width": 10, "height": 45, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [124, -0.49, 3], "length": 76, "width": 3, "height": 30, "operation": "join", "targets": ["P"]})),
+        ("solid.box", json!({"corner": [rib, -25.49, 3], "length": 3, "width": 25, "height": 30, "operation": "join", "targets": ["P"]})),
+    ])
+}
+
+/// A rib on the flush side of a stepped wall leaves a slit in the floor's sheet, both sides of its
+/// foot on its halfway plane. The floor's two sheets at z = 1.5 cover its 200 x 100 = 20000 mm²
+/// once, whole under the rib, which the warning says. With the rib at x = 184 the sheets standing
+/// on it are the thin lengths', z = 1.5 to 33, (60 + 76) x 31.5 = 4284 mm², the thick one's, z = 1.5
+/// to 48, 64 x 46.5 = 2976, and the rib's, from y = -25.49 to the thin wall's halfway plane at
+/// y = 1.01, 26.5 x 31.5 = 834.75: 28094.75 mm² with the floor's. The floor is covered once too
+/// with the rib beside the thick length (x = 110, whose parts either side of the rib are thick for
+/// their size and so built as review pairs), and centred on either end of it (58.5, 122.5), where
+/// the slit's two sides end on different halfway planes.
+#[test]
+fn a_rib_on_the_flush_side_of_a_stepped_wall_builds() {
+    for (rib, review, total) in [(184.0, false, Some(28_094.75)), (110.0, true, None), (58.5, false, None), (122.5, false, None)] {
+        let limits = json!({"max_thickness": 11.5, "include_review_pairs": review});
+        let (level, upright, warning) = level_and_upright(&mut ribbed_stepped_wall(rib), limits);
+        let floor: f64 = level.iter().sum();
+        assert_eq!(level.len(), 2, "rib at {rib}: {level:?}");
+        assert!((floor - 20_000.0).abs() < 1e-6, "rib at {rib}: {level:?}");
+        assert!(warning.contains("stops inside it: the two lie together there, but are not sewn"), "rib at {rib}: {warning}");
+        if let Some(total) = total {
+            assert!((floor + upright - total).abs() < 1e-6, "rib at {rib}: {level:?}, {upright}");
+        }
+    }
+}
+
+/// A floor 120 x 80 x 4 (y from -40) and a wall 31 high in 24 mm lengths, 3 thick from y = 0.07,
+/// but 8 thick in some of them, from y = 0.07 or from y = -4.93: flush on opposite sides. Its
+/// halfway plane is at y = 1.57 in a thin length, 4.07 or -0.93 in a thick one, and the floor's
+/// sheet on each side ends there in every length. The -y sheet is 40 deep and that much more, the
+/// +y one that much less: with the second length thick toward +y and the fourth toward -y, 24 x
+/// (200 + 1.57 + 4.07 + 1.57 - 0.93 + 1.57) = 4988.4 mm² and 9600 - 4988.4 = 4611.6. With three
+/// thick lengths, the second and the fifth toward +y and the third toward -y, it is 24 x (200 +
+/// 1.57 + 4.07 - 0.93 + 1.57 + 4.07) = 5048.4 and 4551.6. The wall's sheets run from z = 2 to 35,
+/// 120 x 33 = 3960 mm².
+#[test]
+fn a_wall_thick_on_opposite_sides_in_turn_has_the_floor_covered_once() {
+    for (starts, plus, minus) in [
+        ([(0.07, 3), (0.07, 8), (0.07, 3), (-4.93, 8), (0.07, 3)], 4_611.6, 4_988.4),
+        ([(0.07, 3), (0.07, 8), (-4.93, 8), (0.07, 3), (0.07, 8)], 4_551.6, 5_048.4),
+    ] {
+        let mut commands = vec![("solid.box", json!({"corner": [0, -40, 0], "length": 120, "width": 80, "height": 4, "body_name": "P"}))];
+        for (n, (y, t)) in starts.iter().enumerate() {
+            let x = 24 * n;
+            commands.push(("solid.box", json!({"corner": [x, y, 4], "length": 24, "width": t, "height": 31, "operation": "join", "targets": ["P"]})));
+        }
+        let (level, upright, _) = level_and_upright(&mut design(&commands), json!({"max_thickness": 9.5, "include_review_pairs": true}));
+        let [a, b] = level.as_slice() else { panic!("{starts:?}: {level:?}") };
+        assert!((a - plus).abs() < 1e-6 && (b - minus).abs() < 1e-6, "{starts:?}: {level:?}");
+        assert!((upright - 3_960.0).abs() < 1e-6, "{starts:?}: {upright}");
+    }
+}
+
 /// `midsurface-stepped-wall-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI from the
 /// script of #38552 (the wall above, flush at y = -1.5, with `include_review_pairs`): its two
 /// floor sheets lie over each other beside the thin ends, 13720 mm². The pending result version
