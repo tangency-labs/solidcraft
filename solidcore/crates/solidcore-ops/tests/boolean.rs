@@ -5182,6 +5182,24 @@ fn a_ray_through_a_vertex_whose_votes_split_still_names_the_vertex() {
     assert!((hit.distance - 4.6).abs() < 1e-9, "{hit:?}");
 }
 
+/// #38420: a tube of radii 13.7127 and 8.5831, both rims of its bore chamfered, and a box inside
+/// its wall's height whose side reaches 0.00002 past the bore's wall. A test ray along that wall
+/// put a piece on the wrong side with the tube first, and the union was refused as not solid;
+/// with the box first it builds. By hand: the tube less its two chamfers, plus the box, less what
+/// both hold (the box's strip of the ring, by circle segments, over the box's height).
+#[test]
+fn a_box_a_hair_past_a_chamfered_bore_joins_whichever_body_is_first() {
+    all_fixes();
+    let body = traced_operands("issue_38420_box_joined_beside_a_chamfered_bore");
+    let (tube, tool) = (body("tube"), body("box"));
+    for (a, b) in [(&tube, &tool), (&tool, &tube)] {
+        let joined = union_copies(a, b).unwrap().unwrap();
+        assert_eq!(joined.solid_count().unwrap(), 1);
+        let got = volume(&joined);
+        assert!((got - 13_021.387_8).abs() < 1e-3, "{got}");
+    }
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();
