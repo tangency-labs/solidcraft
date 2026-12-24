@@ -1,7 +1,7 @@
 //! A chain as a side reads it: a circle's and an ellipse's exact splines lie on them at the
 //! angle `conic_angle` gives, with its derivative, on the record's interval; the side's
 //! orientation by the smaller sum of distances; the split points by arc length; which places are
-//! one, on a curve and on a side.
+//! one, on a curve and on a side; and where the joints and the smooth vertices fall.
 
 use super::super::targets::curve_knots;
 use super::*;
@@ -199,4 +199,54 @@ fn a_joint_falls_where_the_speed_is_continuous() {
     }
     let placed = joint_places(&stopped, &[1.0], [0.0, 2.0], [0.0, 4.0], &[]).unwrap();
     assert_eq!(placed, [(2.0, false)]);
+}
+
+/// A smooth vertex falls where the chain's speed along the side is continuous, a line `x` long and one
+/// three times as long on equal parameters at `x` of `x + 3x`, whichever way the second runs. On a line
+/// where no face ends it goes by the joints' measure; where one ends, within [`SLIVER_PLACE`] of the
+/// span or [`SLIVER_POINT`] of the chain, so no face is cut thinner than both. A vertex that is not
+/// smooth goes on the line as [`settled`] puts it.
+#[test]
+fn a_smooth_vertex_falls_where_the_chains_speed_is_continuous() {
+    let line = |a: f64, b: f64| {
+        let ends = [a, b].map(|x| CPoint::from_point(Vec3::new(x, 0.0, 0.0)));
+        Curve::new(ends.to_vec(), 1, vec![0.0, 0.0, 1.0, 1.0]).unwrap()
+    };
+    // spans of `k` of chain; the vertex `off` of a span past the line at 1
+    for (k, off, joins, sliver) in [
+        (1.0, 0.0, true, true),
+        (1.0, 1e-3, false, false),
+        (1.0, 5e-5, false, true),
+        (1.0, -5e-5, false, true),
+        (1e3, 5e-5, false, true),
+        (1e-2, 5e-3, false, true),
+        (1e-2, 5e-2, false, false),
+        (1.0, 5e-7, true, true),
+        (1e-2, 5e-5, true, true),
+    ] {
+        let (at, end) = ((1.0 + off) * k, 4.0 * k);
+        let (first, second, back) = (line(0.0, at), line(at, end), line(end, at));
+        let lines = [0.0, 1.0, 2.0, 3.0, 4.0];
+        for (curve, ends) in [(&second, [0.0, 1.0]), (&back, [1.0, 0.0])] {
+            let chain = [
+                Along {
+                    curve: &first,
+                    ends: [0.0, 1.0],
+                },
+                Along { curve, ends },
+            ];
+            assert!(runs_on(&chain[0], &chain[1]).unwrap());
+            let placed = |smooth: bool, face_ends: &[f64]| {
+                let smooth = [false, smooth, false];
+                vertex_places(&[0.0, 1.01, 4.0], &chain, &smooth, (&lines, face_ends)).unwrap()[1]
+            };
+            for (face_ends, on) in [(&[][..], joins), (&[1.0][..], sliver)] {
+                let u = placed(true, face_ends);
+                let name = format!("size {k}, {off:e} off, faces end at {face_ends:?}: {u}");
+                assert_eq!(u == 1.0, on, "{name}");
+                assert!(on || (u - 1.0 - off).abs() <= 1e-14, "{name}");
+            }
+            assert_eq!(placed(false, &[]), 1.0);
+        }
+    }
 }

@@ -14,14 +14,17 @@
 //!    homogeneous spline on its interval (a circle or ellipse with no NURBS form converted
 //!    exactly, `chain::conic_nurbs`). The side's ends are paired with the chain's ends
 //!    (`chain::runs_with_chain`) and the chain's vertices placed on the side by arc length
-//!    (`chain::split_points`), each on the grid's line it lies beside (Places that are one, below).
+//!    (`chain::split_points`), each on the grid's line it lies beside (Places that are one, below);
+//!    the smooth ones move once the exact fields are read (step 3).
 //!    Where two attached sides share a sheet corner, their chains must meet there.
 //! 3. Per edge (G1 and up): the neighbour, one of the edge's uses (a pin's face, else the face
 //!    whose continuation is nearest the free row's direction at the edge's middle: a periodic
 //!    face's seam edge chooses between its two uses), then its case from the record (an iso
 //!    line of the face's NURBS form; else by the surface kind with the kernel's exact on-surface
 //!    and crossing predicates; else sampled) and its field, `+u` into the face from the loop's
-//!    orientation.
+//!    orientation. The exact fields come first: their curves say how fast the chain runs, and so
+//!    where its smooth vertices meet the side (Smooth vertices, below). The others are then sampled
+//!    between the places so found.
 //! 4. Per side, its plan (`side_plan`) over the side's pieces, one per stretch between chain
 //!    vertices and the corner faces' ends, with the free row's vector and one cage span of fade
 //!    at each piece end, and the pull between them following the free row all along the side
@@ -84,7 +87,7 @@
 //!   curve and field are read (`chain::settled_range`);
 //! - a chain vertex meets the side on the grid's line it lies beside (`chain::settled`), so no face
 //!   is cut a sliver wide. The grid is the one the faces are cut from, a thin band's lines among its
-//!   own;
+//!   own. A smooth vertex goes on a line by a smaller measure (Smooth vertices, below);
 //! - a joint inside an edge, of its field or of its curve's speed, meets the side where the edge's
 //!   speed along it is continuous (`chain::joint_places`), and on a line only where the two are one
 //!   point to the kernel's checks: anywhere else the sheet creases behind the joint. It cuts no face,
@@ -93,6 +96,19 @@
 //! - a face's end inside an edge (a line of the grid) is read on the edge's curve by that map, and
 //!   there it is the curve's knot where the two are one point (`chain::onto_knot`). The two pieces
 //!   at a face's end read it alike.
+//!
+//! **Smooth vertices** ([`place_vertices`]). Where two edges of a chain meet with one tangent, at one
+//! order, a jump of the chain's speed makes the normals of the two strips differ along the line where
+//! they meet, everywhere but at the edge and far from it. So such a vertex meets the side where the
+//! speed is continuous (`chain::vertex_places`), as a joint inside an edge does, and the cage reads the
+//! edges on both sides of it as one ([`places_of`]). It goes on a line of the grid only where the two
+//! are one point to the kernel's checks, or, on a line where a face ends anyway ([`face_ends`]), where
+//! the face between would be too thin to thicken. A vertex a stop pins and a kink of the loop stay
+//! where they are, so a jump of the speed at a smooth one of those leaves a crease.
+//! The vertices of a closed chain, of a fill and of a replacement stay by arc length too, and leave
+//! theirs. A fill's sheet is laid out by arc length before it is attached, and round a smooth rim the
+//! speeds' ratios multiply from edge to edge: with the vertices moved, 42 of 75 fills of rims with
+//! very uneven handles were refused or not valid that are valid without.
 //!
 //! Ops computes no geometric quantity (docs/layers.md §4): every point, direction, length and
 //! derivative comes from a kernel call. The parameter bookkeeping that is left (affine maps of
@@ -778,17 +794,20 @@ fn attached(
         work.push(w);
     }
     check_corners(ties, &work)?;
-    for i in 0..work.len() {
-        let breaks = breakpoints(&ruled, &work, i)?;
-        if let Some(w) = work.get_mut(i) {
-            w.breaks = breaks;
-        }
-    }
 
-    // 3. the neighbours and their fields
-    for (w, (_, tie)) in work.iter_mut().zip(ties) {
+    // 3. the neighbours and their fields; with the exact ones' curves, where the chains' smooth
+    // vertices meet their sides, and with that the sampled ones and every joint
+    for (i, (_, tie)) in ties.iter().enumerate() {
+        let ends = face_ends(&ruled, &work, i)?;
+        let Some(w) = work.get_mut(i) else { continue };
         neighbours(&ruled, tie, w, cancel)?;
+        // a fill's and a replacement's sheet is laid out by arc length (module notes, Smooth vertices)
+        if told == Told::Attach && !w.run.closed {
+            place_vertices(w, &ends)?;
+        }
+        sampled_fields(tie, w)?;
         place_joints(w)?;
+        w.breaks = breakpoints(&w.splits, ends);
     }
 
     // 4. the targets: each side planned, each corner of two attached sides solved from both
@@ -832,7 +851,7 @@ fn attached(
         let mut on_faces = Vec::with_capacity(targets.len());
         for (i, t) in targets.into_iter().enumerate() {
             let w = work.get(i).ok_or(Error::Argument)?;
-            let breaks = breakpoints(&banded, &work, i)?;
+            let breaks = breakpoints(&w.splits, face_ends(&banded, &work, i)?);
             let pieces = regrouped(&t.pieces, &breaks).map_err(|e| failed(w, e))?;
             on_faces.push(SideTargets { pieces, ..t });
         }
@@ -1614,6 +1633,14 @@ struct SideWork {
     order: usize,
     /// The edges, in the side's direction.
     edges: Vec<EdgeWork>,
+    /// The chain's vertices by arc length, before they go on lines or, the smooth ones, where the
+    /// chain's speed is continuous ([`place_vertices`]).
+    placed: Vec<f64>,
+    /// Which of the chain's vertices a layout's stop pins.
+    pinned: Vec<usize>,
+    /// Which of the chain's vertices the chain runs on through smoothly, placed by its speed
+    /// ([`place_vertices`]).
+    smooth: Vec<bool>,
     /// The side's parameter at the chain's vertices, its ends included (edges + 1 values).
     splits: Vec<f64>,
     /// The chain's ends and joints at those parameters.
@@ -2253,13 +2280,17 @@ fn read_side(
     pins.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let splines: Vec<&NurbsCurve> = edges.iter().map(|e| &e.curve).collect();
     let placed = chain::split_points_pinned(&splines, [lo, hi], &pins).map_err(status)?;
-    let (splits, cuts) = cut_at(&run, &placed, &lines);
+    let at: Vec<f64> = lines.iter().map(|l| l.at).collect();
+    let (splits, cuts) = cut_at(&run, &chain::settled(&placed, &at), &lines);
     Ok(SideWork {
         side: run.side,
         atlas,
         run,
         order: top_order(tie, orders),
         edges,
+        smooth: vec![false; placed.len()],
+        pinned: pins.iter().map(|p| p.0).collect(),
+        placed,
         splits,
         vertices,
         breaks: Vec::new(),
@@ -2338,20 +2369,18 @@ fn cycle_runs_with_chain(
 /// Split points per part of a run, keyed by `(chart, side)`, in that chart's own values.
 type PartCuts = Vec<((usize, Side), Vec<f64>)>;
 
-/// The chain's vertices `placed` on a run (its ends first and last) as the pieces cut them
-/// (module notes): each interior vertex on the line of `lines` it is one place with
-/// (`chain::settled`), or mapped once to the chart value of the part that holds it. A line at a
+/// The chain's vertices `placed` on a run (its ends first and last, each other one on the line it is
+/// one place with) as the pieces cut them (module notes): each interior vertex on its line of
+/// `lines`, or mapped once to the chart value of the part that holds it. A line at a
 /// part's end is a join, where the run's strips are cut anyway; any other vertex is a cut at its
 /// chart value, and goes back to the run's parameter from that value, so the side's breaks are the
 /// values its faces are cut at. With the cuts per part, in the chart's own values. On a sheet of
 /// one chart every map is the identity.
 fn cut_at(run: &SheetRun, placed: &[f64], lines: &[RunLine]) -> (Vec<f64>, PartCuts) {
-    let at: Vec<f64> = lines.iter().map(|l| l.at).collect();
-    let settled = chain::settled(placed, &at);
-    let last = settled.len().saturating_sub(1);
-    let mut splits = Vec::with_capacity(settled.len());
+    let last = placed.len().saturating_sub(1);
+    let mut splits = Vec::with_capacity(placed.len());
     let mut cuts: PartCuts = Vec::new();
-    for (k, &u) in settled.iter().enumerate() {
+    for (k, &u) in placed.iter().enumerate() {
         let on = lines.iter().find(|l| l.at == u);
         let part = match on {
             Some(l) => run.parts.get(l.part),
@@ -2466,13 +2495,13 @@ fn check_corners(ties: &[(usize, Tied<'_>)], work: &[SideWork]) -> Result<()> {
     Ok(())
 }
 
-/// The ends of a side's pieces: its split points, its run's join points (a strip lies in one
-/// chart), and, where the run ends at a corner with another attached side, the end of that side's
-/// strip across it (where the corner face ends along this side).
-fn breakpoints(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
+/// Where faces along a side end whatever its chain: its run's join points (a strip lies in one chart),
+/// and, where the run ends at a corner with another attached side, the end of that side's strip across
+/// it (where the corner face ends along this side); increasing.
+fn face_ends(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
     let w = work.get(i).ok_or(Error::Argument)?;
     let [lo, hi] = w.run.range();
-    let mut out = w.splits.clone();
+    let mut out = w.run.joins();
     for end in 0..2 {
         if corner_at(work, i, end).is_none() {
             continue;
@@ -2480,15 +2509,21 @@ fn breakpoints(ts: &TSpline, work: &[SideWork], i: usize) -> Result<Vec<f64>> {
         let (Some(&(c, across)), Some(part)) = (w.run.ends.get(end), end_part(&w.run, end)) else {
             continue;
         };
-        let x = part.in_run(ts.first_span(c, across).map_err(|e| cage(&e))?);
-        if lo < x && x < hi {
-            out.push(x);
-        }
+        out.push(part.in_run(ts.first_span(c, across).map_err(|e| cage(&e))?));
     }
-    out.extend(w.run.joins().into_iter().filter(|&x| lo < x && x < hi));
+    out.retain(|&x| lo < x && x < hi);
     out.sort_by(f64::total_cmp);
     out.dedup();
     Ok(out)
+}
+
+/// The ends of a side's pieces: its split points and where its faces end besides ([`face_ends`]).
+fn breakpoints(splits: &[f64], face_ends: Vec<f64>) -> Vec<f64> {
+    let mut out = splits.to_vec();
+    out.extend(face_ends);
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    out
 }
 
 // ---- step 3: the neighbours and their fields ----------------------------------------------
@@ -2545,7 +2580,6 @@ fn neighbours(
         return Err(Error::Argument);
     }
     let (chart, side, band) = (w.run.chart, w.side, w.band);
-    let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
     for (i, ew) in w.edges.iter_mut().enumerate() {
         cancelled()?;
         // each edge at its own order (module notes, Per-edge orders)
@@ -2624,11 +2658,67 @@ fn neighbours(
             return Err(Error::Argument);
         };
         let face = target.faces.get(n.face).ok_or(Error::Argument)?;
-        let (f, range, with_side) = field_of(face, ew, &n, order, ([u0, u1], &lines), cancel)?;
-        ew.field_range = range;
-        ew.field_with_side = with_side;
-        ew.field = Some(f);
+        if let Some((f, range, with_side)) = exact_field(face, ew, &n, order, cancel)? {
+            ew.field_range = range;
+            ew.field_with_side = with_side;
+            ew.field = Some(f);
+        }
         ew.neighbour = Some(n);
+    }
+    Ok(())
+}
+
+/// The vertices the chain of `w` runs on through smoothly, between edges of one order, placed where its
+/// speed along the side is continuous (`chain::vertex_places`; module notes, Smooth vertices), and with
+/// them the side's cuts. `ends` is where faces along the side end besides ([`face_ends`]). A chain with
+/// no such vertex keeps its places. The exact fields are read, whose curves the strips take; any other
+/// edge's strip takes the edge's own.
+fn place_vertices(w: &mut SideWork, ends: &[f64]) -> Result<()> {
+    let along: Vec<chain::Along<'_>> = w
+        .edges
+        .iter()
+        .map(|ew| {
+            let [a, b] = ew.field_range;
+            chain::Along {
+                curve: ew.field.as_ref().map_or(&ew.curve, |f| &f.e),
+                ends: if ew.field_with_side { [a, b] } else { [b, a] },
+            }
+        })
+        .collect();
+    let mut smooth = vec![false; w.splits.len()];
+    for (k, (a, b)) in along.iter().zip(along.iter().skip(1)).enumerate() {
+        let k = k + 1;
+        let one_order = matches!((w.edges.get(k - 1), w.edges.get(k)), (Some(x), Some(y)) if x.order == y.order);
+        let free = w.bisect.get(k).is_some_and(Option::is_none) && !w.pinned.contains(&k);
+        if let Some(slot) = smooth.get_mut(k).filter(|_| one_order && free) {
+            *slot = chain::runs_on(a, b).map_err(status)?;
+        }
+    }
+    if smooth.contains(&true) {
+        let at: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
+        let places =
+            chain::vertex_places(&w.placed, &along, &smooth, (&at, ends)).map_err(status)?;
+        (w.splits, w.cuts) = cut_at(&w.run, &places, &w.lines);
+        w.smooth = smooth;
+    }
+    Ok(())
+}
+
+/// The fields of the edges of `w` whose neighbour allows no exact one ([`exact_field`]), sampled from
+/// the face's exact partials, once the edges meet the side where they will.
+fn sampled_fields(tie: &Tied<'_>, w: &mut SideWork) -> Result<()> {
+    let Tied::Edges(tie) = tie else {
+        return Ok(());
+    };
+    let lines: Vec<f64> = w.lines.iter().map(|l| l.at).collect();
+    for (ew, ends) in w.edges.iter_mut().zip(w.splits.windows(2)) {
+        let (None, Some(n), &[u0, u1]) = (&ew.field, &ew.neighbour, ends) else {
+            continue;
+        };
+        cancelled()?;
+        let face = tie.target.faces.get(n.face).ok_or(Error::Argument)?;
+        let marks = sample_marks(ew, [u0, u1], &lines)?;
+        ew.field = Some(sampled_field(face, ew, n, ew.order, &marks)?);
     }
     Ok(())
 }
@@ -2919,20 +3009,19 @@ fn analytic_field(a: Analytic, e: &NurbsCurve, sense: Sense, order: usize) -> Re
     .map_err(status)
 }
 
-/// The edge's field on its neighbour, with its parameter range over the edge and whether that
-/// parameter runs with the side. The case is decided from the record before anything is built;
+/// The edge's field on its neighbour where the neighbour allows an exact one (else `None`, and it is
+/// sampled, [`sampled_fields`], along the edge's own curve), with its parameter range over the edge and
+/// whether that parameter runs with the side. The case is decided from the record before anything is built;
 /// `+u` points into the face, from the loop's orientation: for an iso line in the face's
 /// parameters (the face lies left of its loop), else by the direction into the face across the
-/// edge, which the natural field's `N_u` at the edge's middle either follows or opposes. `ends` and
-/// `lines` are where the edge's vertices and the grid's lines meet the side ([`sample_marks`]).
-fn field_of(
+/// edge, which the natural field's `N_u` at the edge's middle either follows or opposes.
+fn exact_field(
     face: &Face,
     ew: &EdgeWork,
     n: &Neighbour,
     order: usize,
-    (ends, lines): ([f64; 2], &[f64]),
     cancel: Option<&CancelToken>,
-) -> Result<(CrossField, [f64; 2], bool)> {
+) -> Result<Option<(CrossField, [f64; 2], bool)>> {
     // an iso line of the face's NURBS form
     if let Some(iso) = iso_line(face, &n.record, &n.pcurve, ew.interval)? {
         // the other parameter increases along the loop where it increases along the edge and
@@ -2955,7 +3044,7 @@ fn field_of(
         )
         .map_err(status)?;
         let range = range_of_curve(&f.e);
-        return Ok((f, range, ew.with_side == iso.increasing));
+        return Ok(Some((f, range, ew.with_side == iso.increasing)));
     }
     // the analytic cases
     if let Some(a) = analytic_case(face, &ew.curve, cancel)? {
@@ -2972,18 +3061,13 @@ fn field_of(
         } else {
             Sense::Reversed
         };
-        return Ok((
+        return Ok(Some((
             analytic_field(a, &ew.curve, sense, order)?,
             range_of_curve(&ew.curve),
             ew.with_side,
-        ));
+        )));
     }
-    // F: sampled from the face's exact partials
-    Ok((
-        sampled_field(face, ew, n, order, &sample_marks(ew, ends, lines)?)?,
-        range_of_curve(&ew.curve),
-        ew.with_side,
-    ))
+    Ok(None)
 }
 
 /// A curve's parameter range.
@@ -3389,7 +3473,8 @@ fn jets_of(ts: &TSpline, w: &SideWork, targets: &[PieceTargets]) -> Result<Vec<[
     Ok(out)
 }
 
-/// The places of the side's edges the cage `ts` takes for `stations`, edge by edge.
+/// The places of the side's edges the cage `ts` takes for `stations`: edge by edge, the edges that run
+/// on into one another through a smooth vertex as one, which they are to the sheet.
 fn places_of(
     ts: &TSpline,
     w: &SideWork,
@@ -3403,7 +3488,13 @@ fn places_of(
     } else {
         s_degree
     };
-    for ends in w.splits.windows(2) {
+    let ends: Vec<f64> = w
+        .splits
+        .iter()
+        .zip(&w.smooth)
+        .filter_map(|(&u, &smooth)| (!smooth).then_some(u))
+        .collect();
+    for ends in ends.windows(2) {
         let &[u0, u1] = ends else { continue };
         let pieces: Vec<&NurbsCurve> = targets
             .iter()

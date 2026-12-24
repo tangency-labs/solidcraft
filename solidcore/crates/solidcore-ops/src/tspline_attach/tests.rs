@@ -724,16 +724,25 @@ fn a_steep_sheet_keeps_its_pull_where_a_line_runs_on_into_an_arc() {
                 "G{order} at {phi}°: the seam is {}° off",
                 angle.to_degrees()
             );
-            // two edges of one length on a side of 5 spans: the vertex is at 2.5
-            let d = Vec3::from(cage.free_direction_on(0, Side::T0, order, 2.5).unwrap());
+            // the vertex is where the chain's speed is continuous on the side of 5 spans: the line
+            // runs at its length over its own parameter, and the arc, a rational quadratic of middle
+            // weight `cos(δ/2)` and middle point `r tan(δ/2)` from its start, leaves at `2 r sin(δ/2)`
+            let leaves = 2.0 * radius * det::sin(0.5 * len / radius);
+            let want = 5.0 * len / (len + leaves);
+            let at = along_t0(&out)
+                .iter()
+                .map(|f| f.rect[0][1])
+                .find(|u| (u - want).abs() < 1e-12)
+                .unwrap_or_else(|| panic!("G{order} at {phi}°: no strip ends at {want}"));
+            let d = Vec3::from(cage.free_direction_on(0, Side::T0, order, at).unwrap());
             let want = Vec3::X.cross(d).length();
             assert!(want > 1.8, "G{order} at {phi}°: a free row of {want}");
             let mut found = 0;
             for f in along_t0(&out) {
-                if !(f.rect[0][0]..=f.rect[0][1]).contains(&2.5) {
+                if !(f.rect[0][0]..=f.rect[0][1]).contains(&at) {
                     continue;
                 }
-                let (_, _, across) = f.surface.derivs([2.5, 0.0]).unwrap();
+                let (_, _, across) = f.surface.derivs([at, 0.0]).unwrap();
                 let pull = Vec3::from(across);
                 assert!(
                     (pull - Vec3::Z * want).length() <= 1e-9 * want,
@@ -3684,8 +3693,13 @@ fn attached_beside(
 
 /// A wall `k` long on one edge of two cubics that meet tangent at `(k / 3, 0)`, each on a unit of
 /// the edge's parameter, the second leaving the joint `ratio` times as fast as the first reaches it;
-/// and a flat cage of `spans` spans attached under it at `order`.
-fn attached_to_two_cubics(k: f64, ratio: f64, spans: usize, order: usize) -> Result<AttachedSheet> {
+/// and a flat cage of `spans` spans attached under it at `order`. The two are one edge, or, `cut`, an
+/// edge each.
+fn attached_to_two_cubics(
+    (k, ratio, cut): (f64, f64, bool),
+    spans: usize,
+    order: usize,
+) -> Result<AttachedSheet> {
     let h = 0.1;
     let joint = 1.0 / 3.0;
     let points = [
@@ -3700,12 +3714,20 @@ fn attached_to_two_cubics(k: f64, ratio: f64, spans: usize, order: usize) -> Res
     .map(|[x, y]| [x * k, y * k, 0.0, 1.0])
     .to_vec();
     let (a, b) = ([0.0, 0.1 * k, 0.0], [k, 0.15 * k, 0.0]);
+    let cubic = |points: &[[f64; 4]], knots: &[f64]| Profile::Nurbs {
+        degree: 3,
+        points: points.to_vec(),
+        knots: knots.to_vec(),
+    };
+    let profile = if cut {
+        let one = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        vec![cubic(&points[..4], &one), cubic(&points[3..], &one)]
+    } else {
+        let two = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+        vec![cubic(&points, &two)]
+    };
     let wall = extrude(
-        &[Profile::Nurbs {
-            degree: 3,
-            points,
-            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0],
-        }],
+        &profile,
         [0.0, 0.0, 1.0],
         0.4 * k,
         0.0,
@@ -3724,17 +3746,48 @@ fn attached_to_two_cubics(k: f64, ratio: f64, spans: usize, order: usize) -> Res
         side: Side::T1,
         order,
         target: &rec,
-        chain: vec![edge_between(&rec, a, b)],
+        chain: if cut {
+            let o = [joint * k, 0.0, 0.0];
+            vec![edge_between(&rec, a, o), edge_between(&rec, o, b)]
+        } else {
+            vec![edge_between(&rec, a, b)]
+        },
         pins: Vec::new(),
     };
     attached_sheet(&cage, &[tie])
 }
 
-/// One edge of two cubics whose speeds jump at their tangent joint, 1 to 3 as a loft through two
-/// curves of unequal length gives it: the sheet's normal is continuous there at every depth of the
-/// strip, and the joint lies where the speed is continuous, at `spans / (1 + ratio)` of the side, at
+/// The sine of the largest angle between the normals of two faces where one ends along the side and
+/// the other starts, at 17 parameters across each, by the kernel's derivatives.
+fn strips_normal_jump(faces: &[SheetFace]) -> f64 {
+    let mut worst = 0.0f64;
+    for (a, b) in faces.iter().flat_map(|a| faces.iter().map(move |b| (a, b))) {
+        if a.rect[0][1] != b.rect[0][0] || a.rect[1] != b.rect[1] {
+            continue;
+        }
+        let (u, [lo, hi]) = (a.rect[0][1], a.rect[1]);
+        let (a, b) = (face_net(a), face_net(b));
+        for j in 0..=16 {
+            let v = lo + (hi - lo) * f64::from(j) / 16.0;
+            let across = if j == 16 { Span::Right } else { Span::Left };
+            let normal = |net: &Net, along| {
+                let d = net.derivs(u, v, along, across, false, 1, 1).unwrap();
+                let n = d[1][0].cross(d[0][1]);
+                n / n.length()
+            };
+            let (l, r) = (normal(&a, Span::Right), normal(&b, Span::Left));
+            worst = worst.max(l.cross(r).length());
+        }
+    }
+    worst
+}
+
+/// Two cubics whose speeds jump at their tangent joint, 1 to 3 as a loft through two curves of
+/// unequal length gives it, as one edge or as two that meet there: the sheet's normal is continuous
+/// there at every depth of the strip, inside a face or between two, and the joint lies where the speed is continuous, at `spans / (1 + ratio)` of the side, at
 /// every size of the part: between two lines, on one, and a hundredth of a span beside one. With the
-/// joint at the edge's middle parameter the normal jumped by up to 0.33 degrees inside the strip.
+/// joint at the edge's middle parameter the normal jumped by up to 0.33 degrees inside the strip,
+/// and between the strips of two edges with their vertex placed by arc length.
 ///
 /// The bound: a derivative on a span `h` of a coordinate up to `k` is known to `γ_n p k / h`, with
 /// `h` the thinnest span there, over its own size, about `k / spans`; two of them make a normal, and
@@ -3742,20 +3795,28 @@ fn attached_to_two_cubics(k: f64, ratio: f64, spans: usize, order: usize) -> Res
 #[test]
 fn two_tangent_cubics_leave_no_crease_at_their_joint() {
     crate::test_corpus::rig_fixes();
-    for (ratio, spans, thinnest) in [(3.0, 5, 0.25), (3.0, 4, 1.0), (4.0 / 1.01 - 1.0, 4, 0.01)] {
+    let cases = [(3.0, 5, 0.25), (3.0, 4, 1.0), (4.0 / 1.01 - 1.0, 4, 0.01)];
+    for ((ratio, spans, thinnest), cut) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
         for order in 0..=2 {
             for k in [0.1, 1.0, 10.0] {
-                let name = format!("{ratio} times as fast, {spans} spans, G{order}, size {k}");
-                let sheet = attached_to_two_cubics(k, ratio, spans, order).unwrap();
+                let edges = if cut { "two edges" } else { "one edge" };
+                let name = format!("{edges}, {ratio} as fast, {spans} spans, G{order}, size {k}");
+                let sheet = attached_to_two_cubics((k, ratio, cut), spans, order).unwrap();
                 let want = spans as f64 / (1.0 + ratio);
+                let bound = 4.0 * gamma(64) * (3 * spans) as f64 / thinnest;
+                let jump = strips_normal_jump(&sheet.faces);
+                assert!(
+                    jump <= bound,
+                    "{name}: a crease of {jump} between strips, over {bound}"
+                );
                 let mut found = false;
                 for f in &sheet.faces {
                     let net = face_net(f);
                     let (u, p) = (net.u_knots(), net.p());
+                    found |= cut && (f.rect[0][1] - want).abs() < 1e-12;
                     found |= u
                         .windows(p)
                         .any(|w| w[0] == w[p - 1] && (w[0] - want).abs() < 1e-12);
-                    let bound = 4.0 * gamma(64) * (p * spans) as f64 / thinnest;
                     let jump = joint_normal_jump(f);
                     assert!(jump <= bound, "{name}: a crease of {jump}, over {bound}");
                 }
@@ -3774,12 +3835,12 @@ fn two_tangent_cubics_leave_no_crease_at_their_joint() {
 /// Spans too thin built, and were refused only when the sheet was thickened ("cannot be extended past
 /// its edges", "not proved regular", repeated control points), so one case of each kind and
 /// failure is thickened too. How thin a span may be:
-/// - **Beside a chain's vertex**, a 64th of a grid span: a vertex may meet the side anywhere, so it is
-///   put on a line nearer than that (`chain::SETTLE`).
-/// - **Beside a knot**, a joint of the edge with one place where its speed is continuous
-///   (`chain::joint_places`): moved to a line a part `δ` of a span away, the sheet creases by a part
-///   of `δ`. So the knot is on the line only where the two are one point, and a span left beside it is
-///   wider than both limits of that: `chain::ONE_PLACE` of a grid span (every grid span is 1 here),
+/// - **Across the side**, a 64th of a grid span, as far as `chain::SETTLE` puts a place that may lie
+///   anywhere on a line.
+/// - **Along it**, beside a knot of the edge or a vertex the chain runs on through smoothly, which have
+///   one place where the speed is continuous (`chain::joint_places`, `chain::vertex_places`): moved to
+///   a line a part `δ` of a span away, the sheet creases by a part of `δ`. So the place is on the line
+///   only where the two are one point, and a span left beside it is wider than both limits of that: `chain::ONE_PLACE` of a grid span (every grid span is 1 here),
 ///   and `chain::ONE_POINT` of the edge. Below the first a second derivative over the span, known to
 ///   `γ_n / h²`, is no longer known to the seam's own bounds; below the second the body's checks take
 ///   its control points for one, and it cannot be offset. On these parts, `k / 4` of edge to a span,
@@ -3824,7 +3885,7 @@ fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
                         for (along, knots) in [(true, net.u_knots()), (false, net.v_knots())] {
                             spans.extend(knots.windows(2).filter_map(|w| {
                                 let h = w[1] - w[0];
-                                let thin = if along && matches!(beside, Beside::Knot) {
+                                let thin = if along {
                                     // the edge's length to the rounding of the part's coordinates
                                     h <= chain::ONE_PLACE
                                         || edge(w) <= chain::ONE_POINT - 1e-12 * k.max(1e3)
@@ -3853,6 +3914,7 @@ fn a_place_beside_a_grid_line_is_on_it_at_every_size() {
     }
     for (k, off, beside) in [
         (1.0, 1e-6, Beside::Line),
+        (1.0, 1e-4, Beside::Line),
         (80.0, 1e-4, Beside::Line),
         (10.0, 1e-4, Beside::Arc),
         (1.0, 1e-9, Beside::Knot),

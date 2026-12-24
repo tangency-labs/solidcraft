@@ -51,12 +51,23 @@
 //!   the sheet is checked and offset with: within [`ONE_PLACE`] of the line's shorter span, or with
 //!   no more of the edge between them than [`ONE_POINT`]. A joint further off keeps its place, and
 //!   the faces a span as thin as that: a joint cuts no face, and such spans thicken.
+//! - **A vertex the chain runs on through smoothly** ([`vertex_places`]) is a joint of the chain, and
+//!   goes on a line by the joints' measure. It also cuts the faces, so beside a line where a face ends
+//!   anyway it would leave a face as thin as the distance; there it goes on the line within
+//!   [`SLIVER_PLACE`] of the span or [`SLIVER_POINT`] of the chain, and the speed jumps by that much
+//!   over the edges' own widths and lengths.
 //!
 //! **Where the vertices fall** ([`split_points`]): proportional to arc length along the side's
-//! range, each edge then an affine change of parameter of its piece, and then settled on the
-//! grid's lines (above). The lengths need only be close: the faces are exact whatever the split.
-//! With stops ([`split_points_pinned`]) some vertices are pinned to given
+//! range, and then settled on the grid's lines (above). The lengths need only be close: the faces are
+//! exact whatever the split. With stops ([`split_points_pinned`]) some vertices are pinned to given
 //! parameters of the side and arc length is proportional between consecutive stops.
+//!
+//! **Where the smooth vertices fall** ([`vertex_places`]). Where two curves of the chain meet with one
+//! tangent ([`runs_on`]) the rule of the joints (below) holds through the vertex: from one vertex that
+//! is not smooth to the next, the chain is one edge whose joints are its curves' own and the vertices
+//! between them. At a corner, a kink of the loop, a pinned vertex, a change of order and a closed
+//! chain's start the vertex keeps its place by arc length. A pinned vertex that is smooth, and the
+//! start of a closed chain that is smooth all round, so keep a jump of the speed.
 //!
 //! **Where the joints fall** ([`joint_places`]): inside an edge, where its speed `|dE/du|` along the
 //! side is continuous. The strip's rows `T_j` are built from the edge and the rows behind them are
@@ -117,7 +128,7 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // NaN-refusing tests
 
 use crate::error::{Result, SolidError};
-use crate::geom::tol::ZONE_TOL_3D;
+use crate::geom::tol::{ANG_TOL_RAD, ZONE_TOL_3D};
 use crate::math::{det, Vec3};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_geom::ToleranceKind;
@@ -148,6 +159,16 @@ pub const ONE_PLACE: f64 = 1e-6;
 /// surface's internal pole): so much of an edge between a joint and a line, or less, is no span
 /// ([`joint_places`]).
 pub const ONE_POINT: f64 = ZONE_TOL_3D / 10.0;
+
+/// [`ONE_PLACE`] where a face would be cut as thin as that: a smooth vertex beside a line where a face
+/// along the side ends ([`vertex_places`]). Measured on a line and an arc beside a corner face, on
+/// parts of 1 to 1000 mm: faces up to 1.8e-5 of a span wide are sheets that check but may not
+/// thicken, and from 3e-5 they thicken.
+pub const SLIVER_PLACE: f64 = 1e-4;
+
+/// [`ONE_POINT`] where a face would be cut as thin as that ([`SLIVER_PLACE`]): a face 1.7e-5 mm wide
+/// is no face to the body's checks, or is healed away, and from 5e-5 mm it is one.
+pub const SLIVER_POINT: f64 = ZONE_TOL_3D * 10.0;
 
 /// The relative accuracy the chain's arc lengths are integrated to ([`split_points`]): the
 /// split points need only be close, since the faces are exact whatever the split.
@@ -511,7 +532,42 @@ fn speed_turns(
     [from, to]: [f64; 2],
     [lo, hi]: [f64; 2],
 ) -> Result<Vec<(f64, f64)>> {
-    // each jump with the side's part before it, up to a factor
+    let w = widths(c, at, [from, to])?;
+    let turns: Vec<(f64, f64)> = w
+        .jumps
+        .into_iter()
+        .map(|(s, run)| (s, lo + (hi - lo) * (run / w.whole)))
+        .collect();
+    let places: Vec<f64> = turns.iter().map(|t| t.1).collect();
+    Ok(if in_order(lo, &places, hi) {
+        turns
+    } else {
+        Vec::new()
+    })
+}
+
+/// Whether `lo`, `places` and `hi` increase, no two of them one number.
+fn in_order(lo: f64, places: &[f64], hi: f64) -> bool {
+    let mut before = lo;
+    places
+        .iter()
+        .chain([&hi])
+        .all(|&u| u > std::mem::replace(&mut before, u))
+}
+
+/// How wide the parts of a curve's stretch lie on a side where its speed along the side is continuous
+/// at each of its knots, as wide as the curve's own parameter up to the first.
+struct Widths {
+    /// The knots where the speed jumps, each with the width before it.
+    jumps: Vec<(f64, f64)>,
+    /// The width of the whole stretch.
+    whole: f64,
+    /// The width of the last part over the curve's own.
+    rate: f64,
+}
+
+/// The [`Widths`] of `c` from `from` to `to` through the inner knots `at`, which run the same way.
+fn widths(c: &Curve, at: &[f64], [from, to]: [f64; 2]) -> Result<Widths> {
     let mut jumps: Vec<(f64, f64)> = Vec::new();
     let (mut start, mut rate, mut run) = (from, 1.0, 0.0);
     for &s in at {
@@ -523,18 +579,11 @@ fn speed_turns(
             rate *= jump;
         }
     }
-    let whole = run + (to - start).abs() * rate;
-    let turns: Vec<(f64, f64)> = jumps
-        .into_iter()
-        .map(|(s, run)| (s, lo + (hi - lo) * (run / whole)))
-        .collect();
-    let mut before = lo;
-    let apart = turns
-        .iter()
-        .map(|t| t.1)
-        .chain([hi])
-        .all(|u| u > std::mem::replace(&mut before, u));
-    Ok(if apart { turns } else { Vec::new() })
+    Ok(Widths {
+        jumps,
+        whole: run + (to - start).abs() * rate,
+        rate,
+    })
 }
 
 /// How many times as fast `c` leaves its knot `s` as it reaches it, along its parameter or
@@ -701,6 +750,201 @@ pub fn split_points_pinned(
         }
     }
     Ok(out)
+}
+
+/// One curve of a chain as a side runs along it ([`vertex_places`]).
+#[derive(Clone, Copy, Debug)]
+pub struct Along<'a> {
+    /// The curve.
+    pub curve: &'a Curve,
+    /// Its parameters where the side's stretch along it starts and ends.
+    pub ends: [f64; 2],
+}
+
+impl Along<'_> {
+    /// The curve's derivative at the stretch's start or (`end`) its end, along the side.
+    fn leaves(&self, end: bool) -> Result<Vec3> {
+        let [from, to] = self.ends;
+        let forward = from < to;
+        // from inside the stretch
+        let side = if end == forward {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        let d = self.curve.derivs(if end { to } else { from }, side, 1)?;
+        let v = d.get(1).copied().unwrap_or(Vec3::ZERO);
+        Ok(if forward { v } else { -v })
+    }
+
+    /// The curve's inner knots on the stretch, each once, the way the side runs.
+    fn knots(&self) -> Vec<f64> {
+        let [from, to] = self.ends;
+        let mut at: Vec<f64> = self
+            .curve
+            .knots()
+            .iter()
+            .copied()
+            .filter(|&s| from.min(to) < s && s < from.max(to))
+            .collect();
+        at.dedup();
+        if from > to {
+            at.reverse();
+        }
+        at
+    }
+}
+
+/// Whether a chain runs on smoothly from `a` into `b`: their tangents at the vertex are one direction
+/// within the kernel's angle floor ([`ANG_TOL_RAD`]), as `targets` tells a smooth vertex. Not where one
+/// of them stands still.
+///
+/// Refused: a curve that cannot be evaluated.
+pub fn runs_on(a: &Along<'_>, b: &Along<'_>) -> Result<bool> {
+    let (x, y) = (a.leaves(true)?, b.leaves(false)?);
+    if !((x.length() / y.length()).is_normal()) {
+        return Ok(false);
+    }
+    let angle = det::atan2(x.cross(y).length(), x.dot(y));
+    Ok(angle <= ANG_TOL_RAD)
+}
+
+/// Where the vertices of `chain` meet the side (module notes, Where the vertices fall): `placed` their
+/// places by arc length ([`split_points_pinned`]), `smooth` whether each is one the chain runs on
+/// through ([`runs_on`]) and that may move, `lines` the lines of the side's grid and `ends` the ones
+/// among them where a face along the side ends, all increasing. Between two vertices that are not
+/// smooth the smooth ones lie where the speed is continuous; then each vertex goes on the line it is one
+/// place with.
+///
+/// Refused: lists that do not fit one another, and a curve that cannot be evaluated or measured.
+pub fn vertex_places(
+    placed: &[f64],
+    chain: &[Along<'_>],
+    smooth: &[bool],
+    (lines, ends): (&[f64], &[f64]),
+) -> Result<Vec<f64>> {
+    let n = chain.len();
+    if n == 0 || placed.len() != n + 1 || smooth.len() != n + 1 {
+        return Err(invalid("a chain whose vertices are not its curves' ends"));
+    }
+    let mut out = placed.to_vec();
+    // per curve, the side's width over the curve's own at its start and its end
+    let mut rates: Vec<[f64; 2]> = vec![[f64::NAN; 2]; n];
+    let mut first = 0;
+    for last in 1..=n {
+        if last < n && smooth.get(last) == Some(&true) {
+            continue;
+        }
+        if last - first > 1 {
+            run_through(&mut out, &mut rates, chain, [first, last])?;
+        }
+        first = last;
+    }
+    let own = out.clone();
+    let settled = settled(&own, lines);
+    let near = beside(&own, lines);
+    let mut before = f64::NEG_INFINITY;
+    for k in 0..=n {
+        let (Some(&u), Some(&on)) = (own.get(k), settled.get(k)) else {
+            continue;
+        };
+        let line = near.iter().find(|x| x.0 == k);
+        let place = match (smooth.get(k), line) {
+            (Some(true), Some(&(_, line, span))) => {
+                let (part, reach) = if ends.contains(&line) {
+                    (SLIVER_PLACE, SLIVER_POINT)
+                } else {
+                    (ONE_PLACE, ONE_POINT)
+                };
+                if vertex_on(chain, &rates, k, [u, line], (part * span, reach))? {
+                    line
+                } else {
+                    u
+                }
+            }
+            _ => on,
+        };
+        // a vertex past another that keeps its place beside the same line keeps its own
+        let next = own.get(k + 1).copied().unwrap_or(f64::INFINITY);
+        let place = if before < place && place < next {
+            place
+        } else {
+            u
+        };
+        if let Some(slot) = out.get_mut(k) {
+            *slot = place;
+        }
+        before = place;
+    }
+    Ok(out)
+}
+
+/// The inner vertices of `chain` between `first` and `last` placed where its speed along the side is
+/// continuous, and those curves' `rates` with them ([`vertex_places`]). They keep their places where
+/// two of them would be one number.
+fn run_through(
+    out: &mut [f64],
+    rates: &mut [[f64; 2]],
+    chain: &[Along<'_>],
+    [first, last]: [usize; 2],
+) -> Result<()> {
+    let (Some(&lo), Some(&hi)) = (out.get(first), out.get(last)) else {
+        return Ok(());
+    };
+    // each curve's width, its first part as wide as `rate` times its own parameter
+    let mut runs = Vec::new();
+    let (mut run, mut rate, mut left) = (0.0, 1.0, None);
+    for a in chain.iter().take(last).skip(first) {
+        if let Some(speed) = left {
+            rate *= a.leaves(false)?.length() / speed;
+        }
+        let w = widths(a.curve, &a.knots(), a.ends)?;
+        run += rate * w.whole;
+        runs.push((run, [rate, rate * w.rate]));
+        rate *= w.rate;
+        left = Some(a.leaves(true)?.length());
+    }
+    let scale = (hi - lo) / run;
+    let places: Vec<f64> = runs
+        .iter()
+        .take(runs.len().saturating_sub(1))
+        .map(|(run, _)| lo + scale * run)
+        .collect();
+    if !in_order(lo, &places, hi) {
+        return Ok(());
+    }
+    for (slot, u) in out.iter_mut().skip(first + 1).zip(places) {
+        *slot = u;
+    }
+    for (slot, (_, r)) in rates.iter_mut().skip(first).zip(runs) {
+        *slot = r.map(|x| x * scale);
+    }
+    Ok(())
+}
+
+/// Whether the smooth vertex `k` at `u` is one with the line `line` beside it: no further from it than
+/// `width` on the side, or with no more of the chain between them than `reach`.
+fn vertex_on(
+    chain: &[Along<'_>],
+    rates: &[[f64; 2]],
+    k: usize,
+    [u, line]: [f64; 2],
+    (width, reach): (f64, f64),
+) -> Result<bool> {
+    if (u - line).abs() <= width {
+        return Ok(true);
+    }
+    let i = if line < u { k.checked_sub(1) } else { Some(k) };
+    let Some((a, r)) = i.and_then(|i| chain.get(i).zip(rates.get(i))) else {
+        return Ok(false);
+    };
+    let ([from, to], [first, last]) = (a.ends, r);
+    let (s, rate) = if line < u { (to, last) } else { (from, first) };
+    let on_line = s + (line - u) / rate * (to - from).signum();
+    if !(from.min(to) <= on_line && on_line <= from.max(to)) {
+        return Ok(false);
+    }
+    Ok(on_line == s || segment_reach(a.curve, s, on_line)?.is_some_and(|r| r <= reach))
 }
 
 /// Whether a side runs round a closed chain its own way (module notes): `side_forward[i]` is the
