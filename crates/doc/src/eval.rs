@@ -1795,8 +1795,10 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// ([`law_in_turns`]), or where one of those fails, all of them in one blend
 /// ([`law_in_one_blend`]). A blend that ends on another pick's edge, a rim's at the notch cut
 /// through it, can fail at the corner where a blend of both joins the two rounds, as a constant
-/// fillet does. When neither builds, the failure is the first one's, with its own code. Work that was
-/// stopped ([`surface::stopped`]) and a kernel panic, in either, are passed on as they are.
+/// fillet does. One blend is tried too where one at a time built, but left the rest of a pick's
+/// chain sharp with a warning, and is taken where it builds: it leaves nothing out. When neither
+/// builds, the failure is the first one's, with its own code. Work that was stopped
+/// ([`surface::stopped`]) and a kernel panic, in either, are passed on as they are.
 fn law_by_law(
     input: Traced,
     edges: &[Vec3],
@@ -1806,35 +1808,33 @@ fn law_by_law(
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced)> {
     let mut noted = warning.clone();
-    let failed = match law_in_turns(input.clone(), edges, start, law, tangent_chain, &mut noted) {
-        Ok(made) => {
-            *warning = noted;
-            return Ok(made);
-        }
-        Err(e) => e,
-    };
+    let in_turns = law_in_turns(input.clone(), edges, start, law, tangent_chain, &mut noted);
     let passed_on = |e: &DocError| surface::stopped(e) || matches!(e, DocError::Kernel(kernel::KernelError::Internal(_)));
-    if edges.len() < 2 || passed_on(&failed) {
-        return Err(failed);
+    let whole = match &in_turns {
+        Ok(_) => noted == *warning,
+        Err(e) => passed_on(e),
+    };
+    if whole || edges.len() < 2 {
+        *warning = noted;
+        return in_turns;
     }
     // The code of the failure that stands, before the blend tried below fails with its own.
-    let code = match &failed {
-        DocError::Kernel(e) => kernel::failure::code_for(e),
+    let code = match &in_turns {
+        Err(DocError::Kernel(e)) => kernel::failure::code_for(e),
         _ => None,
     };
     match law_in_one_blend(&input.body, edges, start, law, tangent_chain) {
-        Ok(Some(made)) => Ok((made, input)),
-        Ok(None) => Err(failed),
-        Err(e) if passed_on(&e) => Err(e),
-        Err(_) => Err(match failed {
-            DocError::Kernel(e) => {
-                if code.is_none() {
-                    kernel::failure::clear();
-                }
-                DocError::Kernel(kernel::failure::with_code(e, code))
-            }
-            other => other,
-        }),
+        Ok(Some(made)) => return Ok((made, input)),
+        Err(e) if passed_on(&e) => return Err(e),
+        Ok(None) | Err(_) => {}
+    }
+    if code.is_none() {
+        kernel::failure::clear();
+    }
+    *warning = noted;
+    match in_turns {
+        Err(DocError::Kernel(e)) => Err(DocError::Kernel(kernel::failure::with_code(e, code))),
+        in_turns => in_turns,
     }
 }
 

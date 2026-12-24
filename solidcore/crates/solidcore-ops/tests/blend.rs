@@ -5588,7 +5588,8 @@ fn a_variable_round_of_a_notched_rim_is_the_constant_round() {
                 one(chains[1][0]);
                 one(edge_at(&b, start));
                 let v = volume(&b);
-                assert!(rel(v, least) < 1e-9, "{what}, in turn: {v} against {least}");
+                // (the rim is built as before #29650, 1.7e-4 mm3 off the constant round)
+                assert!(rel(v, least) < 1e-8, "{what}, in turn: {v} against {least}");
             }
             if on_cone && radius < 1.0 {
                 let most = constant(2.0 * radius);

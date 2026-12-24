@@ -496,9 +496,8 @@ fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
     use RunOn::{Held, NearerEnd, ShortOfOtherEnd};
     let tried_of = |says: [Result<()>; 3]| {
         let tried = std::cell::RefCell::new(Vec::new());
-        let done = held_then_short(
-            || &[ShortOfOtherEnd, NearerEnd],
-            |run_on| {
+        let done =
+            first_run_on_that_builds(held_then(|| &[ShortOfOtherEnd, NearerEnd]), |run_on| {
                 tried.borrow_mut().push(run_on);
                 let [held, short, nearer] = &says;
                 match run_on {
@@ -506,10 +505,12 @@ fn a_round_s_other_run_ons_are_tried_only_after_it_is_refused() {
                     ShortOfOtherEnd => short.clone(),
                     _ => nearer.clone(),
                 }
-            },
-        );
+            });
         (done, tried.into_inner())
     };
+    // (the other ways are not even asked for where the first builds)
+    let built = first_run_on_that_builds(held_then(|| unreachable!()), |_| Ok(()));
+    assert_eq!(built, Ok(()));
     let no = |why| Err(Error::Unsupported(why));
     let stop = || Err(Error::Cancelled);
     for (says, want, tried) in [

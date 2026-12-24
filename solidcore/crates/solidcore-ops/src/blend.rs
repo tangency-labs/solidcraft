@@ -12314,28 +12314,30 @@ fn other_run_ons(
     read.ok().flatten().unwrap_or_default()
 }
 
-/// Runs `f`, a variable round, as [`RunOn::Held`] (and there [`held_run_on_first`]) and, only
-/// where that is refused, in each of the ways that `others` gives ([`other_run_ons`], #29650),
-/// each on the untouched body, until one builds. Where all are refused the first refusal is the
-/// answer.
+/// Runs `f`, a variable round, in each of `ways` past its edges' ends, each on the untouched body,
+/// until one builds. Where all are refused the first refusal is the answer.
 ///
 /// # Errors
 /// Those of `f`; one that no run-on changes ([`stands_for_every_run_on`]) at once.
-fn held_then_short(
-    others: impl FnOnce() -> &'static [RunOn],
+fn first_run_on_that_builds(
+    ways: impl Iterator<Item = RunOn>,
     f: impl Fn(RunOn) -> Result<()>,
 ) -> Result<()> {
-    let refused = match f(RunOn::Held) {
-        Err(e) if !stands_for_every_run_on(&e) => e,
-        done => return done,
-    };
-    for &way in others() {
+    let mut refused = None;
+    for way in ways {
         match f(way) {
-            Err(e) if !stands_for_every_run_on(&e) => {}
+            Err(e) if !stands_for_every_run_on(&e) => refused = refused.or(Some(e)),
             done => return done,
         }
     }
-    Err(refused)
+    Err(refused.unwrap_or(Error::Argument))
+}
+
+/// [`RunOn::Held`] (and there [`held_run_on_first`]), then the ways that `others` gives
+/// ([`other_run_ons`], #29650), asked for only when the first is refused.
+fn held_then(others: impl FnOnce() -> &'static [RunOn]) -> impl Iterator<Item = RunOn> {
+    let others = std::iter::once_with(others).flatten().copied();
+    std::iter::once(RunOn::Held).chain(others)
 }
 
 /// [`fillet_variable_chain_from_section`] of each of `chains`, in one pass.
@@ -12355,11 +12357,18 @@ fn fillet_variable_chains_impl(
             Ok(picked.filter_map(|&i| list.get(i).copied()).collect())
         })
     };
-    held_then_short(others, |run_on| {
+    let once = |run_on| {
         law_corners_or_as_before(body, || {
             fillet_variable_chains_once(body, chains, start, degree, knots, radii, section, run_on)
         })
-    })
+    };
+    if chains.len() == 1 {
+        return first_run_on_that_builds(held_then(others), once);
+    }
+    // no round was built so before: the ways that stay clear of the edge's other end go first,
+    // as the held one can come out a little off the constant round there
+    let ways = others().iter().copied().chain([RunOn::Held]);
+    first_run_on_that_builds(ways, once)
 }
 
 /// [`fillet_variable_chains_impl`]'s one attempt, past its edges' ends as `run_on` says.
@@ -12551,7 +12560,7 @@ fn fillet_variable_impl(
             Ok(chain)
         })
     };
-    held_then_short(others, |run_on| {
+    first_run_on_that_builds(held_then(others), |run_on| {
         law_corners_or_as_before(body, || {
             fillet_variable_once(
                 body, order, edge, start, degree, knots, radii, contract, section, run_on,
