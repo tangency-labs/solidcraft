@@ -4945,18 +4945,36 @@ fn rotate_pivot_takes_a_sketch_point_on_another_copy() {
 #[test]
 fn point_to_point_reopens_and_tracks_the_source_corner_and_target_face() {
     let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
     for (name, expression) in [("travel", "20 mm"), ("source_x", "0 mm")] {
         h.app.run("parameters.add", json!({"name": name, "expression": expression})).unwrap();
     }
     h.app.run("solid.box", json!({"body_name":"A","corner":["source_x",0,0],"length":2,"width":2,"height":2})).unwrap();
     h.app.run("solid.box", json!({"body_name":"B","corner":["travel",0,0],"length":10,"width":8,"height":4})).unwrap();
-    let mut dialog = move_dialog(POINT_TO_POINT);
-    dialog.inputs[0].items = vec![Sel::Body { name: "A".into() }];
-    dialog.inputs[1].items = vec![Sel::Vertex { body: "A".into(), point: Vec3::ZERO }];
-    dialog.inputs[2].items = vec![crate::dialogs::face_sel(&h.app.session, Vec3::new(25.0, 4.0, 4.0)).unwrap()];
-    let p = params(&h.app, &dialog).unwrap();
-    assert!(p["point_to_point"][1].get("face").is_some(), "{p}");
-    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    h.run(&json!([
+        {"call":"ui.view","params":{"view":"bottom"}},
+        {"call":"ui.camera","params":{"target":[15,4,0],"distance":70}},
+        {"call":"engine.execute","params":{"command":"select.set","params":{"items":[{"type":"body","name":"A"}]}}},
+        {"start":"solid.move"},
+        {"click":{"handle":"dialog:Move Type"}},
+        {"click":{"handle":"dialog:Move Type:Point to Point"}},
+        {"click":{"world":[0,0,0]}},
+        {"call":"ui.view","params":{"view":"top"}},
+        {"move":{"world":[22,2,4]}},
+        {"click":{"world":[25,4,4]}}
+    ]))
+    .unwrap();
+    let dialog = h.app.dialog.as_ref().unwrap();
+    let p = params(&h.app, dialog).unwrap();
+    assert_eq!(p["point_to_point"][0]["type"], "vertex", "{p}");
+    assert_eq!(p["point_to_point"][1]["type"], "face", "{p}");
+    assert_eq!(p["point_to_point"][1]["body"], "B");
+    let original = p["point_to_point"].clone();
+    h.step(&json!({"click":{"handle":"dialog:OK"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    let id = h.app.session.doc.features.last().unwrap().id;
     let corner = |h: &crate::scenario::Harness| h.app.session.model.state().body("A").unwrap().mesh().bounds().min;
     assert!(corner(&h).dist(Vec3::new(25.0, 4.0, 4.0)) < 1e-6);
     let path = std::env::temp_dir().join(format!("solidcraft-move-picks-{}.sc", std::process::id()));
@@ -4975,7 +4993,23 @@ fn point_to_point_reopens_and_tracks_the_source_corner_and_target_face() {
     let to = sel_point(&h.app, &d, items(&d, 2).first()).unwrap();
     assert!(to.dist(Vec3::new(33.0, 4.0, 4.0)) < 1e-6);
     let unchanged = params(&h.app, &d).unwrap();
-    assert_eq!(unchanged["point_to_point"][1]["type"], "face");
+    assert_eq!(unchanged["point_to_point"], original);
+    let mut switched = d.clone();
+    switch_type(&h.app, &mut switched, TRANSLATE);
+    assert!(params(&h.app, &switched).unwrap().get("point_to_point").is_none());
+    switch_type(&h.app, &mut switched, POINT_TO_POINT);
+    assert!(chain(&switched).is_none());
+    assert!(items(&switched, 1).is_empty() && items(&switched, 2).is_empty());
+    assert!(!switched.inputs[2].multi);
+    assert!(params(&h.app, &switched).is_err());
+    let mut replaced = d.clone();
+    replaced.inputs[2].toggle(vec![Sel::Vertex { body: String::new(), point: Vec3::new(27., 4., 4.) }]);
+    assert_eq!(items(&replaced, 2).len(), 1);
+    let changed = params(&h.app, &replaced).unwrap();
+    assert_eq!(changed["point_to_point"][0], original[0]);
+    assert_eq!(changed["point_to_point"][1], json!({"point":[27.0,4.0,4.0]}));
+    crate::dialogs::clear_input(&mut d, 2);
+    assert!(params(&h.app, &d).is_err());
     d.inputs[2].items = vec![Sel::Vertex { body: String::new(), point: Vec3::new(25.0, 4.0, 4.0) }];
     let edited = params(&h.app, &d).unwrap();
     assert_eq!(edited["point_to_point"][0], unchanged["point_to_point"][0]);
@@ -4997,4 +5031,42 @@ fn point_to_point_refuses_a_lost_reference_or_a_partial_pair() {
         assert!(h.app.run("solid.move", json!({"bodies":["Body1"],"point_to_point":pair})).is_err());
         assert_eq!(h.app.session.doc.features.len(), before);
     }
+}
+
+#[test]
+fn point_to_point_does_not_infer_picks_from_an_older_translation() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":2,"width":2,"height":2})).unwrap();
+    let id = h.app.run("solid.move", json!({"bodies":["Body1"],"translate":[25,4,4]})).unwrap()["feature"].as_u64().unwrap();
+    let mut saved: serde_json::Value = serde_json::from_str(&h.app.session.doc.to_json()).unwrap();
+    assert!(!saved.to_string().contains("point_to_point"));
+    saved["format"] = json!(format!("solidcraft/{}", solidcraft_engine::doc::format::FORMAT - 1));
+    let doc = solidcraft_engine::doc::Document::from_json(&saved.to_string()).unwrap();
+    let mut d = move_dialog(FREE);
+    for_feature(&doc, &mut d, &doc.feature(id).unwrap().kind, &solidcraft_engine::doc::IDENTITY);
+    assert!(matches!(d.kind, Kind::Move { mode: TRANSLATE, .. }));
+    assert!(params(&h.app, &d).unwrap().get("point_to_point").is_none());
+}
+
+/// Two copies share topology names. Distance to the old location cannot identify a copy.
+#[test]
+fn point_to_point_requires_the_saved_owner_for_duplicate_face_names() {
+    use solidcraft_engine::doc::{
+        BodyName,
+        construct::{GeoRef, move_point},
+        naming,
+    };
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":8,"height":4,"body_name":"B"})).unwrap();
+    let mut st = (*h.app.session.model.state()).clone();
+    let at = Vec3::new(5., 4., 4.);
+    let b = st.body("B").unwrap();
+    let name = naming::exact_face_name_at_body(b, at).unwrap();
+    let mut other = b.clone();
+    other.name = "Other".into();
+    st.bodies.push(other);
+    let resolve = |body| move_point(&h.app.session.doc, &st, &GeoRef::Face { at, name: Some(name.clone()), body });
+    assert!(resolve(None).is_err());
+    assert!(resolve(Some(BodyName("Gone".into()))).is_err());
+    assert!(resolve(Some(BodyName("B".into()))).unwrap().dist(at) < 1e-7);
 }

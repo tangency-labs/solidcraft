@@ -5151,11 +5151,16 @@ fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
             return copy_components(s, p, paths);
         }
         if let Some(plan) = crate::frames::placements_moved(s, p) {
-            return move_placements(s, p, plan);
+            return move_placements(s, &shared_move_offset(s, p)?, plan);
         }
         // Bodies in differently placed frames: one Move feature per frame, each moving its bodies
         // by the world vector and turn mapped into that frame (#9660).
         if let Some(moves) = crate::frames::split_move(s, p)? {
+            if p.get("point_to_point").is_some() {
+                let fixed = shared_move_offset(s, p)?;
+                let parts = crate::frames::split_move(s, &fixed)?.ok_or_else(|| bad(cmd, "cannot split the Move across placements"))?;
+                return move_split(s, &parts);
+            }
             return move_split(s, &moves);
         }
     }
@@ -5380,6 +5385,58 @@ fn move_turn_about(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraf
     Ok(Some(geo))
 }
 
+fn move_points(s: &Session, p: &Value) -> Result<Option<Box<[solidcraft_doc::construct::GeoRef; 2]>>> {
+    let cmd = "solid.move";
+    Ok(if let Some(pair) = p.get("point_to_point") {
+        let Some([from, to]) = pair.as_array().map(Vec::as_slice) else {
+            return Err(bad(cmd, "point_to_point needs a From and a To point"));
+        };
+        let world = s.world_state()?;
+        let pick = |v: &Value, label: &str| -> Result<_> {
+            // A corner shared by touching bodies needs an owner. Never use the first body in model order.
+            if v.get("type").is_none()
+                && let Some(at) = v.get("vertex").and_then(vec3)
+            {
+                let owner = v.get("body").and_then(Value::as_str);
+                let mut corners = world
+                    .bodies
+                    .iter()
+                    .filter(|b| !b.body.is_mesh() && owner.is_none_or(|n| n == b.name))
+                    .filter_map(|b| solidcraft_doc::construct::move_corner(b, at));
+                let Some(corner) = corners.next() else { return Err(bad(cmd, format!("{label}: select a body corner"))) };
+                if corners.next().is_some() {
+                    return Err(bad(cmd, format!("{label}: name the body at this shared corner")));
+                }
+                return Ok(corner);
+            }
+            let mut geo = super::construct::geo_in(s, Some(v), cmd, label, &world)?;
+            if let solidcraft_doc::construct::GeoRef::Face { body, .. } = &mut geo
+                && let Some(name) = v.get("body").and_then(Value::as_str)
+            {
+                *body = Some(BodyName(name.to_owned()));
+            }
+            Ok(geo)
+        };
+        Some(Box::new([pick(from, "From")?, pick(to, "To")?]))
+    } else {
+        None
+    })
+}
+
+/// When one gesture makes several independent features the first one can
+/// move the source. Resolve both picks once before splitting the translation.
+fn shared_move_offset(s: &Session, p: &Value) -> Result<Value> {
+    let Some(points) = move_points(s, p)? else { return Ok(p.clone()) };
+    let world = s.world_state()?;
+    let delta = solidcraft_doc::construct::move_delta(&s.placed_document(), &world, &points, &solidcraft_doc::IDENTITY)?;
+    let mut fixed = p.clone();
+    if let Some(obj) = fixed.as_object_mut() {
+        obj.remove("point_to_point");
+        obj.insert("translate".into(), json!(point_expr(delta)));
+    }
+    Ok(fixed)
+}
+
 fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.move";
     let bodies = string_list(cmd, p, "bodies")?;
@@ -5390,28 +5447,10 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !body_features.is_empty() {
         check_feature_body_frames(s, cmd, &bodies, &body_features, "moved")?;
     }
-    let translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
+    let mut translate = point_param(s, p, "translate", cmd)?.unwrap_or_else(|| point_expr(Vec3::ZERO));
     let origin = point_param(s, p, "origin", cmd)?;
     let rotate_about = move_turn_about(s, p, cmd)?;
-    let point_to_point = if let Some(pair) = p.get("point_to_point") {
-        let Some([from, to]) = pair.as_array().map(Vec::as_slice) else {
-            return Err(bad(cmd, "point_to_point needs a From and a To point"));
-        };
-        let world = s.world_state()?;
-        let pick = |v: &Value, label: &str| -> Result<_> {
-            let mut geo = super::construct::geo_in(s, Some(v), cmd, label, &world)?;
-            if let solidcraft_doc::construct::GeoRef::Face { body, .. } = &mut geo
-                && let Some(name) = v.get("body").and_then(Value::as_str)
-            {
-                *body = Some(BodyName(name.to_owned()));
-            }
-            solidcraft_doc::construct::move_point(&s.doc, &world, &geo).map_err(|why| bad(cmd, format!("{label}: {why}")))?;
-            Ok(geo)
-        };
-        Some(Box::new([pick(from, "From")?, pick(to, "To")?]))
-    } else {
-        None
-    };
+    let point_to_point = move_points(s, p)?;
     let copy = bool_(p, "copy").unwrap_or(false);
     // The command boundary captures these before instance names become definition names.
     let copy_frames: Vec<solidcraft_doc::Mat> = if copy && !bodies.is_empty() {
@@ -5426,6 +5465,19 @@ fn move_body_feature(s: &mut Session, p: &Value) -> Result<Value> {
     };
     if !copy_frames.is_empty() && (copy_frames.len() != bodies.len() || copy_frames.iter().any(|m| !solidcraft_doc::valid_transfer_matrix(m))) {
         return Err(bad(cmd, "invalid copy placements"));
+    }
+    if let Some(points) = &point_to_point {
+        let doc = s.placed_document();
+        let state = s.model.state();
+        let frame = if let Some(frame) = copy_frames.first() {
+            solidcraft_doc::mat_mul(&doc.component_transform(s.active_component), frame)
+        } else {
+            let names = resolved_body_names(s, &bodies, &body_features);
+            let first = names.iter().find_map(|name| state.body(name)).ok_or_else(|| bad(cmd, "the moved body is missing"))?;
+            doc.body_frame_at(first, &[])?
+        };
+        let world = s.world_state()?;
+        translate = point_expr(solidcraft_doc::construct::move_delta(&doc, &world, points, &frame).map_err(|e| bad(cmd, e.to_string()))?);
     }
     let sources = if copy { resolved_body_names(s, &bodies, &body_features) } else { Vec::new() };
     // The joints on the parts whose bodies move keep them where they are moved (#26624): the

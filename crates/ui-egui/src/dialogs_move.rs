@@ -72,6 +72,18 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
     v
 }
 
+/// A saved Move has one destination. Picking another one replaces it. Only a
+/// new Move can make several copies by adding destinations (#22900).
+fn edit_inputs(mode: usize) -> Vec<SelInput> {
+    let mut rows = inputs(mode);
+    if mode == POINT_TO_POINT
+        && let Some(to) = rows.get_mut(2)
+    {
+        to.multi = false;
+    }
+    rows
+}
+
 /// The Object row (above Selection). Object follows what is picked, and choosing it turns the
 /// picks into that kind ([`switch_object`]). An edited Move feature moves bodies alone.
 pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
@@ -144,7 +156,7 @@ fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     if let (Some([cx, cy, cz]), Kind::Move { x, y, z, .. }) = (carried, &mut d.kind) {
         (*x, *y, *z) = (cx, cy, cz);
     }
-    d.inputs = inputs(m);
+    d.inputs = if d.editing.is_some() { edit_inputs(m) } else { inputs(m) };
     if let Some(i) = d.inputs.first_mut() {
         i.items = bodies;
     }
@@ -1732,30 +1744,72 @@ fn move_pick(app: &SolveApp, d: &Dialog, row: usize, p: Vec3) -> Result<Value, S
     {
         return Ok(saved["reference"].clone());
     }
+    use solidcraft_engine::doc::{construct, naming};
+    use solidcraft_engine::snap::SnapKind;
     let fixed = || json!({"point": [p.x, p.y, p.z]});
+    let world = || match d.editing {
+        Some((id, _)) => solidcraft_engine::doc::world_state(&app.session.placed_document(), &app.session.model.state_before(id))
+            .map(std::sync::Arc::new)
+            .map_err(|e| e.to_string()),
+        None => Ok(crate::open_meshing::session_world(&app.session)),
+    };
+    let face = |body: &str, index: usize| -> Result<Value, String> {
+        let st = world()?;
+        let b = st.body(body).ok_or("select the face again")?;
+        let names = naming::face_names(b);
+        let name = names.get(index).filter(|n| !n.is_empty()).ok_or("select the face again")?;
+        Ok(json!({"type":"face","name":name,"at":[p.x,p.y,p.z],"body":body}))
+    };
     match pick {
-        Sel::Face { .. } | Sel::Edge { .. } => {
-            let st = match d.editing {
-                Some((id, _)) => std::sync::Arc::new(
-                    solidcraft_engine::doc::world_state(&app.session.doc, &app.session.model.state_before(id)).map_err(|e| e.to_string())?,
-                ),
-                None => crate::open_meshing::session_world(&app.session),
-            };
-            match pick {
-                Sel::Face { body, index, .. }
-                    if st.body(body).and_then(|b| b.body.face_centroid(*index).ok().flatten()).is_some_and(|(_, c)| c.dist(p) < 1e-7) =>
-                {
-                    Ok(json!({"face": [p.x, p.y, p.z], "body": body}))
-                }
-                Sel::Edge { body, index, point } if crate::dialogs::edge_circle_in(&st, body, *index).is_some() => {
-                    Ok(json!({"edge": [point.x, point.y, point.z], "body": body}))
-                }
-                _ => Ok(fixed()),
+        Sel::Face { body, index, .. } => {
+            if world()?.body(body).and_then(|b| b.body.face_centroid(*index).ok().flatten()).is_some_and(|(_, c)| c.dist(p) < 1e-7) {
+                face(body, *index)
+            } else {
+                Ok(fixed())
             }
+        }
+        Sel::Edge { body, index, point } => {
+            let st = world()?;
+            if crate::dialogs::edge_circle_in(&st, body, *index).is_none() {
+                return Ok(fixed());
+            }
+            let b = st.body(body).ok_or("select the edge again")?;
+            let names = naming::edge_names(b);
+            let name = names.get(*index).filter(|n| !n.is_empty()).ok_or("select the edge again")?;
+            Ok(json!({"type":"edge","at":[point.x,point.y,point.z],"name":name}))
         }
         Sel::ExternalSketchPoint { sketch, id } => Ok(json!({"sketch": sketch, "point": id})),
         Sel::PlacedSketchPoint { .. } => Ok(fixed()),
-        Sel::Vertex { body, .. } if body.is_empty() && crate::snap_wake::snapped(app, p).is_none() => Ok(fixed()),
+        Sel::Vertex { body, .. } => {
+            if let Some((item, snap)) = crate::snap_wake::snapped(app, p).filter(|(_, s)| s.body == *body) {
+                if let Sel::Face { index, .. } = item {
+                    if snap.kind == SnapKind::FaceCentre {
+                        return face(body, *index);
+                    }
+                    if matches!(snap.kind, SnapKind::Middle | SnapKind::Centre)
+                        && let Some(edge) = solidcraft_engine::snap::snap_points_from(&app.session, item)
+                            .into_iter()
+                            .find(|(candidate, _)| candidate == snap)
+                            .and_then(|(_, source)| source.edge)
+                    {
+                        return Ok(json!({"type":"snap","of":{"type":"edge","at":[edge.x,edge.y,edge.z]},"kind":snap.kind,"at":[p.x,p.y,p.z]}));
+                    }
+                }
+                if body.is_empty() || matches!(snap.kind, SnapKind::Middle | SnapKind::Centre) {
+                    return crate::dialogs::construct_ref(app, pick);
+                }
+            }
+            if body.is_empty() {
+                return Ok(fixed());
+            }
+            let st = world()?;
+            let b = st.body(body).ok_or("select the vertex again")?;
+            if b.body.is_mesh() {
+                return Ok(fixed());
+            }
+            let vertex = construct::move_corner(b, p).ok_or("select a distinct body corner")?;
+            Ok(json!(vertex))
+        }
         _ => crate::dialogs::construct_ref(app, pick),
     }
 }
@@ -2260,8 +2314,7 @@ pub fn for_feature(
     let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // The point an edited turn goes through, for Pivot X, Y and Z.
     let saved_pivot = origin.clone().filter(|_| angle.is_some() && about.is_none()).map(|o| o.map(String::from));
-    // A move that only translates reopens in Translate, whichever type made it: the move keeps no
-    // type, and Free Move would show the same values beside angles it doesn't have.
+    // Older translations have no picks. Never infer a pair from their offset.
     let mode = if matches!(feature, solidcraft_engine::doc::FeatureKind::Move { point_to_point: Some(_), .. }) {
         POINT_TO_POINT
     } else if angle.is_some() && (world.is_none() || about.is_some()) && still {
@@ -2316,7 +2369,7 @@ pub fn for_feature(
         }
     }
     d.kind = k;
-    d.inputs = inputs(mode);
+    d.inputs = edit_inputs(mode);
     if let Some(origin) = saved_pivot {
         show_saved_pivot(doc, d, origin, mode);
     }

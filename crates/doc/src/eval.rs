@@ -10404,10 +10404,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
     let mut has_captured_anchor = false;
     if let FeatureKind::Move { point_to_point: Some(points), bodies, .. } = &f.kind {
         for pick in points.iter() {
+            if let crate::construct::GeoRef::Datum { datum } = pick {
+                reads.paths.push(datum.path.clone());
+            }
             reads.geo_with_anchor(doc, 0, st, pick, &mut h, &mut has_captured_anchor);
         }
         if let Some(first) = bodies.first() {
-            reads.placed_body(st, first);
+            reads.placed_body(st, &first.0);
+        } else {
+            reads.all = true;
         }
     }
     if let FeatureKind::Mirror { plane, .. } = &f.kind
@@ -14977,20 +14982,23 @@ pub(crate) fn move_motion(
     f: &Feature,
     warning: &mut Option<String>,
 ) -> Result<(Vec3, Vec3, Vec3, f64)> {
-    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, .. } = &f.kind else {
+    let FeatureKind::Move { bodies, body_features, translate, point_to_point, rotate_axis, rotate_about, origin, angle, copy_frames, .. } = &f.kind
+    else {
         return Err(DocError::Invalid("not a move".into()));
     };
     let t = if let Some(points) = point_to_point {
         let world = world_state(doc, st)?;
-        let from = crate::construct::move_point(doc, &world, &points[0])?;
-        let to = crate::construct::move_point(doc, &world, &points[1])?;
-        let first = bodies
-            .iter()
-            .find_map(|name| st.body(&name.0))
-            .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)));
-        let frame = first.map(|b| body_world(doc, b)).unwrap_or(crate::IDENTITY);
-        let inverse = crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid("invalid Move frame".into()))?;
-        crate::apply_vector(&inverse, to - from)
+        let frame = if let Some(copy_frame) = copy_frames.first() {
+            crate::mat_mul(&doc.component_transform(f.component), copy_frame)
+        } else {
+            let first = bodies
+                .iter()
+                .find_map(|name| st.body(&name.0))
+                .or_else(|| body_features.iter().flat_map(|id| st.feature_body_names(id.0)).find_map(|name| st.body(name)))
+                .ok_or_else(|| DocError::Invalid("the moved body is missing".into()))?;
+            body_world(doc, first)
+        };
+        crate::construct::move_delta(doc, &world, points, &frame)?
     } else {
         Vec3::new(val(vals, &translate[0], Kind::Length)?, val(vals, &translate[1], Kind::Length)?, val(vals, &translate[2], Kind::Length)?)
     };

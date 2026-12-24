@@ -853,33 +853,123 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     }
 }
 
-/// Resolve a Move pick against the model immediately before its own step. A lost
-/// named corner must not fall through to the nearest vertex of a different part.
+// A Move cannot choose among copies or fragments by distance to a stale coordinate.
+fn move_edge<'a>(st: &'a ModelState, name: &str) -> Option<(&'a ModelBody, usize)> {
+    let mut found = None;
+    for b in bodies(st) {
+        let edges = crate::naming::edge_name_index(b);
+        for (index, edge) in edges.names.iter().enumerate() {
+            if edge == name {
+                if name.is_empty() || found.is_some() {
+                    return None;
+                }
+                found = Some((b, index));
+            }
+        }
+    }
+    found
+}
+
+/// Capture a corner on the picked body, even if another body touches it.
+pub fn move_corner(b: &ModelBody, at: Vec3) -> Option<GeoRef> {
+    let topology = b.body.topology();
+    let mut candidates = (0..topology.vertex_count()).filter(|&i| b.body.vertex_point(i).is_some_and(|p| p.dist(at) <= point_tolerance(at)));
+    let vertex = candidates.next()?;
+    if candidates.next().is_some() {
+        return None;
+    }
+    let names = crate::naming::edge_name_index(b);
+    let edges: Vec<_> = names
+        .names
+        .iter()
+        .enumerate()
+        .filter(|(index, name)| !name.is_empty() && topology.edge_vertices(*index).is_some_and(|ends| ends.iter().any(|v| *v as usize == vertex)))
+        .map(|(_, name)| name.clone())
+        .collect();
+    (2..=MAX_VERTEX_EDGES).contains(&edges.len()).then_some(GeoRef::Vertex { at, edges: Some(edges) })
+}
+
+fn move_vertex(st: &ModelState, names: &[String]) -> Option<Vec3> {
+    if !(2..=MAX_VERTEX_EDGES).contains(&names.len()) {
+        return None;
+    }
+    let mut edges = names.iter().map(|name| move_edge(st, name));
+    let (b, first) = edges.next()??;
+    let topology = b.body.topology();
+    let mut common = topology.edge_vertices(first)?.to_vec();
+    let mut seen = vec![first];
+    for edge in edges {
+        let (owner, index) = edge?;
+        if !std::ptr::eq(b, owner) || seen.contains(&index) {
+            return None;
+        }
+        seen.push(index);
+        let ends = topology.edge_vertices(index)?;
+        common.retain(|v| ends.contains(v));
+    }
+    common.dedup();
+    let [vertex] = common.as_slice() else { return None };
+    b.body.vertex_point(*vertex as usize)
+}
+
+fn move_face<'a>(st: &'a ModelState, pick: &GeoRef) -> Option<(&'a ModelBody, usize)> {
+    let GeoRef::Face { name: Some(name), body, .. } = pick else { return None };
+    let mut found = None;
+    for b in bodies(st).filter(|b| body.as_ref().is_none_or(|owner| owner.0 == b.name)) {
+        for (index, face) in crate::naming::face_names(b).iter().enumerate() {
+            if crate::naming::strip_piece(face) == crate::naming::strip_piece(name) {
+                if face != name || name.is_empty() || found.is_some() || !crate::naming::face_name_exact(b, index) {
+                    return None;
+                }
+                found = Some((b, index));
+            }
+        }
+    }
+    found
+}
+
+/// The same offset is captured for older readers and recomputed for the Move.
+/// Both points are in world coordinates, so only the vector changes frame.
+pub fn move_delta(doc: &Document, world: &ModelState, points: &[GeoRef; 2], frame: &crate::Mat) -> Result<Vec3> {
+    let from = move_point(doc, world, &points[0])?;
+    let to = move_point(doc, world, &points[1])?;
+    let inverse = crate::mat_inverse(frame).ok_or_else(|| bad("invalid Move frame"))?;
+    Ok(crate::apply_vector(&inverse, to - from))
+}
+
+/// Resolve a pick in the placed model just before the Move. A missing
+/// reference needs repair, even if another corner now occupies the old point.
 pub fn move_point(doc: &Document, st: &ModelState, pick: &GeoRef) -> Result<Vec3> {
     let lost = || bad("the Move point is missing or ambiguous. Edit the Move and pick it again");
+    let vals = BTreeMap::new();
+    let ctx = Ctx { doc, st, vals: &vals, component: 0, depth: 0 };
     let p = match pick {
-        GeoRef::Vertex { at, edges: Some(names) } => named_vertex(st, *at, names).ok_or_else(lost)?,
-        GeoRef::Face { at, name: Some(name), body } => {
-            let (b, index, _) = face_of(st, *at, &Some(name.clone()), body)?;
-            let faces = crate::naming::face_names(b);
-            let base = crate::naming::strip_piece(name);
-            if faces.iter().filter(|n| crate::naming::strip_piece(n) == base).count() != 1 {
-                return Err(lost());
-            }
+        GeoRef::Vertex { edges: Some(names), .. } => move_vertex(st, names).ok_or_else(lost)?,
+        GeoRef::Face { .. } => {
+            let (b, index) = move_face(st, pick).ok_or_else(lost)?;
             b.body.face_centroid(index).ok().flatten().map(|(_, p)| p).ok_or_else(lost)?
         }
-        GeoRef::Edge { at, name: Some(name) } => {
-            let (body, hit) = named_edge(st, *at, name).ok_or_else(lost)?;
-            kernel::datum::edge_circle(&body.body, hit.edge).map_err(|_| lost())?.0
+        GeoRef::Edge { name: Some(name), .. } => {
+            let (body, edge) = move_edge(st, name).ok_or_else(lost)?;
+            kernel::datum::edge_circle(&body.body, edge).map_err(|_| lost())?.0
         }
-        GeoRef::Origin
-        | GeoRef::Point { .. }
-        | GeoRef::SketchPoint { .. }
-        | GeoRef::ConstructPoint { .. }
-        | GeoRef::Datum { .. }
-        | GeoRef::Snap { .. } => {
-            let vals = BTreeMap::new();
-            point(&Ctx { doc, st, vals: &vals, component: 0, depth: 0 }, pick)?
+        GeoRef::Snap { of, kind, at, end } => match of.as_ref() {
+            GeoRef::Face { .. } => {
+                move_face(st, of).ok_or_else(lost)?;
+                if end.is_none() && (*kind == SnapAt::Middle || face_axis_ends(st, of).is_some() || face_circular_centres(st, of).is_some()) {
+                    return Err(lost());
+                }
+                snap_point(st, of, *kind, *at, *end)?
+            }
+            GeoRef::Edge { name: Some(name), .. } => {
+                move_edge(st, name).ok_or_else(lost)?;
+                snap_point_ctx(&ctx, of, *kind, *at)?
+            }
+            GeoRef::SketchCurve { .. } => snap_point_ctx(&ctx, of, *kind, *at)?,
+            _ => return Err(lost()),
+        },
+        GeoRef::Origin | GeoRef::Point { .. } | GeoRef::SketchPoint { .. } | GeoRef::ConstructPoint { .. } | GeoRef::Datum { .. } => {
+            point(&ctx, pick)?
         }
         _ => return Err(lost()),
     };

@@ -519,6 +519,38 @@ fn a_move_split_by_frame_replies_with_its_first_features_name() {
     assert_eq!(reply["name"].as_str(), s.doc.feature(first).map(|f| f.name.as_str()), "{reply}");
 }
 
+#[test]
+fn point_to_point_split_across_frames_reads_the_source_before_moving_either_body() {
+    let (mut s, _) = turned_part(
+        |s| {
+            run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"PartBox"}));
+        },
+        true,
+        (Active::Root, true),
+    );
+    run(&mut s, "solid.box", json!({"length":2,"width":2,"height":2,"body_name":"RootBox"}));
+    let before = world_bbox(&s, "PartBox");
+    run(&mut s, "solid.move", json!({"bodies":["RootBox","PartBox"],"point_to_point":[{"vertex":[0,0,0],"body":"RootBox"},{"point":[0,0,3]}]}));
+    let delta = Vec3::new(0., 0., 3.);
+    assert!(near(world_bbox(&s, "RootBox").0, delta));
+    assert!(near(world_bbox(&s, "PartBox").0, before.0 + delta));
+}
+
+#[test]
+fn point_to_point_moves_a_turned_body_by_the_world_delta_once() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length":4,"width":3,"height":2,"body_name":"Block"}));
+    };
+    let (mut s, frame) = turned_part(block, true, (Active::Root, true));
+    let before = world_bbox(&s, "Block");
+    let from = shown(&frame, 0., 0., 0.);
+    let to = shown(&frame, 2., 3., 4.);
+    run(&mut s, "solid.move", json!({"bodies":["Block"],"point_to_point":[{"vertex":from},{"point":to}]}));
+    let after = world_bbox(&s, "Block");
+    let delta = solidcraft_doc::apply_vector(&frame, Vec3::new(2., 3., 4.));
+    assert!(near(after.0, before.0 + delta) && near(after.1, before.1 + delta));
+}
+
 /// A Move turning a part's block 10 deg about one of its top edges picked where the part is shown
 /// (#17974's turn), with the part, the root or another component active, the moves captured or
 /// not: the block turns about that edge, as it does in the part left where it was. With the root

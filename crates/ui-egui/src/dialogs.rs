@@ -6110,6 +6110,13 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Move { mode: crate::dialogs_move::POINT_TO_POINT, .. }) {
+        return match index {
+            1 => Some("move_from"),
+            2 => Some("move_to"),
+            _ => None,
+        };
+    }
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         return match index {
             0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
@@ -17206,9 +17213,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 .unwrap_or_else(|| feature_frame(s, f.component));
             crate::dialogs_move::for_feature(&s.doc, &mut d, kind, &frame);
             if let FeatureKind::Move { point_to_point: Some(points), .. } = kind {
-                let before = solidcraft_engine::doc::world_state(&s.doc, &s.model.state_before(id)).ok()?;
+                let placed = s.placed_document();
+                let before = solidcraft_engine::doc::world_state(&placed, &s.model.state_before(id)).ok()?;
                 for (i, reference) in points.iter().enumerate() {
-                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&s.doc, &before, reference) else {
+                    let Ok(point) = solidcraft_engine::doc::construct::move_point(&placed, &before, reference) else {
                         // Leave a lost pick empty for repair instead of choosing another body.
                         continue;
                     };
