@@ -716,6 +716,34 @@ line) keep the one vertex: their offsets meet in one point. Parallel walls that 
 each other meet the moved face in no point; where their axes differ by a rounding, the reach
 proves that within a ball that must hold the extended face (`reach::corner_missed_near`).
 
+**Loops that come to touch.** A side drafted until its edge with the top touches a hole's rim
+leaves the top with two loops that touch at one point, T. The hole's wall and the drafted side
+meet in an ellipse that touches the top's plane at T from beyond it: under the top the two walls
+stay apart, and solid remains on both sides of T, so the right body has the top as one loop
+through T twice. In the top's plane the edge and the rim are tangent only within rounding, and
+the intersection of their trims finds one touch or two crossings far apart for the hair between
+them (`2√(2rδ)`, as for a line a hair inside a circle, [booleans.md](booleans.md) §6); the
+walls are the same in both. So the walls decide, before the contacts are told
+apart (`touches_of_parting_walls`, `offset_executive/crossing_loops.rs`): for a plane face whose
+two walls are a plane and a cylinder, each on its own equation, the heights of the walls'
+meeting over the face are `A ± ρ|u|` in closed form (`quadric::plane_cylinder_rise`), enclosed
+in rounded interval arithmetic, and where the least of them is not proved under the face by
+more than the rounding of the walls (`walls_meet_beyond_face`, `reach.rs`: the rounding two
+copies of one geometry differ by, read by `within_contact_tol` at a tolerance of zero, times
+`|u|`, by which the walls' lean turns a hair between the rims into a dip under the face) and
+its enclosure reaches no farther under the face than the contact tolerance, the contacts of the
+two edges are one touch at their middle, where the edges pass within the face's tolerance of
+each other.
+Both loops are cut there, each stretch that ends at the touch goes on along the other loop, and
+each wall's edge is split at it (`split_walls_at_crossings`); no wall is cut. A meeting proved
+to dip under the face passes through the body, however little, and its walls are cut along it
+as above. Walls that are tangent (a plane
+along the cylinder's axis, within the angle for parallel directions) meet along a line and stay
+refused (`OffsetFailure::WallsTouch`), and so does a touch at a vertex of either loop (a hole's
+seam), or between walls of any other kinds. Where the trims' intersection finds no contact at
+the face's tolerance, nothing is joined: the loops stay two, or, where they come within the
+body's own larger tolerance of each other, the face is refused as before.
+
 **A wall moved through a side.** A bore's wall moved sideways until it breaks through a side of
 the block leaves a slot. On the top and on the bottom the moved rim crosses the side's edge twice,
 but the two walls do not meet in a curve from one crossing of the top to the other: they meet
