@@ -1037,8 +1037,9 @@ fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body>
 /// The rounds all the way round a pocket's floor or a wall's foot, one of whose neighbours is
 /// curved (#38594). They meet in mitres at the walls' corners, so they are no tangent chain, and
 /// the planes alone do not close the gap: walls and floor extend, each on its own surface, until
-/// they meet. Only where every edge around the pick is smooth, as a round's are: a chamfer or a
-/// hole's wall is no round, and its refusal stands.
+/// they meet. Only where each face of the pick runs smoothly into both sides, the walls and the
+/// floor, as a round does: a chamfer or a hole's wall is no round, and its refusal stands. A round
+/// may also have an edge that is not smooth, where it runs past a corner onto the next wall.
 #[allow(clippy::print_stderr)]
 fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let rec = crate::native::brep_record(body)?;
@@ -1058,9 +1059,19 @@ fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             sides.iter().any(|f| del.contains(f)) && sides.iter().any(|f| !del.contains(f))
         })
         .collect();
-    eprintln!("PROBE around {around:?}: {} loops, smooth {:?}", loops_of(&rec, &around), crate::blend::smooth_joins(body, &around));
+    eprintln!("PROBE around {around:?}: {} loops, smooth {:?}", loops_of(&rec, &around).len(), crate::blend::smooth_joins(body, &around));
     // (the loops first: the proof that an edge is smooth can take long)
-    if loops_of(&rec, &around) != 2 || !crate::blend::smooth_joins(body, &around)?.into_iter().all(|smooth| smooth) {
+    let loops = loops_of(&rec, &around);
+    if loops.len() != 2 {
+        return Ok(None);
+    }
+    let smooth = crate::blend::smooth_joins(body, &around)?;
+    let runs_into = |f: usize, side: &BTreeSet<u32>| {
+        around.iter().zip(&smooth).any(|(&e, &smooth)| {
+            smooth && rec.edges.get(e).is_some_and(|edge| faces_of(edge).contains(&f) && edge.vertices.iter().any(|v| side.contains(v)))
+        })
+    };
+    if !del.iter().all(|&f| loops.iter().all(|side| runs_into(f, side))) {
         return Ok(None);
     }
     let healed = heal_extending(body, &rec, &del, Closing::Ring);
@@ -1071,8 +1082,9 @@ fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     }
 }
 
-/// How many groups `edges` of `rec` fall into, edges with a vertex in common in one group.
-fn loops_of(rec: &Brep, edges: &[usize]) -> usize {
+/// The groups `edges` of `rec` fall into, edges with a vertex in common in one group: the vertices
+/// of each.
+fn loops_of(rec: &Brep, edges: &[usize]) -> Vec<BTreeSet<u32>> {
     let mut groups: Vec<BTreeSet<u32>> = Vec::new();
     for edge in edges.iter().filter_map(|&e| rec.edges.get(e)) {
         let mut group: BTreeSet<u32> = edge.vertices.into_iter().collect();
@@ -1085,7 +1097,7 @@ fn loops_of(rec: &Brep, edges: &[usize]) -> usize {
         });
         groups.push(group);
     }
-    groups.len()
+    groups
 }
 
 /// The join of a body's faces across some of its record edges, as
