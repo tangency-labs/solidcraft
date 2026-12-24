@@ -255,16 +255,11 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
         .enumerate()
     {
         k.check_cancelled(OP_STRIP)?;
-        let Some(hulls) = boundary_hulls(k, brep, face, own_plane, sine)? else {
-            continue;
-        };
-        let within = |sigma: f64| {
-            hulls
-                .iter()
-                .all(|hull| hull_within_band_on_side(hull, other_plane, flip * sigma, tol))
+        let within = |hull: &Hull, sigma: f64| {
+            hull_within_band_on_side(hull, other_plane, flip * sigma, tol)
         };
         if let Some(slot) = sides.get_mut(side) {
-            *slot = (within(1.0), within(-1.0));
+            *slot = boundary_sides(k, brep, face, own_plane, sine, within)?;
         }
     }
     let [(a_above, a_below), (b_above, b_below)] = sides;
@@ -281,43 +276,52 @@ pub(crate) fn crossing_inside_coincident_pair<O: ClassObject>(
 /// One edge's hull points, each with the error bound of its coordinates.
 type Hull = Vec<(Point3, f64)>;
 
-/// The hull points of every boundary edge of `face`, inner loops included, one list per
-/// edge, each with a bound on how far the face's own boundary near it can be in the
+/// Whether every boundary edge of `face`, inner loops included, is `within` on the side
+/// above (`1.0`) and on the side below (`-1.0`), judged by its hull points, each with a
+/// bound on how far the face's own boundary near it can be in the
 /// distance to the other plane ([`boundary_slack`]: the coordinates' error, the point's
 /// offset from the face's own plane `own`, and the edge's zone tolerance across the
-/// crossing, `sine` being the sine of the planes' angle); `None` when the face has no edges
+/// crossing, `sine` being the sine of the planes' angle); on neither when the face has no edges
 /// or an edge has no curve, no interval or no certain hull (a curve kind whose evaluation
 /// is not its control polygon's): the face then never qualifies.
 ///
 /// # Errors
 ///
 /// Those of the topology walk and the zone tolerances.
-fn boundary_hulls<O: ClassObject>(
+fn boundary_sides<O: ClassObject>(
     k: &Kernel,
     brep: &impl IntersectorBrepP2<O>,
     face: O,
     own: PlanePos,
     sine: f64,
-) -> Result<Option<Vec<Hull>>> {
-    let mut out = Vec::new();
-    for edge in brep.face_edges(face)? {
+    within: impl Fn(&Hull, f64) -> bool,
+) -> Result<(bool, bool)> {
+    const NEITHER: (bool, bool) = (false, false);
+    let (mut any, mut above, mut below) = (false, true, true);
+    for edge in brep.face_edges_kept(k, face)? {
         let edge_zone = object_zone_tol_3d(k, brep, Some(edge))?;
         let Some(ivl) = brep.edge_interval(edge) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
         let Some(curve) = brep.edge_curve(edge).flatten().and_then(|c| brep.curve(c)) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
         let Some(hull) = curve.hull_points_over(&ivl) else {
-            return Ok(None);
+            return Ok(NEITHER);
         };
-        out.push(
-            hull.into_iter()
-                .map(|(q, e)| (q, boundary_slack(own, sine, edge_zone, q, e)))
-                .collect(),
-        );
+        let hull: Hull = hull
+            .into_iter()
+            .map(|(q, e)| (q, boundary_slack(own, sine, edge_zone, q, e)))
+            .collect();
+        any = true;
+        above = above && within(&hull, 1.0);
+        below = below && within(&hull, -1.0);
+        // (nothing a later edge could change)
+        if !above && !below {
+            return Ok(NEITHER);
+        }
     }
-    Ok((!out.is_empty()).then_some(out))
+    Ok((any && above, any && below))
 }
 
 /// How far, in the distance to the other plane, the face's own boundary can be from the hull
@@ -370,7 +374,7 @@ fn crosses_plane<O: ClassObject>(
     sine: f64,
 ) -> Result<bool> {
     let (mut above, mut below) = (false, false);
-    for edge in brep.face_edges(face)? {
+    for edge in brep.face_edges_kept(k, face)? {
         let (Some(curve), Some(ivl)) = (
             brep.edge_curve(edge).flatten().and_then(|c| brep.curve(c)),
             brep.edge_interval(edge),

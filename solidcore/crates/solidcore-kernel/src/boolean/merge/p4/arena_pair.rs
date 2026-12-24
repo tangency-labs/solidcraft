@@ -1739,6 +1739,22 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             .map(|e| hd(face.b, K_EDGE, e.index()))
             .collect())
     }
+    fn face_edges_kept(&self, k: &Kernel, face: H) -> crate::Result<Vec<H>> {
+        let kept = match self.brep(face) {
+            Some(b) if face.kind == K_FACE => {
+                crate::query::face::outline_memo::outline(k, b, fid(face))
+            }
+            _ => None,
+        };
+        match kept {
+            Some(outline) => Ok(outline
+                .edges()
+                .iter()
+                .map(|e| hd(face.b, K_EDGE, e.index()))
+                .collect()),
+            None => self.face_edges(face),
+        }
+    }
     fn edge_primary_edgeuse_orientation(&self, edge: H) -> crate::Result<Option<OrientType>> {
         let b = self.brep_r(edge)?;
         match eu1::primary_edgeuse(b, eid(edge))? {

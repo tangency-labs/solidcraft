@@ -1723,6 +1723,16 @@ fn point_classify_with_topology(
     let index = index.filter(|index| {
         tgt_loops.is_none_or(<[LoopId]>::is_empty) && index.walk.holds(f, tgt_loops_only)
     });
+    // (not upstream) else the one kept with the outline of a face with many edges
+    let outline = if index.is_none()
+        && vertex_index.is_none()
+        && tgt_loops.is_none_or(<[LoopId]>::is_empty)
+    {
+        super::outline_memo::outline(k, b, f)
+    } else {
+        None
+    };
+    let index = index.or_else(|| outline.as_ref()?.by_loops(k, b, tgt_loops_only));
 
     {
         // begin Scope for TargetPoint/Vertex intersection
@@ -1730,10 +1740,16 @@ fn point_classify_with_topology(
         // every vertex within max(face_tol, max_vertex_tol, pc.tol) of surf_pt is returned
         // in `face_vertices` order (non-finite tolerances or query coords fall back to all
         // indexed vertices), so a miss requires no full linear fallback scan.
-        // (the vertices of the caller's own index of the face are of the face as it is)
+        // (the vertices of the caller's own index of the face, and those of a kept outline,
+        // are of the face as it is; an outline without an index, for want of a trim, still
+        // has the vertices)
+        let own_vertices = index.map(|index| &index.vertices).or_else(|| {
+            let outline = outline.as_ref().filter(|_| !tgt_loops_only)?;
+            Some(outline.vertex_index())
+        });
         let vertex_index =
             vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
-        let verts = match index.map(|index| &index.vertices).or(vertex_index) {
+        let verts = match own_vertices.or(vertex_index) {
             Some(index) => {
                 if index.buckets.is_empty() && index.tail_vertices.is_empty() {
                     Vec::new()
@@ -3980,8 +3996,13 @@ fn curve_on_classify_body<O: ClassObject>(
                 )?;
             } else {
                 let edges = if let Some((own_e, ref vs)) = own_endpoints {
-                    let all_edges =
-                        face_edges(objects.brep(), f, cc.tgt_loops_only(), Some(&tgt_loops))?;
+                    // (not upstream) from the kept outline of a face with many edges
+                    let all_edges = match super::outline_memo::outline(k, objects.brep(), f)
+                        .filter(|_| tgt_loops.is_empty())
+                    {
+                        Some(outline) => outline.edges().to_vec(),
+                        None => face_edges(objects.brep(), f, false, Some(&tgt_loops))?,
+                    };
                     let mut kept = Vec::new();
                     for e in all_edges {
                         if e == own_e {

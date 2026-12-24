@@ -456,14 +456,10 @@ pub fn check_face_coordinates(
     f: FaceId,
     operation: &'static str,
 ) -> Result<()> {
-    use crate::limits::exceeds_coordinate_bound as beyond;
-    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
-    let box_beyond = |e: &Extent3d| {
-        (0..3).any(|i| {
-            let (lo, hi) = (e.min_at(i), e.max_at(i));
-            lo <= hi && (beyond(lo) || beyond(hi))
-        })
-    };
+    // (not upstream) the kept outline of a face with many edges has the answer for them
+    if super::outline_memo::outline(k, b, f).is_some_and(|o| o.within_bound()) {
+        return check_face_coordinates_checked(k, b, f, true, operation);
+    }
     let refuse = || {
         Err(SolidError::invalid_input(
             operation,
@@ -473,21 +469,16 @@ pub fn check_face_coordinates(
     let Ok(face) = b.face(f) else {
         return Ok(());
     };
-    for v in face_vertices(b, f, false, None).unwrap_or_default() {
-        if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
-            return refuse();
-        }
-    }
-    for e in face_edges(b, f).unwrap_or_default() {
-        if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
-            if boxes.normal.as_ref().is_some_and(box_beyond) {
-                return refuse();
-            }
-        }
+    let vertices = face_vertices(b, f, false, None).unwrap_or_default();
+    let edges = face_edges(b, f).unwrap_or_default();
+    if !outline_within_coordinate_bound(k, b, &vertices, &edges) {
+        return refuse();
     }
     if let Some(s) = face.surface.as_ref() {
         let uv_domain = face.uv_domain;
-        if surface_bounding_box(k, b, f, s, &uv_domain).is_ok_and(|e| box_beyond(&e)) {
+        if surface_bounding_box(k, b, f, s, &uv_domain)
+            .is_ok_and(|e| box_exceeds_coordinate_bound(&e))
+        {
             return refuse();
         }
     }
@@ -538,6 +529,25 @@ pub(crate) fn check_loopuse_coordinates(
         }
     }
     Ok(())
+}
+
+/// Whether the points of `vertices` and the loose boxes of `edges` are within the bound of
+/// [`check_face_coordinates`]; one that cannot be read is left to the query itself.
+pub(crate) fn outline_within_coordinate_bound(
+    k: &Kernel,
+    b: &Brep,
+    vertices: &[crate::topology::VertexId],
+    edges: &[EdgeId],
+) -> bool {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
+    !vertices
+        .iter()
+        .any(|&v| b.vertex(v).is_ok_and(|v| point_beyond(v.point)))
+        && !edges.iter().any(|&e| {
+            qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false)
+                .is_ok_and(|b| b.normal.as_ref().is_some_and(box_exceeds_coordinate_bound))
+        })
 }
 
 pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
