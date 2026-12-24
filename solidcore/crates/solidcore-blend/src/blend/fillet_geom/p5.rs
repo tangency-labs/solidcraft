@@ -2556,6 +2556,62 @@ impl FilletBrep {
             } else {
                 intersection
             };
+            if solidcore_kernel::attempts::enabled() {
+                let mut a = solidcore_kernel::attempts::begin("probe37809.side_cut");
+                a.note("surface2", &format_args!("{surface2_id:?}"));
+                a.note(
+                    "types",
+                    &format_args!(
+                        "{} / {:?}",
+                        fillet_surface1.type_string(),
+                        surface.as_ref().map(Surface::type_string)
+                    ),
+                );
+                a.note("ends", &format_args!("{start_pnt:?} {end_pnt:?}"));
+                a.note("tol", &approx_tol);
+                if let (Some(s), Ok(domain)) = (
+                    surface.as_ref(),
+                    fillet_surface1.natural_uv_domain_with_nurb(k),
+                ) {
+                    // every curve the general intersector gives, with its ends' distances
+                    let all = super::p2::srf_srf_intersection(
+                        k,
+                        None,
+                        None,
+                        None,
+                        None,
+                        &fillet_surface1,
+                        s,
+                        approx_tol,
+                        ang_tol,
+                        super::p2::SrfSrfOptions::default(),
+                    );
+                    a.note("fillet_domain", &format_args!("{domain:?}"));
+                    match all.map(|c| c.curve_3d) {
+                        Ok(Some(c)) => {
+                            let ivl = c.natural_interval();
+                            for t in [ivl.min(), ivl.max()] {
+                                if let Ok(p) = c.evaluate_point(k, t) {
+                                    a.note(
+                                        "longest_end",
+                                        &format_args!(
+                                            "{p:?} to start {} to end {}",
+                                            p.distance(start_pnt),
+                                            p.distance(end_pnt)
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        other => a.note("longest_end", &format_args!("{:?}", other.err())),
+                    }
+                }
+                match &intersection {
+                    Ok(c) if c.curve_3d.is_some() => a.built(),
+                    Ok(_) => a.none("no curve"),
+                    Err(e) => a.failed(e),
+                }
+            }
             match intersection {
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
                 Ok(c) if c.curve_3d.is_some() => new_curves = Some(c),

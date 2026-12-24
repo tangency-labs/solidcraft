@@ -1414,7 +1414,9 @@ impl FilletSession<'_> {
         // WR-661: the boundary an open result must keep to be kept.
         self.objects.open_input = OpenInput::capture(self.objects.target)?;
         self.with_filleting_context(k, |session, k| {
+            let step = solidcore_kernel::attempts::begin("probe37809.create_fillet_brep");
             let made = session.create_fillet_brep(k, error_out.as_deref_mut());
+            step.end(&made);
             if let Err(error) = &made {
                 // (not upstream, #11360) a failure never leaves the error info unset: a step
                 // that failed without noting why (a rollover's missing classification) notes
@@ -1481,7 +1483,9 @@ impl FilletSession<'_> {
             // with the sheet's boundary)
             let sectioned = session.executive.open_ends.iter().any(|end| end.section);
             if open_setback || sectioned || session.executive.cliff_overflow {
+                let tried = solidcore_kernel::attempts::begin("probe.trim_at_creases");
                 let result = session.trim_at_creases(k);
+                tried.end(&result);
                 // not the fork's (#27668): an overflow into the material at an end of mixed
                 // convexity that does not trim names the size that stays on its face
                 let result = session.refuse_end_overflow_not_trimmed(k, result);

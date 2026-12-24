@@ -170,6 +170,10 @@ fn takes_off_past_the_sheet<'a>(
             for i in 0..=4_u32 {
                 let p = c.evaluate_point(k, ivl.evaluate(f64::from(i) / 4.0))?;
                 if !reach.contains_point(p, tol) {
+                    let mut a = solidcore_kernel::attempts::begin("probe37809.past_sheet");
+                    a.note("sample", &format_args!("{f:?} {e:?} {i} {p:?}"));
+                    a.note("box", &format_args!("{:?} {:?}", reach.min(), reach.max()));
+                    a.none("");
                     return Ok(true);
                 }
             }
@@ -4222,6 +4226,45 @@ impl FilletSession<'_> {
                     }
                 }
             }
+        }
+        if solidcore_kernel::attempts::enabled() {
+            let mut a = solidcore_kernel::attempts::begin("probe37809.trim");
+            a.note("tols", &format_args!("{tol} {on_tol}"));
+            let k: &Kernel = k;
+            let ends = |b: &Brep, e: EdgeId| -> Result<[Point3; 2]> {
+                let c = edge_curve(k, b, e)?;
+                let ivl = edge::interval(b, e)?;
+                Ok([
+                    c.evaluate_point(k, ivl.min())?,
+                    c.evaluate_point(k, ivl.max())?,
+                ])
+            };
+            for f in crate::topology::brep::p1::faces(target, None)? {
+                let kind = face::p2::surface(target, f)?.map(Surface::type_string);
+                a.note(
+                    "face",
+                    &format_args!(
+                        "{f:?} {kind:?} gone {} cut {}",
+                        gone_order.contains(&f),
+                        cut.contains(&f)
+                    ),
+                );
+            }
+            for &e in &lamina_edges {
+                a.note("sheet_edge", &format_args!("{e:?} {:?}", ends(&sheet, e)?));
+            }
+            for &e in &target_edges {
+                a.note(
+                    "edge",
+                    &format_args!(
+                        "{e:?} imprinted {} {:?} {:?}",
+                        imprinted.contains(&e),
+                        ends(target, e)?,
+                        edge::faces(target, e, None)?
+                    ),
+                );
+            }
+            a.none("");
         }
         // T-5609 (not the fork's): the material a blend past its faces takes off lies between
         // its sheet and the blended edges, so a face reached past the box of the two is a face

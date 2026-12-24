@@ -19,6 +19,9 @@ pub mod p2;
 pub mod p3;
 mod seam_straddle;
 
+#[cfg(test)]
+pub(crate) use coincident_strip::overlap_probe;
+
 pub use p1::{
     EdgeFaceIntersect, ExistingSsi, FaceFaceCoincidence, FaceFaceIntersect, ImprintFace,
     IntersectionResults, IntersectionTable, IntersectorBrep, MateMap, Reason, Relations,

@@ -2861,7 +2861,7 @@ pub struct ProtoTopologyManager<O> {
     declared_contacts: Vec<DeclaredContact>,
     /// Not upstream: the uncertainty regions of the points each listed proto vertex was
     /// made of or took in ([`ProtoTopologyManager::find_proto_vertex_within`]).
-    regions: Vec<(ProtoVertexId, DeclaredContact)>,
+    pub(crate) regions: Vec<(ProtoVertexId, DeclaredContact)>,
     /// Not upstream: the points a listed proto vertex took in on one face of a B-rep across
     /// that face's seam from a definition of its own on the same objects
     /// ([`ProtoTopologyManager::note_seam_straddle`]).

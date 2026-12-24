@@ -1729,6 +1729,35 @@ pub fn finish_under(
     finish_under_or_keep(k, b, expect, contract).map(|r| r.map_err(|(e, _)| e))
 }
 
+/// Probe (#35695), recorded only with the feature `attempts`: the ends of each edge of the
+/// refused `b` that one face alone uses, and how many edges more than two faces use.
+fn note_open_edges(b: &Brep) {
+    if !crate::attempts::enabled() {
+        return;
+    }
+    let mut noted = crate::attempts::begin("probe.open_edges");
+    let (mut open, mut over) = (0_usize, 0_usize);
+    for &e in b.edge_list() {
+        if solidcore::topology::edge::faces(b, e, None).is_ok_and(|f| f.len() > 2) {
+            over += 1;
+        }
+        if !edgeuse_p1::edge_is_lamina(b, e).unwrap_or(false) {
+            continue;
+        }
+        open += 1;
+        let ends = solidcore::topology::edge::start_end_vertices(b, e).unwrap_or((None, None));
+        let at = |v: Option<solidcore::topology::VertexId>| {
+            v.and_then(|v| solidcore::topology::vertex::point(b, v).ok())
+                .map(|p| format!("({:.4} {:.4} {:.4})", p.x, p.y, p.z))
+                .unwrap_or_default()
+        };
+        noted.note("open", &format_args!("{} {}", at(ends.0), at(ends.1)));
+    }
+    noted.note("open_count", &open);
+    noted.note("over_two_faces", &over);
+    noted.none("the refused result");
+}
+
 /// As [`finish_under`], returning the refused `Brep` beside its error so a caller on the
 /// refusal path can inspect it without copying on the success path.
 pub(crate) fn finish_under_or_keep(
@@ -1747,6 +1776,7 @@ pub(crate) fn finish_under_or_keep(
         && !is_manifold_solid(&b)?
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
+        note_open_edges(&b);
         return Ok(Err((Error::NotSolid, b)));
     }
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {

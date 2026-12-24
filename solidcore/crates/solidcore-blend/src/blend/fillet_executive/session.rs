@@ -5124,6 +5124,18 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             // WR-674: a round's end where its edge runs on tangentially is left open too.
             let dropped =
                 corner.drop_end_rib(k, target, pseudo, cliff_overflow, true, &mut note_open_end)?;
+            // Probe (#35695), recorded only with the feature `attempts`: how each end was made
+            if solidcore_kernel::attempts::enabled() {
+                let mut noted = solidcore_kernel::attempts::begin("probe.end_rib");
+                if let Some(p) = corner
+                    .vertex
+                    .and_then(|v| crate::topology::vertex::point(target, v).ok())
+                {
+                    noted.note("at", &format_args!("({:.4} {:.4} {:.4})", p.x, p.y, p.z));
+                }
+                noted.note("dropped", &format_args!("{dropped:?}"));
+                noted.built();
+            }
             executive.open_ends.append(&mut open_ends);
             if dropped == EndRibDrop::GlobalMerge {
                 executive.options.global_merge = true;

@@ -3587,6 +3587,24 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                     end_fit = false;
                 }
             }
+            if solidcore_kernel::attempts::enabled() {
+                let mut a = solidcore_kernel::attempts::begin("probe37809.choice");
+                a.note(
+                    "rails",
+                    &format_args!(
+                        "fit {} over {} material {} wraps {} across {:?} back {:?} cliffs {continued}",
+                        judged.fit,
+                        judged.rolls_over,
+                        judged.into_material,
+                        judged.wraps_past_both_ends,
+                        judged.left_across,
+                        judged.return_across
+                    ),
+                );
+                a.note("end_sections_fit", &end_fit);
+                a.note("mixed_end_run", &end_run.is_some());
+                a.none("");
+            }
             if judged.fit && end_fit && !continued {
                 continue;
             }

@@ -975,6 +975,272 @@ fn offset_bound(p0: Point3, dir: Vec3, off: Vec3, q: Point3, e: f64) -> f64 {
     ((r - off).length() + 4.0 * gamma(8) * w.length() + 4.0 * e) * (1.0 + gamma(4))
 }
 
+/// A probe for #38144, not a check: two boxes turned by about 6e-5 rad against each other whose
+/// top faces stay within the tolerance of each other over their whole overlap lose their
+/// intersection, and reading does not settle at which step. Each test switches the printing on
+/// for its own thread, runs one operation and fails on purpose, so that CI shows the steps: the
+/// curves of each face pair, the edge and vertex definitions made of them, the edges the two
+/// bodies share, how each face is read at a shared edge, and the faces kept.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::panic, clippy::print_stdout)]
+pub(crate) mod overlap_probe {
+    use super::*;
+    use crate::boolean::api_brep::{boolean_difference, boolean_intersection, boolean_union};
+    use crate::geom::axis2_placement::Axis2Placement;
+    use crate::kernel::UpstreamFixes;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::primitive::api_primitives::create_box;
+    use crate::topology::edge::RadialSector;
+    use crate::topology::edgeuse::p1 as eu;
+    use crate::topology::proto_topology::p1::api_transform::{api_transform, TransformObject};
+    use crate::topology::proto_topology::ProtoTopologyManager;
+    use crate::topology::FaceId;
+    use std::cell::Cell;
+
+    thread_local! {
+        static ON: Cell<bool> = const { Cell::new(false) };
+    }
+
+    fn on() -> bool {
+        ON.with(Cell::get)
+    }
+
+    fn at(p: Point3) -> String {
+        format!("({:.9}, {:.9}, {:.9})", p.x, p.y, p.z)
+    }
+
+    fn name<O: ClassObject>(g: &impl ClassGeometry<O>, o: Option<O>) -> String {
+        o.and_then(|o| g.topology_entity(o))
+            .map_or_else(|| "-".to_owned(), |(_, e)| format!("{e:?}"))
+    }
+
+    /// The curves of each face pair, with what each end and middle lies on in both bodies.
+    pub(crate) fn curves<O: ClassObject>(
+        k: &Kernel,
+        g: &impl IntersectorBrepP2<O>,
+        title: &str,
+        pairs: &[FacePairIntersection<O>],
+    ) {
+        if !on() {
+            return;
+        }
+        println!("## {title}: {} face pairs", pairs.len());
+        for (f1, f2, coincident, fi, points) in pairs {
+            let (n1, n2) = (name(g, Some(*f1)), name(g, Some(*f2)));
+            println!("pair {n1} x {n2}, one surface: {coincident}");
+            for p in points {
+                println!("  single point {}", at(*p));
+            }
+            for (cc1, cc2) in fi.cc1.iter().zip(&fi.cc2) {
+                let Some(curve) = cc1.curve().and_then(|c| ClassGeometry::curve(g, c)) else {
+                    println!("  a curve that cannot be resolved");
+                    continue;
+                };
+                for i in 0..cc1.size() {
+                    let (a, b) = (cc1.at(i).unwrap(), cc2.at(i).unwrap());
+                    let end = |t: f64| {
+                        curve
+                            .evaluate_point(k, t)
+                            .map_or_else(|_| "?".to_owned(), at)
+                    };
+                    println!("  {} to {}", end(a.interval.min()), end(a.interval.max()));
+                    for (body, c) in [(1, a), (2, b)] {
+                        let on = [&c.start, &c.mid, &c.end]
+                            .map(|pc| format!("{:?} {}", pc.point_class(), name(g, pc.object())));
+                        println!("    body {body}: {}", on.join(" | "));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every vertex and edge definition, with the vertices and edges made of it so far.
+    pub(crate) fn definitions<O: ClassObject + SolutionObject + Ord>(
+        k: &Kernel,
+        g: &impl IntersectorBrepP2<O>,
+        title: &str,
+        mgr: &ProtoTopologyManager<O>,
+    ) {
+        if !on() {
+            return;
+        }
+        println!("## {title}");
+        for &pv in mgr.proto_vertices() {
+            let Some(v) = mgr.proto_vertex(pv) else {
+                continue;
+            };
+            println!(
+                "point {pv:?} {} tol {:.3e}",
+                at(v.position()),
+                v.tolerance(k)
+            );
+            for &d in v.vertex_definitions() {
+                let Some(d) = mgr.vertex_def(d) else {
+                    continue;
+                };
+                println!(
+                    "  {} x {} at {} -> {} = {}",
+                    name(g, d.src_topo(1)),
+                    name(g, d.src_topo(2)),
+                    at(d.position()),
+                    name(g, d.final_vertex(1)),
+                    name(g, d.final_vertex(2))
+                );
+            }
+        }
+        for &pe in mgr.proto_edges() {
+            let Some(e) = mgr.proto_edge(pe) else {
+                continue;
+            };
+            let ends = (e.start_proto_vertex(), e.end_proto_vertex());
+            println!("edge {pe:?} from {:?} to {:?}", ends.0, ends.1);
+            for &d in e.edge_definitions() {
+                let Some(d) = mgr.edge_def(d) else {
+                    continue;
+                };
+                println!(
+                    "  {} x {} -> {} = {}",
+                    name(g, d.src_topo(1)),
+                    name(g, d.src_topo(2)),
+                    name(g, d.final_edge(1)),
+                    name(g, d.final_edge(2))
+                );
+            }
+        }
+    }
+
+    fn edge_text(k: &Kernel, b: &Brep, e: EdgeId) -> String {
+        let (Ok(Some(curve)), Ok(ivl)) = (edge::curve(b, e), edge::interval(b, e)) else {
+            return format!("{e:?} without a curve");
+        };
+        let end = |t: f64| {
+            curve
+                .evaluate_point(k, t)
+                .map_or_else(|_| "?".to_owned(), at)
+        };
+        let faces = edge::faces(b, e, None).unwrap_or_default();
+        let (from, to) = (end(ivl.min()), end(ivl.max()));
+        format!("{e:?} {from} to {to} of {faces:?}")
+    }
+
+    /// The edges the two bodies share, and whether they close.
+    pub(crate) fn shared(
+        k: &Kernel,
+        bodies: [&Brep; 2],
+        [edges, others]: [&[EdgeId]; 2],
+        closed: bool,
+    ) {
+        if !on() {
+            return;
+        }
+        println!("## {} shared edges, loop closed: {closed}", edges.len());
+        let [b1, b2] = bodies;
+        for (&e, &o) in edges.iter().zip(others) {
+            println!("  1: {}", edge_text(k, b1, e));
+            println!("  2: {}", edge_text(k, b2, o));
+        }
+    }
+
+    /// How `face` (of body 2 when `reverse`) is read at a shared edge against `opposite`.
+    pub(crate) fn sector(
+        reverse: bool,
+        face: FaceId,
+        edges: (EdgeId, EdgeId),
+        opposite: &Brep,
+        found: Option<&RadialSector>,
+    ) {
+        if !on() {
+            return;
+        }
+        let read = match found {
+            None => "no sector".to_owned(),
+            Some(s) => match (s.coincident_faceuse, s.radial_edgeuse) {
+                (Some(fu), _) => format!("one with {:?}", eu::faceuse_face(opposite, fu)),
+                (None, Some(radial)) => {
+                    let shell = eu::shell(opposite, radial).ok().flatten();
+                    let region = shell.and_then(|s| eu::shell_region(opposite, s).ok().flatten());
+                    let void = region
+                        .and_then(|r| opposite.region(r).ok())
+                        .map(|r| r.is_void() != 0);
+                    format!("in {region:?}, void: {void:?}")
+                }
+                (None, None) => "nothing".to_owned(),
+            },
+        };
+        let body = if reverse { 2 } else { 1 };
+        println!("sector of body {body} {face:?} at {edges:?}: {read}");
+    }
+
+    /// The faces of both bodies kept and deleted.
+    pub(crate) fn kept(lists: [&[FaceId]; 4]) {
+        if on() {
+            let [keep, delete, other_keep, other_delete] = lists;
+            println!("## body 1 keeps {keep:?}, deletes {delete:?}");
+            println!("## body 2 keeps {other_keep:?}, deletes {other_delete:?}");
+        }
+    }
+
+    /// The boxes of #38144, `scale` times as large, combined as `operation` says, with the
+    /// volume the planes of one box cut from the other give: 0.6116593666^3 = 0.2288384 for
+    /// the first, 0.0195786 for the overlap, 0.3563556 for the second, all times `scale`^3.
+    fn run(operation: &str, scale: f64, want: f64) {
+        let mut k = Kernel {
+            fixes: UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let side = 0.6116593665884369 * scale;
+        let first = create_box(&mut k, Point3::ZERO, side, side, side).unwrap();
+        let mut second = create_box(
+            &mut k,
+            Point3::ZERO,
+            1.5288169187758531 * scale,
+            0.31072361928522846 * scale,
+            0.7501598024675628 * scale,
+        )
+        .unwrap();
+        let place = Axis2Placement::new(
+            Point3::new(0.263577423364978, 0.5197215813989577, -0.13850043446944083) * scale,
+            Vec3::new(0.999999999600029, 0.0, -2.8283244724457215e-5),
+            Vec3::new(
+                1.5383634650783422e-9,
+                0.9999999985207912,
+                5.43913359110732e-5,
+            ),
+        );
+        api_transform(&mut k, Some(TransformObject::Brep(&mut second)), &place).unwrap();
+        ON.with(|on| on.set(true));
+        let got = match operation {
+            "intersect" => boolean_intersection(&mut k, first, second),
+            "join" => boolean_union(&mut k, first, second),
+            _ => boolean_difference(&mut k, first, second),
+        };
+        ON.with(|on| on.set(false));
+        let got = match got {
+            Ok(mut b) => format!(
+                "{} faces, volume {:?}",
+                b.face_list().len(),
+                brep_volume_default(&k, &mut b, 1e-9)
+            ),
+            Err(e) => format!("refused: {e}"),
+        };
+        panic!("probe of #38144, {operation} x{scale}: {got}, right volume {want}");
+    }
+
+    macro_rules! probes {
+        ($($name:ident: $operation:literal, $scale:literal, $want:literal;)*) => {
+            $(#[test] fn $name() { run($operation, $scale, $want); })*
+        };
+    }
+    probes! {
+        intersect: "intersect", 1.0, 0.0195786;
+        join: "join", 1.0, 0.5656154;
+        cut: "cut", 1.0, 0.2092598;
+        intersect_ten_times_larger: "intersect", 10.0, 19.5786;
+        join_ten_times_larger: "join", 10.0, 565.6154;
+        cut_ten_times_larger: "cut", 10.0, 209.2598;
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {

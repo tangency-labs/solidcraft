@@ -488,7 +488,8 @@ pub(crate) fn end_at_nodes(
     curve_types: &[TsectCurveType],
     deviations: &mut [f64],
 ) -> Result<()> {
-    if !(tol_3d.is_finite() && tol_3d > 0.0) {
+    use cad_geom::probe_36153 as probe;
+    if !(tol_3d.is_finite() && tol_3d > 0.0) || probe::has(probe::NO_NODE_ENDS) {
         return Ok(());
     }
     let crossing = |i: usize| {

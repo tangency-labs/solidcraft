@@ -18628,3 +18628,51 @@ fn stacked_bspline_extrusions_with_short_end_leg_merge_without_spurious_continua
         assert!(report.is_valid(), "leg={leg}: {}", report.text);
     }
 }
+
+/// A probe for tangency-labs/solidcraft#37090, which fails to print: two cubes of side 10 with the
+/// same chamfer c on the edge x = z = 0, one with a 2 mm round on its upright edge, the other with
+/// one on its bottom edge. For c = 3.99985 to 3.99991 both the intersection and the union came back
+/// as the first body. A round takes 2 - sqrt(4 - t^2) off the strip t = 0 to 2 over the length
+/// 12 - c - t, so a body is 1000 - 5 c^2 - (12 - c)(4 - pi) + 4/3, the union 1000 - 5 c^2, and the
+/// intersection twice the first less the second. Compare the logs of a wrong size and a right one.
+#[test]
+fn issue_37090_crossing_rounds_probe() {
+    all_fixes();
+    let body = |c: f64, at: [f64; 3]| {
+        let b = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+        let blended = |kind, at, size| {
+            let edge = common::edge_at(&b, at);
+            blend(&b, kind, &[edge], &[size], &[], Corners::Filled).unwrap();
+        };
+        blended(Blend::Chamfer, [0.0, 5.0, 0.0], c);
+        blended(Blend::Round, at, 2.0);
+        b
+    };
+    let run = |c: f64, d: f64, op: BooleanOp| {
+        let a = body(c, [0.0, 0.0, 5.0 + c / 2.0]);
+        let b = body(d, [5.0 + d / 2.0, 0.0, 0.0]);
+        solidcore::boolean::probe::start();
+        let made = boolean(a, b, op).map(|r| r.map(|r| volume(&r)));
+        (made, solidcore::boolean::probe::take())
+    };
+    let (mut report, mut wrong) = (Vec::new(), 3.9999);
+    for c in [3.99995, 3.99993, 3.9999, 3.99985, 3.9998, 3.99] {
+        let union = 1000.0 - 5.0 * c * c;
+        let one = union - (12.0 - c) * (4.0 - PI) + 4.0 / 3.0;
+        let ops = [BooleanOp::Intersect, BooleanOp::Union];
+        for (op, want) in ops.into_iter().zip([2.0 * one - union, union]) {
+            let made = run(c, c, op).0;
+            if matches!(made, Ok(Some(v)) if !near(v, want)) {
+                wrong = c;
+            }
+            report.push(format!("{c} {op:?}: {made:?}, by hand {want}, one {one}"));
+        }
+    }
+    let same = [wrong, 3.99993, 3.9998].map(|c| (c, c));
+    for (c, d) in same.into_iter().chain([(wrong, wrong - 1e-4)]) {
+        let (made, log) = run(c, d, BooleanOp::Intersect);
+        report.push(format!("#### {c} and {d}: {made:?}"));
+        report.extend(log);
+    }
+    panic!("{}", report.join("\n"));
+}

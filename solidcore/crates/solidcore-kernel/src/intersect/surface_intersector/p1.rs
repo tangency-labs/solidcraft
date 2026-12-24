@@ -2515,6 +2515,9 @@ fn classify_curve_type(
 /// as they are: no shorter derivative makes such a span run forward.
 pub(super) fn span_speed(a: &TsectPnt, b: &TsectPnt) -> f64 {
     let step = b.curve_parameter - a.curve_parameter;
+    if cad_geom::probe_36153::has(cad_geom::probe_36153::STEP_SPEED) {
+        return step;
+    }
     let chord = b.crv_pos() - a.crv_pos();
     let advance = |t: Vec3| {
         let length = t.length();

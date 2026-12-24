@@ -156,3 +156,120 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
         assert!((got - 670.3364).abs() < 0.01, "{got} mm³");
     }
 }
+
+/// #36153, a diagnosis that is not to be merged: each test below fails on purpose and says what
+/// became of the issue's shells, all but the first two with one step of the surface intersection
+/// left out. Each needs a process of its own (nextest).
+///
+/// The issue's design: a 60 mm square with 5 mm corners and a notch 20 wide and 10 deep, its
+/// corners rounded with `r`, at z = 0, lofted to the square without the notch at z = -10, shelled
+/// to `wall` with the face at z = `open` left out.
+fn notched_loft([r, wall, open]: [f64; 3]) -> String {
+    type Pt = [f64; 2];
+    // an arc is its start, end, and centre; a line its two ends; in the issue's order
+    let (low, high, out, inn) = (-30.0 + r, -20.0 - r, 10.0 + r, 10.0 - r);
+    let corner: Vec<Pt> = vec![[-30.0, -25.0], [-25.0, -30.0], [-25.0, -25.0]];
+    let corners: [Vec<Pt>; 3] = [
+        vec![[25.0, -30.0], [30.0, -25.0], [25.0, -25.0]],
+        vec![[30.0, 25.0], [25.0, 30.0], [25.0, 25.0]],
+        vec![[-25.0, 30.0], [-30.0, 25.0], [-25.0, 25.0]],
+    ];
+    let sides: [Vec<Pt>; 3] = [vec![[30.0, -25.0], [30.0, 25.0]], vec![[25.0, 30.0], [-25.0, 30.0]], vec![[-30.0, 25.0], [-30.0, -25.0]]];
+    let mut notched = vec![
+        corner.clone(),
+        vec![[-out, -30.0], [-10.0, low], [-out, low]],
+        vec![[-inn, -20.0], [-10.0, high], [-inn, high]],
+        vec![[10.0, high], [inn, -20.0], [inn, high]],
+        vec![[10.0, low], [out, -30.0], [out, low]],
+    ];
+    notched.extend(corners.clone());
+    notched.extend([
+        vec![[-25.0, -30.0], [-out, -30.0]],
+        vec![[-10.0, low], [-10.0, high]],
+        vec![[-inn, -20.0], [inn, -20.0]],
+        vec![[10.0, high], [10.0, low]],
+        vec![[out, -30.0], [25.0, -30.0]],
+    ]);
+    notched.extend(sides.clone());
+    // at 5 mm the notch's rounds meet
+    notched.retain(|c| c.len() == 3 || c[0] != c[1]);
+    let mut plain = vec![corner];
+    plain.extend(corners);
+    plain.push(vec![[-25.0, -30.0], [25.0, -30.0]]);
+    plain.extend(sides);
+    let outline = |id: usize, z: f64, curves: Vec<Vec<Pt>>| {
+        let mut points = vec![json!({"id": "origin", "pos": [0.0, 0.0], "fixed": true})];
+        let mut at: Vec<Pt> = vec![[0.0, 0.0]];
+        let mut drawn = Vec::new();
+        for c in &curves {
+            let mut ids = Vec::new();
+            for p in c {
+                ids.push(at.iter().position(|q| q == p).unwrap_or(at.len()));
+                if ids.last() == Some(&at.len()) {
+                    points.push(json!({"id": format!("p{}", at.len()), "pos": p, "fixed": true}));
+                    at.push(*p);
+                }
+            }
+            let name = format!("k{}", drawn.len() + 1);
+            drawn.push(match ids[..] {
+                [a, b, c] => json!({"id": name, "construction": false, "type": "arc", "c": c, "a": a, "b": b}),
+                _ => json!({"id": name, "construction": false, "type": "line", "a": ids[0], "b": ids[1]}),
+            });
+        }
+        let plane = json!({"type": "custom", "plane": {"origin": [0.0, 0.0, z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]}});
+        let sketch = json!({"points": points, "curves": drawn, "constraints": []});
+        json!({"type": "sketch", "id": id, "name": format!("Sketch{id}"), "plane": plane, "component": 2, "sketch": sketch})
+    };
+    let section = |id: usize| json!({"sketch": id, "profiles": {"type": "points", "points": [[0.0, 20.0]]}});
+    let one = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    let loft = json!({"type": "loft", "id": 6, "name": "Loft6", "sections": [section(4), section(5)], "operation": "new_body", "component": 2});
+    let wall = format!("{wall} mm");
+    let shell = json!({"type": "shell", "id": 7, "name": "Shell7", "faces": [[0.0, 20.0, open]], "thickness": wall, "component": 2});
+    let features = [outline(4, 0.0, notched), outline(5, -10.0, plain), loft, shell];
+    let part = json!({"id": 3, "component": 2, "parent": 0, "name": "notch:1", "grounded": true, "transform": one});
+    json!({"format": "solidcraft/96", "name": "notch", "units": "mm", "params": [], "features": features,
+        "components": [{"id": 2, "name": "notch", "parent": 0}], "occurrences": [part]})
+    .to_string()
+}
+
+/// The issue's refused shells: the notch's rounds, the wall, and the open face's height.
+const REFUSED: [[f64; 3]; 7] =
+    [[4.0, 1.0, -10.0], [4.0, 0.8, -10.0], [4.0, 1.2, -10.0], [3.5, 1.0, -10.0], [4.5, 1.0, -10.0], [5.0, 1.5, -10.0], [5.0, 2.0, -10.0]];
+
+/// Builds the shells `cases` with the steps `switches` names left out and says what came out: one
+/// line a shell, then the refused ones' curves and the traces that end within 0.05 mm of theirs.
+fn probe_shells(switches: u32, cases: &[[f64; 3]]) {
+    use cad_geom::probe_36153 as probe;
+    let (mut short, mut long) = (Vec::new(), Vec::new());
+    for case in cases {
+        probe::set(probe::ON | switches);
+        let mut s = crate::session_new(solidcraft_doc::Document::from_json(&notched_loft(*case)).unwrap());
+        let said = s.execute("inspect.measure", &json!({})).unwrap_or_else(|e| json!(e.to_string()));
+        probe::set(0);
+        let lines = probe::take();
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        let body = &said["bodies"][0];
+        short.push(format!("[rounds, wall, open] {case:?}: volume {} {} errors {errors:?}", body["volume_mm3"], body["kernel"]));
+        let failed: Vec<[f64; 3]> = lines.iter().filter(|(_, l)| l.starts_with("FAILED EDGE")).filter_map(|(at, _)| *at).collect();
+        let near = |p: &[f64; 3]| failed.iter().any(|q| p.iter().zip(q).all(|(a, b)| (a - b).abs() < 0.05));
+        long.push(format!("=== {case:?}"));
+        long.extend(lines.into_iter().filter(|(at, _)| at.as_ref().is_none_or(near)).map(|(_, line)| line));
+    }
+    panic!("#36153 probe, switches {switches}:\n{}\n\n{}", short.join("\n"), long.join("\n"));
+}
+
+macro_rules! probes {
+    ($($name:ident: $switches:expr, $cases:expr;)*) => { $(#[test] fn $name() { probe_shells($switches, $cases); })* };
+}
+
+// 0.65.0 builds the first refused one: 5548.189 mm³. 0.68.0 builds the ones beside them:
+// 2840.14, 5554.43, 5541.45, and 5740.89 mm³.
+probes! {
+    probe_36153_the_kernel_as_it_is: 0, &REFUSED;
+    probe_36153_the_shells_beside_them: 0, &[[4.0, 0.5, -10.0], [3.0, 1.0, -10.0], [5.0, 1.0, -10.0], [4.0, 1.0, 0.0]];
+    probe_36153_no_end_on_a_shared_boundary: cad_geom::probe_36153::NO_SHARED_END, &REFUSED;
+    probe_36153_a_shared_end_with_the_previous_tangent: cad_geom::probe_36153::SHARED_END_PREV_TANGENT, &REFUSED;
+    probe_36153_a_shared_end_within_one_tolerance: cad_geom::probe_36153::SHARED_END_ONE_TOL, &REFUSED;
+    probe_36153_spans_as_fast_as_their_steps: cad_geom::probe_36153::STEP_SPEED, &REFUSED;
+    probe_36153_node_ends_as_traced: cad_geom::probe_36153::NO_NODE_ENDS, &REFUSED;
+}

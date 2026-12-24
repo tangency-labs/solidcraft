@@ -77,6 +77,7 @@ use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::p1::{self, MergeOptions};
+use crate::boolean::probe;
 use crate::boolean::wall_strips::strip_witness;
 use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Failure, Result, SolidError};
@@ -513,6 +514,15 @@ struct Faces {
     /// Not upstream (#21931): each face of the other body that [`resolve_tangent_patches`]
     /// kept, with its partner face in the primary, for [`kept_patch_region`].
     kept_patches: Vec<(FaceId, FaceId)>,
+}
+
+impl Faces {
+    /// Temporary (#37090): the faces kept and deleted so far, for `probe`.
+    fn listed(&self) -> String {
+        let (keep, delete) = (&self.keep, &self.delete);
+        let (other_keep, other_delete) = (&self.other_keep, &self.other_delete);
+        format!("a keep {keep:?} delete {delete:?} b keep {other_keep:?} delete {other_delete:?}")
+    }
 }
 
 /// Not upstream (#17118): a face found coincident at a common edge with a face of the other
@@ -1398,6 +1408,13 @@ fn mark_common(
         }
     }
     intersector.set_intersection_loop_closed(state.intersection_loop_closed);
+    #[cfg(test)]
+    crate::boolean::topology_intersector::overlap_probe::shared(
+        kernels.primary,
+        [&*primary, &*other],
+        [&state.edges, &state.other_edges],
+        state.intersection_loop_closed,
+    );
     Ok(())
 }
 
@@ -1765,6 +1782,14 @@ fn classify_edge_faces(
                 None,
             ))?
         };
+        #[cfg(test)]
+        crate::boolean::topology_intersector::overlap_probe::sector(
+            reverse,
+            source_face,
+            (edge_id, other_edge),
+            if reverse { &*primary } else { &*other },
+            sector.as_ref(),
+        );
         let Some(sector) = sector else {
             // A missing sector alone does not prove that a union or a closed cut
             // is invalid. Only an open difference needs this early cut refusal.
@@ -4106,6 +4131,15 @@ fn editing_stages(
             manifold,
             attributes,
         )?;
+        probe::body("first body, imprinted and gaps closed", "a", primary);
+        probe::body("second body, imprinted and gaps closed", "b", other);
+        probe::note(|| {
+            let ends = state.vertices.iter().copied().filter(|&v| {
+                common_count(intersector, primary, v).is_ok_and(|(count, _)| count == 1)
+            });
+            let (ends, mates) = (ends.collect::<Vec<_>>(), (&state.edges, &state.other_edges));
+            format!("loose ends {ends:?}, common edges {mates:?}")
+        });
         if operation == BooleanOperation::Imprint || options.imprinting {
             return Ok(true);
         }
@@ -4165,6 +4199,7 @@ fn editing_stages(
                 done = false;
                 break;
             }
+            probe::note(|| format!("at {e:?}/{oe:?}: {}", faces.listed()));
         }
         if done {
             settled = true;
@@ -4185,12 +4220,20 @@ fn editing_stages(
     };
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    #[cfg(test)]
+    crate::boolean::topology_intersector::overlap_probe::kept([
+        &faces.keep,
+        &faces.delete,
+        &faces.other_keep,
+        &faces.other_delete,
+    ]);
     if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
         decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
     }
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
+    probe::note(|| format!("open loop {}, {}", open_loop.is_some(), faces.listed()));
     if operation == BooleanOperation::ImprintClassify || options.imprint_and_classify_faces {
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
@@ -4828,6 +4871,8 @@ fn manifold_boolean_translated(
     let caller_owned = caller_lock.is_some();
     let lock = caller_lock.unwrap_or(&mut local_lock);
     let second = usize::from(kernels.other.is_some());
+    probe::body("first body", "a", a);
+    probe::body("second body", "b", b);
     // Intersections precede binding the classification mark lock upstream.
     let intersect = intersector
         .intersect_insert_relate(kernels, a, b, attributes)

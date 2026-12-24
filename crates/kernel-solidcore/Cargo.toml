@@ -46,6 +46,10 @@ rayon = { workspace = true }
 sysinfo = { workspace = true }
 
 [dev-dependencies]
+# Probe for #37809: the blends' log of tries, on for this crate's tests only.
+solidcraft-smlib = { workspace = true, features = ["solidcore-attempts"] }
+# Probe (#35695): the log of the paths each blend tries, in the tests only.
+solidcore-ops = { workspace = true, features = ["attempts"] }
 # A kernel of its own built against the kernel interface alone: tests hold its bodies to prove
 # the router reads them without their records.
 solidcraft-kernel-probe = { workspace = true }

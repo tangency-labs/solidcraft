@@ -6644,3 +6644,302 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// The outline of #37809, its arc run on to `end` (radians from the arc's middle direction, +x),
+/// turned by `turn` about the origin, times `scale`: a wall along y = 0 from (0, 0) to (14, 0),
+/// then the arc about (12.894725..., 3).
+fn arc_wall_37809(end: f64, turn: f64, scale: f64) -> Region2 {
+    let c = Vec2::new(12.894_725_080_699_686, 3.0);
+    let (dx, dy) = (14.0 - c.x, -c.y);
+    let (radius, start) = ((dx * dx + dy * dy).sqrt(), dy.det_atan2(dx));
+    let placed = |x: f64, y: f64| Vec2::new((x * turn.det_cos() - y * turn.det_sin()) * scale, (x * turn.det_sin() + y * turn.det_cos()) * scale);
+    let top = c.y + radius * end.det_sin();
+    let corners = [placed(c.x + radius * end.det_cos(), top), placed(0.0, top), placed(0.0, 0.0), placed(14.0, 0.0)];
+    let mut outer = Loop2::polygon(&corners);
+    outer.segs.pop();
+    outer.segs.push(Seg2::Arc { center: placed(c.x, c.y), radius: radius * scale, start: start + turn, sweep: end - start });
+    Region2 { outer, holes: vec![] }
+}
+
+/// What a round of radius `r` takes off the corner (14, 0) per unit of length, and the angle of
+/// its contact on the arc from the arc's middle direction. The ball touches the wall, so its
+/// centre is at y = r, and touches the arc from inside, so the centre is R - r from the arc's: the
+/// contact is at sin t = (r - 3) / (R - r). The area is half the integral of x dy - y dx along the
+/// arc from the corner to the contact and back along the round to the wall (the wall, on y = 0,
+/// adds nothing).
+fn taken_37809(r: f64) -> (f64, f64) {
+    let (cx, cy) = (12.894_725_080_699_686, 3.0);
+    let (dx, dy) = (14.0 - cx, -cy);
+    let (radius, start) = ((dx * dx + dy * dy).sqrt(), dy.det_atan2(dx));
+    let sin = (r - cy) / (radius - r);
+    let contact = sin.det_atan2((1.0 - sin * sin).sqrt());
+    let along =
+        |x: f64, y: f64, q: f64, a: f64, b: f64| 0.5 * (q * q * (b - a) + q * (x * (b.det_sin() - a.det_sin()) - y * (b.det_cos() - a.det_cos())));
+    let area = along(cx, cy, radius, start, contact) + along(cx + (radius - r) * contact.det_cos(), r, r, contact, -PI / 2.0);
+    (area, contact.to_degrees())
+}
+
+/// PROBE for #37809, not for merging: it fails on purpose and prints what the blend's steps read.
+/// One edge of the bare prism refuses radii from about 2.952 to 3.032 and builds at 2.951 and
+/// 3.033 (0.70.0): the contact is then within about 0.2 rad of the arc's middle, where the arc
+/// has a knot, and where the arc's wall is square to the flat one. The TABLE lines of parts 1 and 2
+/// tell which of the two the band follows, and whether it follows the size, the direction or the
+/// height; those of part 3 are the issue's own part. The steps follow the line they belong to.
+#[test]
+fn probe_37809_a_round_beside_an_arc_wall() {
+    let deg = PI / 180.0;
+    // the arc ends at (14, 6), as far above its centre as it starts below
+    let half = 3.0_f64.det_atan2(14.0 - 12.894_725_080_699_686);
+    // the radius whose contact is `t` degrees from the arc's middle direction: sin t = (r-3)/(R-r)
+    let at = |t: f64| (3.0 + 3.197_128_813_049_970_7 * (t * deg).det_sin()) / (1.0 + (t * deg).det_sin());
+    let run = |name: &str, body: &Body, picks: &[Vec3], r: f64, scale: f64, height: f64, logged: bool| {
+        let before = measure(body).unwrap().volume;
+        let _ = blend_attempts_jsonl();
+        let made = fillet(body, picks, r * scale);
+        let log = blend_attempts_jsonl();
+        let (area, contact) = taken_37809(r);
+        let said = match &made {
+            Ok(b) => {
+                let took = before - measure(b).unwrap().volume;
+                format!("BUILT took {took:.9} valid {}", b.validity().is_empty())
+            }
+            Err(e) => format!("REFUSED {e}"),
+        };
+        println!("TABLE {name:<22} r {r:.6} contact {contact:7.2} one edge takes {:.9}: {said}", area * scale * scale * height);
+        if logged {
+            let mut seen: Vec<String> = Vec::new();
+            for line in log.lines() {
+                // without its number, parent and time, a step tried again the same way is one line
+                let step = line.split_once("\"path\":").map_or(line, |(_, rest)| rest);
+                let step = match step.split_once(",\"ms\":") {
+                    Some((path, rest)) => format!("{path} {}", rest.split_once(',').map_or("", |(_, kept)| kept)),
+                    None => step.to_string(),
+                };
+                if !seen.contains(&step) {
+                    println!("    {step}");
+                    seen.push(step);
+                }
+            }
+        }
+    };
+    let prism =
+        |end: f64, turn: f64, scale: f64, height: f64| extrude(&Plane::XY, &[arc_wall_37809(end, turn, scale)], 0.0, height).unwrap().pop().unwrap();
+    let corner = |turn: f64, scale: f64, z: f64| Vec3::new(14.0 * scale * turn.det_cos(), 14.0 * scale * turn.det_sin(), z);
+
+    // 1. the bare prism, at the band's edges and inside it
+    let bare = prism(half, 0.0, 1.0, 20.0);
+    for (r, logged) in [(1.0, false), (2.951, true), (2.952, true), (2.967, false), (3.0, true), (3.032, true), (3.033, true), (3.09, false)] {
+        run("bare", &bare, &[corner(0.0, 1.0, 10.0)], r, 1.0, 20.0, logged);
+    }
+    // 2. what the band follows: the contact in it (-5) and out of it (-13) with one thing changed
+    for (name, turn, scale, height) in [
+        ("turned 30", 30.0 * deg, 1.0, 20.0),
+        ("turned 90", 90.0 * deg, 1.0, 20.0),
+        ("ten times", 0.0, 10.0, 200.0),
+        ("a tenth", 0.0, 0.1, 2.0),
+        ("height 60", 0.0, 1.0, 60.0),
+    ] {
+        let body = prism(half, turn, scale, height);
+        for t in [-5.0, -13.0] {
+            run(name, &body, &[corner(turn, scale, 0.5 * height)], at(t), scale, height, false);
+        }
+    }
+    // the arc's middle knot elsewhere (at -14.9), and an arc short enough for one span (to 15)
+    for (name, end, contacts) in [("knot at -14.9", 40.0, [0.0, -5.0, -15.0, -29.0]), ("arc of 84.8", 15.0, [0.0, -5.0, -27.4, -40.0])] {
+        let body = prism(end * deg, 0.0, 1.0, 20.0);
+        for t in contacts {
+            run(name, &body, &[corner(0.0, 1.0, 10.0)], at(t), 1.0, 20.0, false);
+        }
+    }
+    // 3. the issue's part, joined to its plate, at the origin and at its place
+    for (name, o) in [("joined, origin", Vec3::ZERO), ("joined, 200 m", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
+        let tall = 16.604_891_549_285_895;
+        let plane = Plane { origin: o, ..Plane::XY };
+        let boss = extrude(&plane, &[arc_wall_37809(half, 0.0, 1.0)], 0.0, tall).unwrap().pop().unwrap();
+        let plate = box_solid(o + Vec3::new(-5.0, -5.0, -20.0), o + Vec3::new(35.0, 25.0, 0.0)).unwrap();
+        let part = boolean(&plate, &boss, BoolOp::Union).unwrap().unwrap();
+        let picks = [(14.0, 0.0), (14.0, 6.0), (0.0, 0.0), (0.0, 6.0)].map(|(x, y)| o + Vec3::new(x, y, 0.5 * tall));
+        for r in [2.951, 2.952, 2.967, 3.05] {
+            run(&format!("{name}, one edge"), &part, &picks[..1], r, 1.0, tall, o == Vec3::ZERO && r > 2.9515 && r < 2.96);
+        }
+        for r in [2.951, 2.952, 2.966, 2.967] {
+            run(&format!("{name}, four"), &part, &picks, r, 1.0, tall, false);
+        }
+    }
+    panic!("#37809 probe: read the lines printed above");
+}
+
+// Probe (#35695), fails on purpose: which end of the long edge refuses the round. The part is
+// the finger of the report, built from its dimensions (x across, z up, y through, from 0 to
+// -1.875). The long edge A leans along `UP`. At its top it runs on tangentially into a 0.25 arc
+// through 145 degrees. At its foot it meets the bore (a torus: tube 3.5, axis y through z = 13) in
+// a concave corner of 21 degrees.
+const UP: (f64, f64) = (-0.154_929_915_843_951_74, 0.987_925_463_370_889_2);
+/// Edge A's foot, where the bore starts, in (x, z).
+const FOOT: (f64, f64) = (-8.2632, 8.2231);
+/// Edge A's length: its top lies at z = 12.6085, and (12.6085 - 8.2231) / 0.987925 = 4.4390.
+const LONG: f64 = 4.4390;
+
+/// The point of edge A's line at height `z`, on the top face.
+fn on_a(z: f64) -> Vec3 {
+    Vec3::new(FOOT.0 + UP.0 * (z - FOOT.1) / UP.1, -1.875, z)
+}
+
+fn xz(points: Vec<Seg2>, thick: f64) -> Body {
+    let plane = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    extrude(&plane, &[Region2 { outer: Loop2 { segs: points }, holes: vec![] }], 0.0, thick).unwrap().pop().unwrap()
+}
+
+/// The finger from height `z0` up, `thick` through. Under the tip's arc its back runs down 0.6903,
+/// round a filled corner of 0.3, and up again at the slope of the part's outer side.
+fn finger(z0: f64, thick: f64) -> Body {
+    let arm = |at: Vec2, r: f64, a: f64| Vec2::new(at.x + r * a.det_cos(), at.y + r * a.det_sin());
+    let start = on_a(z0);
+    let top = Vec2::new(FOOT.0 + UP.0 * LONG, FOOT.1 + UP.1 * LONG);
+    let a0 = (-UP.0).det_atan2(UP.1);
+    let a1 = a0 + 145.0 * PI / 180.0;
+    let c = arm(top, -0.25, a0);
+    let e = arm(c, 0.25, a1);
+    let f = arm(e, 0.6903, a1 + PI / 2.0);
+    let c2 = arm(f, 0.3, a1);
+    let turn = 112.94 * PI / 180.0;
+    let b1 = a1 - PI - turn;
+    let g = arm(c2, 0.3, b1);
+    let h = arm(g, 2.1615, b1 - PI / 2.0);
+    let line = |a, b| Seg2::Line { a, b };
+    let (s, left, low) = (Vec2::new(start.x, z0), Vec2::new(-13.0, h.y), Vec2::new(-13.0, z0));
+    xz(
+        vec![
+            line(s, top),
+            Seg2::Arc { center: c, radius: 0.25, start: a0, sweep: a1 - a0 },
+            line(e, f),
+            Seg2::Arc { center: c2, radius: 0.3, start: a1 - PI, sweep: -turn },
+            line(g, h),
+            line(h, left),
+            line(left, low),
+            line(low, s),
+        ],
+        thick,
+    )
+}
+
+/// The finger with the ring it stands on, its bore cut by the torus: the report's part.
+fn finger_on_its_bore() -> Body {
+    let corners = [(-13.0, 7.0), (-5.0, 7.0), (-5.0, 11.0), (-13.0, 11.0)].map(|(x, z)| Vec2::new(x, z));
+    let block = xz(Loop2::polygon(&corners).segs, 1.875);
+    // the bore's profile in (distance from its axis, y), from y = -2.5 to 0.5: past both faces
+    let (low, high) = ((2.5_f64 / 3.5).det_asin(), (0.5_f64 / 3.5).det_asin());
+    let end = |a: f64, y: f64| Vec2::new(12.5 - 3.5 * a.det_cos(), y);
+    let (p, q) = (end(low, -2.5), end(high, 0.5));
+    let (o, t) = (Vec2::new(5.0, -2.5), Vec2::new(5.0, 0.5));
+    let profile = vec![
+        Seg2::Line { a: o, b: p },
+        Seg2::Arc { center: Vec2::new(12.5, 0.0), radius: 3.5, start: PI + low, sweep: -(low + high) },
+        Seg2::Line { a: q, b: t },
+        Seg2::Line { a: t, b: o },
+    ];
+    let plane = Plane::new(Vec3::new(0.0, 0.0, 13.0), Vec3::X, Vec3::Y).unwrap();
+    let region = Region2 { outer: Loop2 { segs: profile }, holes: vec![] };
+    let bore = revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, 2.0 * PI).unwrap().pop().unwrap();
+    let ring = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+    boolean(&ring, &finger(7.0, 1.875), BoolOp::Union).unwrap().unwrap()
+}
+
+/// `part` without what lies above `z`, which takes the tip and its arc away.
+fn below(part: &Body, z: f64) -> Body {
+    let tool = box_solid(Vec3::new(-20.0, -10.0, z), Vec3::new(0.0, 10.0, 20.0)).unwrap();
+    boolean(part, &tool, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// One line for the round `r` of `picks` on `part`: what it took off as a length of its section
+/// (1 - pi/4) r^2 and whether the result is valid, or the refusal, the tries under it, and where
+/// the refused result is open.
+fn tried(out: &mut Vec<String>, what: &str, part: &Body, picks: &[Vec3], r: f64) {
+    let _ = blend_attempts_jsonl();
+    let made = fillet_removing(part, picks, r, FilletTurn::Mitre);
+    let log = blend_attempts_jsonl();
+    out.push(match &made {
+        Ok((b, gone)) => {
+            let took = measure(part).unwrap().volume - measure(b).unwrap().volume;
+            let long = took / ((1.0 - PI / 4.0) * r * r);
+            let looser = log.lines().any(|l| l.contains("looser_tolerance") && l.contains("\"built\""));
+            format!("{what} r={r}: BUILT took {took:.6} = {long:.4} mm of section, looser={looser}, gone={}, {:?}", gone.len(), b.validity())
+        }
+        Err(e) => format!("{what} r={r}: REFUSED {e}"),
+    });
+    if made.is_err() {
+        let told = ["\"probe.", "\"blend.stitch\"", "looser_tolerance", "\"ops.session.run\"", "\"ops.blend\""];
+        let mut seen = Vec::new();
+        for line in log.lines().filter(|l| told.iter().any(|t| l.contains(t))) {
+            // without its number and time, so the same try twice is told once
+            let line = line.split_once("\"path\":").map_or(line, |(_, rest)| rest);
+            let path = line.split_once(",\"ms\":").map_or(line, |(path, _)| path);
+            let same = (path.to_string(), line.split_once("\"outcome\":").map_or(line, |(_, rest)| rest).to_string());
+            if !seen.contains(&same) && seen.len() < 24 {
+                out.push(format!("    {line}"));
+                seen.push(same);
+            }
+        }
+    }
+}
+
+fn shape(part: &Body) -> String {
+    let m = measure(part).unwrap();
+    format!("{} faces, {} edges, volume {:.6}, {:?}", m.merged.faces, m.merged.edges, m.volume, part.validity())
+}
+
+/// The control and the top alone: no bore, the foot of A cut flat at z = 10.4. With the tip cut
+/// off too, at z = 11.5, both ends are flat, and the round takes its section times the length
+/// between them, 1.1 / 0.987925 = 1.1134 mm.
+#[test]
+fn probe_35695_the_top_end_alone() {
+    let mut out = Vec::new();
+    let top = finger(10.4, 1.875);
+    out.push(format!("top end only: {}", shape(&top)));
+    let flat = below(&top, 11.5);
+    for r in [0.2, 0.3] {
+        tried(&mut out, "both ends flat", &flat, &[on_a(11.0)], r);
+    }
+    for r in [0.2, 0.25, 0.3, 0.5, 1.0] {
+        tried(&mut out, "top end only", &top, &[on_a(11.5)], r);
+    }
+    // is it the thickness? the same outline, 5 thick (its top face moves to y = -5)
+    let thick = finger(10.4, 5.0);
+    for r in [0.25, 0.3, 1.0] {
+        tried(&mut out, "top end only, 5 thick", &thick, &[on_a(11.5) + Vec3::new(0.0, -3.125, 0.0)], r);
+    }
+    panic!("probe 35695, top\n{}", out.join("\n"));
+}
+
+/// The foot alone: the tip cut off at z = 11.5, the concave corner with the bore kept.
+#[test]
+fn probe_35695_the_foot_alone() {
+    let mut out = Vec::new();
+    let foot = below(&finger_on_its_bore(), 11.5);
+    out.push(format!("foot only: {}", shape(&foot)));
+    for r in [0.2, 0.25, 0.3, 0.5, 1.0] {
+        tried(&mut out, "foot only", &foot, &[on_a(10.0)], r);
+    }
+    let b = Vec3::new(-8.051_926, -1.875, 7.874_972);
+    tried(&mut out, "foot only, A and B", &foot, &[on_a(10.0), b], 0.2);
+    tried(&mut out, "foot only, B", &foot, &[b], 0.3);
+    panic!("probe 35695, foot\n{}", out.join("\n"));
+}
+
+/// Both ends, as reported (A alone is refused from 0.25 up on 0.70.0, A with B at 0.2), and the
+/// same part read back from STEP, as the report's was.
+#[test]
+fn probe_35695_the_whole_part() {
+    let mut out = Vec::new();
+    let part = finger_on_its_bore();
+    out.push(format!("whole: {}", shape(&part)));
+    for r in [0.2, 0.25, 0.3, 0.5, 1.0] {
+        tried(&mut out, "whole", &part, &[on_a(10.4)], r);
+    }
+    let b = Vec3::new(-8.051_926, -1.875, 7.874_972);
+    tried(&mut out, "whole, A and B", &part, &[on_a(10.4), b], 0.2);
+    let back = step_import(&step_export(&[&part], "probe").unwrap()).unwrap().bodies.remove(0).body;
+    out.push(format!("from STEP: {}", shape(&back)));
+    tried(&mut out, "from STEP", &back, &[on_a(10.4)], 0.3);
+    panic!("probe 35695, whole\n{}", out.join("\n"));
+}

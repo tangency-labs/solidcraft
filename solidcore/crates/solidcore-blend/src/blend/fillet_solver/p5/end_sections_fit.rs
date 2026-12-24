@@ -1327,6 +1327,34 @@ impl FilletSolver {
                     curves.uv_curve2.as_ref(),
                     approx_tol,
                 )?;
+                if solidcore_kernel::attempts::enabled() {
+                    let mut a = solidcore_kernel::attempts::begin("probe37809.end_section");
+                    a.note("vertex", &format_args!("{v_point:?}"));
+                    a.note("crossings", &format_args!("{cross:?}"));
+                    a.note("surface", &fillet_surface.type_string());
+                    a.note("curve", &section.type_string());
+                    a.note("tol", &approx_tol);
+                    for i in &intervals {
+                        let (from, to) = (i.interval.min(), i.interval.max());
+                        let points = [
+                            section.evaluate_point(k, from)?,
+                            section.evaluate_point(k, i.interval.evaluate(0.5))?,
+                            section.evaluate_point(k, to)?,
+                        ];
+                        a.note(
+                            "run",
+                            &format_args!(
+                                "{from}..{to} {points:?} {:?}@{:?} | {:?} | {:?}@{:?}",
+                                i.start.point_class(),
+                                i.start.object(),
+                                i.mid.point_class(),
+                                i.end.point_class(),
+                                i.end.object()
+                            ),
+                        );
+                    }
+                    a.none("");
+                }
                 let n = intervals.len();
                 for (j, ivl) in intervals.iter().enumerate() {
                     if !fit {

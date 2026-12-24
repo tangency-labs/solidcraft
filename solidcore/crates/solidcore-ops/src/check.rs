@@ -478,6 +478,7 @@ impl EdgeOwners {
     /// The owners of the keys `check`'s failed reports name, by the identities the check ran on
     /// `b`, a copy of the body that `map` maps `originals`' edges to, gives them.
     fn of(b: &Brep, map: &CopyBrepMap<EntityRef>, originals: &[EdgeId], check: &BrepCheck) -> Self {
+        probe_failures(b, check);
         let mut index_of = BTreeMap::new();
         for &original in originals {
             let Some(EntityRef::Edge(copy)) =
@@ -505,6 +506,7 @@ impl EdgeOwners {
     /// [`EdgeOwners::of`] for a check that ran on the body itself ([`Body::check_scoped_taken`]):
     /// each edge is its own original, named by its own index.
     fn own(b: &Brep, check: &BrepCheck) -> Self {
+        probe_failures(b, check);
         let mut owners = BTreeMap::new();
         for r in check.failures() {
             for key in [r.owner, r.other, r.reporter].into_iter().flatten() {
@@ -522,6 +524,88 @@ impl EdgeOwners {
             .into_iter()
             .flatten()
             .find_map(|key| self.0.get(&key).copied())
+    }
+}
+
+/// solidcraft#36153, not to be merged: a B-spline curve's ends and the seven control points round
+/// the parameter `t`, in full; and the places of its two ends and of the control point at `t`.
+#[allow(clippy::float_arithmetic)] // a diagnosis: which control point is nearest
+fn probe_curve(c: &solidcore::curve::curve::Curve, t: f64) -> (String, Vec<[f64; 3]>) {
+    let solidcore::curve::curve::CurveKind::BSpline(s) = c.kind() else {
+        let words = format!("no plain spline, {:?}", c.natural_interval());
+        return (words, Vec::new());
+    };
+    let (Ok((knots, _)), Ok(points)) = (s.knots(None), s.control_points()) else {
+        return ("unread".into(), Vec::new());
+    };
+    let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let off = |i: usize| s.greville_abscissa(i).map_or(f64::MAX, |g| (g - t).abs());
+    let at = (0..points.len())
+        .min_by(|a, b| off(*a).total_cmp(&off(*b)))
+        .unwrap_or(0);
+    let some = |from: usize| points.iter().skip(from).take(7).collect::<Vec<_>>();
+    let near = knots.iter().filter(|k| (**k - t).abs() < 0.01);
+    let words = format!(
+        "degree {:?}, {} points, domain {:?}, knots within 0.01 {:?}\n    first {:?}\n    round point {at} {:?}\n    last {:?}",
+        s.degree().ok(),
+        points.len(),
+        c.natural_interval(),
+        near.collect::<Vec<_>>(),
+        some(0),
+        some(at.saturating_sub(3)),
+        some(points.len().saturating_sub(7))
+    );
+    let places = [points.first(), points.last(), points.get(at)];
+    (words, places.into_iter().flatten().copied().collect())
+}
+
+/// solidcraft#36153, not to be merged: each failed test's edge, with its curve, its trims and
+/// the kinds of its faces' surfaces. The curve's ends are kept as places to read the traces at.
+fn probe_failures(b: &Brep, check: &BrepCheck) {
+    use cad_geom::probe_36153::{has, say, ON};
+    if !has(ON) {
+        return;
+    }
+    for r in check.failures() {
+        let edge = [r.owner, r.other, r.reporter]
+            .into_iter()
+            .flatten()
+            .find_map(|key| edge_of_report_key(b, key));
+        let words = format!(
+            "FAILED test {} {} value {:?} tolerance {:?} at parameter {:?} owner {:?} edge {edge:?}",
+            r.test_index, r.name, r.value, r.tol3d, r.owner_param.x, r.owner
+        );
+        say(None, || words);
+        let Some(edge) = edge.and_then(|e| b.edge(e).ok()) else {
+            continue;
+        };
+        if let Some(curve) = &edge.curve {
+            let (words, points) = probe_curve(curve, r.owner_param.x);
+            say(None, || {
+                format!("  CURVE used {:?}: {words}", edge.interval)
+            });
+            for end in points {
+                say(Some(end), || "FAILED EDGE'S END".into());
+            }
+        }
+        for &id in &edge.edgeuses {
+            let Ok(Some(face)) = solidcore::topology::edgeuse::p1::face(b, id) else {
+                continue;
+            };
+            let kind = b.face(face).ok().and_then(|f| f.surface.as_ref()).map(|s| {
+                let words = format!("{:?}", s.kind());
+                words.chars().take(60).collect::<String>()
+            });
+            let trim = b.edgeuse(id).ok().and_then(|u| u.uv_trim_curve.as_ref());
+            if let Some(trim) = trim {
+                say(None, || {
+                    format!(
+                        "  TRIM {id:?} on {face:?} {kind:?}: {}",
+                        probe_curve(trim, r.owner_param.x).0
+                    )
+                });
+            }
+        }
     }
 }
 

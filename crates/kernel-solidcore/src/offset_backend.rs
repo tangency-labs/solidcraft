@@ -329,6 +329,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
     // alone (the plain call's contract), so this check is the one the result gets.
     // A refusal comes with the kernel's own, where the shell itself was refused.
     let once = |t: f64| {
+        cad_geom::probe_36153::say(None, || format!("ATTEMPT wall {t}"));
         crate::validation::validating(crate::Validation::EachStep, || {
             let (result, walls) =
                 tagged.shell_faces_with_walls(&opened, -t).map_err(|e| Box::new((refused("shell", Some(t), e.clone()), Some(e))))?;

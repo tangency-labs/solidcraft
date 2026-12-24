@@ -1073,6 +1073,7 @@ impl SurfaceIntersector<'_> {
         let Some(first) = pnts.first() else {
             return Ok(());
         };
+        probe_ends(&pnts, self.this_approx_tol_3d);
 
         // knot and control point arrays
         let mut knots = vec![first.curve_parameter];
@@ -2443,6 +2444,28 @@ pub fn compute_law_point_values_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
 
 /// The delta steps [`compute_law_point_values_with`] tries, each ten times the last.
 const LAW_DELTA_TRIES: usize = 6;
+
+/// solidcraft#36153, not to be merged: the five points at each end of a trace as it is written.
+fn probe_ends(pnts: &[TsectPnt], tol: f64) {
+    use std::fmt::Write as _;
+    let (Some(a), Some(b)) = (pnts.first(), pnts.last()) else {
+        return;
+    };
+    for (name, end) in [("START", a), ("END", b)] {
+        let at = end.crv_pos();
+        cad_geom::probe_36153::say(Some([at.x, at.y, at.z]), || {
+            let mut points: Vec<&TsectPnt> = pnts.iter().collect();
+            if name == "END" {
+                points.reverse();
+            }
+            let mut line = format!("TRACE {name}, {} points, tol {tol:e}", pnts.len());
+            for p in points.into_iter().take(5) {
+                let _ = write!(line, "\n  {p:?}");
+            }
+            line
+        });
+    }
+}
 
 #[cfg(test)]
 mod tests {

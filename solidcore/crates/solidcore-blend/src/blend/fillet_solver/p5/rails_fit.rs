@@ -1151,6 +1151,29 @@ impl FilletSolver {
                 let intervals = intervals
                     .ok_or_else(|| SolidError::blend_null_defect(OP, LENT_CLASSIFICATION))?;
 
+                if solidcore_kernel::attempts::enabled() {
+                    let mut a = solidcore_kernel::attempts::begin("probe37809.rail");
+                    a.note("side", &ii);
+                    a.note("face", &format_args!("{face:?}"));
+                    a.note("tol", &solver.solver().approx_tol_3d);
+                    for i in &intervals {
+                        let (from, to) = (i.interval.min(), i.interval.max());
+                        let ends = [curve.evaluate_point(k, from)?, curve.evaluate_point(k, to)?];
+                        a.note(
+                            "run",
+                            &format_args!(
+                                "{from}..{to} {ends:?} {:?}@{:?} | {:?} | {:?}@{:?}",
+                                i.start.point_class(),
+                                i.start.object(),
+                                i.mid.point_class(),
+                                i.end.point_class(),
+                                i.end.object()
+                            ),
+                        );
+                    }
+                    a.none("");
+                }
+
                 let run_on = match filleted {
                     Some(e) => run_on_edges(target, fillets, context.corners(), e, rail)?,
                     None => Vec::new(),

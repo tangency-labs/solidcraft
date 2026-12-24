@@ -166,6 +166,7 @@ use crate::topology::proto_topology::{
 };
 use crate::EntityRef;
 
+use super::super::probe;
 use super::coincident_copy_run::drop_runs_along_coincident_copies;
 use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
@@ -1516,6 +1517,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // Resolve Intersections; if that didn't work, quit before we mess up the Breps.
         deleted.extend(self.resolve_intersections(k, brep)?);
+        if let Some(mgr) = &self.proto_topo_mgr {
+            probe::proto("resolved", &*brep, mgr);
+        }
 
         // Imprint Intersections, now we'll modify the Breps. If that didn't work and a
         // failing imprint edited a Brep, the Breps are partly imprinted and no longer
@@ -1904,8 +1908,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     }
                     _ => tol,
                 };
-                let (are_coincident, _coincident_distance) =
+                let (are_coincident, coincident_distance) =
                     surface_coincidence_check(k, brep, surf1, surf2, coinc_tol, false)?;
+                probe::note(|| {
+                    let (a, b) = (probe::name(brep, Some(f1)), probe::name(brep, Some(f2)));
+                    format!("met {a}/{b} coincident {are_coincident} {coincident_distance:e}")
+                });
 
                 // Not upstream (#15718; replaces WR-614's removal after the fact): two planes
                 // whose crossing lies inside a coincident pair of their faces make no curve,
@@ -1976,39 +1984,51 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // docs of `curved_strip`).
         #[cfg(test)]
         super::curved_strip::probe(k, &*brep, &intersections)?;
+        #[cfg(test)]
+        super::overlap_probe::curves(k, &*brep, "curves found", &intersections);
+        probe::pairs("classified", k, &*brep, &intersections);
         drop_strip_crossings(k, &*brep, &mut intersections, approx_tol)?;
+        probe::pairs("drop_strip_crossings", k, &*brep, &intersections);
 
         // Not upstream (#29376): an edge that lies along a face of the other operand within
         // the error of its own construction takes the curves that face cuts beside it
         // (module docs of `edge_along_face`).
         merge_runs_beside_edges(k, brep, &mut intersections)?;
+        probe::pairs("merge_runs_beside_edges", k, &*brep, &intersections);
 
         // Not upstream (tangency-labs/solidcraft#29265): a run along an edge that the
         // classification splits where it enters a neighbour edge's zone is one run along
         // that edge (module docs of `duplicate_edge_run`).
         merge_runs_read_on_neighbour_edges(k, &*brep, &mut intersections)?;
+        probe::pairs("merge_runs_read_on", k, &*brep, &intersections);
 
         // Not upstream (WR-647): a curve's run along part of an edge that another curve of
         // the same pair is from end to end is a second copy of that edge, no event
         // (module docs of `duplicate_edge_run`).
         drop_duplicate_edge_runs(k, &*brep, &mut intersections)?;
+        probe::pairs("drop_duplicate_edge_runs", k, &*brep, &intersections);
 
         // Not upstream (tangency-labs/solidcore#3655): a curve's run along an edge whose
         // other face is the same analytic surface as the pair's other face, and copied onto
         // it by their coincident pair, is a second copy of that edge (module docs of
         // `coincident_copy_run`).
         drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
+        probe::pairs("drop_runs_along", k, &*brep, &intersections);
 
         // Not upstream (tangency-labs/solidcraft#30355): a grazing stub along a boundary edge E
         // whose UV piece is certified outside E's trim on the face right before E's vertex V,
         // unsupported by E's other faces Z or any other event at its free end, is no edge.
         drop_grazing_edge_spurs(k, brep, &mut intersections)?;
+        probe::pairs("drop_grazing_edge_spurs", k, &*brep, &intersections);
 
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
+        #[cfg(test)]
+        super::overlap_probe::curves(k, &*brep, "curves after the drops", &intersections);
         let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
         // (#19680) and those of the strips between a curve and a seam beside it
         contacts.extend(seam_strip_contacts(k, &*brep, &intersections)?);
+        probe::note(|| format!("contacts {contacts:?}"));
         self.proto_topo_mgr
             .as_mut()
             .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "no proto topology manager"))?
@@ -2064,6 +2084,10 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     };
                     *cc1.at_mut(ll)? = ci1;
                     *cc2.at_mut(ll)? = ci2;
+                    probe::note(|| {
+                        let ivl = probe::interval(k, &*brep, cc1, [&ci1, &ci2]);
+                        format!("made {found:?} of {ivl}")
+                    });
 
                     // remember pNewPE is part of the trim boundary of this
                     // coincident face pair
@@ -2133,7 +2157,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
         // Not upstream: proto vertices that a point's uncertainty region does not tell
         // apart are one (docs/booleans.md, "One point or two")
+        probe::proto("made", &*brep, mgr);
         mgr.combine_proto_vertices_with_incidence(k, &*brep)?;
+        probe::proto("combined", &*brep, mgr);
         // Not upstream: a proto vertex on a face on both sides of its seam is on the seam
         // (module docs of `seam_straddle`)
         super::seam_straddle::define_proto_vertices_on_seams(k, brep, mgr)?;
@@ -2148,6 +2174,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // `remove_coincident_no_edge_proto_vertex` never edits `proto_edges`, so snapshot
         // the list once outside the loop).
         remove_coincident_proto_vertices(k, &*brep, mgr, &pe_boxes)?;
+        #[cfg(test)]
+        super::overlap_probe::definitions(k, &*brep, "definitions before the imprint", mgr);
+        probe::proto("split", &*brep, mgr);
 
         Ok(deleted)
     }
@@ -2184,6 +2213,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             .proto_topo_mgr
             .as_ref()
             .ok_or(invalid(OP_SET_RELS, "no proto topology manager"))?;
+        #[cfg(test)]
+        super::overlap_probe::definitions(k, &*brep, "definitions after the imprint", mgr);
 
         // (the manager is not changed by Relate: collect the pairs first)
         let mut vertex_pairs: Vec<(Option<ProtoVertexId>, Option<O>, Option<O>)> = Vec::new();

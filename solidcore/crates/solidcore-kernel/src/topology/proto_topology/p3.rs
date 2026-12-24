@@ -552,6 +552,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             let apart = vertex_point(pc1)?.distance(vertex_point(pc2)?);
             if apart.is_nan() || apart > tol {
                 self.apart_vertex_crossings += 1;
+                crate::boolean::probe::note(|| {
+                    format!("  two vertices {apart:e} apart, over {tol:e}")
+                });
                 return Ok((None, false));
             }
         }

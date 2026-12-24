@@ -350,7 +350,8 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
     next: TsectId,
     tol: f64,
 ) -> Result<Option<TsectId>> {
-    if !(tol.is_finite() && tol > 0.0) {
+    use cad_geom::probe_36153 as probe;
+    if !(tol.is_finite() && tol > 0.0) || probe::has(probe::NO_SHARED_END) {
         return Ok(None);
     }
     let prev_tsp = v.intersector().point(prev)?.clone();
@@ -368,7 +369,8 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             | IntersectionPointType::TangentPoint
             | IntersectionPointType::TangentCurve
     );
-    let tol = if tangent_there { 10.0 * tol } else { tol };
+    let widened = tangent_there && !probe::has(probe::SHARED_END_ONE_TOL);
+    let tol = if widened { 10.0 * tol } else { tol };
     // outward directions of a domain's sides, in the order `sides_of` gives them
     let outward = [
         Vec2::new(-1.0, 0.0),
@@ -517,7 +519,8 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             let start = tangent / len;
             let chord = end_tsp.crv_pos() - prev_tsp.crv_pos();
             let chord_len = chord.length();
-            *end_tsp.crv_deriv_mut() = if chord_len > EFF_ZERO {
+            let reflect = !probe::has(probe::SHARED_END_PREV_TANGENT);
+            *end_tsp.crv_deriv_mut() = if reflect && chord_len > EFF_ZERO {
                 let along = chord / chord_len;
                 along * (2.0 * along.dot(start)) - start
             } else {
@@ -528,6 +531,12 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             }
             end_tsp.curve_parameter =
                 prev_tsp.curve_parameter + end_tsp.crv_pos().distance(prev_tsp.crv_pos());
+            let e = end_tsp.crv_pos();
+            probe::say(Some([e.x, e.y, e.z]), || {
+                format!(
+                    "SHARED END on surface {s:?} side {out:?} crosses {crosses} tangent_there {tangent_there} tol {tol:e} last span {chord_len:e}\n  prev {prev_tsp:?}\n  next {next_tsp:?}\n  end  {end_tsp:?}"
+                )
+            });
             return Ok(Some(v.intersector_mut().alloc_point(end_tsp)));
         }
     }
