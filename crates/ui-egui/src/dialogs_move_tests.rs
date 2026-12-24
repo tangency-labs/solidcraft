@@ -4586,6 +4586,48 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     assert_eq!(z.as_str(), crate::length_input::model(&app.session.doc, delta.z));
 }
 
+/// #35635: a Free Move of 45 deg about X and 45 deg about Y saves one turn whose angle is the
+/// composed one in full, not rounded to four decimals, so the body turns by exactly the turns
+/// entered. A whole angle that round-off leaves a hair off still saves as itself.
+#[test]
+fn a_turn_about_two_axes_is_saved_at_full_precision() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    h.app.run("select.set", json!({"items": [Sel::Body { name: "Body1".into() }]})).unwrap();
+    h.app.start("solid.move");
+    h.frames(2);
+    let mut d = h.app.dialog.clone().unwrap();
+    if let Kind::Move { mode, rx, ry, .. } = &mut d.kind {
+        *mode = FREE;
+        *rx = "45 deg".into();
+        *ry = "45 deg".into();
+    }
+    let a = [45_f64.to_radians(), 45_f64.to_radians(), 0.0];
+    let (_, want) = gizmo::axis_angle(&gizmo::turn_of(a, order(&d)));
+    let p = params(&h.app, &d).unwrap();
+    let saved = p["angle"].as_str().unwrap();
+    assert_ne!(saved, deg(want), "the angle is not cut to four decimals");
+    let got = ang(&h.app, saved).unwrap();
+    assert!((got - want).abs() < 1e-12, "saved {saved}, the turns make {} deg", want.to_degrees());
+    let m = transform(&h.app, &p).unwrap();
+    assert_turn(&m, &gizmo::turn_of(a, order(&d)));
+
+    // Made with a distance too, it reopens as a Free Move whose fields show the angles entered,
+    // and re-saving it unchanged saves the same angle.
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "10 mm".into();
+    }
+    let p = params(&h.app, &d).unwrap();
+    let saved = p["angle"].clone();
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, rx, ry, rz, .. } if rx == "45 deg" && ry == "45 deg" && rz == "0 deg"), "{:?}", d.kind);
+    assert_eq!(params(&h.app, &d).unwrap()["angle"], saved, "re-saved unchanged");
+
+    assert_eq!(saved_deg(std::f64::consts::FRAC_PI_2 * (1.0 + 1e-15)), "90 deg");
+    assert_eq!(saved_deg(-std::f64::consts::FRAC_PI_2), "-90 deg");
+}
+
 /// A Rotate dialog on `bodies` about `axis`, through `pivot` (picked) or `typed` (X, Y, Z), by `angle`.
 fn rotate_dialog(h: &mut crate::scenario::Harness, bodies: Vec<Sel>, axis: Sel, pivot: Option<Sel>, typed: Option<[&str; 3]>, angle: &str) -> Dialog {
     h.app.start("solid.move");
