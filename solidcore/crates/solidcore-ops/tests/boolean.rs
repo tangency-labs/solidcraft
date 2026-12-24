@@ -1779,6 +1779,118 @@ fn a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching() {
     }
 }
 
+/// The section of tangency-labs/solidcraft#29630 in the plane z = 0: a triangle whose bottom
+/// side runs from y = -7.5499 to y = -7.5501, so it leans 2e-4 / 4.7862 off the x axis.
+const LEANING_TRIANGLE: [[f64; 2]; 3] = [[8.2373, -3.7476], [-2.3934, -7.5499], [2.3928, -7.5501]];
+
+/// The width at height `y` of the convex polygon `p` (0 where `y` misses it).
+fn chord(p: &[[f64; 2]], y: f64) -> f64 {
+    let mut xs = Vec::new();
+    for (i, a) in p.iter().enumerate() {
+        let b = p[(i + 1) % p.len()];
+        if a[1] != b[1] && a[1].min(b[1]) <= y && y <= a[1].max(b[1]) {
+            xs.push(a[0] + (y - a[1]) / (b[1] - a[1]) * (b[0] - a[0]));
+        }
+    }
+    xs.iter().copied().fold(f64::MIN, f64::max) - xs.iter().copied().fold(f64::MAX, f64::min)
+}
+
+/// The volume of `LEANING_TRIANGLE` extruded over -50 < z < 50, less the cylinder of radius
+/// `r` along x through (0, 0, 25) over -16 < x < 6.5. The cylinder spans every z of the prism
+/// it reaches, so at height y it takes 2√(r² − y²) of z over the triangle's chord at y, cut to
+/// x < 6.5. That chord is linear in y between the cut polygon's corners, and on each such band
+/// the integral of (a + b y)√(r² − y²) is closed: a G + b H, with
+/// G = (y√(r² − y²) + r² asin(y / r)) / 2 and H = −(r² − y²)^(3/2) / 3.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn leaning_prism_less_cylinder(r: f64) -> f64 {
+    let t = LEANING_TRIANGLE;
+    let area = 0.5
+        * (0..3)
+            .map(|i| t[i][0] * t[(i + 1) % 3][1] - t[(i + 1) % 3][0] * t[i][1])
+            .sum::<f64>()
+            .abs();
+    // the triangle cut to x <= 6.5, where the cylinder ends
+    let mut p: Vec<[f64; 2]> = Vec::new();
+    for i in 0..3 {
+        let (a, b) = (t[i], t[(i + 1) % 3]);
+        if a[0] <= 6.5 {
+            p.push(a);
+        }
+        if (a[0] <= 6.5) != (b[0] <= 6.5) {
+            let s = (6.5 - a[0]) / (b[0] - a[0]);
+            p.push([6.5, a[1] + s * (b[1] - a[1])]);
+        }
+    }
+    let root = |y: f64| (r * r - y * y).max(0.0).sqrt();
+    let g = |y: f64| (y * root(y) + r * r * det::asin((y / r).clamp(-1.0, 1.0))) / 2.0;
+    let h = |y: f64| -root(y).powi(3) / 3.0;
+    let mut ys: Vec<f64> = p.iter().map(|q| q[1]).collect();
+    ys.sort_by(f64::total_cmp);
+    let mut removed = 0.0;
+    for band in ys.windows(2) {
+        let (y0, y1) = (band[0].max(-r), band[1].min(r));
+        if y1 <= y0 {
+            continue;
+        }
+        let (w0, w1) = (chord(&p, y0), chord(&p, y1));
+        let b = (w1 - w0) / (y1 - y0);
+        let a = w0 - b * y0;
+        removed += 2.0 * (a * (g(y1) - g(y0)) + b * (h(y1) - h(y0)));
+    }
+    area * 100.0 - removed
+}
+
+/// tangency-labs/solidcraft#29630: the triangle above extruded over -50 < z < 50, cut by a
+/// cylinder along x through (0, 0, 25), 22.5 long from x = -16. The prism's bottom face leans
+/// 4.1787e-5 off the cylinder's axis, and near Ø15.1 the cylinder reaches past it by less than
+/// 0.0001: the plane cuts the cylinder in an ellipse that long and that thin, and the cut keeps
+/// its vertex, a hairpin in both trims of the edge, whose radius of curvature is the ellipse's
+/// own, r × 4.1787e-5 = 3.1549e-4. Each cut is one valid solid of the closed form's volume.
+#[test]
+fn a_cylinder_cut_grazing_a_face_a_hair_off_its_axis_keeps_the_ellipses_vertex() {
+    all_fixes();
+    let corner = |q: [f64; 2]| [q[0], q[1], -50.0];
+    let t = LEANING_TRIANGLE;
+    let profile: Vec<Curve> = (0..3)
+        .map(|i| Curve::Line {
+            start: corner(t[i]),
+            end: corner(t[(i + 1) % 3]),
+        })
+        .collect();
+    for d in [15.09, 15.0999, 15.1, 15.1001, 15.1002, 15.1004, 15.11] {
+        let prism = extrude(
+            &profile,
+            [0.0, 0.0, 1.0],
+            100.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let drill = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], d / 2.0, 22.5).unwrap();
+        // rows: the images of x, y and z (x to y, y to z, z to x), then the move to (-16, 0, 25)
+        drill
+            .transform(&[
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [-16.0, 0.0, 25.0, 1.0],
+            ])
+            .unwrap();
+        let cut = boolean(prism, drill, BooleanOp::Subtract);
+        let cut = cut.unwrap_or_else(|e| panic!("Ø{d}: {e:?}")).unwrap();
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "Ø{d}: {}", report.text);
+        assert_eq!(cut.solid_count().unwrap(), 1, "Ø{d}");
+        let want = leaning_prism_less_cylinder(d / 2.0);
+        assert!(
+            near(volume(&cut), want),
+            "Ø{d}: {}, closed form {want}",
+            volume(&cut)
+        );
+    }
+}
+
 /// The area two circles of radius `r` whose centres are `d` apart have in common.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn lens_area(r: f64, d: f64) -> f64 {

@@ -104,6 +104,12 @@
 //!   ([`crate::nurbs::b_spline_curve::trim_image`]; at most 4096 pieces, each halved at
 //!   most 64 times, per call, no recursion): the constant metric WR-560 maps the trim by is exact only on a
 //!   plane, and near a pole the exact trim of a smooth curve turns sharply in (u, v).
+//!   Not upstream (tangency-labs/solidcraft#38974): on an edge whose faces lie on one
+//!   plane and one cylinder, that bound is also taken at half the section's own smallest
+//!   radius `R |n . a|` ([`EdgeEnds::section_radius`]) where that is below the tolerance:
+//!   a plane a hair off the axis makes a long ellipse whose ends turn that tightly, and
+//!   the tolerance grows with the ellipse's length while that radius does not. The bound
+//!   covers the whole trim, rational ones included, so a corner is still refused.
 //!   Not upstream (WR-560 extended, tangency-labs/solidcraft#23062): test 11 of a UV
 //!   trim measured on its surface passes over a solution below the tolerance where the
 //!   trim's image `S(c(t))` is proved by the same kind of bound
@@ -618,6 +624,11 @@ pub(crate) struct EdgeEnds {
     /// uses lies on a plane, excluding edges supported entirely by multiple planes
     /// (whose intersection is a line; coplanar faces use `faces_tangent`).
     pub bounds_plane: bool,
+    /// Not in the fork (tangency-labs/solidcraft#38974): where the edge's faces lie on
+    /// exactly one plane and one cylinder whose axis the plane crosses, the smallest radius
+    /// of curvature of their section, `R |n . a|` (`section_radius` in the edge check);
+    /// `None` for every other edge.
+    pub section_radius: Option<f64>,
 }
 
 /// Whether end `end` (0: the start, 1: the end) of `curve` is a zero-speed tangent
@@ -3203,6 +3214,28 @@ impl BSplineCurve {
                                 let hi = domain.max() - max2(stretch[1], 0.0);
                                 let mut c =
                                     radius_clears_on_surface(k, self, surface, lo, hi, radius_tol)?;
+                                // Not upstream (tangency-labs/solidcraft#38974): on an edge
+                                // between a plane and a cylinder the exact curve is their
+                                // section, an ellipse that turns as tightly as `R |n . a|`
+                                // at its ends ([`EdgeEnds::section_radius`]). A plane a
+                                // hair off the axis puts that below the tolerance, which
+                                // grows with the long ellipse's size while the radius does
+                                // not: the trim is held to half the section's own smallest
+                                // radius instead, still certified over the whole trim. A
+                                // corner turns tighter than any positive radius, so it is
+                                // still refused; half leaves room for a trim that follows
+                                // the section to its fit, not exactly.
+                                let floor = ovr
+                                    .edge_ends
+                                    .and_then(|edge| edge.section_radius)
+                                    .map(|rho| 0.5 * rho);
+                                if let Some(floor) = floor {
+                                    if !c && floor < radius_tol {
+                                        c = radius_clears_on_surface(
+                                            k, self, surface, lo, hi, floor,
+                                        )?;
+                                    }
+                                }
                                 // the zero-speed stretches: on the surface, at least half
                                 // the growth line they stand for
                                 for (end, &len) in stretch.iter().enumerate() {
@@ -4398,6 +4431,83 @@ mod tests {
         assert!(!radius_clears_on_surface(&k, &trim, &plane, 0.0, 1.0, 1.0).unwrap());
     }
 
+    /// A rational quadratic trim on the unit plane (`(u, v)` its point), as `create_canonical`
+    /// takes it: Euclidean control points and their weights.
+    fn uv_rational_quadratic(
+        pts: &[[f64; 2]],
+        weights: &[f64],
+        knots: &[f64],
+        mults: &[usize],
+    ) -> BSplineCurve {
+        use crate::nurbs::b_spline_curve::p1::{BSplineCurveForm, CanonicalData, KnotType};
+        let control: Vec<Vec3> = pts.iter().map(|p| Vec3::new(p[0], p[1], 0.0)).collect();
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 2,
+            degree: 2,
+            control_points: &control,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: mults,
+            knots,
+            knot_type: KnotType::Unspecified,
+            weights: Some(weights),
+            trim: None,
+        })
+        .unwrap()
+    }
+
+    /// The plane spanning the unit square, `S(u, v) = (u, v, 0)`.
+    fn unit_plane() -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            )
+            .unwrap(),
+        )
+    }
+
+    /// [`radius_clears_on_surface`] composes a rational trim in homogeneous form: on the
+    /// unit plane, the rational quadratic quarter circle of radius 0.4 about `(0.5, 0.5)`
+    /// (controls `(0.9, 0.5) (0.9, 0.9) (0.5, 0.9)`, middle weight `sqrt(2) / 2`: the
+    /// exact circle, Piegl and Tiller, *The NURBS Book*, section 7.3) has the radius 0.4
+    /// at every point. It clears 0.39 over the whole trim and does not clear 0.41.
+    #[test]
+    fn a_rational_trim_clears_the_radius_of_its_image() {
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let half = 0.5 * 2.0_f64.sqrt();
+        let arc = uv_rational_quadratic(
+            &[[0.9, 0.5], [0.9, 0.9], [0.5, 0.9]],
+            &[1.0, half, 1.0],
+            &[0.0, 1.0],
+            &[3, 3],
+        );
+        assert!(!arc.is_polynomial().unwrap());
+        assert!(radius_clears_on_surface(&k, &arc, &plane, 0.0, 1.0, 0.39).unwrap());
+        assert!(!radius_clears_on_surface(&k, &arc, &plane, 0.0, 1.0, 0.41).unwrap());
+    }
+
+    /// A rational trim with a corner is still refused, however small the radius asked:
+    /// the quarter circle of [`a_rational_trim_clears_the_radius_of_its_image`] followed,
+    /// at a double knot, by a rational arc that leaves its end at a right angle (`(0.5,
+    /// 0.9)` towards `(0.5, 0.5)`, its tangent turned from `-u` to `-v`).
+    #[test]
+    fn a_rational_trim_with_a_corner_is_not_cleared() {
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let half = 0.5 * 2.0_f64.sqrt();
+        let kinked = uv_rational_quadratic(
+            &[[0.9, 0.5], [0.9, 0.9], [0.5, 0.9], [0.5, 0.7], [0.3, 0.6]],
+            &[1.0, half, 1.0, half, 1.0],
+            &[0.0, 0.5, 1.0],
+            &[3, 2, 3],
+        );
+        assert!(!radius_clears_on_surface(&k, &kinked, &plane, 0.0, 1.0, 1e-9).unwrap());
+    }
+
     /// A r 6 sphere about the origin, its poles on z, and its natural UV domain.
     fn sphere() -> (Surface, Extent2d) {
         use crate::surface::sphere::{Sphere, SphereOptions};
@@ -5126,6 +5236,7 @@ mod tests {
             interval: Extent1d::from_raw(interval.0, interval.1),
             faces_tangent: [Ok(faces_tangent), Ok(faces_tangent)],
             bounds_plane: false,
+            section_radius: None,
         }
     }
 
@@ -5172,6 +5283,7 @@ mod tests {
                 Ok(true),
             ],
             bounds_plane: false,
+            section_radius: None,
         };
         assert!(c
             .assert_valid_on_edge(&k, None, true, ObjectKey(7), None, Some(&unported))
@@ -5282,6 +5394,7 @@ mod tests {
         // nor on a planar face's boundary
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         assert!(!is_zero_speed_tangent_end(&c, 0, EFF_ZERO, Some(&planar)).unwrap());
@@ -5384,6 +5497,7 @@ mod tests {
         );
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = edge_failed_tests(&Kernel::default(), &c, Some(&planar));
@@ -5413,6 +5527,7 @@ mod tests {
         ]);
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let failures = |trim: &BSplineCurve| {
@@ -5443,6 +5558,7 @@ mod tests {
         let k = Kernel::default();
         let planar = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.0, 1.0), false)
         };
         let c = zero_speed_end_curve();
@@ -5451,6 +5567,7 @@ mod tests {
         assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
         let inner = EdgeEnds {
             bounds_plane: true,
+            section_radius: None,
             ..ends((0.25, 1.0), false)
         };
         assert_eq!(edge_failed_tests(&k, &c, Some(&inner)), vec![3, 14]);
@@ -5464,6 +5581,7 @@ mod tests {
             assert!(edge_failed_tests(&k, &c, Some(&planar)).is_empty());
             let longer = EdgeEnds {
                 bounds_plane: true,
+                section_radius: None,
                 ..ends((0.0, 1.25), false)
             };
             assert_eq!(

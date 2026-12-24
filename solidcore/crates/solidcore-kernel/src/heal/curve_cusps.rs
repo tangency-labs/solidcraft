@@ -20,7 +20,7 @@
 //!
 //! ## 2D UV trim curves (`SmBSplineCurve::Test #13`)
 //! When a 2D UV trim fails `Test #13` (for example due to a spurious drop spike, micro-oscillation,
-//! or rational parameterization that `radius_clears_on_surface` cannot clear):
+//! or a turn that `radius_clears_on_surface` cannot clear):
 //! 1. Keep the exact UV endpoints `uv(t0)` and `uv(t1)` so loop closure and seam branches stay
 //!    intact.
 //! 2. Trace clean interior UV stations along `edge.interval` via damped Gauss-Newton closest-point
