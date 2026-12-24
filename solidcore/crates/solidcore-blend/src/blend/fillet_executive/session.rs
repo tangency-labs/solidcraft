@@ -136,12 +136,13 @@ thread_local! {
     static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
 
-/// Where this thread has chamfered a creased closed rim with one offset
+/// Where this thread has chamfered a closed rim with one offset
 /// ([`with_open_chains_one_offset`]) narrower than 9/10 of the size asked: `[width, asked]` of
 /// the narrowest against its size, forgetting it. `width` is the least setback from the edge
 /// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
-/// the faces, so no station of an edge so enclosed is narrower; it reads the faces as flat
-/// across the edge, so it is approximate where a face bends there.
+/// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
+/// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
+/// it is approximate where a face bends there.
 #[must_use]
 pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
     NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
@@ -163,6 +164,15 @@ pub fn noting_narrow_rims<T, E>(
     } else if let Some([width, asked]) = earlier {
         note_narrow_rim_chamfer(width, asked);
     }
+    made
+}
+
+/// `f`, with nothing it notes for [`take_narrow_rim_chamfer`] kept, and what was noted before
+/// kept: for a trial whose body is thrown away.
+pub fn not_noting_narrow_rims<T>(f: impl FnOnce() -> T) -> T {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
     made
 }
 

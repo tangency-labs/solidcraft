@@ -72,7 +72,7 @@ use solidcore::blend::fillet_executive::p3::{
 };
 pub use solidcore::blend::fillet_executive::session::take_narrow_rim_chamfer;
 use solidcore::blend::fillet_executive::session::{
-    runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
+    not_noting_narrow_rims, runs_on_across_seams, FilletObject, FilletSession, BAND_CHAIN_TANGENCY,
 };
 use solidcore::blend::fillet_executive::FilletLaw;
 use solidcore::blend::fillet_geom::p1::{FilletCornerType, FilletErrorType};
@@ -3916,8 +3916,10 @@ fn blend_impl_tried(
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
         // as the blend asked was built, its retry with one offset included: a size that builds
-        // only so is one that builds
-        let verified = held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each));
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        let verified = not_noting_narrow_rims(|| {
+            held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+        });
         tried.end(&verified);
         match verified {
             // A size named is one the caller keeps: where it judges a result as it keeps it
