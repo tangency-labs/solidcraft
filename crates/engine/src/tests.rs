@@ -2530,6 +2530,7 @@ mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
 mod pocket_corners_saved;
 mod pointed_pin_saved;
+mod press_beside_a_varying_round;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
