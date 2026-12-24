@@ -10138,6 +10138,21 @@ fn a_bar_across_a_block_with_rounded_corners_loses_no_piece() {
     }
 }
 
+/// `bar-across-a-block-lost-a-piece-1ec9d702dd.sc` holds the wide block's cut of the test above as main
+/// built it at that commit, 3700 mm³ and the piece past the bar gone. It opens as saved and says that
+/// the cut no longer builds.
+#[test]
+fn a_cut_saved_without_its_piece_opens_as_saved_and_says_so() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bar-across-a-block-lost-a-piece-1ec9d702dd.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| -> f64 { measure(s)["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).sum() };
+    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "shown as saved: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("no longer builds"), "{said}");
+    assert!((volume(&mut s) - 3700.01).abs() < 0.01, "kept as saved: {}", volume(&mut s));
+}
+
 /// A 60 x 30 x 10 block with a 6 mm slot at 45 degrees cut through it from front to back, open at
 /// the top, and its top front edge rounded 1 mm: on both pieces the slot leaves, and on either
 /// alone. The slot's straight side runs on smoothly into its round end just below the top, so the

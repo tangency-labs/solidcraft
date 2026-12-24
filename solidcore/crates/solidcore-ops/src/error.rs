@@ -2089,7 +2089,7 @@ impl std::fmt::Display for Error {
             ),
             Error::PieceLost { at: [x, y, z] } => write!(
                 f,
-                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Move one of the bodies a little and try again"
+                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
