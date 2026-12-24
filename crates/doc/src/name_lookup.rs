@@ -2491,9 +2491,11 @@ fn renumbered_rib_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> O
 
 /// The sheet that stands for a Midsurface's numbered name (`F3:face:0`) whose face `hit` no
 /// longer holds the saved point `p`: the one other sheet of that Midsurface, on the same body,
-/// exactly at the point, when it is of another shape. The number is the sheet's place in the
-/// kernel's face order, which an edit of the part can change (a plate made longer came after its
-/// rib, #39192). `None` keeps `hit`, for the reasons [`renumbered_rib_face`] does.
+/// exactly at the point, when it is of another shape and the two are flat and not parallel. The
+/// number is the sheet's place in the kernel's face order, which an edit of the part can change (a
+/// plate made longer came after its rib, #39192). `None` keeps `hit`: with no sheet at the point,
+/// or a parallel one, an edit moved the walls (ribs moved by their spacing, or swapped), and the
+/// number still says which was picked.
 fn renumbered_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHit) -> Option<FaceHit> {
     let fid = numbered_face_feature(name)?;
     let b = st.bodies.get(hit.body)?;
@@ -2511,7 +2513,24 @@ fn renumbered_midsurface_face(st: &ModelState, name: &str, p: Vec3, hit: &FaceHi
         }
     }
     let [(face, point)] = there.as_slice() else { return None };
-    differs_in_shape(b, hit.face, b, *face).then_some(FaceHit { body: hit.body, face: *face, point: *point, verified: false, on_point: true })
+    (differs_in_shape(b, hit.face, b, *face) && flat_and_not_parallel(b, hit.face, *face)).then_some(FaceHit {
+        body: hit.body,
+        face: *face,
+        point: *point,
+        verified: false,
+        on_point: true,
+    })
+}
+
+/// Whether faces `f` and `g` of `b` both lie in planes, and those are not parallel.
+fn flat_and_not_parallel(b: &ModelBody, f: usize, g: usize) -> bool {
+    let plane = |face| match solidcraft_kernel::face_surface(&b.body, face) {
+        Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) => {
+            Some(solidcraft_kernel::midsurface::OutwardPlane { point: point.into(), outward: Vec3::from(normal).into() })
+        }
+        _ => None,
+    };
+    plane(f).zip(plane(g)).is_some_and(|(f, g)| solidcraft_kernel::midsurface::planes_angle(&f, &g).is_ok_and(|a| !a.parallel))
 }
 
 /// Whether two faces are certainly no rigid copies of each other: surfaces of different kinds,

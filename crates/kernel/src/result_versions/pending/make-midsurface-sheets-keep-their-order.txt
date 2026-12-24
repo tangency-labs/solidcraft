@@ -1,0 +1,1 @@
+make: a Midsurface whose plate loses the slit under a short rib keeps its sheets in the order they had with it (#39192)

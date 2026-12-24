@@ -1242,6 +1242,40 @@ fn offsets_of_a_midsurface_follow_their_sheets_through_an_edit() {
     }
 }
 
+/// #39192: ribs moved by their spacing, or swapped, put one rib where the other's saved point is.
+/// The number still names the sheet each Offset was drawn on, so each stays with its own rib. A
+/// plate 110 x 60 with a rib right across at `X0` (its sheet 60 x 22) and one 40 long and 25 high
+/// at `X1` (40 x 27), both 2 thick, so that their sheets stand 1 past those.
+#[test]
+fn offsets_of_a_midsurface_stay_on_their_ribs_when_these_trade_places() {
+    for (x0, x1) in [(35.0, 55.0), (35.0, 15.0)] {
+        let mut s = design(&[
+            ("parameters.add", json!({"name": "X0", "value": "15"})),
+            ("parameters.add", json!({"name": "X1", "value": "35"})),
+            ("solid.box", json!({"corner": [0, 0, 0], "length": 110, "width": 60, "height": 4, "body_name": "P"})),
+            ("solid.box", json!({"corner": ["X0", 0, 4], "length": 2, "width": 60, "height": 20, "operation": "join", "targets": ["P"]})),
+            ("solid.box", json!({"corner": ["X1", 0, 4], "length": 2, "width": 40, "height": 25, "operation": "join", "targets": ["P"]})),
+            ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+            ("surface.offset", json!({"faces": [[16, 50, 15]], "distance": 5, "body_name": "OffAcross"})),
+            ("surface.offset", json!({"faces": [[36, 30, 11]], "distance": 5, "body_name": "OffShort"})),
+        ]);
+        let off = |s: &Session, name: &str| {
+            let state = s.model.state();
+            let body = state.body(name).unwrap_or_else(|| panic!("X0 = {x0}, X1 = {x1}: no body {name}"));
+            body.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"))
+        };
+        for (name, value) in [("X0", x0), ("X1", x1)] {
+            s.execute("parameters.change", &json!({"name": name, "value": value.to_string()})).unwrap_or_else(|e| panic!("{e}"));
+        }
+        for (name, area, x) in [("OffAcross", 60.0 * 22.0, x0 + 1.0), ("OffShort", 40.0 * 27.0, x1 + 1.0)] {
+            let (got, at) = off(&s, name);
+            // 5 to one side of its rib: which side is the sheet's own.
+            let beside = (at.x - x).abs();
+            assert!((got - area).abs() < 1e-6 && (beside - 5.0).abs() < 1e-6, "X0 = {x0}, X1 = {x1}: {name} is {got} mm² at {at:?}");
+        }
+    }
+}
+
 /// #39192: `midsurface-swapped-offset-0.70.0.sc` is that plate with its rib cut from 40 to 30 long
 /// by the 0.70.0 release CLI, which put the plate's Offset on the rib's sheet (30 x 22) and saved
 /// it so, the pick still at its point on the plate. It opens as it was saved and says that the
