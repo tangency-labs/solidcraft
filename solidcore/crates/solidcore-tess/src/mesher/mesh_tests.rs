@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use solidcore::eval::plan::{EvalCurve, EvalSurface};
 use solidcore_ops::boolean::boolean;
-use solidcore_ops::{BooleanOp, make_box, make_cone, make_cylinder, make_sphere, make_torus};
+use solidcore_ops::{BooleanOp, make_box, make_cylinder, make_sphere, make_torus};
 use solidcore_record::Vec3 as P;
 use solidcore_record::brep;
 
@@ -2845,7 +2845,7 @@ fn a_narrow_bump_in_an_extruded_spline_side_is_as_high_all_the_way_up() {
 fn a_rim_thinner_than_its_chords_sag_has_no_facet_turned_over_on_the_mesh_path() {
     let (radius, height, rim) = (20.0, 5.0, 0.02);
     let disc = make_cylinder([0.0; 3], radius, height - rim).expect("disc");
-    let cut = make_cone([0.0, 0.0, height - rim], radius, radius - rim, rim).expect("rim");
+    let cut = solidcore_ops::make_cone([0.0, 0.0, height - rim], radius, radius - rim, rim).expect("rim");
     let b = record(&boolean(disc, cut, BooleanOp::Union).expect("join").expect("a body"));
     let size = (2.0 * det::powi(2.0 * radius, 2) + det::powi(height, 2)).sqrt();
     for chord in [0.25, 0.5, 1.0] {

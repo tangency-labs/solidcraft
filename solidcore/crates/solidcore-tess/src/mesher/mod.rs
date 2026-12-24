@@ -531,17 +531,22 @@ fn plan_with_stations(
                     Ok((fp, s))
                 }
                 Ok(((Planned::Split(sides), _), _, asked)) => {
-                    if asked && let Some(n) = halved.get_mut(fi) {
-                        *n += 1;
-                    }
                     let on = faces
                         .get(fi)
                         .map_or_else(Vec::new, |f| on_edges(f, &nodes, &sides));
                     if on.is_empty() {
-                        if let Some(k) = kept.get_mut(fi) {
+                        // Asked again over the same boundary, the face would ask for the same sides:
+                        // it is planned with them as they are. Turned sides do not end its shaping.
+                        if asked {
+                            if let Some(n) = halved.get_mut(fi) {
+                                *n = MESH_HALVINGS;
+                            }
+                        } else if let Some(k) = kept.get_mut(fi) {
                             *k = true;
                         }
                         again.push(fi);
+                    } else if asked && let Some(n) = halved.get_mut(fi) {
+                        *n += 1;
                     }
                     for (e, t) in on {
                         split.entry(e).or_default().push(t);

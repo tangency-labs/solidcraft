@@ -84,12 +84,10 @@ impl Face {
         }
     }
 
-    /// Whether the kernel can classify `q` ([`Face::pole`]) in both directions, asked without
-    /// refusing the face where it cannot.
-    pub(crate) fn told(&self, q: [f64; 2], reach: f64) -> Option<()> {
-        self.classified(q, 0, reach).ok()?;
-        self.classified(q, 1, reach).ok()?;
-        Some(())
+    /// The kernel's answers at `q` ([`Face::pole`]) along both directions, asked without refusing
+    /// the face where it cannot tell.
+    pub(crate) fn told(&self, q: [f64; 2], reach: f64) -> Option<[bool; 2]> {
+        Some([self.classified(q, 0, reach).ok()?, self.classified(q, 1, reach).ok()?])
     }
 
     /// Why the kernel could not classify a point of this face, if it could not.

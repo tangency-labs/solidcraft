@@ -494,15 +494,20 @@ impl<'a> Poles<'a> {
 
     /// Whether each direction is collapsed at the node of parameters `q`.
     fn at(&self, q: [f64; 2]) -> [bool; 2] {
+        self.kept(q, || Some([0, 1].map(|d| self.s.pole(q, d, self.reach)))).unwrap_or_default()
+    }
+
+    /// The answers kept for the node of parameters `q`, or the ones `ask` gives, kept from then on.
+    fn kept(&self, q: [f64; 2], ask: impl FnOnce() -> Option<[bool; 2]>) -> Option<[bool; 2]> {
         let key = q.map(|x| if x == 0.0 { 0 } else { x.to_bits() });
         if let Some(f) = self.flags.borrow().get(&key) {
-            return *f;
+            return Some(*f);
         }
         #[cfg(test)]
         self.asked.set(self.asked.get() + 2);
-        let f = [0, 1].map(|d| self.s.pole(q, d, self.reach));
+        let f = ask()?;
         self.flags.borrow_mut().insert(key, f);
-        f
+        Some(f)
     }
 
     /// The answers for the nodes `uv` of the triangles `tris`, by their number, where there are
@@ -517,8 +522,7 @@ impl<'a> Poles<'a> {
         for &i in tris.iter().flatten() {
             let Some((slot, q)) = known.get_mut(i as usize).zip(uv.get(i as usize)) else { continue };
             if slot.is_none() {
-                self.s.told(*q, self.reach)?;
-                *slot = Some(self.at(*q));
+                *slot = Some(self.kept(*q, || self.s.told(*q, self.reach))?);
             }
         }
         Some(KnownPoles(known.into_iter().map(Option::unwrap_or_default).collect()))
@@ -913,11 +917,16 @@ mod tests {
         let profile = EvalCurve {
             degree: 3,
             knots: vec![0.0, 0.0, 0.0, 0.0, 0.45, 0.5, 0.55, 1.0, 1.0, 1.0, 1.0],
-            ctrl: vec![[9.0, 0.0, 0.0, 1.0], [9.0, 0.0, 3.0, 1.0], [9.0, 0.0, 6.0, 1.0], [5.0, 0.0, 7.0, 1.0], [9.0, 0.0, 8.0, 1.0], [9.0, 0.0, 11.0, 1.0], [9.0, 0.0, 14.0, 1.0]],
+            ctrl: vec![[9.0, 0.0, 0.0, 1.0], [9.0, 0.0, 3.0, 1.0], [9.0, 0.0, 6.0, 1.0], [6.0, 0.0, 7.0, 1.0], [9.0, 0.0, 8.0, 1.0], [9.0, 0.0, 11.0, 1.0], [9.0, 0.0, 14.0, 1.0]],
         };
         let s = EvalSurface::Revolved { profile, origin: (Vec3::ZERO).into(), axis: (Vec3::Z).into(), transform: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], swap: false };
         super::super::poles::Face::new(s, 0.0)
     }
+
+    /// The tolerance the vase is meshed to: over the sag of every side on the boundary of
+    /// [`cells`]`(64)` (0.0264 mm at most), as an edge's own nodes keep it, and under the sag of the
+    /// cells round the neck.
+    const VASE_TOL: f64 = 0.027;
 
     /// `n` by `n` cells over the vase, each in two triangles. Every fourth row lies close above
     /// the one below it, its nodes half a cell on: the long, low triangles between the two stand
@@ -928,7 +937,7 @@ mod tests {
         for i in 0..=n {
             let low = i % 4 == 1;
             let u = if low { f(i - 1) + 0.02 } else { f(i) } / f(n);
-            uv.extend((0..=n).map(|j| [u, 3.0 * (f(j) + if low && j > 0 && j < n { 0.5 } else { 0.0 }) / f(n)]));
+            uv.extend((0..=n).map(|j| [u, 6.0 * (f(j) + if low && j > 0 && j < n { 0.5 } else { 0.0 }) / f(n)]));
         }
         let at = |i: u32, j: u32| i * (n + 1) + j;
         let tris = (0..n).flat_map(|i| (0..n).flat_map(move |j| [[at(i, j), at(i + 1, j), at(i + 1, j + 1)], [at(i, j), at(i + 1, j + 1), at(i, j + 1)]])).collect();
@@ -939,18 +948,22 @@ mod tests {
     /// triangles and sides it looked at one after another.
     type Left = (Vec<[u64; 2]>, Vec<[u32; 3]>, usize);
 
-    /// The vase refined, then flipped, measured ahead from `ahead` triangles.
-    fn passes(ahead: usize) -> [Left; 2] {
+    /// The vase refined, then flipped, as the mesher does it, or `alone`: nothing measured ahead.
+    fn passes(alone: bool) -> [Left; 2] {
         let s = vase();
         let (mut uv, mut tris) = cells(64);
         assert!(tris.len() >= crate::par::SHARED);
         let mut poles = Poles::new(&s, 1e-9);
-        poles.ahead = ahead;
+        if alone {
+            poles.ahead = usize::MAX;
+        }
         let bits = |uv: &[[f64; 2]]| uv.iter().map(|q| q.map(f64::to_bits)).collect::<Vec<_>>();
-        let mut refined = refine(&s, 0.01, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 100_000, seam_periods: [None; 2] });
+        let mut refined = refine(&s, VASE_TOL, &poles, &[], &mut uv, &mut tris, RefineLimits { points: 100_000, seam_periods: [None; 2] });
         assert!(!refined.capped);
         let split = (bits(&uv), tris.clone(), poles.looks.replace(0));
-        flip_with_pos(&s, 0.01, &poles, &mut refined, &uv, &mut tris);
+        flip_with_pos(&s, VASE_TOL, &poles, &mut refined, &uv, &mut tris);
+        // The passes share what they learn of the poles, measured ahead or not.
+        assert!(poles.asked.get() <= 2 * uv.len(), "{} questions for {} nodes", poles.asked.get(), uv.len());
         [split, (bits(&uv), tris, poles.looks.get())]
     }
 
@@ -962,7 +975,7 @@ mod tests {
     #[test]
     fn a_big_face_is_measured_ahead_and_meshes_the_same() {
         let (_, start) = cells(64);
-        let ([split, flipped], [split_alone, flipped_alone]) = (passes(crate::par::SHARED), passes(usize::MAX));
+        let ([split, flipped], [split_alone, flipped_alone]) = (passes(false), passes(true));
         let added = split.1.len() - start.len();
         assert!(added > 100 && added < start.len(), "{added} triangles added to {}", start.len());
         let turned = split.1.iter().zip(&flipped.1).filter(|(a, b)| a != b).count();
@@ -973,13 +986,13 @@ mod tests {
         assert!(split_alone.2 >= start.len(), "{} looks", split_alone.2);
         assert!(split.2 <= 4 * added, "{} looks for {added} triangles added", split.2);
         assert!(flipped_alone.2 >= split.1.len(), "{} looks", flipped_alone.2);
-        assert!(flipped.2 <= 6 * turned, "{} looks for {turned} triangles flipped", flipped.2);
+        assert!(flipped.2 <= 5 * turned, "{} looks for {turned} triangles flipped", flipped.2);
     }
 
-    /// The sag of a finished mesh is its farthest triangle's whichever run of triangles holds it,
-    /// and every triangle that cannot be measured is counted: one node of the last triangle is
-    /// lifted 0.25 along the axis off the vase's wall there, where the wall is steep, and three
-    /// triangles name a node there is not.
+    /// The sag of a finished mesh is its farthest triangle's whichever run of triangles holds it:
+    /// to the last bit the one found going through them one by one. And every triangle that cannot
+    /// be measured is counted with its four places: three, in different runs, whose nodes are not
+    /// there.
     #[test]
     fn the_worst_sag_of_a_big_face_is_found_in_any_run() {
         let s = vase();
