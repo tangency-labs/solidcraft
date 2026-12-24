@@ -1011,8 +1011,8 @@ impl BezierPatches {
                 }
             }
         }
-        // the form's error in H and in W, carried through the translation
-        err += self.form_err * (1.0 + p_size) * (1.0 + gamma(2));
+        // the form's error in H and, `p` times, in W: none where all weights are one (#39522)
+        err += (self.form_err + p_size * self.weight_err) * (1.0 + gamma(2));
         let [cx, cy, cz, cw] = c;
         let h = [
             Bernstein2::new(pu, pv, cx)?,
@@ -1393,6 +1393,36 @@ mod tests {
             assert_eq!(half.uv, quarter.uv);
             assert!(half.err > whole.err);
         }
+    }
+
+    /// #39522: a net without weights is off by no more about a point 91 from the origin than about the
+    /// origin itself, but for the rounding of the difference: all its weights are one exactly, so the
+    /// point times one is not off. Counted as if they were off as much as a coordinate, the error was
+    /// 92 times the form's.
+    #[test]
+    fn the_error_of_a_net_without_weights_does_not_grow_with_the_point() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let row = |i: i32| {
+            let at = |j: i32| {
+                let (x, y) = (182.0 - 30.0 * f64::from(i), 9.0 * f64::from(j));
+                CPoint::new(x, y, f64::from(i * j), NOW)
+            };
+            (0..4).map(at).collect::<Vec<_>>()
+        };
+        let net = (0..5).map(row).collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+        let v = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let net = crate::nurbs::srf_basic::Surface::new(net, 3, 3, u, v).unwrap();
+        let net = Surface::from(BSplineSurface::from_nurb(net, false));
+        let patches = BezierPatches::of(&Kernel::default(), &net).unwrap();
+        let most = |p: Point3| {
+            let (pieces, _) = patches.pieces_about(None, p).unwrap();
+            assert_eq!(pieces.len(), 2);
+            pieces.iter().fold(0.0_f64, |m, p| m.max(p.err))
+        };
+        let (here, there) = (most(Point3::ZERO), most(Point3::new(91.0, 0.0, 0.0)));
+        assert!(here > 0.0 && there < 2.0 * here, "{here} {there}");
     }
 
     /// Each quarter's coefficient error encloses exact midpoint de Casteljau,

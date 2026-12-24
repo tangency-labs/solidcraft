@@ -352,13 +352,20 @@ pub(super) fn is_regular(
 
 /// How far two pieces lie apart at most where they count alike: with `X / W` and `Y / V` for them,
 /// `(X V - Y W) / (W V)`.
+///
+/// What a cut of the one moves it by counts along the way it was cut, and by how far it moves a
+/// coordinate or a weight, each on its own. Counted along both, and by the largest coordinate, the
+/// narrowest strips of a dome (`5e-6` of a parameter near 1, 182 mm from the origin) came out 0.0001
+/// mm from themselves, and the arch did not pass for the face its own inset is made from (#39522).
+///
+/// Pinned by `a_net_cut_down_along_u_is_the_same_surface_over_its_narrowest_strip`.
 fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
     let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a.piece.uv, b.piece.uv);
     let both = [a0.max(b0), a1.min(b1), a2.max(b2), a3.min(b3)];
-    let part = |of: &Leaf| -> ([Bounded; 4], f64) {
+    let part = |of: &Leaf| -> [Bounded; 4] {
         let form = of.bounded();
         if of.piece.uv == both {
-            return (form, 0.0);
+            return form;
         }
         let ([u0, u1, v0, v1], [from_u, to_u, from_v, to_v]) = (of.piece.uv, both);
         let within = |t: f64| if t > 0.0 { t.min(1.0) } else { 0.0 };
@@ -366,39 +373,40 @@ fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
             |t: f64| within((t - u0) / (u1 - u0)),
             |t: f64| within((t - v0) / (v1 - v0)),
         );
-        // (how far such a part's ends may be off, and what that moves a point of it by)
-        let off =
-            |from: f64, to: f64| 8.0 * f64::EPSILON * (1.0 + (from.abs() + to.abs()) / (to - from));
-        let off = off(u0, u1).max(off(v0, v1));
-        let mut moved = 0.0_f64;
-        let form = form.map(|f| {
-            let slope = f.deriv_u().f.max_abs_coefficient() + f.deriv_v().f.max_abs_coefficient();
-            moved = moved.max(2.0 * slope * off);
-            f.restrict(at_u(from_u), at_u(to_u), at_v(from_v), at_v(to_v))
-        });
-        (form, moved)
+        // how far the ends of such a part may be off, against the piece's own length: not at all
+        // across the way it is not cut
+        let off = |own: [f64; 2], kept: [f64; 2]| {
+            let [from, to] = own;
+            if own == kept {
+                0.0
+            } else {
+                8.0 * f64::EPSILON * (1.0 + (from.abs() + to.abs()) / (to - from))
+            }
+        };
+        let (off_u, off_v) = (off([u0, u1], [from_u, to_u]), off([v0, v1], [from_v, to_v]));
+        form.map(|f| {
+            let slope = |f: &Bounded| f.f.max_abs_coefficient();
+            let moved = 2.0 * (slope(&f.deriv_u()) * off_u + slope(&f.deriv_v()) * off_v);
+            let mut part = f.restrict(at_u(from_u), at_u(to_u), at_v(from_v), at_v(to_v));
+            // (a product and a difference carry what a function is off by as what a coefficient is)
+            part.err = round_up(part.err + moved);
+            part
+        })
     };
-    let (([x, y, z, w], x_off), ([p, q, r, v], p_off)) = (part(a), part(b));
-    let (least_w, least_v) = (range(&w).0 - x_off, range(&v).0 - p_off);
+    let ([x, y, z, w], [p, q, r, v]) = (part(a), part(b));
+    let (least_w, least_v) = (range(&w).0, range(&v).0);
     if !(least_w > 0.0 && least_v > 0.0) {
         return Ok(f64::INFINITY);
     }
-    let size = |f: &Bounded| {
-        let (lo, hi) = range(f);
-        lo.abs().max(hi.abs())
-    };
-    let (mut sum, mut largest) = (0.0, size(&w).max(size(&v)));
+    let mut sum = 0.0;
     for (f, g) in [(&x, &p), (&y, &q), (&z, &r)] {
-        largest = largest.max(size(f)).max(size(g));
         let by = f
             .mul(&v, binomials)?
             .sub(&g.mul(&w, binomials)?, binomials)?;
-        sum += size(&by);
+        let (lo, hi) = range(&by);
+        sum += lo.abs().max(hi.abs());
     }
-    let off = 6.0 * (x_off + p_off) * (largest + x_off + p_off);
-    Ok(round_up(
-        (sum + off) / (least_w * least_v) * (1.0 + gamma(16)),
-    ))
+    Ok(round_up(sum / (least_w * least_v) * (1.0 + gamma(16))))
 }
 
 /// How far the parts of the surfaces `all` and `face` over the same parameters lie apart at most;

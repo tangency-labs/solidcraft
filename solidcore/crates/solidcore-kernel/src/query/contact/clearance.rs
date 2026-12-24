@@ -795,6 +795,13 @@ impl Tangents {
     /// The cone of the normals about the one in the middle. One is `N = sum c_i n_i` with `c_i >= 0`
     /// over the control vectors of `S_u x S_v`: with `cos` the least cosine of one of those with the
     /// axis, `N . axis >= cos sum c_i |n_i| >= cos |N|`.
+    ///
+    /// A control vector off by the share `e` of its length turns by an angle whose sine is at most
+    /// `e`. Taken off the cosine instead, the same `e` let it turn by the square root of it: 0.02 for
+    /// the last `1.5e-5` mm of a strip of a dome, so that its inset by 3 mm was not told from a face
+    /// 0.04 mm farther than that, however small the pieces (#39522).
+    ///
+    /// Pinned by `the_normals_of_a_thin_strip_turn_by_no_more_than_its_rounding`.
     fn cone(&self) -> Option<Cone> {
         let [Ok(u), Ok(v)] = self.middle().map(Vec3::unitize) else {
             return None;
@@ -804,14 +811,19 @@ impl Tangents {
         let mut cos = 1.0_f64;
         for &[x, y, z] in each {
             let n = Vec3::new(x, y, z);
-            let off = 2.0 * error + gamma(8) * (x.abs() + y.abs() + z.abs());
-            let (up, long) = (n.dot(axis) - off, n.length());
-            if !(up > 0.0 && long > off) {
+            let long = n.length();
+            // (each of its three coordinates is off by `error`: `sqrt(3)` of it in all)
+            let turn = 2.0 * error / long;
+            // (a NaN is no proof)
+            if turn.is_nan() || turn >= 1.0 {
                 return None;
             }
-            cos = cos.min(up / (long + off) * (1.0 - gamma(4)));
+            // (what the quotient and the root round by, `cos_of_sum` takes off both)
+            let turned = ((1.0 - turn) * (1.0 + turn)).sqrt();
+            cos = cos.min(cos_of_sum(n.dot(axis) / long, turned));
         }
-        Some(Cone { axis, cos })
+        // (the directions within less than a right angle of the axis hold the sums of theirs)
+        (cos > 0.0).then_some(Cone { axis, cos })
     }
 
     /// The two in the middle of the piece.
@@ -978,10 +990,12 @@ impl Hull {
 mod tests {
     use super::*;
     use crate::boolean::api_brep::boolean_difference;
+    use crate::geom::extent2d::Extent2d;
     use crate::geom::tol::USE_DEFAULT;
     use crate::primitive::api_primitives::{create_box, create_cone};
     use crate::primitive::primitive_creation::p1::PrimitiveCreation;
     use crate::query::api_queries::surface_closest_point;
+    use crate::query::distance_bound::BezierPatches;
     use crate::topology::brep::p3::new_brep;
 
     /// A B-spline of one Bezier piece through control points `points`, over 0 to 1.
@@ -1311,6 +1325,63 @@ mod tests {
         }
         let cone = part.cone(&Binomials::new()).unwrap();
         assert!(cone.is_some_and(|c| c.cos > 0.99), "{cone:?}");
+    }
+
+    /// #39522: a normal turns by no more than the share its error has in its length. A strip
+    /// `40 / 2^21` = 2e-5 mm high of a round wall of radius 10 about an axis 1000 from the origin,
+    /// `2 pi 10 / 2^16` = 0.001 mm wide: its points are off by some 1e-12, so its normals by some 1e-6
+    /// of their length, and that is the angle they turn by. With the share taken off the cosine they
+    /// turned by a thousandth, and an inset by 3 mm moved with them by 0.003.
+    #[test]
+    fn the_normals_of_a_thin_strip_turn_by_no_more_than_its_rounding() {
+        let mut k = Kernel::default();
+        let b = create_cone(&mut k, Point3::new(1000.0, 0.0, 0.0), 10.0, 10.0, 40.0).unwrap();
+        let wall = face_through(&k, &b, Point3::new(1010.0, 0.0, 20.0));
+        let wall = Grouped::of(&k, &b, wall, surface_of(&b, wall).unwrap(), Point3::ZERO).unwrap();
+        let mut part = wall.all.unwrap();
+        for (along_u, times) in [(true, 16), (false, 21)] {
+            for _ in 0..times {
+                let [_, half] = part.halves(along_u).unwrap().unwrap();
+                part = half;
+            }
+        }
+        let cone = part.cone(&Binomials::new()).unwrap().unwrap();
+        let turn = ((1.0 - cone.cos) * (1.0 + cone.cos)).sqrt();
+        assert!(turn < 1e-4, "{turn}");
+    }
+
+    /// #39522: a net and the same one cut down along `u` alone count as one surface over a strip
+    /// `5e-6` of `v` narrow too, 182 from the origin: nothing was cut along `v` there, and how far the
+    /// net lies from the origin says nothing of how far the cut moves it. A net 0.00001 higher is
+    /// another surface.
+    #[test]
+    fn a_net_cut_down_along_u_is_the_same_surface_over_its_narrowest_strip() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        let of = |lifted: f64, to_u: f64| {
+            let k = Kernel::default();
+            let row = |i: i32| {
+                let at = |j: i32| {
+                    let (x, y) = (182.0 - 10.0 * f64::from(i), 20.0 * f64::from(j));
+                    CPoint::new(x, y, 0.5 * f64::from(i * i + j * j) + lifted, NOW)
+                };
+                (0..6).map(at).collect::<Vec<_>>()
+            };
+            let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let v = [1.0, 1.0, 1.0, 1.0, 1.4, 1.400_005, 2.0, 2.0, 2.0, 2.0];
+            let net = (0..4).map(row).collect();
+            let net = crate::nurbs::srf_basic::Surface::new(net, 3, 3, u, v.to_vec()).unwrap();
+            let net = Surface::from(BSplineSurface::from_nurb(net, false));
+            let patches = BezierPatches::of(&k, &net).unwrap();
+            let within = Extent2d::from_bounds(0.0, 1.0, to_u, 2.0);
+            let (pieces, _) = patches.pieces_about(Some(&within), Point3::ZERO).unwrap();
+            Part::of(&pieces, patches.weight_err()).unwrap().unwrap()
+        };
+        let apart = |a: &Rc<Part>, b: &Part| apart_at_most(a, b, &Binomials::new()).unwrap();
+        let (whole, cut) = (of(0.0, 1.0), of(0.0, 0.7));
+        let off = apart(&whole, &cut);
+        assert!(off.is_some_and(|off| off < 1e-8), "{off:?}");
+        assert_eq!(apart(&of(1e-5, 1.0), &cut), None);
     }
 
     /// #34749: a face nearest to another all along an edge of its own is proved clear up to that
