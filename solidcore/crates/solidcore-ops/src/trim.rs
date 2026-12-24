@@ -908,7 +908,10 @@ pub fn remove_extending_neighbours_retrying(
 /// foot, between two loops that do not close alone: the neighbours along one loop (the walls)
 /// and along the other (the floor) are extended, each on its own surface, and trimmed where they
 /// meet. The distances are those of [`remove_extending_neighbours_retrying`], made by `first`
-/// the same way. `None` where the selection is no such ring or no distance closes it.
+/// the same way. Where a wall runs on past a corner beside the ring (two rounds of a foot on a
+/// curved floor end at other heights there), the faces along the ring are rebuilt whole, so that
+/// it is cut back at the corner. `None` where the selection is no such ring or no distance closes
+/// it.
 ///
 /// # Errors
 /// [`Error::Cancelled`] when the work is cancelled; the error of the body's box;
@@ -930,12 +933,8 @@ pub fn remove_ring_extending_neighbours(
             Some(i) => Some(*shorter.get(i)?),
         };
         match remove_extended_feature(body, order, faces, Boundary::Ring, distance) {
-            Ok(removed) => {
-                eprintln!("PROBE try {distance:?}: closed {}", removed.is_some());
-                removed
-            }
+            Ok(removed) => removed,
             Err(e) => {
-                eprintln!("PROBE try {distance:?}: {e:?}");
                 if matches!(e, Error::Internal(_)) {
                     internal.get_or_init(|| e);
                 }
@@ -1098,23 +1097,11 @@ fn remove_extended_feature_capped(
                 executive.set_feature_ext_dist(d);
             }
             executive.set_end_caps(&caps);
-            let kept = executive.do_defeature(k);
-            if boundary == Boundary::Ring {
-                eprintln!("PROBE ring {distance:?}: kept {kept:?}");
-                if let Some(feature) = executive.features().get(i) {
-                    for l in &feature.loops {
-                        eprintln!(
-                            "PROBE loop of {} edges: patch {} used {} limit {:?} cause {:?}",
-                            l.base_edges.len(),
-                            l.base_patch.is_some(),
-                            l.use_b_patch,
-                            l.limit,
-                            l.cause
-                        );
-                    }
-                }
+            if boundary == Boundary::Ring && executive.ring_shrinks_a_neighbour(k)? {
+                // (the rebuilt body's faces are new, so a cavity cannot be looked at again after)
+                return Ok(solid_faces.is_empty() && executive.take_off_shrinking_ring(k)?);
             }
-            if !kept?.is_empty() {
+            if !executive.do_defeature(k)?.is_empty() {
                 return Ok(false);
             }
             let (joined, crossed) = executive

@@ -1040,16 +1040,9 @@ fn heal_selection_with(body: &Body, faces: &[usize], cone: bool) -> Result<Body>
 /// they meet. Only where each face of the pick runs smoothly into both sides, the walls and the
 /// floor, as a round does: a chamfer or a hole's wall is no round, and its refusal stands. A round
 /// may also have an edge that is not smooth, where it runs past a corner onto the next wall.
-#[allow(clippy::print_stderr)]
 fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     let rec = crate::native::brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
-    eprintln!(
-        "PROBE ring of {faces:?} in {}: chain {}, curved {:?}",
-        rec.faces.len(),
-        round_chain(&rec, &del),
-        curved_neighbour(&rec, &del, |_| false)
-    );
     if del.iter().any(|&f| f >= rec.faces.len()) || !round_chain(&rec, &del) || curved_neighbour(&rec, &del, |_| false).is_none() {
         return Ok(None);
     }
@@ -1059,7 +1052,6 @@ fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
             sides.iter().any(|f| del.contains(f)) && sides.iter().any(|f| !del.contains(f))
         })
         .collect();
-    eprintln!("PROBE around {around:?}: {} loops, smooth {:?}", loops_of(&rec, &around).len(), crate::blend::smooth_joins(body, &around));
     // (the loops first: the proof that an edge is smooth can take long)
     let loops = loops_of(&rec, &around);
     if loops.len() != 2 {
@@ -1074,9 +1066,7 @@ fn heal_ring_of_rounds(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
     if !del.iter().all(|&f| loops.iter().all(|side| runs_into(f, side))) {
         return Ok(None);
     }
-    let healed = heal_extending(body, &rec, &del, Closing::Ring);
-    eprintln!("PROBE healed {:?}", healed.as_ref().map(Option::is_some));
-    match healed? {
+    match heal_extending(body, &rec, &del, Closing::Ring)? {
         Some(healed) => without_slits(body, healed),
         None => Ok(None),
     }
