@@ -572,7 +572,7 @@ fn a_batch_of_face_distances_matches_one_face_at_a_time_within_its_reach() {
     );
 }
 
-/// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps: a point at radius
+/// `surface_distances` on a cylinder of radius 6 from z = 0 to 4, at 15° steps from 7.5°: a point at radius
 /// r and height z beside its wall is |r - 6| away (inside, unless an end is nearer), one over an
 /// end within its disc |z| or |z - 4|, and one past both the root of the two squares. Each knows
 /// its side, but the points on the wall and those off the rim. A stop ends
@@ -595,7 +595,7 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
         (906.0, 2.0, 900.0),
     ] {
         for i in 0..24 {
-            let (s, c) = (f64::from(i) * PI / 12.0).sin_cos();
+            let (s, c) = ((f64::from(i) + 0.5) * PI / 12.0).sin_cos();
             points.push([r * c, r * s, z]);
             want.push(d);
         }
@@ -612,6 +612,12 @@ fn surface_distances_to_a_cylinder_are_its_closed_form() {
         let told = !(d < 1e-6 || (r > 6.0 && over));
         assert_eq!(material, told.then_some(r < 6.0 && !over), "{p:?}");
     }
+    // off the wall's seam (y = 0, x > 0), the border of its parameters, the side stays open
+    let seam = b
+        .surface_distances(&order, &[[9.0, 0.0, 2.0]], 0.0)
+        .unwrap()[0]
+        .unwrap();
+    assert!((seam.0 - 3.0).abs() < 1e-9 && seam.1.is_none(), "{seam:?}");
     // with a slack, points along a face are followed from one to the next: across the top end and
     // off it past its round edge, still over the square its plane is made on
     let mut points: Vec<[f64; 3]> = (0..12).map(|i| [f64::from(i) * 0.5, 0.0, 4.0]).collect();
