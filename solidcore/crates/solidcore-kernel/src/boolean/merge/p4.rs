@@ -2509,8 +2509,10 @@ fn clear_edges_disagree(
     }
     for (face, edgeuse, pair) in refuting {
         if witness(
-            kernels, primary, other, in_other, face, edgeuse, pair, operation, keep,
-        )? {
+            kernels, primary, other, in_other, face, edgeuse, pair, operation, keep, 0.0,
+        )?
+        .is_some()
+        {
             return Ok(Some(SectorConflict {
                 face,
                 edge: if in_other { pair.1 } else { pair.0 },
@@ -2563,19 +2565,34 @@ fn open_loop_evidence(
     state: &ManifoldState,
     operation: BooleanOperation,
     faces: &Faces,
-) -> Result<Option<SectorConflict>> {
+    clear: f64,
+) -> Result<Vec<Misplaced>> {
+    let mut proved = Vec::new();
     let (Ok(saved_primary), Ok(saved_other)) = (primary.snapshot(), other.snapshot()) else {
-        return Ok(None);
+        return Ok(proved);
     };
-    let found = sector_conflict(kernels, primary, other, state, operation, faces);
+    let found = sector_conflict(
+        kernels,
+        primary,
+        other,
+        state,
+        operation,
+        faces,
+        clear,
+        &mut proved,
+    );
     primary.restore(saved_primary);
     other.restore(saved_other);
     match found {
-        Ok(conflict) => Ok(conflict),
         Err(e) if e.is_cancelled() => Err(e),
-        Err(_) => Ok(None),
+        Ok(()) | Err(_) => Ok(proved),
     }
 }
+
+/// How far from the other operand's boundary a point has to lie to show that a piece was put on
+/// the wrong side of a cut whose intersection loop is closed. A sliver thinner than this, left on
+/// one side or the other, is within what a boolean's tolerances leave open, and is no fault.
+const LOST_PIECE_DEPTH: f64 = 5e-4;
 
 /// A face classified at one common edge whose radial sector at another common edge gives the
 /// other class ([`sector_conflict`]).
@@ -2587,6 +2604,60 @@ struct SectorConflict {
     edge: EdgeId,
     /// Whether the face is the other operand's.
     in_other: bool,
+}
+
+/// A [`SectorConflict`] with the point that proves it ([`witness`]).
+#[derive(Debug, Clone, Copy)]
+struct Misplaced {
+    conflict: SectorConflict,
+    /// The point, on the conflict's face and clear of the other operand.
+    at: Point3,
+    /// Whether the result's boundary goes through the point: the class the face should have.
+    keep: bool,
+    /// How near the boundary the point has to be to lie on it.
+    tolerance: f64,
+}
+
+/// The first of `proofs` that `result` is wrong at: its boundary goes through a point it should
+/// not, or misses one it should. A face's recorded class is not the end of it: walls that lie on
+/// each other (the two sides of a zero-width slit, a strip of no width between two edges) are
+/// sorted out later in the merge, and there the class can read as a conflict in a result that is
+/// right. A point that cannot be classified shows nothing.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classification.
+fn wrong_in_result(
+    k: &Kernel,
+    result: &mut Brep,
+    proofs: &[Misplaced],
+) -> Result<Option<SectorConflict>> {
+    if result.face_list().is_empty() {
+        return Ok(proofs.iter().find(|p| p.keep).map(|p| p.conflict));
+    }
+    let query = BrepQuery::of_brep(result);
+    for proof in proofs {
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            k,
+            &query,
+            result,
+            proof.at,
+            proof.tolerance,
+            true,
+        ))?
+        else {
+            continue;
+        };
+        let on_boundary = match located.point_class() {
+            PointClassType::Region => false,
+            PointClassType::Face | PointClassType::Edge | PointClassType::Vertex => true,
+            _ => continue,
+        };
+        if on_boundary != proof.keep {
+            return Ok(Some(proof.conflict));
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (#23570; `docs/booleans.md` §8, "an intersection loop stays open across a
@@ -2603,6 +2674,9 @@ struct SectorConflict {
 /// stepped off the edge, clear of every tolerance band, that the other operand puts on the
 /// other side. A sector not found, one through coincident faces, one into a region whose side
 /// is undecided, or one without a witness is no evidence. Union, difference and intersection.
+/// With the loop closed the same is asked of a point `clear` of the other operand by
+/// [`LOST_PIECE_DEPTH`], as the loop can close round one piece of a cut and miss another. All such
+/// are given then, for [`wrong_in_result`] to ask the result about.
 ///
 /// # Errors
 ///
@@ -2614,12 +2688,14 @@ fn sector_conflict(
     state: &ManifoldState,
     operation: BooleanOperation,
     faces: &Faces,
-) -> Result<Option<SectorConflict>> {
+    clear: f64,
+    proved: &mut Vec<Misplaced>,
+) -> Result<()> {
     if !matches!(
         operation,
         BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
     ) {
-        return Ok(None);
+        return Ok(());
     }
     // each face's recorded class, kept or deleted; a face in both lists or neither has none
     let classes = |keep: &[FaceId], delete: &[FaceId]| -> BTreeMap<FaceId, Option<bool>> {
@@ -2682,29 +2758,53 @@ fn sector_conflict(
                     edgeuse,
                     (edge_id, other_edge),
                 )?;
-                if class.is_some_and(|k| k != recorded)
-                    && witness(
-                        kernels,
-                        primary,
-                        other,
-                        in_other,
-                        face,
-                        edgeuse,
-                        (edge_id, other_edge),
-                        operation,
-                        recorded,
-                    )?
+                if class.is_none_or(|k| k == recorded) {
+                    continue;
+                }
+                let Some(at) = witness(
+                    kernels,
+                    primary,
+                    other,
+                    in_other,
+                    face,
+                    edgeuse,
+                    (edge_id, other_edge),
+                    operation,
+                    recorded,
+                    clear,
+                )?
+                else {
+                    continue;
+                };
+                // Beside a zero-width slit the nearest wall is two walls that face opposite ways,
+                // and the region a point is found in can be that of the wrong one (#33496).
+                if clear > 0.0
+                    && (borders_slit(&*kernels.primary, primary, edge_id)?
+                        || borders_slit(kernels.other(), other, other_edge)?)
                 {
-                    return Ok(Some(SectorConflict {
+                    continue;
+                }
+                let tolerance =
+                    primary.edge(edge_id)?.tolerance + other.edge(other_edge)?.tolerance;
+                proved.push(Misplaced {
+                    conflict: SectorConflict {
                         face,
                         edge: if in_other { other_edge } else { edge_id },
                         in_other,
-                    }));
+                    },
+                    at,
+                    keep: !recorded,
+                    tolerance,
+                });
+                // an open loop is refused by the first; of a closed one's, the result may bear
+                // some out and refute others
+                if clear <= 0.0 {
+                    return Ok(());
                 }
             }
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 /// Not upstream (#23570): whether a point of `face` (of the operand `in_other` names), stepped
@@ -2715,9 +2815,10 @@ fn sector_conflict(
 /// gives the other class. The step is `tau / sin(10 deg)`, `tau` the two mated edges' tolerances
 /// summed: the at-edge sector the caller read has every face at least 10 deg from the face, so
 /// at that distance the face's point is clear of the other operand's faces at the edge, to
-/// first order. A sector reading only proposes where to look; the refusal rests on the point
-/// (the edge neighbourhood is a wedge only at a radius above the tolerance: Tilove, Requicha and
-/// Voelcker). Tried at the sector's edge points in its order; a step or a classification that
+/// first order. The other operand's class counts only where the point is `clear` of its boundary
+/// too, and the step is as much longer. A sector reading only proposes where to look; the refusal
+/// rests on the point (the edge neighbourhood is a wedge only at a radius above the tolerance:
+/// Tilove, Requicha and Voelcker). Tried at the sector's edge points in its order; a step or a classification that
 /// fails, or is undecided, is no witness. It runs inside [`open_loop_evidence`], which puts both
 /// B-reps back as they were.
 ///
@@ -2735,7 +2836,8 @@ fn witness(
     (edge_id, other_edge): (EdgeId, EdgeId),
     operation: BooleanOperation,
     recorded: bool,
-) -> Result<bool> {
+    clear: f64,
+) -> Result<Option<Point3>> {
     use crate::geom::tol::zone_tol3d;
     use crate::intersect::point_class::PointClassification;
     use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
@@ -2752,9 +2854,9 @@ fn witness(
     };
     let mated = if in_other { edge_id } else { other_edge };
     let tau = source.edge(edge)?.tolerance + opposite.edge(mated)?.tolerance;
-    let step = tau / det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let step = tau.max(clear) / det::sin(crate::query::edge::SECTOR_CLEAR_ANGLE);
     if !(step.is_finite() && step > 0.0) {
-        return Ok(false);
+        return Ok(None);
     }
     let interval = source.edge(edge)?.interval;
     let options = StepOffOptions {
@@ -2794,7 +2896,12 @@ fn witness(
             continue;
         };
         let Some(located) = ignored(p1::classify_point_editing_disabled(
-            opposite_k, &query, opposite, q, tau, true,
+            opposite_k,
+            &query,
+            opposite,
+            q,
+            tau.max(clear),
+            true,
         ))?
         else {
             continue;
@@ -2809,10 +2916,10 @@ fn witness(
             continue;
         };
         if region_keep(operation, in_other, is_void, None).is_some_and(|k| k != recorded) {
-            return Ok(true);
+            return Ok(Some(q));
         }
     }
-    Ok(false)
+    Ok(None)
 }
 
 /// Not upstream (#18235): where face `f` of `source` is a strip of a wall of `opposite` that
@@ -4612,10 +4719,20 @@ fn editing_stages(
     // `result_empty` lets ops still give `EmptyRefuted` priority where an operand vertex proves
     // material).
     // Passes that never settled leave the common edges unsure, and give no evidence.
-    let open_loop = if state.intersection_loop_closed || !settled {
+    // A closed loop does not show it either (tangency-labs/solidcraft#39067): where two crossings a
+    // hair apart are drawn as one, the loop closes round one piece and the other goes with the
+    // wrong side. There only a point clear of the other operand by [`LOST_PIECE_DEPTH`] counts.
+    let closed = state.intersection_loop_closed;
+    let proofs = if settled {
+        let clear = if closed { LOST_PIECE_DEPTH } else { 0.0 };
+        open_loop_evidence(kernels, primary, other, state, operation, faces, clear)?
+    } else {
+        Vec::new()
+    };
+    let open_loop = if closed {
         None
     } else {
-        open_loop_evidence(kernels, primary, other, state, operation, faces)?
+        proofs.first().map(|p| p.conflict)
     };
     resolve_tangent_patches(kernels, state, faces, marks);
     let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
@@ -4662,7 +4779,7 @@ fn editing_stages(
     }
     // Keep diagnostic evidence for the existing refusal, while the faces are still present.
     // The remaining merge can still refuse for another reason or produce a valid result.
-    let crossing = if open_loop.is_some()
+    let crossing = if !proofs.is_empty()
         || (state.diagnose_empty
             && should_probe_before_delete(
                 kernels,
@@ -4833,6 +4950,16 @@ fn editing_stages(
             );
         }
     }
+    // With the loop closed the finished result is asked; one with no material left is refused as
+    // that by its own check (`solid_result_holds`).
+    let open_loop = if proofs.is_empty()
+        || !closed
+        || (!primary.face_list().is_empty() && !holds_material(primary)?)
+    {
+        open_loop
+    } else {
+        wrong_in_result(kernels.primary, primary, &proofs)?
+    };
     if let Some(conflict) = open_loop {
         if let Some(crossing) = crossing {
             return Err(SolidError::boolean(OP, crossing));
@@ -5017,6 +5144,16 @@ fn untransform_crossing(crossing: &mut BooleanFailure, inverse: Option<&Axis2Pla
     if let (BooleanFailure::OperandSelfIntersects { at, .. }, Some(inverse)) = (crossing, inverse) {
         *at = inverse.transform_point(*at);
     }
+}
+
+/// Whether any region of `b` is not void; one the kernel is unsure of counts as material.
+fn holds_material(b: &Brep) -> Result<bool> {
+    for r in bp::regions(b, None)? {
+        if b.region(r)?.is_void() != 1 {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Maximum number of vertices tested when checking whether an about-to-be-empty solid
