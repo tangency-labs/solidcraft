@@ -50,9 +50,9 @@ The masters are real surfaces in space. The solid is built from them, and so is 
 built from the other.
 
 Main doesn't do this. Its builder lays every panel out flat and folds the flat into the body, so a part
-with no flat can't exist. #9245 was meant to end that and didn't: it was judged by whether it merged, not
-by a part that a flat-first engine can't make. This plan had the same hole. Every one of steps 1 to 53
-could land and the solid would still come out of the flat. Steps 54 to 60 are the engine, and they come
+with no flat can't exist. #6748 asked for the opposite and #9245 was meant to deliver it. It didn't (see
+"What #9245 was asked for, and what it built" below). This plan had the same hole: every one of steps 1 to
+53 could land and the solid would still come out of the flat. Steps 54 to 60 are the engine, and they come
 first.
 
 That is also where the fifteen routes come from. When the flat comes first, every shape its formula can't
@@ -60,7 +60,49 @@ take needs a fix of its own. A closed tube has no flat, so Convert slits it, for
 word. Main's sheet code asks whether a panel is a plane, a cylinder or a cone in 113 places, and answers
 "not supported yet" in 72. A thousand more fixes like those still don't reach a free-form panel.
 
-**Six things keep it from happening again.**
+### What #9245 was asked for, and what it built
+
+#6748 is the spec. The second column is #9245 as merged on 2026-11-18 (d7f06c5c77a8), measured on 0.45.0,
+the first release with it, and again on 0.70.0. Where one number is given, both versions give it.
+
+| #6748 asked for | #9245 built | |
+|---|---|---|
+| "Store the folded sheet as one 3D surface made of panels" | No surface body. A panel is a 2D outline and a surface type, plane, cylinder or cone. A panel added by a later feature has no place in space: it "lies where its joints fold it" | No |
+| "The folded solid is each panel thickened from the stored surface" | "its solid, sewn from the pieces of its flat pattern", says the first sentence of `sheet_surface_fold.rs`. Nothing is thickened | No |
+| The solid and the flat both derived, "neither is stored" | The flat's outline is saved with the sheet (`regions`: "the flat material, in the sheet's flat") | No |
+| Five lists in flat coordinates become attributes of their panels | Two did (holes, bores). Three stayed in the flat (pockets, labels, perforations), and a fourth was added: a cut across a joint is "drawn in the flat chart" | 2 of 5 |
+| Curved panels: rolls, cones, lofts, and free-form faces that unroll, worked out numerically | Rolls and cones. No lofts. A wall drawn as a spline, which unrolls, is refused: "a body with no face that is a plane, a cylinder or a cone" | 2 of 4 |
+| A face with no flat: "the flat pattern, DXF and bend table refuse it" | The body is refused: a sphere or a ring doesn't convert at all. A closed tube, R30 and 2 mm, 100 long, is slit without a word: 36,249.1 mm³ for 36,442.5 | No |
+| Any sharp "can be switched between bend, rip and closure after creation" | None of its commands does it. Corner Join came later, for closing | No |
+| "Every other shared edge becomes a rip" | A 1 mm rip against a curved wall leaves 0.39 to 0.85 mm with the metal inside, 0.98 to 1.00 with it outside | Wrong size |
+| "Cuts normalized instead of refused" | On 0.45.0 a 4 mm round hole over a bend's edge fails with an internal error (1001). 0.70.0 cuts that one, and fails the same way on a hole 20° off square through a bend, which 0.45.0 cut | In part |
+| Attributes keep their place on the folded part when a value changes | True of flanges, hems and corners. Perforation moves up to 9.8 mm when K goes from 0.25 to 0.5 (0.70.0) | In part |
+
+Two walls that run through each other were in no spec. Both versions build them and count the 400 mm³ they
+share twice.
+
+What it did deliver: the old hinge tree is gone, rolls, cones, rings and bends at virtual sharps work, and
+Convert reads exact faces instead of a mesh. That is a better flat-first model. It isn't a surface-first one.
+
+**Why it failed**
+
+1. **The gate was the old flat.** Step 2 of #6748 had to reproduce "today's flat pattern within 1e-6 mm for
+   every sheet test", and #9245 then took main's own sheet tests as its spec. An engine that builds from the
+   flat passes that best of all. No test held a part that such an engine can't make.
+2. **"The flat refuses it" became "the sheet refuses it".** The sign-off on #6748 asked for a face that can't
+   be developed to be refused. From then on a part needed a flat to exist.
+3. **The hard part was called non-blocking.** Free-form panels went to #15743. They were the one thing that
+   would have shown that the solid came out of the flat.
+4. **It was too big to read.** 36,761 lines added and 17,090 removed in 199 files, in one merge. The check
+   that would have run both models side by side was dropped, because the old one was already deleted.
+5. **Everyone checked the words.** #9245 has 56 comments and reviews. They cover the flat's math, features
+   missing next to main, names and failing tests. None asks what the solid is built from, though the file
+   that builds it says so in its first sentence. #9245's own description, written with agents, said the
+   folded body and the flat are "both built from" the surfaces. The body wasn't.
+
+### What keeps it from happening again
+
+Six things.
 
 1. **The goal is parts, not words.** Eight checks, written before any of the work, each with its expected
    number worked out by hand. All eight fail on main. They go into the test suite failing, on the list CI
