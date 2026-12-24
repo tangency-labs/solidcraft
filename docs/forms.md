@@ -715,9 +715,15 @@ an active Form for export does not finish or mutate the live editor.
   report an error instead of changing the source.
 - Add face joins only points the Form has: it does not place new points in
   space, and it builds triangles and quads, not faces of more sides. The points
-  are picked in the order they run around the face. A crossed order is refused
-  where two opposite sides of the face are existing edges; elsewhere it gives a
-  crossed face, which the preview shows before Apply.
+  are picked in the order they run around the face. Add face does not measure
+  whether a face crosses itself; it checks only that the face can run the way
+  all the faces beside it do. So a crossed order is refused where it would run
+  with one neighbour and against another: that is the case where the faces
+  beside its shared edges face the same way, as around a gap in a sheet whose
+  corners are picked crosswise. Where those faces face opposite ways, as
+  between two sheets of which one is turned over, the crossed order is the one
+  that runs with both: it gives a crossed face, which the preview shows before
+  Apply and Undo takes back.
 - Bridge cannot reverse the direction in which two openings are paired or
   follow a guide curve, and refuses an even and an odd number of points. With
   several rows it does not check that the rings have room: lower Blend where

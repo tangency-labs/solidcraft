@@ -2198,6 +2198,10 @@ mod tests {
             )
         };
         assert_eq!(refusal(turned.add_face(&[1, 4, 7, 2])), against(4, 7, 2, 1));
+        // Picked crosswise between the same squares, the face fits both neighbours (its sides 7-4 and 2-1 run
+        // the other way in faces 1 and 0, as shared edges do), so it is built as picked: a crossed face, whose
+        // sides 1-7 and 4-2 are the diagonals of the gap between the squares.
+        assert_eq!(turned.add_face(&[1, 7, 4, 2]).unwrap().faces.last(), Some(&vec![1, 7, 4, 2]));
         // The gap's corners picked crosswise: its side c-b runs with face 5, but d-a against face 3.
         assert_eq!(refusal(holed.add_face(&[a, c, b, d])), against(c, b, d, a));
         // On a sheet of 2 × 2, (-10, 0), (-10, -10), (0, -10) and (10, -10) take two rim edges of face 0

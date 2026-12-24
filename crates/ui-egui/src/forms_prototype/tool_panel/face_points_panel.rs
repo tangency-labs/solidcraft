@@ -18,8 +18,8 @@ pub(super) fn pick(state: &mut State, vertex: usize) {
 pub(super) fn take_back(state: &mut State) -> bool {
     state.face_points.pop().is_some()
 }
-/// Nothing to preview before the third point: the count above says what is missing, so the panel
-/// shows no error for it (an empty one).
+/// Nothing to preview before the third point: the count above and the help below say what is missing,
+/// so the panel shows no error for it (an empty one).
 pub(super) fn params(state: &State) -> Result<serde_json::Value, String> {
     if state.face_points.len() < FEWEST {
         return Err(String::new());
