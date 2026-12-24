@@ -1,13 +1,13 @@
-//! Tests of [`super::candidate_under`] (SolidCraft #27832), of the search started at an estimate
-//! ([`super::largest_that_fits_near`], solidcraft#38239) and of [`super::largest_that_serves`]
-//! (SolidCraft #38667).
+//! Tests of [`super::candidate_under`] (SolidCraft #27832) and of the search started at an estimate
+//! ([`super::largest_that_fits_near`], solidcraft#38239).
 
 use std::cell::RefCell;
 
 use super::{
-    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, largest_that_serves,
-    FitRefusal, FitSearch, FIT_CANDIDATES,
+    candidate_under, fit_step, largest_that_fits, largest_that_fits_near, FitRefusal,
+    FIT_CANDIDATES,
 };
+use super::{largest_that_serves, FitSearch};
 
 /// The size a refusal builds to name the size a search for the largest ends on: the search's
 /// step next under the bound, where that is past the estimate and under the size asked.
