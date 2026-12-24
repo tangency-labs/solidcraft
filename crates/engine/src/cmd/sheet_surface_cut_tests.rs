@@ -2829,13 +2829,18 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
 /// A 100 x 60 plate of 1 mm sheet with a 30 high flange on y = 0, bent R 2 (K 0.44): the bend is
 /// the quarter ring between radius 2 and 3 about y = z = 3.
 fn thin_bend() -> Session {
+    bend_of(1.0, 0.44, 2.0)
+}
+
+/// [`thin_bend`]'s plate and flange, of sheet `t` thick, bent `radius` with K-factor `k`.
+fn bend_of(t: f64, k: f64, radius: f64) -> Session {
     let mut s = session();
-    rule(&mut s, "Q", 1.0, 0.44, 2.0, 0.5);
+    rule(&mut s, "Q", t, k, radius, 0.5);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
-    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 1.0]], "height": 30}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t]], "height": 30}));
     s
 }
 
@@ -2865,4 +2870,22 @@ fn overlapping_holes_through_a_bend_never_take_the_whole_bend() {
         run(&mut s, "solid.box", json!({"corner": [x, -5, -5], "length": length, "width": to + 5.0, "height": to + 5.0, "operation": "cut"}));
     }
     assert!((exact_volume(&s) - 7820.0).abs() < 1e-6 * 7820.0, "{}", exact_volume(&s));
+}
+
+/// Small holes straight down through a bend, each with its outline a hair from a point where the
+/// bend is looked at for being lost (#38758): they are cut as before. The volumes are worked out
+/// apart from the kernel.
+#[test]
+fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
+    for (t, k, radius, r, at, want) in
+        [(1.0, 0.44, 2.0, 0.2, [70.893751, 2.24054487], 8792.425), (3.0, 0.5, 10.0, 0.4, [64.45375, 3.0628779], 24558.625)]
+    {
+        let mut s = bend_of(t, k, radius);
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": r, "height": radius + t + 40.0, "base": [at[0], at[1], -10], "axis": "Z", "operation": "cut"}),
+        );
+        assert!((exact_volume(&s) - want).abs() < 0.01, "{} vs {want}", exact_volume(&s));
+    }
 }
