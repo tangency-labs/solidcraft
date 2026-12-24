@@ -451,8 +451,21 @@ pub struct BlendOptions {
     /// walls carried on ([`round_into_wall::blend_into_walls`]), as the last answer to the
     /// refusal. For a caller's own last try, once its other answers to the refusal (a blend of
     /// the edges one at a time, a face carried on) refuse too. `false` (the default): refused,
-    /// as before.
+    /// as before, and counted ([`square_wall_refusals`]).
     pub square_wall_runs: bool,
+}
+
+/// [`square_wall_refusals`].
+static SQUARE_WALL_REFUSALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many times a blend asked without [`BlendOptions::square_wall_runs`] came to a refusal the
+/// option answers, on any thread of this process since it started. Up to the first of them a
+/// blend asked with the option does what one asked without it does, so a caller whose blend was
+/// refused while this did not change has its last try's answer already: the same refusal. (A
+/// blend on another thread can only change it needlessly, for one more try.)
+#[must_use]
+pub fn square_wall_refusals() -> u64 {
+    SQUARE_WALL_REFUSALS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// What a lone constant round bigger than a face beside its edge does at that face's far
@@ -5458,8 +5471,7 @@ fn blend_routes(
             // (tangency-labs/solidcore#3466) last, a blend running into an open run of walls
             // all square to its face, cut off by them ([`round_into_wall::blend_into_walls`]):
             // after every other answer, which it would otherwise take the place of
-            let square_runs = options.square_wall_runs
-                && matches!(kind, Blend::Round | Blend::Chamfer)
+            let square_runs = matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
                 && corners == Corners::Filled
                 && setbacks.is_empty()
@@ -5472,7 +5484,9 @@ fn blend_routes(
                             ..
                         }
                 );
-            if square_runs {
+            if square_runs && !options.square_wall_runs {
+                SQUARE_WALL_REFUSALS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            } else if square_runs {
                 let note = crate::session::note();
                 let asked = Asked {
                     order,

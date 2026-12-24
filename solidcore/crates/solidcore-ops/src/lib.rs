@@ -218,6 +218,7 @@ pub use blend::largest_that_fits;
 pub use blend::plane_face_survives;
 pub use blend::rolled_off_other_face;
 pub use blend::run_on_turns_ordered;
+pub use blend::square_wall_refusals;
 pub use blend::tangent_chain;
 pub use blend::tangent_chain_with;
 pub use blend::with_estimated_sizes;
