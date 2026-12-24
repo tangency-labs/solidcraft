@@ -2508,3 +2508,75 @@ fn a_slotted_cap_picked_today_is_not_taken_for_the_other_one() {
         assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
     }
 }
+
+/// `two-sided-caps-pins-off-0.18.2.sc` has pins up to a cap of two posts, 38 to 42 above their sketch,
+/// and the pins are suppressed: `Split up` to 42 and `Split low` to 38 on a post a 4 mm slot cuts in
+/// two, `Grooved up` to 42 on one with that slot from 40 up. Each pin follows its cap when the posts
+/// are moved, whether it is switched on before that or after it. So does it where the post was
+/// suppressed too, and its caps can be told only once it is switched on, moved already.
+#[test]
+fn a_pin_switched_on_in_a_0_18_2_design_keeps_to_its_cap() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/two-sided-caps-pins-off-0.18.2.sc");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+    let mut design: Value = serde_json::from_reader(zip.by_name("document.json").unwrap()).unwrap();
+    for f in design["features"].as_array_mut().unwrap() {
+        if ["Split", "Split slot", "Grooved", "Grooved slot"].iter().any(|name| f["name"] == *name) {
+            f["suppressed"] = json!(true);
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let posts_off = dir.path().join("posts-off.json");
+    std::fs::write(&posts_off, design.to_string()).unwrap();
+
+    let on = |s: &mut Session, names: &[&str]| {
+        names.iter().for_each(|name| {
+            run(s, "timeline.suppress", json!({"feature": name, "suppressed": false}));
+        });
+    };
+    let moved = |s: &mut Session, posts: &[&str], by: f64| {
+        for post in posts {
+            run(s, "timeline.edit", json!({"feature": post, "set": {"extent.distance": 42.0 + by, "extent.distance2": -38.0 - by}}));
+        }
+    };
+    let check = |s: &mut Session, pins: &[&str], by: f64, when: &str| {
+        let found = volumes_and_heights(s);
+        for pin in pins {
+            let length = by + if *pin == "Split low" { 38.0 } else { 42.0 };
+            let [got, _] = found[*pin];
+            assert!((got - length * PI).abs() < 1e-6 * got, "{when}, {pin}: {} long, not {length}", got / PI);
+        }
+        assert!(!s.doc.to_json().contains("old_cap_names"), "{when}: every name is settled");
+    };
+    let all: (&[&str], &[&str]) = (&["Split", "Grooved"], &["Split up", "Split low", "Grooved up"]);
+    // 4 lower, the slot from 40 up misses `Grooved`, and its cap has no faces of the slot around it.
+    let split: (&[&str], &[&str]) = (&["Split"], &["Split up", "Split low"]);
+    for (by, (posts, pins)) in [(4.0, all), (-4.0, split)] {
+        for (file, posts_on) in [(&path, false), (&posts_off, true)] {
+            for pins_first in [true, false] {
+                let when = format!("by {by}, posts off {posts_on}, pins first {pins_first}");
+                let mut s = Session::default();
+                run(&mut s, "doc.open", json!({"path": file}));
+                assert!(!s.document_differs() && s.undo.is_empty(), "{when}");
+                let switch_on = |s: &mut Session| {
+                    if posts_on {
+                        on(s, &["Split", "Split slot", "Grooved", "Grooved slot"]);
+                    }
+                    on(s, pins);
+                };
+                if pins_first {
+                    switch_on(&mut s);
+                    check(&mut s, pins, 0.0, &when);
+                    moved(&mut s, posts, by);
+                } else {
+                    moved(&mut s, posts, by);
+                    switch_on(&mut s);
+                }
+                check(&mut s, pins, by, &when);
+                // An undo step holds the names as they were: they are settled again.
+                run(&mut s, "edit.undo", json!({}));
+                run(&mut s, "edit.redo", json!({}));
+                check(&mut s, pins, by, &format!("{when}, redone"));
+            }
+        }
+    }
+}

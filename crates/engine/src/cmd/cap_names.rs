@@ -6,7 +6,8 @@ use solidcraft_doc::{Document, Feature};
 use super::open_saved_model::difference;
 use crate::Session;
 
-/// Rename them in `s`, just opened. It is no unsaved change and no undo step, and it is kept only
+/// Rename them in `s`, just opened, or after a command for those an open could not settle (of an
+/// extrude that was suppressed, say). It is no unsaved change and no undo step, and it is kept only
 /// where the design comes out the same with the new names.
 pub(crate) fn settle(s: &mut Session) {
     let Some(doc) = solidcraft_doc::old_cap_names::renamed(&s.doc, &s.model) else { return };

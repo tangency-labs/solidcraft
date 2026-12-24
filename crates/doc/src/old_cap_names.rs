@@ -79,8 +79,10 @@ impl Document {
 }
 
 /// `doc` with the old names of its features given as today, each looked up in `model`, its
-/// evaluation, on the bodies the feature was made on. A name that does not say its cap there, or of
-/// a feature that did not build, stays as it is and listed. `None` when that changes nothing.
+/// evaluation, on the bodies the feature was made on. So are those of a feature that is suppressed or
+/// fails, so that an edit made before it builds has nothing to tell either. A name that does not say
+/// its cap there, or of an extrude that did not build, stays as it is and listed. `None` when that
+/// changes nothing.
 pub fn renamed(doc: &Document, model: &Model) -> Option<Document> {
     if doc.features.iter().all(|f| f.old_cap_names.is_empty()) {
         return None;
@@ -88,10 +90,7 @@ pub fn renamed(doc: &Document, model: &Model) -> Option<Document> {
     let mut out = doc.clone();
     let mut changed = false;
     for f in out.features.iter_mut().filter(|f| !f.old_cap_names.is_empty()) {
-        if !model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
-            continue;
-        }
-        if let Some(new) = feature_renamed(f, &model.state_before(f.id)) {
+        if let Some(new) = feature_renamed(f, model) {
             *f = new;
             changed = true;
         }
@@ -99,7 +98,19 @@ pub fn renamed(doc: &Document, model: &Model) -> Option<Document> {
     changed.then_some(out)
 }
 
-fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
+/// The bodies as they are after feature `id`, where it built.
+fn built(model: &Model, id: u64) -> Option<&ModelState> {
+    model.result(id).filter(|r| !r.skipped && r.error.is_none()).map(|r| &*r.state)
+}
+
+/// The faces around a piece of a cap that its name says (`[F2:side:l2,F3:+x]`), if any.
+fn around(name: &str) -> &str {
+    name.find('[').and_then(|at| name.get(at..)).unwrap_or_default()
+}
+
+fn feature_renamed(f: &Feature, model: &Model) -> Option<Feature> {
+    let before = model.state_before(f.id);
+    let builds = built(model, f.id).is_some();
     let _old = reading(&f.old_cap_names);
     let (mut kept, mut v) = (BTreeSet::new(), serde_json::to_value(f).ok()?);
     let faces = f.kind.face_points();
@@ -111,11 +122,29 @@ fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
             if !f.old_cap_names.contains(part) {
                 continue;
             }
-            // No body has two caps that shared this name: it means the same today.
-            if !before.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part)) {
+            let shared = |state: &ModelState| state.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part));
+            let extrude = part.split(':').next().and_then(|id| id.strip_prefix('F')?.parse().ok());
+            let Some(made) = extrude.and_then(|id| built(model, id)) else {
+                kept.insert(part.clone());
+                continue;
+            };
+            // The caps of an extrude with its ends on both sides of the sketch never shared a name:
+            // it means the same today.
+            if !shared(made) {
+                continue;
+            }
+            if !shared(&before) {
+                if !builds {
+                    kept.insert(part.clone());
+                }
                 continue;
             }
             match face_named_as_both_caps(before.bodies.iter(), part, pick) {
+                // Before the feature builds, a cut between it and the extrude may be off too: the cap
+                // is in other pieces than it was picked on, and the name of one is not the one meant.
+                Some(now) if !builds && around(&now) != around(part) => {
+                    kept.insert(part.clone());
+                }
                 Some(now) => {
                     any |= *part != now;
                     *part = now;

@@ -1340,80 +1340,79 @@ fn parse_vertex_wanted(name: &str) -> (Vec<String>, bool) {
     (split_top_level_bars(base).into_iter().map(str::to_string).collect(), base.len() != name.len())
 }
 
-/// The feature, role and copy of a cap's name, and the caps on `b` that shared that name in a design
-/// from before format 52 ([`crate::old_cap_names`]).
-fn caps_sharing<'n>(b: &ModelBody, name: &'n str) -> Option<(&'n str, &'n str, Vec<usize>)> {
-    if b.body.is_mesh() {
-        return None;
-    }
+/// A cap that shared its name with the other cap of its extrude in a design from before format 52
+/// ([`crate::old_cap_names`]): its face on `body`, and its name and role (`bottom` or `top`) of today.
+struct OldCap<'a> {
+    body: &'a ModelBody,
+    face: usize,
+    name: String,
+    role: &'static str,
+}
+
+/// The caps on `b` that shared `name`.
+fn caps_sharing<'a>(b: &'a ModelBody, name: &str) -> Vec<OldCap<'a>> {
     let (core, copy) = crate::history_names::instance_suffix(name);
-    let (root, told) = core.split_at(core.find('#').unwrap_or(core.len()));
-    let (feature, role) = root.split_once(':').filter(|(_, role)| matches!(*role, "top" | "bottom"))?;
+    let root = core.split('#').next().unwrap_or(core);
+    let Some((feature, role)) = root.split_once(':').filter(|(_, role)| matches!(*role, "top" | "bottom") && !b.body.is_mesh()) else {
+        return Vec::new();
+    };
     let shared = format!("{feature}:{}{role}{copy}", crate::eval::SHARED_CAP_ROLE);
     let names = naming::names(b);
-    let caps: Vec<usize> = (0..names.faces.len()).filter(|&f| names.info.get(f).is_some_and(|i| i.synonyms.contains(&shared))).collect();
-    (!caps.is_empty()).then_some((feature, told, caps))
+    let named = names.faces.iter().enumerate().filter(|(f, _)| names.info.get(*f).is_some_and(|i| i.synonyms.contains(&shared)));
+    let cap = |(face, name): (usize, &String)| {
+        let role = cap_role(strip_piece(name).strip_prefix(feature)?.strip_prefix(':')?);
+        let role = ["bottom", "top"].into_iter().find(|known| *known == role)?;
+        Some(OldCap { body: b, face, name: name.clone(), role })
+    };
+    named.filter_map(cap).collect()
 }
 
 /// Whether `b` has a cap that shared `name` with the other cap of its extrude ([`caps_sharing`]).
 pub(crate) fn shares_cap_name(b: &ModelBody, name: &str) -> bool {
-    caps_sharing(b, &crate::persistent_name::written_now(name)).is_some()
+    !caps_sharing(b, &crate::persistent_name::written_now(name)).is_empty()
 }
 
 /// Today's name of the cap on one of `bodies` that `name` meant in a design from before format 52,
 /// where the two caps of a two-sided extrude lying on one side of its sketch had one name (#37119).
 /// `None` for a name the feature being evaluated does not have from then ([`crate::old_cap_names`]).
 ///
-/// It is the cap that the saved point lies on, whichever body has it. Where the point is on none, the
-/// number after the name says it (`F2:bottom#1` was the lower one, `F2:bottom#2` the upper).
+/// The number after the name says it: `F2:bottom#1` was the lower one, `F2:bottom#2` the upper. It holds
+/// after an edit that moves the caps, while both are there. A name without one (where the faces around
+/// the caps told them apart) is the cap that the saved point lies on, whichever body has it.
 pub(crate) fn face_named_as_both_caps<'a>(bodies: impl Iterator<Item = &'a ModelBody> + Clone, name: &str, pick: Option<Vec3>) -> Option<String> {
     let name = &*crate::persistent_name::written_now(name);
     if !crate::old_cap_names::is_old(name) {
         return None;
     }
-    let one = |mut found: Vec<String>| {
-        found.sort_unstable();
-        found.dedup();
-        found.pop().filter(|_| found.is_empty())
+    let caps: Vec<OldCap<'a>> = bodies.flat_map(|b| caps_sharing(b, name)).collect();
+    let (core, copy) = crate::history_names::instance_suffix(name);
+    let (root, told) = core.split_at(core.find('#').unwrap_or(core.len()));
+    let (number, around) = told.strip_prefix('#').map_or(("", told), |told| told.split_at(told.find('#').unwrap_or(told.len())));
+    let numbered = match number {
+        "1" => Some("bottom"),
+        "2" => Some("top"),
+        _ => None,
+    }
+    .filter(|_| ["bottom", "top"].iter().all(|role| caps.iter().any(|cap| cap.role == *role)));
+    let meant: Vec<&OldCap> = caps.iter().filter(|cap| numbered.is_none_or(|role| cap.role == role)).collect();
+    let one = |found: Vec<&&OldCap>| {
+        let names: std::collections::BTreeSet<&str> = found.into_iter().map(|cap| cap.name.as_str()).collect();
+        names.first().filter(|_| names.len() == 1).map(|name| name.to_string())
     };
-    if let Some(p) = pick.filter(|p| p.is_finite()) {
-        let picked: Vec<String> = bodies.clone().flat_map(|b| caps_at(b, name, p)).collect();
-        if !picked.is_empty() {
-            return one(picked);
-        }
+    if numbered.is_some()
+        && let Some(only) = one(meant.iter().collect())
+    {
+        return Some(only);
     }
-    one(bodies.filter_map(|b| numbered_cap(b, name)).collect())
-}
-
-/// The names of the caps on `b` that shared `name` and that `p` lies on.
-fn caps_at(b: &ModelBody, name: &str, p: Vec3) -> Vec<String> {
-    let Some((_, _, caps)) = caps_sharing(b, name) else { return Vec::new() };
-    let (names, tolerance) = (naming::names(b), saved_point_tolerance(b));
-    let on = |f: &usize| b.body.point_lies_on_face(*f, p, tolerance).is_ok_and(|on| on.is_some());
-    caps.into_iter().filter(on).filter_map(|f| names.faces.get(f).cloned()).collect()
-}
-
-/// The name of the cap on `b` that the number after `name` says, while `b` has both.
-fn numbered_cap(b: &ModelBody, name: &str) -> Option<String> {
-    let (feature, told, caps) = caps_sharing(b, name)?;
-    let names = naming::names(b);
-    let (number, around) = told.strip_prefix('#').map(|told| told.split_at(told.find('#').unwrap_or(told.len())))?;
-    let role = |f: usize| names.faces.get(f).and_then(|own| strip_piece(own).strip_prefix(feature)?.strip_prefix(':')).map(cap_role);
-    let of = |now: &str| caps.iter().copied().filter(|&f| role(f) == Some(now)).collect::<Vec<_>>();
-    let (low, high) = (of("bottom"), of("top"));
-    if low.is_empty() || high.is_empty() {
-        return None;
-    }
-    let (now, end) = match number {
-        "1" => ("bottom", low),
-        "2" => ("top", high),
-        _ => return None,
+    let picked = |cap: &&&OldCap| {
+        let on = |p| cap.body.body.point_lies_on_face(cap.face, p, saved_point_tolerance(cap.body));
+        pick.filter(|p| p.is_finite()).is_some_and(|p| on(p).is_ok_and(|on| on.is_some()))
     };
-    if let [whole] = end.as_slice() {
-        return names.faces.get(*whole).cloned();
-    }
-    let (_, copy) = crate::history_names::instance_suffix(name);
-    (!around.is_empty()).then(|| format!("{feature}:{now}{around}{copy}"))
+    one(meant.iter().filter(picked).collect()).or_else(|| {
+        // A piece of the cap the number says, told apart from the others by the faces around it.
+        let feature = root.split(':').next()?;
+        numbered.filter(|_| !around.is_empty()).map(|role| format!("{feature}:{role}{around}{copy}"))
+    })
 }
 
 /// A cap's role without the pattern instance after it (`top` of `top@F9.1`).
