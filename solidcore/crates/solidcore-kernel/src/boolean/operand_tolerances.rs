@@ -22,13 +22,14 @@ use crate::geom::certified::{distance, next_up, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    GAP_REMEASURE_ULPS, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
+    GAP_REMEASURE_ULPS, LARGE_SMALL_SIZE_RATIO, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
+use crate::topology::brep::p2::{cover_widest_tolerance, widest_tolerance};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
@@ -781,9 +782,92 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
     Ok(())
 }
 
+/// The widest face, edge or vertex tolerance the operands of a boolean bring to it, each within
+/// what its own body's tolerance allows ([`LARGE_SMALL_SIZE_RATIO`] times it).
+///
+/// The kernel's result has its first operand's tolerance, and keeps each entity's. An imported
+/// part read at 0.003 mm can have an edge 0.08 mm off its face, which its tolerance allows; cut
+/// from a box at the default 0.00002 mm, that edge is past what the box's tolerance allows, and
+/// the check refused a sound result (`SmBrep` tests #59 and #82). The part cut by the box, with
+/// the part's tolerance, was made (tangency-labs/solidcraft#32173).
+#[derive(Debug, Clone, Copy)]
+pub struct CarriedTolerance(f64);
+
+impl CarriedTolerance {
+    /// How much wider than an operand brought it an entity may have become, as a share of its
+    /// tolerance. An edge's trims, made in the boolean where the operand had none, raise it by
+    /// what their proved distance is above the edge's gap: about 1.5e-5 of it. Without this a
+    /// result was refused or made by whether the operand had been measured before, which makes
+    /// its trims (tangency-labs/solidcraft#38238).
+    const HAIR: f64 = 1e-3;
+
+    /// What `operands` bring, as they go into the boolean.
+    ///
+    /// # Errors
+    /// Those of the entity walks.
+    pub fn of(operands: [&Brep; 2]) -> Result<Self> {
+        let mut most = 0.0_f64;
+        for b in operands {
+            let widest = widest_tolerance(b)?;
+            if widest < LARGE_SMALL_SIZE_RATIO * b.tolerance() {
+                most = most.max(widest);
+            }
+        }
+        Ok(Self(most))
+    }
+
+    /// Raises the tolerance of the result `r` to cover its widest entity's
+    /// ([`cover_widest_tolerance`]) where an operand brought one that wide, but for a hair
+    /// ([`Self::HAIR`]). A wider one the boolean itself made is left for the check to refuse.
+    ///
+    /// # Errors
+    /// Those of [`cover_widest_tolerance`].
+    pub fn cover(self, k: &Kernel, r: &mut Brep) -> Result<()> {
+        let widest = widest_tolerance(r)?;
+        if widest >= LARGE_SMALL_SIZE_RATIO * r.tolerance() && widest <= self.0 * (1.0 + Self::HAIR)
+        {
+            cover_widest_tolerance(k, r)?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A result keeps a tolerance wider than any an operand brought, for the check to refuse; one
+    /// an operand brought is covered, by a thousandth of it. An operand whose own tolerance does
+    /// not allow its widest entity brings only what it does allow of the other.
+    #[test]
+    fn only_a_tolerance_an_operand_brought_is_covered() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let plain = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let mut wide = brep_copy(&mut k, &plain).unwrap();
+        let e = wide.edges().ids().next().unwrap();
+        edge::set_tolerance(&mut wide, e, 0.04, true, true).unwrap();
+        let before = wide.tolerance();
+        let brought = CarriedTolerance::of([&wide, &plain]).unwrap();
+        assert_eq!(brought.0.to_bits(), plain.tolerance().to_bits());
+        CarriedTolerance(0.039).cover(&k, &mut wide).unwrap();
+        assert_eq!(wide.tolerance().to_bits(), before.to_bits());
+        // (a hair wider than what was brought, as an edge is once its trims are made)
+        let mut raised = brep_copy(&mut k, &wide).unwrap();
+        CarriedTolerance(0.04 / (1.0 + 2e-5))
+            .cover(&k, &mut raised)
+            .unwrap();
+        assert!(raised.tolerance() > 4e-5, "{}", raised.tolerance());
+        CarriedTolerance(0.04).cover(&k, &mut wide).unwrap();
+        assert!(
+            wide.tolerance() > 4e-5 && wide.tolerance() < 5e-5,
+            "{}",
+            wide.tolerance()
+        );
+        let brought = CarriedTolerance::of([&plain, &wide]).unwrap();
+        assert_eq!(brought.0.to_bits(), 0.04_f64.to_bits());
+    }
 
     /// Parallel supports inside the native coincidence reach must not shrink
     /// an operand's tolerance. A gap past that reach still resolves a thin cut.
