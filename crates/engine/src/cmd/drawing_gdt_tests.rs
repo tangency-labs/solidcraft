@@ -1117,6 +1117,204 @@ fn step_insert_with_pmi_brings_the_datums_and_frames_an_export_wrote_back_in() {
     assert!(refused(&mut t, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": "yes"})).contains("`pmi` must be true"));
 }
 
+/// The items `annotation.list` gives of component `component`, of kind `kind`.
+fn listed(s: &mut Session, component: &Value, kind: &str) -> Vec<Value> {
+    run(s, "annotation.list", json!({"component": component, "kind": kind}))["items"].as_array().unwrap().clone()
+}
+
+/// The point a datum or frame's leader ends at on its face.
+fn leader_end(item: &Value) -> [f64; 3] {
+    serde_json::from_value(item["record"]["controls"]["face"]["at"].clone()).unwrap()
+}
+
+fn assert_near<const N: usize>(got: [f64; N], want: [f64; N], what: &Value) {
+    assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{got:?}, not {want:?}: {what}");
+}
+
+/// #38933: the PMI of a STEP file is on the component its import makes, so nothing about it is a
+/// finding, and the same file inserted again has datums A and B of its own that its own frames
+/// name. Before the fix all of it was on component 0 (8 `other_component` findings for the two),
+/// the second file had no datums, and its two frames named the first part's A.
+#[test]
+fn each_inserted_step_file_has_its_own_datums_on_its_own_component() {
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let mut s = Session::default();
+    let first = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "First"}));
+    let moved = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "Second", "translate": [60, 0, 0]}));
+    let turned = run(&mut s, "file.insert_step", json!({"path": sample, "pmi": true, "name": "Third", "up": "y", "translate": [0, 0, 80]}));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    assert_eq!(run(&mut s, "annotation.list", json!({"component": 0}))["items"], json!([]));
+    let of_first = [listed(&mut s, &first["component"], "datum"), listed(&mut s, &first["component"], "frame")].concat();
+    for reply in [&first, &moved, &turned] {
+        // The sample's A and B, its flatness, perpendicularity and runout; its position is on a size.
+        assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{reply}");
+        assert_eq!(reply["pmi"]["not_read"].as_array().map(Vec::len), Some(1), "only the position is listed: {reply}");
+        assert!(reply["pmi"].get("planes").is_none(), "one component, one plane: {reply}");
+        let datums = listed(&mut s, &reply["component"], "datum");
+        let frames = listed(&mut s, &reply["component"], "frame");
+        assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), ["A", "B"], "{datums:?}");
+        // A is named by the perpendicularity and the runout, the last two of the file's frames.
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+        let all = [datums, frames].concat();
+        assert_eq!(all.len(), of_first.len());
+        for (item, same) in all.iter().zip(&of_first) {
+            assert_eq!(item["plane"], reply["pmi"]["plane"]);
+            assert_eq!(item["references"][0]["body"], reply["bodies"][0], "{item}");
+            // On its plane, which is the component's, each box is where the first file's is. Its
+            // leader ends on its own part: 60 mm along X, or turned (Y becomes Z, Z becomes -Y)
+            // and raised 80 mm.
+            assert_eq!(item["record"]["at"], same["record"]["at"], "{item}");
+            let [x, y, z] = leader_end(same);
+            let want = match reply["component_name"].as_str() {
+                Some("First") => [x, y, z],
+                Some("Second") => [x + 60.0, y, z],
+                _ => [x, -z, y + 80.0],
+            };
+            assert_near(leader_end(item), want, item);
+        }
+    }
+    // Each insert and its annotations are one undo step.
+    for left in [2, 1, 0] {
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.doc.annotations.planes.len(), s.doc.components.len()), (left, left));
+    }
+}
+
+/// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the
+/// flat export can't write: Base has datums A and B and Lid a datum A, and four perpendicularity
+/// tolerances name one each: `on base` Base's A, `on lid` Lid's A, and on Lid `lid to base A` and
+/// `lid to base B` Base's A and B.
+fn with_pmi_on_two_parts(text: &str) -> String {
+    struct Part {
+        shape: u64,
+        rep: u64,
+        faces: Vec<u64>,
+    }
+    let id = |line: &str| line[1..line.find('=').unwrap()].parse::<u64>().unwrap();
+    let part = |name: &str| {
+        let own = format!("=PRODUCT('','{name}',");
+        let lines: Vec<&str> = text
+            .lines()
+            .skip_while(|l| !l.contains(&own))
+            .enumerate()
+            .take_while(|(i, l)| *i == 0 || !l.contains("=PRODUCT("))
+            .map(|(_, l)| l)
+            .collect();
+        let first = |entity: &str| id(lines.iter().find(|l| l.contains(entity)).unwrap());
+        Part {
+            shape: first("=PRODUCT_DEFINITION_SHAPE("),
+            rep: first("=ADVANCED_BREP_SHAPE_REPRESENTATION("),
+            faces: lines.iter().filter(|l| l.contains("=ADVANCED_FACE(")).map(|l| id(l)).collect(),
+        }
+    };
+    let (base, lid) = (part("Base"), part("Lid"));
+    assert_eq!((base.faces.len(), lid.faces.len()), (6, 6));
+    let mm = id(text.lines().find(|l| l.contains("LENGTH_UNIT()")).unwrap());
+    let end = text.rfind("ENDSEC;").unwrap();
+    fn add(out: &mut Vec<String>, entity: String) -> u64 {
+        let id = 90_000 + out.len() as u64;
+        out.push(format!("#{id}={entity};\n"));
+        id
+    }
+    // A shape aspect or datum feature of `part` on its face `face`.
+    fn aspect(out: &mut Vec<String>, entity: &str, part: &Part, face: usize) -> u64 {
+        let id = add(out, format!("{entity},'',#{},.T.)", part.shape));
+        add(out, format!("GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#{id},#{},#{})", part.rep, part.faces[face]));
+        id
+    }
+    fn datum(out: &mut Vec<String>, letters: &str, part: &Part, face: usize) -> u64 {
+        let feature = aspect(out, &format!("DATUM_FEATURE('{letters}'"), part, face);
+        let id = add(out, format!("DATUM('{letters}','',#{},.F.,'{letters}')", part.shape));
+        add(out, format!("SHAPE_ASPECT_RELATIONSHIP('','',#{feature},#{id})"));
+        id
+    }
+    let out = &mut Vec::new();
+    let (base_a, lid_a, base_b) = (datum(out, "A", &base, 0), datum(out, "A", &lid, 0), datum(out, "B", &base, 1));
+    let length = add(out, format!("LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.1),#{mm})"));
+    for (name, part, face, datum) in
+        [("on base", &base, 2, base_a), ("on lid", &lid, 2, lid_a), ("lid to base A", &lid, 3, base_a), ("lid to base B", &lid, 3, base_b)]
+    {
+        let on = aspect(out, "SHAPE_ASPECT(''", part, face);
+        let compartment = add(out, format!("DATUM_REFERENCE_COMPARTMENT('','',#{},.F.,#{datum},$)", part.shape));
+        let system = add(out, format!("DATUM_SYSTEM('','',#{},.F.,(#{compartment}))", part.shape));
+        add(out, format!("PERPENDICULARITY_TOLERANCE('{name}','',#{length},#{on},(#{system}))"));
+    }
+    format!("{}{}{}", &text[..end], out.concat(), &text[end..])
+}
+
+/// #38933: a STEP assembly's datums and tolerances are each on the component of their body, and a
+/// tolerance that names another part's datum is listed, also when its own part has a datum of the
+/// same letter. Lid is placed twice, so it is one component and its annotations are read once.
+/// Before the fix all was on component 0, Lid's datum A was left out and `on lid` named Base's A;
+/// inserted again, nothing was read at all (`body Base is not in the model`).
+#[test]
+fn a_step_assemblys_pmi_is_on_the_component_of_each_body() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-pmi-assembly-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Case.step");
+    // Lid's 20 × 30 × 5 box stands on Base's 40 × 30 × 10 one, 10 mm up, and once more above it.
+    let mut a = Session::default();
+    for (part, length, height) in [("Base", 40, 10), ("Lid", 20, 5)] {
+        run(&mut a, "component.create", json!({"name": part}));
+        run(&mut a, "component.activate", json!({"component": part}));
+        run(&mut a, "solid.box", json!({"length": length, "width": 30, "height": height, "body_name": part}));
+        run(&mut a, "component.activate", json!({"component": 0}));
+    }
+    run(&mut a, "occurrence.move", json!({"occurrence": "Lid:1", "translate": [0, 0, 10]}));
+    run(&mut a, "occurrence.copy", json!({"component": "Lid", "translate": [0, 0, 30]}));
+    run(&mut a, "file.export_step", json!({"path": path.to_string_lossy()}));
+    let text = with_pmi_on_two_parts(&std::fs::read_to_string(&path).unwrap());
+    std::fs::write(&path, text).unwrap();
+
+    let mut s = Session::default();
+    let replies = [(); 2].map(|()| run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true})));
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    for reply in &replies {
+        let pmi = &reply["pmi"];
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(3), Some(2)), "{reply}");
+        let component = |s: &Session, body: &Value| s.doc.body_component(body.as_str().unwrap(), reply["feature"].as_u64().unwrap());
+        let (base, lid) = (component(&s, &reply["bodies"][0]), component(&s, &reply["bodies"][1]));
+        let name = |id: u64| s.doc.components.iter().find(|c| c.id == id).unwrap().name.clone();
+        let (base_name, lid_name) = (name(base), name(lid));
+        assert!(base != lid && base_name.starts_with("Base") && lid_name.starts_with("Lid"), "{base_name}, {lid_name}");
+        let across = ["A", "B"].map(|letter| {
+            format!(
+                "tolerance `lid to base {letter}`: its datum {letter} is on component `{base_name}` and it is on component `{lid_name}`: a tolerance names datums of its own component"
+            )
+        });
+        assert_eq!(pmi["not_read"], json!(across), "{reply}");
+        assert_eq!(pmi["planes"].as_array().map(Vec::len), Some(2), "{reply}");
+        assert_eq!(pmi["plane"], pmi["planes"][0]);
+        // Lid's plane is in Lid's frame, 10 mm up: its boxes are that much lower on it.
+        for (component, body, letters, up) in [(base, 0_usize, vec!["A", "B"], 0.0), (lid, 1, vec!["A"], 10.0)] {
+            let (datums, frames) = (listed(&mut s, &json!(component), "datum"), listed(&mut s, &json!(component), "frame"));
+            assert_eq!(datums.iter().filter_map(|d| d["text"].as_str()).collect::<Vec<_>>(), letters, "{datums:?}");
+            assert_eq!(frames.len(), 1, "{frames:?}");
+            assert_eq!(datums[0]["frames"], json!([frames[0]["id"]]), "{datums:?}");
+            assert!(datums.iter().chain(&frames).all(|i| i["references"][0]["body"] == reply["bodies"][body]), "{datums:?} {frames:?}");
+            // The first box is 12 mm right of and above its leader's end on the front view.
+            let [x, _, z] = leader_end(&datums[0]);
+            assert!((up - 1e-9..=10.0 + up / 2.0 + 1e-9).contains(&z), "on its own part's height: {datums:?}");
+            let at: [f64; 2] = serde_json::from_value(datums[0]["record"]["at"].clone()).unwrap();
+            assert_near(at, [x + 12.0, z - up + 12.0], &datums[0]);
+        }
+    }
+    // Flattened, every body is on one component, which has one datum A: Base's, the file's first.
+    // Lid's is listed, and so is `on lid`, which must not name Base's; the two on Base's datums come in.
+    let flat = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true, "flatten": true, "name": "Flat"}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((flat["pmi"]["datums"].as_u64(), flat["pmi"]["tolerances"].as_u64()), (Some(2), Some(3)), "{flat}");
+    let not_read = flat["pmi"]["not_read"].as_array().unwrap();
+    for line in ["datum A: component `Flat` has a datum A already", "tolerance `on lid`: its datum A did not come in"] {
+        assert!(not_read.contains(&json!(line)), "{line}: {not_read:?}");
+    }
+    assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert!(s.doc.annotations.planes.is_empty() && s.doc.components.is_empty());
+}
+
 /// RFC 0025 S3: a datum and a frame on model edges are written on those edges: datum A's
 /// feature and the straightness frame's toleranced feature each have one usage, of an
 /// `EDGE_CURVE`, the frame's a different one from the datum's.

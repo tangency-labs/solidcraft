@@ -17,6 +17,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_step::p21::{self, Entity, Exchange, Param};
+use solidcraft_kernel_api::step_export::PmiDatumIds;
 
 use super::ImportedBody;
 use crate::step_out::{
@@ -34,9 +35,10 @@ pub use solidcraft_kernel_api::step_export::ReadPmi;
 pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
     let _span = solidcraft_profile::span("kernel", "step_read_pmi");
     let ex = p21::parse(text).map_err(|e| KernelError::Invalid(format!("STEP PMI: the file does not read: {e}")))?;
-    let (by_id, mut not_read) = read_ids(&ex);
+    let (by_id, ids, mut not_read) = read_ids(&ex);
     let found = Found::new(&ex, bodies);
     let mut pmi = StepPmi::default();
+    let mut datum_ids = PmiDatumIds::default();
     let map = |items: &[PmiItem], what: &str, not_read: &mut Vec<String>| -> Option<Vec<PmiItem>> {
         let mut out = Vec::new();
         for item in items {
@@ -50,18 +52,20 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         }
         Some(out)
     };
-    for d in by_id.datums {
+    for (d, id) in by_id.datums.into_iter().zip(ids.datums) {
         if let Some(items) = map(&d.items, &format!("datum {}", d.label), &mut not_read) {
             pmi.datums.push(PmiDatum { items, ..d });
+            datum_ids.datums.push(id);
         }
     }
-    for t in by_id.tolerances {
+    for (t, ids) in by_id.tolerances.into_iter().zip(ids.tolerances) {
         let what = format!("tolerance `{}`", t.name);
         if let Some(items) = map(&t.items, &what, &mut not_read) {
             pmi.tolerances.push(PmiTolerance { items, ..t });
+            datum_ids.tolerances.push(ids);
         }
     }
-    for d in by_id.dimensions {
+    for (d, id) in by_id.dimensions.into_iter().zip(ids.dimensions) {
         let what = "a dimension";
         let measured = match &d.measured {
             PmiMeasured::Size { size, items } => map(items, what, &mut not_read).map(|items| PmiMeasured::Size { size: *size, items }),
@@ -79,9 +83,10 @@ pub fn step_read_pmi(text: &str, bodies: &[ImportedBody]) -> Result<ReadPmi> {
         };
         if let Some(measured) = measured {
             pmi.dimensions.push(PmiDimension { measured, ..d });
+            datum_ids.dimensions.push(id);
         }
     }
-    Ok(ReadPmi { pmi, not_read })
+    Ok(ReadPmi { pmi, datum_ids, not_read })
 }
 
 fn item_words(item: &PmiItem) -> String {
@@ -244,11 +249,12 @@ impl<'a> Found<'a> {
     }
 }
 
-/// The PMI of `ex` with each item the file's own entity id (body 0, the id as the index) and what
-/// was not read.
-fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
+/// The PMI of `ex` with each item the file's own entity id (body 0, the id as the index), the
+/// `DATUM`s behind its letters and what was not read.
+fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
     let mut not_read = Vec::new();
     let mut pmi = StepPmi::default();
+    let mut ids = PmiDatumIds::default();
     let named = |kind: &'static str| ex.entities.iter().filter(move |(_, e)| e.name() == kind).map(|(id, e)| (*id, e));
     let str_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_str).unwrap_or("").to_owned();
     let ref_at = |e: &Entity, at: usize| e.params().get(at).and_then(Param::as_ref_id);
@@ -290,13 +296,17 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
             .collect()
     };
 
-    let datum_label = |feature: u64| -> Option<String> {
-        related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| str_at(e, 4)))
+    // The `DATUM` a datum feature establishes, and its letters.
+    let datum_of = |feature: u64| -> Option<(u64, String)> {
+        related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| (*d, str_at(e, 4))))
     };
     for (id, f) in named("DATUM_FEATURE") {
-        let label = datum_label(id).unwrap_or_else(|| str_at(f, 0));
+        let (datum, label) = datum_of(id).map_or_else(|| (None, str_at(f, 0)), |(datum, label)| (Some(datum), label));
         match items(id) {
-            Ok(items) if !label.is_empty() => pmi.datums.push(PmiDatum { label, items }),
+            Ok(items) if !label.is_empty() => {
+                pmi.datums.push(PmiDatum { label, items });
+                ids.datums.push(datum);
+            }
             Ok(_) => not_read.push(format!("datum feature #{id}: it has no datum letters")),
             Err(why) => not_read.push(format!("datum {label}: {why}")),
         }
@@ -307,8 +317,12 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
         if !(matches!(e.name(), "DIMENSIONAL_SIZE" | "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION") || size_with_datum) {
             continue;
         }
-        match dimension(ex, *id, e, &items, &related, size_with_datum.then(|| datum_label(*id)).flatten()) {
-            Ok(d) => pmi.dimensions.push(d),
+        let (datum, label) = size_with_datum.then(|| datum_of(*id)).flatten().unzip();
+        match dimension(ex, *id, e, &items, &related, label) {
+            Ok(d) => {
+                pmi.dimensions.push(d);
+                ids.dimensions.push(datum);
+            }
             Err(why) => not_read.push(format!("dimension #{id}: {why}")),
         }
     }
@@ -316,11 +330,14 @@ fn read_ids(ex: &Exchange) -> (StepPmi, Vec<String>) {
     for (id, e) in &ex.entities {
         let Some(kind) = e.records.iter().find_map(|r| tolerance_kind(&r.name)) else { continue };
         match tolerance(ex, *id, e, kind, &items) {
-            Ok(t) => pmi.tolerances.push(t),
+            Ok((t, datums)) => {
+                pmi.tolerances.push(t);
+                ids.tolerances.push(datums);
+            }
             Err(why) => not_read.push(format!("tolerance #{id}: {why}")),
         }
     }
-    (pmi, not_read)
+    (pmi, ids, not_read)
 }
 
 fn tolerance_kind(entity: &str) -> Option<PmiToleranceKind> {
@@ -495,7 +512,8 @@ fn dimension(
     Ok(PmiDimension { measured, value, deviations, qualifier, fit, datum })
 }
 
-fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: &Items) -> std::result::Result<PmiTolerance, String> {
+/// A geometric tolerance, and the `DATUM` each of its datums is.
+fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: &Items) -> std::result::Result<(PmiTolerance, Vec<u64>), String> {
     let gt = e.record("GEOMETRIC_TOLERANCE").unwrap_or(e.params());
     let name = gt.first().and_then(Param::as_str).unwrap_or("").to_owned();
     let magnitude = gt.get(2).and_then(Param::as_ref_id).ok_or("no magnitude")?;
@@ -513,24 +531,25 @@ fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: 
         None => None,
     };
     let mut datums = Vec::new();
+    let mut datum_ids = Vec::new();
     for system in system.and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
         let system = ex.get(system).filter(|s| s.name() == "DATUM_SYSTEM").ok_or("a datum reference that is not a datum system")?;
         for compartment in system.params().get(4).and_then(Param::as_list).unwrap_or(&[]).iter().filter_map(Param::as_ref_id) {
             let c = ex.get(compartment).ok_or("a missing datum compartment")?;
-            let label = c
+            let (datum, label) = c
                 .params()
                 .get(4)
                 .and_then(Param::as_ref_id)
-                .and_then(|d| ex.get(d))
-                .filter(|d| d.name() == "DATUM")
-                .and_then(|d| d.params().get(4).and_then(Param::as_str))
-                .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?
-                .to_owned();
+                .and_then(|d| Some((d, ex.get(d)?)))
+                .filter(|(_, d)| d.name() == "DATUM")
+                .and_then(|(id, d)| Some((id, d.params().get(4).and_then(Param::as_str)?.to_owned())))
+                .ok_or("a datum compartment of a common datum or no datum (one datum each is read)")?;
             let modifier = c.params().get(5).and_then(Param::as_list).unwrap_or(&[]).iter().find_map(|m| match m {
                 Param::Typed(name, v) if name == "SIMPLE_DATUM_REFERENCE_MODIFIER" => v.first().and_then(Param::as_enum).and_then(material),
                 _ => None,
             });
             datums.push(PmiDatumRef { label, material: modifier });
+            datum_ids.push(datum);
         }
     }
     let material = e
@@ -553,7 +572,7 @@ fn tolerance(ex: &Exchange, id: u64, e: &Entity, kind: PmiToleranceKind, items: 
             "spherical" => PmiZone::SphericalDiameter,
             _ => PmiZone::Width,
         });
-    Ok(PmiTolerance { kind, name, value_mm, zone, material, datums, items: toleranced })
+    Ok((PmiTolerance { kind, name, value_mm, zone, material, datums, items: toleranced }, datum_ids))
 }
 
 #[cfg(test)]

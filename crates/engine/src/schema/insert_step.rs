@@ -231,7 +231,8 @@ pub struct InsertStepKeys {
     pub body_index: Option<usize>,
     /// For a STEP file read by SolidCraft's own reader: true brings its AP242 semantic PMI in as
     /// model annotations (datums and geometric tolerances on the imported faces and edges, on a
-    /// new annotation plane), as `file.export_step` with `pmi: true` writes it. Default: false.
+    /// new annotation plane of each component whose bodies have some), as `file.export_step` with
+    /// `pmi: true` writes it. Default: false.
     #[serde(default, deserialize_with = "pmi_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Option<bool>")]
     pub pmi: Option<bool>,
@@ -478,9 +479,13 @@ pub struct StepInserted {
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
 #[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
-    /// The annotation plane they were put on; none when nothing came in.
+    /// The annotation plane they were put on, on the component of the bodies they are on (the first
+    /// of `planes` when several components have some); none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plane: Option<u64>,
+    /// Every annotation plane made, one on each component that has some. Only when there are several.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub planes: Vec<u64>,
     /// Datums added, each on its datum feature's faces or edges.
     pub datums: usize,
     /// Feature control frames added.
