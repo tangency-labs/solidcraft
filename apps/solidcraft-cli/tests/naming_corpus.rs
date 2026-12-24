@@ -267,8 +267,17 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
     }
     // Edges a feature picks by point and stores by name.
     if f.edge_names.iter().any(|n| !n.is_empty()) {
+        // A fillet or chamfer reads a name `locate_edge` doesn't find in more ways (a wall that took
+        // another name since, #37119). Only an edge the pick lies on counts here: one that merely
+        // took the lost edge's place is still reported as gone.
+        let as_blended = |b: &ModelBody, k: usize| match &f.kind {
+            FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
+                solidcraft_engine::doc::blend_edge_by_name(b, f, edges, k).filter(|hit| hit.on_point)
+            }
+            _ => None,
+        };
         let edge = |out: &mut Vec<(String, bool)>, b: &ModelBody, k: usize, n: &str, p: Vec3| {
-            let (found, ok) = match naming::locate_edge(b, n, p) {
+            let (found, ok) = match naming::locate_edge(b, n, p).or_else(|e| as_blended(b, k).ok_or(e)) {
                 Ok(hit) => (
                     format!(
                         "{} edge {}{}",
