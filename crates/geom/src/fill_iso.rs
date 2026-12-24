@@ -152,9 +152,12 @@ const CLASH_SHARE: f64 = 0.15;
 /// up are not reported: at a corner the two sides' cross-boundary conditions meet and
 /// overdetermine the fill (the compatibility of boundary data at a vertex).
 const CORNER_SHARE: f64 = 0.1;
-/// The share of the fairing energy, against the conditions', when a crown's rise is fitted to
-/// them: the fill's own ([`solidcore_nurbs::form_fill::guide_regularization`] without points).
-const JOIN_FAIRING: f64 = 1e-7;
+/// The fairing weight of a crown's change at its joins ([`joined`]) relative to the rows that ask
+/// for them: ten times the fill's own
+/// ([`solidcore_nurbs::form_fill::guide_regularization`] without points). With the fill's own
+/// weight the change ripples beside the spokes, and Thicken refused some walls for a kink there;
+/// far heavier, it leaves the joins wider and the spans finer.
+const JOIN_FAIRING: f64 = 1e-6;
 /// How many points each way the fold check samples.
 const FOLD_SAMPLES: usize = 24;
 /// How far, relative to one, the corners' weights may disagree once the edges are scaled.

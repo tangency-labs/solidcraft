@@ -195,3 +195,60 @@ fn a_wall_too_thick_for_the_smooth_crown_saved_by_0_70_0_opens_as_saved_and_says
     run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": 0.4, "operation": "new", "body_name": "Thin"}));
     assert!(s.world_state().unwrap().body("Thin").is_some());
 }
+
+/// A curvature-continuous patch with crown 0.05 on a three-sided opening about 210 mm across in a
+/// cylinder of radius 900 (`patch-crown-large-three-sides.json`): the finer fill a crown asks for
+/// folds there, and the patch was refused, though the plain fill is made. The crown goes on that
+/// one. A twentieth of the size has the finer fill. Either has more area than the same patch
+/// without a crown, which is over the opening alone, and stitches into its floor.
+#[test]
+fn a_crowned_patch_on_a_large_three_sided_opening_is_made() {
+    let steps: Vec<Value> = serde_json::from_str(include_str!("fixtures/patch-crown-large-three-sides.json")).unwrap();
+    // Every length of the steps `by` as large; directions, the crown and names stay.
+    fn sized(v: &Value, by: f64) -> Value {
+        match v {
+            Value::Number(n) => json!(n.as_f64().unwrap() * by),
+            Value::Array(a) => a.iter().map(|x| sized(x, by)).collect(),
+            Value::Object(o) => {
+                let kept = |k: &str| matches!(k, "x_dir" | "y_dir" | "crown");
+                Value::Object(o.iter().map(|(k, x)| (k.clone(), if kept(k) { x.clone() } else { sized(x, by) })).collect())
+            }
+            _ => v.clone(),
+        }
+    }
+    for by in [1.0, 0.05] {
+        let made = |crown: Option<f64>| {
+            let mut s = Session::default();
+            for step in &steps {
+                let mut params = sized(&step["params"], by);
+                if let (Some(c), Some(p)) = (crown, params.get_mut("crown")) {
+                    *p = json!(c);
+                }
+                run(&mut s, step["command"].as_str().unwrap(), params);
+            }
+            s
+        };
+        let (plain, mut full) = (made(Some(0.0)), made(None));
+        let (flat, raised) = (area(&plain, "Cover"), area(&full, "Cover"));
+        assert!(raised > flat, "size {by}: {raised} against {flat} without a crown");
+        run(&mut full, "surface.stitch", json!({"bodies": ["Floor", "Cover"], "body_name": "Whole"}));
+        assert_eq!(full.world_state().unwrap().bodies.len(), 1, "size {by}: one sheet");
+    }
+}
+
+/// A curvature-continuous patch with crown 0.2 on a six-sided opening about 14 mm across
+/// (`patch-crown-six-sides-tight.json`), thickened by 0.4 mm to its lower side: 0.70.0 built that
+/// wall, and it was refused for a kink where the change that joins the six pieces under the crown
+/// rippled. The wall is the patch's area times 0.4 but for its bend, under 2 % here.
+#[test]
+fn a_crown_on_six_sides_has_no_ripple_where_its_pieces_join() {
+    let mut s = Session::default();
+    let steps: Vec<Value> = serde_json::from_str(include_str!("fixtures/patch-crown-six-sides-tight.json")).unwrap();
+    for step in steps {
+        run(&mut s, step["command"].as_str().unwrap(), step["params"].clone());
+    }
+    let flat = 0.4 * area(&s, "Cover");
+    run(&mut s, "surface.thicken", json!({"bodies": ["Cover"], "thickness": -0.4, "operation": "new", "body_name": "Wall"}));
+    let wall = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().volume;
+    assert!((wall - flat).abs() < 0.02 * flat, "{wall} on {flat}");
+}
