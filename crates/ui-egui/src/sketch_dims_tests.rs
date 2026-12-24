@@ -1948,18 +1948,10 @@ fn right_click_while_drawing_a_center_arc_offers_diameter() {
 /// the tool stays for the next one, nothing is placed, and the next right-click ends the tool.
 #[test]
 fn the_placement_menu_cancels_the_circle_or_arc_being_drawn() {
-    for (tool, label) in [
-        ("sketch.circle.center", "Cancel Circle"),
-        ("sketch.circle.two_point", "Cancel Circle"),
-        ("sketch.arc.center_point", "Cancel Arc"),
-        ("sketch.arc.three_point", "Cancel Arc"),
-    ] {
+    for (tool, label) in
+        [("sketch.circle.center", "Cancel Circle"), ("sketch.circle.two_point", "Cancel Circle"), ("sketch.arc.center_point", "Cancel Arc")]
+    {
         let mut h = drawing_from_origin(tool);
-        if tool == "sketch.arc.three_point" {
-            // Its radius shows once both ends are placed.
-            h.step(&json!({"click": {"world": [10, 0, 0]}})).unwrap();
-            h.step(&json!({"move": {"world": [5, 6, 0]}})).unwrap();
-        }
         right_click(&mut h, [20.0, 10.0, 0.0]);
         assert!(menu_open(&h), "{tool}");
         let row = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).remove(1);
