@@ -4330,8 +4330,15 @@ impl SolveApp {
         // Reach Point in the window is dragging the part: `joint_drag` runs it on the release.
         if id == "joint.reach" {
             self.restore_command_tab();
-            let hint =
-                if dialogs_assembly::limit_choices(self).is_empty() { tr!(self, "ui.joints_none_move") } else { tr!(self, "ui.reach_by_dragging") };
+            let hint = if self.dialog.is_some() || self.tool.is_some() || sketch_view::active_sketch(self).is_some() {
+                tr!(self, "ui.reach_finish_edit")
+            } else if dialogs_assembly::limit_choices(self).is_empty() {
+                tr!(self, "ui.joints_none_move")
+            } else if !drag_scope::moves_parts(self) {
+                tr!(self, "ui.reach_enable_drag")
+            } else {
+                tr!(self, "ui.reach_by_dragging")
+            };
             self.set_status(hint, false);
             return;
         }

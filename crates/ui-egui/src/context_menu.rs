@@ -979,7 +979,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         }
         Target::JointLimits => crate::dialogs_assembly::limit_choices(app)
             .into_iter()
-            .map(|(id, name)| act("ui.editJointLimits", &name, "joint").with(json!({ "joint": id })))
+            .map(|(id, name)| act(&format!("ui.editJointLimits:{id}"), &name, "joint"))
             .collect(),
         Target::RestoreView => crate::browser::STANDARD_VIEWS
             .iter()

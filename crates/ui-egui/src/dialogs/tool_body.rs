@@ -33,7 +33,7 @@ pub trait ToolBody {
 
     /// Present the fields a dialog was opened for. A host whose form scrolls brings them into view
     /// when it opens, as it does a new note; after that they stay where the user scrolls them.
-    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>) -> bool {
+    fn show_in_view<'a>(&mut self, fields: impl IntoIterator<Item = Field<'a>>, _first_frame: &mut Option<u64>) -> bool {
         self.show(fields)
     }
 
