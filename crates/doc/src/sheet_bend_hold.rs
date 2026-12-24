@@ -5,6 +5,7 @@
 
 use crate::sheet_surface_convert::{SheetPart, flat_anchors};
 use crate::{ModelBody, ModelState, SurfaceSheet};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_sheet_metal::{Development, JointKind, Surface};
