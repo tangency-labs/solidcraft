@@ -12075,11 +12075,15 @@ mod drafts {
         let holed = crate::boolean::boolean(block, pin(), crate::BooleanOp::Subtract)
             .unwrap()
             .unwrap();
-        for (body, neutral) in [(&topped, [0.0; 3]), (&holed, [0.0, 0.0, 20.0])] {
+        // past the point, and a radius of 1e-11 short of it, where the boss was dropped
+        let ends = [1e-6, -1e-11];
+        let parts = [(&topped, [0.0; 3]), (&holed, [0.0, 0.0, 20.0])];
+        for ((body, neutral), past) in parts.into_iter().flat_map(|p| ends.map(|e| (p, e))) {
             let o = order(body);
             let before = body.to_smb(false).unwrap();
             let side = wide_side(body, &o);
-            let refused = draft(body, &o, &[side], neutral, Z, Z, atan((10.0 + 1e-6) / 20.0));
+            let angle = atan((10.0 + past) / 20.0);
+            let refused = draft(body, &o, &[side], neutral, Z, Z, angle);
             let closes = matches!(
                 refused,
                 Err(Error::OffsetRefused {
@@ -12087,7 +12091,7 @@ mod drafts {
                     ..
                 })
             );
-            assert!(closes, "{neutral:?}: {refused:?}");
+            assert!(closes, "{neutral:?}, {past}: {refused:?}");
             assert_eq!(body.to_smb(false).unwrap(), before);
         }
         let o = order(&topped);

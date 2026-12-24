@@ -530,6 +530,39 @@ fn end_stands_alone(
     Ok(true)
 }
 
+/// Whether face `f` of `b`, the cone `cone`, drafts to an end the body cannot tell from a point
+/// while something stands on that end or runs through it ([`end_stands_alone`]). The cone itself is
+/// valid, but its rim is too small for the body: a boss on it was dropped without a word where the
+/// merge closed the rim.
+///
+/// # Errors
+///
+/// A cancel, or a step that is not ported; any other failure is no such end.
+fn drops_what_it_carries(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    faces: &[FaceId],
+    cone: &Cone,
+    outward: bool,
+    draft: &Draft,
+) -> Result<bool> {
+    let reach = 2.0 * b.tolerance();
+    let carries = || {
+        let Some((tipped, _)) = cone.drafted_on_its_net(k, outward, draft, reach)? else {
+            return Ok(false);
+        };
+        let Some(tip) = tipped.tip()? else {
+            return Ok(false);
+        };
+        Ok(!end_stands_alone(k, b, f, faces, tip, draft.pull(), reach)?)
+    };
+    match carries() {
+        Err(e) if !e.is_unported_or_cancelled() => Ok(false),
+        r => r,
+    }
+}
+
 /// Not upstream (solidcraft#38627): `surfaces`, those [`draft_surfaces`] gave `faces` of `b`, with
 /// each drafted cone that leaves a rim too small for the body closed to its point ([`on_its_net`]);
 /// `None` where there is no such cone.
@@ -586,6 +619,9 @@ fn prepare_draft_face(
     let outward = b.faceuse(fu)?.orientation == OrientType::Same;
     let ready = match surf.kind_with_nurb(k)? {
         SurfaceKind::Cone(c) => match c.drafted_about_plane(k, outward, draft)? {
+            Ok(_) if drops_what_it_carries(k, b, f, faces, c, outward, draft)? => {
+                return Ok(Err(DraftRefusal::ConeCloses));
+            }
             Ok(cone) => Surface::from(cone),
             // (solidcraft#38627) closed by no more than the rounding of its angle, or not at all:
             // a small end far from the origin

@@ -1,0 +1,1 @@
+offset: a draft that closes the end a boss stands on is refused, where the boss was dropped (#38627)
