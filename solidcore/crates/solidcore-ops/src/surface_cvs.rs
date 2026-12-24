@@ -59,7 +59,7 @@ pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
-pub use field::{field_face, field_of_moves, offset_field};
+pub use field::{field_face, field_of_moves, field_plus, offset_field};
 pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).

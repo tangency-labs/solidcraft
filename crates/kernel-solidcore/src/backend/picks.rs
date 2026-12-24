@@ -37,6 +37,10 @@ impl FacePicks for Solidcore {
         crate::topo::cone_face(body, face)
     }
 
+    fn end_opening(&self, body: &Body, centre: Vec3, axis: Vec3, radius: f64, bore: bool) -> Option<solidcraft_kernel_api::EndOpening> {
+        crate::topo::end_opening(body, centre, axis, radius, bore)
+    }
+
     fn cylinder_end_at(&self, body: &Body, p: Vec3) -> Option<CylinderFace> {
         crate::topo::cylinder_end_at(body, p)
     }

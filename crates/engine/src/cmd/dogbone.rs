@@ -73,7 +73,7 @@ fn dogbone(s: &mut Session, p: &Value) -> Result<Value> {
     let max_angle = if given("max_angle") { Some(req_expr(cmd, p, "max_angle")?) } else { None };
     if let Some(a) = &max_angle {
         super::features::check_expr(s, a, Kind::Angle, cmd, "max_angle")?;
-        let v = s.doc.eval(a, Kind::Angle).map_err(|e| bad(cmd, format!("max_angle: {e}")))?;
+        let v = crate::cmd::features::typed_value(&s.doc, a, Kind::Angle).map_err(|e| bad(cmd, format!("max_angle: {e}")))?;
         if !(v.is_finite() && v > 0.0 && v <= std::f64::consts::PI) {
             return Err(bad(cmd, "`max_angle` must be between 0 and 180 deg"));
         }
