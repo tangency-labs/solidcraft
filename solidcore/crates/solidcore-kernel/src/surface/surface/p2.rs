@@ -4990,10 +4990,51 @@ impl Surface {
         context: Option<SurfaceIntersectContext<'_, O>>,
         out: &mut SurfaceIntersection,
     ) -> Result<()> {
+        use crate::surface::plane::spline_section::add_lost_crossings;
+        self.find_surface_intersection_into(
+            k,
+            uv_domain,
+            other,
+            other_uv_domain,
+            use_surface_edges,
+            approx_tol_3d,
+            ang_tol_rad,
+            context,
+            out,
+        )?;
+        // A spline wall that runs along a plane meets it in rulings. A crossing of the two that
+        // was lost beside a touch is added, and everything found stays as it is.
+        let added = match (self.kind(), other.kind()) {
+            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
+                add_lost_crossings(k, s, uv_domain, p, other_uv_domain, approx_tol_3d, out)
+            }
+            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
+                add_lost_crossings(k, s, other_uv_domain, p, uv_domain, approx_tol_3d, out)
+            }
+            _ => Ok(()),
+        };
+        native_failure(added)?;
+        Ok(())
+    }
+
+    /// [`Self::global_surface_intersect_into`] before the crossings it lost are added.
+    #[allow(clippy::too_many_arguments)]
+    fn find_surface_intersection_into<O: SolutionObject + Copy + PartialEq>(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+        other: &Self,
+        other_uv_domain: &Extent2d,
+        use_surface_edges: [bool; 2],
+        approx_tol_3d: Option<f64>,
+        ang_tol_rad: Option<f64>,
+        context: Option<SurfaceIntersectContext<'_, O>>,
+        out: &mut SurfaceIntersection,
+    ) -> Result<()> {
         // A two-row spline loft can have a plane section at a single parameter.
         // Test the control net in either order. If constructing the section fails,
         // the general intersector still needs to classify the surface pair.
-        use crate::surface::plane::spline_section::{intersect, rulings};
+        use crate::surface::plane::spline_section::intersect;
         let tolerance = approx_tol_3d.map_or(k.tolerances.zone_tol_3d, |t| {
             crate::geom::tol::approx_tol3d(k, t)
         });
@@ -5011,21 +5052,6 @@ impl Surface {
                         section
                     })
                 })
-            }
-            _ => Ok(None),
-        };
-        if let Some(section) = native_failure(section)?.flatten() {
-            *out = section;
-            return Ok(());
-        }
-        // A spline wall that runs along the plane meets it in rulings, solved on its profile.
-        // (Neither side has UV curves, so the order of the pair does not matter.)
-        let section = match (self.kind(), other.kind()) {
-            (SurfaceKind::BSpline(s), SurfaceKind::Plane(p)) => {
-                rulings(k, s, uv_domain, p, other_uv_domain, approx_tol_3d)
-            }
-            (SurfaceKind::Plane(p), SurfaceKind::BSpline(s)) => {
-                rulings(k, s, other_uv_domain, p, uv_domain, approx_tol_3d)
             }
             _ => Ok(None),
         };

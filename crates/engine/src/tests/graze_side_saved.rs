@@ -141,6 +141,63 @@ fn a_cut_past_two_close_crossings_never_drops_a_piece() {
     }
 }
 
+/// #38047, review: plates whose lower side is one degree 5 spline, cut by a bar with the flat y = 0,
+/// keep the result they had. All volumes are the integral of the plate's area over the height.
+/// - The side touches the flat to fourth order at x = 8.28 and lies above it elsewhere. The bar
+///   takes all of a band 2.978066 high out of the middle, y = 0 to 9, and leaves two pieces,
+///   238.832430 (14.890331 - 2.978066) = 2845.034764.
+/// - The side touches the flat near x = 5.00, crosses it at x = 5.19 and again at x = 15.03. The bar
+///   lies below the flat over all the height, and leaves the plate's part above it, 2012.227272.
+#[test]
+fn cuts_along_a_spline_side_that_touches_the_flat_stay_as_they_were() {
+    let through_the_middle = (
+        json!([
+            [0.0, 0.002_435_966_517_264_939_6],
+            [6.345_472_764_231_466, -0.006_288_285_077_469_486],
+            [16.317_078_679_526_873, 0.014_279_955_656_602_311],
+            [23.428_529_987_474_906, -0.023_283_567_423_507_213],
+            [30.214_280_180_207_62, -0.010_713_021_776_220_886],
+            [40.215_601_477_273_09, 0.355_947_513_824_603_16]
+        ]),
+        14.890_330_579_130_76,
+        (0.744_516_528_956_538_1, 2.978_066_115_826_152),
+        (0, 9),
+        2845.034_764,
+    );
+    let below = (
+        json!([
+            [0.0, -0.015_642_366_078_962_345],
+            [5.690_237_418_683_635, 0.043_060_236_550_679_074],
+            [11.380_474_837_367_27, -0.096_579_220_403_719_83],
+            [17.070_712_256_050_903, 0.124_391_607_951_289_33],
+            [22.760_949_674_734_54, 0.212_240_788_105_136_66],
+            [28.451_187_093_418_174, -1.379_447_891_856_766_5]
+        ]),
+        11.790_333_287_033_437,
+        (-1.0, 13.790_333_287_033_437),
+        (-9, 0),
+        2012.227_272,
+    );
+    for (points, height, (from, thick), (low, high), want) in [through_the_middle, below] {
+        let mut s = Session::default();
+        let (left, last) = (&points[0], &points[5]);
+        let long = last[0].as_f64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.spline.control_point_5", json!({"points": points}));
+        run(&mut s, "sketch.line", json!({"points": [last, [long, 6], [0, 6], left]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "A", "distance": height, "operation": "new", "body_name": "P"}));
+        let plane = json!({"origin": [0, 0, from], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "B"}));
+        run(&mut s, "sketch.line", json!({"points": [[-1, low], [long + 1.0, low], [long + 1.0, high], [-1, high]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "B", "distance": thick, "operation": "new", "body_name": "T"}));
+        run(&mut s, "solid.combine", json!({"target": "P", "tools": ["T"], "operation": "cut"}));
+        let got = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-3, "{got} against {want}");
+    }
+}
+
 /// The volume the post of radius 2 and height 5 about the z axis shares with the ball of radius 3
 /// about (0, -2, 4), by Simpson's rule over z from the ball's pole at 1 to the post's top at 5. At each
 /// height the post's circle and the ball's, of radius `q` with `q² = 9 - (z - 4)²`, stand 2 apart and

@@ -5,7 +5,8 @@
 //!
 //! [`rulings`] is the other way round: the two rows are one profile moved along a
 //! straight line that runs along the plane, so the section is that line at each
-//! place the profile meets the plane.
+//! place the profile meets the plane. [`add_lost_crossings`] adds those the general
+//! intersector lost.
 
 use std::f64::consts::PI;
 
@@ -456,14 +457,22 @@ impl HeightProfile {
         Ok(self.gap(k, t)? <= self.noise)
     }
 
-    /// Whether `places`, in the profile's order, are all its contacts with the plane between
-    /// `start` and `end`, with a true touch among them (#38047, review). The profile must stay on
+    /// The places among `places` where the profile crosses the plane, if `places`, in the
+    /// profile's order, are all its contacts with the plane between `start` and `end`, with a true
+    /// touch among them (#38047, review); `None` if that is not shown. The profile must stay on
     /// one side of the plane between two neighbours, and where it is on the same side before and
     /// after a place, it must truly touch the plane there ([`Self::touches`]). Then no contact is
     /// missing. A side that misses a touch by a few nanometres has none, or two crossings close
     /// together, and is left to the general intersector.
-    fn holds_a_touch(&self, k: &Kernel, start: f64, end: f64, places: &[f64]) -> Result<bool> {
+    fn crossings(
+        &self,
+        k: &Kernel,
+        start: f64,
+        end: f64,
+        places: &[f64],
+    ) -> Result<Option<Vec<f64>>> {
         let mut touched = false;
+        let mut crossed = Vec::new();
         let mut from = start;
         let mut before: Option<bool> = None;
         for (i, &t) in places.iter().enumerate() {
@@ -472,23 +481,25 @@ impl HeightProfile {
             if t > from {
                 before = self.side_between(k, from, t)?;
                 if before.is_none() {
-                    return Ok(false);
+                    return Ok(None);
                 }
             }
             if to > t {
                 let Some(after) = self.side_between(k, t, to)? else {
-                    return Ok(false);
+                    return Ok(None);
                 };
                 if before == Some(after) {
                     if !self.touches(k, t, from, to)? {
-                        return Ok(false);
+                        return Ok(None);
                     }
                     touched = true;
+                } else if before.is_some() {
+                    crossed.push(t);
                 }
             }
             from = t;
         }
-        Ok(touched)
+        Ok(touched.then_some(crossed))
     }
 }
 
@@ -536,24 +547,91 @@ fn separate_places(
     Ok(kept)
 }
 
-/// The plane section of a spline wall that is one profile moved along a straight line (an
-/// extrusion kept as its net, as a body read from a record holds it), solved on the profile
-/// as the surface of extrusion's own section is. `None` leaves the pair to the general
-/// intersector: the rows are not exact translates, the line does not run along the plane,
-/// or no ruling is tangent to it.
+/// Adds to `found`, the section the general intersector gave a spline wall and a plane, the
+/// crossings of the two that it lost ([`rulings`]).
 ///
 /// A plane within a few degrees of the wall is where the general march is weak: a profile
 /// that touches the plane and crosses it a little further on gave the touch alone (#38047).
-/// One contact gives one ruling ([`separate_places`]), and the rulings are used only where they
-/// are shown to be all of them, with a true touch among them ([`HeightProfile::holds_a_touch`]).
-pub(crate) fn rulings(
+/// Each line found belongs to the ruling nearest to it, and a crossing with none is lost. What was
+/// found is never changed: where every crossing has its line, the section stays as it is. A
+/// touch without one is not added, as the wall is on the same side of the plane before and
+/// after it.
+pub(crate) fn add_lost_crossings(
     k: &Kernel,
     spline: &BSplineSurface,
     domain: &Extent2d,
     plane: &Plane,
     plane_domain: &Extent2d,
     approx_tol_3d: Option<f64>,
-) -> Result<Option<SurfaceIntersection>> {
+    found: &mut SurfaceIntersection,
+) -> Result<()> {
+    let Some((section, crossing)) = rulings(k, spline, domain, plane, plane_domain, approx_tol_3d)?
+    else {
+        return Ok(());
+    };
+    // each ruling by a point of it and its unit direction
+    let mut lines = Vec::new();
+    for curve in &section.curves_3d {
+        let ends = curve.natural_interval();
+        let from = curve.evaluate_point(k, ends.min())?;
+        let Some((_, along)) = (curve.evaluate_point(k, ends.max())? - from).length_and_unit()
+        else {
+            return Ok(());
+        };
+        lines.push((from, along));
+    }
+    let mut lost = crossing;
+    for (curve, kind) in found.curves_3d.iter().zip(&found.curve_types) {
+        if *kind == TsectCurveType::Touching {
+            continue; // a point is no line
+        }
+        let ends = curve.natural_interval();
+        let middle = curve.evaluate_point(k, 0.5 * (ends.min() + ends.max()))?;
+        let nearest = lines
+            .iter()
+            .map(|(from, along)| (middle - *from).cross(*along).length())
+            .enumerate()
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some(own) = nearest.and_then(|(i, _)| lost.get_mut(i)) {
+            *own = false;
+        }
+    }
+    let count = found.curves_3d.len();
+    found.surface1_uv_curves.resize(count, None);
+    found.surface2_uv_curves.resize(count, None);
+    let rulings = section
+        .curves_3d
+        .into_iter()
+        .zip(section.curve_types)
+        .zip(section.deviations);
+    for (((curve, kind), deviation), lost) in rulings.zip(lost) {
+        if lost {
+            found.curves_3d.push(curve);
+            found.curve_types.push(kind);
+            found.deviations.push(deviation);
+            found.surface1_uv_curves.push(None);
+            found.surface2_uv_curves.push(None);
+        }
+    }
+    Ok(())
+}
+
+/// The plane section of a spline wall that is one profile moved along a straight line (an
+/// extrusion kept as its net, as a body read from a record holds it), solved on the profile
+/// as the surface of extrusion's own section is, and which of its rulings are crossings. `None`
+/// where that is not certain: the rows are not exact translates, the line does not run along the
+/// plane, or no ruling is tangent to it.
+///
+/// One contact gives one ruling ([`separate_places`]), and the rulings are given only where they
+/// are shown to be all of them, with a true touch among them ([`HeightProfile::crossings`]).
+fn rulings(
+    k: &Kernel,
+    spline: &BSplineSurface,
+    domain: &Extent2d,
+    plane: &Plane,
+    plane_domain: &Extent2d,
+    approx_tol_3d: Option<f64>,
+) -> Result<Option<(SurfaceIntersection, Vec<bool>)>> {
     let Some(net) = swept(spline) else {
         return Ok(None);
     };
@@ -632,9 +710,14 @@ pub(crate) fn rulings(
         .copied()
         .collect();
     contacts.sort_by(f64::total_cmp);
-    if !heights.holds_a_touch(k, profile.min(), profile.max(), &contacts)? {
+    let Some(crossed) = heights.crossings(k, profile.min(), profile.max(), &contacts)? else {
         return Ok(None);
-    }
+    };
+    let crossing = kept
+        .iter()
+        .filter_map(|&i| places.get(i))
+        .map(|t| crossed.contains(t))
+        .collect();
     let curves = section
         .curves_3d
         .into_iter()
@@ -650,7 +733,7 @@ pub(crate) fn rulings(
             result.surface2_uv_curves.push(None);
         }
     }
-    Ok(Some(result))
+    Ok(Some((result, crossing)))
 }
 
 #[cfg(test)]
@@ -715,14 +798,20 @@ mod tests {
         // both are all the contacts, and the touch alone is not: the crossing is missing
         assert!(holds(&side, &[touch, crossing]));
         assert!(!holds(&side, &[touch]));
+        // and only the crossing is one
+        let crossed = over_the_plane(&side)
+            .crossings(&Kernel::default(), 0.0, 1.0, &[touch, crossing])
+            .unwrap();
+        assert_eq!(crossed, Some(vec![crossing]));
     }
 
     /// Whether `places` are all the contacts of the profile of `heights`, a true touch among them.
     fn holds(heights: &[f64], places: &[f64]) -> bool {
         let profile = over_the_plane(heights);
         profile
-            .holds_a_touch(&Kernel::default(), 0.0, 1.0, places)
+            .crossings(&Kernel::default(), 0.0, 1.0, places)
             .unwrap()
+            .is_some()
     }
 
     /// `(t - 1/2)^2` touches the plane at 1/2, found from 0.4999 too. Raised or lowered by 4e-9 it
