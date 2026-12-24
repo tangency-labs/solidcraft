@@ -148,6 +148,135 @@ fn offsets_0_69_0_lost_a_pin_and_a_hole_to_say_so_when_opened() {
     }
 }
 
+/// #37977: a tube in front of a wall, inside the width of the 6 mm fillet at the wall's foot, is
+/// kept: its outside trims the fillet and its bore stays open. 0.70.0 refused it.
+///
+/// The floor and the wall are 45 x 40 x 5 + 5 x 40 x 20 = 13000, the fillet adds
+/// (1 - pi/4) 36 x 40 = 309.027, the bore takes 0.64 pi x 5 = 10.053 of the floor, and the tube
+/// 12 tall adds (2.25 - 0.64) pi x 12 = 60.696, less what of the fillet stands over its whole foot,
+/// 6.208 ([`under_foot`]): 13353.461.
+#[test]
+fn a_fillet_at_a_walls_foot_keeps_a_tube_within_its_width() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-5, -20, -5], "length": 45, "width": 40, "height": 5, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [-5, -20, 0], "length": 5, "width": 40, "height": 20, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [3, 0, 0], "axis": "Z", "radius": 1.5, "height": 12, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.cylinder", json!({"base": [3, 0, -8], "axis": "Z", "radius": 0.8, "height": 21, "operation": "cut", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 0]], "radius": 6}));
+    let want = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0 - 0.64 * PI * 5.0 + 1.61 * PI * 12.0 - under_foot(1.5);
+    assert!((want - 13_353.461).abs() < 1e-3, "{want}");
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-4, "{got} against {want}");
+}
+
+/// #37977: a chamfer at a wall's foot keeps what stands beside a tube in its width. A chamfer of `c`
+/// is `c - x` high at `x` from the wall, so over a foot that lies all within it the mean height is
+/// the one at the foot's middle.
+///
+/// Chamfer 6 on the part of the test above, its tube 12 tall at 3: 13000 + 18 x 40, the tube's
+/// 1.61 pi (12 - 3), less its bore's 0.64 pi (5 + 3): 13749.437. A pin of radius 1.5, 12 tall, at
+/// 3 adds 2.25 pi (12 - 3): 13813.054. A blind hole of radius 1, 3 deep, at 3 takes pi (3 + 3):
+/// 13730.587.
+///
+/// Chamfer 7.46 on a floor 55 x 40 x 5 and a wall 15 x 40 x 20: 23000 + 7.46^2 / 2 x 40 = 24113.032.
+/// A tube of 1.58 and 1.011, 11.44 tall, at 3.17 (4.29 high there) adds
+/// (1.58^2 - 1.011^2) pi (11.44 - 4.29) and takes 1.011^2 pi (5 + 4.29): 24116.317. A square boss of
+/// 0.82, 6.16 tall, its middle at 6.11 (1.35 high there) adds 0.82^2 (6.16 - 1.35): 24119.551.
+#[test]
+fn a_chamfer_at_a_walls_foot_keeps_what_stands_beside_a_tube() {
+    let round = |base: [f64; 3], radius: f64, height: f64| json!({"base": base, "axis": "Z", "radius": radius, "height": height});
+    let square = json!({"corner": [5.7, 7.94, 0], "length": 0.82, "width": 0.82, "height": 6.16});
+    let six = 13_720.0 + 1.61 * PI * 9.0 - 0.64 * PI * 8.0;
+    let bored = 1.011 * 1.011;
+    let wide = 23_000.0 + 7.46 * 7.46 * 20.0 + (1.58 * 1.58 - bored) * PI * 7.15 - bored * PI * 9.29;
+    for (what, back, tube, beside, chamfer, want, known) in [
+        (
+            "pin",
+            5.0,
+            [3.0, 0.0, 1.5, 0.8, 12.0],
+            ("solid.cylinder", round([3.0, 10.0, 0.0], 1.5, 12.0), "join"),
+            6.0,
+            six + 2.25 * PI * 9.0,
+            13_813.054,
+        ),
+        (
+            "blind hole",
+            5.0,
+            [3.0, 0.0, 1.5, 0.8, 12.0],
+            ("solid.cylinder", round([3.0, 10.0, -3.0], 1.0, 5.0), "cut"),
+            6.0,
+            six - PI * 6.0,
+            13_730.587,
+        ),
+        ("square boss", 15.0, [3.17, -6.87, 1.58, 1.011, 11.44], ("solid.box", square, "join"), 7.46, wide + 0.82 * 0.82 * 4.81, 24_119.551),
+    ] {
+        assert!((want - known).abs() < 1e-3, "{what}: {want}");
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-back, -20, -5], "length": 40.0 + back, "width": 40, "height": 5, "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-back, -20, 0], "length": back, "width": 40, "height": 20, "operation": "join", "targets": ["A"]}),
+        );
+        let [x, y, outside, bore, height] = tube;
+        let (command, shape, operation) = beside;
+        for (command, mut params, operation) in [
+            ("solid.cylinder", round([x, y, 0.0], outside, height), "join"),
+            (command, shape, operation),
+            ("solid.cylinder", round([x, y, -8.0], bore, 34.0), "cut"),
+        ] {
+            params["operation"] = json!(operation);
+            params["targets"] = json!(["A"]);
+            run(&mut s, command, params);
+        }
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 19.5, 0]], "distance": chamfer}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "{what}: {got} against {want}");
+    }
+}
+
+/// What of a 6 mm fillet at a wall's foot stands over a circle of radius `r` whose middle is 3 from
+/// the wall: `6 - sqrt(36 - (6 - x)^2)` high at `x` from it, over the circle's chord there, summed
+/// over its half angle.
+fn under_foot(r: f64) -> f64 {
+    let n = 20_000;
+    let step = PI / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let a = (f64::from(i) + 0.5) * step;
+            let in_from_rail = 3.0 + r * a.det_cos();
+            let height = 6.0 - (36.0 - in_from_rail * in_from_rail).sqrt();
+            2.0 * r * r * a.det_sin() * a.det_sin() * height * step
+        })
+        .sum()
+}
+
+/// `fillet-over-a-low-tube-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save`): the
+/// part of the test above with its tube only 0.15 tall, lower than the fillet all over it (0.19 at
+/// its far side). 0.69.0 left a pit in the fillet over the whole tube, down to the tube's top, with
+/// no message: 13293.525, which is 13309.027 less the bore in the floor and the tube
+/// (0.64 pi x 5.15 = 10.355 and what of the fillet stands over the foot's 2.25 pi circle past 0.15,
+/// 5.147). The tube is inside the fillet, and only its bore goes on up through it:
+/// 13309.027 - 10.053 - 1.658 = 13297.316. Opened, the part is shown as saved; the rebuild says that
+/// it came out differently, and Undo shows it.
+#[test]
+fn a_fillet_0_69_0_left_open_over_a_low_tube_closes_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-over-a-low-tube-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let filled = 13_000.0 + (1.0 - PI / 4.0) * 1_440.0;
+    // a pit down to the tube's top, and its bore: never the part's volume
+    let saved = filled - (under_foot(1.5) - 0.15 * 2.25 * PI) - 0.64 * PI * 5.15;
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "shown as saved: {} against {saved}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("A came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let want = filled - 0.64 * PI * 5.0 - under_foot(0.8);
+    assert!((volume(&mut s) - want).abs() < 1e-4, "rebuilt: {} against {want}", volume(&mut s));
+}
+
 /// The same pins and holes beside the bend of a sheet 3 thick and 20 wide: its upright leg's inner
 /// face moves in, and the bend's inner round [`R`] rolls over them. The leg gains `17 x 20 d`,
 /// the round over the pin or in the hole as in [`with`], and the outer round of 5 stays.
@@ -178,5 +307,76 @@ fn a_bend_that_follows_its_leg_over_a_pin_or_a_hole_keeps_it() {
             let (got, want) = (volume(&mut s), sheet + 340.0 * d + adds);
             assert!((got - want).abs() < 1e-4, "{feature:?} at {d}: {got} against {want}");
         }
+    }
+}
+
+/// A boss whose sharp sides the moved edge crosses keeps its whole length and the round on its top
+/// edge, though the edge passes the round too (#38858): a square boss 10 x 10 x 8 on the side of a
+/// block 40 x 40 x 20, that edge rounded 2, the block's top moved in; and one on the top, the edge
+/// facing the side rounded 1.5, that side moved in. A round adds 10 r^2 (1 - pi/4), the move takes
+/// the block's 40 x 40 or 40 x 20 by its distance.
+#[test]
+fn a_square_boss_keeps_its_rounded_edge_past_the_moved_face() {
+    for (corner, edge, r, face, d, area) in [
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -3.0, 1600.0),
+        ([40, 15, 8], [40, 20, 16], 2.0, [5, 5, 20], -7.0, 1600.0),
+        ([27, 15, 20], [37, 20, 20], 1.5, [40, 5, 5], -4.0, 800.0),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "operation": "new", "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 8, "operation": "join"}));
+        run(&mut s, "solid.fillet", json!({"edges": [edge], "radius": r}));
+        run(&mut s, "solid.offset_face", json!({"faces": [face], "distance": d}));
+        let want = 32000.0 + 800.0 + 10.0 * r * r * (1.0 - PI / 4.0) + area * d;
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-5, "{face:?} by {d}: {got} against {want}");
+    }
+}
+
+/// #38858: a ball of radius 38.22 cut flat at z = 3.602, a leg of radius 3.324 joined to its side,
+/// the leg's foot rounded 4.585 or left sharp, the flat moved by `d`. While the round stays below the
+/// flat's edge, or with no round, the move adds or takes the ball's slice between the two heights,
+/// the integral of pi (38.22^2 - z^2): a sharp leg the flat's edge passes keeps its whole length
+/// outside the ball. A round whose rail the edge would cross is tangent to the ball there: left whole
+/// over a sliver of the ball, it thinned to nothing along the rail. The flat has to cut it, which isn't
+/// built, so the move is refused, says what to do, and the part stays as it was.
+#[test]
+fn a_flat_moved_past_the_round_of_a_leg_beside_it_is_refused() {
+    let (ball, flat) = (38.22, 3.602);
+    let slice = |d: f64| {
+        let under = |z: f64| PI * (ball * ball * z - z * z * z / 3.0);
+        under(flat + d) - under(flat)
+    };
+    for (rounded, d, builds) in [
+        (true, 1.0, true),
+        (true, -2.0, true),
+        (true, -3.6, false),
+        (true, -5.0, false),
+        (true, -6.138, false),
+        (false, -6.138, true),
+        (false, -8.0, true),
+        (false, -13.0, true),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "A"}));
+        let corner = [-76.44, -76.44, flat];
+        run(&mut s, "solid.box", json!({"corner": corner, "length": 152.88, "width": 152.88, "height": 152.88, "operation": "cut"}));
+        let base = [0.0, 33.661178523596234, -6.480624863934073];
+        run(&mut s, "solid.cylinder", json!({"base": base, "axis": "Y", "radius": 3.324, "height": 40.483, "operation": "join"}));
+        if rounded {
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 38.08942267176536, -3.1566248639340735]], "radius": 4.585}));
+        }
+        let before = volume(&mut s);
+        let moved = s.execute("solid.offset_face", &json!({"faces": [[0, -7.644, flat]], "distance": d}));
+        let want = if builds {
+            moved.unwrap_or_else(|e| panic!("rounded {rounded} by {d}: {e}"));
+            before + slice(d)
+        } else {
+            let e = moved.unwrap_err().to_string();
+            assert!(e.contains("a round beside the moved face would run on past its edge"), "by {d}: {e}");
+            before
+        };
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "rounded {rounded} by {d}: {got} against {want}");
     }
 }
