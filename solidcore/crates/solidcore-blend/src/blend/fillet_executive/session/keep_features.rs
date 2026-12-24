@@ -68,6 +68,12 @@
 //!   island in its middle: the chamfers round the groove's ends have boxes spanning the
 //!   island's ends, 0.9 clear of them. The refusal names the curved face
 //!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
+//! - **A boss on a curved face the band only touches.** A lug whose top meets the wall of its bore
+//!   just where a chamfer of the bore's rim ends has its footprint on the rail, and the band takes
+//!   no ground under it: nothing is to be continued, and the round merges as it does where the
+//!   same lug lies across the wall's seam, its footprint then in the wall's outer loop and no
+//!   feature of this step's. A footprint found on a rail is refused only where some of it lies
+//!   past the rail, on the side of the blended edge (`clear_of_bands`).
 //! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
 //!   first wall; here from the support face's outward normal at the rim (`rising`), the side
 //!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
@@ -113,7 +119,9 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::knots::Side;
 use crate::primitive::primitive_creation::p1::PrimitiveCreation;
-use crate::query::api_queries::face_internal_point;
+use crate::query::api_queries::{
+    edge_closest_point, face_internal_point, face_parameters_at_point,
+};
 use crate::query::face::p1::point_on_face;
 use crate::query::face::p2::{curve_on_classify_cached, CurveOnClassifyCache};
 use crate::surface::surface::p2::TsectCurveType;
@@ -507,6 +515,153 @@ impl Footprint<'_> {
         }
         Ok(false)
     }
+}
+
+/// Not the fork's: a rail of a round on the face a boss stands on, and the edge the round blends:
+/// the band is the strip of the face between the two.
+struct Rail {
+    curve: Curve,
+    edge: EdgeId,
+}
+
+/// Not the fork's: the rails on `support` of the sheet faces `rounds`, each with the edge of
+/// `target` its round blends: the edges of those faces lying on the support's surface within
+/// `tol`.
+fn rails_on(
+    k: &Kernel,
+    sheet: &Brep,
+    rounds: &[(FaceId, EdgeId)],
+    target: &Brep,
+    support: FaceId,
+    tol: f64,
+) -> Result<Vec<Rail>> {
+    let mut rails = Vec::new();
+    for &(f, blended) in rounds {
+        for e in face::p4::edges(sheet, f, None, false, None)? {
+            if edge_on_surface(k, sheet, e, target, support, tol)? {
+                rails.push(Rail {
+                    curve: edge_curve(k, sheet, e)?,
+                    edge: blended,
+                });
+            }
+        }
+    }
+    Ok(rails)
+}
+
+/// Not the fork's: whether the footprint `rim_curves` on `support` stays out of the bands of
+/// `rails`, touching them at most. Each curve is cut where it meets a rail (within `on_tol`) and
+/// at eighths of its interval, and no cut, nor the point half way between two, may lie further
+/// than `tol` past a rail. Off its meetings a curve is on one side. Along a stretch that meets the
+/// rail it is within `on_tol` of it, so between the points read it lies at most that far past it,
+/// and the finished body's check judges what that leaves. `false` where a side cannot be told.
+fn clear_of_bands(
+    k: &Kernel,
+    target: &mut Brep,
+    support: FaceId,
+    rim_curves: &[Curve],
+    rails: &[Rail],
+    tol: f64,
+    on_tol: f64,
+) -> Result<bool> {
+    for rim in rim_curves {
+        let ivl = rim.natural_interval();
+        let mut cuts: Vec<f64> = (0..=8u32)
+            .map(|j| ivl.evaluate(f64::from(j) / 8.0))
+            .collect();
+        for rail in rails {
+            let meetings = rail.curve.global_curve_intersect::<NoObject>(
+                k,
+                &rail.curve.natural_interval(),
+                rim,
+                &ivl,
+                on_tol,
+                &CurveIntersectOptions::default(),
+            )?;
+            for meeting in meetings.as_slice() {
+                // (a single point's `end` is unused: a cut more, or one off the curve, left out)
+                for t in [meeting.start.param(1)?, meeting.end.param(1)?] {
+                    if (ivl.min()..=ivl.max()).contains(&t) {
+                        cuts.push(t);
+                    }
+                }
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let halves: Vec<f64> = cuts
+            .iter()
+            .zip(cuts.iter().skip(1))
+            .map(|(a, b)| 0.5 * (a + b))
+            .collect();
+        for t in cuts.into_iter().chain(halves) {
+            let p = rim.evaluate_point(k, t)?;
+            if !out_of_bands(k, target, support, p, rails, tol, on_tol)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Not the fork's: whether the point `p` of `support` is on a rail within `tol`, or lies off the
+/// nearest one on the side away from the edge its round blends: both sides read along the
+/// support, square to the rail. `false` where the way to `p` or to the edge is more than 60
+/// degrees off that direction, which tells no side.
+fn out_of_bands(
+    k: &Kernel,
+    target: &mut Brep,
+    support: FaceId,
+    p: Point3,
+    rails: &[Rail],
+    tol: f64,
+    on_tol: f64,
+) -> Result<bool> {
+    let mut nearest: Option<(f64, f64, &Rail)> = None;
+    for rail in rails {
+        let dropped = rail.curve.drop_point(
+            k,
+            &rail.curve.natural_interval(),
+            p,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !dropped.success {
+            return Ok(false);
+        }
+        if nearest
+            .as_ref()
+            .is_none_or(|(gap, _, _)| dropped.distance < *gap)
+        {
+            nearest = Some((dropped.distance, dropped.parameter, rail));
+        }
+    }
+    let Some((gap, t, rail)) = nearest else {
+        return Ok(false);
+    };
+    if gap <= tol {
+        return Ok(true);
+    }
+    let at = rail.curve.evaluate(k, t, 1, false, true)?;
+    let &[q, along, ..] = at.as_slice() else {
+        return Ok(false);
+    };
+    let Some(uv) = face_parameters_at_point(k, target, support, q, on_tol)? else {
+        return Ok(false);
+    };
+    let normal = face::p2::surface(target, support)?
+        .ok_or_else(|| input_missing(OverflowInput::FaceSurface))?
+        .evaluate_normal(k, uv, Side::Right, Side::Right)?;
+    let across = normal.cross(along);
+    let edge = edge_closest_point(k, target, rail.edge, q)?.closest.point;
+    // the cosine of the angle from `across` to the way from the rail to `to`
+    let cosine = |to: Point3| {
+        let way = to - q;
+        way.dot(across) / (way.length() * across.length())
+    };
+    let (to_edge, to_point) = (cosine(edge), cosine(p));
+    Ok(to_edge.abs() >= 0.5 && to_point.abs() >= 0.5 && to_edge * to_point < 0.0)
 }
 
 /// Not the fork's (#22144): per sheet face, the faces its round rolls on. A round is the
@@ -968,6 +1123,12 @@ impl FilletSession<'_> {
         // (#2370)
         let built = geometry_owners(&sheet)?;
         let filling = filling_faces(&sheet, &rounds, &concave)?;
+        // not the fork's: the edge each round's own faces blend
+        let blends: BTreeMap<FaceId, EdgeId> = rounds
+            .iter()
+            .zip(&blended_edges)
+            .flat_map(|((own, _), &e)| own.iter().map(move |&f| (f, e)))
+            .collect();
         let result = round_supports(&sheet, &rounds).and_then(|reach| {
             self.keep_features_on(
                 k,
@@ -975,6 +1136,7 @@ impl FilletSession<'_> {
                 &supports,
                 &reach,
                 &filling,
+                &blends,
                 &blended_edges,
                 tol,
                 ang_tol,
@@ -1001,6 +1163,7 @@ impl FilletSession<'_> {
         supports: &[FaceId],
         reach: &BTreeMap<FaceId, Vec<FaceId>>,
         filling: &BTreeSet<FaceId>,
+        blends: &BTreeMap<FaceId, EdgeId>,
         blended_edges: &[EdgeId],
         tol: f64,
         ang_tol: f64,
@@ -1212,7 +1375,8 @@ impl FilletSession<'_> {
                 // with its face well clear of it (a groove's end arc chamfered round the
                 // island's end), so the face reaches the footprint only where it touches the rim
                 // or its rail crosses it; or, the footprint inside the band, where the round
-                // crosses the boss's own walls (`tilted_walls`, below).
+                // crosses the boss's own walls (`tilted_walls`, below). A footprint that only
+                // touches the rail stands clear of the band (`clear_of_bands`).
                 let mut rim_box = Extent3d::default();
                 let mut rim_points = Vec::new();
                 for rim_curve in &feature.rim_curves {
@@ -1223,6 +1387,7 @@ impl FilletSession<'_> {
                         rim_points.push(p);
                     }
                 }
+                let mut on_a_rail = false;
                 for (b, &f) in sheet_boxes.iter().zip(&sheet_faces) {
                     if filling.contains(&f) != feature.fills
                         || !reaches(reach, f, feature.support)
@@ -1237,6 +1402,40 @@ impl FilletSession<'_> {
                         rim_points: &rim_points,
                     };
                     if footprint.reached_by(k, sheet, f, on_tol)? {
+                        // (a corner's face blends no one edge: which side its band is on is
+                        // not known)
+                        if !blends.contains_key(&f) {
+                            return Err(self.boss_on_curved_face());
+                        }
+                        on_a_rail = true;
+                    }
+                }
+                if on_a_rail {
+                    let near: Vec<(FaceId, EdgeId)> = blends
+                        .iter()
+                        .map(|(&f, &e)| (f, e))
+                        .filter(|(f, _)| {
+                            filling.contains(f) == feature.fills
+                                && reaches(reach, *f, feature.support)
+                        })
+                        .collect();
+                    let rails = rails_on(
+                        k,
+                        sheet,
+                        &near,
+                        self.objects.target,
+                        feature.support,
+                        on_tol,
+                    )?;
+                    if !clear_of_bands(
+                        k,
+                        self.objects.target,
+                        feature.support,
+                        &feature.rim_curves,
+                        &rails,
+                        tol,
+                        on_tol,
+                    )? {
                         return Err(self.boss_on_curved_face());
                     }
                 }
