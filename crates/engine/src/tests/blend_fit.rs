@@ -1290,6 +1290,25 @@ fn a_chamfer_keeps_a_shallow_hole_open() {
     assert!((got - expected).abs() < 1e-4, "{got} against {expected}");
 }
 
+/// A blind hole in the floor and another in the wall, both under one chamfer of 3. Built with the
+/// floor carried on, the chamfer fills the hole in the wall, and with the wall carried on, the one
+/// in the floor. So it is refused, naming a hole, and the part stays as it was.
+#[test]
+fn a_chamfer_over_holes_in_the_floor_and_the_wall_is_refused() {
+    let mut s = Session::default();
+    wall_beside_a_hole(&mut s, 1.2);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 1, "height": 3.4, "base": [20, 3, 1.2], "axis": [0, -1, 0], "operation": "cut", "targets": ["B"]}),
+    );
+    let before = volume(&mut s);
+    assert!((before - (39900.0 - 6.0 * PI)).abs() < 1e-6, "two holes, each 3 deep: {before}");
+    let e = s.execute("solid.chamfer", &json!({"body": "B", "edges": [[3, 0, 0]], "distance": 3})).unwrap_err().to_string();
+    assert!(e.contains("hole inside its band"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+}
+
 /// A pin 2 high beside the wall stands out of a chamfer of 3 there. The chamfer took it away with
 /// no message; it is refused, naming the pin, and the part stays as it was.
 #[test]
