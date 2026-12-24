@@ -376,7 +376,7 @@ impl EvaluationCopies {
 
     /// Empties the filled slots.
     fn clear(&mut self) {
-        for object in self.filled.get_mut().drain(..) {
+        while let Some(object) = self.filled.get_mut().pop() {
             match object {
                 CacheObject::Curve(edge) => {
                     if let Some(slot) = self.curves.get_mut(slot_of(edge.index())) {
