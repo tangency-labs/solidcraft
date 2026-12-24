@@ -32705,6 +32705,343 @@ fn a_closed_rim_chamfered_by_two_distances_holds_each_setback_on_its_face() {
     }
 }
 
+/// The hexagon of half width 6 of #38005, about its own centre.
+const HEXAGON: [[f64; 2]; 6] = [
+    [6.0, -3.6],
+    [6.0, 3.6],
+    [0.0, 7.2],
+    [-6.0, 3.6],
+    [-6.0, -3.6],
+    [0.0, -7.2],
+];
+
+/// The loft of #38005, 20 up from the circle of radius 10 about the origin to the polygon
+/// `corners`, moved `aside` in x, and its foot's edges: one arc to each side, ending in the
+/// directions of the side's corners from the polygon's centre.
+fn loft_from_circle_aside(corners: &[[f64; 2]], aside: f64) -> (Body, Vec<usize>) {
+    loft_from_circle_at(corners, aside, 20.0)
+}
+
+/// [`loft_from_circle_aside`] with the polygon `height` above the circle.
+fn loft_from_circle_at(corners: &[[f64; 2]], aside: f64, height: f64) -> (Body, Vec<usize>) {
+    let n = corners.len();
+    let mut ends: Vec<f64> = corners.iter().map(|c| det::atan2(c[1], c[0])).collect();
+    for i in 1..n {
+        if ends[i] <= ends[i - 1] {
+            ends[i] += 2.0 * PI;
+        }
+    }
+    ends.push(ends[0] + 2.0 * PI);
+    let circle: Vec<Curve> = ends
+        .windows(2)
+        .map(|a| Curve::Arc {
+            center: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 10.0,
+            start: a[0],
+            end: a[1],
+        })
+        .collect();
+    let polygon: Vec<Curve> = (0..n)
+        .map(|i| {
+            let ([x0, y0], [x1, y1]) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [x0 + aside, y0, height],
+                end: [x1 + aside, y1, height],
+            }
+        })
+        .collect();
+    let loft = solidcore_ops::sweep::loft(&[circle, polygon], 1, true).unwrap();
+    let foot = ends
+        .windows(2)
+        .map(|a| {
+            let (sin, cos) = det::sin_cos((a[0] + a[1]) / 2.0);
+            edge_at(&loft, [10.0 * cos, 10.0 * sin, 0.0])
+        })
+        .collect();
+    (loft, foot)
+}
+
+/// [`loft_from_circle_aside`] with the polygon over the circle's centre.
+fn loft_from_circle(corners: &[[f64; 2]]) -> (Body, Vec<usize>) {
+    loft_from_circle_aside(corners, 0.0)
+}
+
+/// The chamfer of `edges` of a copy of `body` by `size`.
+fn chamfered_copy(body: &Body, edges: &[usize], size: f64) -> Result<Body, Error> {
+    let (part, order) = body.copy_with_order(&body.own_order()).unwrap();
+    blend_ordered(
+        &part,
+        &order,
+        Blend::Chamfer,
+        edges,
+        &[size],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .map(|_| part)
+}
+
+/// #38005: the foot of a loft from a circle to a polygon, whose walls meet in creases. Held at
+/// every station its chamfer does not close at any size, and the search for a size that fits
+/// then built up to 22 more; it builds at the size asked, with one offset, as before #30528.
+///
+/// The loft runs 20 up from the circle of radius 10 to the hexagon with corners at (+-6, +-3.6)
+/// and (0, +-7.2), whose sides lie 6 and 43.2 / sqrt(48.96) = 6.17 from the axis. A point P of
+/// the circle and the point Q its ruling runs to lie in one half of one side's sector (each half
+/// at most atan(0.6) = 30.96 degrees: the matching is symmetric about the side's middle), so Q
+/// reaches between 6 cos(30.96) = 5.14 and 7.2 out along P's radius: the wall leans in by 2.8 to
+/// 4.86 over 20, and its wedge w with the foot has tan w >= 20 / 4.86 > 4. The chamfer of
+/// distance d takes a triangle of area s^2 sin(w) / 2 off each section, s its setback:
+/// - at most d, so its volume is less than 2 pi 10 (d^2 / 2) (Pappus, nothing past radius 10);
+/// - at least d tan(a / 2) for the narrowest wedge a (the one offset d tan(a / 2) over
+///   tan(w / 2) < 1), so more than 2 pi (10 - d) (0.78 d)^2 0.97 / 2, with
+///   tan(a / 2) >= (sqrt(17) - 1) / 4 = 0.7807 and sin w >= 4 / sqrt(17) = 0.9701.
+#[test]
+fn the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size() {
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+
+    all_fixes();
+    let (loft, foot) = loft_from_circle(&HEXAGON);
+    let before = volume(&loft);
+
+    for d in [1.0, 0.2] {
+        // the chamfer as the application makes it: refused, the largest size that fits is
+        // searched for. The work is the count of blends, never a time.
+        let blends = std::cell::Cell::new(0);
+        let chamfer = |size: f64| {
+            blends.set(blends.get() + 1);
+            chamfered_copy(&loft, &foot, size)
+        };
+        let made = with_estimated_sizes(|| {
+            chamfer(d).or_else(|refused| {
+                let search = largest_that_fits(d, None, FIT_CANDIDATES, chamfer, |_: &Error| {
+                    FitRefusal::Failed
+                })?;
+                search.found.map(|(_, part)| part).ok_or(refused)
+            })
+        })
+        .unwrap();
+        assert_eq!(blends.get(), 1, "blends built for a chamfer of {d}");
+
+        // two caps, six walls and six bands; the foot's six arcs gave way to two rails each,
+        // and each two bands meet in an edge: 18 - 6 + 12 + 6
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{d}");
+        let order = made.own_order();
+        assert_eq!((order.faces.len(), order.edges.len()), (14, 30), "{d}");
+        let removed = before - volume(&made);
+        let least = 2.0 * PI * (10.0 - d) * (0.78 * d) * (0.78 * d) * 0.97 / 2.0;
+        let most = 2.0 * PI * 10.0 * d * d / 2.0;
+        assert!(
+            least < removed && removed < most,
+            "{removed} removed for {d}, not between {least} and {most}"
+        );
+    }
+}
+
+/// #38005's other three parts: the same hexagon moved 5 sideways, the hexagon of half width 12.5
+/// (corners (+-12.5, +-7.5) and (0, +-15)) and the square with corners 6 from its centre,
+/// moved 5.
+///
+/// The bounds hold however the loft matches the two sections. A foot point P, of outward
+/// normal n, rules to a point Q of the polygon, no farther than F from the circle's axis, so the
+/// wall leans in by u = 10 - Q . n, between 10 - F and 10 + F, over 20: its wedge w with the
+/// foot has tan w = 20 / u and tan(w / 2) = (sqrt(u^2 + 400) - u) / 20 = h(u), which falls as u
+/// grows. One offset d tan(a / 2) for the narrowest wedge a gives the setback
+/// s = d tan(a / 2) / tan(w / 2), so d q <= s <= d with q = h(10 + F) / h(10 - F) (a setback
+/// held at every station is d, inside the same bounds). sin w = 20 / sqrt(u^2 + 400) is at
+/// least 20 / sqrt((10 + F)^2 + 400). Each section loses the triangle s^2 sin(w) / 2, its
+/// centroid between the radii 10 - d and 10 + d (Pappus).
+///
+/// F is 15 for the wide hexagon and 11 for the square, whose corner (6, 0) moves to (11, 0).
+/// The moved hexagon's farthest corners are (11, +-3.6): F = sqrt(133.96) < 11.6. It is
+/// chamfered by 1 and by the 2 the issue asks of it: a setback of at most 2 leaves a disc of
+/// radius 8 of the foot, and stays on the lowest tenth of the walls, 20 high.
+///
+/// Before the chamfer each loft has two caps and n walls, and 3 n edges. The n bands take the
+/// place of the foot's n arcs with two rails each and meet each other in n edges: n faces and
+/// 2 n edges more. The corners add to that where a crease between two walls is not square to
+/// the foot. The crease runs from P = 10 (cos a, sin a) to a corner of the polygon moved m
+/// sideways, a the corner's direction from the polygon's centre, so along the foot's tangent
+/// at P it leans m |sin a| over 20. With no lean (the centred polygon, and the corners on the
+/// line the polygon moved along) the two rails meet in one point on the crease. A leaning
+/// crease has them end at different points, joined by one more short edge, and at the most
+/// leaning ones, sin a = +-1, the corner is closed by a small triangle: one face and three
+/// edges more. The moved hexagon has two such triangles and four short edges (sin a = +-0.51),
+/// the moved square two triangles, the wide hexagon neither.
+#[test]
+fn the_feet_of_the_other_circle_to_polygon_lofts_chamfer() {
+    all_fixes();
+    let wide = HEXAGON.map(|[x, y]| [x * 12.5 / 6.0, y * 12.5 / 6.0]);
+    let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
+    // the last two: the corner triangles and the short edges
+    let cases = [
+        ("moved hexagon", &HEXAGON[..], 5.0, 11.6, 2, 4),
+        ("wide hexagon", &wide[..], 0.0, 15.0, 0, 0),
+        ("square", &square[..], 5.0, 11.0, 2, 0),
+    ];
+    let (mut counted, mut expected) = (Vec::new(), Vec::new());
+    for (name, corners, aside, far, triangles, short) in cases {
+        let (loft, foot) = loft_from_circle_aside(corners, aside);
+        let made = chamfered_copy(&loft, &foot, 1.0).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let n = corners.len();
+        let before = loft.own_order();
+        assert_eq!(
+            (before.faces.len(), before.edges.len()),
+            (2 + n, 3 * n),
+            "{name}"
+        );
+        let order = made.own_order();
+        counted.push((name, order.faces.len(), order.edges.len()));
+        expected.push((name, 2 + 2 * n + triangles, 5 * n + 3 * triangles + short));
+        assert_chamfered_foot(&loft, &made, 1.0, far, name);
+    }
+    // faces and edges of all three at once, so that one run shows each that differs
+    assert_eq!(counted, expected);
+
+    let (loft, foot) = loft_from_circle_aside(&HEXAGON, 5.0);
+    let made = chamfered_copy(&loft, &foot, 2.0).unwrap();
+    assert_chamfered_foot(&loft, &made, 2.0, 11.6, "moved hexagon by 2");
+}
+
+/// `made` is valid, and `loft` less a chamfer of `d` round its foot, `far` the farthest the
+/// polygon reaches from the circle's axis: the bounds of
+/// [`the_feet_of_the_other_circle_to_polygon_lofts_chamfer`].
+fn assert_chamfered_foot(loft: &Body, made: &Body, d: f64, far: f64, name: &str) {
+    assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{name}");
+    let h = |u: f64| (det::sqrt(u * u + 400.0) - u) / 20.0;
+    let least_setback = d * h(10.0 + far) / h(10.0 - far);
+    let least_sine = 20.0 / det::sqrt((10.0 + far) * (10.0 + far) + 400.0);
+    let least = 2.0 * PI * (10.0 - d) * least_setback * least_setback * least_sine / 2.0;
+    let most = 2.0 * PI * (10.0 + d) * d * d / 2.0;
+    let removed = volume(loft) - volume(made);
+    assert!(
+        least < removed && removed < most,
+        "{name}: {removed} removed, not between {least} and {most}"
+    );
+}
+
+/// #38005: one offset makes a chamfer narrow where the walls lean much less than where they
+/// lean most, and that is noted with the narrowest width; a chamfer held at the size asked all
+/// round notes nothing.
+///
+/// A foot point P, of outward normal n, rules to a point Q of the polygon, H up, so the wall
+/// leans in by u = 10 - Q . n over H, and tan(w / 2) = (sqrt(u^2 + H^2) - u) / H = h(u) for its
+/// wedge w with the foot; h falls as u grows. One offset r = d tan(a / 2), a the narrowest
+/// wedge, gives the setback r / h(u), so its least is d h(most u) / h(least u).
+///
+/// The square with corners 6 from its centre, moved 5, 20 up. Held, its chamfer does not close:
+/// it is built with one offset. From (10, 0) to (11, 0), u = -1, and no Q is farther than 11
+/// from the axis, so -1 is the least u: h = 21.025 / 20 = 1.0512. From (-10, 0) to (-1, 0),
+/// u = 9: h = 12.932 / 20 = 0.6466, so the least setback is at most 0.6466 / 1.0512 = 0.616 d.
+/// The most u is on the sides at (-1, 0). At the angle 90 g degrees off (-10, 0), g from 0 to 1,
+/// Q is (6 g - 1, 6 g) and Q . n = c + 6 g (s - c), with s and c the angle's sine and cosine.
+/// From 45 degrees on that is positive. Below, s >= sqrt(2) g (the sine lies above its chord),
+/// so Q . n >= 6 sqrt(2) g^2 - (6 g - 1) c, positive for g <= 1/6 and else at least
+/// 8.485 g^2 - 6 g + 1 >= -0.061: u <= 10.07, h >= 0.616, and the least setback is at least
+/// 0.616 / 1.0512 = 0.586 d.
+///
+/// On the issue's loft u is between 2.8 and 4.86 over 20 (see
+/// [`the_foot_of_a_circle_to_polygon_loft_chamfers_without_a_search_for_a_size`]), so the
+/// setback is at least d h(4.86) / h(2.8) > 0.9 d: nothing is noted.
+#[test]
+fn a_loft_foot_chamfer_much_narrower_than_asked_is_noted() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let _ = take_narrow_rim_chamfer();
+    let square = [[6.0, 0.0], [0.0, 6.0], [-6.0, 0.0], [0.0, -6.0]];
+    let (loft, foot) = loft_from_circle_aside(&square, 5.0);
+    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    let Some([width, asked]) = take_narrow_rim_chamfer() else {
+        panic!("nothing noted");
+    };
+    assert!((asked - 1.0).abs() < 1e-9, "{asked}");
+    assert!(0.58 < width && width < 0.617, "{width}");
+
+    let (issue, foot) = loft_from_circle(&HEXAGON);
+    chamfered_copy(&issue, &foot, 1.0).unwrap();
+    assert_eq!(take_narrow_rim_chamfer(), None);
+}
+
+/// #38005: a loft whose walls lean very differently, whose foot's chamfer closes held at every
+/// station: it is as wide as asked all round, and nothing is noted. The loft runs 10 up from the
+/// circle of radius 10 to the 10 x 10 square with its middle at (6, 0).
+///
+/// With u and h of [`a_loft_foot_chamfer_much_narrower_than_asked_is_noted`], over 10: u is 11
+/// at (-10, 0), the most, as Q . n >= -1 for a square at x >= 1. A setback s takes the area
+/// s^2 sin(w) / 2 off a section, sin w = 10 / sqrt(u^2 + 100), its centroid nearer the axis than
+/// radius 11 (Pappus). With one offset s would be h(11) / h(u), h(11) = 0.3866:
+/// - on the quarter about (10, 0), u <= -1 (to (11, 0) at its middle, less towards the corners),
+///   so s <= 0.3866 / 1.1050 = 0.350 and the area is at most 0.062;
+/// - on the two beside it, u <= 7.2 (at (-7.07, 7.07), which rules to (1, 5)), so
+///   s <= 0.3866 / 0.5122 = 0.755 and the area is at most 0.285;
+/// - on the quarter about (-10, 0), s <= 1 and u >= 7.1, so the area is at most
+///   10 / 12.26 / 2 = 0.408.
+///
+/// That is no more than (pi / 2) 11 (0.062 + 2 0.285 + 0.408) = 18.0. Held, s = 1 throughout,
+/// and the same sum along the foot of sin(w) / 2 is 26.4, less a little where the bands meet.
+#[test]
+fn a_leaning_loft_foot_chamfer_held_at_the_size_asked_notes_nothing() {
+    use solidcore_ops::blend::take_narrow_rim_chamfer;
+
+    all_fixes();
+    let square = [[5.0, -5.0], [5.0, 5.0], [-5.0, 5.0], [-5.0, -5.0]];
+    let (loft, foot) = loft_from_circle_at(&square, 6.0, 10.0);
+    let _ = take_narrow_rim_chamfer();
+    let made = chamfered_copy(&loft, &foot, 1.0).unwrap();
+    assert!(made.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(take_narrow_rim_chamfer(), None);
+    let removed = volume(&loft) - volume(&made);
+    assert!(20.0 < removed && removed < 26.5, "{removed}");
+}
+
+/// #38005: the one-offset retry is for rims whose walls meet in creases. A ball cut into a
+/// rounded block runs from the flat top onto the rounds, which join it smoothly: 1.956 does
+/// not fit held at every station, and is refused as before, not built with one offset, about
+/// half as wide on the flat top. The search for a size that fits ends just under 1: between
+/// 0.9 and 1 (the refusal before #38005 named 0.969).
+#[test]
+fn a_smooth_rim_too_wide_to_hold_is_refused_and_not_built_narrower() {
+    use solidcore_ops::{largest_that_fits, with_estimated_sizes, FitRefusal, FIT_CANDIDATES};
+
+    all_fixes();
+    let block = make_box([-12.55, -14.85, -24.48], [25.1, 29.7, 24.48]).unwrap();
+    let all: Vec<usize> = (0..block.own_order().edges.len()).collect();
+    blend(&block, Blend::Round, &all, &[4.89], &[], Corners::Filled).unwrap();
+    let ball = solidcore_ops::make_sphere([0.0; 3], 11.555).unwrap();
+    let part =
+        solidcore_ops::boolean::boolean(block, ball, solidcore_ops::boolean::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    // on the ball and on the front top round: y^2 + z^2 = 11.555^2 and
+    // (y - 9.96)^2 + (z + 4.89)^2 = 4.89^2
+    let seed = nearest_edge(&part, [0.0, 11.551_88, -0.265_98]);
+    let rim = tangent_chain(&part, None, &[seed], &[], PI / 90.0)
+        .unwrap()
+        .members;
+    assert!(rim.len() > 1, "the rim runs over the top and the rounds");
+    let chamfer = |size: f64| chamfered_copy(&part, &rim, size);
+
+    let search = with_estimated_sizes(|| {
+        let refused = chamfer(1.956).map(|_| ());
+        // too large for its faces, with or without a size named
+        assert!(
+            matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
+            "{refused:?}"
+        );
+        largest_that_fits(1.956, None, FIT_CANDIDATES, chamfer, |_: &Error| {
+            FitRefusal::Failed
+        })
+    })
+    .unwrap();
+    let largest = search.found.map(|(size, _)| size).unwrap();
+    assert!((0.9..1.0).contains(&largest), "{largest}");
+}
+
 /// #30528: chamfering a closed rim where a sphere cut crosses from a flat top face (90 deg
 /// wedge) onto cylindrical rounds (~31.8 deg narrowest wedge) must keep the requested setback
 /// across the whole rim instead of shrinking the flat-top arcs to the narrowest round wedge's
