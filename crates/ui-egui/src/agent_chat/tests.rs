@@ -13544,6 +13544,57 @@ fn dedicated_on_a_linked_part_leaves_its_assembly_free_for_another_dedicated() {
 
 /// A part two dedicated assistants link is read by both and written by the first that does so. The
 /// other is refused by name until the writer's turn has ended and the part is saved.
+/// The write lock judges an agent's request before anybody is asked, so a folder on a server nobody
+/// has allowed is refused from its text. `//tmp/…` names the server `tmp` and, on Unix, also the local
+/// `/tmp/…`: a lock that asked the disk about it would follow the link and find the locked design.
+#[cfg(unix)]
+#[test]
+fn the_write_lock_never_looks_up_a_network_folder_an_agent_names() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-lock-network-root-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (real, link) = (dir.join("real"), dir.join("link"));
+    std::fs::create_dir_all(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let design = real.join("locked.solidcraft").to_string_lossy().into_owned();
+    let (local, network) = (link.to_string_lossy().into_owned(), format!("/{}", link.display()));
+
+    let (mut app, _main_script, ctx) = app_with_script();
+    let (main_tx, main_rx) = channel();
+    app.agent_chat.tools_rx = Some(main_rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    crate::documents::open_tab(&mut app, saved_design(&real, "locked", &[])).unwrap();
+    let _dedicated = give_dedicated(&mut app, &ctx, 1);
+    crate::documents::switch(&mut app, 0);
+    send(&mut app, &ctx, "propagate a part".into());
+
+    let propagate = |root: &str| json!({"command": "assembly.propagate", "params": {"path": "part.solidcraft", "root": root, "dry_run": false}, "allow_paths": [&dir]});
+    let locked = chat_tool(&mut app, &main_tx, &ctx, "engine.execute", propagate(&local));
+    assert!(locked["error"].as_str().is_some_and(|e| e.contains("write-locked")), "the same folder by its local path is found: {locked}");
+    let refused = chat_tool(&mut app, &main_tx, &ctx, "engine.execute", propagate(&network));
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert!(refused["error"].as_str().is_some_and(|e| !e.contains("write-locked")), "nothing looked behind the network path: {refused}");
+
+    // What the request would write is told by the same text.
+    let lock = LockContext::from_app(&app, app.docs.current_tab(), &app.session, None);
+    let written = |root: &str| {
+        let (req, _reply) = ControlRequest::new("engine.execute", propagate(root));
+        format!("{:?}", dedicated_writes::write_targets(&lock, &app.session, &req))
+    };
+    let found = std::fs::canonicalize(&real).unwrap().to_string_lossy().to_lowercase();
+    assert!(written(&local).to_lowercase().contains(&found), "{}", written(&local));
+    assert!(!written(&network).to_lowercase().contains(&found), "{}", written(&network));
+    assert!(path_is_within_root(&lock, &design, &local));
+    assert!(!path_is_within_root(&lock, &design, &network));
+
+    // A design open from that server vouches for it, as it was read from there.
+    let mut from_server = solidcraft_engine::Session::default();
+    from_server.path = Some(format!("/{design}"));
+    let lock = LockContext::from_app(&app, app.docs.current_tab(), &from_server, None);
+    assert!(path_is_within_root(&lock, &design, &network));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn dedicated_part_linked_twice_is_read_by_both_and_reserved_by_its_first_writer() {

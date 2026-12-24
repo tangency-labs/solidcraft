@@ -38,6 +38,7 @@ pub(super) struct WriteTarget {
 }
 
 impl WriteTarget {
+    /// The design of an open tab: its file was read, so its server is one already in use.
     fn new(tab: u64, path: Option<&str>, label: &str) -> Self {
         Self { tab, key: path.map(|p| write_key(p, Some(p))), folder: false, label: label.to_owned() }
     }
@@ -46,14 +47,19 @@ impl WriteTarget {
         Self::new(tab.tab, tab.path.as_deref(), &tab.name)
     }
 
+    /// What an agent names by its path, told by its text where the disk may not be asked yet.
+    fn named(ctx: &LockContext, tab: u64, path: &str, folder: bool) -> Self {
+        Self { tab, key: Some(write_key(path, ctx.vouching_design(path))), folder, label: path.to_owned() }
+    }
+
     /// The design file at `path`, with the tab it is open in.
     fn file(ctx: &LockContext, path: &str) -> Self {
         let open = ctx.open_tabs().iter().find(|t| t.path.as_deref().is_some_and(|p| crate::documents::same_path(p, path)));
-        Self::new(open.map_or(0, |t| t.tab), Some(path), path)
+        Self::named(ctx, open.map_or(0, |t| t.tab), path, false)
     }
 
-    fn folder(path: &str) -> Self {
-        Self { folder: true, ..Self::new(0, Some(path), path) }
+    fn folder(ctx: &LockContext, path: &str) -> Self {
+        Self::named(ctx, 0, path, true)
     }
 
     /// Whether this one may write tab `tab` or the file `key`.
@@ -257,7 +263,7 @@ fn unnamed_files(ctx: &LockContext, session: Option<&solidcraft_engine::Session>
     let flag = |key: &str| params.get(key).and_then(Value::as_bool) == Some(true);
     let text = |key: &str| params.get(key).and_then(Value::as_str).filter(|x| !x.trim().is_empty());
     let folder_of = |file: &str| std::path::Path::new(file).parent().map(|f| f.to_string_lossy().into_owned());
-    let whole = |folder: Option<String>| folder.iter().map(|f| WriteTarget::folder(f)).collect();
+    let whole = |folder: Option<String>| folder.iter().map(|f| WriteTarget::folder(ctx, f)).collect();
     if flag("split_to_files") && flag("overwrite") {
         let beside = || text("path").and_then(|file| folder_of(&resolve_link_path(None, file)));
         return whole(text("split_folder").map(|f| resolve_link_path(None, f)).or_else(beside));
@@ -332,7 +338,7 @@ pub(super) fn write_targets(ctx: &LockContext, session: &solidcraft_engine::Sess
             // It reads `path` and saves the designs above it, wherever they are under `root`.
             let dry = matches!(params.get("dry_run"), None | Some(Value::Null) | Some(Value::Bool(true)));
             if !dry && let Some(root) = params.get("root").and_then(Value::as_str).filter(|r| !r.trim().is_empty()) {
-                out.push(WriteTarget::folder(&resolve_link_path(base, root)));
+                out.push(WriteTarget::folder(ctx, &resolve_link_path(base, root)));
             }
             continue;
         }
@@ -522,7 +528,9 @@ fn still_held(app: &SolveApp, write: &mut DedicatedWrite) -> bool {
     } else {
         (0..app.docs.count()).find(|&i| {
             let path = session_at(app, i).and_then(|s| s.path.as_deref());
-            path.is_some_and(|p| Some(write_key(p, Some(p))) == write.target.key)
+            // On a server nobody had allowed yet, the reservation knows the file by its text alone.
+            let on_server = |p: &str| solidcraft_engine::io::vfs::remote(p).is_some() && crate::documents::same_path(p, &write.target.label);
+            path.is_some_and(|p| Some(write_key(p, Some(p))) == write.target.key || on_server(p))
         })
     };
     // A file reserved while closed is known by its tab too once it is open.
