@@ -11518,131 +11518,516 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
     }
 }
 
-/// A sector of a ring (radii 10 and 6 mm) about a tilted axis away from the origin, every edge of
-/// it written as the straight LINE between its vertices, as the bracket of #14207 is written: its
-/// top is a stair, step `k` at height `tops[k]` from the angle `stops[k]` to `stops[k + 1]`
-/// (degrees), and its bottom has one edge on each wall all the way round. Returns the file and
-/// the sector's volume.
-fn chorded_sector(stops: &[f64], tops: &[f64]) -> (p21::Exchange, f64) {
-    let (outer, inner) = (10.0, 6.0);
-    // An exact orthonormal frame (thirds) and an origin off it.
-    let (ex, ey, ez) = ([2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0], [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0]);
-    let origin = [40.0, -25.0, 15.0];
-    let turned = |[x, y, z]: V| -> V { std::array::from_fn(|i| ex[i] * x + ey[i] * y + ez[i] * z) };
-    let at = |p: V| -> V { std::array::from_fn(|i| origin[i] + turned(p)[i]) };
-    let across = |t: f64| (det::cos(t.to_radians()), det::sin(t.to_radians()));
-    let n = tops.len();
+/// A fixed sequence of random numbers (xorshift).
+struct Random(u64);
+
+impl Random {
+    fn random_below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+
+    fn random_between(&mut self, low: f64, high: f64) -> f64 {
+        low + (high - low) * self.random_below(1 << 20) as f64 / f64::from(1 << 20)
+    }
+}
+
+/// Solids of cells of a ring, as [`ring_cells`] writes them.
+struct RingCells {
+    file: p21::Exchange,
+    /// Its faces, the patch on the outer cylinder and the patch on the inner one first.
+    faces: Vec<u64>,
+    /// Each EDGE_CURVE written as its arc's chord: the start, the middle and the end of the arc.
+    chords: std::collections::BTreeMap<u64, [V; 3]>,
+    volume: f64,
+}
+
+/// A direction in the frame the ring stands in: tilted, and exact (thirds).
+fn ring_turned([x, y, z]: V) -> V {
+    let axes: [V; 3] = [[2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0], [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0]];
+    std::array::from_fn(|i| axes[0][i] * x + axes[1][i] * y + axes[2][i] * z)
+}
+
+/// The point of that frame at radius `r`, angle `t` (degrees) and height `z`.
+fn ring_point(r: f64, t: f64, z: f64) -> V {
+    let p = ring_turned([r * det::cos(t.to_radians()), r * det::sin(t.to_radians()), z]);
+    [40.0 + p[0], p[1] - 25.0, p[2] + 15.0]
+}
+
+/// A solid of cells of a ring (radii 10 and 6 mm) about a tilted axis away from the origin, its
+/// arcs written as the straight LINEs between their vertices, as the bracket of #14207 is. `rows`
+/// are its layers, the top one first, between two of `heights` each, with a `#` for each cell the
+/// solid has: the sector from `angles[k]` to `angles[k + 1]` degrees, the last one closing the
+/// turn. The cells must hang together, no two of them at a corner alone. Its faces are the patch
+/// on each cylinder, one for each run of level sides, and one for each run of sides through the
+/// axis; every other edge is written from its end. With `random`, one point in four along a run
+/// has a vertex, and one arc in four is written as the CIRCLE it is on.
+fn ring_cells(angles: &[f64], heights: &[f64], rows: &[String], uncertainty: f64, mut random: Option<&mut Random>) -> RingCells {
+    type Uses = Vec<(u64, bool)>;
+    let back = |uses: &Uses| -> Uses { uses.iter().rev().map(|&(e, along)| (e, !along)).collect() };
+    let mut one_in_four = || random.as_mut().is_some_and(|r| r.random_below(4) == 0);
+    let radii = [10.0, 6.0];
+    let (n, m) = (angles.len(), rows.len());
+    let span = |k: usize| if k + 1 < n { angles[k + 1] - angles[k] } else { angles[0] + 360.0 - angles[n - 1] };
+    // Layer `l` lies between the heights `l - 1` and `l`.
+    let has = |k: usize, l: usize| (1..=m).contains(&l) && rows[m - l].as_bytes()[k % n] == b'#';
+    // Along height `j` in sector `k`: 1 where the solid lies below it, -1 above. Along angle `k` in
+    // layer `l`: 1 where it lies clockwise of it, -1 counterclockwise.
+    let level = |k: usize, j: usize| i32::from(has(k, j)) - i32::from(has(k, j + 1));
+    let upright = |k: usize, l: usize| i32::from(has(k + n - 1, l)) - i32::from(has(k, l));
+    let turns = |k: usize, j: usize| level(k + n - 1, j) != level(k, j) || upright(k, j) != upright(k, j + 1);
     let mut w = W::default();
-    let mut vertex = |r: f64, t: f64, z: f64| {
-        let (c, s) = across(t);
-        let p = at([r * c, r * s, z]);
-        (w.vertex(p), p)
-    };
-    // On each wall: the two ends of its bottom, and the two ends of each step.
-    let walls: Vec<_> = [outer, inner]
-        .iter()
-        .map(|&r| {
-            let bottom = [vertex(r, stops[0], 0.0), vertex(r, stops[n], 0.0)];
-            let steps: Vec<_> = (0..n).map(|k| [vertex(r, stops[k], tops[k]), vertex(r, stops[k + 1], tops[k])]).collect();
-            (bottom, steps)
-        })
-        .collect();
-    let ((ob, os), (ib, is)) = (&walls[0], &walls[1]);
-    let mut edges = std::collections::HashMap::new();
-    let mut faces = Vec::new();
-    let mut face = |w: &mut W, corners: &[(u64, V)], surface: u64, same_sense: bool| {
-        let next = corners.iter().cycle().skip(1);
-        let oes: Vec<u64> = corners
-            .iter()
-            .zip(next)
-            .map(|(&a, &b)| match edges.get(&(b.0, a.0)) {
-                Some(&e) => w.oe(e, false),
-                None => {
-                    let e = w.line_edge(a, b, true, 1.0);
-                    edges.insert((a.0, b.0), e);
-                    w.oe(e, true)
+    let mut corners = std::collections::BTreeMap::new();
+    for (wall, r) in radii.into_iter().enumerate() {
+        for (j, &z) in heights.iter().enumerate() {
+            // A whole circle has two vertices all the same.
+            let whole = level(0, j) != 0 && (0..n).all(|k| level(k, j) == level(0, j));
+            for (k, &t) in angles.iter().enumerate() {
+                let bounds = turns(k, j) || level(k, j) != 0 || upright(k, j) != 0;
+                if bounds && (turns(k, j) || whole && (k == 0 || k == n / 2) || one_in_four()) {
+                    corners.insert((wall, k, j), (w.vertex(ring_point(r, t, z)), ring_point(r, t, z)));
                 }
-            })
-            .collect();
-        let bound = w.bound(&oes, true, true);
-        faces.push(w.face(&[bound], surface, same_sense));
-    };
-    // The outline of a wall as seen from outside the ring: along the bottom, back over the steps.
-    let outline = |bottom: &[(u64, V); 2], steps: &[[(u64, V); 2]]| -> Vec<(u64, V)> {
-        bottom.iter().copied().chain(steps.iter().rev().flat_map(|&[a, b]| [b, a])).collect()
-    };
-    let axis = w.axis(origin, ez, ex);
-    let cylinder = [outer, inner].map(|r| w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r))));
-    face(&mut w, &outline(ob, os), cylinder[0], true);
-    let mut bore = outline(ib, is);
-    bore.reverse();
-    face(&mut w, &bore, cylinder[1], false);
-    let level = |w: &mut W, z: f64, up: f64| w.plane(at([0.0, 0.0, z]), turned([0.0, 0.0, up]), ex);
-    let radial = |w: &mut W, t: f64, forward: f64| {
-        let (c, s) = across(t);
-        w.plane(origin, turned([-s * forward, c * forward, 0.0]), ez)
-    };
-    let p = level(&mut w, 0.0, -1.0);
-    face(&mut w, &[ib[0], ib[1], ob[1], ob[0]], p, true);
-    let mut volume = 0.0;
-    for k in 0..n {
-        let p = level(&mut w, tops[k], 1.0);
-        face(&mut w, &[os[k][0], os[k][1], is[k][1], is[k][0]], p, true);
-        volume += (stops[k + 1] - stops[k]).to_radians() / 2.0 * (outer * outer - inner * inner) * tops[k];
-        if k > 0 {
-            let up = tops[k] > tops[k - 1];
-            let p = radial(&mut w, stops[k], if up { -1.0 } else { 1.0 });
-            let riser = [is[k - 1][1], os[k - 1][1], os[k][0], is[k][0]];
-            let riser = if up { riser } else { [riser[2], riser[3], riser[0], riser[1]] };
-            face(&mut w, &riser, p, true);
+            }
         }
     }
-    let p = radial(&mut w, stops[0], -1.0);
-    face(&mut w, &[ib[0], ob[0], os[0][0], is[0][0]], p, true);
-    let p = radial(&mut w, stops[n], 1.0);
-    face(&mut w, &[ob[1], ib[1], is[n - 1][1], os[n - 1][1]], p, true);
+    // The edges of the walls: from each corner counterclockwise, and up, to the next one.
+    let (mut around, mut up) = (std::collections::BTreeMap::new(), std::collections::BTreeMap::new());
+    let mut chords = std::collections::BTreeMap::new();
+    for (&(wall, k, j), &(v, p)) in &corners {
+        let (r, z) = (radii[wall], heights[j]);
+        let from_end = (around.len() + up.len()) % 2 == 1;
+        if level(k, j) != 0 {
+            let steps = (1..=n).find(|s| corners.contains_key(&(wall, (k + s) % n, j))).unwrap();
+            let turn: f64 = (0..steps).map(|s| span((k + s) % n)).sum();
+            let end = (k + steps) % n;
+            let (ends, along) = if from_end { ([corners[&(wall, end, j)], (v, p)], ".F.") } else { ([(v, p), corners[&(wall, end, j)]], ".T.") };
+            let edge = if one_in_four() {
+                let circle = w.circle(ring_point(0.0, 0.0, z), ring_turned([0.0, 0.0, 1.0]), ring_turned([1.0, 0.0, 0.0]), r);
+                w.add(format!("EDGE_CURVE('',#{},#{},#{circle},{along})", ends[0].0, ends[1].0))
+            } else {
+                let edge = w.line_edge(ends[0], ends[1], true, 1.0);
+                let mut arc = [0.0, 0.5, 1.0].map(|f| ring_point(r, angles[k] + f * turn, z));
+                if from_end {
+                    arc.reverse();
+                }
+                chords.insert(edge, arc);
+                edge
+            };
+            around.insert((wall, k, j), ((edge, !from_end), end, turn));
+        }
+        if upright(k, j + 1) != 0 {
+            let end = (j + 1..=m).find(|&j| corners.contains_key(&(wall, k, j))).unwrap();
+            let edge = w.line_edge((v, p), corners[&(wall, k, end)], true, 1.0);
+            up.insert((wall, k, j), ((edge, true), end));
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    for k in 0..n {
+        for j in 0..=m {
+            if turns(k, j) {
+                out.insert((k, j), (w.line_edge(corners[&(1, k, j)], corners[&(0, k, j)], true, 1.0), true));
+            }
+        }
+    }
+    let mut faces = Vec::new();
+    let mut face = |w: &mut W, loops: &[(Uses, bool)], surface: u64, same_sense: bool| {
+        let bounds: Vec<u64> = loops
+            .iter()
+            .map(|(uses, outer)| {
+                let oes: Vec<u64> = uses.iter().map(|&(e, along)| w.oe(e, along)).collect();
+                w.bound(&oes, *outer, true)
+            })
+            .collect();
+        faces.push(w.face(&bounds, surface, same_sense));
+    };
+    let axis = w.axis(ring_point(0.0, 0.0, 0.0), ring_turned([0.0, 0.0, 1.0]), ring_turned([1.0, 0.0, 0.0]));
+    for (wall, r) in radii.into_iter().enumerate() {
+        // The edge from each corner that has the solid to its left, seen from outside the ring.
+        let mut next = std::collections::BTreeMap::new();
+        let mut side = |(from, to): ((usize, usize), (usize, usize)), (edge, along): (u64, bool), turn: f64, forward: bool| {
+            let (from, to, turn) = if forward { (from, to, turn) } else { (to, from, -turn) };
+            next.insert(from, ((edge, along == forward), to, turn));
+        };
+        for (&(_, k, j), &(edge, end, turn)) in around.iter().filter(|((on, ..), _)| *on == wall) {
+            side(((k, j), (end, j)), edge, turn, level(k, j) == -1);
+        }
+        for (&(_, k, j), &(edge, end)) in up.iter().filter(|((on, ..), _)| *on == wall) {
+            side(((k, j), (k, end)), edge, 0.0, upright(k, j + 1) == 1);
+        }
+        let mut loops = Vec::new();
+        while let Some((&start, _)) = next.first_key_value() {
+            // The outline's loop turns by nothing in all and has its inside to its left; a window's has it to its right.
+            let (mut at, mut uses, mut turned, mut area) = (start, Uses::new(), 0.0, 0.0);
+            while let Some((edge, end, turn)) = next.remove(&at) {
+                uses.push(edge);
+                (turned, area) = (turned + turn, area - turn * heights[at.1]);
+                at = end;
+            }
+            assert_eq!(at, start, "{rows:?}: a loop closes");
+            loops.push((if wall == 0 { uses } else { back(&uses) }, turned.abs() < 1.0 && area > 0.0));
+        }
+        let cylinder = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)));
+        face(&mut w, &loops, cylinder, wall == 0);
+    }
+    let round = |wall: usize, k0: usize, k1: usize, j: usize| {
+        let (mut uses, mut k) = (Uses::new(), k0);
+        loop {
+            let (edge, end, _) = around[&(wall, k, j)];
+            uses.push(edge);
+            k = end;
+            if k == k1 {
+                return uses;
+            }
+        }
+    };
+    let rise = |wall: usize, k: usize, j0: usize, j1: usize| {
+        let (mut uses, mut j) = (Uses::new(), j0);
+        while j < j1 {
+            let (edge, end) = up[&(wall, k, j)];
+            uses.push(edge);
+            j = end;
+        }
+        uses
+    };
+    let ways = |uses: Uses, turned: bool| if turned { back(&uses) } else { uses };
+    for (j, &z) in heights.iter().enumerate() {
+        let below = |k: usize| level(k, j) == -1;
+        let plane = |w: &mut W, k: usize| {
+            w.plane(ring_point(0.0, 0.0, z), ring_turned([0.0, 0.0, if below(k) { -1.0 } else { 1.0 }]), ring_turned([1.0, 0.0, 0.0]))
+        };
+        if level(0, j) != 0 && (0..n).all(|k| level(k, j) == level(0, j)) {
+            let surface = plane(&mut w, 0);
+            let rims = [ways(round(0, 0, 0, j), below(0)), ways(back(&round(1, 0, 0, j)), below(0))];
+            face(&mut w, &rims.map(|uses| (uses, false)), surface, true);
+            continue;
+        }
+        for k0 in (0..n).filter(|&k| level(k, j) != 0 && level(k + n - 1, j) != level(k, j)) {
+            let k1 = (1..=n).map(|s| (k0 + s) % n).find(|&k| level(k, j) != level(k0, j)).unwrap();
+            let mut uses = round(0, k0, k1, j);
+            uses.push((out[&(k1, j)].0, false));
+            uses.extend(back(&round(1, k0, k1, j)));
+            uses.push(out[&(k0, j)]);
+            let surface = plane(&mut w, k0);
+            face(&mut w, &[(ways(uses, below(k0)), true)], surface, true);
+        }
+    }
+    for (k, &t) in angles.iter().enumerate() {
+        for j0 in (0..m).filter(|&j| upright(k, j + 1) != 0 && upright(k, j) != upright(k, j + 1)) {
+            let j1 = (j0 + 1..=m).find(|&j| upright(k, j + 1) != upright(k, j0 + 1)).unwrap();
+            let mut uses = vec![out[&(k, j0)]];
+            uses.extend(rise(0, k, j0, j1));
+            uses.push((out[&(k, j1)].0, false));
+            uses.extend(back(&rise(1, k, j0, j1)));
+            let clockwise = upright(k, j0 + 1) == 1;
+            let (c, s) = (det::cos(t.to_radians()), det::sin(t.to_radians()));
+            let normal = if clockwise { [-s, c, 0.0] } else { [s, -c, 0.0] };
+            let surface = w.plane(ring_point(0.0, 0.0, 0.0), ring_turned(normal), ring_turned([0.0, 0.0, 1.0]));
+            face(&mut w, &[(ways(uses, clockwise), true)], surface, true);
+        }
+    }
+    let cells = (0..n).flat_map(|k| (1..=m).map(move |l| (k, l))).filter(|&(k, l)| has(k, l));
+    let volume = cells.map(|(k, l)| span(k).to_radians() / 2.0 * (radii[0] * radii[0] - radii[1] * radii[1]) * (heights[l] - heights[l - 1])).sum();
     let shell = closed_shell(&mut w, &faces);
-    let solid = w.add(format!("MANIFOLD_SOLID_BREP('sector',#{shell})"));
-    (w.file_with_uncertainty(&[solid], TOL_Q), volume)
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ring cells',#{shell})"));
+    RingCells { file: w.file_with_uncertainty(&[solid], uncertainty), faces, chords, volume }
+}
+
+/// `rows` of [`ring_cells`].
+fn ring_rows(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|r| r.to_string()).collect()
+}
+
+/// The one solid of `file` read closed, with `arcs` straight edges read as arcs and the volume
+/// `volume`; `what` names it.
+fn reads_closed_with_arcs(what: &str, file: &p21::Exchange, arcs: usize, volume: f64) -> Solid {
+    let read = read_solids_with(file, &FoldedTrims);
+    assert!(read.failures.is_empty(), "{what}: {:?}", read.failures);
+    let s = read.solids.into_iter().next().unwrap();
+    assert!(!s.sheet, "{what}: {:?}", s.notes);
+    let note = format!("{arcs} straight edges across a cylinder read as the arcs they are the chords of");
+    assert!(s.notes.iter().any(|n| n == &note), "{what}: not {arcs} arcs: {:?}", s.notes);
+    solidcore_ops::record_check::validate(&s.brep).unwrap();
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    assert!(body.is_manifold_solid().unwrap(), "{what}");
+    let read = body.mass_properties(1e-8).unwrap().volume;
+    assert!((read - volume).abs() <= 1e-5 * volume, "{what}: {read} vs {volume}");
+    s
 }
 
 /// #14207: a bracket's arcs are written as the straight lines between their vertices, up to a
 /// whole radius off the cylinders they bound. Those cylinders' faces were left out ("an edge lies
 /// 0.4686 mm off the face's surface") and the parts came in open. Each such edge is the arc where
-/// its cylinder meets the plane across it, on the side the cylinder's face says. The sectors turn
+/// its cylinder meets the plane across it, on the side the cylinder's face says. The solids turn
 /// by a quarter, by a half (both arcs are as long), by three quarters (the arc is the longer
-/// one), and up and down stairs, where the wall lies to both sides of a step's edge. Each reads
-/// as a closed solid whose volume is the sector's, theta / 2 (R^2 - r^2) h summed over its steps:
-/// the other arc of any one edge would leave it open or far off.
+/// one), up and down stairs, round windows of 90, 180 and 270 degrees, where the wall lies to both
+/// sides of an edge, and all the way round over a step whose lower rim is 100 degrees and its
+/// upper one the other 260, where the seam a whole turn gets cuts one arc of each rim in two. Each
+/// reads as a closed solid whose volume is its cells', theta / 2 (R^2 - r^2) h each: the other arc
+/// of any one edge would leave it open or far off.
 #[test]
 fn an_arc_written_as_its_chord_is_read_as_the_arc_its_faces_meet_in() {
-    for (stops, tops, arcs) in [
-        (&[0.0, 90.0][..], &[12.0][..], 4),
-        (&[20.0, 200.0], &[12.0], 4),
-        (&[-35.0, 235.0], &[12.0], 4),
-        (&[0.0, 90.0, 180.0], &[5.0, 12.0], 6),
-        (&[10.0, 80.0, 190.0, 280.0], &[12.0, 4.0, 9.0], 8),
+    for (angles, heights, rows, arcs, cut) in [
+        (&[0.0, 90.0][..], &[0.0, 12.0][..], &["#."][..], 4, 0),
+        (&[20.0, 200.0], &[0.0, 12.0], &["#."], 4, 0),
+        (&[-35.0, 235.0], &[0.0, 12.0], &["#."], 4, 0),
+        (&[0.0, 90.0, 180.0], &[0.0, 5.0, 12.0], &[".#.", "##."], 6, 0),
+        (&[10.0, 80.0, 190.0, 280.0], &[0.0, 4.0, 9.0, 12.0], &["#...", "#.#.", "###."], 8, 0),
+        (&[0.0, 20.0, 110.0, 130.0, 310.0, 340.0], &[0.0, 4.0, 8.0, 12.0], &["#####.", "#.#.#.", "#####."], 12, 0),
+        (&[0.0, 35.0, 305.0, 340.0], &[0.0, 4.0, 8.0, 12.0], &["###.", "#.#.", "###."], 8, 0),
+        (&[0.0, 100.0], &[0.0, 1.0, 12.0], &["##", "#."], 8, 4),
     ] {
-        let (file, volume) = chorded_sector(stops, tops);
-        let read = read_solids_with(&file, &FoldedTrims);
-        assert!(read.failures.is_empty(), "{stops:?}: {:?}", read.failures);
-        let s = &read.solids[0];
-        assert!(!s.sheet, "{stops:?}: {:?}", s.notes);
-        let note = format!("{arcs} straight edges across a cylinder read as the arcs they are the chords of");
-        assert!(s.notes.iter().any(|n| n == &note), "{stops:?}: {:?}", s.notes);
+        let ring = ring_cells(angles, heights, &ring_rows(rows), TOL_Q, None);
+        let what = format!("{rows:?} at {angles:?}");
+        assert_eq!(ring.chords.len(), arcs, "{what}");
+        let s = reads_closed_with_arcs(&what, &ring.file, arcs, ring.volume);
         let round = s.brep.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. })).count();
-        assert_eq!(round, arcs, "{stops:?}");
-        solidcore_ops::record_check::validate(&s.brep).unwrap();
-        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
-        assert!(body.is_manifold_solid().unwrap(), "{stops:?}");
-        let read = body.mass_properties(1e-8).unwrap().volume;
-        assert!((read - volume).abs() <= 1e-5 * volume, "{stops:?}: {read} vs {volume}");
+        assert_eq!((round, s.brep.faces.len()), (arcs + cut, ring.faces.len()), "{what}");
     }
 }
 
+/// Which of a circle's two arcs a chord stands for follows from the wall's outline, whatever that
+/// is: on 400 random ones (3 to 7 sectors in 1 to 4 layers, with windows, steps, whole turns,
+/// vertices along straight runs and arcs written as circles), the arc of every chord runs through
+/// its middle, and from its edge's start. Neither the shorter arc nor the wall's lowest and
+/// highest vertices would do: they gave 9 % of such outlines a wrong one. Every twentieth is read
+/// whole, closed and with its cells' volume.
+#[test]
+fn a_chord_is_the_arc_beside_the_face_on_any_outline() {
+    let random = &mut Random(14207);
+    let (mut wrong, mut count) = (Vec::new(), 0);
+    for round in 0..400 {
+        let (n, m) = (3 + random.random_below(5), 1 + random.random_below(4));
+        // A walk from cell to cell, and the corners two cells alone meet at filled in.
+        let mut filled = vec![vec![false; n]; m];
+        let (mut l, mut k) = (random.random_below(m), random.random_below(n));
+        for _ in 0..=random.random_below(2 * n * m) {
+            filled[l][k] = true;
+            (l, k) = match random.random_below(4) {
+                0 => (l, (k + 1) % n),
+                1 => (l, (k + n - 1) % n),
+                2 => ((l + 1).min(m - 1), k),
+                _ => (l.saturating_sub(1), k),
+            };
+        }
+        while let Some((l, k)) = (1..m).flat_map(|l| (0..n).map(move |k| (l, k))).find(|&(l, k)| {
+            let [a, b, c, d] = [filled[l - 1][k], filled[l - 1][(k + 1) % n], filled[l][k], filled[l][(k + 1) % n]];
+            a == d && b == c && a != b
+        }) {
+            (filled[l][k], filled[l][(k + 1) % n]) = (true, true);
+        }
+        let rows: Vec<String> = filled.iter().map(|row| row.iter().map(|c| if *c { '#' } else { '.' }).collect()).collect();
+        // Sectors of 40 degrees or more: every chord is past what a tolerance covers.
+        let first = random.random_between(0.0, 360.0);
+        let mut angles: Vec<f64> = (0..n).map(|_| random.random_between(0.0, 360.0 - 40.0 * n as f64)).collect();
+        angles.sort_by(f64::total_cmp);
+        let angles: Vec<f64> = angles.iter().enumerate().map(|(k, a)| first + 40.0 * k as f64 + a).collect();
+        let mut heights = vec![random.random_between(-5.0, 5.0)];
+        for l in 0..m {
+            heights.push(heights[l] + random.random_between(0.5, 4.0));
+        }
+        let ring = ring_cells(&angles, &heights, &rows, TOL_Q, Some(&mut *random));
+        let what = format!("{rows:?} at {angles:?}, {heights:?}");
+        with_builder(&ring.file, |b| {
+            let arcs = b.chord_arcs(&ring.faces);
+            for (edge, points) in &ring.chords {
+                let fits = arcs.get(edge).is_some_and(|arc| {
+                    let Mapped { curve, interval: [low, high], with_step, .. } = arc.mapped();
+                    let eval = CurveEval::new(&curve).unwrap();
+                    let (from, to) = if with_step { (low, high) } else { (high, low) };
+                    let at = |f: f64| eval.point(from + f * (to - from)).unwrap();
+                    points.iter().zip([0.0, 0.5, 1.0]).all(|(p, f)| at(f).dist(v3(*p)) < 1e-9)
+                });
+                count += 1;
+                if !fits {
+                    wrong.push(format!("#{edge} of {what}: {:?}", arcs.get(edge)));
+                }
+            }
+        });
+        if wrong.is_empty() && round % 20 == 0 && !ring.chords.is_empty() {
+            reads_closed_with_arcs(&what, &ring.file, ring.chords.len(), ring.volume);
+        }
+    }
+    assert!(wrong.is_empty() && count > 2000, "{} of {count} chords are not their arcs, the first {:?}", wrong.len(), wrong.first());
+}
+
+/// The bracket of #14207 states an accuracy of 8 mm, more than some of its walls are high or wide.
+/// How near a chord's ends lie to the arc is measured instead: the arcs of a half turn half a
+/// millimetre high, and of a step 5 degrees (0.87 mm) wide beside a longer one, are read at that
+/// accuracy as at any other.
+///
+/// That step's ends are one point to a read at 1 mm, the most it takes of the 8, and its rim's trim
+/// missed one of them: the wall was refused ("an edge lies 0.8724 mm off the face's surface"), as
+/// it was where the file writes the arcs as circles. The part is read again at an accuracy that
+/// tells them apart, and says so.
+#[test]
+fn a_chord_is_read_as_its_arc_however_loose_the_stated_accuracy() {
+    for uncertainty in [TOL_Q, 8.0] {
+        for (angles, heights, rows, arcs) in
+            [(&[20.0, 200.0][..], &[0.0, 0.5][..], &["#."][..], 4), (&[0.0, 90.0, 95.0], &[0.0, 6.0, 12.0], &["#..", "##."], 6)]
+        {
+            let ring = ring_cells(angles, heights, &ring_rows(rows), uncertainty, None);
+            reads_closed_with_arcs(&format!("{rows:?} at {angles:?} to {uncertainty} mm"), &ring.file, arcs, ring.volume);
+        }
+    }
+    // A `Random` of 0 stays 0: every arc is written as the circle it is on.
+    let ring = ring_cells(&[0.0, 90.0, 95.0], &[0.0, 6.0, 12.0], &ring_rows(&["#..", "##."]), 8.0, Some(&mut Random(0)));
+    let read = read_solids_with(&ring.file, &FoldedTrims);
+    assert!(ring.chords.is_empty() && read.failures.is_empty(), "{:?}", read.failures);
+    let s = &read.solids[0];
+    let finer = "a face with edges as short as 8.724e-1 mm has an edge off its surface: read at 2.181e-1 mm";
+    assert!(!s.sheet && s.notes.iter().any(|n| n.contains(finer)), "{:?}", s.notes);
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let volume = body.mass_properties(1e-8).unwrap().volume;
+    assert!((volume - ring.volume).abs() <= 1e-5 * ring.volume, "{volume} vs {}", ring.volume);
+}
+
+/// A quarter (x >= 0, y >= 0) of a rod of radius 1.6 mm, as thick as those of #14207, from z = 0 up
+/// to the plane z = `h` + `a` x + `b` y, in a file that states an accuracy of 8 mm. Every edge is
+/// written as the LINE between its vertices, but the one where the wall meets the upper plane as
+/// `rim` writes it, from (1.6, 0) to (0, 1.6). Returns the file and the rod's volume.
+fn cut_rod([h, a, b]: V, rim: impl FnOnce(&mut W) -> Option<u64>) -> (p21::Exchange, f64) {
+    let r = 1.6;
+    let mut w = W::default();
+    let points = [[0.0; 3], [r, 0.0, 0.0], [0.0, r, 0.0], [0.0, 0.0, h], [r, 0.0, h + a * r], [0.0, r, h + b * r]];
+    let v = points.map(|p| (w.vertex(p), p));
+    let mut edges = std::collections::HashMap::new();
+    if let Some(curve) = rim(&mut w) {
+        edges.insert((4, 5), w.add(format!("EDGE_CURVE('',#{},#{},#{curve},.T.)", v[4].0, v[5].0)));
+    }
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r)));
+    let up = 1.0 / (1.0 + a * a + b * b).sqrt();
+    let surfaces = [
+        wall,
+        w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]),
+        w.plane(points[3], [-a * up, -b * up, up], [0.0, 1.0, 0.0]),
+        w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+        w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+    ];
+    let loops: [&[usize]; 5] = [&[1, 2, 5, 4], &[0, 2, 1], &[3, 4, 5], &[0, 1, 4, 3], &[0, 3, 5, 2]];
+    let faces: Vec<u64> = loops
+        .into_iter()
+        .zip(surfaces)
+        .map(|(corners, surface)| {
+            let next = corners.iter().cycle().skip(1);
+            let uses: Vec<(u64, bool)> = corners
+                .iter()
+                .zip(next)
+                .map(|(&p, &q)| match edges.get(&(q, p)) {
+                    Some(&e) => (e, false),
+                    None => (*edges.entry((p, q)).or_insert_with(|| w.line_edge(v[p], v[q], true, 1.0)), true),
+                })
+                .collect();
+            let oes: Vec<u64> = uses.into_iter().map(|(e, along)| w.oe(e, along)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, true)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cut rod',#{shell})"));
+    (w.file_with_uncertainty(&[solid], 8.0), h * PI * r * r / 4.0 + (a + b) * r * r * r / 3.0)
+}
+
+/// Where a slanted plane cuts a cylinder they meet in an ellipse, and its chord stays the line the
+/// file writes, so the wall is refused as before, whatever accuracy the file states: on a rod cut
+/// by a plane leaning 10 degrees about the chord, which is within 0.47 mm of the whole circle
+/// through its ends, and by one that leans along it, whose ends are half a millimetre apart in
+/// height. Both are within the 1 mm the reader takes of the 8 mm stated here. Without the wall the
+/// rod reads open, with no chord read as an arc: how far up the ellipse runs is not known, so the
+/// wall's outline does not settle the square end's either. Cut square, the same rod reads closed
+/// with both.
+#[test]
+fn a_chord_of_a_slanted_cut_stays_a_line_at_any_stated_accuracy() {
+    let tilt = det::tan(10.0f64.to_radians()) * std::f64::consts::FRAC_1_SQRT_2;
+    for (what, cut) in [("about the chord", [5.0 + 1.6 * tilt, -tilt, -tilt]), ("along it", [5.25, -0.25 / 1.6, 0.25 / 1.6])] {
+        let (file, _) = cut_rod(cut, |_| None);
+        let read = read_solids_with(&file, &FoldedTrims);
+        let [refused] = read.failures.as_slice() else { panic!("{what}: {:?} read", read.solids.iter().map(|s| &s.notes).collect::<Vec<_>>()) };
+        assert!(refused.message.contains("off the face's surface"), "{what}: {}", refused.message);
+        let context = units::Context { uncertainty: Some(8.0), ..units::Context::default() };
+        let s = read_solid_without(&file, refused.item, context, &FoldedTrims, &named_face(&refused.message).into_iter().collect()).unwrap();
+        assert!(s.sheet && s.brep.faces.len() == 4 && !s.notes.iter().any(|n| n.contains("chords")), "{what}: {:?}", s.notes);
+    }
+    let (file, volume) = cut_rod([5.0, 0.0, 0.0], |_| None);
+    reads_closed_with_arcs("square", &file, 2, volume);
+}
+
+/// A curve of another kind in the wall's outline hides the heights it runs through, and no others:
+/// under a slanted cut written as the ELLIPSE it is, or as the rational spline that is the same
+/// curve, the rod's lower chord is read as its arc and the rod closed. Beside a cut that dips
+/// below both chords of a wall and rises above them, neither chord says which way round it goes
+/// (the wall lies below them, though no vertex of it does), so they stay lines.
+#[test]
+fn a_chord_beside_a_curve_of_another_kind_is_an_arc_only_where_that_settles_it() {
+    let ellipse = |w: &mut W, r: f64, [h, a, b]: V| {
+        let slope = (a * a + b * b).sqrt();
+        let long = (1.0 + slope * slope).sqrt();
+        let place = w.axis([0.0, 0.0, h], [-a / long, -b / long, 1.0 / long], [a / slope / long, b / slope / long, slope / long]);
+        w.add(format!("ELLIPSE('',#{place},{},{})", real(r * long), real(r)))
+    };
+    let cut = [5.0, 0.5, -1.25];
+    let (file, volume) = cut_rod(cut, |w| Some(ellipse(w, 1.6, cut)));
+    reads_closed_with_arcs("under an ellipse", &file, 1, volume);
+    let (file, volume) = cut_rod(cut, |w| {
+        let [h, a, b] = cut;
+        let poles = [[1.6, 0.0], [1.6, 1.6], [0.0, 1.6]].map(|[x, y]| w.pt([x, y, h + a * x + b * y]));
+        Some(w.add(format!(
+            "(BOUNDED_CURVE()B_SPLINE_CURVE(2,({}),.UNSPECIFIED.,.F.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,3),(0.,1.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_CURVE((1.,{},1.))REPRESENTATION_ITEM(''))",
+            list(&poles),
+            real(std::f64::consts::FRAC_1_SQRT_2)
+        )))
+    });
+    reads_closed_with_arcs("under a spline", &file, 1, volume);
+
+    // Highest at 260 degrees: from 0 degrees at height 0 to 200 degrees at height 5.4, and 6.6 mm below 0 on the way.
+    let highest = 260.0f64.to_radians();
+    let dip = [-8.0 * det::cos(highest), 0.8 * det::cos(highest), 0.8 * det::sin(highest)];
+    let mut w = W::default();
+    let across = |t: f64| [10.0 * det::cos(t.to_radians()), 10.0 * det::sin(t.to_radians())];
+    let top = dip[0] + dip[1] * across(200.0)[0] + dip[2] * across(200.0)[1];
+    let v = [(0.0, 0.0), (100.0, 0.0), (100.0, top), (200.0, top)].map(|(t, z)| {
+        let [x, y] = across(t);
+        (w.vertex([x, y, z]), [x, y, z])
+    });
+    let (low, riser, high) = (w.line_edge(v[0], v[1], true, 1.0), w.line_edge(v[1], v[2], true, 1.0), w.line_edge(v[2], v[3], true, 1.0));
+    let rim = ellipse(&mut w, 10.0, dip);
+    let rim = w.add(format!("EDGE_CURVE('',#{},#{},#{rim},.T.)", v[0].0, v[3].0));
+    let axis = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let wall = w.add(format!("CYLINDRICAL_SURFACE('',#{axis},10.)"));
+    let planes = [0.0, top].map(|z| w.plane([0.0, 0.0, z], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]));
+    let faces = [(&[(rim, true), (high, false), (riser, false), (low, false)][..], wall), (&[(low, true)], planes[0]), (&[(high, true)], planes[1])]
+        .map(|(uses, surface)| {
+            let oes: Vec<u64> = uses.iter().map(|&(e, along)| w.oe(e, along)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, true)
+        });
+    let arcs = with_builder(&w.file(&faces), |b| b.chord_arcs(&faces));
+    assert!(arcs.is_empty(), "{arcs:?}");
+}
+
+/// A shell may name a face any number of times, a few bytes each, and is refused only when its
+/// faces are read. Before that, each is looked through for chords once, and none once the read is
+/// cancelled.
+#[test]
+fn a_face_is_looked_through_for_chords_once_however_often_its_shell_names_it() {
+    use solidcore_ops::cancel::{CancelToken, within};
+
+    let ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let looked = |faces: &[u64]| with_builder(&ring.file, |b| (b.chord_arcs(faces).len(), b.chord_faces));
+    let named: Vec<u64> = ring.faces.iter().copied().cycle().take(1000 * ring.faces.len()).collect();
+    let (arcs, faces) = looked(&ring.faces);
+    assert_eq!(arcs, 4);
+    assert_eq!(looked(&named), (arcs, faces), "{} faces named", named.len());
+    // Its third poll finds the token cancelled.
+    assert_eq!(within(&CancelToken::after_polls(3), || looked(&named)), (0, 2));
+}
+
 /// A face that names one loop in bound after bound is a few bytes a bound, but each names every edge
-/// of the loop again. Past [`MAX_LOOP`] uses its edges are not collected, on the way to the arcs
-/// written as chords or anywhere else; at the limit they are, and the file is refused as before.
+/// of the loop again. Its uses are not collected past [`MAX_LOOP`] on the way to the arcs written
+/// as chords, and its loop is collected once wherever else its edges are asked for: at the limit
+/// they are, and the file is refused as before.
 #[test]
 fn a_loop_named_by_many_bounds_is_not_collected_past_the_limit() {
     let per_loop = MAX_LOOP / 4;
@@ -11659,10 +12044,31 @@ fn a_loop_named_by_many_bounds_is_not_collected_past_the_limit() {
     };
     let at = face(4);
     let uses = face_edge_uses(&at, at.get(4).unwrap()).unwrap();
-    assert!(uses.len() == 4 && uses.iter().all(|l| l.len() == per_loop && l.iter().all(|u| *u == (9, false))));
+    assert!(uses.len() == 4 * per_loop && uses.iter().all(|u| *u == (9, false)));
     let past = face(5);
     assert!(face_edge_uses(&past, past.get(4).unwrap()).is_none(), "{} uses", 5 * per_loop);
-    assert!(face_edge_loops(&past, past.get(4).unwrap()).is_empty());
+    assert_eq!(face_edge_loops(&past, past.get(4).unwrap()), [vec![9; per_loop]]);
+}
+
+/// A face of more edges than the reader takes is left out, and the face beside it is still read:
+/// where the edge between them is written with no curve, that is where their two surfaces meet, and
+/// the oversized face still has one.
+#[test]
+fn a_face_of_too_many_edges_still_gives_its_neighbour_the_curve_between_them() {
+    let mut ex = quarter_rod(&["wall line"], false);
+    let item = *ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").unwrap().0;
+    let read = |ex: &p21::Exchange| -> Vec<bool> {
+        let faces = read_faces_with(ex, item, units::Context::default(), &FoldedTrims).unwrap();
+        faces.into_iter().map(|f| f.record.is_ok()).collect()
+    };
+    assert_eq!(read(&ex), [true; 5]);
+    // The plane y = 0 names its loop of four edges often enough to pass the limit.
+    let (shell, _) = item_shells(&ex, item).unwrap();
+    let flat_y = shell_faces(&ex, shell[0]).unwrap().0[3];
+    let Param::List(bounds) = &mut ex.entities.get_mut(&flat_y).unwrap().records[0].params[1] else { panic!("bounds") };
+    let bound = bounds[0].clone();
+    bounds.resize(MAX_LOOP / 4 + 1, bound);
+    assert_eq!(read(&ex), [true, true, true, false, true]);
 }
 
 /// A chord within what an edge's tolerance covers stays the line the file writes, so a file whose
@@ -11670,7 +12076,8 @@ fn a_loop_named_by_many_bounds_is_not_collected_past_the_limit() {
 /// 10 (1 - cos 4 degrees) = 0.0244 mm off it.
 #[test]
 fn a_chord_an_edge_tolerance_covers_stays_a_line() {
-    let read = read_solids_with(&chorded_sector(&[0.0, 8.0], &[12.0]).0, &FoldedTrims);
+    let ring = ring_cells(&[0.0, 8.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let read = read_solids_with(&ring.file, &FoldedTrims);
     assert!(read.failures.is_empty(), "{:?}", read.failures);
     let s = &read.solids[0];
     assert!(!s.sheet, "{:?}", s.notes);
