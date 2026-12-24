@@ -594,7 +594,8 @@ tab draws the same curve when a click leaves the sketch plane. Pipe, Sweep and L
 kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
-asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
+asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. In that
+sketch **Line**, on the Sketch tab, in a menu or on its key, starts 3D Line again. The sketch
 rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
 on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
 side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you

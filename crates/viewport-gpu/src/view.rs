@@ -16,6 +16,7 @@ use cad_values::Vec3;
 pub use solidcraft_viewport::MAX_SECTION_PLANES;
 
 use crate::environment::Environment;
+pub use crate::environment::expect_classic;
 use crate::pbr;
 
 mod ao;
@@ -1774,8 +1775,8 @@ pub struct Frame {
     pub hatch: [[f32; 3]; solidcraft_viewport::hatch::HATCH_COLOURS],
     /// The world's up direction and 1 to shade in linear light with a sky fill that follows it
     /// (#7974); 0 shades as before. Plus 2: opaque faces get their material finish (a palette
-    /// entry's PBR material, else a satin one) in a studio around that up direction. Zero (the
-    /// product preview, captures): lit as before.
+    /// entry's PBR material, else a satin one) in a studio around that up direction; plus 8: in the
+    /// classic look. Zero (the product preview, captures): lit as before.
     pub sky: [f32; 4],
     /// Bodies being dragged (a component's Move triad), drawn moved; `None`: none.
     pub moving: Option<MovingLayer>,
@@ -5871,7 +5872,9 @@ impl Renderer {
                 None,
             ));
         }
-        res.uniform_bgl.environment.upload(queue);
+        if let Some(light) = crate::environment::Light::of(cb.sky[3]) {
+            res.uniform_bgl.environment.upload(queue, light);
+        }
         res.motions.set(queue, &cb.motions);
         let tess = res.tess.as_ref().map(|t| (t, &mut *encoder));
         uploads.push(res.pic.model.take_sharing(

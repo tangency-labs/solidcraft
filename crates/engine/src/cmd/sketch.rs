@@ -461,7 +461,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DRAG_CONTRACT)
         .output(output_schema_for::<DragResult>)
         .params(concat!(
-        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
+        "entity: point or curve, from: [x,y] where it was grabbed, to: [x,y], live?: bool: points and the material point grabbed on a line move toward `to` within the design constraints. When exact placement is impossible, bounded feasible steps minimize cursor distance. Splines slide by to - from; a circle or arc grabbed on its edge takes the radius to `to`, or, when the constraints hold its radius, moves by to - from as a drag of its centre does. `with?`: [point or curve ids] moves the rest of a selection with the entity as one translation (circles keep their radii). Long moves retain the solution branch; arcs cannot sweep through their starts. Returns `reached`: progress projected onto the requested move (0..1), `at`: the grabbed position for the next frame, and `retry`: budget-limited progress can continue in another frame. `live: true` shares a work budget across held-solve decomposition and cursor correction; ordinary recovery and the final model evaluation retain their existing limits, not a wall-clock deadline. Later features stay stale until `sketch.drag_end`; `dof` stays from before the drag",
         sketch_target_doc!(),
     )),
     CommandSpec::new("sketch.drag_end", "End Sketch Drag", crate::checked!("sketch.drag_end", drag_end))
@@ -573,9 +573,9 @@ pub(super) fn report_json(rep: &SolveReport) -> Value {
 pub(super) enum Left {
     /// The sketch, solved from where it is.
     Unsolved,
-    /// The sketch, solved keeping the orientation of these positions (the last solved ones,
-    /// before a drag left a step placed but unsolved).
-    MovedFrom(Vec<Vec2>),
+    /// The sketch, solved keeping the orientation of this geometry (the last solved one, before
+    /// a drag left a step placed but unsolved), which is put back if that solve fails.
+    MovedFrom(drag::Geometry),
     /// The sketch, solved with the dimensions' values (from the parameters) applied.
     Solved,
 }
@@ -733,19 +733,39 @@ impl EditSteps {
             Left::Solved if !offsets => None,
             // A drag left a step placed but unsolved: solve it keeping the orientation of the last
             // solved positions. A drag changes no values, so there is nothing to continue.
-            Left::MovedFrom(reference) => {
+            Left::MovedFrom(last) => {
                 doc.apply_dimension_values(&doc.param_values_with(live_driven.as_ref()).0, sk)?;
                 sk.refresh_offsets()?;
-                let unsolved = sk.clone();
-                let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
-                let mut rep = counted_solve(sk, &Hold::default(), Some(&reference), first_analysis, None);
-                if offsets {
-                    sk.refresh_offsets()?;
-                    rep = counted_solve(sk, &Hold::default(), Some(&reference), analysis, None);
-                }
-                // The 3D curves' report too, so every reply counts their freedoms alike.
-                if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
-                    rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                let solve = |sk: &mut Sketch| -> Result<SolveReport> {
+                    let first_analysis = if offsets { Analysis::StatusOnly } else { analysis };
+                    let mut rep = counted_solve(sk, &Hold::default(), Some(&last.pos), first_analysis, None);
+                    if offsets {
+                        sk.refresh_offsets()?;
+                        rep = counted_solve(sk, &Hold::default(), Some(&last.pos), analysis, None);
+                    }
+                    // The 3D curves' report too, so every reply counts their freedoms alike.
+                    if sk.wires.iter().any(|w| w.link.is_none() && !w.fit.is_empty()) {
+                        rep.wires = Some(sk.solve_wires_with(None, analysis != Analysis::StatusOnly));
+                    }
+                    Ok(rep)
+                };
+                // Whether `settle` keeps what the solve made of `before`.
+                let keeps =
+                    |rep: &SolveReport, before: &Sketch, sk: &Sketch| rep.keeps_orientation() && !flung(before, sk) && shrunk(before, sk).is_none();
+                let mut unsolved = sk.clone();
+                let mut rep = solve(sk)?;
+                // `settle` would store the placed step as it is. The last solved state, solved, goes
+                // back instead; a sketch that already failed before the drag doesn't solve from it
+                // either, and keeps the step.
+                if !keeps(&rep, &unsolved, sk) {
+                    let mut back = unsolved.clone();
+                    last.restore(&mut back);
+                    back.refresh_offsets()?;
+                    let before = back.clone();
+                    let again = solve(&mut back)?;
+                    if keeps(&again, &before, &back) {
+                        (*sk, unsolved, rep) = (back, before, again);
+                    }
                 }
                 Some(settle(strictness, rep, sk, unsolved, &pre)?)
             }
@@ -7382,11 +7402,20 @@ fn move_points(s: &mut Session, p: &Value) -> Result<Value> {
                 ));
             }
         }
-        let mut left = Left::Unsolved;
+        // While a move's step is left unsolved, the last solved state is the one before the first
+        // such move: a later move starts from the unsolved sketch.
+        let mut solved_before = None;
         for (q, to) in &picked {
-            left = drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1.solve_again();
+            match drag_entity(sk, Ent::Point(*q), &[], *to, *to, false, last).1 {
+                Left::MovedFrom(geometry) => {
+                    solved_before.get_or_insert(geometry);
+                }
+                Left::Solved => solved_before = None,
+                // The point didn't move.
+                Left::Unsolved => {}
+            }
         }
-        Ok((picked, left))
+        Ok((picked, solved_before.map_or(Left::Unsolved, Left::MovedFrom)))
     })?;
     let solved = sketch_store::read(&s.doc, id).ok();
     let moved: Vec<MovedPoint> = picked
