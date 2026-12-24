@@ -7619,26 +7619,36 @@ mod tests {
     /// its point. The 20 × 20 square cut along its diagonal into two triangles sewn together, with
     /// a wall 5 high standing on the side x = 0: each triangle's span is the whole square, so
     /// untrimming the first with its outer boundary restored covers the second, which is still
-    /// untrimmed: 2 · 400 and the wall's 100, picked in either order.
+    /// untrimmed: 2 · 400 and the wall's 100, picked in either order. The same with a hole of radius 1
+    /// in each triangle (500 − 2π before): a hole left in either would keep it π short.
     #[test]
     fn untrim_in_place_follows_each_pick_to_its_own_face() {
-        for flip in [false, true] {
+        for (flip, holed) in [(false, false), (true, false), (false, true), (true, true)] {
             let mut s = Session::default();
             untrim_triangle(&mut s, "A", "XY", 0.0, json!([[0, 0], [20, 0], [20, 20]]));
             untrim_triangle(&mut s, "B", "XY", 0.0, json!([[0, 0], [20, 20], [0, 20]]));
+            if holed {
+                for (name, center, keep) in [("A", [17, 4], [15, 5, 0]), ("B", [4, 17], [5, 15, 0])] {
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("H{name}")}));
+                    run(&mut s, "sketch.circle.center", json!({"center": center, "diameter": 2}));
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.trim", json!({"body": name, "curves": {"sketch": format!("H{name}")}, "keep": keep}));
+                }
+            }
             untrim_wall(&mut s, "W", json!([[0, 0], [0, 20]]), 5.0);
             run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "W"], "allow_open": true}));
             let st = s.world_state().unwrap();
             assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 3));
-            assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+            let before = if holed { 500.0 - 2.0 * std::f64::consts::PI } else { 500.0 };
+            assert!((area(&s, "A") - before).abs() < before * 1e-3, "{}", area(&s, "A")); // (measured on meshes)
             let mut faces = vec![json!({"body": "A", "point": [15, 5, 0]}), json!({"body": "A", "point": [5, 15, 0]})];
             if flip {
                 faces.reverse();
             }
             let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": true}));
-            assert!(reply["warning"].is_null(), "flip {flip}: {reply}");
-            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}");
-            assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+            assert!(reply["warning"].is_null(), "flip {flip}, holed {holed}: {reply}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}, holed {holed}");
+            assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}, holed {holed}: {}", area(&s, "A"));
         }
     }
 

@@ -1595,16 +1595,15 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
         }
         let mut current = mb.clone();
         // The faces of `mb` each face of `current` came from, by the history of the untrims so far
-        // (none: a kernel gave none). A pick's face is followed by it, never by the pick's point,
-        // which an outer boundary restored may have grown another face over; the bodies made on the
-        // way have no names yet.
+        // (none: an untrim gave none). A pick's face is followed by it alone, never by its name,
+        // which the bodies made on the way don't have, or the pick's point, which an outer boundary
+        // restored may have grown another face over.
         let mut from: Option<Vec<Vec<usize>>> = Some((0..mb.body.face_count()).map(|k| vec![k]).collect());
-        // The face of `current` that `pick`'s face `at` of `mb` is now; none once it is gone.
-        let resolve = |current: &ModelBody, from: &Option<Vec<Vec<usize>>>, pick: &FaceAt, at: usize| -> Result<Option<usize>> {
-            match from {
-                Some(from) => Ok(from.iter().position(|faces| faces.contains(&at))),
-                None => find(current, pick).map(Some).map_err(|e| named(pick, e)),
-            }
+        // The one face of `current` that came from the face `at` of `mb`; none where there is no
+        // history, none did, or several did.
+        let resolve = |from: &Option<Vec<Vec<usize>>>, at: usize| -> Option<usize> {
+            let mut now = from.as_ref()?.iter().enumerate().filter(|(_, faces)| faces.contains(&at)).map(|(k, _)| k);
+            now.next().filter(|_| now.next().is_none())
         };
         // A pick whose face can't be followed is refused, never left out without a word.
         let lost = |pick: &FaceAt| {
@@ -1613,17 +1612,13 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                 DocError::Invalid("Untrim: the face can't be found again once the faces before it are untrimmed: untrim it on its own".into()),
             )
         };
-        // the picks untrimmed so far, with their faces
-        let mut done: Vec<(&FaceAt, usize)> = Vec::new();
+        // the faces of `mb` untrimmed so far
+        let mut done: Vec<usize> = Vec::new();
         for (pick, at) in kept {
-            let Some(fi) = resolve(&current, &from, pick, at)? else {
+            let Some(fi) = resolve(&from, at) else {
                 return Err(lost(pick));
             };
-            let mut earlier = false;
-            for (d, k) in &done {
-                earlier |= resolve(&current, &from, d, *k)? == Some(fi);
-            }
-            if earlier {
+            if done.iter().any(|&k| resolve(&from, k) == Some(fi)) {
                 return Err(lost(pick));
             }
             let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
@@ -1642,7 +1637,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                 history.faces.iter().map(origins).collect()
             });
             current = current.remade(current.traced().then(made));
-            done.push((pick, at));
+            done.push(at);
         }
         remade.push((*i, current));
     }
