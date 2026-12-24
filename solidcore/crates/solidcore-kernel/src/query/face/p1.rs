@@ -71,7 +71,7 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::shell::{self, ShellType};
 use crate::topology::{
     edge, edgeuse::p1 as eu1, topology_traverser, vertex, Brep, BrepEdit, EdgeId, EdgeuseId,
-    FaceId, LoopId, RegionId, ShellId,
+    FaceId, LoopId, LoopuseStart, RegionId, ShellId,
 };
 use crate::{EntityRef, Result, SolidError};
 
@@ -629,7 +629,7 @@ pub fn calculate_bounding_box_in(
     if tight {
         return tight_face_box(k, lb, f);
     }
-    loose_face_box(k, lb.get(), f, None)
+    loose_face_box(k, lb.get(), f, EdgeBoxLookup::None)
 }
 
 /// Loose face bounding box reusing edge loose boxes already computed by
@@ -640,14 +640,42 @@ pub(crate) fn calculate_bounding_box_with_edges(
     f: FaceId,
     edge_boxes: &std::collections::HashMap<EdgeId, Extent3d>,
 ) -> Result<Extent3d> {
-    loose_face_box(k, b, f, Some(edge_boxes))
+    loose_face_box(k, b, f, EdgeBoxLookup::Map(edge_boxes))
+}
+
+/// Loose face bounding box reusing unexpanded edge boxes indexed by `EdgeId::index()`
+/// (e.g., from [`crate::topology::brep_cache::BrepCache::build_trees`]).
+pub(crate) fn calculate_bounding_box_with_edge_slice(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    edge_boxes: &[Option<Extent3d>],
+) -> Result<Extent3d> {
+    loose_face_box(k, b, f, EdgeBoxLookup::Slice(edge_boxes))
+}
+
+#[derive(Clone, Copy)]
+enum EdgeBoxLookup<'a> {
+    None,
+    Map(&'a std::collections::HashMap<EdgeId, Extent3d>),
+    Slice(&'a [Option<Extent3d>]),
+}
+
+impl EdgeBoxLookup<'_> {
+    fn get(self, e: EdgeId) -> Option<Extent3d> {
+        match self {
+            Self::None => None,
+            Self::Map(map) => map.get(&e).copied(),
+            Self::Slice(slice) => slice.get(e.index() as usize).copied().flatten(),
+        }
+    }
 }
 
 fn loose_face_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
-    edge_boxes: Option<&std::collections::HashMap<EdgeId, Extent3d>>,
+    edge_boxes: EdgeBoxLookup<'_>,
 ) -> Result<Extent3d> {
     let mut face_box = Extent3d::new();
 
@@ -658,29 +686,111 @@ fn loose_face_box(
     let v_deg = surface.degree_with_nurb(k, SurfParamType::V)?;
 
     // If one of the directions of the surface is linear we can compute the bounding box
-    // using the edges and vertices.
+    // using the edges and vertices. Walk the upward faceuse's loopuses directly without
+    // allocating intermediate vertex/edge lists (Extent3d::union is idempotent).
     if u_deg == 1 || v_deg == 1 {
-        for v in super::p2::face_vertices(b, f, false, None)? {
-            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
-            v_box.expand_absolute(vertex::tolerance(b, v)?);
-            face_box = face_box.union(&v_box);
-        }
+        if let Some(fu) = fp2::upward_faceuse(b, f)? {
+            let max_eus = b.edgeuses().len();
+            let loopuses = &b.faceuse(fu)?.loopuses;
 
-        // Now load the Edge Tree
-        for e in topology_traverser::face_edges(b, f)? {
-            if let Some(&cached) = edge_boxes.and_then(|map| map.get(&e)) {
-                if b.edge(e)?.curve.is_some() {
-                    let mut e_box = cached;
-                    e_box.expand_absolute(edge::tolerance(b, e)?);
-                    face_box = face_box.union(&e_box);
+            // Vertex pass (matching `face_vertices` error order)
+            for &lu in loopuses {
+                match b.loopuse(lu)?.start {
+                    LoopuseStart::Vertexuse(Some(vu)) => {
+                        let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                            SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                        })?;
+                        let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                        v_box.expand_absolute(vertex::tolerance(b, v)?);
+                        face_box = face_box.union(&v_box);
+                    }
+                    LoopuseStart::Vertexuse(None) => {
+                        return Err(SolidError::invalid_input(
+                            OP_FACE_BOX,
+                            "vertex loop use without vertex use",
+                        ));
+                    }
+                    LoopuseStart::Edgeuse(Some(start)) => {
+                        let mut eu = Some(start);
+                        let mut steps = 0usize;
+                        while let Some(cur) = eu {
+                            if steps > max_eus {
+                                return Err(SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "loop use CCW chain does not close",
+                                ));
+                            }
+                            steps += 1;
+                            let eu_rec = b.edgeuse(cur)?;
+                            let vu = eu_rec.vertexuse.ok_or_else(|| {
+                                SolidError::invalid_input(
+                                    OP_FACE_BOX,
+                                    "edge use without vertex use",
+                                )
+                            })?;
+                            let v = b.vertexuse(vu)?.vertex.ok_or_else(|| {
+                                SolidError::invalid_input(OP_FACE_BOX, "vertex use without vertex")
+                            })?;
+                            let mut v_box = Extent3d::from_point(vertex::point(b, v)?);
+                            v_box.expand_absolute(vertex::tolerance(b, v)?);
+                            face_box = face_box.union(&v_box);
+                            eu = eu_rec.ccw;
+                            if eu == Some(start) {
+                                break;
+                            }
+                        }
+                    }
+                    LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => {}
                 }
-            } else if let Some(curve) = edge::curve(b, e)? {
-                let mut e_box = curve
-                    .calculate_bounding_box(k, &edge::interval(b, e)?, NORMAL_BOX, true)?
-                    .normal
-                    .ok_or_else(|| SolidError::invalid_input(OP_FACE_BOX, "missing edge box"))?;
-                e_box.expand_absolute(edge::tolerance(b, e)?);
-                face_box = face_box.union(&e_box);
+            }
+
+            // Edge pass (matching `face_edges`, reusing precomputed edge boxes when available)
+            for &lu in loopuses {
+                if let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start {
+                    let mut eu = Some(start);
+                    let mut steps = 0usize;
+                    while let Some(cur) = eu {
+                        if steps > max_eus {
+                            return Err(SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "loop use CCW chain does not close",
+                            ));
+                        }
+                        steps += 1;
+                        let eu_rec = b.edgeuse(cur)?;
+                        let e = eu_rec.edge.ok_or_else(|| {
+                            SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "GetEdges: edge use without edge",
+                            )
+                        })?;
+                        if let Some(cached) = edge_boxes.get(e) {
+                            if b.edge(e)?.curve.is_some() {
+                                let mut e_box = cached;
+                                e_box.expand_absolute(edge::tolerance(b, e)?);
+                                face_box = face_box.union(&e_box);
+                            }
+                        } else if let Some(curve) = edge::curve(b, e)? {
+                            let mut e_box = curve
+                                .calculate_bounding_box(
+                                    k,
+                                    &edge::interval(b, e)?,
+                                    NORMAL_BOX,
+                                    true,
+                                )?
+                                .normal
+                                .ok_or_else(|| {
+                                    SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
+                                })?;
+                            e_box.expand_absolute(edge::tolerance(b, e)?);
+                            face_box = face_box.union(&e_box);
+                        }
+                        eu = eu_rec.ccw;
+                        if eu == Some(start) {
+                            break;
+                        }
+                    }
+                }
             }
         }
     } else {
@@ -1383,6 +1493,32 @@ pub fn point_3d_classify(
     .map(|_| ())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_3d_classify_cached(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<()> {
+    point_3d_classify_edit_cached(
+        k,
+        b.into(),
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        point_cache,
+    )
+    .map(|_| ())
+}
+
 /// [`point_3d_classify`], also giving the face's (u, v) the point was dropped to and classified
 /// at: `None` where the drop found none or fell outside the UV domain (`pc` stays unknown).
 ///
@@ -1427,7 +1563,7 @@ pub fn point_3d_classify_at(
 #[allow(clippy::too_many_arguments)]
 pub fn point_3d_classify_edit(
     k: &Kernel,
-    mut b: BrepEdit<'_>,
+    b: BrepEdit<'_>,
     f: FaceId,
     point: Point3,
     src_zone_tol_3d: f64,
@@ -1435,9 +1571,36 @@ pub fn point_3d_classify_edit(
     pc: &mut PointClassification<EntityRef>,
     opts: Point3dClassifyOptions<'_>,
 ) -> Result<Option<Point2>> {
+    point_3d_classify_edit_cached(
+        k,
+        b,
+        f,
+        point,
+        src_zone_tol_3d,
+        do_boundary_intersections,
+        pc,
+        opts,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn point_3d_classify_edit_cached(
+    k: &Kernel,
+    mut b: BrepEdit<'_>,
+    f: FaceId,
+    point: Point3,
+    src_zone_tol_3d: f64,
+    do_boundary_intersections: bool,
+    pc: &mut PointClassification<EntityRef>,
+    opts: Point3dClassifyOptions<'_>,
+    point_cache: Option<&super::p2::FacePointCache>,
+) -> Result<Option<Point2>> {
     let uv_domain = fp2::uv_domain(&b, f)?;
     // HANG-29: refuse coordinates the point classification cannot handle
-    crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    if !point_cache.is_some_and(|c| c.coords_verified_fresh(&b)) {
+        crate::query::face::p3::check_face_coordinates(k, &b, f, OP_POINT)?;
+    }
 
     // init output - SM_PC_UNKNOWN is used for OUTSIDE the face's trim boundary
     pc.set_class_object(PointClassType::Unknown, None);
@@ -1515,7 +1678,7 @@ pub fn point_3d_classify_edit(
 
     // else pass the call along to PointClassify to classify the UVPoint (`point_classify`
     // on the lent B-rep: the same call, no kept face cache)
-    super::p2::point_classify_live(
+    super::p2::point_classify_live_cached(
         k,
         b.reborrow(),
         f,
@@ -1534,6 +1697,7 @@ pub fn point_3d_classify_edit(
                 .and_then(|l| l.trimmed.then_some(&mut l.cache)),
         },
         None,
+        point_cache,
     )?;
 
     // PointClassify set the gap to that of the surface point; use the distance between
@@ -1599,6 +1763,35 @@ pub fn point_within_face_outline(
         ..Point3dClassifyOptions::default()
     };
     point_on_face_within(k, b, f, point, tolerance, opts)
+}
+
+/// (not upstream) Whether `point` lies on face `f` within `tolerance` away from its edges and
+/// vertices: [`point_on_face`], with the classification inside the face's trimmed area.
+///
+/// # Errors
+///
+/// Those of [`point_3d_classify_at`].
+pub fn point_inside_face(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<bool> {
+    let mut pc = PointClassification::new(zone_tol3d(k, tolerance));
+    let opts = Point3dClassifyOptions::default();
+    let Some(uv) = point_3d_classify_at(k, b, f, point, tolerance, true, &mut pc, opts)? else {
+        return Ok(false);
+    };
+    if pc.point_class() != PointClassType::Face {
+        return Ok(false);
+    }
+    let surface = fp2::surface(b, f)?
+        .ok_or_else(|| SolidError::invalid_input(OP_POINT, "face without surface"))?;
+    let Some(nearest) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(false);
+    };
+    Ok(point.distance(nearest) <= tolerance)
 }
 
 /// [`point_on_face`] with the classification's loop options `opts`.
@@ -1845,15 +2038,19 @@ mod tests {
     /// surface's own box. On the old ray box (the loose one) a pick ray at z = 0.5 is culled.
     #[test]
     fn the_ray_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::object::Shape;
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::api_queries::{mirror_face_boxes, mirror_image_off_faces};
+        use crate::query::brep::{BrepQuery, LiveBrepObjects};
         use crate::surface::surface::Surface;
         use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p3::new_brep;
         use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
         use crate::topology::brep_cache::{arena_identity, CacheObject};
         use crate::topology::topology_traverser::Marks;
+        use crate::topology::BrepId;
         let point =
             |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
         let rows: Vec<Vec<CPoint>> = (0..3u32)
@@ -1904,6 +2101,25 @@ mod tests {
                 .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
             "{ray:?}"
         );
+        // #34228 review: the same face in the mirror check, with a reach of 0.05. The top of the
+        // bulge (0.5, 0.5, 1) is on the face, outside its loose box: not proved off. So is
+        // (0.5, 0.5, 1.8), which the control net's box (z to 2) holds and the face does not
+        // reach: the solve's far answer is not used outside the loose box. (0.5, 0.5, 5) is
+        // outside both boxes: proved off.
+        let id = BrepId::from_index(0);
+        let boxes = [mirror_face_boxes(&k, &b, face).unwrap()];
+        let shapes = [Some(
+            Shape::new(&mut k, &(id, &b), &[], &[(id, face)], &[], &[]).unwrap(),
+        )];
+        let query = BrepQuery::of_brep(&b);
+        let identity = query.effective_identity();
+        let objects = LiveBrepObjects::new(&mut b, &identity, None).unwrap();
+        for (z, off) in [(1.0, false), (1.8, false), (5.0, true)] {
+            let point = Point3::new(0.5, 0.5, z);
+            let proved =
+                mirror_image_off_faces(&k, &[(id, face)], &boxes, &shapes, &objects, point, 0.05);
+            assert_eq!(proved.unwrap(), off, "z = {z}");
+        }
     }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;

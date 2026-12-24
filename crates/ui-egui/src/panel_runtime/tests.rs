@@ -645,8 +645,11 @@ fn fully_valid_saved_record_restores_without_a_notice() {
     assert!(restored.status.is_none(), "nothing was reset, so nothing is reported");
 }
 
+/// A saved production layout restored in a window too small for its panels is applied as it was
+/// saved: the small window hides the panels that have no room, so nothing fails, nothing waits for
+/// a retry and nothing is reported. In a large window afterwards the layout is the saved one.
 #[test]
-fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
+fn saved_production_layout_starts_in_a_small_window_without_a_recovery_notice() {
     for keep_status in [false, true] {
         let mut h = crate::scenario::Harness::new();
         let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
@@ -657,8 +660,8 @@ fn saved_production_layout_retries_small_startup_without_a_recovery_notice() {
         let recovery = h.app.tr_by_id("prefs.panel_layout.recovery").to_string();
         h.frame();
         let runtime = h.app.panel_runtime.as_ref().unwrap();
-        assert_eq!(runtime.last_error().unwrap().rule, Rule::NoSpace);
-        assert!(runtime.preferences.as_ref().unwrap().pending.is_some());
+        assert!(runtime.last_error().is_none(), "{:?}", runtime.last_error());
+        assert!(runtime.preferences.as_ref().unwrap().pending.is_none(), "nothing waits for a larger window");
         if keep_status {
             h.app.set_status("An unrelated message", false);
         }
@@ -4287,6 +4290,9 @@ fn raw_host_bounded_scroll_reaches_the_last_minimum_header_and_its_shared_action
     h.dispatch((0..24).map(|index| Mutation::Collapse { section: section(&format!("section-{index}")), collapsed: true }).collect()).unwrap();
     let mut raw = RawPanelHost::new(h, 2.0);
     raw.capacity.size = Size { width: 480.0, height: 320.0 };
+    // egui takes the first frame's window as measured before the zoom set above, so it is smaller
+    // than the capacity; the next frame's is not.
+    raw.frame(Vec::new(), false);
     raw.frame(Vec::new(), false);
     let before = raw.content.runtime.layout().inspect();
     let track = raw.host.frame().unwrap().controls.iter().find(|control| control.target == HostControlTarget::Scroll { horizontal: false }).unwrap();
@@ -5020,6 +5026,8 @@ fn raw_host_combined_native_dpi_and_ui_zoom_apply_scale_once_to_geometry_and_thr
     let mut raw = RawPanelHost::new(h, 1.0);
     raw.native_pixels_per_point = Some(2.0);
     raw.ctx.set_zoom_factor(1.5);
+    // The first frame's window is the one measured before the zoom.
+    raw.frame(Vec::new(), false);
     let (frame, output) = raw.frame(Vec::new(), false);
     assert_eq!(output.pixels_per_point, 3.0, "exercise native DPI and UI zoom together");
     assert_eq!(frame.layout.sections[0].outer.size, Size { width: 280.0, height: 240.0 });
@@ -15211,6 +15219,11 @@ fn plugin_panels_failed_open_does_not_starve_a_later_close() {
         }]))
         .unwrap();
     h.call("ui.resize", serde_json::json!({"width":350,"height":800}));
+    // The window's size hides the Browser. Its button shows it again, and then the Browser takes
+    // the room the blocked panel would need.
+    h.frames(2);
+    h.step(&serde_json::json!({"click":{"handle":"small_window:browser"}})).unwrap();
+    h.frames(2);
     let mut blocked = closing;
     blocked.panel.zones = vec![solidcraft_engine::plugin::ui::DockZone::Right];
     blocked.visibility_revision = 1;
@@ -15360,6 +15373,112 @@ fn plugin_panels_text_draft_keeps_deletion_while_an_older_ack_is_pending() {
     assert_eq!(actions.last().unwrap().1.value, Some(UiValue::Text("b".into())), "the next edit starts from the newer empty draft");
 }
 
+/// A number keeps its own newest value while the plugin still works on an older one (#33497): the
+/// next step or digit goes on from what the field shows. Leaving the field shows the plugin's value.
+#[test]
+fn plugin_panels_number_draft_steps_and_types_on_while_an_older_ack_is_pending() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_table_snapshot();
+    panel.panel.layout.nodes = vec![Node {
+        widget: Widget::Form(FormSpec {
+            bind: "/settings".into(),
+            fields: vec![Field {
+                key: "depth".into(),
+                label: "Depth".into(),
+                kind: FieldKind::Length,
+                choices: Vec::new(),
+                on_change: Some("set-depth".into()),
+            }],
+        }),
+    }];
+    enum Step {
+        Key(egui::Key),
+        Type(&'static str),
+        /// The plugin sets the value it was sent in this edit (from 0).
+        Echo(usize),
+        /// The plugin sets a value of its own (mm).
+        Answer(f64),
+        Units(&'static str),
+    }
+    use Step::*;
+    // Edits from 25.4 mm; returns the lengths sent (mm) and the field's text once it is left.
+    let mut edit = |steps: &[Step]| {
+        let mut answer = |mm: f64| {
+            panel.data.set_data(&[Datum { path: "/settings/depth".into(), value: UiValue::Number(mm) }]).unwrap();
+            panel.data.merge_frame();
+            panel.clone()
+        };
+        let mut panel = answer(25.4);
+        let mut units = "in";
+        let ctx = crate::fonts::test_context();
+        let mut sent: Vec<f64> = Vec::new();
+        let mut frame = |panel: &solidcraft_engine::plugin::PanelSnapshot, units: &str, events| {
+            let mut actions = Vec::new();
+            let output = crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                super::plugin::draw(ui, panel, 0, &mut actions, units, 0)
+            });
+            sent.extend(actions.iter().map(|(_, event)| match event.value {
+                Some(UiValue::Number(value)) => value,
+                _ => panic!("a number field sends numbers"),
+            }));
+            (output, sent.clone())
+        };
+        frame(&panel, units, Vec::new());
+        let at = crate::scenario::rect_of("dialog:widget:Depth").unwrap().center();
+        frame(&panel, units, crate::test_support::pointer(at, true));
+        frame(&panel, units, crate::test_support::pointer(at, false));
+        let mut so_far = frame(&panel, units, Vec::new()).1;
+        assert!(ctx.memory(|memory| memory.focused().is_some()), "the click puts the keyboard in the field");
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        for step in steps {
+            let events = match step {
+                Key(name) => vec![key(*name)],
+                Type(text) => vec![egui::Event::Text((*text).into())],
+                Echo(index) => {
+                    panel = answer(so_far[*index]);
+                    Vec::new()
+                }
+                Answer(mm) => {
+                    panel = answer(*mm);
+                    Vec::new()
+                }
+                Units(next) => {
+                    units = next;
+                    Vec::new()
+                }
+            };
+            so_far = frame(&panel, units, events).1;
+        }
+        frame(&panel, units, vec![key(egui::Key::Enter)]);
+        for _ in 0..3 {
+            frame(&panel, units, Vec::new());
+        }
+        let (output, sent) = frame(&panel, units, Vec::new());
+        assert!(ctx.memory(|memory| memory.focused().is_none()), "Enter leaves the field");
+        let shown: Vec<_> = crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect();
+        (sent, shown)
+    };
+    let inches = |sent: Vec<f64>| sent.into_iter().map(|mm| (mm / 25.4 * 1e6).round() / 1e6).collect::<Vec<_>>();
+    let (up, down) = (|| Key(egui::Key::ArrowUp), || Key(egui::Key::ArrowDown));
+    assert_eq!(inches(edit(&[up(), up(), up()]).0), [1.1, 1.2, 1.3], "steps add up while nothing is answered");
+    assert_eq!(inches(edit(&[up(), Echo(0), up(), up()]).0), [1.1, 1.2, 1.3], "and after the first answer");
+    assert_eq!(
+        inches(edit(&[up(), up(), down(), Echo(0), Echo(1), down()]).0),
+        [1.1, 1.2, 1.1, 1.0],
+        "an older answer equal to the newest edit does not end its wait"
+    );
+    let typed = [0.0, 0.3, 0.305];
+    assert_eq!(inches(edit(&[Type("0"), Type("."), Type("3"), Type("0"), Type("5")]).0), typed, "typing goes on from the typed text");
+    assert_eq!(inches(edit(&[Type("0"), Type("."), Type("3"), Echo(1), Type("0"), Type("5")]).0), typed, "and after each answer");
+    let (sent, shown) = edit(&[Type("9"), Answer(127.0), Type("9")]);
+    assert_eq!(inches(sent), [9.0, 99.0]);
+    assert!(shown.iter().any(|text| text.starts_with('5')), "a field left shows the value the plugin set: {shown:?}");
+    let sent = edit(&[Type("2"), Units("mm"), up()]).0;
+    assert!((sent[1] - 25.5).abs() < 1e-9, "in another unit the next step starts from the panel's 25.4 mm: {sent:?}");
+    let sent = edit(&[Type("2"), Units("mm"), Units("in"), up()]).0;
+    assert_eq!(inches(sent), [2.0, 1.1], "and back in inches, from the panel's 1 in, not the 2 typed before");
+}
+
 #[test]
 fn plugin_panels_choice_field_emits_change_when_option_is_picked() {
     use solidcraft_engine::plugin::ui::*;
@@ -15420,6 +15539,27 @@ fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     let ctx = crate::fonts::test_context();
     let output = crate::test_support::frame(&ctx, Default::default(), |ui| super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0));
     assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
+}
+
+/// `ui_version` 3 isn't offered yet: none of such a panel's entries would run (#36013). Its panel says
+/// it needs a newer app, as 0.69.1 says, and has nothing to press. The same button in a `ui_version` 2
+/// panel is drawn.
+#[test]
+fn a_version_3_controls_panel_says_it_needs_a_newer_app() {
+    use solidcraft_engine::plugin::ui::*;
+    let button = |version: u32, more: serde_json::Value| {
+        let mut root = serde_json::json!({"control": "button", "id": "post", "label": "Post", "on_press": "show"});
+        root.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut panel = plugin_table_snapshot();
+        panel.ui_version = version;
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+        let output = crate::test_support::frame(&crate::fonts::test_context(), Default::default(), |ui| {
+            super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0);
+        });
+        crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(button(3, serde_json::json!({"options": "primary"})), [tr!("ui.plugin_panel_newer")]);
+    assert_eq!(button(2, serde_json::json!({"tone": "primary"})), ["Post"]);
 }
 
 #[test]
@@ -15567,6 +15707,93 @@ fn production_preferences_without_a_panel_record_preserve_the_live_catalogue() {
     assert!(super::preferences::preferences_enabled(&h.app));
 }
 
+/// A saved layout that waits to be restored, as one that found too little room does (#32618):
+/// every layout change is refused until Reset Layout.
+fn hold_a_pending_restore(h: &mut crate::scenario::Harness) {
+    let runtime = h.app.panel_runtime.as_mut().unwrap();
+    let waiting = runtime.preference_record().unwrap();
+    runtime.preferences.as_mut().unwrap().pending = Some(waiting);
+}
+
+/// #31020: the Assistant button refused while a saved layout waits. The status line names the
+/// Assistant and the Reset Layout command in the interface language, not the error's JSON.
+#[test]
+fn assistant_refusal_names_the_panel_and_reset_layout_in_the_app_language() {
+    let mut h = production_content_harness(false, true);
+    crate::agent_chat::toggle(&mut h.app);
+    h.frames(2);
+    assert!(!h.app.agent_chat.open);
+
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "ja".into();
+    crate::agent_chat::toggle(&mut h.app);
+
+    assert!(!h.app.agent_chat.open);
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("ui.assistant")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains("detail") && !message.contains("rule") && !message.contains('{'), "{message}");
+}
+
+/// #31020: the workspace menu's Apply Layout fails. The command still answers with the structured
+/// error a script reads; the status line says the command and the rule in the interface language.
+#[test]
+fn workspace_menu_reports_the_localized_layout_failure_and_preserves_the_command_reply() {
+    let mut h = production_content_harness(false, false);
+    h.app.preferences.language = "fr".into();
+    let params = serde_json::json!({"name":"Absent"});
+    let err = h.app.run("layout.apply", params.clone()).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    crate::workspace::run_option(&mut h.app, "layout.apply", params);
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.layout.apply")), "{message}");
+    assert!(message.contains(h.app.tr_by_id(rule_key(reason.rule))), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a panel command started by its key or from the command search (`start`) reports its
+/// refusal as the menus do, and the command itself still answers with the structured error.
+#[test]
+fn started_panel_command_reports_its_refusal_in_the_app_language() {
+    let mut h = production_content_harness(false, false);
+    hold_a_pending_restore(&mut h);
+    h.app.preferences.language = "fr".into();
+    let err = h.app.run("panel.focus.next", serde_json::json!({})).unwrap_err();
+    let reason: PanelError = serde_json::from_str(&err).unwrap();
+    assert_eq!(reason.rule, Rule::Availability);
+    h.app.status = None;
+    h.app.start("panel.focus.next");
+
+    let (message, _, failed) = h.app.status.as_ref().unwrap();
+    assert!(*failed && message.contains(h.app.tr_by_id("cmd.panel.focus.next")), "{message}");
+    assert!(message.contains(h.app.tr_by_id("cmd.layout.reset")), "{message}");
+    assert!(!message.contains(&reason.detail) && !message.contains('{'), "{message}");
+}
+
+/// #31020: a place refused to History names the panel and offers Reset Layout, since the panel
+/// stays out of reach. A panel command refused a place says only that: the layout is as it was.
+/// The error of any other command is never read as a layout error.
+#[test]
+fn history_placement_error_names_the_panel_and_the_way_to_restore_the_layout() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("fr");
+    let refusal = commands::error_text(error(Rule::Placement, "remembered zone forbidden"));
+    let reset = solidcraft_ui_text::tr_by_id("cmd.layout.reset");
+    let message = crate::friendly_error("view.history_layout", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("ui.history_title")), "{message}");
+    assert!(message.contains(reset), "{message}");
+    assert!(!message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("panel.move", &refusal);
+    assert!(message.contains(solidcraft_ui_text::tr_by_id("cmd.panel.move")), "{message}");
+    assert!(message.contains(solidcraft_ui_text::tr_by_id(rule_key(Rule::Placement))), "{message}");
+    assert!(!message.contains(reset) && !message.contains("remembered zone forbidden"), "{message}");
+
+    let message = crate::friendly_error("solid.box", &refusal);
+    assert!(message.contains("remembered zone forbidden"), "{message}");
+}
+
 /// #31020: the Assistant was closed while it shared a tab group with History. History then moved
 /// to the bottom strip and kept the group's section id, as a sole tab does. The Assistant button
 /// must open the Assistant where it may dock, not try to join that bottom group and fail.
@@ -15622,6 +15849,7 @@ fn production_assistant_actions_use_the_existing_confirmation_and_close_retains_
         context: Default::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        request: None,
     });
     let pending = h.app.agent_chat.pending.clone();
     let state = h.app.agent_chat.state();
@@ -15802,7 +16030,13 @@ fn production_sole_content_tracks_real_tree_folds_and_stops_at_column_capacity()
     assert!(folded < original_height - 20.0, "folding real content releases the unused space");
     let point = h.call("ui.at", serde_json::json!({"chevron":root}));
     h.call("ui.click", serde_json::json!({"x":point["result"][0],"y":point["result"][1]}));
-    h.call("ui.resize", serde_json::json!({"width":1600,"height":350}));
+    // Short, yet tall enough to keep the History along the bottom (below about 361 it goes); the
+    // ribbon folds to its tabs there, so a dozen more sketches keep the tree longer than its room.
+    for n in 0..12 {
+        h.app.run("sketch.create", serde_json::json!({"plane":"XY","name":format!("More {n}")})).unwrap();
+        h.app.run("sketch.finish", serde_json::json!({})).unwrap();
+    }
+    h.call("ui.resize", serde_json::json!({"width":1600,"height":400}));
     h.frames(6);
     let frame = h.app.universal_panel_frame().unwrap();
     let browser = frame.layout.sections.iter().find(|card| card.instance == id("browser")).unwrap();
@@ -17491,6 +17725,8 @@ fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
         {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "choose"},
         {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "show"}
     ]});
+    // A tree in the version 2 vocabulary (`label`, `tone`), as a `ui_version` 2 plugin sends it.
+    panel.ui_version = 2;
     panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
     let ctx = crate::fonts::test_context();
     let mut actions = Vec::new();
@@ -17525,6 +17761,139 @@ fn plugin_controls_panel_sends_presses_and_changes_by_node_id() {
                 "choose".into(),
                 UiEvent { panel: "tools".into(), event: EventKind::Change, path: "coolant".into(), row: None, value: Some(UiValue::Flag(false)) }
             ),
+        ]
+    );
+}
+
+/// Old plugins keep working: a `ui_version` 2 package (crates/ui-kit/plugin-ui/v2-plugin.json, every
+/// version 2 control), a `ui_version` 1 package (RFC 0015 widgets) and a package with no UI all
+/// install from disk as before, and the version 2 panel draws and sends the same events, with the
+/// same values, to the entries its tree names.
+#[test]
+fn old_plugin_manifests_install_and_a_version_2_controls_panel_sends_its_events() {
+    use solidcraft_engine::plugin::ui::*;
+    solidcraft_look::install_tables();
+    let root = std::env::temp_dir().join(format!("solidcraft-plugin-ui-v2-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let v1 = serde_json::json!({
+        "id": "jobs", "name": "Jobs", "version": "1", "capabilities": ["commands@0.2", "ui@0.1"],
+        "runtime": {"module": "plugin.wasm", "commands": [], "entries": ["refresh"], "ui": {"ui_version": 1, "panels": [{
+            "id": "list", "title": "Jobs", "zones": ["bottom"],
+            "layout": {"root": 0, "nodes": [{"widget": {"toolbar": [{"label": "Refresh", "entry": "refresh"}]}}]}
+        }]}}
+    });
+    let no_ui = serde_json::json!({
+        "id": "quiet", "name": "Quiet", "version": "1", "capabilities": ["commands@0.2"],
+        "runtime": {"module": "plugin.wasm", "commands": [], "entries": ["run"]}
+    });
+    let packages =
+        [("drill", include_str!("../../../ui-kit/plugin-ui/v2-plugin.json").to_owned()), ("jobs", v1.to_string()), ("quiet", no_ui.to_string())];
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    for (id, manifest) in &packages {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+        std::fs::write(dir.join("plugin.wasm"), []).unwrap();
+        app.session.plugin_state.packages.insert((*id).into(), dir.to_string_lossy().into_owned());
+    }
+    app.plugin_menu.listed = crate::plugin_menu::list(&app, None);
+    let listed = |id: &str| app.plugin_menu.listed.iter().find(|listed| listed.id == id).unwrap_or_else(|| panic!("{id} installs"));
+    assert_eq!(listed("drill").declarations.ui_version, 2);
+    assert_eq!(listed("jobs").declarations.ui_version, 1);
+    assert!(listed("quiet").declarations.panels.is_empty());
+
+    let snapshot = |id: &str, data: PanelData| {
+        let listed = listed(id);
+        solidcraft_engine::plugin::PanelSnapshot {
+            plugin: listed.id.clone(),
+            units: "mm".into(),
+            plugin_name: listed.id.clone(),
+            approval: listed.approval.clone(),
+            ui_version: listed.declarations.ui_version,
+            panel: listed.declarations.panels[0].clone(),
+            data,
+            visible: true,
+            visibility_revision: 0,
+        }
+    };
+    let mut data = PanelData::default();
+    data.set_data(&[
+        Datum { path: "/count".into(), value: UiValue::Number(3.0) },
+        Datum { path: "/peck".into(), value: UiValue::Flag(false) },
+        Datum { path: "/depth".into(), value: UiValue::Number(2.0) },
+        Datum { path: "/ready".into(), value: UiValue::Flag(false) },
+        Datum { path: "/coolant-label".into(), value: UiValue::Text("Coolant".into()) },
+    ])
+    .unwrap();
+    data.merge_frame();
+    let (drill, jobs) = (snapshot("drill", data), snapshot("jobs", PanelData::default()));
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    {
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 700.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| {
+                    super::plugin::draw(ui, &drill, 0, &mut actions, "mm", 0);
+                    super::plugin::draw(ui, &jobs, 0, &mut actions, "mm", 0);
+                },
+            );
+        };
+        frame(Vec::new());
+        let rect = |id: &str| crate::scenario::rect_of(&format!("plugin-panel:drill:main:{id}")).unwrap_or_else(|| panic!("{id} is drawn"));
+        for id in ["title", "count", "status", "peck", "coolant", "depth", "feed", "hint", "preview", "post"] {
+            rect(id);
+        }
+        assert!(crate::scenario::rect_of("plugin-panel:jobs:list:button:refresh").is_some(), "the version 1 panel is drawn");
+        let click = |frame: &mut dyn FnMut(Vec<egui::Event>), at: egui::Pos2| {
+            frame(crate::test_support::pointer(at, true));
+            frame(crate::test_support::pointer(at, false));
+            frame(Vec::new());
+        };
+        click(&mut frame, rect("preview").center());
+        click(&mut frame, rect("post").center());
+        click(&mut frame, rect("peck").left_center() + egui::vec2(6.0, 0.0));
+        click(&mut frame, rect("coolant").left_center() + egui::vec2(6.0, 0.0));
+        let track = rect("depth");
+        let (y, from, to) = (track.center().y, track.left() + track.width() * (1.5 / 9.5), track.right() - 4.0);
+        frame(vec![egui::Event::PointerMoved(egui::pos2(from, y))]);
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(from, y),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: Default::default(),
+        }]);
+        let mut x = from;
+        while x < to {
+            x = (x + 10.0).min(to);
+            frame(vec![egui::Event::PointerMoved(egui::pos2(x, y))]);
+        }
+        frame(vec![egui::Event::PointerButton {
+            pos: egui::pos2(to, y),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        frame(Vec::new());
+    }
+    let _ = std::fs::remove_dir_all(&root);
+    let event = |kind, path: &str, value| UiEvent { panel: "main".into(), event: kind, path: path.into(), row: None, value };
+    let Some((depth_entry, depth)) = actions.pop() else { panic!("the drag sent a change") };
+    assert_eq!(depth_entry, "set-depth");
+    let Some(UiValue::Number(value)) = depth.value else { panic!("{depth:?}") };
+    assert!(value > 9.0 && value <= 10.0 && (value * 2.0).fract() == 0.0, "{value}");
+    assert_eq!(depth, event(EventKind::Change, "depth", Some(UiValue::Number(value))));
+    assert_eq!(
+        actions,
+        vec![
+            ("post".into(), event(EventKind::Press, "post", None)),
+            ("set-peck".into(), event(EventKind::Change, "peck", Some(UiValue::Flag(true)))),
+            ("set-coolant".into(), event(EventKind::Change, "coolant", Some(UiValue::Flag(true)))),
         ]
     );
 }

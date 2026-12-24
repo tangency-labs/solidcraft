@@ -138,10 +138,10 @@ its own eye is on: its row is faded, and the eye's tooltip names the folder to s
 
 Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside
 it included. When all of it already shows, the same click hides it all. **Show Group Contents** and
-**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches
-folder to show every body or sketch in it, or to hide them all when all of them show; **Show All
-Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu
-do the same.
+**Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies, Sketches
+or Canvases folder to show every body, sketch or canvas in it, or to hide them all when all of them
+show; **Show All Bodies** / **Hide All Bodies**, **Show All Sketches** / **Hide All Sketches** and
+**Show All Canvases** / **Hide All Canvases** in the folder's menu do the same.
 
 ### Opening and closing rows
 
@@ -307,6 +307,12 @@ Vertical two-finger scrolling zooms in this preset, regardless of the saved two-
 setting; switching presets restores that setting. Release the modifier to stop navigating.
 Shift+click and Shift+left-drag still select. Combined Shift+Alt or Ctrl/Cmd modifiers do not
 start pointer-only navigation.
+
+**FreeCAD Gesture (Left orbit, Right pan)** orbits with a left drag and pans with a right drag.
+Hold both buttons and drag sideways to tilt the view. The wheel and two-finger scroll zoom; a
+middle click sets the point under the pointer as the rotation centre. A left click still selects.
+While editing a sketch or using a tool, hold Alt while left dragging to orbit; an ordinary left
+drag remains available for editing.
 
 Navigation › **Alias** uses Alias's camera keys: Shift+Alt+left drag orbits, Shift+Alt+middle
 drag pans and Shift+Alt+right drag zooms (drag down to move away, up to move closer). Without
@@ -494,7 +500,9 @@ buttons), graphics, units and decimals, the AI page, recent files and window pos
 Switching, like any other change in Preferences, is taken back by Cancel. A setting a profile
 holds but this computer refuses (an interface font that isn't installed) keeps its current value,
 and the message says how many did. Import ignores unknown keys, leaves out values this version
-can't read, and refuses files over 4 MiB. Scripts and agents reach the same actions with the
+can't read, and refuses files over 4 MiB. A file that holds only some settings (a shared view
+navigator, say) changes only those: without keyboard shortcuts, a toolbar or S box favourites in
+it, yours stay as they are. Scripts and agents reach the same actions with the
 `settings.profile.*` commands (`save`, `apply`, `rename`, `delete`, `list`, `export`, `import`).
 
 ## Colour themes
