@@ -3893,6 +3893,40 @@ fn a_plane_a_hair_inside_a_large_block_cuts_a_slab_off() {
     }
 }
 
+/// A split of a 60 m block 2e-5 inside its top, stopped at the kernel's checks: at a spread of them, and at every one
+/// of the last hundred, where the second half is checked and its volume measured. The slab is never given as nothing
+/// because the work was stopped.
+#[test]
+fn a_thin_slab_split_stopped_anywhere_says_so() {
+    let d = Vec3::new(6e4, 4e4, 2.5e4);
+    let plane = Plane::from_normal(Vec3::new(0.0, 0.0, d.z - 2e-5), Vec3::Z).unwrap();
+    let split = |polls: u64| {
+        let block = box_solid(Vec3::ZERO, d).unwrap();
+        let (half, spent) = crate::within_polls(polls, || half_space_part(&block, &plane, true));
+        match half {
+            Ok(half) => {
+                let volume = half.unwrap_or_else(|| panic!("check {polls}: the split left nothing")).volume_at(0.0).unwrap();
+                assert!((volume / 48000.0 - 1.0).abs() < 1e-5, "check {polls}: {volume}");
+            }
+            Err(e) => assert!(spent, "check {polls}: {e}"),
+        }
+        spent
+    };
+    // the first number of checks the split is done within
+    let (mut stopped, mut done) = (0, 1);
+    while split(done) {
+        (stopped, done) = (done, 2 * done);
+    }
+    while done - stopped > 1 {
+        let middle = stopped + (done - stopped) / 2;
+        if split(middle) { stopped = middle } else { done = middle }
+    }
+    assert!(done > 100, "{done}");
+    for polls in (1..done).step_by((done / 20).max(1) as usize).chain(done - 100..done) {
+        assert!(split(polls), "done within {polls} checks, and not within {stopped}");
+    }
+}
+
 /// A plane that leans by a billionth of a radian, as a computed one can, runs out through the top of a 60 m block: it
 /// leaves a wedge that thins out to nothing, which no boolean can hold. The block stays whole, as with a plane that
 /// touches it, and is not refused.

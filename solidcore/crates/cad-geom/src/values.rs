@@ -267,14 +267,16 @@ impl Aabb3 {
 
     /// Whether a box that [`Aabb3::half_space_side`], without a clearance, takes to lie on one
     /// side of a plane still reaches past it by a slab: `heights` are its eight corners' signed
-    /// heights over the plane, and at least four of them, a whole side of the box, lie on the
-    /// other side by more than `contact`, the distance at which two faces touch. The billionth
-    /// of the box scale is more than that from a size of `1e9 * contact` up. A plane that
-    /// tilts by rounding, so that it passes one edge of the side and not the other, leaves a
-    /// wedge that thins out to nothing: no slab.
+    /// heights over the plane, corner `k` at the greatest x where bit 0 of `k` is set, y where
+    /// bit 1 is and z where bit 2 is, and all four corners of one side of the box lie past the
+    /// plane by more than `contact`, the distance at which two faces touch. The billionth of the
+    /// box scale is more than that from a size of `1e9 * contact` up. A plane that tilts by
+    /// rounding, so that it passes one edge of the side and not the other, or a corner and its
+    /// three neighbours, leaves a wedge that thins out to nothing: no slab. A height that is
+    /// not finite tells nothing: no slab either.
     #[must_use]
     pub fn half_space_leaves_slab(&self, heights: [f64; 8], contact: f64) -> bool {
-        if !contact.is_finite() || contact <= 0.0 {
+        if !contact.is_finite() || contact <= 0.0 || !heights.iter().all(|h| h.is_finite()) {
             return false;
         }
         let ends = heights
@@ -282,7 +284,17 @@ impl Aabb3 {
             .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], h| {
                 [lo.min(*h), hi.max(*h)]
             });
-        let past = |other: f64| heights.iter().filter(|h| **h * other > contact).count() >= 4;
+        let past = |other: f64| {
+            [1, 2, 4].into_iter().any(|bit| {
+                [0, bit].into_iter().any(|end| {
+                    heights
+                        .iter()
+                        .enumerate()
+                        .filter(|(k, _)| k & bit == end)
+                        .all(|(_, h)| h * other > contact)
+                })
+            })
+        };
         match self.half_space_side(ends, None) {
             Some(true) => past(-1.0),
             Some(false) => past(1.0),
@@ -453,7 +465,33 @@ mod image_bounds_tests {
         for bad in [0.0, -1.0, f64::INFINITY, f64::NAN] {
             assert!(!b.half_space_leaves_slab(top(2e-5, 2e-5), bad));
         }
-        assert!(!b.half_space_leaves_slab(top(f64::NAN, 2e-5), 1e-5));
+        // one unknown height is enough, on the side past the plane or on the other
+        for (corner, unknown) in [(0, f64::NAN), (7, f64::NAN), (0, f64::NEG_INFINITY)] {
+            let mut heights = top(2e-5, 2e-5);
+            heights[corner] = unknown;
+            assert!(!b.half_space_leaves_slab(heights, 1e-5), "{heights:?}");
+        }
+    }
+
+    /// A 60 x 40 m plate 5e-5 thick, a plane past one corner of its bottom by 6.5e-5 and leaning
+    /// up to that corner: four of its corners lie below the plane by more than the contact
+    /// distance, the bottom corner, the one above it and the two beside it, and the bottom's
+    /// fourth lies above it. No side is past the plane whole, so what is past it is a wedge.
+    #[test]
+    fn a_corner_and_its_three_neighbours_past_a_plane_are_a_wedge() {
+        let d = Vec3::new(6e4, 4e4, 5e-5);
+        let b = Aabb3 {
+            min: Vec3::ZERO,
+            max: d,
+        };
+        // the plane rises by 5e-5 along each side
+        let heights: [f64; 8] = std::array::from_fn(|k| {
+            let up = |bit: usize| if k & bit == 0 { 0.0 } else { 5e-5 };
+            up(1) + up(2) + up(4) - 6.5e-5
+        });
+        assert_eq!(heights.iter().filter(|h| **h < -1e-5).count(), 4);
+        assert!(!b.half_space_leaves_slab(heights, 1e-5));
+        assert!(!b.half_space_leaves_slab(heights.map(|h| -h), 1e-5));
     }
 
     /// A unit box turned a quarter turn about z and moved by (10, 0, 0): its image's box is

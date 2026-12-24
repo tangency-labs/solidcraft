@@ -799,8 +799,14 @@ fn slab_cut(
         let made = half(positive).and_then(|tool| Ok(intersect(body, &tool)?.map(|part| (part, tool))));
         match made {
             Ok(Some((part, tool))) => {
-                let stands = crate::validation::would_keep("split", &part, &[body])? && part.measured_volume().is_ok_and(|v| v > 0.0);
-                Ok(stands.then_some((part, tool)))
+                if !crate::validation::would_keep("split", &part, &[body])? {
+                    return Ok(None);
+                }
+                match part.measured_volume() {
+                    Ok(volume) => Ok((volume > 0.0).then_some((part, tool))),
+                    Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
+                    Err(_) => Ok(None),
+                }
             }
             Ok(None) => Ok(None),
             Err(e) if crate::smlib_boolean::stopped(&e) => Err(e),
