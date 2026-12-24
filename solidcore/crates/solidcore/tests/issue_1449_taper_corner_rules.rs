@@ -975,6 +975,57 @@ fn a_side_that_comes_past_the_centre_of_a_slots_round_end_still_splits_the_plate
     }
 }
 
+/// #39472: a plate whose slot ends in a full round, drafted in past the round's centre, that stopped
+/// with "end angle outside [-360, 360]": from the bottom's touch on, the round's second half ends at
+/// a whole turn give or take a rounding. Three more are the same plate turned and
+/// moved.
+///
+/// The section at d is worked out as in the test above.
+#[test]
+fn a_round_whose_half_ends_at_a_whole_turn_builds() {
+    let mut k = kernel();
+    let (w, h, x0, x1, c) = (60.149_f64, 42.745_f64, 25.267_f64, 33.264_f64, 9.0375_f64);
+    let (height, degrees) = (43.309_f64, 12.1991_f64);
+    let (mid, r0) = (0.5 * (x0 + x1), 0.5 * (x1 - x0));
+    let section = |d: f64| {
+        let (r, under) = (r0 + d, c - d);
+        let strip = 2.0 * r * (h - d - d.max(c));
+        (w - 2.0 * d) * (h - 2.0 * d) - disc_strip(r, under.max(0.0)) - strip
+    };
+    let lean = height * det::tan(degrees.to_radians());
+    let touch = 0.5 * (c - r0);
+    let mut parts = simpson(section, 0.0, touch, 1);
+    parts += simpson(section, touch, c, 20_000);
+    parts += simpson(section, c, lean, 1);
+    let want = height * parts / lean;
+    assert_rel(want, 51_382.92, 1e-6);
+    for (turn, dx, dy) in [
+        (0.0_f64, 0.0, 0.0),
+        (90.0, 0.0, 0.0),
+        (180.0, 12.5, -40.25),
+        (37.0, 3.0, 8.0),
+    ] {
+        let (sin, cos) = turn.to_radians().sin_cos();
+        let at = |x: f64, y: f64| p(x * cos - y * sin + dx, x * sin + y * cos + dy);
+        let points = [
+            at(0.0, 0.0),
+            at(w, 0.0),
+            at(w, h),
+            at(x1, h),
+            at(x1, c),
+            at(x0, c),
+            at(x0, h),
+            at(0.0, h),
+        ];
+        let curves = outline(&k, &points, &[(4, at(mid, c - r0))]);
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let corner = OffsetCornerType::CurveExtension;
+        let made = create_taper_extrude_with_corner(&mut k, &refs, height, degrees, 3, corner);
+        let (_, v) = solid(&k, made.unwrap());
+        assert_rel(v, want, 1e-6);
+    }
+}
+
 /// #38852: a block with a slot in its top and one in its bottom, a web 4 thick between their
 /// floors, every inside corner rounded 1, drafted in 20 degrees over 10. The web closes along its
 /// whole length at d = 2, with no wall used up there: refused in the middle of it at 2 / tan 20,

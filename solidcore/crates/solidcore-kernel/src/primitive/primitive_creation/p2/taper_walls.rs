@@ -599,6 +599,23 @@ fn seam_angles(w: &Wall, seam: &Seam, n: Vec3, h: Vec3, near: f64) -> (f64, f64)
     (lo, hi)
 }
 
+/// (not in the fork, solidcraft#39472) The angle to unwrap `seam`'s points near on the arc wall `w`:
+/// `end`, the angle of the wall's end it is at, for a seam from the profile. A seam that starts
+/// further up can start anywhere along the arc (where a corner or a line split it) and reach its
+/// other end, half a turn or more from `end`: its middle's, unwrapped from its low end, which is
+/// on the arc.
+fn seam_near(w: &Wall, seam: &Seam, n: Vec3, h: Vec3, end: f64) -> f64 {
+    if !w.arc || !(seam.f0 > 0.0) {
+        return end;
+    }
+    let at = |t: f64, near: f64| {
+        let q = seam_point(seam, t);
+        let f = seam.f0 + (q - seam.p).dot(n) / h.dot(n);
+        angle(w, q - f * h, near)
+    };
+    at(0.5, at(0.0, 0.5 * (w.start_ang + w.end_ang)))
+}
+
 /// The seam's pcurve on wall `w`, whose surface parameters are
 /// `(u0 + f (u1 - u0), v0 + (t - t0) * v_scale)` for the wall's fraction `f` and curve
 /// parameter `t` (`sm_DraftSeamPcurve`). On an arc's wall the seam is cut where it
@@ -874,9 +891,19 @@ fn draft_cone(k: &Kernel, w: &Wall, h: Vec3) -> Result<Option<Cone>> {
         true,
         down,
     )?;
+    // (not in the fork, solidcraft#39472) the cone takes angles within a turn of 0, and an arc from
+    // half a turn to a whole one can end a rounding past it: the same angles a turn back
+    let (lo, hi) = (rad_to_deg(w.lo), rad_to_deg(w.hi));
+    let turn = if hi > 360.0 {
+        -360.0
+    } else if lo < -360.0 {
+        360.0
+    } else {
+        0.0
+    };
     cone.adjust_step_uv_domain(
         k,
-        &Extent2d::from_bounds(rad_to_deg(w.lo), 0.0, rad_to_deg(w.hi), along.abs()),
+        &Extent2d::from_bounds(lo + turn, 0.0, hi + turn, along.abs()),
     )?;
     Ok(Some(cone))
 }
@@ -2057,12 +2084,13 @@ fn moving_side(walls: &[Wall], n: Vec3) -> f64 {
 }
 
 /// An edge of a split wall's face ([`walls_closing_at_apexes`]): its `j`th end or start
-/// seam, or the far edge of a stretch, from its end's point there back to its start's.
+/// seam, or the far edge of a stretch, from its end's point there back to its start's (its
+/// pieces in and out).
 #[derive(Debug, Clone, Copy)]
 enum WallStep {
     End(usize),
     Start(usize),
-    Top(Point3, Point3),
+    Top(usize, usize),
 }
 
 /// A split of the section ([`split_event`]): at the fraction `f` of the height, the corner
@@ -2989,12 +3017,13 @@ fn walls_closing_at_apexes(
             let mut lo = rf;
             let mut hi = rf;
             for seam in chain {
+                let near = seam_near(w, seam, n, h, rf);
                 for k in 0..=8 {
                     let q = seam_point(seam, f64::from(k) / 8.0);
                     let f = seam.f0 + (q - seam.p).dot(n) / h2;
                     let qp = q - f * h;
                     let t = if w.arc {
-                        angle(w, qp, rf)
+                        angle(w, qp, near)
                     } else {
                         (qp - w.start - f * w.offset).dot(w.dir)
                     };
@@ -3011,7 +3040,8 @@ fn walls_closing_at_apexes(
         let chains = at_ref(&starts, i)?
             .iter()
             .map(|seam| (seam, ref0))
-            .chain(at_ref(&ends, i)?.iter().map(|seam| (seam, ref1)));
+            .chain(at_ref(&ends, i)?.iter().map(|seam| (seam, ref1)))
+            .map(|(seam, end)| (seam, seam_near(w, seam, n, h, end)));
         (w.lo, w.hi) = if at(&ran_out, i)? {
             // its seams are the cone's rulings at its ends (at the apex there is no angle)
             (w.start_ang, w.end_ang)
@@ -3134,23 +3164,22 @@ fn walls_closing_at_apexes(
             }
             // the far end's curve of a stretch that reaches it, from `x_end` back to `x_start`
             // (the stretch's end and start there)
-            let top_edge =
-                |x_start: Point3, x_end: Point3| -> Result<(BSplineCurve, BSplineCurve)> {
-                    let tx0 = param(w, x_start - h, 1.0, near0)?;
-                    let tx1 = param(w, x_end - h, 1.0, near1)?;
-                    let mut top = high.copy();
-                    top.trim(k, &mut Extent1d::from_min_max(tx0, tx1), TrimMode::Notify)?;
-                    let top_now = top.natural_interval();
-                    let pc_top = iso_pcurve(
-                        u1,
-                        v0 + (top_now.min() - w.lo) * v_scale,
-                        u1,
-                        v0 + (top_now.max() - w.lo) * v_scale,
-                        top_now.min(),
-                        top_now.max(),
-                    )?;
-                    Ok((top, pc_top))
-                };
+            let top_edge = |start: &Seam, end: &Seam| -> Result<(BSplineCurve, BSplineCurve)> {
+                let tx0 = param(w, start.x - h, 1.0, seam_near(w, start, n, h, near0))?;
+                let tx1 = param(w, end.x - h, 1.0, seam_near(w, end, n, h, near1))?;
+                let mut top = high.copy();
+                top.trim(k, &mut Extent1d::from_min_max(tx0, tx1), TrimMode::Notify)?;
+                let top_now = top.natural_interval();
+                let pc_top = iso_pcurve(
+                    u1,
+                    v0 + (top_now.min() - w.lo) * v_scale,
+                    u1,
+                    v0 + (top_now.max() - w.lo) * v_scale,
+                    top_now.min(),
+                    top_now.max(),
+                )?;
+                Ok((top, pc_top))
+            };
             let mut top_curves = Vec::new();
             let stretches: Vec<usize> = (0..wall_of.len())
                 .filter(|&t| wall_of.get(t) == Some(&i))
@@ -3164,7 +3193,7 @@ fn walls_closing_at_apexes(
                     }
                 }
                 if at(&live, i)? {
-                    let (top, pc_top) = top_edge(last_start.x, last_end.x)?;
+                    let (top, pc_top) = top_edge(&last_start, &last_end)?;
                     top_curves.push(top.copy());
                     edges.push(top, pc_top, OrientType::Opposite, last_end);
                 }
@@ -3191,9 +3220,10 @@ fn walls_closing_at_apexes(
                     if !at(&live, t)? {
                         continue;
                     }
-                    let x_in = at_ref(&pieces, at(&ins, t)?)?.seam.x;
-                    let x_out = at_ref(&pieces, at(&outs, t)?)?.seam.x;
-                    steps.push((WallStep::Top(x_in, x_out), x_out, x_in));
+                    let (p_in, p_out) = (at(&ins, t)?, at(&outs, t)?);
+                    let x_in = at_ref(&pieces, p_in)?.seam.x;
+                    let x_out = at_ref(&pieces, p_out)?.seam.x;
+                    steps.push((WallStep::Top(p_in, p_out), x_out, x_in));
                 }
                 let mut here = e0.p;
                 let mut order = Vec::new();
@@ -3231,8 +3261,10 @@ fn walls_closing_at_apexes(
                         WallStep::Start(j) => {
                             edges.seam(w, at_ref(w_starts, j)?, &frame, OrientType::Opposite)?
                         }
-                        WallStep::Top(x_in, x_out) => {
-                            let (top, pc_top) = top_edge(x_in, x_out)?;
+                        WallStep::Top(p_in, p_out) => {
+                            let seams = [p_in, p_out].map(|p| at_ref(&pieces, p).map(|p| &p.seam));
+                            let [seam_in, seam_out] = seams;
+                            let (top, pc_top) = top_edge(seam_in?, seam_out?)?;
                             top_curves.push(top.copy());
                             edges.push(top, pc_top, OrientType::Opposite, last_end);
                             None
