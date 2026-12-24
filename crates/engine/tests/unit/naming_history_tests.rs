@@ -1217,6 +1217,89 @@ fn numbered_pieces_keep_their_numbers_when_a_dimension_changes() {
     }
 }
 
+/// Which way each session's numbered pieces are counted: the feature that keeps it, the pieces, and the two flat
+/// faces it is held against.
+fn kept_counts(s: &Session) -> Vec<(u64, String, [String; 2])> {
+    s.doc.features.iter().flat_map(|f| f.piece_axes.iter().map(|a| (f.id, a.pieces.clone(), a.faces.clone()))).collect()
+}
+
+/// #38805: the direction the pieces are counted along is held against two flat faces of the body, so it turns with
+/// it. The tube's sketch goes from XY onto YZ (its x along y, its y along z, its height along x), is resized there,
+/// and comes back.
+#[test]
+fn numbered_pieces_keep_their_numbers_when_the_body_turns_and_changes_size() {
+    let (upright, turned) = ([0, 1, 2], [1, 2, 0]);
+    let mut s = tube_with_corner_pieces();
+    let sketch = s.doc.features.iter().find(|f| f.id == 5).map(|f| f.name.clone()).unwrap();
+    run(&mut s, "sketch.redefine", json!({"sketch": sketch.clone(), "plane": "YZ"}));
+    assert_pieces_at_their_corners(&mut s, [100.0, 100.0, 50.0], turned, "on YZ");
+    change(&mut s, "d3", "120 mm");
+    assert_pieces_at_their_corners(&mut s, [120.0, 100.0, 50.0], turned, "on YZ, d3 = 120 mm");
+    change(&mut s, "d2", "150 mm");
+    assert_pieces_at_their_corners(&mut s, [120.0, 150.0, 50.0], turned, "on YZ, d2 = 150 mm");
+    change(&mut s, "d5", "300 mm");
+    assert_pieces_at_their_corners(&mut s, [120.0, 150.0, 300.0], turned, "on YZ, d5 = 300 mm");
+    run(&mut s, "sketch.redefine", json!({"sketch": sketch, "plane": "XY"}));
+    assert_pieces_at_their_corners(&mut s, [120.0, 150.0, 300.0], upright, "back on XY");
+}
+
+/// #38805: the direction is read as the design opens, which is no change of it, is saved with it, and undo and redo
+/// keep it.
+#[test]
+fn the_way_numbered_pieces_are_counted_is_saved_and_survives_undo() {
+    let upright = [0, 1, 2];
+    let corner = "F8:blend(F6:side:l4|F6:top)#[F6:top]".to_string();
+    let count = vec![(8, corner, ["F6:side:l1".to_string(), "F6:side:l2".to_string()])];
+    let mut s = tube_with_corner_pieces();
+    assert_eq!(kept_counts(&s), count);
+    assert!(!s.is_dirty(), "opening is no change");
+
+    change(&mut s, "d3", "120 mm");
+    run(&mut s, "edit.undo", json!({}));
+    assert_pieces_at_their_corners(&mut s, [100.0, 100.0, 50.0], upright, "undone");
+    assert_eq!(kept_counts(&s), count);
+    run(&mut s, "edit.redo", json!({}));
+    assert_pieces_at_their_corners(&mut s, [120.0, 100.0, 50.0], upright, "redone");
+
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(kept_counts(&reopened), count);
+    assert_pieces_at_their_corners(&mut reopened, [120.0, 100.0, 50.0], upright, "opened again");
+    change(&mut reopened, "d2", "150 mm");
+    assert_pieces_at_their_corners(&mut reopened, [120.0, 150.0, 50.0], upright, "opened again, d2 = 150 mm");
+}
+
+/// #38805: a face picked in this session keeps its corner too, and only pieces a feature refers to are kept: the
+/// tube without the two copied faces keeps none.
+#[test]
+fn a_numbered_piece_picked_now_keeps_its_corner_when_a_dimension_changes() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-tube-rim-auto-0.56.0.sc");
+    let mut s = crate::session();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert_eq!(kept_counts(&s), []);
+    // A point of the round turning about (90, 10): 45 degrees round the corner and 45 degrees over the round.
+    let (r, half) = (5.0, std::f64::consts::FRAC_1_SQRT_2);
+    let (out, up) = (r * (1.0 - half) * half, 45.0 + r * half);
+    let picks = [("T", [90.0 + out, 10.0 - out, up]), ("U", [10.0 - out, 90.0 + out, up])];
+    let pick = |s: &mut Session| {
+        for (body, at) in picks {
+            run(s, "surface.offset", json!({"faces": [at], "distance": 0, "body_name": body}));
+        }
+    };
+    pick(&mut s);
+    assert_eq!(kept_counts(&s).len(), 1);
+    // Taken back and picked again, the direction is kept again.
+    for _ in picks {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    assert_eq!(kept_counts(&s), []);
+    pick(&mut s);
+    assert_eq!(kept_counts(&s).len(), 1);
+    for (name, value, size) in [("d3", 120.0, [120.0, 100.0, 50.0]), ("d2", 150.0, [120.0, 150.0, 50.0]), ("d5", 40.0, [120.0, 150.0, 40.0])] {
+        change(&mut s, name, &format!("{value} mm"));
+        assert_pieces_at_their_corners(&mut s, size, [0, 1, 2], &format!("{name} = {value} mm"));
+    }
+}
+
 /// The lid of `script` (#22230): its centre of mass's z, and the z of the centres of its four
 /// round cylinders (the rounds along the outline's lines) as `model.faces` gives them, the command
 /// the issue measured with, after checking it is one shell of 8 sides, 2 caps and 8 rounds (18
