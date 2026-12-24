@@ -315,6 +315,43 @@ fn a_side_of_a_hollow_on_a_hollow_moves() {
     }
 }
 
+/// A tab on the block's side, its top and bottom moved in by 0.6 with three sides of a hollow
+/// that touches a pocket. A tab 1 thick has no room for that: the move is refused, not made with
+/// the tab as it was, which gave 17413.56. One 4 thick is left 2.8 thick. By hand: the 10 x 10
+/// tab on the 30 x 30 x 20 block, less the pocket's 8 x 8 x 10 and the hollow's 3.6 x 3.6 x 3.6,
+/// which share 0.6 x 0.6 x 0.6.
+#[test]
+fn a_thin_tab_is_not_left_unmoved_beside_a_hollow_that_moves() {
+    let block = ([0.0; 3], [30.0, 30.0, 20.0]);
+    let cuts = [
+        ([10.0, 10.0, 10.0], [18.0, 18.0, 22.0]),
+        ([18.0, 18.0, 7.0], [21.0, 21.0, 10.0]),
+    ];
+    let moved = |thick: f64| -> Result<f64, Error> {
+        let tab = make_box([30.0, 10.0, 12.0], [10.0, 10.0, thick]).unwrap();
+        let b = boolean(cut(block, &cuts), tab, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let b = read_back(&b);
+        let order = b.to_record().unwrap().1;
+        let picked = [
+            [35.0, 15.0, 12.0],
+            [35.0, 15.0, 12.0 + thick],
+            [18.0, 19.5, 8.5],
+            [19.5, 18.0, 8.5],
+            [19.5, 19.5, 10.0],
+        ]
+        .map(|p| b.face_at(&order, p, 1e-3).unwrap().unwrap());
+        offset_faces(&b, &order, &picked, -0.6)?;
+        Ok(b.volume(1e-10).unwrap())
+    };
+    let thin = moved(1.0);
+    assert!(thin.is_err(), "the thin tab: {thin:?}");
+    let want = 18000.0 + 280.0 - 640.0 - 46.656 + 0.216;
+    let got = moved(4.0).unwrap();
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+}
+
 /// Moved in by 1.13 with the bottom kept, a small hollow near the block's corner grows out
 /// through two sides while another touches the pocket. By hand, from the block's 24.74 x 29.74
 /// x 18.87: the pocket is 5.26 x 21.26 x 8.87 of it, the hollow at the pocket 4.48 x 3.12 x 4.14

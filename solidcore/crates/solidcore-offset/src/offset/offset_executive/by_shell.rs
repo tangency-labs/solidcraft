@@ -309,8 +309,11 @@ fn moved_apart(k: &mut Kernel, b: &Brep, picked: &[FaceId], distance: f64) -> Re
     if !touches {
         return Ok(None);
     }
-    let (mut made, _) =
+    let (mut made, room) =
         part(k, b, picked, |c, f| Ok(!borders(c, f, &apart)?))?.moved(k, distance)?;
+    if !room {
+        return Ok(None);
+    }
     for &v in &apart {
         let hollow = part(k, b, picked, |c, f| borders(c, f, &[v]))?;
         if hollow.closes(k, distance)? {
