@@ -2235,10 +2235,17 @@ impl<'a> OdeIsoCurveLength<'a> {
     /// between two of its v knots). The surface is evaluated at the two ends, each from
     /// inside the piece, and not again: every v between them is read off the line.
     ///
+    /// A piece so short that one over its length is not finite (under about 5.6e-309, a trim
+    /// that leaves `v = 0` by next to nothing) is left to the surface's evaluation.
+    ///
     /// # Errors
     ///
     /// Those of the surface evaluation.
     pub fn with_straight_piece(mut self, v0: f64, v1: f64) -> Result<Self> {
+        let per_v = 1.0 / (v1 - v0);
+        if !per_v.is_finite() {
+            return Ok(self);
+        }
         let at = |v: f64, v_side: Side| -> Result<[[Vec3; 2]; 2]> {
             let mut pv = [[Vec3::ZERO; 2]; 2];
             let mut flags = simple_flags();
@@ -2252,7 +2259,7 @@ impl<'a> OdeIsoCurveLength<'a> {
         let (start, end) = (at(v0, Side::Left)?, at(v1, Side::Right)?);
         self.straight = Some(StraightPiece {
             v0,
-            per_v: 1.0 / (v1 - v0),
+            per_v,
             point: start[0][0],
             du: start[1][0],
             dv: start[0][1],
@@ -2827,7 +2834,7 @@ pub fn trim_curve_breaks(
     if let Some(&last) = knots.last() {
         breaks.push(last);
     }
-    breaks.sort_by(|x, y| x.partial_cmp(y).unwrap_or(std::cmp::Ordering::Equal));
+    breaks.sort_by(f64::total_cmp);
 
     // A crossing found next to a knot (a corner of the trim curve on a knot line) is the
     // knot: breaks the integrator cannot step between are one, the curve's own knots and

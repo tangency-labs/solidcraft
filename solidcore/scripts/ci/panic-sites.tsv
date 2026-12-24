@@ -110,8 +110,6 @@ crates/solidcore-step/src/write/topology.rs	surface	with_capacity	2	proven	Vec::
 crates/solidcore-step/src/write.rs	RealText::write_str	copy_from_slice	1	proven	copy_from_slice(s.as_bytes())	slot is bytes.get_mut(self.len..end) with end = self.len + s.len(), so the slice lengths match
 crates/solidcore-step/src/write.rs	Writer::end_shared	String::truncate	1	proven	truncate(line)	line is the text's length when the line was started, the text only added to since, so it is at most the length and on a character boundary
 crates/solidcore-step/src/write.rs	real	with_capacity	1	proven	String::with_capacity(REAL_MAX)	REAL_MAX is the constant 32
-crates/solidcore-blend/src/blend/band_islands.rs	around	Ord::clamp	1	proven	clamp(1, RIM_SAMPLES)	constant bounds 1 <= RIM_SAMPLES (8)
-crates/solidcore-blend/src/blend/band_islands.rs	around	int-div	1	proven	MOST_AROUND / edges.len().max(1)	the divisor is at least 1
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_corner_edge_geom	with_capacity	1	proven	Vec::with_capacity(n)	n = contacts.len(), an in-memory collection
 crates/solidcore-blend/src/blend/blend_corner/ball.rs	ball_inverse	int-rem	1	proven	(j + 1) % 3	constant non-zero divisor
@@ -1166,6 +1164,7 @@ crates/solidcore-kernel/src/sweep/topology_sweep/store.rs	body_pair_mut	split_at
 crates/solidcore-kernel/src/tab_slot.rs	vary	with_capacity	1	proven	Vec::with_capacity(starts.len())	starts.len() of a slice already in memory
 crates/solidcore-kernel/src/topology.rs	Brep::add_loop	with_capacity	1	open	Vec::with_capacity(edges.len())	
 crates/solidcore-kernel/src/topology.rs	Brep::end_surface_owner_cleared	Vec::remove	1	open	remove(i)	
+crates/solidcore-kernel/src/topology.rs	remove_listed	Vec::remove	1	proven	remove(at)	guarded by if at < list.len() just above
 crates/solidcore-offset/src/topology/brep/local_operation.rs	local_operation	with_capacity	1	open	Vec::with_capacity(all_faces.len())	
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::fix_region_order	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
 crates/solidcore-kernel/src/topology/brep/p1.rs	Brep::set_region_list_head	rotate	1	proven	rotate_left(pos)	pos is position() in the same region order Vec
