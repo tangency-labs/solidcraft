@@ -4685,23 +4685,24 @@ fn sheet_batch_dimensioned_creation_respects_paper_units_and_owner() {
 /// as one in a model sketch does, and warns only when that is not the end given.
 #[test]
 fn sheet_centre_arc_with_a_radius_says_where_it_ends() {
-    for (end, warns) in [([0, 20], false), ([0, 10], true)] {
+    // The radius the arc was drawn with keeps it where it is; another one moves its end.
+    for (radius, warns) in [(10, false), (20, true)] {
         let (mut s, drawing, sketch, _) = sheet_editor();
         let out = run(
             &mut s,
             "sketch.draw.dimensioned",
             json!({
-                "command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": end, "connect": false},
-                "dimensions": {"radius": 20}
+                "command": "sketch.arc.center_point", "params": {"center": [0, 0], "start": [10, 0], "end": [0, 10], "connect": false},
+                "dimensions": {"radius": radius}
             }),
         );
         let arc = out["curves"][0].as_str().unwrap();
         let drawn = &s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch;
         let at = drawn.point(drawn.resolve_point(&format!("{arc}.end")).unwrap()).unwrap();
         for (told, is) in [(&out["end"][0], at.x), (&out["end"][1], at.y)] {
-            assert!((told.as_f64().unwrap() - is).abs() < 1e-6, "{end:?}: {out}");
+            assert!((told.as_f64().unwrap() - is).abs() < 1e-6, "{radius}: {out}");
         }
-        assert_eq!(out.get("warnings").is_some(), warns, "{end:?}: {out}");
+        assert_eq!(out.get("warnings").is_some(), warns, "{radius}: {out}");
     }
 }
 
