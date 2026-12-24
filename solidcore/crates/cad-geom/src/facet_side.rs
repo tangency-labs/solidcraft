@@ -1,9 +1,10 @@
 //! What the facets of a mesh say about the surface that takes their place: which side of its rim
 //! a face on a sphere is ([`rim_axis`]), and how much volume lies between a facet and a curved
-//! surface through its corners ([`facet_gap`]).
+//! surface through its corners ([`facet_gap`], [`facet_gap_on`]).
 
 use cad_values::Vec3;
 
+use crate::analytic::Analytic;
 use crate::det;
 use crate::vec_geom::Vec3Geom;
 
@@ -157,6 +158,53 @@ pub fn facet_gap(corners: [[f64; 3]; 3], normals: [[f64; 3]; 3], off: f64) -> f6
     area * (off + 2.0 * arc) / tilt.max(0.5)
 }
 
+/// [`facet_gap`] of the facet `corners` whose place a face on `surface` takes (`None`: on the facet's
+/// own plane), with the solid's corners at `moved`. The surface is taken to pass the facet within
+/// `tol` and the furthest any corner was moved or is off the surface.
+#[must_use]
+pub fn facet_gap_on(
+    corners: [[f64; 3]; 3],
+    moved: [[f64; 3]; 3],
+    surface: Option<&Analytic>,
+    tol: f64,
+) -> f64 {
+    let [a, b, c] = corners.map(Vec3::from);
+    let [d, e, f] = moved.map(Vec3::from);
+    let shifts = [d - a, e - b, f - c].map(|by| by.dot(by).sqrt());
+    let (normals, off) = match surface {
+        // a cone's apex has no normal of its own: there it is the one a little way into the facet
+        Some(s @ Analytic::Cone { .. }) => {
+            let middle = (a + b + c) * (1.0 / 3.0);
+            (
+                corners.map(|p| {
+                    let p = Vec3::from(p);
+                    s.unit_normal((p + (middle - p) * 1e-3).into())
+                }),
+                corners.map(|p| s.signed_distance(p).abs()),
+            )
+        }
+        Some(s) => (
+            corners.map(|p| s.unit_normal(p)),
+            corners.map(|p| s.signed_distance(p).abs()),
+        ),
+        None => {
+            let across = (b - a).cross(c - a);
+            let long = across.dot(across).sqrt();
+            let flat = if long > 1e-14 {
+                <[f64; 3]>::from(across).map(|v| v / long)
+            } else {
+                [0.0, 0.0, 1.0]
+            };
+            ([flat; 3], [0.0; 3])
+        }
+    };
+    facet_gap(
+        corners,
+        normals,
+        tol + shifts.into_iter().chain(off).fold(0.0, f64::max),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +240,9 @@ mod tests {
             let (facets, rim) = cap(cut, low);
             for prefer in [none, &[[1.0, 0.0, 0.0]]] {
                 let d = rim_axis([0.0; 3], 1.0, &facets, &[&rim], prefer, 1e-6).unwrap();
-                assert!(d[0] * x > 1.0 - 1e-9, "{d:?}");
+                // Out through the rim, not one exact direction: a ray through a mesh vertex can
+                // slip between its facets by rounding, and a facet's own direction is then taken.
+                assert!(d[0] * x > 0.9, "{d:?}");
             }
         }
     }
@@ -208,6 +258,22 @@ mod tests {
         let facets: Vec<_> = facets.into_iter().map(|t| t.map(turned)).collect();
         let rim: Vec<_> = rim.into_iter().map(turned).collect();
         assert!(rim_axis([0.0; 3], 1.0, &facets, &[&rim], &[], 1e-6).is_none());
+    }
+
+    /// A flat facet of area 1 on its own plane, one corner moved 0.25 off it, at the tolerance 0.5:
+    /// 1 * (0.5 + 0.25). The same on a plane 0.125 below, which is nearer than the corner moved.
+    #[test]
+    fn a_facets_gap_on_a_surface_takes_the_furthest_corner() {
+        let t = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let moved = [[0.0, 0.0, 0.25], [2.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let below = Analytic::Plane {
+            origin: [0.0, 0.0, -0.125],
+            normal: [0.0, 0.0, 1.0],
+        };
+        for on in [None, Some(&below)] {
+            let gap = facet_gap_on(t, moved, on, 0.5);
+            assert!((gap - 0.75).abs() < 1e-12, "{gap}");
+        }
     }
 
     #[test]

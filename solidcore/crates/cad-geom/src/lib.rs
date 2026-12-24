@@ -13,6 +13,7 @@
 
 pub mod aabb2;
 pub mod affine;
+pub mod analytic;
 pub mod annotation;
 pub mod arc_fit;
 pub mod arc_plane;

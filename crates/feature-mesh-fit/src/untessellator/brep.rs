@@ -12,7 +12,7 @@ use super::paint::Painted;
 use super::surface::Surface;
 use super::watch::{Error, Stage, Watch};
 use cad_geom::det::DetMath;
-use cad_geom::facet_side::{facet_gap, rim_axis};
+use cad_geom::facet_side::{facet_gap_on, rim_axis};
 use std::collections::HashMap;
 
 /// The solid: its bodies' faces, their edges and those edges' end vertices, every curve and surface with its
@@ -782,23 +782,15 @@ fn turn_outward(verts: &[V3], tv: &mut [[u32; 3]], twin: &[usize]) -> (Vec<usize
 }
 
 /// The most volume between the mesh and the solid laid out as `l`: over each facet what its face's surface can stand
-/// off it (`facet_gap`), given how far that surface is from the facet's corners, how far those were moved onto the
+/// off it (`facet_gap_on`), given how far that surface is from the facet's corners, how far those were moved onto the
 /// surfaces they share, and the tolerance the solid's faces and edges meet within. A solid whose volume differs by
 /// more has a face that is not where its facets are.
 fn volume_gap(verts: &[V3], tv: &[[u32; 3]], l: &Layout, tol: f64) -> f64 {
     tv.iter()
         .zip(&l.tri_face)
         .map(|(t, &f)| {
-            let at = t.map(|i| verts[i as usize]);
-            let moved = t.map(|i| norm(sub(l.pos[i as usize], verts[i as usize])));
-            let middle = scale(add(add(at[0], at[1]), at[2]), 1.0 / 3.0);
-            let (normals, off) = match &l.surfaces[f] {
-                // a cone's apex has no normal of its own: there it is the one a little way into the facet
-                Some(s @ Surface::Cone { .. }) => (at.map(|p| s.normal(add(p, scale(sub(middle, p), 1e-3)))), at.map(|p| s.distance(p).abs())),
-                Some(s) => (at.map(|p| s.normal(p)), at.map(|p| s.distance(p).abs())),
-                None => ([normal_of(at); 3], [0.0; 3]),
-            };
-            facet_gap(at, normals, tol + moved.into_iter().chain(off).fold(0.0, f64::max))
+            let surface = l.surfaces[f].as_ref().map(Surface::analytic);
+            facet_gap_on(t.map(|i| verts[i as usize]), t.map(|i| l.pos[i as usize]), surface.as_ref(), tol)
         })
         .sum()
 }
