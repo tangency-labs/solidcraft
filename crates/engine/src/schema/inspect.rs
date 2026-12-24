@@ -336,8 +336,9 @@ pub struct KernelFeatureTime {
     pub id: u64,
     /// Its name in the timeline.
     pub name: String,
-    /// How long its last build took (ms). A design opened from a file keeps the times it was saved
-    /// with until the feature is built again; `null` when the feature has no result.
+    /// How long its last build took (ms); `null` when that is not known: the feature has no result,
+    /// or the design was opened from a file that keeps no times (all but a model cache too large
+    /// to hold every state) and the feature was not built since.
     pub ms: Option<f64>,
 }
 
@@ -1048,8 +1049,11 @@ pub struct DocumentParam {
     pub expression: String,
     /// `mm`, `deg` or empty (no unit).
     pub unit: String,
-    /// What the expression comes to; `null` when it doesn't evaluate.
+    /// What the expression comes to, in mm for a length and degrees for an angle; `null` when
+    /// it doesn't evaluate.
     pub value: Option<f64>,
+    /// Its value in its own unit, as the Parameters window shows it; `null` when it doesn't evaluate.
+    pub display_value: Option<f64>,
     /// Whether a dimension or feature made it, not the user.
     pub model: bool,
     pub comment: String,
@@ -1104,7 +1108,9 @@ pub struct TimelineEntry {
     /// A notice when a join kept touching bodies separate, with the edit to make one body.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notice: Option<super::features::FeatureNotice>,
-    /// How long it took to evaluate (ms); `null` when it has no result.
+    /// How long it took to evaluate (ms); `null` when it has no result, or the design was opened
+    /// from a file that keeps no times (all but a model cache too large to hold every state) and
+    /// the feature was not evaluated since.
     pub ms: Option<f64>,
 }
 

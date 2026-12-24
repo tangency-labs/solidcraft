@@ -607,7 +607,7 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     Some(Hit::SketchCurve { id, straight: true, .. }) => (Some(id.clone()), None),
                     _ => match crate::viewport::preview_handle_line_at(app, Some(&tool), proj, pos) {
                         Some((spline, k, _, _)) => {
-                            let before = app.session.undo.len();
+                            let before = (app.session.undo.len(), crate::undo_merge::GestureStart::of(&app.session.undo));
                             (crate::viewport::store_preview_handle_line(app, &spline, k), Some(before))
                         }
                         None => (None, None),
@@ -636,14 +636,14 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     if let Some(params) = params
                         && app.run(tool.cmd, params).is_ok()
                     {
-                        if let Some(before) = undo_before {
-                            app.session.undo.truncate(before + 1);
+                        if let Some((_, before)) = undo_before {
+                            before.fold(&mut app.session.undo);
                         }
                         tool.point_picks.clear();
                         if tool.preselected {
                             return;
                         }
-                    } else if let Some(before) = undo_before
+                    } else if let Some((before, _)) = undo_before
                         && app.session.undo.len() > before
                     {
                         let _ = app.session.execute("edit.undo", &json!({}));
@@ -1827,7 +1827,7 @@ pub(crate) fn paint_sketch_path(points: &[cad_values::Vec3], mode: u8, phase: f6
         }
         return;
     }
-    let unit = solidcraft_engine::view::grid_step(proj.cam.half_height()).0;
+    let unit = crate::viewport::dash_unit(proj.cam.half_height());
     for (a, b) in crate::viewport::sketch_segments(points, mode, unit, phase) {
         if let (Some(a), Some(b)) = (proj.to_screen(a), proj.to_screen(b)) {
             painter.line_segment([a, b], stroke);
