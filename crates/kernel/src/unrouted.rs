@@ -352,6 +352,12 @@ pub fn planar_regions_boolean_with_history(a: &[Region2], b: &[Region2], op: Boo
     solidcraft_kernel_solidcore::planar_regions_boolean_with_history(a, b, op, tolerance)
 }
 
+/// [`solidcraft_kernel_solidcore::inset_face`], marking the OffsetFaces operation's family used.
+pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
+    let _ = which(OpKind::OffsetFaces);
+    solidcraft_kernel_solidcore::inset_face(body, face, distance, keep, tolerance)
+}
+
 /// [`solidcraft_kernel_solidcore::offset_on_face`], marking the OffsetFaces operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
