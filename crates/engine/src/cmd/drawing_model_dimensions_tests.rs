@@ -873,6 +873,69 @@ fn a_tolerance_isnt_shown_on_what_its_sketch_dimension_doesnt_measure() {
     assert!(attached["warnings"].to_string().contains("no longer shows the tolerance"), "{attached}");
 }
 
+/// The plate's ⌀20 H7 hole loses its rim to a round. Repaired to either rim it has now, the one the round
+/// left or the one on top, the dimension measures the same hole and still shows H7. On another ⌀20 hole
+/// of the plate, or one on the same axis in a lid above, it reads ⌀20 too, but H7 isn't that hole's: the
+/// repair says it no longer shows it, and undone, the dimension follows the sketch's again.
+#[test]
+fn a_repair_onto_another_hole_of_the_size_leaves_the_sketchs_tolerance() {
+    let (mut s, _, [_, hole, ..]) = toleranced_plate();
+    with_the_model(&mut s, |s| {
+        run(s, "solid.fillet", json!({"body": "Plate", "radius": 1, "edges": [[46, 33, 0]]}));
+        let bore = |at: [i32; 3], body: &str| json!({"position": at, "direction": [0, 0, -1], "diameter": 20, "targets": [body]});
+        run(s, "solid.hole", bore([65, 25, 12], "Plate"));
+        run(s, "solid.box", json!({"length": 80, "width": 50, "height": 10, "corner": [0, 0, 20], "body_name": "Lid", "operation": "new"}));
+        run(s, "solid.hole", bore([40, 25, 30], "Lid"));
+    });
+    let inspect = |s: &mut Session| run(s, "drawing.dimension.inspect", json!({"dimension": hole}));
+    let lost = inspect(&mut s);
+    assert_eq!(lost["status"], "lost", "{lost}");
+    let follows = lost["record"]["tolerance_from"].clone();
+    assert!(follows.is_object(), "{lost}");
+    for (rim, same_hole) in [([46, 33, 1], true), ([46, 33, 12], true), ([71, 33, 12], false), ([46, 33, 30], false)] {
+        let steps = s.undo.len();
+        let repaired = run(&mut s, "drawing.dimension.repair", json!({"dimension": hole, "slot": "edge", "pick": {"edge": rim}}));
+        assert_eq!((&repaired["status"], s.undo.len()), (&json!("ok"), steps + 1), "{rim:?}: {repaired}");
+        let text = diameter_sign(repaired["text"].as_str().unwrap());
+        assert_eq!(text, if same_hole { "⌀20.00 H7" } else { "⌀20.00" }, "{rim:?}: {repaired}");
+        assert_eq!(repaired["record"].get("tolerance_from"), same_hole.then_some(&follows), "{rim:?}: {repaired}");
+        assert_eq!(repaired["warnings"].to_string().contains("no longer shows the tolerance"), !same_hole, "{rim:?}: {repaired}");
+        run(&mut s, "edit.undo", json!({}));
+        let undone = inspect(&mut s);
+        assert_eq!((&undone["status"], &undone["record"]), (&lost["status"], &lost["record"]), "{rim:?}: undone, it follows the sketch's again");
+    }
+}
+
+/// The plate extruded anew from its sketch is another feature's body, so every dimension is lost. Each
+/// reference repaired to where the sketch's dimension measures still follows that one: a side, the hole,
+/// a corner and the hole's centre. The far side reads the same 80, but isn't the side the sketch dimensions.
+#[test]
+fn a_repair_to_what_the_sketch_dimensions_keeps_its_tolerance() {
+    let (mut s, _, drawn) = toleranced_plate();
+    let extrude = s.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Extrude { .. })).unwrap().id;
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.delete", json!({"feature": extrude}));
+        run(s, "solid.extrude", json!({"sketch": "Plate", "distance": 12, "body_name": "Plate"}));
+    });
+    let repair = |s: &mut Session, dimension: &Value, slot: &str, pick: Value| {
+        let reply = run(s, "drawing.dimension.repair", json!({"dimension": dimension, "slot": slot, "pick": pick}));
+        let left = reply["warnings"].to_string().contains("no longer shows the tolerance");
+        assert_eq!(reply["record"].get("tolerance_from").is_none(), left, "{reply}");
+        (reply["text"].as_str().map(diameter_sign), left)
+    };
+    let [width, hole, height, across] = &drawn;
+    assert_eq!(repair(&mut s, width, "edge", json!({"edge": [40, 50, 0]})), (Some("80.00".into()), true));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(repair(&mut s, width, "edge", json!({"edge": [40, 0, 0]})), (Some("80.00 ±0.10".into()), false));
+    assert_eq!(repair(&mut s, hole, "edge", json!({"edge": [46, 33, 0]})), (Some("⌀20.00 H7".into()), false));
+    assert_eq!(repair(&mut s, height, "edge", json!({"edge": [80, 25, 0]})), (Some("50.00".into()), false));
+    let centre_first =
+        run(&mut s, "drawing.dimension.inspect", json!({"dimension": across}))["record"]["kind"]["linear"]["a"]["centre"] == json!(true);
+    let [corner, centre] = if centre_first { ["b", "a"] } else { ["a", "b"] };
+    assert_eq!(repair(&mut s, across, corner, json!({"corner": [0, 0, 0]})), (None, false), "its other end is still lost");
+    assert_eq!(repair(&mut s, across, centre, json!({"corner": {"centre": [46, 33, 0]}})), (Some("40.00".into()), false));
+}
+
 /// Another direction measures another size, even where it reads the same: the 60 across a square
 /// plate from corner to corner is 60 up it too, and the sketch's tolerance is only of the one across.
 /// The edit says it no longer shows it, and may give the dimension one of its own at once.

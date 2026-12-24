@@ -35,6 +35,7 @@ use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
 use super::CommandSpec;
+use super::drawing_model_dimensions::{one_wall, shown_as};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{
     Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out, paper_group,
@@ -136,7 +137,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              now, {edge}, {corner} or {face} (an angle's axis takes a face of its cylinder or cone, its edge an edge), each as add takes it but without path \
              (it keeps its own); a candidate inspect lists \
              of the slot's kind passes back as it stands → what drawing.dimension.inspect answers for it. Saved by name; its id, \
-             view, place and settings stay, and one the view can't measure is refused. One undo step; no model is evaluated.",
+             view, place and settings stay, and one the view can't measure is refused. Unless the pick is what the sketch dimension it was brought \
+             in from measures, it no longer shows that one's tolerance (a warning says so). One undo step; no model is evaluated.",
         ),
     CommandSpec::new(ATTACH, "Attach Drawing Dimension", crate::checked!("drawing.dimension.attach", attach)).begins_edit_when(crate::edit_start::not_a_dry_run)
         .icon("dimension")
@@ -683,6 +685,9 @@ fn placement_offset(
     Some(default)
 }
 
+/// The dimension's lost or ambiguous reference put onto the pick ([`repair_reference`]), and what
+/// inspect answers for it. It goes on following a sketch dimension's tolerance only where that one
+/// measures what was picked ([`still_sketched`]), and says so when it stops, as an attach does.
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RepairParams = crate::schema::read(REPAIR, p)?;
     let id = request.dimension.0;
@@ -693,11 +698,15 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         .read_on(d, &[(id, view)], solidcraft_doc::Document::resolve_dimensions)
         .map_err(|e| bad(REPAIR, e.to_string()))?;
     let now = read.into_iter().next().map(|r| r.status).ok_or_else(unknown)?;
+    let mut left = None;
     repair_reference(s, REPAIR, now, |s, copy| {
         let view = copy.dimension(id).map(|d| d.view).ok_or_else(unknown)?;
         let drawn = crate::drawing_view::drawn_view(s, copy, view).ok();
         let record = copy.dimension_index(id).and_then(|at| copy.dimensions.get_mut(at)).map(Arc::make_mut).ok_or_else(unknown)?;
         slot(&mut record.kind, request.slot)?.take(s, REPAIR, &request.pick, drawn.as_ref())?;
+        if drawn.as_ref().is_none_or(|drawn| !still_sketched(s, record, request.slot, &drawn.view.basis)) {
+            left = record.tolerance_from.take();
+        }
         // As add has it: two silhouettes of one cylinder are its diameter, a cylinder dimension.
         if let DimensionKind::Silhouettes { a, b, .. } = &record.kind
             && let Ok(DimensionKind::Cylinder { .. }) = s.doc.silhouettes_kind(&s.model, a.clone(), b.clone(), None)
@@ -717,10 +726,28 @@ fn repair(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    answer(s, REPAIR, id)
+    let warnings = no_longer_followed(s, left);
+    answer_with(s, REPAIR, id, warnings)
+}
+
+/// Whether the reference `at` of `dimension`, just repaired, is what the sketch dimension whose
+/// tolerance it follows measures there: what Model Dimensions finds for that one now ([`shown_as`]),
+/// on a view looking along `basis`. The value can't tell, as another hole of the size reads the
+/// same. A circle, or its centre, is found at either rim of the wall the sketch made ([`one_wall`]).
+fn still_sketched(s: &Session, dimension: &Dimension, at: SlotParam, basis: &cad_values::Plane) -> bool {
+    let Some(ModelDimension::Sketch { sketch, constraint }) = &dimension.tolerance_from else { return false };
+    let mut kind = dimension.kind.clone();
+    let Ok(repaired) = slot(&mut kind, at) else { return false };
+    let radial = matches!(dimension.kind, DimensionKind::Radial { .. });
+    let circle = repaired.circle(radial);
+    shown_as(s, *sketch, constraint, basis).iter_mut().filter_map(|shown| slot(shown, at).ok()).any(|found| match (found.circle(radial), &circle) {
+        (Some(a), Some(b)) => one_wall(s, *sketch, &a, b),
+        _ => found == repaired,
+    })
 }
 
 /// One reference of a record on a copy of the open drawing, for a repair to put a new name into.
+#[derive(PartialEq)]
 pub(super) enum Slot<'a> {
     Edge(&'a mut ModelEdge),
     Point(&'a mut ModelPoint),
@@ -790,6 +817,18 @@ impl Slot<'_> {
             (reference, _) => return Err(reference.refused(cmd)),
         }
         Ok(())
+    }
+
+    /// The circle or arc it names: a `radial` dimension's edge, or the one its point is the centre of.
+    fn circle(&self, radial: bool) -> Option<ModelEdge> {
+        match self {
+            Slot::Edge(edge) if radial => Some(ModelEdge::clone(edge)),
+            Slot::Point(ModelPoint::Body(point)) if point.centre => {
+                let name = point.edges.first()?.clone();
+                Some(ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name, path: point.path.clone() })
+            }
+            _ => None,
+        }
     }
 
     /// Why a pick of another kind doesn't go into this reference: the kind it takes.

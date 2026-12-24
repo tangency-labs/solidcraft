@@ -497,6 +497,24 @@ fn sketch_measure(
     }
 }
 
+/// How dimension `constraint` of the design's own sketch `sketch` shows on a view looking along
+/// `basis`, as the model is now: each measure this command would try for it there, in turn; none
+/// when it wouldn't bring it in.
+pub(super) fn shown_as(s: &Session, sketch: u64, constraint: &str, basis: &Plane) -> Vec<DimensionKind> {
+    if s.doc.feature(sketch).is_none_or(|f| f.component != 0) {
+        return Vec::new();
+    }
+    let state = s.model.state();
+    let found = state.sketch(sketch).and_then(|ss| ss.sketch.constraints.iter().find(|c| c.id == constraint).map(|c| (ss, c)));
+    let mut next = found.and_then(|(ss, c)| sketch_measure(s, &state, ss, c, basis).ok());
+    let mut kinds = Vec::new();
+    while let Some(measure) = next {
+        kinds.push(measure.kind);
+        next = measure.or.map(|other| *other);
+    }
+    kinds
+}
+
 /// `tried` as one measure: the first, falling back on each next one in turn; at most
 /// [`MAX_TRIED`] of them.
 fn chain(mut tried: Vec<Measure>) -> Option<Measure> {
@@ -572,6 +590,18 @@ fn walls(s: &Session, edge: &ModelEdge) -> Vec<ModelFace> {
         }
     }
     out
+}
+
+/// Whether circles `a` and `b` bound one cylinder that a feature made from sketch `sketch`, as a
+/// hole's two rims do: its size and its centre are the sketch's at either. Another hole of the size,
+/// on the same axis too, has a wall of its own.
+pub(super) fn one_wall(s: &Session, sketch: u64, a: &ModelEdge, b: &ModelEdge) -> bool {
+    let from_sketch = |wall: &ModelFace| {
+        let maker = made_by(&wall.name).and_then(|id| s.doc.feature(id));
+        maker.is_some_and(|f| f.kind.input_sketches().contains(&sketch))
+    };
+    let beside = walls(s, b);
+    walls(s, a).iter().any(|wall| from_sketch(wall) && beside.contains(wall))
 }
 
 /// The paper direction of sketch axis `axis` on a view looking along `basis`: the view's
