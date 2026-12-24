@@ -138,6 +138,7 @@ pub fn encoded_identity(body: &Body) -> EncodedIdentity {
         ops: _,
         outline: _,
         volume: _,
+        rough: _,
         mass: _,
         bounds: _,
         ray_kept: _,
