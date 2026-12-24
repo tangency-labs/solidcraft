@@ -585,12 +585,12 @@ fn continued(
         return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new(), grew));
     }
     let (out, splits) = if shells.len() == 1 {
-        crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
+        crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body], 0.0)?
     } else {
         let (mut joined, mut splits) = (Vec::new(), Vec::new());
         for pieces in shells {
             if pieces.len() > 1 {
-                let (piece, made) = crate::surfaces::sewn_split(pieces)?;
+                let (piece, made) = crate::surfaces::sewn_split(pieces, 0.0)?;
                 joined.push(piece);
                 splits.extend(made);
             } else {
@@ -701,10 +701,10 @@ fn crease(side: usize, cont: usize) -> KernelError {
 }
 
 /// A face's faces with their histories, as [`crate::surfaces::sheet_of`] takes them.
-type Piece = (brep::Brep, Vec<FaceProv>);
+pub(crate) type Piece = (brep::Brep, Vec<FaceProv>);
 
 /// The faces `rest` of `r` (each with whether to turn it over) as one piece, each face kept.
-fn kept_piece(r: &brep::Brep, rest: &[(usize, bool)]) -> Result<Piece> {
+pub(crate) fn kept_piece(r: &brep::Brep, rest: &[(usize, bool)]) -> Result<Piece> {
     let c = Parts::of(r, rest)?.canonical()?;
     let kept = c
         .faces
@@ -921,7 +921,7 @@ fn sewn_along(body: &Body, out: &Body, along: &[Along], grow: &BTreeMap<usize, B
 }
 
 /// The faces of `r` in the groups that shared edges connect, each in face order.
-fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
+pub(crate) fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
     let mut group: Vec<usize> = (0..r.faces.len()).collect();
     for e in &r.edges {
         let mut uses = e.uses.iter().map(|u| u.face as usize);
@@ -1080,7 +1080,7 @@ fn grown(body: &Body, r: &brep::Brep, picked: &[(usize, usize)]) -> Result<Grown
 }
 
 /// The faces that share an edge with face `f` of `r`.
-fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
+pub(crate) fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
     r.edges
         .iter()
         .filter(|e| e.uses.iter().any(|u| u.face as usize == f))
@@ -1095,6 +1095,15 @@ fn neighbours(r: &brep::Brep, f: usize) -> BTreeSet<usize> {
 /// the edges they share ([`meets_off_shared`]); at the corners its sides run past it is read
 /// too ([`runs_free`]).
 fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<()> {
+    match crossed_face(body, r, f, piece, skip)? {
+        Some(h) => Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface"))),
+        None => Ok(()),
+    }
+}
+
+/// The first face of `body` (record `r`), but those in `skip`, that `piece` (made from its face
+/// `f`) crosses or ends on, as [`crosses_nothing`] tells it.
+pub(crate) fn crossed_face(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[usize]) -> Result<Option<usize>> {
     let near = neighbours(r, f);
     for h in 0..r.faces.len() {
         if h == f || skip.contains(&h) {
@@ -1103,14 +1112,14 @@ fn crosses_nothing(body: &Body, r: &brep::Brep, f: usize, piece: &Body, skip: &[
         let crosses =
             if near.contains(&h) { meets_off_shared(piece, body, h, &shared_edges(r, f, h))? } else { meet(piece, None, body, Some(&[h]))? };
         if crosses {
-            return Err(KernelError::Invalid(format!("the extended face would cross face {h} of the surface")));
+            return Ok(Some(h));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 /// The edges of `r` faces `f` and `g` both use.
-fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
+pub(crate) fn shared_edges(r: &brep::Brep, f: usize, g: usize) -> Vec<usize> {
     let uses = |e: &brep::Edge, x: usize| e.uses.iter().any(|u| u.face as usize == x);
     r.edges.iter().enumerate().filter(|(_, e)| uses(e, f) && uses(e, g)).map(|(i, _)| i).collect()
 }
@@ -1132,7 +1141,9 @@ fn meets_off_shared(piece: &Body, body: &Body, g: usize, shared: &[usize]) -> Re
     for (cut, indices) in met.into_iter().flatten() {
         for i in indices {
             let e = cut.record().edges.get(i).ok_or_else(|| failed("crossing", "the imprint edge is missing"))?;
-            let on = ops.curve_on_edges(order, shared, e.parameters(), e.interval, tol).map_err(|err| failed("crossing", err.to_string()))?;
+            let on = ops
+                .curve_on_edges(order, shared, e.parameters(), e.interval, tol)
+                .map_err(|err| crate::body::ops_failure("SMLib extend: crossing", err))?;
             if !on {
                 return Ok(true);
             }
@@ -1869,7 +1880,7 @@ fn first_length(body: &Body, r: &brep::Brep, edges: impl IntoIterator<Item = usi
 
 /// Whether failure `e` is the work's own rather than the extension's answer: the kernel failed
 /// inside, or the work on this thread was stopped (cancelled, or its allowance spent).
-fn halts(e: &KernelError) -> bool {
+pub(crate) fn halts(e: &KernelError) -> bool {
     matches!(e, KernelError::Internal(_)) || stopped()
 }
 

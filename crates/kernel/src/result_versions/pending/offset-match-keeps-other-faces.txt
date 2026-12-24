@@ -1,0 +1,1 @@
+offset: Surface Match keeps a sheet's other faces, joined to the rebuilt face where it still meets them, and rebuilds the picked one of several coplanar faces (#36287)
