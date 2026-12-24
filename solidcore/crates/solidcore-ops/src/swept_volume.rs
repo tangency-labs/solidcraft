@@ -416,7 +416,10 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
 fn unjoined(e: &Error) -> bool {
     match e {
         Error::Unsupported(why) => *why == NOT_JOINED,
-        Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
+        Error::NotSolid
+        | Error::NotSolidBecause(_)
+        | Error::Empty
+        | Error::UnionLostMaterial { .. } => true,
         e => e.is_generic_kernel_failure(),
     }
 }

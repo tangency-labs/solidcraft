@@ -22,6 +22,7 @@ use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
     matched_tolerances, sized_tolerances, CarriedTolerance,
 };
+use solidcore::curve::curve::CurveKind;
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
@@ -46,7 +47,7 @@ use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
-use crate::measure::{locate_points_with_tolerances, Located};
+use crate::measure::{inside, locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
 use crate::{Error, Order, PointLocation, Result};
 
@@ -855,10 +856,20 @@ impl Witnesses {
 /// with the seam vertex of two of the pocket's walls located in the result's void, over 1.2 mm
 /// from any face (#20515's run-on of a round across an arched pocket). A lost operand keeps
 /// vertices clear of the other operand, as the tube's far end was.
+///
+/// Not every loss leaves a vertex outside. A cylinder has one vertex on each rim: of five fanned
+/// out by half a degree, the last lost the strip of its wall that stood out of the others, and
+/// its two vertices lay on the wall's other side, which was kept (#38554). So points inside the
+/// operands' curved edges are held too ([`edge_points`]). Such a point is a witness only where it
+/// lies outside every other operand. There the union's boundary runs through it, so a right
+/// result has it on a vertex, an edge or a face, which the classifier finds by distance before it
+/// fires any ray, and a point it places in the void is lost.
 #[derive(Default)]
 struct Held {
     /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
     points: Vec<([f64; 3], f64, usize)>,
+    /// Points inside the operands' curved edges, as `points`.
+    on_edges: Vec<([f64; 3], f64, usize)>,
     /// Copies of the operands, which the boolean consumes.
     operands: Vec<Brep>,
 }
@@ -870,7 +881,18 @@ impl Held {
             for (i, b) in operands.iter().enumerate() {
                 held.points
                     .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                held.on_edges
+                    .extend(edge_points(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
                 held.operands.push(brep_copy(k, b)?);
+            }
+            // the merge may take faces of two operands for one where they lie within their
+            // tolerances of each other, so an edge may move by all of these together
+            let moved: f64 = operands
+                .iter()
+                .map(|b| brep_zone_tol_3d(k, b, SmallTopoType::NormalSize))
+                .sum();
+            for (_, tol, _) in &mut held.on_edges {
+                *tol = [*tol, moved].iter().sum();
             }
         }
         Ok(held)
@@ -888,29 +910,96 @@ impl Held {
         })
     }
 
-    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves a vertex of an
-    /// operand, clear of the other operands' boundaries, in its void.
+    /// Whether the point `at` (tolerance `tol`) of operand `of` lies outside every other
+    /// operand, clear of its boundary.
+    fn outside_others(&self, k: &Kernel, at: [f64; 3], tol: f64, of: usize) -> bool {
+        self.operands
+            .iter()
+            .enumerate()
+            .all(|(j, b)| j == of || located_in_void(k, b, &[(at, tol)]) == [true])
+    }
+
+    /// `done` as it is, or [`Error::UnionLostMaterial`] for a result that leaves in its void a
+    /// vertex of an operand, clear of the other operands' boundaries, or a point of an operand's
+    /// curved edge that lies outside all the others.
     fn refute(&self, k: &Kernel, done: Done) -> Done {
         let Done::Body(result, outward) = done else {
             return done;
         };
-        let points: Vec<([f64; 3], f64)> =
-            self.points.iter().map(|&(p, tol, _)| (p, tol)).collect();
-        let located = locate_points_with_tolerances(k, &result, &points);
-        let lost = self.points.iter().zip(located).find(|(&(at, tol, of), l)| {
+        let in_void = |held: &[([f64; 3], f64, usize)]| {
+            let points: Vec<([f64; 3], f64)> = held.iter().map(|&(p, tol, _)| (p, tol)).collect();
+            located_in_void(k, &result, &points)
+        };
+        let lost = self
+            .points
+            .iter()
+            .zip(in_void(&self.points))
+            .find(|&(&(at, tol, of), void)| void && !self.on_another(k, at, tol, of))
+            .or_else(|| {
+                self.on_edges
+                    .iter()
+                    .zip(in_void(&self.on_edges))
+                    .find(|&(&(at, tol, of), void)| void && self.outside_others(k, at, tol, of))
+            });
+        match lost {
+            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
+            None => Done::Body(result, outward),
+        }
+    }
+}
+
+/// Whether each of `points` (point and 3D zone tolerance) lies in a void region of `b`, clear of
+/// its boundary. A point the kernel cannot place does not.
+fn located_in_void(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Vec<bool> {
+    locate_points_with_tolerances(k, b, points)
+        .iter()
+        .map(|l| {
             matches!(
                 l,
                 Ok(Located::InRegion {
                     material: Some(false),
                     ..
                 })
-            ) && !self.on_another(k, at, tol, of)
-        });
-        match lost {
-            Some((&(at, _, _), _)) => Done::Refused(Error::UnionLostMaterial { at }),
-            None => Done::Body(result, outward),
+            )
+        })
+        .collect()
+}
+
+/// Points inside the curved edges of `b`, each with its 3D zone tolerance: the middle of an edge
+/// between two vertices, and the quarter points of one that closes on itself, whose only vertex
+/// says nothing of its far side. A straight edge gives none: only its vertices are
+/// looked at, so a body of flat faces costs nothing more. An edge whose curve does not evaluate
+/// gives none either.
+fn edge_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    let mut points = Vec::new();
+    for &e in b.edge_list() {
+        let edge = b.edge(e)?;
+        let Some(curve) = edge
+            .curve
+            .as_ref()
+            .filter(|c| !matches!(c.kind(), CurveKind::Line(_)))
+        else {
+            continue;
+        };
+        let tol = if edge.tolerance.is_finite() && edge.tolerance > 0.0 {
+            zone_tol3d(k, edge.tolerance)
+        } else {
+            body_tol
+        };
+        let count = if matches!(solidcore::topology::edge::is_closed(b, e), Ok(true)) {
+            3
+        } else {
+            1
+        };
+        for i in 1..=count {
+            let t = inside(edge.interval.min(), edge.interval.max(), i, count);
+            if let Ok(p) = curve.evaluate_point(k, t) {
+                points.push(([p.x, p.y, p.z], tol.max(body_tol)));
+            }
         }
     }
+    Ok(points)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
@@ -1337,6 +1426,46 @@ mod tests {
 
     fn all_fixes() {
         session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    }
+
+    /// #38554: two cylinders of radius 1.4 from one base centre, 16 and 15 long, the shorter turned
+    /// half a degree towards -x of its own frame, away from its seam. Its two vertices lie inside
+    /// the longer one: at height `t` the seam stands `1.4 cos 0.5° - t sin 0.5°` from the axis, less
+    /// than 1.4, between the caps (`1.4 sin 0.5°` = 0.012 above the base, and 0.99 under the top).
+    /// The far side of its end stands `15 sin 0.5°` = 0.13 further out than the wall. The longer
+    /// cylinder alone is no union of the two, and a body that holds both is not refused.
+    #[test]
+    fn a_union_that_drops_a_wall_whose_vertices_lie_inside_the_rest_is_refused() {
+        all_fixes();
+        let (s, c) = (0.008_726_535_498_373_935, 0.999_961_923_064_171_3);
+        let long = make_cylinder([0.0; 3], 1.4, 16.0).unwrap();
+        let turned = make_cylinder([0.0; 3], 1.4, 15.0).unwrap();
+        // rows: the images of x (the seam's side), y and z, then the move
+        turned
+            .transform(&[
+                [0.0, -c, s, 0.0],
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, s, c, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let wide = make_cylinder([0.0, 0.0, -1.0], 2.0, 18.0).unwrap();
+        let copy = |k: &mut Kernel, b: &Body| read_locked(b, |b| brep_copy(k, b));
+        let refuted = |result: &Body| {
+            run_on("union_all", &[("a", &long), ("b", &turned)], |k| {
+                let (a, b, r) = (copy(k, &long)?, copy(k, &turned)?, copy(k, result)?);
+                let inside = vertices(k, &b)?;
+                assert!(!inside.is_empty() && !located_in_void(k, &a, &inside).contains(&true));
+                let held = Held::of(k, &[&a, &b], Expect::SOLID)?;
+                Ok(held.refute(k, Done::Body(Box::new(r), None)))
+            })
+            .unwrap()
+        };
+        assert!(matches!(
+            refuted(&long),
+            Done::Refused(Error::UnionLostMaterial { .. })
+        ));
+        assert!(matches!(refuted(&wide), Done::Body(..)));
     }
 
     #[test]

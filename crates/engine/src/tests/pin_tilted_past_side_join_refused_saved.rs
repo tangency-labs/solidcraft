@@ -77,3 +77,27 @@ fn a_join_of_a_wedge_at_a_shared_corner_refused_by_0_69_0_builds_when_its_design
     let joined = volume(&mut s);
     assert!((joined - plate - wedge).abs() < 2e-4, "rebuilt: {joined} against {}", plate + wedge);
 }
+
+/// #38554: `cylinder-fan-join-lost-a-wall-0.69.0.sc`, saved by SolidCraft 0.69.0, is five cylinders
+/// fanned out by half a degree and joined (Combine1). 0.69.0 lost the strip of the last one's wall
+/// that stands out of the others and saved 120.0773 mm³ of 123.6484 (the area of the five rectangles
+/// a plane beside the axes cuts, integrated over its distance from them), with no message.
+///
+/// The design opens as saved and the note says the body came out differently. After Undo the join
+/// holds everything, or it is refused and the five stand apart, each `pi r² h`.
+#[test]
+fn a_join_that_lost_a_wall_in_0_69_0_is_told_when_its_design_is_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cylinder-fan-join-lost-a-wall-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = [("B0", 120.07734645806735, 79)];
+    holds(&mut s, "shown as saved", &saved);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B0 came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &saved);
+    run(&mut s, "edit.undo", json!({}));
+    let bodies: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+    let (r, h) = (1.4345490630652464, 16.896071059516633);
+    let want = if refusal(&s, "Combine1").is_some() { vec![PI * r * r * h; 5] } else { vec![123.648404] };
+    assert!(bodies.len() == want.len() && bodies.iter().zip(&want).all(|(b, w)| rel(*b, *w) < 1e-6), "rebuilt: {bodies:?} against {want:?}");
+}

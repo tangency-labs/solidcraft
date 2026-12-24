@@ -3796,7 +3796,7 @@ pub const EDGE_POINTS_MAX: u32 = 64;
     clippy::float_arithmetic,
     reason = "a sample parameter ops chooses, not a geometric quantity (docs/layers.md)"
 )]
-fn inside(lo: f64, hi: f64, i: u32, n: u32) -> f64 {
+pub(crate) fn inside(lo: f64, hi: f64, i: u32, n: u32) -> f64 {
     lo + (hi - lo) * (f64::from(i) / (f64::from(n) + 1.0))
 }
 

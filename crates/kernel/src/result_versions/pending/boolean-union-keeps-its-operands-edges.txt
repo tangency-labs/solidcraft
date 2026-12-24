@@ -1,0 +1,1 @@
+boolean: a union that leaves a point of a solid operand's curved edge outside its material is refused, not returned with that operand's wall lost (#38554)
