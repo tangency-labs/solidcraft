@@ -849,7 +849,10 @@ pub fn placements(id: &str) -> Vec<Placement> {
                             "DRAWING REVIEW" => "Review",
                             tab => tab,
                         }),
-                        group: if panel_label(section.tab, section.panel) == "PMI" { "PMI".into() } else { word_cased(section.panel) },
+                        group: match panel_label(section.tab, section.panel) {
+                            acronym @ ("PMI" | "GD&T") => acronym.into(),
+                            panel => word_cased(panel),
+                        },
                         label: if in_menu { command.label } else { ribbon_button_label(command) }.into(),
                         in_menu,
                     });
