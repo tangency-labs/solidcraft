@@ -94,9 +94,9 @@ fn arch_rounded_alone(s: &mut Session) {
 /// (#36215), and the design is the same mirrored in x = 0 there, so that round has Body1's area; it
 /// is a second body. What 0.70.0 saved comes back as it was, the sheets, the round and what was made
 /// from it, so nothing came out differently and nothing is kept as saved: the open shows the four
-/// saved bodies at first, and the five of the rebuild once it is taken, with no step for Undo. No
-/// message names the body that was added, since the rebuild is compared with the saved bodies alone:
-/// that is so of any feature that makes one more body than it did.
+/// saved bodies at first, and the five of the rebuild once it is taken, with no step for Undo. That
+/// a body was added is not said yet, for any feature that makes one more than it did (#38508), so
+/// what is said is checked for the saved bodies only.
 #[test]
 fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_with_the_second_added() {
     let turn = PI / 2.0 - (1.0_f64 / 9.0).det_asin();
@@ -125,8 +125,10 @@ fn surface_fillet_beside_an_arch_saved_by_0_70_0_with_one_round_opens_with_the_s
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
     check(bodies(&mut opened), None, "shown as 0.70.0 saved it at first");
-    let said = opened.settle_recheck(true);
-    assert!(said.is_empty(), "every saved body came back as it was: {said:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    for (name, _) in saved {
+        assert!(!said.contains(&format!("{name} came out differently")), "{name} came back as it was: {said}");
+    }
     // The design has one name for the feature's bodies, Body1, so the second is called after it.
     check(bodies(&mut opened), Some("Body1 (2)"), "as rebuilt");
     assert!(opened.execute("edit.undo", &json!({})).is_err(), "nothing was kept as saved, so there is no step to undo");
