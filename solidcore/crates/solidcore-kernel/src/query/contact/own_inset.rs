@@ -312,6 +312,44 @@ pub(super) fn keeps_off(
     Ok(true)
 }
 
+/// Whether the inset over the piece `leaf`, alone in the part `a`, `above` it on its `side`, is told to
+/// be regular: at each of its points it has a tangent plane, the one of the base below.
+///
+/// An inset by more than the radius the base bends with folds back on itself in cusps. A cusp has no
+/// tangent plane, so it can be nearest to a face without the line between them being square to
+/// anything. The inset's derivative along a direction of the base is the base's own, changed by the
+/// matrix `S_i . S_j - (x - S) . S_ij` with `x` the inset's point over `S`: where that is positive
+/// definite the inset runs on as the base does. It is the matrix of the module docs at the one point
+/// `S`, so [`Bends::is_convex`] over the piece itself tells it. A plane's inset is a plane: that is told
+/// by its points, as its net may be drawn to a point, where the matrix is 0.
+///
+/// Pinned by `a_face_that_bends_more_than_its_wall_is_not_told_clear_of_its_inset`: without it a cusp
+/// 5.76 from its face passes for one farther than 5.93.
+pub(super) fn is_regular(
+    (a, leaf): (&Part, &Leaf),
+    (above, side): (f64, f64),
+    binomials: &Binomials,
+) -> Result<bool> {
+    let (least, most) = a.extent_along(a.up());
+    let [(_, long), (_, wide)] = a.spans;
+    let across = long.min(wide);
+    // (a small piece of any surface is nearly flat: it must be so for its size too, 16 times flatter
+    // than one that bends with the radius `above`)
+    if leaf.hull.is_flat(a.up()) && 128.0 * above * (most - least) <= across * across {
+        return Ok(true);
+    }
+    let Some(cone) = a.cone(binomials)?.filter(|c| c.cos > 0.5) else {
+        return Ok(false);
+    };
+    let over = Over {
+        part: a,
+        cone,
+        side,
+        above,
+    };
+    Ok(leaf.bends(binomials)?.is_convex(&over))
+}
+
 /// How far two pieces lie apart at most where they count alike: with `X / W` and `Y / V` for them,
 /// `(X V - Y W) / (W V)`.
 fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {

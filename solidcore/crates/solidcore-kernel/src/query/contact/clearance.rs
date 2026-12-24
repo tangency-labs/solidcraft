@@ -34,8 +34,9 @@
 //! 4. no point of `B` is higher than `w - gap` over a tangent plane of `A`, on the side `F` lies on
 //!    (its normals are positive combinations of the control vectors of `S_u x S_v`).
 //!
-//! 3 and 4 need a tangent plane at every point inside `F`: a face with a crease is not proved. And
-//! they tell of the inside of `F` alone. All of it is told by 1, by
+//! 3 and 4 need a tangent plane at every point inside `F`: a face with a crease is not proved, nor an
+//! inset that may fold back on itself in cusps ([`super::own_inset`]). And they tell of the inside of
+//! `F` alone. All of it is told by 1, by
 //! 5. the inset of `A`, its normals within a cone, farther than the gap from `B` along one
 //!    direction.
 //!
@@ -72,7 +73,6 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::{edgeuse::p1 as eu1, loopuse, Brep, FaceId};
 use crate::Result;
 use cad_geom::interval::{round_down, round_up};
-use std::cell::OnceCell;
 use std::rc::Rc;
 
 const OP: &str = "query::contact::FaceClearance";
@@ -247,10 +247,7 @@ impl FaceInside {
         } else {
             as_b_spline(k, &base)?
         };
-        let lines = form
-            .as_ref()
-            .and_then(|f| f.gw_nurb())
-            .and_then(|net| Lines::of(net));
+        let lines = form.as_ref().and_then(|f| f.gw_nurb()).and_then(Lines::of);
         Ok(Self {
             surface,
             of,
@@ -453,6 +450,8 @@ impl FaceClearance {
                     let jumps = creases.within(&leaf.piece);
                     inner = tangents.ahead(leaf, &s, jumps, gap, binomials)?
                         || deep > 0.0 && tangents.level((leaf, *side), &s, deep);
+                    inner = inner
+                        && (*above <= 0.0 || leaf.has_regular_inset((*above, *side), binomials)?);
                     if !inner {
                         break;
                     }

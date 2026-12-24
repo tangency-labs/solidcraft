@@ -8,7 +8,7 @@
 //! through its pieces. What is found out about a group is kept with it, as it meets many others.
 
 use super::clearance::{Box3, Tangents};
-use super::own_inset::Bends;
+use super::own_inset::{is_regular, Bends};
 use crate::geom::certified::gamma;
 use crate::math::Vec3;
 use crate::offset::construction::bernstein::{Binomials, Bounded};
@@ -80,6 +80,16 @@ impl Hull {
         let slack = (self.error + gamma(4) * self.largest) * norm1 * (1.0 + gamma(4));
         (round_down(least - slack), round_up(most + slack))
     }
+
+    /// Whether its points lie in one plane square to the unit vector `up`, as far as doubles tell.
+    pub(super) fn is_flat(&self, up: Vec3) -> bool {
+        let heights = self.points.iter();
+        let heights = heights.map(|&[x, y, z]| x * up.x + y * up.y + z * up.z);
+        let (least, most) = heights.fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| {
+            (lo.min(h), hi.max(h))
+        });
+        most - least <= 16.0 * (self.error + gamma(4) * self.largest)
+    }
 }
 
 /// A piece, with what is worked out of it once.
@@ -90,6 +100,9 @@ pub(super) struct Leaf {
     pub(super) hull: Hull,
     tangents: OnceCell<Tangents>,
     bends: OnceCell<Bends>,
+    /// Whether the inset over it is regular ([`is_regular`]): a piece belongs to one face, and that
+    /// has one inset.
+    regular: OnceCell<bool>,
 }
 
 impl Leaf {
@@ -101,6 +114,7 @@ impl Leaf {
             hull: Hull::new(points, error),
             tangents: OnceCell::new(),
             bends: OnceCell::new(),
+            regular: OnceCell::new(),
         })
     }
 
@@ -133,6 +147,22 @@ impl Leaf {
         }
         let bends = Bends::of(&self.piece, self.weight_err, binomials)?;
         Ok(self.bends.get_or_init(|| bends))
+    }
+
+    /// Whether the inset `above` it on its `side` is told to be regular all over it.
+    pub(super) fn has_regular_inset(
+        self: &Rc<Self>,
+        (above, side): (f64, f64),
+        binomials: &Binomials,
+    ) -> Result<bool> {
+        if let Some(&known) = self.regular.get() {
+            return Ok(known);
+        }
+        let regular = match Part::new(vec![Rc::clone(self)]) {
+            Some(alone) => is_regular((&alone, self), (above, side), binomials)?,
+            None => false,
+        };
+        Ok(*self.regular.get_or_init(|| regular))
     }
 
     /// Its homogeneous form, each coordinate with what it may be off by.
@@ -201,16 +231,14 @@ impl Part {
         let leaves = pieces
             .iter()
             .map(|p| Leaf::new(p.clone(), weight_err).map(Rc::new));
-        Self::new(leaves.collect::<Result<_>>()?)
+        Ok(Self::new(leaves.collect::<Result<_>>()?))
     }
 
-    fn new(leaves: Vec<Rc<Leaf>>) -> Result<Option<Rc<Self>>> {
+    fn new(leaves: Vec<Rc<Leaf>>) -> Option<Rc<Self>> {
         let hull = |[a, b, c, d]: [f64; 4], [e, f, g, h]: [f64; 4]| {
             [a.min(e), b.max(f), c.min(g), d.max(h)]
         };
-        let Some(uv) = leaves.iter().map(|l| l.piece.uv).reduce(hull) else {
-            return Ok(None);
-        };
+        let uv = leaves.iter().map(|l| l.piece.uv).reduce(hull)?;
         let mut around = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
         for leaf in &leaves {
             let (lo, hi) = leaf.hull.around();
@@ -251,7 +279,7 @@ impl Part {
             }
             each
         };
-        Ok(Some(Rc::new(Self {
+        Some(Rc::new(Self {
             leaves,
             uv,
             around,
@@ -262,7 +290,7 @@ impl Part {
             cone: OnceCell::new(),
             on: OnceCell::new(),
             halves: [OnceCell::new(), OnceCell::new()],
-        })))
+        }))
     }
 
     /// The normal in its middle; one of the axes where it has none.
@@ -382,7 +410,7 @@ impl Part {
                 high.push(second);
             }
         }
-        let (Some(low), Some(high)) = (Self::new(low)?, Self::new(high)?) else {
+        let (Some(low), Some(high)) = (Self::new(low), Self::new(high)) else {
             return Ok(None);
         };
         let [a, b] = known.get_or_init(|| [low, high]);
