@@ -5983,7 +5983,7 @@ fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_w
         let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half.clone()), axis };
         swept::turned_ball(&turned, &swept::Extent::default(), 1e-7).is_some()
     };
-    for along in [0.0, -40.0, 1e6] {
+    for along in [0.0, -40.0, 1e6, 3e10] {
         assert!(is_ball(along, 0.0), "about its ends, written at {along}");
         assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
     }
