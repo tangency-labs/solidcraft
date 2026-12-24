@@ -54,6 +54,18 @@ pub enum FilletOverflow {
     RollPast,
 }
 
+/// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point (how chamfers were built before the
+    /// choice).
+    #[default]
+    Mitre,
+    /// The corner is cut off by a flat face through the points where the chamfers' edges cross:
+    /// a triangle where three chamfers meet.
+    Facet,
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -228,6 +240,39 @@ pub enum OffsetCorners {
     /// Each face moves on its own: across the edge the offsets come apart (or cross). Designs
     /// saved before the choice existed build this way.
     Apart,
+}
+
+/// A wall Shell left thicker than asked: a feature of the body whose faces cannot be offset by
+/// the wall stays solid, and is wider than two walls (tangency-labs/solidcraft#36479). Said with
+/// the result, never silently.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ThickWall {
+    /// The feature's face over the place measured, by index in the body's face order; none where
+    /// the body does not say which.
+    pub face: Option<usize>,
+    /// The point of the hollow's wall where the wall was measured.
+    pub at: Vec3,
+    /// How thick the wall is there: the distance from `at` to the outside of the body.
+    pub thickness: f64,
+    /// The wall asked for.
+    pub asked: f64,
+}
+
+impl std::fmt::Display for ThickWall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // to a hundredth: a place to look at, not a number to model with
+        let place = |v: f64| crate::fit::trimmed_mm((v * 100.0).round() / 100.0 + 0.0);
+        let asked = crate::fit::trimmed_mm(self.asked);
+        let face = self.face.map_or_else(|| "a face".to_owned(), |i| format!("face {i}"));
+        write!(
+            f,
+            "the wall under {face} is {:.2} mm thick at ({}, {}, {}), not {asked} mm: that face cannot be moved in by {asked} mm, so the body stays solid under it",
+            self.thickness,
+            place(self.at.x),
+            place(self.at.y),
+            place(self.at.z)
+        )
+    }
 }
 
 /// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
@@ -581,6 +626,11 @@ pub trait Modelling: Backend {
     ) -> Result<Self::Form, Self::Error>;
     /// The body hollowed to `thickness`, open at the faces nearest `open`.
     fn shell(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::shell`], with each place where it left the wall thicker than asked. A kernel
+    /// that does not say gives none.
+    fn shell_with_walls(&self, body: &Self::Form, open: &[Vec3], thickness: f64) -> Result<(Self::Form, Vec<ThickWall>), Self::Error> {
+        self.shell(body, open, thickness).map(|made| (made, Vec::new()))
+    }
     /// A sheet thickened to `thickness`, to both sides when `symmetric`.
     fn thicken(&self, sheet: &Self::Form, thickness: f64, symmetric: bool) -> Result<Self::Form, Self::Error>;
     /// The faces nearest `at` moved `distance` along their normals.
@@ -623,6 +673,23 @@ pub trait Modelling: Backend {
     /// Everything `body` passes through as `motion` carries it (its swept volume), the body
     /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
     fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::swept_volume`] where the kernel joins it directly, refused where only a slower
+    /// way round would: for asking what the motion meets, with [`Modelling::swept_parts`] where it
+    /// is refused. By default the swept volume itself.
+    fn swept_volume_direct(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error> {
+        self.swept_volume(body, motion)
+    }
+    /// Bodies that together are [`Modelling::swept_volume`], not joined: for asking what the
+    /// motion meets where they do not join into one solid. By default the swept volume itself.
+    fn swept_parts(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Vec<Self::Form>, Self::Error> {
+        self.swept_volume(body, motion).map(|swept| vec![swept])
+    }
+    /// Everything `body` passes through as it is carried along `path` without turning (its
+    /// swept volume), the body unchanged: `path` is the motion of the body's points, a chain of
+    /// spans end to end. A kernel builds what it can exactly (a ball's canal, a solid of
+    /// revolution upright along a planar path) and refuses the rest by name, and refuses a path
+    /// that would carry the body back through its own swept volume rather than build it so.
+    fn swept_volume_along(&self, body: &Self::Form, path: &[PathSpan]) -> Result<Self::Form, Self::Error>;
     /// A solid through closed planar sections in order, following 0 to 16 guide `rails`
     /// (polylines from the first section to the last), `fit` saying how they reshape the
     /// sections between.

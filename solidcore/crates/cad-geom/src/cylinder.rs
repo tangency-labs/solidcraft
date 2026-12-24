@@ -1,7 +1,81 @@
 //! Points on a cylinder's wall, and the frame it was built on, on `[x, y, z]` points.
 
 use crate::det::DetMath;
-use crate::vector::{add, cross, dot, length_squared, scaled, sub};
+use crate::vector::{add, cross, dot, length_and_unit, length_squared, scaled, sub, unit};
+
+/// Whether a plane is transverse to the unit cylinder axis. Its two in-plane directions
+/// then have no axial extent, so a profile cannot be laid out on the wall. The plane's
+/// normal may have any length; a zero or non-finite normal is not transverse.
+#[must_use]
+pub fn plane_is_transverse(normal: [f64; 3], axis: [f64; 3]) -> bool {
+    length_and_unit(normal).is_some_and(|(_, n)| dot(n, axis).abs() >= 1.0 - 1e-8)
+}
+
+/// Enclose distances from the line `origin + t axis` over an axis-aligned box.
+/// Every operation rounds outward. Component dependencies may widen the enclosure,
+/// especially for tilted axes; it is a bound, not a closest-point solve.
+/// Invalid inputs, a zero axis, and arithmetic overflow return `None`.
+#[must_use]
+pub fn box_axis_distances(
+    origin: [f64; 3],
+    axis: [f64; 3],
+    lo: [f64; 3],
+    hi: [f64; 3],
+) -> Option<crate::interval::Interval> {
+    use crate::interval::Interval as I;
+    let mut v = [I::ZERO; 3];
+    for (((out, low), high), o) in v.iter_mut().zip(lo).zip(hi).zip(origin) {
+        if !low.is_finite() || !high.is_finite() || low > high || !o.is_finite() {
+            return None;
+        }
+        *out = I { lo: low, hi: high }.sub(I::point(o));
+    }
+    if axis.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let [x, y, z] = v;
+    let [a, b, c] = axis.map(I::point);
+    let cross = [
+        y.mul(c).sub(z.mul(b)),
+        z.mul(a).sub(x.mul(c)),
+        x.mul(b).sub(y.mul(a)),
+    ];
+    let norm = |v: [I; 3]| {
+        let sum = v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
+        I {
+            lo: sum.lo.max(0.0),
+            hi: sum.hi,
+        }
+        .sqrt()
+    };
+    let denominator = norm([a, b, c]);
+    if denominator.lo <= 0.0 {
+        return None;
+    }
+    let distance = norm(cross).div(denominator);
+    distance.is_finite().then_some(distance)
+}
+
+/// The range of distances from the line `origin + t axis` that a face round it keeps within.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusBand {
+    /// A point of the line.
+    pub origin: [f64; 3],
+    /// The line's direction, of any length but zero.
+    pub axis: [f64; 3],
+    /// The distances, rounded outward.
+    pub range: crate::interval::Interval,
+}
+
+impl RadiusBand {
+    /// Prove that a box lies wholly inside or wholly outside the range. Only a strict separation
+    /// from the outward-rounded distances proves it; an uncertain input never does.
+    #[must_use]
+    pub fn excludes_box(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        box_axis_distances(self.origin, self.axis, lo, hi)
+            .is_some_and(|d| d.hi < self.range.lo || d.lo > self.range.hi)
+    }
+}
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
 /// through that generator and the cylinder axis. `axis` and `way` are in the same frame.
@@ -42,6 +116,29 @@ pub fn wall_point(
         add(axis_point, scaled(axis, along_on)),
         scaled(radial, radius / r_len),
     ))
+}
+
+/// The point of the circle of `radius` round `axis` (any length) about `centre` that lies
+/// farthest along `along` (any length): the centre moved by `radius` along `along`'s part square
+/// to the axis. A drawing's dimension to the outermost point of a round edge ends there. `None`
+/// when `along` runs along the axis, so every point of the circle is as far along it, or when a
+/// direction has no length, the radius isn't over 0 or a number isn't finite.
+#[must_use]
+pub fn circle_extreme(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    radius: f64,
+    along: [f64; 3],
+) -> Option<[f64; 3]> {
+    let finite = centre.iter().all(|c| c.is_finite()) && radius.is_finite();
+    let (_, axis) = length_and_unit(axis)?;
+    let (_, along) = length_and_unit(along)?;
+    if !(finite && radius > 0.0) {
+        return None;
+    }
+    let square = sub(along, scaled(axis, dot(along, axis)));
+    let way = unit(square)?;
+    Some(add(centre, scaled(way, radius)))
 }
 
 /// The vector from `point` square towards the line through `origin` along unit `axis`.
@@ -132,6 +229,25 @@ pub fn region_half_width(
     }
 }
 
+/// Whether profiles laid on a cylinder's wall would lose how far apart they are: the sketch plane
+/// is square to the axis (`rise`, the parts of its unit x and y along the axis, both zero), so no
+/// direction of it moves a point along the wall, and two of the profiles' `centres` (`[x, y]` on
+/// the sketch) differ by more than `tol` square to `round`, the parts of x and y that move a
+/// point round it. Such profiles would all be laid at one height.
+#[must_use]
+pub fn stacks_at_one_height(
+    rise: [f64; 2],
+    [tx, ty]: [f64; 2],
+    centres: &[[f64; 2]],
+    tol: f64,
+) -> bool {
+    let lost = |[x, y]: [f64; 2]| y * tx - x * ty;
+    rise.iter().all(|k| k.abs() <= 1e-8)
+        && centres
+            .first()
+            .is_some_and(|&first| centres.iter().any(|&c| (lost(c) - lost(first)).abs() > tol))
+}
+
 /// How deep a prism through a wall's ring (outer radius `r`, inner radius `r_in`) reaches each side
 /// of the region's tangent plane, so it covers the ring under a region `w` wide at its widest (see
 /// [`region_half_width`]), for an emboss `reach` deep (its depth and overlap) and overlapping the
@@ -161,7 +277,6 @@ pub fn hull_round_axis(
     tangent: [f64; 3],
     near: f64,
 ) -> Option<[f64; 4]> {
-    let tau = std::f64::consts::TAU;
     if points.is_empty() || !near.is_finite() {
         return None;
     }
@@ -179,18 +294,120 @@ pub fn hull_round_axis(
         if !(len > 0.0 && len.is_finite() && h.is_finite()) {
             return None;
         }
-        let a = dot(off, tangent).det_atan2(dot(off, radial)) - near;
-        let a = near + (a - tau * (a / tau).round());
+        let a = angle_near(off, radial, tangent, near);
         b = [b[0].min(a), b[1].max(a), b[2].min(h), b[3].max(h)];
     }
     (b[1] - b[0] < std::f64::consts::PI && b.iter().all(|v| v.is_finite())).then_some(b)
 }
 
+/// The angle of `off` (square to the axis) from the unit `radial` towards the unit `tangent`, on
+/// the turn about the angle `near`: within a half turn of it.
+fn angle_near(off: [f64; 3], radial: [f64; 3], tangent: [f64; 3], near: f64) -> f64 {
+    on_turn_about(dot(off, tangent).det_atan2(dot(off, radial)), near)
+}
+
+/// The angle `a` on the turn about the angle `near`: whole turns added, within a half turn of it.
+pub(crate) fn on_turn_about(a: f64, near: f64) -> f64 {
+    let tau = std::f64::consts::TAU;
+    let a = a - near;
+    near + (a - tau * (a / tau).round())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vector::length;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
+        RadiusBand {
+            origin: [0.0; 3],
+            axis,
+            range: crate::interval::Interval { lo, hi },
+        }
+    }
+
+    #[test]
+    fn radius_band_boxes_straddling_inside_and_outside() {
+        // About z, [3,4] x [0,0] has radial range [3,4].
+        let d = box_axis_distances([0.0; 3], Z, [3.0, 0.0, -8.0], [4.0, 0.0, 9.0]).unwrap();
+        assert!(d.lo <= 3.0 && d.lo > 2.9999999999999);
+        assert!(d.hi >= 4.0 && d.hi < 4.0000000000001);
+        for (lo, hi, rejected) in [
+            ([3.0, 0.0, -8.0], [4.0, 0.0, 9.0], false),
+            ([-1.0; 3], [1.0; 3], true), // maximum sqrt(2), inside radius 3.5
+            ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
+        ] {
+            assert_eq!(band(Z, 3.4, 3.6).excludes_box(lo, hi), rejected);
+        }
+        // Equality at either edge of the tolerance band must survive.
+        for x in [3.0, 4.0] {
+            assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
+        }
+    }
+
+    #[test]
+    fn tilted_axis_box_distance_encloses_hand_derived_range() {
+        // The line (t,t,0); points (x,0,0), 2 <= x <= 4, have distance x/sqrt(2).
+        let d = box_axis_distances([0.0; 3], [1.0, 1.0, 0.0], [2.0, 0.0, 0.0], [4.0, 0.0, 0.0])
+            .unwrap();
+        assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
+        assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
+        assert!(band([1.0, 1.0, 0.0], 3.9, 4.1).excludes_box([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn radius_band_uncertain_inputs_never_reject() {
+        for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
+            assert!(!band(axis, 3.9, 4.1).excludes_box([0.0; 3], [1.0; 3]));
+        }
+    }
+
+    #[test]
+    fn a_circles_extreme_is_its_radius_out_along_the_direction_square_to_its_axis() {
+        // A circle of radius 50 round z about (10, 0, 5) reaches x = 60 and x = -40.
+        let centre = [10.0, 0.0, 5.0];
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [1.0, 0.0, 0.0]),
+            Some([60.0, 0.0, 5.0])
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, 50.0, [-3.0, 0.0, 0.0]),
+            Some([-40.0, 0.0, 5.0])
+        );
+        // A direction tilted out of the circle's plane keeps only its part in that plane.
+        let tilted = circle_extreme(centre, [0.0, 0.0, 2.0], 50.0, [0.0, 1.0, 1.0]);
+        let off = tilted.map(|p| length(sub(p, [10.0, 50.0, 5.0])));
+        assert!(off.is_some_and(|d| d < 1e-12), "{tilted:?}");
+        // Along the axis every point is as far; no length, no radius or not finite: none.
+        assert_eq!(circle_extreme(centre, Z, 50.0, Z), None);
+        assert_eq!(circle_extreme(centre, Z, 50.0, [0.0; 3]), None);
+        assert_eq!(
+            circle_extreme(centre, [0.0; 3], 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(circle_extreme(centre, Z, 0.0, [1.0, 0.0, 0.0]), None);
+        assert_eq!(
+            circle_extreme([f64::NAN, 0.0, 0.0], Z, 50.0, [1.0, 0.0, 0.0]),
+            None
+        );
+        assert_eq!(
+            circle_extreme(centre, Z, f64::INFINITY, [1.0, 0.0, 0.0]),
+            None
+        );
+    }
+
+    #[test]
+    fn a_plane_transverse_to_the_axis_has_no_axial_extent() {
+        assert!(plane_is_transverse(Z, Z));
+        assert!(plane_is_transverse([0.0, 0.0, -1.0], Z));
+        assert!(!plane_is_transverse([0.0, 1.0, 0.0], Z));
+        assert!(!plane_is_transverse([0.0, 0.6, 0.8], Z));
+        assert!(plane_is_transverse([0.0, 0.0, 2.5], Z));
+        assert!(!plane_is_transverse([0.0, 1.2, 1.6], Z));
+        assert!(!plane_is_transverse([0.0, 0.0, 0.0], Z));
+    }
 
     #[test]
     fn a_point_beside_the_wall_lands_on_it_and_a_rim_pick_moves_in() {
@@ -299,6 +516,23 @@ mod tests {
         let (c, lo, hi) = ([1.0, 2.0], [-3.0, -1.0], [2.0, 9.0]);
         assert_eq!(region_half_width(c, lo, hi, false), 4.0);
         assert_eq!(region_half_width(c, lo, hi, true), 7.0);
+    }
+
+    #[test]
+    fn profiles_stack_only_where_the_plane_is_square_to_the_axis() {
+        // x runs round the wall: what differs in y is lost.
+        let apart = [[0.0, 8.0], [0.0, -10.0]];
+        let level = [[-5.0, 8.0], [5.0, 8.0]];
+        let stacks =
+            |rise, centres: &[[f64; 2]]| stacks_at_one_height(rise, [1.0, 0.0], centres, 1e-6);
+        assert!(stacks([0.0, 0.0], &apart));
+        assert!(!stacks([0.0, 0.0], &level));
+        assert!(!stacks([0.0, 0.0], &[[0.0, 8.0]]));
+        assert!(!stacks([0.0, 0.0], &[]));
+        // y runs along the axis, as on an upright sketch.
+        assert!(!stacks([0.0, 1.0], &apart));
+        // x is turned a quarter: now it is x that is lost.
+        assert!(stacks_at_one_height([0.0, 0.0], [0.0, 1.0], &level, 1e-6));
     }
 
     #[test]
