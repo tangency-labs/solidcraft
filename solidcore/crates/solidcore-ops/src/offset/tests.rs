@@ -15739,10 +15739,12 @@ fn flat_walls(low: &[[f64; 3]], high: &[[f64; 3]]) -> Body {
         .0
 }
 
-/// `sheet` thickened by `t` is one valid closed solid of `faces` faces and the volume `want`.
+/// `sheet` thickened by `t` outwards is one valid closed solid of `faces` faces and the volume
+/// `want`.
 #[track_caller]
 fn thickens_to(sheet: &Body, t: f64, want: f64, faces: usize, what: &str) {
-    thicken(sheet, t, false).unwrap_or_else(|e| panic!("{what}, by {t}: {e:?}"));
+    // `flat_walls` faces the sheet inward, so a wall `t` outward is a thickness of -t
+    thicken(sheet, -t, false).unwrap_or_else(|e| panic!("{what}, by {t}: {e:?}"));
     let v = volume(sheet);
     assert!(rel(v, want) < 1e-9, "{what}, by {t}: {v} vs {want}");
     assert_eq!(sheet.counts().unwrap()[0], faces, "{what}, by {t}");
