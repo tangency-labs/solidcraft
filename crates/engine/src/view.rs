@@ -1554,7 +1554,7 @@ fn build_scene(
         })
         .flatten()
         .collect();
-    let mut thread_budget = crate::cosmetic_threads::Budget::default();
+    let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
     let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
@@ -1667,13 +1667,12 @@ fn build_scene(
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
-        if cosmetic_threads
-            && thread_budget.available()
+        if let Some(markings) = thread_markings.as_mut().filter(|m| m.marks(&body.name))
             && shown >= solidcraft_viewport::SEE_THROUGH
             && s.doc.model_body_opacity(body) >= 0.999
             && all_faces_opaque.unwrap_or_else(|| s.doc.face_colors(body).iter().all(|(_, l)| l.opacity >= 0.999))
         {
-            for (a, b) in crate::cosmetic_threads::segments_with_budget(body, &mesh, &st.threads, &mut thread_budget) {
+            for (a, b) in markings.segments(body, &mesh) {
                 sc.lines.push(SceneLine { points: vec![a, b], color: p.edge, alpha: 1.0, width: 0.85, on_top: false, motion_slot });
             }
         }
