@@ -636,9 +636,15 @@ bound (`c7_tiny_loop_parab_1e-7`). Other conics take the field path.
 segment of the cylinder's circle, s / (1 − s) is a ratio of affine functions of the point, so a
 rational curve of degree p on the cylinder has a rational parameter s(t) of degree p and an axial
 height that is a polynomial over its weight. `surface_drop_lib/cylinder_section.rs` builds it in the
-curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced. On a
+curve's own parameter with twice its degree (WR-680); a curve it does not apply to is traced.
+On a cone the same ratio holds for the point scaled about the axis to the circle's radius
+(tangency-labs/solidcraft#34987). The scale ρ is affine in the height, so the ratio's terms are linear in
+(x, y, ρ), ρ cancels, and the degrees are the cylinder's. The angle comes from the point itself and
+stays exact however near the apex the section passes: the traced fit of a section 2e-5 below an
+apex was up to 3e-4 off, several times the section's width, since a whole turn there fits within
+the drop tolerance. A curve through the apex has no angle there and is traced. On a
 plane every curve's UV image is the same curve in the plane's frame.
-Other exact pcurves (sphere, cone, torus sections) are open work.
+Other exact pcurves (sphere, torus sections) are open work.
 
 ## 6. Certification and tolerances
 
