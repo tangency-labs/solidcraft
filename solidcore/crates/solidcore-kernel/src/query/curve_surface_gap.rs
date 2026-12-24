@@ -3679,7 +3679,7 @@ pub fn curve_face_side_gap_bound(
     }
     let params = correspondence_params(range);
     let evaluated = Curve::from(curve.clone_exact());
-    let mut points = Vec::with_capacity(params.len());
+    let mut points = Vec::new();
     for &t in &params {
         k.check_cancelled(OP)?;
         let Some(p) =
@@ -3704,7 +3704,7 @@ pub fn curve_face_side_gap_bound(
     let mut best: Option<(f64, (Point2, Point2), Vec<crate::math::Point3>)> = None;
     for side in sides {
         k.check_cancelled(OP)?;
-        let mut samples = Vec::with_capacity(SIDE_SAMPLES);
+        let mut samples = Vec::new();
         for i in 0..SIDE_SAMPLES {
             let Some(q) = ignored(surface.evaluate_point(k, along(side, i as f64 * step)))? else {
                 return Ok(None);
@@ -3728,7 +3728,7 @@ pub fn curve_face_side_gap_bound(
     let Some((_, side, samples)) = best else {
         return Ok(None);
     };
-    let mut uvs = Vec::with_capacity(points.len());
+    let mut uvs = Vec::new();
     for &p in &points {
         k.check_cancelled(OP)?;
         let (mut at, mut near) = (0.0, f64::INFINITY);
