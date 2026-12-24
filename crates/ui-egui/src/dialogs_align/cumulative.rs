@@ -27,7 +27,9 @@ struct Match {
 pub(crate) struct Draft {
     kept: Vec<Match>,
     moving: Option<Moving>,
-    revision: u64,
+    /// The model the matches were picked on ([`solidcraft_engine::Session::model_revision`]):
+    /// hiding or selecting something leaves them valid.
+    model_revision: u64,
     flip: bool,
     frame_axis: usize,
 }
@@ -236,7 +238,7 @@ impl Draft {
     }
 
     fn stale(&self, app: &SolveApp) -> bool {
-        !self.kept.is_empty() && self.revision != app.session.revision
+        !self.kept.is_empty() && self.model_revision != app.session.model_revision()
     }
 
     fn candidate(&self, app: &SolveApp, d: &Dialog) -> Result<(Moving, Match), String> {
@@ -361,10 +363,10 @@ fn reset_picks(d: &mut Dialog) {
     d.error = None;
 }
 
-fn change(d: &mut Dialog, revision: u64, next: Option<(Moving, Match)>, clear: bool) {
+fn change(d: &mut Dialog, model_revision: u64, next: Option<(Moving, Match)>, clear: bool) {
     let Some(draft) = d.align_matches.as_deref_mut() else { return };
     if let Some((moving, pair)) = next {
-        draft.revision = revision;
+        draft.model_revision = model_revision;
         draft.moving = Some(moving);
         draft.kept.push(pair);
     } else {
@@ -493,7 +495,7 @@ pub(crate) fn rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> 
     }
     if (add && next.is_some()) || undo || clear {
         crate::dialog_drag_undo::before_change(d);
-        change(d, app.session.revision, if add { next } else { None }, clear);
+        change(d, app.session.model_revision(), if add { next } else { None }, clear);
     }
     true
 }

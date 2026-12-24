@@ -192,6 +192,28 @@ fn undo_brings_removed_matches_back_after_a_click_on_empty_space() {
     }
 }
 
+/// Hiding a body or showing it again changes no model, so the matches picked on it stay good. A
+/// change to the model does make them stale, and OK is refused (review of #37748).
+#[test]
+fn kept_matches_outlast_hiding_a_body_but_not_a_change_to_the_model() {
+    let mut h = plate_and_peg();
+    align_click(&mut h, "Cumulative snap");
+    click_edge(&mut h, Vec3::new(104., 20., 0.));
+    click_edge(&mut h, Vec3::new(49., 20., 10.));
+    align_click(&mut h, "action:keep_match");
+    let commands = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap());
+    let kept = commands(&h).unwrap();
+    let revision = h.app.session.revision;
+    for visible in [false, true] {
+        h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": visible})).unwrap();
+        h.frames(3);
+        assert_eq!(commands(&h).unwrap(), kept, "Plate visible: {visible}");
+    }
+    assert!(h.app.session.revision > revision, "the view did change");
+    h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [0, 60, 0], "body_name": "Extra"})).unwrap();
+    assert!(commands(&h).unwrap_err().contains("model changed"));
+}
+
 #[test]
 fn cumulative_snap_flips_a_kept_origin_axis_without_losing_concentricity() {
     let mut h = plate_and_peg();
