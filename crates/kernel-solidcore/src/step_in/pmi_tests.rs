@@ -414,6 +414,23 @@ fn the_material_modifiers_read_with_and_without_their_list() {
     assert_eq!(alone, sample);
 }
 
+/// A list of modifiers longer than STEP has kinds of is not looked through, since many tolerances
+/// can share the datum it is on (Codex on #38945). The tolerance is listed instead.
+#[test]
+fn a_list_of_modifiers_without_end_is_listed_and_not_looked_through() {
+    let compartment = "#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,$);";
+    let with = |n: usize| {
+        let modifiers = vec!["SIMPLE_DATUM_REFERENCE_MODIFIER(.MAXIMUM_MATERIAL_REQUIREMENT.)"; n].join(",");
+        edited(&[(compartment, &format!("#229=DATUM_REFERENCE_COMPARTMENT('','',#17,.F.,#216,({modifiers}));"))])
+    };
+    let most = with(MODIFIER_LIMIT);
+    assert_eq!(most.not_read, Vec::<String>::new());
+    assert_eq!(most.pmi.tolerances[1].datums[0].material, Some(PmiMaterial::Maximum));
+    let more = with(MODIFIER_LIMIT + 1);
+    assert_eq!(tolerance_names(&more), ["F1", "F3", "F4"]);
+    assert_eq!(more.not_read, ["tolerance `F2` (#231): SolidCraft can't keep this condition yet: more than 64 modifiers on datum A"]);
+}
+
 /// #38934: a datum feature written as one record with a group reads when it names its own face,
 /// and is listed by its letter when the group has more members, or none has a face.
 #[test]
