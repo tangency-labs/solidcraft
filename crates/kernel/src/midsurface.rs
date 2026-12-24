@@ -3,7 +3,8 @@
 //! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
-//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`plane_meets_cylinder`],
+//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`without_slits`],
+//! [`plane_meets_cylinder`],
 //! [`ellipse_in_frame`], [`along_axis_to_plane`], [`onto_cylinder`], [`join_on_circles`],
 //! [`root_fillet`], [`fillet_end_planes`], [`fillet_wedge_holds`], [`fillet_wedge_interior`],
 //! [`sharp_edge_meets_joint`]) and the
@@ -696,6 +697,20 @@ pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Re
             .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("move_edge_onto_line"),
+    }
+}
+
+/// `polygon` without its slits (where the outline runs in along a line and straight back out), or
+/// `None` when it has none.
+///
+/// # Errors
+/// [`MidRefused`]: a polygon the kernel refuses; always in the stub build.
+pub fn without_slits(polygon: &[[f64; 3]]) -> Result<Option<Vec<[f64; 3]>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::without_slits(polygon).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("without_slits"),
     }
 }
 

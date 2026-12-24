@@ -276,7 +276,8 @@ impl Trims for IntersectionTrims {
     }
 }
 
-/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
+/// [`read_solids`], with `trims` making the pcurves of uses that have no closed form. [`KernelTrims`]
+/// makes any of them, those on spline surfaces included, which [`read_solids`] refuses.
 pub fn read_solids_with(ex: &Exchange, trims: &dyn Trims) -> Solids {
     read_solids_in(ex, Some(trims))
 }
@@ -335,6 +336,14 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
         }
     }
     out
+}
+
+/// [`solidcore_ops::vertex_meet::points_meet`] for two vertices joined into one, its margin over
+/// their distance stopped at [`MAX_TOLERANCE`], as a vertex's over its gap is
+/// ([`crate::assembly::vertex_cover`]).
+fn joined_tolerance(a: [f64; 3], a_tol: f64, b: [f64; 3], b_tol: f64) -> Option<f64> {
+    let apart = Vec3::from(a).dist(Vec3::from(b));
+    solidcore_ops::vertex_meet::points_meet(a, a_tol, b, b_tol).map(|t| t.min(MAX_TOLERANCE.max(apart)))
 }
 
 /// Read one solid item in the given context.
@@ -1047,8 +1056,9 @@ impl<'b, 'a> Builder<'b, 'a> {
         // Topology first: a straight edge whose vertices lie off its LINE (a direction or a
         // magnitude written wrong) is the segment between its vertices, which the faces it
         // bounds share. So is a B-spline whose control points all lie on one line within the
-        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape,
-        // and a vertex far off it is refused.
+        // tolerance: that is a LINE written as a spline. Any other curve is the edge's shape:
+        // the vertex's tolerance covers the gap, and one no tolerance covers is refused
+        // (`raise_vertex`).
         let far = gaps.iter().any(|g| !(VERTEX_GAP_MARGIN * g <= MAX_TOLERANCE));
         if far && !closed && ps != pe {
             let line = matches!(curve, BCurve::Line { .. });
@@ -1443,7 +1453,7 @@ impl<'b, 'a> Builder<'b, 'a> {
         let (keep, drop) = if self.members(a) >= self.members(b) { (a, b) } else { (b, a) };
         let (k, d) =
             (self.asm.vertices.get(keep as usize).ok_or("vertex reference")?, self.asm.vertices.get(drop as usize).ok_or("vertex reference")?);
-        let Some(tolerance) = solidcore_ops::vertex_meet::points_meet(k.point, k.tolerance, d.point, d.tolerance) else {
+        let Some(tolerance) = joined_tolerance(k.point, k.tolerance, d.point, d.tolerance) else {
             return Ok(false);
         };
         if self.edge_between(drop, keep) {
@@ -1478,7 +1488,7 @@ impl<'b, 'a> Builder<'b, 'a> {
                 continue;
             }
             let (x, y) = (self.asm.vertices.get(r as usize).ok_or("vertex reference")?, self.asm.vertices.get(i).ok_or("vertex reference")?);
-            let tolerance = solidcore_ops::vertex_meet::points_meet(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
+            let tolerance = joined_tolerance(x.point, x.tolerance, y.point, y.tolerance).ok_or("joined vertices apart")?;
             if let Some(x) = self.asm.vertices.get_mut(r as usize) {
                 x.tolerance = tolerance;
             }

@@ -84,6 +84,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that came back as its first operand whole, though
+    /// the vertex `at` of the second lies inside that material, where a boundary of the result
+    /// must run: an intersection of the operands was missed (tangency-labs/solidcraft#37976).
+    ToolMissed {
+        /// The second operand's vertex inside the result.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -122,7 +129,8 @@ pub enum Error {
     /// was built at that size ([`crate::blend`]'s refusals of one size build the kernel's
     /// estimate once, with the blend's own contract, and name it only where it builds; a
     /// round whose refusal has a bound, `below`, is built first at the size next under the
-    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds), or the
+    /// bound that [`crate::largest_that_fits`] takes, which is named where it builds, and before
+    /// that at the bound itself, to six decimals, where the rounds take a face whole), or the
     /// size is the kernel's estimate of the largest that fits, not shown to build (building is
     /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {
@@ -191,11 +199,28 @@ pub enum Error {
     FaceClosesToPoint {
         /// The vertex's point, where the kernel's session notes it.
         at: Option<[f64; 3]>,
+        /// Where that face lies between two walls that touch along a line through the vertex
+        /// (a rib's end face tangent to a boss), the widest the face gets beside the blend: the
+        /// walls pinch it to nothing at the line, so no size fits, and the remedy is in the
+        /// model (make the walls overlap, or part them).
+        walls_gap: Option<f64>,
     },
     /// A dome the kernel refuses, and why (a non-planar face, holes, a non-star outline, a
     /// height not positive and finite, a spherical dome on a face that is not a circle, a
     /// reversed dome not supported yet).
     Dome(DomeRefusal),
+    /// A round of the two long edges of a narrow strip that only builds with one of them left out,
+    /// though that edge would be left sharp or one ball fits both: that edge.
+    StripEdgeLeftSharp {
+        /// The middle of the edge that would be left sharp.
+        at: Option<[f64; 3]>,
+    },
+    /// Chamfers of the two long edges of a narrow strip that would take away all the material a
+    /// boss stands on.
+    ChamferUnderBoss {
+        /// A corner of the boss.
+        at: Option<[f64; 3]>,
+    },
     /// A swept turn ([`crate::Turn::Swept`]) the kernel does not build at the corner `at`:
     /// `room` where no radius of the rounds builds it (a sharp concave side edge between them),
     /// else where the blend corner does not build one yet (unequal or variable rounds, a corner
@@ -685,6 +710,41 @@ pub enum Error {
     Develop(crate::develop::DevelopRefusal),
 }
 
+/// Writes [`Error::name`] as it is given, and for the tests a list of the variants its match has
+/// arms for. The match has no wildcard, so a new variant does not compile until it has an arm,
+/// and the list is always whole. (The arms keep the indentation of a plain function.)
+macro_rules! name_of_every_variant {
+    (
+        $(#[$meta:meta])*
+        pub const fn name(&$this:ident) -> &'static str {
+            match self {
+                $($(Error::$variant:ident $({ $($fields:tt)* })? $(( $($parts:tt)* ))?)|+ => $name:expr,)*
+            }
+        }
+    ) => {
+        $(#[$meta])*
+        pub const fn name(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant $({ $($fields)* })? $(( $($parts)* ))?)|+ => $name,)*
+            }
+        }
+
+        /// Every variant, by the identifier it has in the enum: unlike [`Error::name`], no two
+        /// share one.
+        #[cfg(test)]
+        const VARIANTS: &'static [&'static str] = &[$($(stringify!($variant),)+)*];
+
+        /// This error's own entry in [`Error::VARIANTS`].
+        #[cfg(test)]
+        #[allow(deprecated)] // the status variant is listed too
+        const fn variant(&$this) -> &'static str {
+            match $this {
+                $($(Error::$variant { .. } => stringify!($variant),)+)*
+            }
+        }
+    };
+}
+
 impl Error {
     /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
@@ -755,6 +815,7 @@ impl Error {
         }
     }
 
+    name_of_every_variant! {
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
     /// of the failure's values in it. A variant keeps its name once released. Two variants
     /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
@@ -773,6 +834,7 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
+            Error::ToolMissed { .. } => "ToolMissed",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -785,6 +847,8 @@ impl Error {
             Error::SectionOpen { .. } => "SectionOpen",
             Error::CornerUnsupported { .. } => "CornerUnsupported",
             Error::FaceClosesToPoint { .. } => "FaceClosesToPoint",
+            Error::StripEdgeLeftSharp { .. } => "StripEdgeLeftSharp",
+            Error::ChamferUnderBoss { .. } => "ChamferUnderBoss",
             Error::TurnRefused { .. } => "TurnRefused",
             Error::CornerRefused { .. } => "CornerRefused",
             Error::RoundsCross { .. } => "RoundsCross",
@@ -849,6 +913,7 @@ impl Error {
             Error::Dome(..) => "Dome",
         }
     }
+    }
 
     /// What a caller can do about this error: ask another size ([`Remedy::Resize`], with the
     /// size where the error names one), change a part of the input it names, nothing (this
@@ -900,6 +965,7 @@ impl Error {
             // fault whatever its kind
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
+            | Error::ToolMissed { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -948,7 +1014,9 @@ impl Error {
             // a thinner wall (the largest a fold leaves is a radius the kernel found, not one it
             // proved), a shallower draft, a section within its arc's radius; an angle's bound
             // names no measure yet
-            Error::WallLeavesNoRoom { .. }
+            Error::StripEdgeLeftSharp { .. }
+            | Error::ChamferUnderBoss { .. }
+            | Error::WallLeavesNoRoom { .. }
             | Error::WallFolds { .. }
             | Error::DraftCutsThrough { .. }
             | Error::DraftCornerRefused {
@@ -1906,6 +1974,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the union lost material: the operand's vertex ({x}, {y}, {z}) lies outside the result, though a union holds all of both operands: an intersection was missed"
             ),
+            Error::ToolMissed { at: [x, y, z] } => write!(
+                f,
+                "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
+            ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
@@ -1988,12 +2060,38 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            Error::FaceClosesToPoint { at } => {
+            Error::FaceClosesToPoint { at, walls_gap } => {
+                if let Some(gap) = walls_gap {
+                    write!(f, "the walls on either side of a face beside the blend's edge touch only along a line")?;
+                    if let Some([x, y, z]) = at {
+                        write!(f, " through ({x:.3}, {y:.3}, {z:.3})")?;
+                    }
+                    return write!(
+                        f,
+                        ", so that face narrows to a point there (it is at most {} wide beside the edge) and no blend of any size fits there; \
+                         make the walls overlap there, or move them apart by more than twice the blend's size",
+                        Length(*gap)
+                    );
+                }
                 write!(f, "a face beside the blend's edge narrows to a point")?;
                 if let Some([x, y, z]) = at {
                     write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
                 }
                 write!(f, ", where the edge touches another edge of that face tangentially, so no blend of any size fits there")
+            }
+            Error::StripEdgeLeftSharp { at } => {
+                write!(f, "the edge")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, " cannot be rounded together with the edge across the narrow face beside it: the other round would leave it sharp; leave this edge out, or use a smaller radius")
+            }
+            Error::ChamferUnderBoss { at } => {
+                write!(f, "the chamfer would take away all the material under the boss")?;
+                if let Some([x, y, z]) = at {
+                    write!(f, " at ({x:.3}, {y:.3}, {z:.3})")?;
+                }
+                write!(f, "; use a smaller distance, or add the boss after the chamfer")
             }
             Error::TurnRefused { why, at, .. } => {
                 write!(f, "the swept corner is not built")?;
@@ -3357,6 +3455,20 @@ mod remedy_tests {
                 },
                 None,
             ),
+            (
+                Error::MeshReductionTriangleUncertain {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
+            (
+                Error::MeshReductionBoundarySeal {
+                    triangle: 1,
+                    vertices: [0, 1, 2],
+                },
+                None,
+            ),
             (Error::Argument, None),
             (Error::Mesh("why".into()), None),
             (Error::Empty, None),
@@ -3364,6 +3476,8 @@ mod remedy_tests {
             (Error::EmptyRefuted { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::UnionLostMaterial { at: p }, REPORT),
+            // an intersection was missed: the kernel's fault
+            (Error::ToolMissed { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -3437,6 +3551,8 @@ mod remedy_tests {
                 SOME_SIZE,
             ),
             (Error::Unsupported("what"), UNSUPPORTED),
+            // what this kernel does not build
+            (Error::SectionOpen { at: p, joint: None }, UNSUPPORTED),
             (
                 Error::CornerUnsupported {
                     why: None,
@@ -3444,7 +3560,22 @@ mod remedy_tests {
                 },
                 UNSUPPORTED,
             ),
-            (Error::FaceClosesToPoint { at: Some(p) }, None),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: None,
+                },
+                None,
+            ),
+            (
+                Error::FaceClosesToPoint {
+                    at: Some(p),
+                    walls_gap: Some(0.15),
+                },
+                None,
+            ),
+            (Error::StripEdgeLeftSharp { at: Some(p) }, SOME_SIZE),
+            (Error::ChamferUnderBoss { at: Some(p) }, SOME_SIZE),
             (Error::Dome(DomeRefusal::ReverseNotSupported), UNSUPPORTED),
             (Error::Dome(DomeRefusal::NotStar), None),
             (
@@ -3628,6 +3759,14 @@ mod remedy_tests {
                 },
                 None,
             ),
+            // no way out of its own, whatever its cause has
+            (
+                Error::LawCornerWhereItCloses {
+                    edge: 3,
+                    cause: Box::new(Error::EmptyRefuted { at: p }),
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
@@ -3676,6 +3815,13 @@ mod remedy_tests {
                     other: 0,
                     lower: 0.1,
                     upper: 0.2,
+                },
+                None,
+            ),
+            (
+                Error::BandFeatureLost {
+                    kind: crate::blend::BandFeatureKind::Hole,
+                    at: p,
                 },
                 None,
             ),
@@ -3999,18 +4145,19 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 77 variants.
+    /// Each variant's remedy, as its doc comment says, and no variant without a row.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
         for (e, remedy) in &rows {
             assert_eq!(e.remedy(), *remedy, "{e:?}");
         }
-        let variants: std::collections::HashSet<_> = rows
+        let said: std::collections::HashSet<_> = rows.iter().map(|(e, _)| e.variant()).collect();
+        let unsaid: Vec<_> = Error::VARIANTS
             .iter()
-            .map(|(e, _)| std::mem::discriminant(e))
+            .filter(|v| !said.contains(*v))
             .collect();
-        assert_eq!(variants.len(), 78);
+        assert!(unsaid.is_empty(), "add a row to `rows` for {unsaid:?}");
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
