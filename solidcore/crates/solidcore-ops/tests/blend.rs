@@ -36409,6 +36409,90 @@ mod round_into_wall {
         ball_rim_round_takes(&legged_ball(square_leg()), r, expect);
     }
 
+    /// What a post of radius 3 on the flat, its side 1 from the rim, gives back of a round `r`
+    /// of the rim. At a radius `p` from the axis the round's ball (its centre at the radius `rc`
+    /// and the height `FLAT - r`, [`ball_rim_taken`]) takes `r - sqrt(r^2 - (p - rc)^2)` off
+    /// below the flat, and the post about the radius `c` holds the angle
+    /// `2 acos((p^2 + c^2 - 9) / (2 c p))` of it, from `p = rc` to the post's side at `c + 3`,
+    /// inside the rim. The midpoint rule on 200000 points of `p = c + 3 - (c + 3 - rc) u^2`,
+    /// which takes out the root at the post's side.
+    fn post_gives_back(r: f64) -> f64 {
+        let c = POST_AT;
+        let rc = ((BALL - r).powi(2) - (FLAT - r).powi(2)).sqrt();
+        let long = c + 3.0 - rc;
+        assert!(long > 0.0, "the round of {r} stays clear of the post");
+        let n = 200_000_u32;
+        (0..n)
+            .map(|i| {
+                let u = (f64::from(i) + 0.5) / f64::from(n);
+                let p = c + 3.0 - long * u * u;
+                let angle = 2.0 * ((p * p + c * c - 9.0) / (2.0 * c * p)).acos();
+                let deep = r - (r * r - (p - rc).powi(2)).sqrt();
+                p * angle * deep * 2.0 * long * u / f64::from(n)
+            })
+            .sum()
+    }
+
+    /// How far the post's axis is from the ball's: 4 inside the rim, at `sqrt(17.4^2 - 7^2)`.
+    const POST_AT: f64 = 11.929_846_201_391_9;
+
+    /// `b` with a post of radius 3 on the flat, 6 tall, its axis [`POST_AT`] from the ball's in
+    /// the direction `degrees` from +x.
+    fn with_post(b: Body, degrees: f64) -> Body {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let post = make_cylinder([POST_AT * cos, POST_AT * sin, FLAT], 3.0, 6.0).unwrap();
+        boolean(b, post, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// #39360: a round of the rim of a ball's flat, beside a post standing on the flat, goes round
+    /// the whole rim. The rim is two edges, parted at the ball's seam; with the post cut away the
+    /// outline of the cut parts it again, and the piece of an edge away from its middle was left
+    /// sharp, with no message. Also beside a leg on the ball.
+    #[test]
+    fn a_ball_flat_round_into_a_post_goes_round_the_whole_rim() {
+        all_fixes();
+        let r = 2.0;
+        let back = post_gives_back(r);
+        let ring = ball_rim_taken(r, |_| 0.0);
+        let beside_leg = ball_rim_taken(r, |_| 6.0);
+        let ball = || {
+            let ball = make_sphere([0.0; 3], BALL).unwrap();
+            let above = make_box([-20.0, -20.0, FLAT], [40.0, 40.0, 20.0]).unwrap();
+            boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        // where a post by the leg is inside the box the leg is cut out with (45 degrees), the
+        // round is refused
+        for (degrees, by_leg) in [
+            (45.0, false),
+            (60.0, true),
+            (100.0, true),
+            (120.0, true),
+            (150.0, true),
+            (200.0, true),
+            (240.0, true),
+            (300.0, true),
+        ] {
+            let mut parts = vec![(ball(), ring - back)];
+            if by_leg {
+                parts.push((legged_ball(square_leg()), beside_leg - back));
+            }
+            for (b, expect) in parts {
+                let b = with_post(b, degrees);
+                let before = volume(&b);
+                let rim = ball_rim(&b);
+                blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{degrees}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{degrees}");
+                assert_eq!(b.solid_count().unwrap(), 1, "{degrees}");
+                let got = before - volume(&b);
+                assert!(
+                    rel(got, expect) < 1e-6,
+                    "{degrees}: took {got}, the round cut by the walls {expect}"
+                );
+            }
+        }
+    }
+
     /// The same between two such legs, out of the ball either way along x: each gives back what
     /// it holds.
     #[test]

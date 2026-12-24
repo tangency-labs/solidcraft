@@ -18,11 +18,11 @@
 //! on by moving its faces on the sphere into the ball ([`crate::offset::offset_faces`]).
 
 use solidcore::blend::round_into_wall::{
-    end_points, on_feet, plan, plan_on_spheres, run_no_further, sphere_faces, SphereWall,
-    WallColumn, WallPiece,
+    all_on, edge_samples, end_points, join_pieces, on_feet, on_picked, picked_points, plan,
+    plan_on_spheres, run_no_further, sphere_faces, SphereWall, WallColumn, WallPiece,
 };
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
-use solidcore::topology::edge;
+use solidcore::topology::{edge, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -192,9 +192,11 @@ pub(super) fn blend_into_walls(
             None
         };
         let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((columns, spheres, mids, ends, expect))))
+        Ok(Ok::<_, Error>(Some((
+            columns, spheres, picked, mids, ends, expect,
+        ))))
     })??;
-    let Some((columns, spheres, mids, ends, expect)) = planned else {
+    let Some((columns, spheres, picked, mids, ends, expect)) = planned else {
         return Ok(None);
     };
     let ends = ends.as_deref();
@@ -202,6 +204,7 @@ pub(super) fn blend_into_walls(
         &snapshot,
         columns,
         &[],
+        &picked,
         &mids,
         ends,
         expect,
@@ -246,6 +249,7 @@ pub(super) fn blend_into_walls(
                     &snapshot,
                     &closed,
                     &[],
+                    &picked,
                     &mids,
                     ends,
                     expect,
@@ -266,7 +270,7 @@ pub(super) fn blend_into_walls(
     // walls on a sphere, with the flat faces' columns: only where those alone do not build
     let built = match built {
         None if !spheres.is_empty() => build(
-            &snapshot, &columns, &spheres, &mids, ends, expect, kind, size, options, split,
+            &snapshot, &columns, &spheres, &picked, &mids, ends, expect, kind, size, options, split,
         )?,
         built => built,
     };
@@ -404,16 +408,17 @@ fn carried_into_ball(snapshot: &Body, wall: &SphereWall) -> Result<Option<(Body,
 }
 
 /// [`blend_into_walls`]'s steps for the planned `columns` and the walls on `spheres`, on a copy
-/// of `snapshot`: the part without the walls, the blend there through the edges at `mids`, the
-/// walls given back. The body built and the faces the blend made, by index in its face list;
+/// of `snapshot`: the part without the walls, the blend there on the edges `picked` of
+/// `snapshot`, whose middles are `mids`, the walls given back. The body built and the faces the blend made, by index in its face list;
 /// `None` where a sweep or a boolean gives nothing, a wall on a sphere is not carried on, the
-/// edges are not found again or the blend there is refused, or where an edge there runs on past
+/// edges are not found again along their whole length or the blend there is refused, or where an edge there runs on past
 /// `ends`, the picked edges' end points ([`run_no_further`]; not asked where `None`).
 #[allow(clippy::too_many_arguments)]
 fn build(
     snapshot: &Body,
     columns: &[WallColumn],
     spheres: &[SphereWall],
+    picked: &[EdgeId],
     mids: &[[f64; 3]],
     ends: Option<&[Vec3]>,
     expect: crate::body::Expect,
@@ -566,42 +571,78 @@ fn build(
         };
         without = cut;
     }
-    // the picked edges again, through their middles
+    // the picked edges again: those through their middles, and every other piece of them, where
+    // taking the walls away parted them (#39360)
     let tolerance = columns
         .iter()
         .map(|c| c.tolerance)
         .chain(spheres.iter().map(|w| w.tolerance))
         .fold(0.0_f64, f64::max);
-    let found = with_body("blend_into_walls", &without, |k, b| {
-        let native = b.edge_list().to_vec();
-        let mut at = Vec::new();
-        let mut found = Vec::new();
-        for m in mids {
-            let through = solidcore::blend::past_opening::edges_through(
-                k,
-                b,
-                Vec3::new(m[0], m[1], m[2]),
-                tolerance,
-            )?;
-            if through.is_empty() {
-                return Ok(Ok::<_, Error>(None));
-            }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                        found.push(e);
+    let picked_again = || -> Result<Option<Vec<usize>>> {
+        let samples = with_body("blend_into_walls", &without, |k, b| {
+            Ok(Ok::<_, Error>(edge_samples(k, b)?))
+        })??;
+        let (pieces, asked) = with_body("blend_into_walls", snapshot, |k, b| {
+            Ok(Ok::<_, Error>((
+                on_picked(k, b, picked, &samples, tolerance)?,
+                picked_points(k, b, picked, columns)?,
+            )))
+        })??;
+        with_body("blend_into_walls", &without, |k, b| {
+            let native = b.edge_list().to_vec();
+            let mut at = Vec::new();
+            for m in mids {
+                let through = solidcore::blend::past_opening::edges_through(
+                    k,
+                    b,
+                    Vec3::new(m[0], m[1], m[2]),
+                    tolerance,
+                )?;
+                if through.is_empty() {
+                    return Ok(Ok::<_, Error>(None));
+                }
+                for e in through {
+                    if let Some(i) = native.iter().position(|&n| n == e) {
+                        if !at.contains(&i) {
+                            at.push(i);
+                        }
                     }
                 }
             }
-        }
-        if let Some(ends) = ends {
-            if !run_no_further(b, &found, columns, ends)? {
+            for (i, &piece) in pieces.iter().enumerate() {
+                if piece && !at.contains(&i) {
+                    at.push(i);
+                }
+            }
+            let found: Vec<EdgeId> = at.iter().filter_map(|&i| native.get(i).copied()).collect();
+            // a stretch of a picked edge that is on none of them would be left sharp
+            if !all_on(k, b, &found, &asked, tolerance)? {
                 return Ok(Ok(None));
             }
+            if let Some(ends) = ends {
+                if !run_no_further(b, &found, columns, ends)? {
+                    return Ok(Ok(None));
+                }
+            }
+            Ok(Ok(Some(at)))
+        })?
+    };
+    let mut found = picked_again()?;
+    if let Some(at) = &found {
+        let whole = with_body("blend_into_walls", snapshot, |_, b| {
+            Ok(Ok::<_, Error>(end_points(b, picked)?))
+        })??;
+        let joined = with_body("blend_into_walls", &without, |k, b| {
+            let native = b.edge_list().to_vec();
+            let pieces: Vec<EdgeId> = at.iter().filter_map(|&i| native.get(i).copied()).collect();
+            Ok(Ok::<_, Error>(join_pieces(
+                k, b, &pieces, &whole, tolerance,
+            )?))
+        })??;
+        if joined {
+            found = picked_again()?;
         }
-        Ok(Ok(Some(at)))
-    })??;
+    }
     let Some(at) = found else {
         return Ok(None);
     };
