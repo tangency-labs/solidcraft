@@ -8217,10 +8217,17 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
     let crates = Path::new(env!("CARGO_MANIFEST_DIR"));
     // The prism's base (a parallelogram, given by two sides) by the 9.187 mm the box reaches up it.
     let expected = (4.177784_f64 * 1.69846 + 19.558786 * 7.951541) * 9.187;
+    let path = crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc");
+    let (_, saved) = crate::io::read_design_with_stale_model(&std::fs::read(&path).unwrap()).expect("the file holds the bodies 0.69.0 made");
+    let volumes: Vec<f64> = saved.bodies.iter().map(|b| solidcraft_kernel::measure(b).unwrap().volume).collect();
+    assert!(volumes.iter().any(|v| (v - expected).abs() < 1e-5 * expected), "the saved Combine: {volumes:?}");
     let mut opened = crate::session();
-    opened.execute("doc.open", &json!({"path": crates.join("src/tests/fixtures/combine-imported-part-0.69.0.sc")})).unwrap();
+    // Opened in a window: the rebuild runs beside it and is taken by `settle_recheck`.
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.rechecking(), "the saved bodies are compared with a rebuild: {reply}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(!said.contains("differently"), "{said}");
+    assert!(!opened.rechecking() && !said.contains("differently"), "{said}");
     let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
     let mut new = crate::session();
     let part = crates.join("../kernel-solidcore/tests/fixtures/edges-off-their-faces.step");
