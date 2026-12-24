@@ -36627,7 +36627,7 @@ fn joined_face_targets(doc: &Document, st: &ModelState, f: &Feature, operation: 
 /// second because it stretches the walls round the opening that far past it, which costs another
 /// offset, and which walls that curve or meet in a tangent there may not allow though nothing of
 /// the stretch is left in the shell (#21312: walls of a loft into a circle, no longer tangent past
-/// it). Where both are refused, the first refusal is the answer.
+/// it). Where both are refused, the first refusal is the answer ([`surface::or_again`]).
 ///
 /// `picked`: whether every pick lies on a face of the body. The flush cut reads no pick, so one on
 /// no face is the push's to refuse, naming it (#29460); the shell would leave it out unsaid.
@@ -36646,18 +36646,13 @@ fn cut_cavity(outer: &Traced, cavity: Traced, open: &[Vec3], past: f64, picked: 
     if !picked {
         return pushed();
     }
-    let refused = match cut(&cavity) {
-        Ok(made) => return Ok((made, cavity)),
-        // A stop is the answer, and so is any refusal of a cavity that stays sealed inside.
-        Err(refused) if open.is_empty() || surface::stopped(&refused) => return Err(refused),
-        // (its code read before other kernel calls fail after it)
-        Err(DocError::Kernel(refused)) => {
-            let code = kernel::failure::code_for(&refused);
-            DocError::Kernel(kernel::failure::with_code(refused, code))
-        }
-        Err(refused) => refused,
-    };
-    pushed().map_err(|second| if surface::stopped(&second) { second } else { refused })
+    // a cavity that stays sealed inside has no opening to reach through
+    if open.is_empty() {
+        return Ok((cut(&cavity)?, cavity));
+    }
+    let flush = cut(&cavity).map(|made| (made, None));
+    let (made, through) = surface::or_again(flush, || pushed().map(|(made, through)| (made, Some(through))))?;
+    Ok((made, through.unwrap_or(cavity)))
 }
 
 /// [`eval_feature`] for one kind of feature. `heal` is the tolerance heal preference the
