@@ -95,3 +95,20 @@ fn a_wall_that_uses_up_a_chamfer_on_one_part_of_its_edge_still_builds() {
     run(&mut s, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.2, "angle": "60 deg"}));
     run(&mut s, "solid.shell", json!({"faces": [[-20, 0, 4]], "thickness": 0.5}));
 }
+
+/// `shell-after-a-distance-angle-chamfer-0.70.0.sc` was saved by SolidCraft 0.70.0 (#38322): the
+/// bar 2 degrees off square and rounded 1.5, chamfered 0.21 at 60 degrees, shelled to 0.5. Its
+/// chamfer was the wrong size (#37076), and at the right one the shell is still refused. The design
+/// opens with the body it was saved with, and keeps it once checked.
+#[test]
+fn a_shell_after_a_distance_angle_chamfer_saved_by_0_70_0_opens_as_saved() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-after-a-distance-angle-chamfer-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 542.7055677601305;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.70.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref()).collect();
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.70.0 saved it: {said}; {failed:?}");
+    assert!(failed.is_empty(), "{said}; {failed:?}");
+}
