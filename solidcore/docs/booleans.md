@@ -200,8 +200,15 @@ that leave the edge under 10° apart is read from how their steps have parted, e
 own edge and the one square to the other, once that is more than the coincidence tolerance (§5), not
 from their directions (`side_by_points`). The two edges may lie up to the tolerance apart, and that
 offset is no side. A ball of radius 40 dipped 2e-5 into a cone's base was put on the wrong side of
-it at some positions, by rounding, and the cut refused. The sector's region gives the class:
-`region_keep` reads its void flag.
+it at some positions, by rounding, and the cut refused. Where two faces part by less than the
+tolerance before they cross again, the steps run on past that second crossing and read the other
+side. The side at the edge shows it (`side_read`), and such a reading gives way to one at another of
+the edge's points where the two are more than the tolerance apart on the side they leave the edge
+on. Faces that only touch never are, so a coil cut out of the rod it touches keeps the first
+reading. A cylinder's wall that leaves a plane at 0.0061° along the cylinder's axis crosses it in a
+hairpin, and where the crossing line's middle lay 0.013 mm from the hairpin's other branch, the
+walls within 2e-5 between them, an Intersect kept the whole cylinder. The sector's region gives the
+class: `region_keep` reads its void flag.
 
 A third thing differs (#38848): a face whose side only a step off its first common edge would read
 is put off (`classify_edge_faces`, `boolean/merge/p4.rs`), and another of its common edges, met
@@ -213,6 +220,20 @@ are not put off, and none is where the intersection loop stays open (§8): a fac
 both sides, and no edge speaks for all of it.
 
 A sector whose faces coincide is the coincident case of §5.
+
+**A sector read off the edge.** A face can cross the other body's face close beside the edge the two
+share. The back face of a twisted leg stands on the upper back edge of its block and leans back at one
+end and forward at the other. A box whose front plane is a hair inside that edge crosses the leg's
+face along a curve that leaves the edge and runs a few 1e-6 above it. Within 10° of each other at the
+edge, the two faces were compared by stepping off it, past the curve, and the wedge of the leg behind
+the plane read as in front of the box: the cut returned the body whole. So the class a stepped sector
+gives a flooded face set is checked against the set's other common edges (`clear_edges_disagree`,
+`merge/p4.rs`). No common edge parts the set, so it has one class, and an edge where the faces'
+binormals decide says it better than one where they do not. The class is turned over only when no
+sector that decides at its edge gives it, one gives the other, and a point of the face, clear of every
+tolerance band, lies on that other side (`witness`, the test an open intersection loop is refused by,
+§8). A set whose clear sectors disagree keeps the class it had. Where the loop was open and the faces so
+classified do not join into a body, the refusal names the open loop.
 
 **Two edges at one place.** An operand can hold two edges between the same two vertices, each with
 faces of its own, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where
