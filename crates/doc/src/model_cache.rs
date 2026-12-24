@@ -307,6 +307,28 @@ fn neg_zero_positions<T: serde::Serialize>(value: &T) -> Option<Vec<usize>> {
     Some(visitor.neg_zeros)
 }
 
+/// A JSON object of these values, moved in. `json!` copies the values it is given: a large
+/// model's records were held twice while they were put together (#37011).
+fn moved<const N: usize>(fields: [(&str, Json); N]) -> Json {
+    Json::Object(fields.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+}
+
+/// Counts the text written to it and stops the writer once there is more than `left` bytes.
+struct UpTo {
+    left: usize,
+}
+
+impl std::io::Write for UpTo {
+    fn write(&mut self, text: &[u8]) -> std::io::Result<usize> {
+        self.left = self.left.checked_sub(text.len()).ok_or_else(|| std::io::Error::other("past the limit"))?;
+        Ok(text.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn hex(v: u64) -> String {
     format!("{v:016x}")
 }
@@ -701,11 +723,13 @@ impl Writer {
         if let Some(i) = self.sketch_index.get(&id) {
             return Some(*i);
         }
-        let r = json!({
-            "feature": s.feature, "name": s.name, "plane": serde_json::to_value(s.plane).ok()?,
-            "sketch": serde_json::to_value(&s.sketch).ok()?, "report": serde_json::to_value(&s.report).ok()?,
-        });
-        self.sketches.push(r);
+        self.sketches.push(moved([
+            ("feature", json!(s.feature)),
+            ("name", json!(s.name)),
+            ("plane", serde_json::to_value(s.plane).ok()?),
+            ("sketch", serde_json::to_value(&s.sketch).ok()?),
+            ("report", serde_json::to_value(&s.report).ok()?),
+        ]));
         self.sketch_index.insert(id, self.sketches.len() - 1);
         Some(self.sketches.len() - 1)
     }
@@ -940,6 +964,21 @@ impl Model {
         None
     }
 
+    /// Whether the solved sketches of the state a saved model always keeps (its final one,
+    /// [`SavedModel::thinned`]) take at most `limit` bytes as text. When they take more, the
+    /// model's records do too, however few states are kept: a model kept with records of at most
+    /// `limit` bytes cannot be made, so there is no need to put its records together (they take
+    /// many times their text in memory, #37011). Stops counting at `limit`.
+    pub fn final_sketches_fit(&self, limit: usize) -> bool {
+        let Some(last) = self.results.iter().rev().find(|r| !r.skipped && (r.error.is_none() || r.failure_saved())) else {
+            return true;
+        };
+        let mut text = UpTo { left: limit };
+        let mut counted = std::collections::HashSet::new();
+        // The text written is the record's own sketch: the rest of the record only adds to it.
+        last.state.sketches.iter().all(|s| !counted.insert(Arc::as_ptr(s)) || serde_json::to_writer(&mut text, &s.sketch).is_ok())
+    }
+
     /// [`Self::saved`] without waiting for the imports' checks: the records hold what each import
     /// found before its check, and [`PendingChecks::settle`] adds what the check finds.
     pub fn saved_now(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
@@ -1052,13 +1091,19 @@ impl Model {
                 features.push(f);
             }
             // The check mode the results were evaluated under: they are another mode's results.
-            let mut records = json!({
-                "features": features, "states": w.states, "model_bodies": w.model_bodies, "names": w.names, "sketches": w.sketches,
-                "surface_sheets": w.surface_sheets, "threads": w.threads, "validation": self.validation().id(),
-                "rounds": w.rounds,
-                "sketch_key_sets": w.sketch_key_sets,
-                "named_faces": w.named_faces,
-            });
+            let mut records = moved([
+                ("features", Json::Array(features)),
+                ("states", Json::Array(w.states)),
+                ("model_bodies", Json::Array(w.model_bodies)),
+                ("names", Json::Array(w.names)),
+                ("sketches", Json::Array(w.sketches)),
+                ("surface_sheets", Json::Array(w.surface_sheets)),
+                ("threads", Json::Array(w.threads)),
+                ("validation", json!(self.validation().id())),
+                ("rounds", Json::Array(w.rounds)),
+                ("sketch_key_sets", Json::Array(w.sketch_key_sets)),
+                ("named_faces", Json::Array(w.named_faces)),
+            ]);
             // Evaluated with the tolerance heal off: recorded only then, so the models saved
             // with it on (the default) are as before.
             if !self.heals()
@@ -1077,6 +1122,9 @@ impl Model {
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
+            }
+            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. })) {
+                records["rib_new_body_records"] = json!(1);
             }
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
                 records["rib_draft_records"] = json!(1);
@@ -1231,6 +1279,10 @@ impl SavedModel {
             let body = bodies.get(index(r.get("body"), bodies.len())?).cloned().ok_or_else(|| bad("saved model: body"))?;
             let mut b =
                 ModelBody::new(text(r.get("name"))?, body, r.get("feature").and_then(Json::as_u64).ok_or_else(|| bad("saved model: feature"))?);
+            // A state at rest, as `detach_state_for_cache` leaves one: a feature that takes a body from it (a
+            // pattern of a Combine takes the Combine's tools from the state before it) takes a body the model
+            // had. Left as not known, the copies had no history, nor had what they were joined to (#37253).
+            b.made = crate::lineage::Made::Before;
             b.component = r.get("component").and_then(Json::as_u64).ok_or_else(|| bad("saved model: component"))?;
             b.key = unhex(r.get("key").unwrap_or(&Json::Null))?;
             let depth =
@@ -1692,6 +1744,11 @@ impl SavedModel {
 
     /// An older editor can keep the extra Rib field but cache its own fallback.
     /// Neither adoption nor Keep Saved Model should freeze that fallback into the timeline.
+    pub fn supports_rib_new_body(&self, doc: &Document) -> bool {
+        self.records.get("rib_new_body_records").and_then(Json::as_u64) == Some(1)
+            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { new_body: true, .. }))
+    }
+
     pub fn supports_rib_draft(&self, doc: &Document) -> bool {
         self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
             || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
@@ -1702,6 +1759,17 @@ impl SavedModel {
     /// compares a rebuild with it.
     pub fn is_unchecked(&self) -> bool {
         self.records.get("unchecked").and_then(Json::as_bool) == Some(true)
+    }
+
+    /// The features this model built when it was saved: neither skipped nor failed.
+    pub fn built_features(&self) -> std::collections::BTreeSet<u64> {
+        let features = self.records.get("features").and_then(Json::as_array);
+        features
+            .into_iter()
+            .flatten()
+            .filter(|f| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true))
+            .filter_map(|f| f.get("id").and_then(Json::as_u64))
+            .collect()
     }
 
     /// The model's final state (what a picture of it shows), without checking that it is a
@@ -1722,6 +1790,41 @@ impl SavedModel {
                 .ok_or_else(|| bad("saved model: state")),
             None => Ok(Arc::new(ModelState::default())),
         }
+    }
+
+    /// The state after each feature, by its place in the timeline: `None` for one the file has no
+    /// state of (left out for room, skipped or failed).
+    pub fn states_after(&self) -> Result<Vec<Option<Arc<ModelState>>>> {
+        let states = self.states()?;
+        let features = self.records.get("features").and_then(Json::as_array).ok_or_else(|| bad("saved model: features"))?;
+        let ran = |f: &Json| f.get("skipped").and_then(Json::as_bool) == Some(false) && f.get("errored").and_then(Json::as_bool) != Some(true);
+        let state = |f: &Json| f.get("state").and_then(Json::as_u64).and_then(|i| states.get(usize::try_from(i).ok()?)).cloned();
+        Ok(features.iter().map(|f| state(f).filter(|_| ran(f))).collect())
+    }
+
+    /// The features of `doc` that this model has built and that fail in `model`, the same design
+    /// evaluated by this build (#36318), in history order, each with the state this model has just
+    /// before it (`None` when that state was not kept).
+    #[must_use]
+    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Vec<(u64, Option<Arc<ModelState>>)> {
+        let Some(features) = self.records.get("features").and_then(Json::as_array) else { return Vec::new() };
+        let built = |r: &Json| r.get("skipped").and_then(Json::as_bool) == Some(false) && r.get("errored").and_then(Json::as_bool) != Some(true);
+        let failing: Vec<(usize, u64)> = doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| features.get(*i).is_some_and(built) && model.result(f.id).is_some_and(|r| r.error.is_some()))
+            .map(|(i, f)| (i, f.id))
+            .collect();
+        if failing.is_empty() {
+            return Vec::new();
+        }
+        let states = self.states().unwrap_or_default();
+        let before = |at: usize| {
+            let last = features.get(..at)?.iter().rev().find(|r| built(r))?;
+            states.get(usize::try_from(last.get("state")?.as_u64()?).ok()?).cloned()
+        };
+        failing.into_iter().map(|(i, id)| (id, before(i))).collect()
     }
 
     /// This model with fewer states, for a design file without room for all of them (#3220): the
@@ -1960,6 +2063,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("rib_new_body_records") {
+            records["rib_new_body_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("rib_draft_records") {
             records["rib_draft_records"] = version.clone();
         }
@@ -2072,6 +2178,9 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        if !saved.supports_rib_new_body(doc) {
+            return Err(bad("saved model: separate walls need reevaluation"));
         }
         if !saved.supports_rib_draft(doc) {
             return Err(bad("saved model: drafted walls need reevaluation"));
@@ -2798,11 +2907,11 @@ fn cache_adopted_result(
         // key without them; one saved before that key, with the other.
         let relative = key.relative.filter(|_| change.relative().is_some());
         if let Some(k) = relative.into_iter().chain([*k]).find(|k| change.made_bodies_stamped(*k)) {
-            let bytes = change.retained_bytes();
-            cache.changes.put(k, whole.with(change), bytes, r.ms);
+            let (bytes, display) = (change.retained_bytes(), change.display_units());
+            cache.changes.put_with_display(k, whole.with(change), bytes, r.ms, &display);
         }
     }
-    cache.states.put(key.whole, whole, r.state.retained_bytes(), r.ms);
+    cache.states.put_with_display(key.whole, whole, r.state.retained_bytes(), r.ms, &r.state.display_units());
     key.reached
 }
 
