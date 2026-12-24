@@ -41,6 +41,8 @@ pub mod form_cage {
     pub const MAX_POINTS: usize = 200_000;
     /// The most faces an editable cage may have (solidcore's bound).
     pub const MAX_FACES: usize = 200_000;
+    /// The most rows of faces a bridge may have (solidcore's bound).
+    pub const MAX_BRIDGE_SEGMENTS: usize = 64;
 
     /// A cage primitive's family.
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -154,6 +156,11 @@ pub mod form_cage {
         iterations: usize,
     ) -> Result<Vec<(usize, Vec3)>> {
         refused("Form smoothing")
+    }
+
+    /// Refused: no kernel places the rings of a bridge.
+    pub fn bridge_rings(points: &[Vec3], faces: &[Vec<usize>], strands: &[[usize; 2]], segments: usize, blend: f64) -> Result<Vec<Vec3>> {
+        refused("Form bridge")
     }
 
     /// Refused: no kernel checks a primitive.

@@ -54,6 +54,14 @@ pub(crate) fn results_may_be_unchecked() -> bool {
     rigor() == Rigor::Fast || CARRIED.with(std::cell::Cell::get)
 }
 
+/// Notes that a body whose unchecked faces are `faces` goes to the kernel on this thread
+/// ([`results_may_be_unchecked`]); none of them changes nothing.
+pub(crate) fn carries(faces: &[usize]) {
+    if !faces.is_empty() {
+        CARRIED.with(|c| c.set(true));
+    }
+}
+
 /// Faces of `record` whose surface is a blend (a fillet, a round, or an offset sheet kept as a
 /// blend), in face order.
 #[must_use]
@@ -106,9 +114,7 @@ impl crate::Body {
     /// The body's SMLib form made from its record, its unchecked faces taken as built.
     pub(crate) fn smlib_import(&self) -> solidcraft_smlib::Result<solidcraft_smlib::Brep> {
         let fast = self.unchecked_faces();
-        if !fast.is_empty() {
-            CARRIED.with(|c| c.set(true));
-        }
+        carries(&fast);
         solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
     }
 
@@ -314,5 +320,32 @@ mod tests {
         let volume = |b: &crate::Body| b.mesh(&crate::MeshTolerance::chord(1e-3)).unwrap().measure().volume;
         let (a, b) = (volume(&proved), volume(&fast));
         assert!((a - b).abs() < 1e-6 * a, "the same shell: {a} vs {b}");
+    }
+
+    /// A wall of the shell above, built fast, copied out of it (#38550): the copy is as unproved
+    /// as the wall, so a certified thread takes it with its stated bound. So is it copied by an
+    /// offset of 0, left behind when another face is deleted, or turned over; a face that was
+    /// proved is not marked.
+    #[test]
+    fn a_face_copied_from_a_fast_body_stays_unchecked() {
+        use solidcore_record::{Loop2, Plane, Vec2, Vec3};
+        use solidcraft_geom::PlaneGeom as _;
+        let sq = Loop2::polygon(&[Vec2::new(-20.0, -20.0), Vec2::new(20.0, -20.0), Vec2::new(20.0, 20.0), Vec2::new(-20.0, 20.0)]);
+        let loft = crate::loft(&[(Plane::XY, sq), (Plane::XY.offset(40.0), Loop2::circle(Vec2::ZERO, 10.0))]).unwrap();
+        let fast = with_rigor(Rigor::Fast, || crate::shell(&loft, &[Vec3::new(0.0, 0.0, 40.0)], 1.0)).unwrap();
+        let unchecked = fast.unchecked_faces();
+        let wall = *unchecked.first().expect("the walls' sampled nets come back unchecked");
+        let proved = (0..fast.face_count()).find(|f| !unchecked.contains(f)).expect("the floor is flat");
+        let taken = |body: &crate::Body, marks: usize, what: &str| {
+            assert_eq!(body.unchecked_faces().len(), marks, "{what}");
+            assert!(body.smlib().is_ok(), "{what}: {:?}", body.smlib_refusal());
+        };
+        taken(&crate::surfaces::face_sheet(&fast, wall).unwrap(), 1, "the wall alone");
+        taken(&crate::surfaces::face_sheet(&fast, proved).unwrap(), 0, "a proved face alone");
+        taken(&crate::offset_surface(&fast, &[wall], 0.0, 0.01).unwrap(), 1, "an offset of 0");
+        let open = crate::surfaces::remove_faces(&fast, &[proved]).unwrap();
+        taken(&open, unchecked.len(), "a proved face deleted");
+        taken(&crate::surfaces::reverse_faces(&open, &[]).unwrap(), unchecked.len(), "turned over");
+        taken(&crate::surfaces::as_surface(&fast).unwrap(), unchecked.len(), "as a surface");
     }
 }
