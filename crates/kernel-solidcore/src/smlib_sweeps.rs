@@ -2959,7 +2959,8 @@ mod imp {
         // ray first, which costs little; one taken instead always has its volume measured. Nor
         // does it see walls that pass through each other, so that one must also have its sections
         // and not cross itself.
-        let surely = |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b));
+        let surely =
+            |b: &Body| Ok(passes_its_check(b)? && b.has_positive_volume() && has_its_sections(b, sections)? && !passes_through_itself(b, sections));
         first_sound(build, |b| Ok(passes_its_check(b)? && !b.is_inside_out()), surely)
     }
 
@@ -2982,11 +2983,18 @@ mod imp {
         }))
     }
 
-    /// Whether an edge of `body` runs through a face it is not on, however little: its walls then
-    /// pass through each other. A body that cannot be told of counts as one that does.
-    fn passes_through_itself(body: &Body) -> bool {
-        !matches!(crate::validity::crossing(body), Ok(None))
+    /// Whether `body`, a loft through `sections`, passes through itself: an edge runs through a
+    /// face it is not on, or a cut at one of [`CUTS`] planes between two sections shows its walls
+    /// cross or run the wrong way round. A body that cannot be told of counts as one that does.
+    fn passes_through_itself(body: &Body, sections: &[(Plane, Vec<Piece>)]) -> bool {
+        let planes: Vec<Plane> = sections.iter().map(|(plane, _)| *plane).collect();
+        !matches!(crate::validity::crossing(body), Ok(None)) || !matches!(crate::validity::crosses_between(body, &planes, CUTS), Ok(false))
     }
+
+    /// How many planes between two sections [`passes_through_itself`] cuts at. Of 40 lofts whose
+    /// walls cross, the shortest crossing went through a twentieth of the way between two; a wall
+    /// that turns back is cut as often between its turns.
+    const CUTS: u32 = 24;
 
     /// How far beside a section's plane (mm) [`has_its_sections`] looks: well over the tolerance a
     /// point on a face is taken at, and little beside the distance between two sections.

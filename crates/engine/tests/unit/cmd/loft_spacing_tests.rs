@@ -258,8 +258,8 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
 /// sheet's area, mm2) is that release's own, as the walls have no closed form. A section of three
 /// points is an arc through them at its height, closed by its chord in the solids; of two, a
 /// line. `Kinked` and `Inside out` go through circles. The walls of `Sharp` meet at a shallow
-/// angle, where their meshes cross by as much as both are off: it is still not taken for a solid
-/// that passes through itself.
+/// angle, and beside their edges cross by 0.0003 mm: it is still not taken for a solid that passes
+/// through itself.
 #[test]
 fn a_loft_the_new_spacing_cannot_make_is_made_with_the_old_one() {
     type Section = (f64, &'static [[f64; 2]]);
