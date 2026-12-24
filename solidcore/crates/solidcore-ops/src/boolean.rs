@@ -29,7 +29,7 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
-use solidcore::mass::integrator::properties::{brep_volume_default, no_unsure_region};
+use solidcore::mass::integrator::properties::{brep_volume_default, falls_short, no_unsure_region};
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
 use solidcore::query::self_intersection::{
     face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
@@ -911,7 +911,7 @@ impl Largest {
             return Ok(None);
         };
         Ok(measured_volume(k, union)?
-            .filter(|holds| *holds < largest * (1.0 - LOST_IN_UNION))
+            .filter(|holds| falls_short(*holds, largest, LOST_IN_UNION))
             .map(|holds| Error::UnionHoldsLess { holds, largest }))
     }
 

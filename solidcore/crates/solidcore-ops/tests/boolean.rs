@@ -5278,6 +5278,9 @@ fn three_turned_parts_of_a_ball_join_to_all_of_it_or_are_refused() {
                 assert_eq!(u.solid_count().unwrap(), 1, "{call}");
             }
             Ok(None) => panic!("{call}: an empty union of solids"),
+            Err(e @ (Error::Exception | Error::Invariant { .. } | Error::Argument)) => {
+                panic!("{call}: no refusal but a failure: {e}")
+            }
             Err(e) => println!("{call}: refused: {e}"),
         }
     }
