@@ -1315,7 +1315,7 @@ fn an_edit_of_an_offset_curve_names_those_the_model_has_lost_since() {
 /// at B = (8, 0, 8) is the cubic whose inner control points are a third of |AB| = √(6² + 9² + 18²) = 21
 /// from the ends: 7 below A and 7 along +x from B.
 /// - With the notch from x = 5, B = (5, 0, 8) and |AB| = √(9² + 9² + 18²) = √486.
-/// - With nothing left of w1 the blend stays as it was made, and the sketch says that it no longer
+/// - With nothing left of w1 the blend stays as it was at 8, and the sketch says that it no longer
 ///   follows. Back at 8 it follows again and nothing is said.
 /// - An edit of the offset while w1 is gone gives up its id: it says so of the blend too, which no
 ///   longer names a curve that is not there.
@@ -1344,6 +1344,8 @@ fn a_3d_blend_follows_the_offset_curve_it_is_made_on_or_says_it_does_not() {
     change(&mut s, "n0", 5);
     made_at(&s, 5.0);
     assert_eq!(sketch_warning(&s, "C"), "");
+    change(&mut s, "n0", 8);
+    made_at(&s, 8.0);
     let left = format!("no longer gives the 3D curve w1; the 3D blend {blend} no longer follows its curves");
     change(&mut s, "n0", -1);
     let said = sketch_warning(&s, "C");

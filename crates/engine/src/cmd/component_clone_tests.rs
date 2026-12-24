@@ -289,6 +289,51 @@ fn paste_new_keeps_a_sketch_on_a_cut_body_and_its_kept_tool_apart() {
     assert_ne!(import(&plate), import(&key), "{plate} {key}");
 }
 
+/// A pasted offset curve keeps its ids: what each of its curves comes from is named on the copy of the
+/// body its link reads. The plate's pocket, cut by the key (15, 10)-(25, 10), the quarter circle R5
+/// about (25, 15), (30, 15)-(30, 35), (15, 35) from z = 5 up, has walls named as the key's own sides
+/// are, and a notch from z = 6 up takes the front wall from x = 18 to 25. Its bottom edge offset 2 up is
+/// the line z = 7 from x = 15 to 18, 3 long, and beyond the notch a curve of the corner's and the right
+/// wall's own, 2.5 π + 20 long.
+#[test]
+fn paste_new_keeps_the_ids_of_an_offset_curve_in_a_cut_pocket() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":10,"body_name":"Plate"}));
+    run(&mut s, "solid.box", json!({"corner":[18,5,6],"length":7,"width":7,"height":10,"operation":"cut","body":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"K","offset":5}));
+    run(&mut s, "sketch.line", json!({"points":[[15,10],[25,10]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[25,15],"start":[25,10],"end":[30,15]}));
+    run(&mut s, "sketch.line", json!({"points":[[30,15],[30,35],[15,35],[15,10]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"K","distance":10,"operation":"new","body_name":"Key"}));
+    run(&mut s, "solid.combine", json!({"target":"Plate","tools":["Key"],"operation":"cut","keep_tools":true}));
+    let part = run(&mut s, "component.create", json!({"name":"Lid","activate":false}))["component"].as_u64().unwrap();
+    run(&mut s, "component.move_bodies", json!({"component":part,"bodies":["Plate","Key"]}));
+    run(&mut s, "component.activate", json!({"component":part}));
+    let id = run(&mut s, "sketch.create3d", json!({"name":"C"}))["sketch"].as_u64().unwrap();
+    let r = run(&mut s, "surface.offset_curve", json!({"face":[16,10,6],"body":"Plate","from":{"edge":[16,10,5]},"distance":2}));
+    assert_eq!(r["wires"], json!(["w1", "w2"]), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    let new = copy(&mut s, part)["component"].as_u64().unwrap();
+    let copied = s.doc.features.iter().find(|f| f.component == new && matches!(f.kind, solidcraft_doc::FeatureKind::Sketch { .. })).unwrap().id;
+    let onward = 2.5 * std::f64::consts::PI + 20.0;
+    for sketch in [id, copied] {
+        let result = s.model.result(sketch).unwrap();
+        assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+        let state = s.model.state();
+        let made = &state.sketch(sketch).unwrap().sketch;
+        let length = |w: &solidcraft_sketch::Wire| w.pts.windows(2).map(|p| p[0].dist(p[1])).sum::<f64>();
+        let shape: Vec<_> = made.wires.iter().map(|w| (w.id.as_str(), length(w))).collect();
+        assert!(matches!(shape[..], [("w1", a), ("w2", b)] if (a - 3.0).abs() < 0.05 && (b - onward).abs() < 0.05), "{shape:?}");
+        // the second curve's edge is on the same body as the one picked
+        let stored = s.doc.sketch(sketch).unwrap();
+        let own = |name: &str| name.split(':').next().unwrap().to_string();
+        let picked = stored.links[0].edge_name.clone().unwrap();
+        assert!(stored.wires[0].source.piece.is_empty(), "{:?}", stored.wires[0].source);
+        assert_eq!(own(&stored.wires[1].source.piece), own(&picked), "{:?} {picked}", stored.wires[1].source);
+    }
+}
+
 #[test]
 fn copied_external_destructive_target_is_atomic() {
     let mut s = Session::default();

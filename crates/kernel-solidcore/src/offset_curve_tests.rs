@@ -1220,3 +1220,37 @@ fn an_offset_does_not_run_straight_over_a_groove_onto_the_same_plane() {
         assert!(e.contains("runs off the face everywhere"), "{distance}: {e}");
     }
 }
+
+/// On a pocket's wall the offset goes where it does on a solid's outside: the wall is used against its
+/// surface's own normal, which its face alone has turned over. A block 60 x 60 x 20 with the profile
+/// (0, 0)-(20, 0), the quarter circle R10 about (20, 10), (30, 10)-(30, 30), (0, 30) cut through it. The
+/// front wall's bottom edge offset 8 up is the line z = 8 over it, 20 long, and runs on round the corner
+/// and along the right wall, 20 + 5 π + 20 in all. The line z = 10 on the front wall from x = 2 to 18
+/// offset 3 is z = 13 toward a point above it and z = 7 toward one below.
+#[test]
+fn an_offset_on_a_pockets_walls_goes_to_the_side_picked() {
+    let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) };
+    let segs = vec![
+        line([0.0, 0.0], [20.0, 0.0]),
+        Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 },
+        line([30.0, 10.0], [30.0, 30.0]),
+        line([30.0, 30.0], [0.0, 30.0]),
+        line([0.0, 30.0], [0.0, 0.0]),
+    ];
+    let tool = extrude(&Plane::XY, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -5.0, 25.0).unwrap().remove(0);
+    let block = box_solid(Vec3::new(-10.0, -10.0, 0.0), Vec3::new(50.0, 50.0, 20.0)).unwrap();
+    let body = boolean(&block, &tool, BoolOp::Cut).unwrap().unwrap();
+    let wall = face_at(&body, Vec3::new(4.0, 0.0, 2.0));
+    assert!(!body.face_forward(wall), "the pocket's wall is used against its surface's normal");
+    let o = offset_on_face(&body, wall, OffsetFrom::Edge(Vec3::new(4.0, 0.0, 0.0)), 8.0, Vec3::new(4.0, 0.0, 2.0), TOL).unwrap();
+    assert!(same_ends(ends(&o.curves[0]), Vec3::new(0.0, 0.0, 8.0), Vec3::new(20.0, 0.0, 8.0), 1e-3), "{o:?}");
+    let total: f64 = o.curves.iter().map(length).sum();
+    assert!((total - (40.0 + 5.0 * PI)).abs() < 2e-3, "{total} {o:?}");
+    assert!(o.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{o:?}");
+    let source = [(brep::Curve::Line { start: [2.0, 0.0, 10.0], end: [18.0, 0.0, 10.0] }, [0.0, 1.0])];
+    for (toward, z) in [(15.0, 13.0), (5.0, 7.0)] {
+        let o = offset_on_face(&body, wall, OffsetFrom::Curves(&source), 3.0, Vec3::new(10.0, 0.0, toward), TOL).unwrap();
+        assert_eq!(o.curves.len(), 1, "{o:?}");
+        assert!(same_ends(ends(&o.curves[0]), Vec3::new(2.0, 0.0, z), Vec3::new(18.0, 0.0, z), 1e-3), "{o:?}");
+    }
+}
