@@ -42,6 +42,9 @@
 //!   corner is where that edge's curve crosses the other tangent surface
 //!   (`corner_on_touching_side`), not the srf/srf/srf intersection, which is singular there
 //!   and finds no corner.
+//! - **An elliptical side edge running on (not upstream).** A side edge that is an arc of an
+//!   ellipse (a sloping wall's section of the next round) and stops short of the new corner
+//!   runs on along its own ellipse, except in exact-only mode, which refuses it.
 //! - **A circular side edge running on (not upstream).** A side edge that is an arc and
 //!   stops short of the new corner runs on along its own circle where the corner lies on
 //!   it (a bottom round's arc on a wall, cut short by an upright round in a pocket's
@@ -1225,16 +1228,18 @@ impl FilletRemoval {
         }
 
         // Not upstream (WR-606 in exact-only mode, now in every mode): a side edge too short
-        // to reach the new corner runs on along its own geometry where it is a line or a
-        // circle (its end span continued: the same line, or for a rational arc the same
-        // circle), instead of a fitted intersection joined onto it; in exact-only mode any
-        // other curve would need a fitted intersection and is refused.
+        // to reach the new corner runs on along its own geometry where it is a line, a circle
+        // or an ellipse (its end span continued: the same line, or for a rational arc the same
+        // conic), instead of a fitted intersection, which cannot be joined onto a conic. An
+        // ellipse is where a plane leaning along the next round cuts it (a sloping wall across
+        // the round of the wall beside it). In exact-only mode an ellipse is refused, as any
+        // other curve is, so that what Move and Offset Faces make stays as it was.
         let reached = stat_ok && success && crv_dist <= tol;
         let runs_on = match side_edge {
             Some(side) if !reached => {
                 let c = edge_curve(b, side)?;
                 bspline_part(c).is_some()
-                    && (matches!(c.kind(), CurveKind::Ellipse(e) if e.is_circle())
+                    && (matches!(c.kind(), CurveKind::Ellipse(e) if !self.exact_only || e.is_circle())
                         || c.is_linear(k, tol, false)?.linear)
             }
             _ => false,
