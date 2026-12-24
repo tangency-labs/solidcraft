@@ -14,9 +14,10 @@ use crate::expr::{Kind, Value};
 
 /// The most pairs of instances the warning names; it counts the others.
 const NAMED_PAIRS: usize = 6;
-/// The most pairs of instances whose tools are compared, the nearest along the path first: a
-/// pattern of very many copies must not take long over a warning.
-const COMPARED_PAIRS: usize = 256;
+/// The most pairs of instances whose tools are compared, those with the nearest middles first: a
+/// pattern of very many copies must not take long over a warning, and the pairs crowded at a bend
+/// are nearer than those the spacing apart.
+const COMPARED_PAIRS: usize = 32;
 /// The most pairs of instances whose boxes meet that are looked for.
 const NEAR_PAIRS: usize = 4096;
 /// The most points two tools share that are tried in a body's material.
@@ -83,7 +84,7 @@ fn spacing_of(pattern: &PatternKind, vals: &BTreeMap<String, Value>) -> Option<f
 /// The instances of one cut in a Pattern on Path that may overlap: pairs of them whose boxes meet.
 pub(super) struct Crowd {
     instances: Vec<Instance>,
-    /// Indices into `instances`, the lower number first and the nearest along the path first.
+    /// Indices into `instances`, the lower number first and the nearest middles first.
     near: Vec<(usize, usize)>,
     /// More pairs' boxes meet than are compared.
     cut_short: bool,
@@ -115,8 +116,11 @@ impl Crowd {
         if near.is_empty() || neighbours_overlap_when_straight(&instances, spacing) {
             return None;
         }
-        let number = |i: usize| instances.get(i).map_or(0, |one| one.number);
-        near.sort_by_key(|&(a, b)| (number(b).saturating_sub(number(a)), number(a)));
+        let apart = |&(a, b): &(usize, usize)| match (instances.get(a), instances.get(b)) {
+            (Some(a), Some(b)) => (b.bounds.center() - a.bounds.center()).len(),
+            _ => f64::INFINITY,
+        };
+        near.sort_by(|one, other| apart(one).total_cmp(&apart(other)).then(one.cmp(other)));
         cut_short |= near.len() > COMPARED_PAIRS;
         near.truncate(COMPARED_PAIRS);
         Some(Crowd { instances, near, cut_short })
