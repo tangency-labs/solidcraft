@@ -4990,6 +4990,58 @@ fn ellipse_radii_dimensions() {
     assert!((a - std::f64::consts::PI * 60.0).abs() < 1e-6, "{a}");
 }
 
+/// A centre-point arc given a `sweep` ended where the sweep says and dropped an `end` that lies
+/// elsewhere, or a `clockwise` against the sweep's sign, without a word. They are refused now; an
+/// `end` on the sweep's ray, a negative sweep with `clockwise`, and either one alone still draw.
+#[test]
+fn an_arc_whose_end_or_direction_disagrees_with_its_sweep_is_refused() {
+    let mut s = new_sketch();
+    let arc = json!({"center": [0, 0], "start": [10, 0]});
+    let with = |extra: Value| {
+        let mut p = arc.clone();
+        for (k, v) in extra.as_object().into_iter().flatten() {
+            p[k] = v.clone();
+        }
+        p
+    };
+    let err = s.execute("sketch.arc.center_point", &with(json!({"end": [0, 10], "sweep": 180}))).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 180") && err.contains("`end` [0, 10]"), "{err}");
+    let err = s.execute("sketch.arc.center_point", &with(json!({"sweep": 90, "clockwise": true}))).unwrap_err().to_string();
+    assert!(err.contains("`clockwise`") && err.contains("`sweep` 90"), "{err}");
+    // An end on the centre names no direction, so it cannot agree with the sweep's (also one a hair off it).
+    for end in [json!([0, 0]), json!([1e-10, 0])] {
+        let err = s.execute("sketch.arc.center_point", &with(json!({"end": end, "sweep": 90}))).unwrap_err().to_string();
+        assert!(err.contains("is at the centre") && err.contains("names no direction"), "{err}");
+    }
+    assert!(sketch(&s).curves.is_empty(), "nothing was drawn");
+    for extra in [
+        json!({"end": [0, 20], "sweep": 90}),
+        json!({"end": [0, -3], "sweep": -90, "clockwise": true}),
+        json!({"sweep": 90}),
+        json!({"end": [0, 10]}),
+        // `clockwise: false` beside a negative sweep is accepted (the sweep decides).
+        json!({"sweep": -90, "clockwise": false}),
+    ] {
+        run(&mut s, "sketch.arc.center_point", with(extra));
+    }
+    assert_eq!(sketch(&s).curves.len(), 5);
+    // An end rounded to everyday precision agrees with the sweep: radius 10, sweep 30 ends at
+    // (8.660254, 5), and [8.6603, 5] and [8.66, 5] draw; an end 0.01 rad off its ray does not.
+    let mut s = new_sketch();
+    let ten = json!({"center": [0, 0], "start": [10, 0], "sweep": 30});
+    for end in [json!([8.6603, 5]), json!([8.66, 5]), json!([17.3, 10])] {
+        let mut p = ten.clone();
+        p["end"] = end;
+        run(&mut s, "sketch.arc.center_point", p);
+    }
+    assert_eq!(sketch(&s).curves.len(), 3);
+    let mut p = ten.clone();
+    p["end"] = json!([8.6, 5.1]);
+    let err = s.execute("sketch.arc.center_point", &p).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 30"), "{err}");
+    assert_eq!(sketch(&s).curves.len(), 3, "nothing more was drawn");
+}
+
 /// A `minor` point and a `minor_radius` that name different ellipses are refused: the radius used to
 /// win and the point was dropped without a word. Two that agree are the same ellipse.
 #[test]

@@ -1354,7 +1354,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     let mut replies = vec![
         run(
             "solid.cylinder",
-            json!({"radius": 2, "diameter": 9, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
+            json!({"radius": 2, "diameter": 4, "height": 5, "base": [20, "0 mm", 0], "axis": " x ", "name": "Cyl", "body_name": "Cyl"}),
         ),
         run("solid.cylinder", json!({"diameter": 2, "height": 3, "base": [0, -20, 0], "axis": [0, 1, 0], "operation": "new body"})),
         run(
@@ -1393,7 +1393,7 @@ fn converted_primitives_and_body_commands_reply_with_feature_result() {
     ));
     replies.push(run(
         "solid.cone",
-        json!({"radius": 2, "diameter": 9, "top_radius": 1, "top_diameter": 7, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
+        json!({"radius": 2, "diameter": 4, "top_radius": 1, "top_diameter": 2, "height": 5, "base": [80, "0 mm", 0], "axis": [0, 1, 0]}),
     ));
     replies.push(run(
         "solid.cone",
