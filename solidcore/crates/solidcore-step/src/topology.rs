@@ -59,7 +59,7 @@ use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform,
 use crate::p21::{Entity, Exchange, Param};
 use crate::read::{R, Reader};
 use crate::units;
-use solidcore::math::det;
+use solidcore::math::{EFF_ZERO, det};
 
 pub(crate) mod swept;
 
@@ -1990,10 +1990,14 @@ fn map_bspline_surface(b: &BSplineSurface) -> R<BSurface> {
 /// uncertainty, not to the last digit), with those two lines made one, their mean: the surface
 /// moves by at most half the gap, and it closes on itself, so a face on it reads as on any
 /// closed surface (a seam where its loops wind round it, its pcurves on one side of where the
-/// surface starts). Only where the knots are clamped at both ends of that parameter (elsewhere
-/// the end lines are not the surface's ends), and only where the surface moves by at most `tol`,
-/// weights included. A surface no wider than a few `tol` across that parameter, one meeting
-/// itself both ways, or one the kernel already takes as closed is left as it is (`None`).
+/// surface starts). A ring meets itself along both, and each is closed so (#38635). Only where
+/// the knots are clamped at both ends of that parameter (elsewhere the end lines are not the
+/// surface's ends), and only where the surface moves by at most `tol` in all, weights included.
+/// Along a parameter the surface is no wider than a few `tol` across it is left as it is; `None`
+/// where that leaves nothing to close. Ends no farther apart than rounding ([`EFF_ZERO`]) are one
+/// for every reader of the surface. Between that and a billionth of its size only some take it as
+/// closed (`SurfaceEval` does, the kernel's trims do not, and a trim across the seam came out
+/// running back round the ring), so those are made one as well.
 pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
     let (u_knots, v_knots, rows, rational): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>, bool) = match s {
         BSurface::Spline { u_knots, v_knots, points } => {
@@ -2029,10 +2033,11 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
         let set = if d == 0 { &rows } else { &columns };
         Some((set.first()?, set.get(set.len() / 2)?, set.last()?))
     };
-    let meets = |d: usize| -> Option<bool> {
+    // How far closing it along `d` may move the surface; `None` inside where it does not meet itself.
+    let meets = |d: usize| -> Option<Option<f64>> {
         let (a, mid, b) = lines(d)?;
         if a.len() != b.len() || a.is_empty() || !ends_clamped.get(d).copied().unwrap_or(false) {
-            return Some(false);
+            return Some(None);
         }
         let (mut gap, mut width, mut weights) = (0.0_f64, 0.0_f64, 0.0_f64);
         for ((x, y), m) in a.iter().zip(b).zip(mid) {
@@ -2045,20 +2050,20 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
         // points are convex combinations of them); halving a weight difference δ moves it by at
         // most δ / 2 × the net's size / its least weight. Together within the tolerance.
         let by_weights = 0.5 * weights * size / least_weight;
-        Some(gap > 0.0 && gap <= tol && width > 10.0 * tol && 0.5 * gap + by_weights <= tol)
+        let moves = 0.5 * gap + by_weights;
+        Some((gap > EFF_ZERO && gap <= tol && width > 10.0 * tol && moves <= tol).then_some(moves))
     };
-    let d = match (meets(0)?, meets(1)?) {
-        (true, false) => 0,
-        (false, true) => 1,
-        _ => return None,
-    };
-    // Already closed as the kernel takes it (its ends the same to rounding).
-    if SurfaceEval::new(s).ok()?.domain().period.get(d).copied().flatten().is_some() {
+    let moves = [meets(0)?, meets(1)?];
+    if moves == [None, None] {
+        return None;
+    }
+    // Closed along both, the surface moves by the two together at most.
+    if !(moves.iter().flatten().sum::<f64>() <= tol) {
         return None;
     }
     let mean = |x: &[f64; 4], y: &[f64; 4]| [0.5 * (x[0] + y[0]), 0.5 * (x[1] + y[1]), 0.5 * (x[2] + y[2]), 0.5 * (x[3] + y[3])];
     let mut rows = rows;
-    if d == 0 {
+    if moves[0].is_some() {
         let (Some(a), Some(b)) = (rows.first().cloned(), rows.last().cloned()) else { return None };
         let m: Vec<[f64; 4]> = a.iter().zip(&b).map(|(x, y)| mean(x, y)).collect();
         if let Some(r) = rows.first_mut() {
@@ -2067,7 +2072,8 @@ pub(crate) fn closed_within(s: &BSurface, tol: f64) -> Option<BSurface> {
         if let Some(r) = rows.last_mut() {
             *r = m;
         }
-    } else {
+    }
+    if moves[1].is_some() {
         for r in &mut rows {
             let (Some(x), Some(y)) = (r.first().copied(), r.last().copied()) else { return None };
             let m = mean(&x, &y);

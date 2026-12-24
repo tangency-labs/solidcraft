@@ -7754,6 +7754,27 @@ fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
     }
 }
 
+/// Rings on one closed rational spline surface whose ends lie up to 2e-8 mm apart along both
+/// parameters, as a file written with few digits has them (#38635): farther than a rounding, far
+/// within the file's 1e-5 mm. The one in four faces came in closed with 3.2590 mm³, the stretched
+/// and tilted one in two faces with 63.0660 mm³. The volume is Pappus' 2π · M · π · a · b, times the
+/// stretch, for the ring each was written from.
+#[test]
+fn rings_whose_splines_ends_are_within_the_files_uncertainty_keep_their_volume() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart.step"), 4, 75.5943),
+        (include_str!("../../../../tests/step-regressions/ring_spline_ends_apart_two_faces.step"), 2, 69.751140239),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
 /// A sector of a cylinder (radius 5, height 10) about z, `sweep` radians from `start` on the
 /// wall's frame: a pie slice of the cylinder, its two sides through the axis.
 fn cylinder_sector(start: f64, sweep: f64) -> String {
