@@ -7445,6 +7445,172 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
     }
 }
 
+/// The cone r 25 to 10 over 50 at the origin with everything past `off` from its axis cut away,
+/// on the +y, -x or +x side (`side` 0, 1 or 2; the cone's seam runs along +x).
+fn cone_with_a_flat(side: usize, off: f64) -> Body {
+    let cone = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+    let corner = [
+        [-50.0, off, -5.0],
+        [-50.0 - off, -50.0, -5.0],
+        [off, -50.0, -5.0],
+    ][side];
+    let size = [
+        [100.0, 50.0, 90.0],
+        [50.0, 100.0, 90.0],
+        [50.0, 100.0, 90.0],
+    ][side];
+    let cutter = make_box(corner, size).unwrap();
+    crate::boolean::boolean(cone, cutter, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Moves the face of `b` through `at` by `d`, past where it loses a side beside it: refused, naming
+/// the face and the distance `room`, and `b` stays as it was.
+fn refused_past_side(b: &Body, at: [f64; 3], d: f64, room: f64) {
+    let before = volume(b);
+    let o = order(b);
+    let face = through(b, &o, at);
+    match offset_faces(b, &o, &[face], d) {
+        Err(Error::OffsetRefused {
+            face: named,
+            why: crate::OffsetRefusal::PastSide { largest },
+        }) => {
+            assert_eq!(named, Some(face), "{d}");
+            assert!((largest - room).abs() < 1e-9, "{d}: {largest}, not {room}");
+        }
+        other => panic!("{d}: {other:?}"),
+    }
+    assert!(rel(volume(b), before) < 1e-12, "{d}");
+}
+
+/// While the rim of the cone's raised top still reaches the flat 5 from its axis, the part is the
+/// taller cone cut the same way (solidcraft#38495). At the height z the cone's radius is
+/// r = 25 - 0.3 z, and the flat takes the segment r^2 acos(5 / r) - 5 (r^2 - 25)^0.5 off its disc.
+/// Over the heights where r runs from 5 to R that is G(R) / 0.3, with q = (R^2 - 25)^0.5,
+/// G(R) = R^3 acos(5 / R) / 3 - 10 R q / 3 + 125 ln((R + q) / 5) / 3, so raised to a top of radius
+/// R the part is (pi (25^3 - R^3) / 3 - G(25) + G(R)) / 0.3: 34145.866 unmoved, 35841.764 at 8.333
+/// and 36747.380 at 15.833.
+#[test]
+fn a_cones_top_rises_while_its_rim_reaches_the_flat_down_its_side() {
+    all_fixes();
+    let segments = |r: f64| {
+        let q = (r * r - 25.0).sqrt();
+        r * r * r * det::acos(5.0 / r) / 3.0 - 10.0 * r * q / 3.0
+            + 125.0 * det::ln((r + q) / 5.0) / 3.0
+    };
+    for side in 0..3 {
+        for d in [0.0, 25.0 / 3.0, 95.0 / 6.0, 16.6] {
+            let b = cone_with_a_flat(side, 5.0);
+            if d > 0.0 {
+                let o = order(&b);
+                offset_faces(&b, &o, &[through(&b, &o, [0.0, 0.0, 50.0])], d).unwrap();
+            }
+            let r = 10.0 - 0.3 * d;
+            let disc = PI * (15_625.0 - r * r * r) / 3.0;
+            let want = (disc - segments(25.0) + segments(r)) / 0.3;
+            let got = volume(&b);
+            assert!(rel(got, want) < 1e-9, "{side}, {d}: {got}, want {want}");
+            assert!(b.is_manifold_solid().unwrap(), "{side}, {d}");
+        }
+    }
+}
+
+/// Raised further, the cone's top leaves the flat: its radius 10 - 0.3 d is 5 at d = 50/3. Past
+/// that the part has no edge between the top and the flat, which the move doesn't make: refused,
+/// naming the 50/3. With the flat on the +y or the -x side it closed into a solid too big, by
+/// 94 mm3 at 17 (solidcraft#38495). A flat 7 from the axis beside one 5 from it is left first, at
+/// 10, and that is the distance named, whichever the kernel comes to first. With only what is
+/// past y = -5 kept, the top is gone altogether at the same 50/3.
+#[test]
+fn a_cones_top_raised_past_the_flat_down_its_side_is_refused_with_the_room() {
+    all_fixes();
+    let top = [0.0, 0.0, 50.0];
+    for side in 0..3 {
+        for d in [16.7, 17.0, 20.0, 25.0] {
+            refused_past_side(&cone_with_a_flat(side, 5.0), top, d, 50.0 / 3.0);
+        }
+    }
+    let cut = |b: Body, corner: [f64; 3], size: [f64; 3]| {
+        let cutter = make_box(corner, size).unwrap();
+        crate::boolean::boolean(b, cutter, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    for d in [12.0, 18.0] {
+        for (near, far) in [(5.0, 7.0), (7.0, 5.0)] {
+            let b = cone_with_a_flat(0, near);
+            let b = cut(b, [-50.0, -50.0 - far, -5.0], [100.0, 50.0, 90.0]);
+            refused_past_side(&b, top, d, 10.0);
+        }
+    }
+    let cone = crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap();
+    let sliver = cut(cone, [-50.0, -5.0, -5.0], [100.0, 60.0, 90.0]);
+    refused_past_side(&sliver, [0.0, -7.0, 50.0], 17.0, 50.0 / 3.0);
+}
+
+/// The same where the flat face, the side, or what is kept is another (solidcraft#38495):
+/// - the hole of the cone's size through a block, breaking out of its side y = 5: it narrows as the
+///   block's top rises, and ends in that side at 50/3;
+/// - a ball r 10 cut off at z = 5 and at y = 5: at the height z its circle is (100 - z^2)^0.5, which
+///   is 5 at z = 75^0.5, 75^0.5 - 5 above the top;
+/// - a cylinder r 10 with a flat that leans out, y = 5 + (z - 50) / 5: at z = 75 it is 10 out, 25
+///   above the top.
+///
+/// Short of that each still moves.
+#[test]
+fn a_flat_top_raised_past_where_a_flat_and_a_curved_side_meet_is_refused_with_the_room() {
+    all_fixes();
+    let less = |a: Body, b: Body| {
+        crate::boolean::boolean(a, b, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let holed = || {
+        let plate = make_box([-40.0, -40.0, 0.0], [80.0, 45.0, 50.0]).unwrap();
+        less(plate, crate::make_cone([0.0; 3], 25.0, 10.0, 50.0).unwrap())
+    };
+    let ball = || {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let ball = less(
+            ball,
+            make_box([-20.0, -20.0, 5.0], [40.0, 40.0, 30.0]).unwrap(),
+        );
+        less(
+            ball,
+            make_box([-20.0, 5.0, -20.0], [40.0, 30.0, 40.0]).unwrap(),
+        )
+    };
+    let leaning = || {
+        let cutter = make_box([-50.0, 0.0, -200.0], [100.0, 60.0, 400.0]).unwrap();
+        // y goes to (0, 5, -1) and z to (0, 1, 5), each over the root of 26: a turn about x
+        let (s, c) = (1.0 / 26f64.sqrt(), 5.0 / 26f64.sqrt());
+        cutter
+            .transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, c, -s, 0.0],
+                [0.0, s, c, 0.0],
+                [0.0, 5.0, 50.0, 1.0],
+            ])
+            .unwrap();
+        less(make_cylinder([0.0; 3], 10.0, 50.0).unwrap(), cutter)
+    };
+    let parts: [(&dyn Fn() -> Body, [f64; 3], f64, [f64; 2]); 3] = [
+        (&holed, [30.0, -30.0, 50.0], 50.0 / 3.0, [16.5, 17.0]),
+        (&ball, [0.0, 0.0, 5.0], 75f64.sqrt() - 5.0, [3.6, 4.0]),
+        (&leaning, [0.0, 0.0, 50.0], 25.0, [24.0, 30.0]),
+    ];
+    for (part, at, room, [short, past]) in parts {
+        let b = part();
+        let before = volume(&b);
+        let o = order(&b);
+        offset_faces(&b, &o, &[through(&b, &o, at)], short).unwrap();
+        assert!(volume(&b) > before, "{short}");
+        assert!(b.is_manifold_solid().unwrap(), "{short}");
+        refused_past_side(&part(), at, past, room);
+    }
+}
+
 /// A ball r 10 at the origin less x < 0: its flat face is the disc x = 0. `make_sphere` puts the
 /// poles at +-z, so the flat face's rim is a great circle through both poles; `poles_on_rim`
 /// false turns the sphere first so its poles are at +-x and the rim is its equator.

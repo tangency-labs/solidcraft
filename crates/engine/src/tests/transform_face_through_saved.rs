@@ -132,3 +132,26 @@ fn a_block_0_69_0_lost_to_its_hollow_is_back_when_the_step_runs_again() {
     let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
     assert!(matches!(refused[..], [e] if e.contains("the face can't be moved by this amount")), "{refused:?}");
 }
+
+/// `cone-flat-left-0.69.0.sc`, saved by SolidCraft 0.69.0: a cone r 25 to 10 over 50 with everything
+/// past y = 5 cut away, and an Offset Face that raises its top 17. The top's radius is then 4.9, so
+/// it no longer reaches the flat, and 0.69.0 saved a solid of 36935.312 with no error, where the
+/// taller cone cut the same way has 36841.639 (#38495). Opened, it is shown as saved; the
+/// rebuild refuses the step, naming the (10 - 5) / 0.3 where the top leaves the flat, and keeps
+/// the saved body, and Undo shows the cone as it was before the step. That is the cone less the
+/// flat's segments, (pi (25^3 - 10^3) / 3 - G(25) + G(10)) / 0.3 with, for q = (R^2 - 25)^0.5,
+/// G(R) = R^3 acos(5 / R) / 3 - 10 R q / 3 + 125 ln((R + q) / 5) / 3: 34145.866386356.
+#[test]
+fn a_cones_top_0_69_0_raised_past_its_flat_is_refused_with_the_room_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cone-flat-left-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - 36935.312).abs() < 1e-3, "shown as 0.69.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Cone came out differently") && said.contains("Undo"), "{said}");
+    assert!((volume(&mut s) - 36935.312).abs() < 1e-3, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), 34_145.866_386_356) < 1e-9, "the cone before the step: {}", volume(&mut s));
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_deref()).collect();
+    assert!(matches!(refused[..], [e] if e.contains("keep the distance below 16.666667 mm")), "{refused:?}");
+}

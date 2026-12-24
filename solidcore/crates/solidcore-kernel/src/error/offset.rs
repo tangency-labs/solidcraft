@@ -532,7 +532,10 @@ pub enum OffsetFailure {
     /// (#18564). Also the plane of `face` moved past where two kept cones or cylinders beside it,
     /// square to it, no longer cross in it (a cone's top raised past the end of a notch in its
     /// rim): `side` is the one of the smaller section, and `largest` how far the plane could move
-    /// before their circles there part (solidcraft#29693). Refused before anything changes.
+    /// before their circles there part (solidcraft#29693). Also the plane of `face` moved past where
+    /// its line with a kept plane leaves a kept quadric beside both (a cone's top raised past the
+    /// flat down its side): `side` is the quadric's face, and `largest` how far the plane could
+    /// move before the line touches it (solidcraft#38495). Refused before anything changes.
     PastSide {
         /// The moved face, of the operation's input.
         face: FaceId,
