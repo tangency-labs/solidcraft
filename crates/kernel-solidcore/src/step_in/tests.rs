@@ -2200,6 +2200,26 @@ fn a_ball_whose_rims_lie_across_from_each_other_or_by_its_pole_imports_whole() {
     assert!(failed.is_empty(), "{failed:#?}");
 }
 
+/// #38773: `ball_drilled_off_centre_rims_only.step`, the issue's ball: radius 10, less two drills of
+/// radius 2 along y at z = 4 and z = −4, exported by SolidCraft 0.69.0, its sphere face then written
+/// with its holes' four rims alone. The rims are B-spline curves, so no circle's plane says which
+/// side of one the face is on; and about the axis through a point of one rim, the rim straight across
+/// the ball from it meets the axis too. The ball was refused ("a shell with contradictory edge
+/// orientations"). It is the ball 0.69.0 built: the ball's 4000π/3 less, for each drill, the chord
+/// 2√(100 − x² − z²) integrated over the drill's disc, 3734.179955170 mm³ by Gauss-Legendre (the
+/// drills don't meet), as 0.69.0 measured it; its area is 0.69.0's measure, 1649.372191 mm².
+#[test]
+fn a_ball_drilled_off_its_centre_written_with_its_spline_rims_alone_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_drilled_off_centre_rims_only.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let body = &imp.bodies[0];
+    assert!(body.closed && body.refused.is_none(), "{:?}", imp.warnings);
+    let m = measure(&body.body).unwrap();
+    assert_eq!(m.faces, 3, "{:?}", imp.warnings);
+    assert!(rel(m.volume, 3734.179955170) < 1e-6, "volume {}", m.volume);
+    assert!(rel(m.area, 1649.372191) < 1e-6, "area {}", m.area);
+}
+
 /// #37949: a ball cut flat and with a hole right through it, its sphere's own axes turned away from
 /// the hole. A seam joins the hole's two rims into one loop, and which side of it the face is on
 /// was not found: the solid came in closed as the rest of the ball, 24,086 of 41,364 mm³ where the
