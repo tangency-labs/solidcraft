@@ -78,6 +78,13 @@ pub struct DocSlot {
     restore_views: bool,
 }
 
+impl DocSlot {
+    /// Drop cached Form state so the next switch reloads it from the session.
+    pub(crate) fn clear_forms(&mut self) {
+        self.forms = None;
+    }
+}
+
 /// What a design was doing when its tab was left, with the "Keep dialogs and tools open when
 /// switching designs" preference (`keep_work_on_tab_switch`, #9360): the open dialog with its
 /// picks and values, the Parameters and Design Properties windows with what was typed in them
@@ -2509,7 +2516,7 @@ pub(crate) fn resolve_request_tab(app: &SolveApp, req: &crate::control::ControlR
         return Ok(RequestTab::Active);
     };
     if let Some(cmd) = is_global_control_command(req)
-        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.new" | "view.next_tab" | "view.previous_tab")
+        && matches!(cmd, "document.list" | "document.activate" | "doc.open" | "file.import" | "file.new" | "view.next_tab" | "view.previous_tab")
     {
         return Ok(RequestTab::Active);
     }
@@ -3093,7 +3100,7 @@ fn read_params<T: serde::de::DeserializeOwned>(command: &str, p: &Value) -> Resu
 /// is off: the design stays behind the one shown, and the turn goes on with it there.
 const ACTIVATED_IN_BACKGROUND: &str = "Not brought to the front: Follow tabs opened by the Assistant is off, so the window keeps \
      showing the design the person is on. Your next commands act on this design in its background tab, where commands that \
-     need it on screen (component.insert_design, inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
+     need it on screen (inserting a file, picking in the viewport, ui.screenshot) are refused. Ask the \
      person to show this tab, or to turn that setting on and then send document.activate again, before such a command.";
 
 /// `document.list` and `document.activate`: the window answers them for every design tab, as the
@@ -4478,7 +4485,11 @@ fn view_tip(view: &DesignView, place: usize) -> String {
         ViewKind::Render => "tab_strip.workspace_render",
         ViewKind::Animation => "tab_strip.workspace_animation",
     });
-    if place < 9 { format!("{} · {workspace} · Alt+{}", view.name, place + 1) } else { format!("{} · {workspace}", view.name) }
+    if place >= 9 {
+        return format!("{} · {workspace}", view.name);
+    }
+    let key = crate::ui_kit::chord_label(&format!("Alt+{}", place + 1));
+    format!("{} · {workspace} · {key}", view.name)
 }
 
 /// A view as the strip draws it: its icon in the view's colour (the bar is dark in every theme)
@@ -5000,7 +5011,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let source = &app.session;
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
-    doc.visibility = source.visibility.clone();
+    doc.set_visibility(source.visibility.clone());
     doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
@@ -6817,6 +6828,47 @@ mod tests {
         assert_eq!(design.features.len(), 1);
         control(&mut h.app, &json!({"answer":"cancel"}));
         assert_eq!(h.app.docs.count(), 3, "Cancel keeps the remaining tabs");
+    }
+
+    /// The browser's storage asks nothing before a file is replaced, so the host is told the
+    /// saving design's own files as the dialog is asked for: a tab's menu switches designs and
+    /// saves at once.
+    #[test]
+    fn save_from_a_tab_menu_tells_the_host_that_tabs_own_files() {
+        let mut h = crate::scenario::Harness::new();
+        let stored = std::rc::Rc::new(std::cell::RefCell::new(std::collections::BTreeMap::<String, Vec<u8>>::new()));
+        let (own, taken) = (h.app.services.save_dialog_own.clone(), stored.clone());
+        h.app.services.pick_save = Some(Box::new(move |name: &str, _: &[&str]| {
+            // As the web app names a file: its own, or one no design has.
+            let mut path = format!("/opfs/{name}");
+            if taken.borrow().contains_key(&path) && !own.borrow().contains(&path) {
+                path = path.replace(".sc", " (2).sc");
+            }
+            Box::pin(std::future::ready(Some(path)))
+        }));
+        let writes = stored.clone();
+        h.app.services.persist_design = Some(Box::new(move |path, bytes| {
+            writes.borrow_mut().insert(path, bytes);
+            let (done, reply) = std::sync::mpsc::channel();
+            let _ = done.send(Ok(()));
+            reply
+        }));
+        let finish = |h: &mut crate::scenario::Harness| {
+            crate::file_picker::tick(&mut h.app, &h.ctx);
+            crate::save_job::tick(&mut h.app, true);
+        };
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        save_tab(&mut h.app, 0, false);
+        finish(&mut h);
+        let first = stored.borrow().get("/opfs/Untitled.sc").cloned().expect("the first design is stored");
+        open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5})).unwrap();
+        switch(&mut h.app, 0);
+        *h.app.services.save_dialog_own.borrow_mut() = vec!["/opfs/Untitled.sc".into()];
+        save_tab(&mut h.app, 1, false);
+        finish(&mut h);
+        assert_eq!(stored.borrow().get("/opfs/Untitled.sc"), Some(&first), "the first design is not written over");
+        assert_eq!(h.app.session.path.as_deref(), Some("/opfs/Untitled (2).sc"));
     }
 
     /// A design saved to a file, then changed in the app and not saved again.
@@ -9844,6 +9896,49 @@ mod tests {
         assert_eq!((a.docs.closing, a.docs.count()), (Some(0), 2));
         close(&mut a, 0, true);
         assert_eq!(a.docs.count(), 1);
+    }
+
+    /// C56: with "Keep dialogs and tools open when switching designs", a Parting Draft dialog
+    /// waits in its own design as every dialog does (#9360): its plane, body and angle are there
+    /// again when the tab is shown again, and the other design gets none of it. Without the
+    /// preference the switch cancels it, as it cancels every dialog.
+    #[test]
+    fn a_parting_draft_dialog_waits_in_its_tab_with_the_preference() {
+        use solidcraft_engine::Sel;
+        use solidcraft_engine::doc::naming;
+        for keep in [true, false] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.keep_work_on_tab_switch = keep;
+            h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, 0], "body_name": "Part"})).unwrap();
+            let state = h.app.session.model.state();
+            let part = state.body("Part").unwrap();
+            let point = cad_values::Vec3::new(0.0, 0.0, 0.0);
+            let name = naming::face_name_at_body(part, point).unwrap();
+            let (index, _) = naming::face_on_body(part, &name, point).unwrap();
+            h.app.session.selection = vec![Sel::Face { body: "Part".into(), index, point }];
+            h.app.start("solid.parting_draft");
+            h.frames(2);
+            if let Some(crate::dialogs::Kind::PartingDraft { angle, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) {
+                *angle = "2 deg".into();
+            } else {
+                panic!("no Parting Draft dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.kind));
+            }
+            let picks: Vec<_> = h.app.dialog.as_ref().unwrap().inputs.iter().map(|i| i.items.clone()).collect();
+            new_design(&mut h.app);
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "the other design gets no dialog (keep: {keep})");
+            switch(&mut h.app, 0);
+            h.frames(2);
+            match (keep, h.app.dialog.as_ref()) {
+                (true, Some(d)) => {
+                    assert!(matches!(&d.kind, crate::dialogs::Kind::PartingDraft { angle, .. } if angle == "2 deg"), "{:?}", d.kind);
+                    assert_eq!(d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>(), picks, "its picks are as they were");
+                }
+                (false, None) => {}
+                (keep, d) => panic!("keep: {keep}, dialog: {:?}", d.map(|d| &d.kind)),
+            }
+        }
     }
 
     /// #9360: a feature being edited keeps its history rolled back to it in its own design only,
