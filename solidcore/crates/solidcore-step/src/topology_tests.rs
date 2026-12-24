@@ -5986,6 +5986,7 @@ fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_w
     for along in [0.0, -40.0, 1e6, 3e10] {
         assert!(is_ball(along, 0.0), "about its ends, written at {along}");
         assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
+        assert!(!is_ball(along, 8e-8), "off a ball by 1.6e-7, past the tolerance, written at {along}");
     }
 }
 
