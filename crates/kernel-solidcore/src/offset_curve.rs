@@ -36,6 +36,7 @@
 //! from its own face. A face with no smooth neighbour is offset exactly as before.
 
 use std::cell::OnceCell;
+use std::collections::BTreeSet;
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -225,6 +226,18 @@ impl<'a> Region<'a> {
         self.faces.iter().position(|&g| g == f).and_then(|i| self.on.get(i)).is_some_and(|o| o.inside_near(p, self.near))
     }
 
+    /// The side of `s` as the joined faces take it. A source's side is told on its face's own sheet
+    /// ([`crate::surfaces::face_sheet`]); the joined faces are the body's, whose surface may face the
+    /// other way ([`turned_alone`]).
+    fn joined_side(&self, s: &Source) -> OffsetSide {
+        let turned = self.faces.iter().position(|&g| g == s.face).and_then(|i| self.on.get(i)).is_some_and(|o| o.turned);
+        match (turned, s.side) {
+            (false, side) => side,
+            (true, OffsetSide::Left) => OffsetSide::Right,
+            (true, OffsetSide::Right) => OffsetSide::Left,
+        }
+    }
+
     /// Whether `p` lies on one of the region's faces ([`Self::holds`]).
     fn holds_any(&self, p: Vec3) -> bool {
         self.on.iter().any(|o| o.inside_near(p, self.near))
@@ -320,7 +333,7 @@ impl<'a> Region<'a> {
             made.of,
             &open,
             distance,
-            s.side,
+            self.joined_side(s),
             tolerance,
             &on_face,
             self.ops_measure(),
@@ -383,7 +396,7 @@ impl<'a> Region<'a> {
             &s.curve,
             range,
             distance,
-            s.side,
+            self.joined_side(s),
             tolerance,
             &on_face,
             self.ops_measure(),
@@ -439,7 +452,7 @@ impl<'a> Region<'a> {
                 &s.curve,
                 r,
                 distance,
-                s.side,
+                self.joined_side(s),
                 tolerance,
                 &on_face,
                 self.ops_measure(),
@@ -657,10 +670,18 @@ pub fn offset_on_face_measured(
     // than a projection onto each
     let boxes = if alone { None } else { body.face_boxes() };
     let bounds = |f: usize| boxes.as_ref().and_then(|b| b.get(f)).map(|b| (*b, 0.01 * size));
+    let turned = turned_alone(body.record());
     let ons: Vec<OnFace<'_>> = trims
         .iter()
         .zip(&faces)
-        .map(|(t, &f)| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7), same: OnceCell::new(), bounds: bounds(f) })
+        .map(|(t, &f)| OnFace {
+            trims: t,
+            accept,
+            eps: t.widths(size * 1e-6 + 1e-7),
+            turned: turned.contains(&f),
+            same: OnceCell::new(),
+            bounds: bounds(f),
+        })
         .collect();
     let near = on_face_reading(alone, tolerance, size);
     // a point reads as on a face up to the larger of these past it: a part no longer than `TOUCH`
@@ -1176,6 +1197,16 @@ fn curve_range(c: &brep::Curve) -> Option<[f64; 2]> {
     }
 }
 
+/// The faces whose own sheet ([`crate::surfaces::face_sheet`]) the kernel holds with the surface the
+/// other way round than the body's: a face used against its surface's normal is turned over in a
+/// sheet ([`solidcore_ops::backward_sheet_faces`]), and keeps its surface in a closed shell (a
+/// pocket's wall, cut from a solid).
+fn turned_alone(r: &brep::Brep) -> BTreeSet<usize> {
+    let in_a_sheet = solidcore_ops::backward_sheet_faces(r);
+    let backward = crate::surfaces::face_sides(r).into_iter().enumerate().filter(|(_, forward)| !forward);
+    backward.map(|(f, _)| f).filter(|&f| !in_a_sheet.iter().any(|&s| s as usize == f)).collect()
+}
+
 /// The face's trims, read for points on it.
 struct OnFace<'a> {
     trims: &'a FaceTrims<'a>,
@@ -1183,6 +1214,8 @@ struct OnFace<'a> {
     accept: f64,
     /// The (u, v) widths of the boundary's tolerance.
     eps: [f64; 2],
+    /// Whether the face's own sheet has its surface the other way round ([`turned_alone`]).
+    turned: bool,
     /// [`Region::on_surface_of`] this face, once asked.
     same: OnceCell<Vec<usize>>,
     /// The face's box ([`Body::face_boxes`]) and how far past it a point is still asked of the
@@ -1358,7 +1391,14 @@ mod region_tests {
         let size = body.size().max(1e-9);
         assert!((size - 500f64.sqrt()).abs() < 1e-9, "{size}");
         let trims = FaceTrims::new(&body, 0).unwrap();
-        let ons = [OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7), same: OnceCell::new(), bounds: None }];
+        let ons = [OnFace {
+            trims: &trims,
+            accept: size * 1e-6 + 1e-6,
+            eps: trims.widths(size * 1e-6 + 1e-7),
+            turned: false,
+            same: OnceCell::new(),
+            bounds: None,
+        }];
         let region = |alone: bool, tolerance: f64| Region {
             body: &body,
             faces: vec![0],

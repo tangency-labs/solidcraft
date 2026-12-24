@@ -1647,6 +1647,69 @@ fn an_edit_of_an_offset_curve_names_those_the_model_has_lost_since() {
     assert!(r.get("warnings").is_none(), "{r}");
 }
 
+/// A 3D blend made on an offset curve follows it. The front's offset of [`notched_front`] at z = 8 from
+/// x = 0 to 8 is w1, and a line comes down to A = (14, -9, 26). The G1 blend from the line's end to w1's
+/// at B = (8, 0, 8) is the cubic whose inner control points are a third of |AB| = √(6² + 9² + 18²) = 21
+/// from the ends: 7 below A and 7 along +x from B.
+/// - With the notch from x = 5, B = (5, 0, 8) and |AB| = √(9² + 9² + 18²) = √486.
+/// - With nothing left of w1 the blend stays as it was at 8, and the sketch says that it no longer
+///   follows. Back at 8 it follows again and nothing is said.
+/// - An edit of the offset while w1 is gone gives up its id: it says so of the blend too, which no
+///   longer names a curve that is not there.
+#[test]
+fn a_3d_blend_follows_the_offset_curve_it_is_made_on_or_says_it_does_not() {
+    let mut s = crate::session();
+    notched_front(&mut s, 8, 12);
+    let near = |p: Vec3, q: Vec3| (p - q).len() < 1e-3;
+    let wire = |s: &Session, id: &str| sketch_wires(s, "C").into_iter().find(|w| w.id == id).unwrap();
+    let first = wire(&s, "w1");
+    let end = if near(*first.pts.last().unwrap(), Vec3::new(8.0, 0.0, 8.0)) { "w1.end" } else { "w1.start" };
+    run(&mut s, "sketch.edit", json!({"sketch": "C"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[14, -9, 36], [14, -9, 26]]}))["curves"][0].as_str().unwrap().to_string();
+    let r = run(&mut s, "sketch.blend_curve3d", json!({"a": format!("{line}.end"), "b": end, "continuity": "g1"}));
+    let blend = r["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let made_at = |s: &Session, x: f64| {
+        let reach = ((14.0 - x) * (14.0 - x) + 81.0 + 324.0).sqrt() / 3.0;
+        let want = [[14.0, -9.0, 26.0], [14.0, -9.0, 26.0 - reach], [x + reach, 0.0, 8.0], [x, 0.0, 8.0]];
+        let fit = wire(s, &blend).fit;
+        assert_eq!(fit.len(), 4, "{fit:?}");
+        assert!(fit.iter().zip(want).all(|(p, [x, y, z])| near(*p, Vec3::new(x, y, z))), "{fit:?} {want:?}");
+    };
+    made_at(&s, 8.0);
+    assert_eq!(sketch_warning(&s, "C"), "");
+    change(&mut s, "n0", 5);
+    made_at(&s, 5.0);
+    assert_eq!(sketch_warning(&s, "C"), "");
+    change(&mut s, "n0", 8);
+    made_at(&s, 8.0);
+    let left = format!("no longer gives the 3D curve w1; the 3D blend {blend} no longer follows its curves");
+    change(&mut s, "n0", -1);
+    let said = sketch_warning(&s, "C");
+    assert!(said.contains(&left), "{said}");
+    made_at(&s, 8.0);
+    change(&mut s, "n0", 8);
+    made_at(&s, 8.0);
+    assert_eq!(sketch_warning(&s, "C"), "");
+
+    change(&mut s, "n0", -1);
+    run(&mut s, "sketch.edit", json!({"sketch": "C"}));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [2, 0, 2], "body": "B", "from": {"edge": [2, 0, 0]}, "distance": 7, "tolerance": 1e-4, "link": "j1"}),
+    );
+    assert_eq!(r["wires"], json!(["w2"]), "{r}");
+    let said = r["warnings"].as_array().unwrap();
+    assert!(said.iter().any(|w| w.as_str().unwrap().ends_with(&left)), "{r}");
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let kept = &sk.wires[sk.wire_index(&blend).unwrap()];
+    assert_eq!(kept.blend, None, "{r}");
+    assert!(sk.wire_constraints.iter().all(|c| !c.kind.wires().contains(&"w1")), "{r}");
+    run(&mut s, "sketch.finish", json!({}));
+    made_at(&s, 8.0);
+}
+
 /// A frozen offset curve edited after the model has changed gives each id only to the curve that lies
 /// where that id's lay. A solid 20 tall, its front from x = 0 to 60 smooth with the quarter circle R10
 /// at its right and the side beyond, y from 10 to 30, has notches through the front down to z = 5 from

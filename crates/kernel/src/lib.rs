@@ -249,7 +249,8 @@ pub use solidcraft_kernel_api::continuity::{
 pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
 /// The largest-size-that-fits words a refusal carries, read and written the same in every build.
 pub use solidcraft_kernel_api::fit::{
-    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
+    BlendFit, blend_too_large, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note,
+    without_fit_note,
 };
 /// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
 /// same in every build.
@@ -387,6 +388,12 @@ impl FilletOverflowScope {
     #[must_use]
     pub fn kept_edges(&self) -> bool {
         true
+    }
+
+    /// Whether a fillet made meanwhile left a ride on an edge out: never, no fillet is made.
+    #[must_use]
+    pub fn left_a_ride(&self) -> bool {
+        false
     }
 }
 

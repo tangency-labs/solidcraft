@@ -188,3 +188,52 @@ fn a_pick_on_an_edge_bowed_off_its_sparse_leader_is_kept() {
     assert!(d <= reach, "{d}");
     assert!(body.edges_may_reach(sag, reach));
 }
+
+/// The two imprints made beside each other are the ones made alone: the same bodies with the same
+/// new edges, the first operand's first.
+#[test]
+fn imprints_beside_each_other_are_the_ones_made_alone() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    let upright = Plane { origin: Vec3::ZERO, x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let line = Seg2::Line { a: Vec2::new(-20.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let wall = crate::extrude_sheet(&Plane::XY, &[c1_pieces(&[[-15.0, -4.0], [-5.0, 6.0], [5.0, -6.0], [15.0, 4.0]])], -10.0, 10.0).unwrap();
+    let flat = crate::extrude_sheet(&upright, &[vec![line]], -12.0, 12.0).unwrap();
+    let alone = [
+        crate::intersection::imprinted_edges(&wall, None, &flat, Some(&[0])).unwrap().unwrap(),
+        crate::intersection::imprinted_edges(&flat, Some(&[0]), &wall, None).unwrap().unwrap(),
+    ];
+    let beside = crate::intersection::imprinted_both_ways(&wall, &flat, 0);
+    for (alone, beside) in alone.into_iter().zip(beside) {
+        let beside = beside.unwrap().unwrap();
+        assert!(!alone.1.is_empty());
+        assert_eq!(alone.1, beside.1);
+        assert_eq!(format!("{:?}", alone.0.record()), format!("{:?}", beside.0.record()));
+    }
+}
+
+/// A refusal of work made beside other work keeps its code on the caller's thread, as if made
+/// there; where both refuse, the first's.
+#[test]
+fn a_refusal_beside_other_work_keeps_its_code() {
+    // A 2 mm thick wall whose top edges are rounded past 1 mm: the two rounds overlap.
+    let refused = |radius: f64| -> crate::Result<()> {
+        let wall = solidcraft_smlib::Brep::make_box([0.0; 3], [30.0, 2.0, 10.0]).unwrap();
+        let round = wall.fillet(&[[15.0, 0.0, 10.0], [15.0, 2.0, 10.0]], 1e-3, radius);
+        round.map(|_| ()).map_err(|e| crate::smlib_error(format!("round {radius}"), e))
+    };
+    let expected = refused(1.5).unwrap_err();
+    let code = crate::failure::code_for(&expected);
+    assert!(code.is_some());
+    for second_refuses in [false, true] {
+        crate::failure::clear();
+        let [first, second] = crate::intersection::beside(|first| if first || second_refuses { refused(1.5) } else { Ok(()) });
+        assert_eq!(second.is_err(), second_refuses);
+        let first = first.unwrap_err();
+        assert_eq!(first, expected);
+        assert_eq!(crate::failure::code_for(&first), code);
+    }
+    crate::failure::clear();
+    let [first, second] = crate::intersection::beside(|first| if first { Ok(()) } else { refused(1.5) });
+    first.unwrap();
+    assert_eq!(crate::failure::code_for(&second.unwrap_err()), code);
+}
