@@ -1,1 +1,0 @@
-blend: a spline surface keeps two breaks that lie very close together, instead of merging them into one knot of too high multiplicity
