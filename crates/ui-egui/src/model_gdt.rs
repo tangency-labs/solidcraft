@@ -1102,7 +1102,8 @@ mod tests {
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
         let painter = egui::Painter::new(h.ctx.clone(), egui::LayerId::background(), proj.rect);
         let picked = |h: &Harness, [x, y, z]: [f64; 3], normal: Vec3| {
-            let body = h.app.session.model.body("Box").unwrap();
+            let world = crate::open_meshing::shown_world(&h.app);
+            let body = world.body("Box").unwrap();
             let index = (0..6).find(|i| crate::viewport::cover_plane(body, *i).unwrap().normal().dist(normal) < 1e-9).unwrap();
             Sel::Face { body: "Box".into(), index, point: Vec3::new(x, y, z) }
         };
