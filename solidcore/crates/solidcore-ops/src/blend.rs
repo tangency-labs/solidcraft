@@ -9722,6 +9722,18 @@ fn blend_running_out(
                 }
             }
         }
+        // Where the part does not fall away past an end of the edge, the cut would go on as a
+        // slit as far as the part does: it is ended square to the edge there instead.
+        if which == RunOutPlan::Refused && !p.concave && !p.cut_together {
+            let on = pieces_run_on(&pieces, p)?;
+            if on.any() {
+                let Some(ended) = p.ended_where(on).filter(|ended| ended != p) else {
+                    return Ok(None);
+                };
+                runs.push(ended);
+                continue;
+            }
+        }
         let op = if p.concave {
             crate::BooleanOp::Union
         } else {
@@ -10360,6 +10372,23 @@ fn pieces_between_ends(
     }
     let hollow = solids_and_shells(of)?.1 > 1;
     Ok(takes.are(&volumes, hollow).then_some(pieces))
+}
+
+/// Where any of `pieces` runs on along the run-out `p`'s line
+/// ([`solidcore::blend::run_out::RunOut::runs_on`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn pieces_run_on(
+    pieces: &[Body],
+    p: &solidcore::blend::run_out::RunOut,
+) -> Result<solidcore::blend::run_out::RunsOn> {
+    let mut on = solidcore::blend::run_out::RunsOn::default();
+    for piece in pieces {
+        let piece_on = with_body("pieces_run_on", piece, |k, b| p.runs_on(k, b).map(Some))?;
+        on = on.or(piece_on.unwrap_or_default());
+    }
+    Ok(on)
 }
 
 /// `out` less run-out `p`'s `pieces` with what stands on the edge's faces within the band left
