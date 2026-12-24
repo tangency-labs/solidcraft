@@ -278,9 +278,16 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         by_leg(s, &mut settings)
             .map_err(|why| bad(CMD, format!("the design's weld standard {AWS} sizes a fillet by its leg, and {why}: give its leg z")))?;
     }
-    // nor a weld its standard has no callout for, as weld.standard refuses to switch to it (#37634)
+    // nor a weld its standard has no callout for, as weld.standard refuses to switch to it (#37634).
+    // Lengths laid in a row are left out of the question: AWS has no callout with their number
+    // here, and such a weld is taken all the same.
     if let Some(name) = s.doc.weld_standard.as_deref()
-        && let Some(why) = symbol.clone().or_else(|| settings.symbol().ok()).and_then(|symbol| no_callout(&symbol, name))
+        && let Some(why) = symbol.clone().or_else(|| settings.symbol().ok()).and_then(|mut symbol| {
+            for side in [&mut symbol.arrow_side, &mut symbol.other_side].into_iter().flatten() {
+                side.intermittent = None;
+            }
+            no_callout(&symbol, name)
+        })
     {
         return Err(bad(
             CMD,

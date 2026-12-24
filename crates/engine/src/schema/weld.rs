@@ -328,6 +328,28 @@ mod tests {
         s.execute("weld.create", &p).unwrap();
         assert_eq!(s.doc.welds.len(), 1);
     }
+    /// #37634: the check on a new weld's symbol does not take away a fillet laid in lengths: an AWS
+    /// design takes it, and lets it be edited. Its size is still checked.
+    #[test]
+    fn an_aws_design_takes_and_edits_an_intermittent_fillet() {
+        let mut s = Session::default();
+        s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
+        let lengths = json!({"count":3,"length_mm":8,"pitch_mm":15});
+        let mut p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"4 mm"},"spans":lengths}));
+        let id = s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(s.doc.welds.len(), 1);
+        assert_eq!(s.doc.welds[0].settings.spans.as_ref().map(|r| (r.count, r.length_mm, r.pitch_mm)), Some((3, 8.0, 15.0)));
+        p["replace"] = json!(id);
+        p["size"] = json!({"z":"5 mm"});
+        s.execute("weld.create", &p).unwrap();
+        assert_eq!(s.doc.welds.len(), 1, "edited, not added");
+        assert_eq!(s.doc.welds[0].settings.size.get("z"), Some(&5.0));
+        assert!(s.doc.welds[0].settings.spans.is_some(), "still laid in lengths");
+        p["size"] = json!({"a":"5 mm","s":"7 mm"});
+        let refused = s.execute("weld.create", &p);
+        assert!(refused.as_ref().is_err_and(|e| e.to_string().contains("has no symbol for this weld")), "{refused:?}");
+        assert_eq!(s.doc.welds[0].settings.size.get("z"), Some(&5.0), "a refused edit changes nothing");
+    }
     /// AlexanderMech and the review on #29347: under AWS a throat becomes the leg that keeps it at the
     /// weld's own joint angle and with its own face, on a switch and for a new weld; joints at
     /// different angles, which no one leg serves, refuse the switch by the weld's name.
