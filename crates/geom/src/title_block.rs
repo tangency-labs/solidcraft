@@ -113,7 +113,8 @@ pub struct TextCell {
     /// The drawing's image file shown in place of the text: a logo (ISO 7200: a name or a logo).
     #[serde(default, with = "crate::ids::option", skip_serializing_if = "Option::is_none")]
     pub image: Option<u64>,
-    /// Which mass unit `component.mass` shows in this cell (`kg` when not given).
+    /// Which mass unit `component.mass` shows in this cell. When not given it follows the drawing's lengths:
+    /// pounds with inches, else kilograms, and kilograms in a drawing that prints as an older release saved it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_unit: Option<MassUnit>,
     /// A date's cell prints the drawing's date format (`DD/MM/YYYY`) small under its date (#22084), where
