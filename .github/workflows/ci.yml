@@ -1258,7 +1258,6 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
-          GPU_SHARDS: ${{ needs.changes.outputs.gpu }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1302,14 +1301,9 @@ jobs:
             read -ra pkgs <<< "$PACKAGES"
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
           fi
-          # The GPU path tracer's tests run in their own job (GPU path tests): one at a time, they
-          # took about 36 of this job's 45 minutes.
-          excluded='package(=solidcraft-gpu) & test(/^path::/)'
-          # Preserve render-only shard activation. When those shards do not run, native tests
-          # still cover the UI renderer; its gpu-path group keeps pipeline creation serial.
-          if [ "$GPU_SHARDS" = true ]; then
-            excluded="($excluded) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))"
-          fi
+          # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
+          # job (GPU path tests), nightly and by hand. This is that job's filter.
+          excluded='(package(=solidcraft-gpu) & test(/^path::/)) | (package(=solidcraft-ui-egui) & test(=render_workspace::tests::progressive_image_controls_route_to_the_registered_host))'
           # A failed test does not fail the step by itself: the tests known to fail today
           # (tests/KNOWN_FAILING_TESTS) may fail, any other fails it, and so does a listed test
           # that passes. nextest's exit code 100 is "tests failed"; any other is its own error
@@ -1502,8 +1496,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          # `count` deals the tests
-          # out in turn (27 each); `hash` split them 41/40/27 across three shards.
+          # `count` deals the tests out in turn (27 each); `hash` split them 41/40/27 across three shards.
           # Graded against tests/KNOWN_FAILING_TESTS, as in Native Linux tests.
           junit=target/nextest/ci/junit.xml
           rm -f "$junit"
@@ -2737,7 +2730,7 @@ jobs:
   # failed nor fully passed (cancelled) leaves the issue as it is. The only job that may write issues.
   nightly-alert:
     name: Nightly alert
-    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, action-matrix, action-matrix-determinism, property-tests]
+    needs: [dependency-advisories, changes, checks-queue, ci, build-tests, gpu-path-tests, action-matrix, action-matrix-determinism, property-tests]
     if: always() && github.event_name == 'schedule'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 15 || 5 }}
