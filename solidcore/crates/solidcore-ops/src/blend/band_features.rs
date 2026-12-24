@@ -283,7 +283,7 @@ fn give_back(
     {
         return Ok(None);
     }
-    *made = crate::session::with_body("blend_band_features", &joined, |_, b| {
+    let marked = crate::session::with_body("blend_band_features", &joined, |_, b| {
         let mut found = Vec::new();
         for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
             let marks: Vec<AttributeHandle> = b
@@ -301,6 +301,16 @@ fn give_back(
         }
         Ok(found)
     })?;
+    // a face that lies on the body as it was is not the round's, whatever mark the join left on
+    // it: a round that only adds material has its faces outside that body
+    let order = joined.own_order();
+    let mut own = Vec::new();
+    for i in marked {
+        if before.classify_point(joined.face_internal_point(&order, i)?)? == PointClass::Outside {
+            own.push(i);
+        }
+    }
+    *made = own;
     let expect = crate::session::with_body("blend_band_features", before, |k, b| {
         Ok(Ok::<_, Error>(
             super::blend_expect(k, b, options.contract)?.judged_by(options.judge),

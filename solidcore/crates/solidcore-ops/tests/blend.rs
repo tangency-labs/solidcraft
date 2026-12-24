@@ -33352,22 +33352,54 @@ fn a_round_keeps_the_far_side_of_a_short_boss() {
                 .unwrap();
             round.sort_unstable();
             round.dedup();
-            // Temporary: what each face told as the round's is, and those of the step without a boss
-            let bare = stepped_block();
-            let foot = edge_at(&bare, [5.0, 10.0, 20.0]);
-            let alone = blend(&bare, kind, &[foot], &[size], &[], Corners::Filled)
-                .unwrap()
-                .made;
-            let (_, order) = rounded.to_record().unwrap();
-            let told: Vec<String> = (0..rounded.counts().unwrap()[0])
-                .map(|f| {
-                    let area = rounded.face_area(&order, f, 1e-6);
-                    let inside = rounded.face_internal_point(&order, f);
-                    format!("{f}: area {area:?}, at {inside:?}")
-                })
-                .collect();
-            assert_eq!(made, round, "{what}, alone {alone:?}, faces {told:#?}");
+            assert_eq!(made, round, "{what}");
         }
+    }
+}
+
+/// #38335: the part of the app's test `a_wide_round_that_gets_a_pins_piece_back_loses_nothing_of_itself`,
+/// 400 long, where a curvature-continuous round of 57.9 over a pin came back 1900 mm³ smaller than
+/// the round alone. It is refused, or it is the part made with the round first and the pin after,
+/// both as the kernel holds it and as its record reads back.
+#[test]
+fn a_wide_round_over_a_short_boss_loses_nothing_of_itself() {
+    all_fixes();
+    let union = |a: Body, b: Body| {
+        solidcore_ops::boolean::boolean(a, b, solidcore_ops::BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let pin = || make_cylinder([200.0, -139.5536, 100.0], 14.8153, 20.50655).unwrap();
+    let step = || {
+        union(
+            make_box([0.0, -300.0, 0.0], [400.0, 300.0, 120.0]).unwrap(),
+            make_box([0.0, -100.0, 120.0], [400.0, 100.0, 140.0]).unwrap(),
+        )
+    };
+    let round = |b: &Body| {
+        let foot = edge_at(b, [70.0, -100.0, 120.0]);
+        blend(b, Blend::Curvature, &[foot], &[57.9], &[], Corners::Filled)
+    };
+    let alone = step();
+    round(&alone).unwrap();
+    let bare = volume(&alone);
+    let want = volume(&union(alone, pin()));
+    let b = union(step(), pin());
+    let before = volume(&b);
+    match round(&b) {
+        Ok(_) => {
+            let made = volume(&b);
+            let (record, _) = b.to_record().unwrap();
+            let read = volume(&Body::from_record(&record, true).unwrap().0);
+            assert!(
+                (made - want).abs() < 1e-7 * want && (read - want).abs() < 1e-7 * want,
+                "{made}, read back {read}, for {want}: before {before}, the round alone {bare}"
+            );
+        }
+        Err(Error::BandFeatureLost { .. }) => {
+            assert_eq!(volume(&b).to_bits(), before.to_bits());
+        }
+        Err(e) => panic!("{e:?}"),
     }
 }
 
