@@ -51,7 +51,9 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where it fails with the
+    /// lens of two cylinders crossing by a hair kept as a face, without that
+    /// ([`solidcore_ops::session::settling_lenses`], #39510), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
     /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
@@ -66,7 +68,8 @@ mod smlib {
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )
         };
-        let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
+        let right = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
+        let made = solidcore_ops::session::settling_lenses(|| settled(&[a, b], contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 

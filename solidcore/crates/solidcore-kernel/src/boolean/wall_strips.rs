@@ -324,7 +324,8 @@ pub(crate) fn strip_witness(
 /// Where face `f` of `source` on cylinder `own` is the shallow lens cut into a skew cylinder
 /// face of `opposite` (module doc, "Two skew cylinders crossing by a hair"): the point whose
 /// class it takes, a hundred intersection tolerances inside that wall from the lens centre `M₁`;
-/// `None` where it is not proved to be one.
+/// `None` where it is not proved to be one, or the operation leaves such lenses out
+/// ([`crate::kernel::CylinderLenses`]).
 ///
 /// # Errors
 ///
@@ -336,7 +337,8 @@ fn crossed_cylinder_lens_witness(
     own: &Cylinder,
     opposite: &Brep,
 ) -> Result<Option<Point3>> {
-    if face::loops(source, f, false, None)?.len() != 1 {
+    let lenses = k.contact_readings().lenses();
+    if lenses.are_left_out() || face::loops(source, f, false, None)?.len() != 1 {
         return Ok(None);
     }
     let zone = source.tolerance().max(opposite.tolerance());
@@ -435,6 +437,7 @@ fn crossed_cylinder_lens_witness(
             continue;
         }
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
+        lenses.note();
         return Ok(Some(m1 + step * n));
     }
     Ok(None)

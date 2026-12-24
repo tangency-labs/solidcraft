@@ -180,6 +180,47 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    lenses: CylinderLenses,
+}
+
+/// The lens two crossing cylinders cut out of each other's walls where they overlap by a hair
+/// (`boolean::wall_strips`, not upstream, tangency-labs/solidcraft#34616): whether an operation's
+/// booleans keep it as a face of its own, and whether they kept one. So near the tolerance its rim
+/// can bend too sharply for the body to pass its check (tangency-labs/solidcraft#39510); an
+/// operation whose result is refused with a lens is done again without. A clone notes into the
+/// same record.
+#[derive(Clone, Debug, Default)]
+pub struct CylinderLenses {
+    left_out: bool,
+    kept: Arc<AtomicBool>,
+}
+
+impl CylinderLenses {
+    /// No such lens is proved: the booleans read those walls as they did before there was a proof.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such lenses are left out ([`Self::left_out`]).
+    #[must_use]
+    pub const fn are_left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that a face was proved to be such a lens.
+    pub fn note(&self) {
+        self.kept.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether a face was proved to be such a lens.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.kept.load(Ordering::Relaxed)
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -282,6 +323,22 @@ impl ContactReadings {
     #[must_use]
     pub const fn crossings(&self) -> &AddedCrossings {
         &self.crossings
+    }
+
+    /// These readings, taking the lenses of crossing cylinders as `lenses` says and noting them
+    /// there.
+    #[must_use]
+    pub fn with_lenses(self, lenses: &CylinderLenses) -> Self {
+        Self {
+            lenses: lenses.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the lenses of crossing cylinders.
+    #[must_use]
+    pub const fn lenses(&self) -> &CylinderLenses {
+        &self.lenses
     }
 
     /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).

@@ -1,0 +1,39 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// #39510: two rods run 0.00002 and 0.000012 mm into each other, crossing at 0.7 and at 4 degrees.
+/// What they share is far below a millionth of a cubic millimetre, so either one cut by the other
+/// keeps its whole volume, pi r^2 h. 0.71.0 built both cuts; after #34616 the rim of the lens they
+/// share bent too sharply for the body's check, and they were refused.
+#[test]
+fn a_rod_cut_by_one_that_crosses_it_by_a_hair_at_a_small_angle_is_built() {
+    type Rod = ([f64; 3], [f64; 3], f64, f64);
+    let pairs: [(Rod, Rod, &str, &str); 2] = [
+        (
+            ([0.0, 0.0, -8.636651663135511], [0.0, 0.0, 1.0], 1.0, 13.565482527018299),
+            ([1.99998, -0.14190459564563196, -11.614471274168883], [0.0, 0.012217000835247169, 0.999925369660452], 1.0, 24.913876293997404),
+            "B",
+            "A",
+        ),
+        (
+            ([206.2569720313772, -101.96810179995481, -173.38713053522122], [0.0, 0.0, 1.0], 12.0, 130.70001768706055),
+            ([218.7569600313772, -103.04706058120345, -105.6722350963526], [0.0, 0.0697564737441253, 0.9975640502598242], 0.5, 67.18514865345306),
+            "A",
+            "B",
+        ),
+    ];
+    for (a, b, target, tool) in pairs {
+        let mut s = Session::default();
+        for ((base, axis, radius, height), name) in [(a, "A"), (b, "B")] {
+            let rod = json!({"base": base, "axis": axis, "radius": radius, "height": height, "operation": "new_body", "body_name": name});
+            run(&mut s, "solid.cylinder", rod);
+        }
+        run(&mut s, "solid.combine", json!({"target": target, "tools": [tool], "operation": "cut"}));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        let (_, _, radius, height) = if target == "A" { a } else { b };
+        let want = std::f64::consts::PI * radius * radius * height;
+        let got = measured["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, want) < 1e-9, "{target}: {got} not {want}");
+        assert!(measured["bodies"][0]["closed"].as_bool().unwrap(), "{measured:?}");
+    }
+}
