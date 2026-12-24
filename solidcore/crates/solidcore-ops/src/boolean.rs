@@ -20,7 +20,7 @@ use solidcore::boolean::apart::{union_if_apart, Apart};
 use solidcore::boolean::api_brep::{self as sm, Boolean2dOutcome};
 use solidcore::boolean::merge::MergeOptions;
 use solidcore::boolean::operand_tolerances::{
-    matched_tolerances, sized_tolerances, CarriedTolerance,
+    matched_tolerances, sized_tolerances, CoarserTolerance,
 };
 use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
@@ -42,6 +42,7 @@ use solidcore::topology::brep::p3::{
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::edge;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
@@ -102,12 +103,12 @@ fn finished(k: &mut Kernel, r: Brep, expect: Expect, contract: Contract) -> Kern
 /// elsewhere tolerances only grow. Without it, the validity check of [`finished`] refuses a
 /// sound result for a sub-micron gap. Either can itself fail with the kernel's error, which
 /// then comes back in place of the [`Error::NotSolidBecause`] the check would have given.
-/// Last, a tolerance `carried` in by an operand is made one the result's own allows
-/// ([`CarriedTolerance::cover`]).
-fn after_boolean(k: &mut Kernel, r: &mut Brep, carried: CarriedTolerance) -> KernelResult<()> {
+/// Last, a tolerance the `coarser` operand's allows is made one the result's own allows
+/// ([`CoarserTolerance::cover`]).
+fn after_boolean(k: &mut Kernel, r: &mut Brep, coarser: CoarserTolerance) -> KernelResult<()> {
     shrink_folded_faces(k, r)?;
     update_tolerances_after_boolean(k, r)?;
-    carried.cover(k, r)?;
+    coarser.cover(k, r)?;
     collapse_proved_coincident_two_edge_faces(k, r)?;
     Ok(())
 }
@@ -305,7 +306,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             .next_back()
             .map_or(0, |f| f.index().saturating_add(1));
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
-        let carried = CarriedTolerance::of([&ca, &cb])?;
+        let coarser = CoarserTolerance::of([&ca, &cb]);
         let held = if op == BooleanOp::Union {
             Held::of(k, &[&ca, &cb], expect)?
         } else {
@@ -323,7 +324,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
             expect,
             contract,
             primary_orig_slots,
-            carried,
+            coarser,
         )
         .and_then(|d| held.refute(k, d));
         if let Err(e) = &done {
@@ -524,9 +525,9 @@ fn union_pair(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = sm::boolean_union(k, a, b)?;
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     let done = finished(k, r, expect, contract)?;
     held.refute(k, done)
 }
@@ -541,9 +542,9 @@ fn union_pair_constrained(
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
     let held = Held::of(k, &[&a, &b], expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = sm::boolean_union_constrained(k, a, b)?;
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     let done = finished(k, r, expect, contract)?;
     held.refute(k, done)
 }
@@ -625,7 +626,7 @@ fn intersect_pair(
         .next_back()
         .map_or(0, |f| f.index().saturating_add(1));
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let res = sm::boolean_with_empty_crossing_diagnostic(k, a, b, operation(BooleanOp::Intersect));
     finish_or_refute_empty(
         k,
@@ -634,7 +635,7 @@ fn intersect_pair(
         expect,
         contract,
         primary_orig_slots,
-        carried,
+        coarser,
     )
 }
 
@@ -650,7 +651,7 @@ fn finish_or_refute_empty(
     expect: Expect,
     contract: Contract,
     primary_orig_slots: u32,
-    carried: CarriedTolerance,
+    coarser: CoarserTolerance,
 ) -> KernelResult<Done> {
     let (mut r, empty_crossing) = match res {
         Ok(r) => r,
@@ -670,7 +671,7 @@ fn finish_or_refute_empty(
         }
         Err(e) => return Err(e),
     };
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
         Ok((b, outward)) => Ok(match witnesses.tool_missed(k, &b, primary_orig_slots) {
             Some(at) => Done::Refused(Error::ToolMissed { at }),
@@ -839,7 +840,8 @@ impl Witnesses {
     }
 }
 
-/// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
+/// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
+/// closed edges (#37969), which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
 /// boundary, never in its void: where the result locates one in a void region past the
 /// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
@@ -863,7 +865,7 @@ impl Witnesses {
 /// its volume right to that skin. There the whole boundary is asked ([`Held::holds_all`]).
 #[derive(Default)]
 struct Held {
-    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    /// Each point ([`held_points`]), its 3D zone tolerance, and the operand it is of.
     points: Vec<([f64; 3], f64, usize)>,
     /// Copies of the operands, which the boolean consumes.
     operands: Vec<Brep>,
@@ -875,7 +877,7 @@ impl Held {
         if expect.solid() {
             for (i, b) in operands.iter().enumerate() {
                 held.points
-                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                    .extend(held_points(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
                 held.operands.push(brep_copy(k, b)?);
             }
         }
@@ -974,6 +976,31 @@ impl Held {
             _ => Done::Body(result, outward),
         })
     }
+}
+
+/// The points of `b`'s boundary that [`Held`] looks for, each with its zone tolerance: its
+/// vertices, and the middle of each closed edge. A cylinder has only its seam's two
+/// vertices, and where those lie on the other operand nothing else would tell that the cylinder
+/// was lost (#37969).
+fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let mut points = vertices(k, b)?;
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    for &e in b.edge_list() {
+        let rec = b.edge(e)?;
+        let p = match edge::closed_edge_middle(k, b, e) {
+            Ok(Some(p)) => p,
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge without a middle to read gives no point
+            Ok(None) | Err(_) => continue,
+        };
+        let tol = if rec.tolerance.is_finite() && rec.tolerance > 0.0 {
+            zone_tol3d(k, rec.tolerance)
+        } else {
+            body_tol
+        };
+        points.push(([p.x, p.y, p.z], tol.max(body_tol)));
+    }
+    Ok(points)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
@@ -1133,7 +1160,7 @@ fn union_step(
 ) -> KernelResult<Brep> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
-    let carried = CarriedTolerance::of([&a, &b])?;
+    let coarser = CoarserTolerance::of([&a, &b]);
     let mut r = match union_if_apart(k, a, b)? {
         Apart::United(r) => *r,
         Apart::NotProved(a, b) => {
@@ -1141,7 +1168,7 @@ fn union_step(
             sm::boolean_union_constrained(k, *a, *b)?
         }
     };
-    after_boolean(k, &mut r, carried)?;
+    after_boolean(k, &mut r, coarser)?;
     Ok(r)
 }
 
@@ -1885,7 +1912,7 @@ mod tests {
         }
     }
 
-    /// Only a tolerance its own body allows is carried in: a cube at 0.00002 with edges 0.08 wide
+    /// A tolerance neither operand's allows is not covered: a cube at 0.00002 with edges 0.08 wide
     /// fails the check by itself, and so does a box cut by it.
     #[test]
     fn edges_wider_than_their_own_body_allows_still_fail_the_check() {
