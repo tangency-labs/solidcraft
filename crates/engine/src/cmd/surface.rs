@@ -11981,6 +11981,26 @@ mod tests {
         assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
     }
 
+    /// `blend-surface-flat-jog-0.70.0.sc` was saved by SolidCraft 0.70.0: at one height, a box's rim
+    /// sloping from y 0 to -12 over 100, and a rim jogging from y 16 to 19 at x = 38, both corners
+    /// rounded 1, blended G0. The flat sheet between them is 100 x 16 + 62 x 3 + 100 x 12 / 2 = 2386
+    /// mm², the two rounds' corners cancelling. 0.70.0's rounds the jog off by up to 0.33 mm, but
+    /// not a quarter, half or three quarters along its edge, and the area moves by 0.003 %: it is
+    /// kept as saved with a note, and Undo shows the rebuilt sheet.
+    #[test]
+    fn a_flat_blend_beside_a_jog_saved_by_0_70_0_is_said_to_differ() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-surface-flat-jog-0.70.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let area = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Blend").unwrap().body).unwrap().area;
+        assert!((area(&s) - 2385.927199).abs() < 1e-5, "0.70.0's own sheet: {}", area(&s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("Blend came out differently") && said.contains("its edge through ("), "{said}");
+        assert!((area(&s) - 2385.927199).abs() < 1e-5, "kept as saved: {}", area(&s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((area(&s) - 2386.0).abs() < 1e-4, "rebuilt: {}", area(&s));
+    }
+
     /// Crowning a blend with `bulge` shapes its middle and leaves its boundary on the rims: the
     /// blend's own boundary rows are the Hermite rows the `g1` condition set, and only the
     /// interior is shaped, so the seam's continuity cannot change. Measured here by the sewn

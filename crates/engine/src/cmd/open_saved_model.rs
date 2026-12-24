@@ -26,7 +26,8 @@
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Then a spline face
 //! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. So is one that
-//! lies in a flat face's plane, by its area: it can be folded over itself there. Last,
+//! lies in a flat face's plane, by its area: it can be folded over itself there. So is a spline edge: it can part
+//! from the other body's between those points. Last,
 //! the faces that are not the same surface in the same place must have the same area together, and a solid
 //! the same volume: a face folded over itself inside its own outline covers the same points. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
@@ -94,7 +95,7 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
     let mut slides = false;
-    if let Some(what) = moved_edge(a, b, tol, &mut slides).or_else(|| changed_face(a, b, tol)) {
+    if let Some(what) = moved_edge(a, b, tol, &mut slides).or_else(|| changed_face(a, b, tol)).or_else(|| parted_edge(a, b, tol, &mut slides)) {
         return Some(with_volume(what, saved, rebuilt));
     }
     changed_size(a, b, tol).or_else(|| if slides { changed_volume(a, b) } else { None })
@@ -388,6 +389,67 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
         }
     }
     None
+}
+
+/// A spline edge of either body that parts from the other's between the points [`moved_edge`] looks
+/// at: the edge of a Blend Surface beside a jog, 0.33 off with those three points on the straight
+/// rest of it (#35201). It is looked at in every piece between its knots
+/// ([`Along::places`]), and may be off by what the two edges' own tolerances allow.
+fn parted_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64, slides: &mut bool) -> Option<String> {
+    let allowed = |body: &solidcraft_kernel::Body, e: usize| body.edge_tolerance(e).filter(|t| t.is_finite()).unwrap_or(0.0);
+    for (from, other) in [(a, b), (b, a)] {
+        let mut on: Option<Target> = None;
+        for i in 0..from.edge_count() {
+            let near = tol.max(allowed(from, i));
+            let points = points_off(from, i, other, near.max(allowed(other, i)));
+            let Some(first) = points.first() else { continue };
+            let to = on.get_or_insert_with(|| Target::edges(other));
+            // The same curve in another place in the order.
+            let mine = from.edge_exact(i);
+            if to.near(edge_points(from, i).get(1).copied().unwrap_or(*first)).into_iter().any(|m| other.edge_exact(m) == mine) {
+                continue;
+            }
+            let parted = points.into_iter().find(|p| {
+                let near = to.near(*p).first().map_or(near, |m| near.max(allowed(other, *m)));
+                let off = !to.holds(*p, near);
+                let slides_here = off && slid(from, i, to, *p, near);
+                *slides |= slides_here;
+                off && !slides_here
+            });
+            if let Some(p) = parted {
+                return Some(format!("its edge through ({:.3}, {:.3}, {:.3}) moved or changed shape", p[0], p[1], p[2]));
+            }
+        }
+    }
+    None
+}
+
+/// The points of spline edge `edge` of `from`, in every piece between its knots, that lie more than
+/// `tol` off the same edge of `other` as far along it. None for an edge of another kind.
+fn points_off(from: &solidcraft_kernel::Body, edge: usize, other: &solidcraft_kernel::Body, tol: f64) -> Vec<[f64; 3]> {
+    use solidcraft_kernel::api::record::brep::Curve;
+    let Some((curve, exact)) = from.edge_curve(edge).zip(from.edge_exact(edge)) else { return Vec::new() };
+    let (knots, poles) = match exact.parameters() {
+        Curve::Spline { knots, points } => (knots, points.len()),
+        Curve::RationalSpline { knots, homogeneous } => (knots, homogeneous.len()),
+        _ => return Vec::new(),
+    };
+    if other.edge_exact(edge).as_ref() == Some(&exact) {
+        return Vec::new();
+    }
+    let [t0, t1] = exact.interval;
+    let theirs = other.edge_curve(edge);
+    let beside = |t: f64| {
+        let theirs = theirs.as_ref()?;
+        let [s0, s1] = theirs.interval();
+        theirs.point(s0 + (t - t0) / (t1 - t0) * (s1 - s0))
+    };
+    let along = Along { knots, domain: exact.interval, degree: knots.len().saturating_sub(poles + 1) };
+    along
+        .places()
+        .filter_map(|t| curve.point(t).filter(|p| p.is_finite() && !beside(t).is_some_and(|q| p.dist(q) <= tol + BASE_TOL)))
+        .map(|p| [p.x, p.y, p.z])
+        .collect()
 }
 
 /// Points inside face `face` of `body`, exactly: up to 13 points spread between its centre and
@@ -2306,6 +2368,36 @@ mod tests {
             .count();
         assert!(moved > 100, "the faces come back in another order: {moved}");
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
+    }
+
+    /// A sheet 10 tall over a spline of 101 control points 1 apart along a shallow arc, the one at
+    /// x = 37 raised by `raised`.
+    fn arc_sheet(raised: f64) -> Session {
+        let mut s = Session::default();
+        let points: Vec<[f64; 2]> =
+            (0..=100).map(f64::from).map(|x| [x, x * (100.0 - x) / 250.0 + if (x - 37.0).abs() < 0.5 { raised } else { 0.0 }]).collect();
+        s.execute("sketch.create", &json!({"plane": "xy"})).unwrap();
+        let drawn = s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+        s.execute("surface.extrude", &json!({"curves": drawn["curves"], "distance": 10, "body_name": "Sheet"})).unwrap();
+        s
+    }
+
+    /// The raised point moves the spline within 2 of it, two thirds as far: a quarter, half and
+    /// three quarters along, the edge is where it was, and the sheet's area changes by under a
+    /// hundred-thousandth.
+    #[test]
+    fn a_spline_edge_that_parts_between_the_points_looked_at_has_changed() {
+        let sheet = |s: &Session| s.model.state().body("Sheet").unwrap().clone();
+        let saved = sheet(&arc_sheet(0.0));
+        assert_eq!(difference(&saved, Some(&sheet(&arc_sheet(0.0)))), None);
+        assert_eq!(difference(&saved, Some(&sheet(&arc_sheet(1e-7)))), None, "within tolerance");
+        let rebuilt = sheet(&arc_sheet(0.02));
+        let tol = super::body_tolerance(&saved.body).max(super::body_tolerance(&rebuilt.body));
+        assert_eq!(super::moved_edge(&saved.body, &rebuilt.body, tol, &mut false), None);
+        for (a, b) in [(&saved, &rebuilt), (&rebuilt, &saved)] {
+            let said = difference(a, Some(b)).unwrap_or_default();
+            assert!(said.starts_with("its edge through (3") && said.contains("moved or changed shape"), "{said}");
+        }
     }
 
     /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine
