@@ -4580,7 +4580,7 @@ fn a_sketch_line_gives_way_to_text_and_the_later_sketch_wins() {
         assert_eq!(over(kind), Some(1), "{kind:?}");
     }
     for (point, band) in [(Vec2::new(f64::NAN, 50.0), 1.0), (Vec2::new(50.0, 50.0), f64::NAN), (Vec2::new(50.0, 50.0), -1.0)] {
-        assert_eq!(pick(d, &scene, &drawn, point, band), None, "{point:?} {band}");
+        assert_eq!(pick(d, &scene, &drawn, &[], point, band), None, "{point:?} {band}");
     }
 }
 
@@ -8842,7 +8842,7 @@ fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_
     assert!(near(disc_box, Vec2::new(30.0, 15.0), Vec2::new(40.0, 25.0)), "{disc_box:?}");
     // The view's sketch starts at its plane's origin where the view puts it: 50 mm at 1:2 is 25 mm.
     let d = s.drawing("test").unwrap().clone();
-    let centre = views_on(&d, sheet).unwrap().into_iter().find(|(view, ..)| *view == front).unwrap().2;
+    let centre = views_on(&s, &d, sheet).unwrap().into_iter().find(|(view, ..)| *view == front).unwrap().2;
     let origin = s.drawing_scenes.views[&front].drawn.frame.unwrap().paper_map().apply(Vec2::ZERO) + centre;
     let line = object(on_view, ObjectKind::Sketch).bounds_mm;
     let (lo, hi, _) = reach(cached_sketch_group(&shown.scene, on_view));
@@ -8998,7 +8998,7 @@ fn a_fill_on_a_views_sketch_follows_the_view_with_its_hatch_in_paper_sizes() {
     let fill = w38d_create_fill(&mut s, sketch, &boundary, json!({"kind":"builtin_hatch","pattern":"lines_45","pen_width_mm":0.25}));
     assert!(s.drawing("test").unwrap().sheet_fill(fill).unwrap().on_view);
     // How far apart the hatch's lines are, and the pens they are drawn with.
-    let hatch = |shown: &SheetScene| {
+    let hatch = |shown: &SheetView| {
         let group = shown.scene.groups.iter().find(|group| group.object == fill && group.kind == ObjectKind::Fill).unwrap();
         let mut across = Vec::new();
         for item in &group.items {
@@ -9342,7 +9342,7 @@ fn held_sheet_fills_survive_close_reopen_and_scratch_export() {
     run(&mut s, "drawing.close", json!({}));
     assert!(s.drawing_scenes.fills.is_empty() && s.drawing_scenes.fill_regions.is_empty());
     let kept = s.drawing_scenes.kept.of(drawing).unwrap();
-    assert_eq!(bytes_of(kept.fills[&fill].drawn.group.as_ref().unwrap()), paint);
+    assert_eq!(bytes_of(&kept.fills[&fill].drawn.painted.as_ref().unwrap().0), paint);
     run(&mut s, "drawing.open", json!({"drawing":ids::encode(drawing)}));
     let export = json!({"sheet":ids::encode(sheet),"format":"svg"});
     let there = s.scratch_as_shown().execute("drawing.export", &export).unwrap();

@@ -232,7 +232,7 @@ fn draw(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &P
     let viewport = ui.ctx().viewport_id();
     paint(app, painter, proj);
     if pointer.is_some()
-        && let Some(solved) = tool_solved(app)
+        && let Some(solved) = crate::sketch_view::tool_solved(app)
     {
         crate::drawing_workspace::sheet_sketch::paint_edge(app, painter, proj, &solved.plane);
     }

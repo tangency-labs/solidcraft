@@ -161,12 +161,13 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
     let mut row = choices.iter().position(|(choice, _)| *choice == draft.choice).unwrap_or_default();
     let refused = if row == 0 { None } else { typed_pen(&draft.pen, thin).err() };
     let width = format!("{thin} mm");
+    let has_pen = choices.get(row).is_some_and(|(choice, _)| *choice != Choice::Solid);
     let mut change_shape = false;
     let rows = crate::drawing_fill_tool_panel::Rows {
         note: note.as_deref(),
         pattern: &mut row,
         patterns: &names,
-        pen: (choices.get(row).is_some_and(|(choice, _)| *choice != Choice::Solid)).then_some((&mut draft.pen, width.as_str())),
+        pen: has_pen.then_some((&mut draft.pen, width.as_str())),
         shape: selected.is_some().then_some(&mut change_shape),
         refused: refused.as_deref(),
     };
