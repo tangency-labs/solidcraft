@@ -79,7 +79,7 @@ use solidcraft_ui_intent::continuity;
 
 use crate::{
     SolveApp,
-    cage_edit::{self, Cage, CageEditor, POINT_REACH, Part, Picks},
+    cage_edit::{self, Cage, CageEditor, Grab, Kinds, POINT_REACH, Part, Picks},
     dialogs::{Dialog, Kind},
     selection::{SelInput, SelectionExt as _},
     tspline_rim::{self, Marker, RimDrag},
@@ -813,6 +813,10 @@ impl CageEditor for Tspline {
             points: &net.points,
             shown: &|k| !net.hidden.get(k).copied().unwrap_or(true),
             locked: &|k| net.locked(k),
+            pick_locked: false,
+            behind: &|_, _| false,
+            pickable: Kinds::ALL,
+            closed: false,
             lines: &net.lines,
             squares: &squares,
             preview: e.dragging.unwrap_or(Vec3::ZERO),
@@ -844,31 +848,31 @@ impl CageEditor for Tspline {
     }
 
     /// Its opening's own ([`Edit::opening`]).
-    fn triad_id(app: &SolveApp) -> egui::Id {
+    fn triad_id(app: &SolveApp, _ui: &egui::Ui) -> egui::Id {
         egui::Id::unique("sc_tspline_triad").with(app.dialog.as_ref().and_then(edit).map_or(0, |e| e.opening))
     }
 
-    fn moved(app: &mut SolveApp, points: &BTreeSet<usize>, drag: crate::gizmo::Drag) {
+    fn moved(app: &mut SolveApp, grab: Grab) {
         let Some(e) = edit_mut(app) else { return };
-        if let crate::gizmo::Change::Translate(by) = drag.change {
+        if let crate::gizmo::Change::Translate(by) = grab.drag.change {
             e.dragging = Some(by);
         }
-        if !drag.done {
+        if !grab.drag.done {
             return;
         }
         let by = e.dragging.take().unwrap_or(Vec3::ZERO);
         if by == Vec3::ZERO {
             return;
         }
-        let points: Vec<[f64; 3]> = points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
+        let points: Vec<[f64; 3]> = grab.points.iter().filter_map(|k| e.net.points.get(*k)).map(|p| [p.x, p.y, p.z]).collect();
         let params = json!({"feature": e.feature, "points": points, "by": [by.x, by.y, by.z]});
         beside(app, |app| {
             run(app, "surface.tspline.move_points", params);
         });
     }
 
-    fn menu() -> crate::context_menu::Target {
-        crate::context_menu::Target::TsplineCage
+    fn menu() -> Option<crate::context_menu::Target> {
+        Some(crate::context_menu::Target::TsplineCage)
     }
 }
 
@@ -919,8 +923,8 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<usize> {
 }
 
 /// The view handles of the cage points a box takes.
-pub(crate) fn boxed(app: &SolveApp, proj: &Proj, takes: impl Fn(Pos2) -> bool) -> Vec<usize> {
-    cage_edit::boxed::<Tspline>(app, proj, takes).into_iter().map(|part| Pick::Part(part).handle()).collect()
+pub(crate) fn boxed(app: &SolveApp, proj: &Proj, region: &crate::selection::BoxSel) -> Vec<usize> {
+    cage_edit::boxed::<Tspline>(app, proj, region).into_iter().map(|part| Pick::Part(part).handle()).collect()
 }
 
 /// Pick the cage handles `handles`: replace the picks, add them, or toggle each one. A flip
