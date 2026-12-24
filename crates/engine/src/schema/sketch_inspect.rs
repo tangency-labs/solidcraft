@@ -302,15 +302,25 @@ pub struct Comb {
     pub min_radius: Option<f64>,
 }
 
+/// Whether a count is zero, so the reply leaves it out.
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// What `inspect.minimum_radius` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MinimumRadii {
     /// Each curve, edge or face looked at.
     pub items: Vec<RadiusItem>,
-    /// The smallest of them all (mm); `null` when everything is straight or flat.
+    /// The smallest measured radius (mm); `null` when no finite radius was measured.
+    /// Refused faces are excluded (see `unmeasured`).
     pub min_radius: Option<f64>,
     /// Where that is; `null` with it.
     pub at: Option<[f64; 3]>,
+    /// How many of the faces could not be measured, so that `min_radius` leaves them out: a
+    /// tighter bend may be on one. Their items carry a `note`. Absent when every face was read.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unmeasured: usize,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -321,7 +331,10 @@ pub struct MinimumRadii {
 pub struct RadiusItem {
     /// A sketch curve's id, `edge@x,y,z`, `face@x,y,z` (the point given) or `<body>:face<n>`.
     pub item: String,
-    /// Its smallest radius of curvature (mm); `null` when it is straight or flat.
+    /// Why the exact reading was refused, naming the body and face, for picks and listings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Its smallest radius of curvature (mm); `null` when straight, flat or refused (see `note`).
     pub min_radius: Option<f64>,
     /// Where that is; only with a radius.
     #[serde(skip_serializing_if = "Option::is_none")]
