@@ -31,6 +31,9 @@ pub struct MeshReconstruction {
     /// that is gone, and a joined face may have several numbers. Applications name faces by these
     /// numbers.
     pub face_numbers: Vec<Option<u32>>,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// Convert a source triangle mesh within the length tolerance, retaining its facets when
@@ -80,7 +83,7 @@ pub fn reconstruct_mesh(
             Ok(body) => Ok(Ok(body)),
         }
     })??;
-    let kind = body.kind;
+    let (kind, overlapping) = (body.kind, body.overlapping);
     let kept = body.face_numbers;
     let (body, order) = Body::new(body.body).to_record()?;
     let face_numbers = if let Some(kept) = kept {
@@ -95,6 +98,7 @@ pub fn reconstruct_mesh(
         body,
         kind,
         face_numbers,
+        overlapping,
     })
 }
 

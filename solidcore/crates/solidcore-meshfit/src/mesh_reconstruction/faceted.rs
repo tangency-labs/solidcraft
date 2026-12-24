@@ -233,6 +233,7 @@ pub(super) fn build(
         body,
         kind: ReconstructionKind::Faceted,
         face_numbers,
+        overlapping: false,
     })
 }
 

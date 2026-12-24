@@ -22,6 +22,7 @@ mod curves;
 mod faceted;
 mod geometry;
 mod native;
+mod overlap;
 mod parts;
 mod topology;
 
@@ -115,6 +116,10 @@ pub struct MeshReconstruction {
     /// `None` stands for a side that is gone, and a joined face may have several. Without a join
     /// (`None` for the whole) the faces are numbered by their places in the body's record.
     pub face_numbers: Option<Vec<Option<FaceId>>>,
+    /// Parts of the mesh may still run through each other in `body`: they share material and
+    /// could not be united, or were too many triangles to tell. Its volume may count the shared
+    /// material twice.
+    pub overlapping: bool,
 }
 
 /// Why [`reconstruct_with_diagnostics`] gave no solid: a kernel failure, or the faceted
@@ -172,7 +177,6 @@ pub fn reconstruct_with_diagnostics(
     }
     let mesh = weld(positions, triangles, tolerance)?;
     let mut edges: BTreeMap<(u32, u32), (usize, i32)> = BTreeMap::new();
-    let mut axes: BTreeMap<(i64, i64, i64), (Vec3, f64)> = BTreeMap::new();
     for &[a, b, c] in &mesh.triangles {
         let (Some(pa), Some(pb), Some(pc)) = (
             mesh.positions.get(a as usize),
@@ -181,57 +185,77 @@ pub fn reconstruct_with_diagnostics(
         ) else {
             return Err(invalid("triangle refers to a missing vertex").into());
         };
-        let cross = (*pb - *pa).cross(*pc - *pa);
         // Welding dropped the triangles of no area.
-        let Some(mut n) = normalize(cross) else {
+        if normalize((*pb - *pa).cross(*pc - *pa)).is_none() {
             return Err(invalid("degenerate triangle").into());
-        };
+        }
         for (a, b) in [(a, b), (b, c), (c, a)] {
             let entry = edges.entry((a.min(b), a.max(b))).or_default();
             entry.0 += 1;
             entry.1 += if a < b { 1 } else { -1 };
         }
-        if n.x < -1e-8 || (n.x.abs() <= 1e-8 && (n.y < -1e-8 || (n.y.abs() <= 1e-8 && n.z < 0.))) {
-            n = -n;
-        }
-        let key = (
-            (n.x * 1e7).round() as i64,
-            (n.y * 1e7).round() as i64,
-            (n.z * 1e7).round() as i64,
-        );
-        let entry = axes.entry(key).or_insert((n, 0.));
-        entry.1 += cross.length();
     }
     check_edge_uses(&mesh, &edges)?;
-    if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
-        return faceted::build(k, &mesh);
+    if let Some(body) = analytic(k, &mesh, tolerance)? {
+        return Ok(MeshReconstruction {
+            body,
+            kind: ReconstructionKind::Analytic,
+            face_numbers: None,
+            overlapping: false,
+        });
     }
-    let mut axes: Vec<_> = axes.into_values().collect();
-    axes.sort_by(|a, b| b.1.total_cmp(&a.1));
-    for &(axis, _) in axes.iter().take(16) {
-        if let Some(result) = extrusion(k, &mesh, axis, tolerance)? {
+    // The fitted solids above hold the source's volume or are unions; only the source's own
+    // facets keep parts that run through each other apart.
+    let overlapping = match overlap::resolve(k, &mesh, tolerance)? {
+        overlap::Shells::United(body, kind) => {
             return Ok(MeshReconstruction {
-                body: result,
-                kind: ReconstructionKind::Analytic,
+                body: *body,
+                kind,
                 face_numbers: None,
+                overlapping: false,
             });
         }
-    }
-    if let Some(body) = parts::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction {
+        overlap::Shells::Apart => false,
+        overlap::Shells::Overlapping => true,
+    };
+    Ok(MeshReconstruction {
+        overlapping,
+        ..faceted::build(k, &mesh)?
+    })
+}
+
+/// One solid of a mesh of several, fitted as a mesh of its own: analytic, or its own facets.
+fn fit(
+    k: &mut Kernel,
+    mesh: &TriMesh,
+    tolerance: f64,
+) -> std::result::Result<MeshReconstruction, ReconstructionError> {
+    match analytic(k, mesh, tolerance)? {
+        Some(body) => Ok(MeshReconstruction {
             body,
             kind: ReconstructionKind::Analytic,
             face_numbers: None,
-        });
+            overlapping: false,
+        }),
+        None => faceted::build(k, mesh),
     }
-    if let Ok(body) = crossed::reconstruct(k, &mesh, tolerance)? {
-        return Ok(MeshReconstruction {
-            body,
-            kind: ReconstructionKind::Analytic,
-            face_numbers: None,
-        });
+}
+
+/// The certified planes and cylinders of a welded, closed mesh; `None` when no certificate
+/// holds, or the mesh is past the analytic work bound.
+fn analytic(k: &mut Kernel, mesh: &TriMesh, tolerance: f64) -> Result<Option<Brep>> {
+    if mesh.triangles.len() > MAX_ANALYTIC_TRIANGLES {
+        return Ok(None);
     }
-    faceted::build(k, &mesh)
+    for (axis, _) in parts::axes(mesh) {
+        if let Some(body) = extrusion(k, mesh, axis, tolerance)? {
+            return Ok(Some(body));
+        }
+    }
+    if let Some(body) = parts::reconstruct(k, mesh, tolerance)? {
+        return Ok(Some(body));
+    }
+    Ok(crossed::reconstruct(k, mesh, tolerance)?.ok())
 }
 
 /// Count every invalid edge use and give one deterministic example in mesh coordinates.

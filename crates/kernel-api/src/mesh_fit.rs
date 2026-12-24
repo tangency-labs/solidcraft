@@ -37,6 +37,9 @@ pub struct MeshReconstruction {
     /// that is gone, and a joined face may have several numbers. Applications name faces by these
     /// numbers.
     pub face_numbers: Vec<Option<u32>>,
+    /// Parts of the mesh may still run through each other in `body`, their shared volume
+    /// counted twice.
+    pub overlapping: bool,
 }
 
 /// What a mesh repair did, and what it could not put right ([`MeshFit::repair_mesh`]).
