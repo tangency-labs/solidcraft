@@ -73,6 +73,8 @@ fn a_corner_round_ending_past_a_foot_round_refused_by_0_69_0_builds_when_opened(
     assert!(rel(volume(&mut s), saved) < 1e-9, "shown as saved: {} against {saved}", volume(&mut s));
     assert!(s.model.results.iter().any(|r| r.name == "Inner corner" && r.error.is_some()), "0.69.0 refused the round");
     let said = s.settle_recheck(true).join(" ");
+    let refused: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().map(|e| format!("{}: {e}", r.name))).collect();
+    assert!(refused.is_empty(), "this build refuses it too: {refused:?}");
     assert!(said.contains("Arm came out differently"), "{said}");
     assert!(rel(volume(&mut s), saved) < 1e-9, "kept as saved: {}", volume(&mut s));
     run(&mut s, "edit.undo", json!({}));
