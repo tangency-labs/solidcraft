@@ -7,6 +7,7 @@
 //! |------|----------|
 //! | [`validate_pointers`] | `SmBrep::ValidatePointers` |
 //! | [`soundness`], [`standing`], [`volume`] | (not upstream) the check at level 2, the manifold test and the volume |
+//! | [`slices`] | (not upstream) whether a solid passes through itself where planes cut it |
 //! | [`update_tolerances_after_boolean`] | (not upstream) a boolean result's tolerance update, wide vertices centred first |
 //! | `check_edge_geometry` | `SmEdge::ValidateGeometry(FALSE)` |
 //! | `check_edgeuse_geometry` | `sm_CheckEdgeuseGeometry` |
@@ -21,6 +22,7 @@
 
 mod assert_valid;
 pub mod crossing;
+pub mod slices;
 pub(crate) use assert_valid::standalone_curve_assert_valid;
 mod pointers;
 mod soundness;
