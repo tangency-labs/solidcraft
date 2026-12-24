@@ -3179,6 +3179,12 @@ fn made(s: &Session) -> (Value, Vec<(String, i64, Value)>) {
     for own in ["id", "links"] {
         doc.as_object_mut().unwrap().remove(own);
     }
+    // An import keeps the name its file has unpacked: `part.stp` for `part.stpZ`.
+    for file in doc["features"].as_array_mut().unwrap().iter_mut().filter_map(|f| f.get_mut("file")) {
+        let name = file.as_str().unwrap().to_ascii_lowercase();
+        assert!(["part.step", "part.stp"].contains(&name.as_str()), "{name}");
+        *file = json!("part");
+    }
     let world = s.world_state().unwrap();
     let bodies = world.bodies.iter().map(|b| {
         let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
