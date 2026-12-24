@@ -594,7 +594,11 @@ fn sheet_of_working(
                 .map(|h| h.segs.iter().map(|_| None).collect())
                 .collect(),
         };
-        all_loops.push(sheet::region_loops_with_data(region, &outer, &holes, tol)?);
+        let mut loops = sheet::region_loops_with_data(region, &outer, &holes, tol)?;
+        for lp in loops.material.iter_mut().chain(&mut loops.holes) {
+            sheet::close_short_steps(lp, Tolerances::default().zone_tol_3d);
+        }
+        all_loops.push(loops);
     }
     let mut sheets = Vec::new();
     let rest: Vec<usize> = match apart_regions_working(k, &all_loops, tracked, history) {

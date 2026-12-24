@@ -307,6 +307,88 @@ pub fn region_loops_with_data<T: Clone>(
     Ok(out)
 }
 
+/// Closes a simple loop over each step no longer than `tol`, the tolerance of the body its face is
+/// built in. Such a body takes the two ends of the step for one point but holds no edge between
+/// them, so an outline cut into another face comes apart there: it runs back on itself, bounds
+/// nothing, and the face is kept or lost whole (SolidCraft #31849). The two neighbours are made to
+/// meet instead: a free-form neighbour is carried onto a line or a conic, which stays as it is, and
+/// two of a kind meet halfway, so the loop run the other way is closed at the same point. No end
+/// moves by more than the step. A step between two arcs stays, their ends being fixed by their
+/// centres, and so do two or more short segments in a row: each is short, the run may not be.
+pub fn close_short_steps<T>(lp: &mut LoopWithData<T>, tol: f64) {
+    let n = lp.boundary.segs.len();
+    if n < 4 || lp.data.len() != n {
+        return;
+    }
+    let short: Vec<bool> = lp.boundary.segs.iter().map(|s| short_seg(s, tol)).collect();
+    let is_short = |i: usize| short.get(i % n).copied().unwrap_or(true);
+    let mut closed = vec![false; n];
+    for (k, done) in closed.iter_mut().enumerate() {
+        let (before, after) = ((k + n - 1) % n, (k + 1) % n);
+        if !is_short(k) || is_short(before) || is_short(after) {
+            continue;
+        }
+        let (Some(&prev), Some(&next)) =
+            (lp.boundary.segs.get(before), lp.boundary.segs.get(after))
+        else {
+            continue;
+        };
+        let (from, to) = (prev.end(), next.start());
+        let at = match (looseness(&prev), looseness(&next)) {
+            (0, 0) => continue,
+            (p, q) if p > q => to,
+            (p, q) if p < q => from,
+            _ => Point2::new(0.5 * (from.x + to.x), 0.5 * (from.y + to.y)),
+        };
+        if let Some(s) = lp.boundary.segs.get_mut(before) {
+            *s = carried(&prev.reversed(), at).reversed();
+        }
+        if let Some(s) = lp.boundary.segs.get_mut(after) {
+            *s = carried(&next, at);
+        }
+        *done = true;
+    }
+    let mut kept = closed.iter().map(|c| !c);
+    lp.boundary.segs.retain(|_| kept.next().unwrap_or(true));
+    let mut kept = closed.iter().map(|c| !c);
+    lp.data.retain(|_| kept.next().unwrap_or(true));
+}
+
+/// How freely an end of `s` moves by a hair: an arc's not at all, a line's or a conic's with the
+/// whole segment, a free-form segment's with its own end of the curve only.
+fn looseness(s: &Seg2) -> u8 {
+    match s {
+        Seg2::Arc { .. } => 0,
+        Seg2::Line { .. } | Seg2::Conic { .. } => 1,
+        Seg2::Cubic { .. } | Seg2::Bezier { .. } => 2,
+    }
+}
+
+/// `s` with its start carried to `at`, a free-form segment keeping its tangent there. An arc stays
+/// as it is.
+fn carried(s: &Seg2, at: Point2) -> Seg2 {
+    let by = at - s.start();
+    let mut s = *s;
+    match &mut s {
+        Seg2::Line { a, .. } | Seg2::Conic { a, .. } => *a = at,
+        Seg2::Cubic { p0, p1, .. } => {
+            *p0 = at;
+            *p1 = *p1 + by;
+        }
+        Seg2::Bezier { n, p } => {
+            let inner = *n > 2;
+            if let Some(q) = p.first_mut() {
+                *q = at;
+            }
+            if let Some(q) = p.get_mut(1).filter(|_| inner) {
+                *q = *q + by;
+            }
+        }
+        Seg2::Arc { .. } => {}
+    }
+    s
+}
+
 /// For each segment of a closed loop, the run of short segments its start belongs to, if any
 /// (`short`, each segment's [`short_seg`]): a short segment's start and its end share the run, as
 /// do a chain of short segments. The starts of one run are as close as the loop's points that

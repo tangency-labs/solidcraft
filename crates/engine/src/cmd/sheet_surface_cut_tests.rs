@@ -2716,6 +2716,45 @@ fn slanted_holes_centred_on_the_bend_line_are_cut() {
     }
 }
 
+/// #31849: slanted holes whose outline in the flat nearly follows their rim, or closes with a step
+/// under a micron long in the middle of the bend. The first two (a hole of radius 1.4 centred
+/// 0.01 mm before the bend line, leaning one way and the other) failed with "a loop whose turning
+/// its area does not decide" when leaning towards +x. The other four lean along the flange and
+/// took the whole bend with them, 952 mm^3 instead of 23. The volumes are summed over the fibres
+/// as in the test above; a hole leaning along the flange also starts inside the sheet, so a fibre
+/// counts where it meets the cylinder past its base.
+#[test]
+fn slanted_holes_near_the_bend_line_keep_the_bend() {
+    let (diagonal, shallow) = ([0.0, 0.707_106_8, -0.707_106_8], [0.0, 0.866_025_4, -0.5]);
+    let lean = 0.277_170_43;
+    for (width, height, base, radius, axis, hole) in [
+        (120, 40, [60.0, 45.99, 8.0], 1.4, [lean, 0.0, -0.960_820_77], 19.0917),
+        (120, 40, [60.0, 45.99, 8.0], 1.4, [-lean, 0.0, -0.960_820_77], 19.0917),
+        (100, 20, [60.0, 44.0, 4.0], 1.5, diagonal, 23.1509),
+        (100, 6, [60.0, 45.0, 4.4], 1.5, shallow, 22.7009),
+        (100, 20, [60.0, 45.0, 4.79], 2.57, diagonal, 65.3712),
+        (100, 40, [60.0, 46.0, 2.52], 3.19, shallow, 78.0232),
+    ] {
+        let mut s = session();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({"name": "S2", "thickness": "2 mm", "k_factor": "0.5", "bend_radius": "2 mm", "gap": "2 mm", "active": true}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [width, 50]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[50, 50, 2]], "angle": "90 deg", "height": format!("{height} mm")}));
+        let before = exact_volume(&s);
+        run(&mut s, "solid.cylinder", json!({"base": base, "radius": radius, "height": 60, "axis": axis, "operation": "cut"}));
+        let took = before - exact_volume(&s);
+        assert!((took - hole).abs() < 0.02, "{base:?} along {axis:?}: {took} vs {hole}");
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+    }
+}
+
 /// #31849: `sheet-cut-tangent-then-hole-0.70.0.sc`, saved by the 0.70.0 release CLI, is the sheet
 /// of the test above with the radius 1 circle's y a parameter, set to 3.99 mm, cut (`Hole`), then
 /// a circle of radius 3 at (15, 20) cut through the flat part (`Hole2`), and last the parameter

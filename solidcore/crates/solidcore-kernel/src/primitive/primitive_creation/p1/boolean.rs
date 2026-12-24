@@ -52,15 +52,19 @@ fn remove_topology(
 
 /// Not upstream (#31849): deletes the faces [`remove_topology`] left without loops. A face
 /// narrower than the tolerance between two of its edges has them glued into one by the
-/// stitch, so its loop runs along each edge and back and is removed as bounding nothing.
-/// Upstream keeps the face, and every later read of its loops fails.
+/// stitch, so its loop runs along each edge and back and is removed as bounding nothing,
+/// or keeps no more than a vertex. Upstream keeps the face, and every later read of its loops
+/// fails.
 fn remove_faces_without_loops(
     k: &mut Kernel,
     a: &mut Brep,
     notifications: &mut edge::NotifyEnv<'_>,
 ) -> Result<()> {
     for face in crate::topology::brep::p1::faces(a, None)? {
-        if crate::topology::face::p2::loops(a, face, false, None)?.is_empty() {
+        let without_edges = crate::topology::face::p2::loops(a, face, false, None)?.is_empty()
+            || crate::query::api_queries::face_get_boundary_loops(a, face)
+                .is_ok_and(|loops| loops.edge_counts.iter().all(|&n| n == 0));
+        if without_edges {
             crate::topology::brep::p3::delete_face(
                 k,
                 a,

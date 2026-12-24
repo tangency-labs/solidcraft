@@ -4293,3 +4293,60 @@ fn a_sliver_narrower_than_the_tolerance_leaves_no_face_behind() {
         "{left} + {taken}"
     );
 }
+
+/// #31849: an outline with a step shorter than the tolerance bodies are built to (1e-5 mm) comes
+/// out of the region round it, however long the step is and whatever stands on either side of it.
+/// The step had no edge in the outline's face, so the outline cut into the region came apart at
+/// it: the region was lost whole, or kept whole. The outline is a 3 x 2 rectangle (6 mm^2) whose
+/// right side is stepped by `d`, once from line to line and once between two cubics that run
+/// along the same lines, so both take 6 mm^2 but for under 3 `d`, and the panel is 100 x 4.7.
+#[test]
+fn a_step_shorter_than_the_tolerance_does_not_open_an_outline() {
+    let panel = rectangle(v(0.0, 0.0), v(100.0, 4.7));
+    let whole = 470.0;
+    let straight = |a: Vec2, b: Vec2| Seg2::Cubic {
+        p0: a,
+        p1: v(a.x + (b.x - a.x) / 3.0, a.y + (b.y - a.y) / 3.0),
+        p2: v(b.x + (a.x - b.x) / 3.0, b.y + (a.y - b.y) / 3.0),
+        p3: b,
+    };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    for d in [2e-7, 8.7e-7, 3e-6, 9e-6, 2.1e-5, 5e-5] {
+        for curved in [false, true] {
+            let side = |a, b| if curved { straight(a, b) } else { line(a, b) };
+            let hole = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        line(v(50.0, 1.0), v(53.0, 1.0)),
+                        side(v(53.0, 1.0), v(53.0, 2.0)),
+                        line(v(53.0, 2.0), v(53.0 + d, 2.0)),
+                        side(v(53.0 + d, 2.0), v(53.0 + d, 3.0)),
+                        line(v(53.0 + d, 3.0), v(50.0, 3.0)),
+                        line(v(50.0, 3.0), v(50.0, 1.0)),
+                    ],
+                },
+                holes: vec![],
+            };
+            for (op, exact) in [
+                (BooleanOp::Subtract, whole - 6.0),
+                (BooleanOp::Intersect, 6.0),
+                (BooleanOp::Union, whole),
+            ] {
+                let made = planar_regions_boolean(
+                    std::slice::from_ref(&panel),
+                    std::slice::from_ref(&hole),
+                    op,
+                    1e-7,
+                )
+                .unwrap_or_else(|e| panic!("{op:?} step {d}, curved {curved}: {e:?}"))
+                .iter()
+                .map(area)
+                .sum::<f64>();
+                assert!(
+                    (made - exact).abs() < 3.0 * d,
+                    "{op:?} step {d}, curved {curved}: {made} vs {exact}"
+                );
+            }
+        }
+    }
+}
