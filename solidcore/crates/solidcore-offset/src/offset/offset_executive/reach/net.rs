@@ -322,6 +322,26 @@ impl Net {
         Self::of_bare(k, surface, tolerance, true)
     }
 
+    /// The net of a round that a local operation keeps where it is and whose definition is live
+    /// (a rolling ball's under a radius law, a curvature-continuous one), `None` for any other
+    /// surface: the executive extends the round by its net (`p1::extension_of`),
+    /// so the net is the surface the neighbours' new surfaces meet (solidcraft#39536: a variable
+    /// round split at a corner of its law, the part's end moved).
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_kept_round(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        let SurfaceKind::ProceduralBlend(round) = surface.kind() else {
+            return Ok(None);
+        };
+        Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)
+    }
+
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
     /// ([`Surface::procedural_sweep`]) rides on its net, which is only within the
     /// definition's bound of the swept surface, so the net itself stands for a wall only
