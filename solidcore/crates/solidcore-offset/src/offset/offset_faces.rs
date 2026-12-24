@@ -187,6 +187,7 @@ use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, 
 mod holes;
 pub mod lumps;
 mod pockets;
+mod through_holes;
 
 pub use crate::error::offset::OffsetFacesRefusal;
 
@@ -5707,11 +5708,43 @@ impl OffsetFacesExecutive {
             return self.move_without_features(k, b, &features, how, rounds, tol);
         }
 
+        if !picked.is_empty() {
+            // 1. The blends that follow, and the picked rounds.
+            return self.follow_with_picked(k, b, faces, picked, how, tol);
+        }
+        // (not in the fork) a move that is refused is made again from the body as it was, the
+        // holes through rounds filled first and drilled again after (`through_holes`)
+        match b.with_rollback(
+            |b| self.move_past_plain_holes(k, b, faces, distance, tol),
+            Result::is_ok,
+        ) {
+            // (not where rounds are left behind: with its hole filled the moved face would cut into a
+            // round the lug's tip rule is not for)
+            Err(e) if !e.is_unported_or_cancelled() && self.trimmed != TrimmedRounds::Stay => {
+                self.past_through_holes(k, b, distance, tol, e)
+            }
+            r => r,
+        }
+    }
+
+    /// Steps 1 to 6 for the moved `faces` by `distance`, no round picked.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::follow_with_picked`].
+    fn move_past_plain_holes(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+        tol: f64,
+    ) -> Result<()> {
         // (not in the fork, #24675) with a plain hole opening on a moved plane, a move that
         // refuses is made again from the body as it was, the holes filled first and drilled
         // again after (`holes`); that failing too, the first refusal stands. (Not with a
         // picked round, solidcraft#23043: the move without holes knows no picked rounds.)
-        if picked.is_empty() && !Self::plain_holes(k, b, faces, tol)?.is_empty() {
+        if !Self::plain_holes(k, b, faces, tol)?.is_empty() {
             let kept = crate::boolean::merge::p3::copy_brep(k, b, None, None, true, true)?;
             let blends = self.collect(k, b, faces, tol)?;
             let first = match self.follow(k, b, blends, Move::By { distance, tol }) {
@@ -5738,8 +5771,9 @@ impl OffsetFacesExecutive {
             };
         }
 
-        // 1. The blends that follow, and the picked rounds.
-        self.follow_with_picked(k, b, faces, picked, how, tol)
+        // 1. The blends that follow.
+        let how = Move::By { distance, tol };
+        self.follow_with_picked(k, b, faces, Vec::new(), how, tol)
     }
 
     /// Steps 1 to 6 for the moved `faces` and the `picked` rounds
