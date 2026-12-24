@@ -281,10 +281,10 @@ fn angle_value(c: &Constraint, value: f64) -> Result<f64, String> {
     Ok(value)
 }
 
-/// A length's value, when STEP can hold it.
+/// A length's value, when STEP can hold it. What a solve leaves of a length of 0 is 0 too.
 fn length_value(value: f64) -> Result<f64, String> {
     let value = value.abs();
-    if value > 0.0 { Ok(value) } else { Err("its length is 0; a STEP dimension's length is above 0".into()) }
+    if value.is_finite() && value > 1e-9 { Ok(value) } else { Err("its length is 0; a STEP dimension's length is above 0".into()) }
 }
 
 /// A dimension of an ordinary sketch as a STEP dimension, on the faces its sketch made. A sketch

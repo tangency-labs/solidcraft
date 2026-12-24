@@ -1209,28 +1209,31 @@ fn a_negative_sketch_angles_tolerance_is_mirrored_with_its_sign_in_step() {
 }
 
 /// A length of 0 (a bore in line with a step's wall) can't be a STEP dimension, whose length is above
-/// 0: it is listed in `not_written`, and the file is written with the bore's own size.
+/// 0: it is listed in `not_written`, and the file is written with the bore's own size. The rounding a
+/// solve can leave of it is 0 too.
 #[test]
 fn a_sketch_length_of_zero_is_left_out_of_step_and_the_rest_is_written() {
-    let mut s = Session::default();
-    run(&mut s, "parameters.add", json!({"name": "Offset", "expression": "0 mm"}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
-    let points = json!([[0, 0], [80, 0], [80, 50], [40, 50], [40, 30], [0, 30]]);
-    let ids = json!(["bottom", "right", "top", "step", "ledge", "left"]);
-    run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
-    run(&mut s, "sketch.circle.center", json!({"center": [40, 12], "radius": 5, "id": "bore"}));
-    let across =
-        json!({"entities": ["bore.center", "step.start"], "type": "horizontal", "value": "Offset", "tolerance": {"plus": 0.1, "minus": 0.1}});
-    run(&mut s, "sketch.dimension", across);
-    run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 10, "tolerance": {"fit": "H7"}}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch": "Step", "distance": 12}));
-    let listed = pmi_listed(&mut s);
-    assert_eq!((listed[0].2.as_str(), listed[0].4.len(), listed[1].2.as_str()), ("ok", 2, "ok"), "{listed:?}");
-    let (reply, written, _) = pmi_written(&mut s, json!({}));
-    assert_eq!(written, [("diameter".to_owned(), vec!["CYLINDRICAL_SURFACE 5".to_owned()])], "{reply}");
-    let left_out = reply["not_written"].as_array().unwrap();
-    assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    for offset in ["0 mm", "0.000000000001 mm"] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "Offset", "expression": offset}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Step"}));
+        let points = json!([[0, 0], [80, 0], [80, 50], [40, 50], [40, 30], [0, 30]]);
+        let ids = json!(["bottom", "right", "top", "step", "ledge", "left"]);
+        run(&mut s, "sketch.line", json!({"points": points, "closed": true, "infer": false, "ids": ids}));
+        run(&mut s, "sketch.circle.center", json!({"center": [40, 12], "radius": 5, "id": "bore"}));
+        let across =
+            json!({"entities": ["bore.center", "step.start"], "type": "horizontal", "value": "Offset", "tolerance": {"plus": 0.1, "minus": 0.1}});
+        run(&mut s, "sketch.dimension", across);
+        run(&mut s, "sketch.dimension", json!({"entities": ["bore"], "type": "diameter", "value": 10, "tolerance": {"fit": "H7"}}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Step", "distance": 12}));
+        let listed = pmi_listed(&mut s);
+        assert_eq!((listed[0].2.as_str(), listed[0].4.len(), listed[1].2.as_str()), ("ok", 2, "ok"), "{listed:?}");
+        let (reply, written, _) = pmi_written(&mut s, json!({}));
+        assert_eq!(written, [("diameter".to_owned(), vec!["CYLINDRICAL_SURFACE 5".to_owned()])], "{reply}");
+        let left_out = reply["not_written"].as_array().unwrap();
+        assert!(left_out.len() == 1 && left_out[0].as_str().unwrap().contains("its length is 0"), "{reply}");
+    }
 }
 
 /// 100 m from the origin a wall 0.05 beside the dimensioned one is still another wall: from the
