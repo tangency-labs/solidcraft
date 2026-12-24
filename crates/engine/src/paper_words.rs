@@ -307,7 +307,7 @@ pub(crate) fn install_test_catalogs() {
     static GERMAN: Catalog = Catalog::new(
         "de",
         "Deutsch",
-        r#"{"drawing.paper.cell.title": "Titel", "drawing.paper.cell.legal_owner": "Rechtlicher Eigentümer",
+        r#"{"drawing.paper.cell.title": "Titel", "drawing.paper.bend.up": "NACH OBEN", "drawing.paper.cell.legal_owner": "Rechtlicher Eigentümer",
             "drawing.paper.heading.item": "POS.", "drawing.paper.heading.quantity": "MENGE",
             "drawing.paper.view_label.view": "ANSICHT", "drawing.paper.view_label.detail": "EINZELHEIT",
             "drawing.paper.view_label.scale": "MASSSTAB", "ui.untitled": "Ohne Titel",

@@ -6136,11 +6136,17 @@ fn a_bend_note_is_in_the_drawings_language() {
     assert_eq!(written(&s), "B1 ‹UP› 90° R0.0394");
     run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
     assert_eq!(written(&s), "B1 ‹UP› 90° R0,0394");
+    for (units, expected) in [("in", "B1 NACH OBEN 90° R0,0394"), ("mm", "B1 NACH OBEN 90° R1")] {
+        run(&mut s, "drawing.set", json!({"units": units, "language": "de"}));
+        assert_eq!(written(&s), expected, "{units}");
+    }
+    run(&mut s, "drawing.set", json!({"units": "in"}));
     s.edit_drawing("test", |d| {
         d.prints_as_saved = true;
         Ok(())
     })
     .unwrap();
+    // As main prints them: a drawing saved before its words followed its language.
     assert_eq!(written(&s), "B1 UP 90° R0.0394");
 }
 

@@ -1235,6 +1235,7 @@ struct ViewMotion {
     button_nav: Option<crate::viewport::ButtonNav>,
     chord_latched: bool,
     chord_press: bool,
+    chord_origin: Option<egui::Pos2>,
     centred_pivot: Option<solidcraft_kernel::api::Vec3>,
     right_drag: bool,
     orbit_pivot: Option<cad_values::Vec3>,
@@ -1277,6 +1278,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
+        std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);
         std::mem::swap(&mut self.centred_pivot, &mut app.viewport.centred_pivot);
         std::mem::swap(&mut self.right_drag, &mut app.viewport.right_drag);
         std::mem::swap(&mut self.orbit_pivot, &mut app.viewport.orbit_pivot);
@@ -5011,7 +5013,7 @@ pub fn duplicate(app: &mut SolveApp, i: usize) {
     let source = &app.session;
     let mut doc = (*source.doc).clone();
     let saved = source.model.saved(&source.doc);
-    doc.visibility = source.visibility.clone();
+    doc.set_visibility(source.visibility.clone());
     doc.name = tr!("document.copy_name", name = &doc.name);
     let mut copy = Session::opened_validating(doc, saved.as_ref(), source.validation());
     copy.mark_unsaved();
