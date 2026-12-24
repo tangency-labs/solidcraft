@@ -8980,7 +8980,7 @@ fn a_way_back_taken_by_the_cancel_is_asked_again() {
         });
         let mut remote = crate::Remote::connect(&addr).unwrap();
         assert_eq!(crate::tools::Undo::Checkpoint(5).rollback(&mut remote, 3), back, "{first}");
-        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute").count(), asked, "{first}");
+        assert_eq!(seen.lock().unwrap().1.iter().filter(|m| *m == "engine.execute edit.restore_checkpoint").count(), asked, "{first}");
     }
 }
 
