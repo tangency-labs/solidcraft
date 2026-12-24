@@ -2471,6 +2471,7 @@ mod repair_flat_face_with_a_hole_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_beside_chamfer_drafted_saved;
 mod round_beside_seam_saved;
 mod round_both_pieces_saved;
 mod round_end_at_square_crease_saved;

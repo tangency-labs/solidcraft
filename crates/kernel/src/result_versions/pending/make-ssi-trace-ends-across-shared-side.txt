@@ -1,0 +1,1 @@
+make: a surface intersection trace that leaves across a boundary of both surfaces ends there, also where the two boundaries only touch, as in 0.69.0

@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/round-beside-chamfer-drafted-0.69.0.sc` | SolidCraft | made for the test, not from anyone's model: a drafted plate with rounded corners, a chamfered rim and a round beside the chamfer, saved with SolidCraft 0.69.0 | MIT OR Apache-2.0 |
