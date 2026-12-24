@@ -82,6 +82,12 @@
 //!   past the tolerance, so a loose enclosure is tightened first); it is never lowered. The edited trim's bound may stop at `KEEP_COVERED_PIECES` (64)
 //!   pieces only while it may still show the trim within the tolerance (then nothing is
 //!   raised); a trim an end value shows past it is bounded with every piece it needs.
+//! - **Not upstream (#29854): beside a pole a move that takes a trim off its edge is undone.**
+//!   A corner's gap within its tolerance in 3D can be a tenth of a turn in UV there, and the
+//!   move of its end turned a sphere's meridian, a line in UV, up to 69 mm off its edge. Where
+//!   either trim is seen farther from its edge than the tolerance of its edge and of the corner,
+//!   and was not before (`leaves_edge`), both are put back and the gap stays, as one too wide
+//!   to close does.
 //! - **Not upstream (#14257): the end move is spread.** Upstream moves each trim's end
 //!   control point alone onto the vertex's UV point, which turns the end control leg by
 //!   any angle when the gap is not small against it (WR-794). Here the control points
@@ -3934,38 +3940,43 @@ pub fn fix_uv_trim_curves_notified(
         on,
     )?;
 
-    // Not upstream (#18162): the edits moved the trims' ends in UV, where a step is
-    // scaled by the surface's speed in 3D, and upstream leaves the edge tolerances as
-    // they were.
-    let poles = ignored(on_surface.get_singularities(k, false, false))?
-        .map_or(0, |found| u64::from(found.singular | found.approx_singular));
-    let reach = (poles != 0).then_some(tol_3d);
-    if keep_trim_covered(k, b, eu_current, curr_holder, curr_before.as_ref(), reach)?
-        && keep_trim_covered(k, b, eu_previous, prev_holder, prev_before.as_ref(), reach)?
-    {
-        return Ok(true);
-    }
     // Not upstream (#29854): beside a pole a step in UV as wide as the corner's tolerance can be
     // a tenth of a turn, and it turns a trim of one span by that angle all along. A trim it took
     // off its edge is worse than the gap: both are put back, as a wide gap is left above.
-    for (eu, holder, before) in [
-        (eu_current, curr_holder, curr_before),
-        (eu_previous, prev_holder, prev_before),
-    ] {
-        let (Some(before), Some(e)) = (before, eu1::edge(b, eu)?) else {
-            continue;
-        };
-        let put_back = |c: &mut Curve| {
-            *c.kind_mut() = before.trim.kind().clone();
-            Ok(())
-        };
-        match env.as_deref_mut().filter(|env| env.context.is_some()) {
-            Some(env) => notify_around_edit(b, env, holder, put_back)?,
-            None => put_back(held_curve_mut(b, holder)?)?,
+    let edited = [
+        (eu_current, curr_holder, &curr_before),
+        (eu_previous, prev_holder, &prev_before),
+    ];
+    let poles = ignored(on_surface.get_singularities(k, false, false))?;
+    let mut left = false;
+    if poles.is_some_and(|found| found.singular | found.approx_singular != 0) {
+        for (eu, holder, before) in edited {
+            left = left || leaves_edge(k, b, eu, holder, before.as_ref(), tol_3d)?;
         }
-        crate::topology::edge::set_tolerance(b, e, before.tolerance, false, false)?;
     }
-    Ok(false)
+    if left {
+        for (_, holder, before) in edited {
+            let Some(before) = before else { continue };
+            let put_back = |c: &mut Curve| {
+                *c.kind_mut() = before.trim.kind().clone();
+                Ok(())
+            };
+            match env.as_deref_mut().filter(|env| env.context.is_some()) {
+                Some(env) => notify_around_edit(b, env, holder, put_back)?,
+                None => put_back(held_curve_mut(b, holder)?)?,
+            }
+        }
+        return Ok(false);
+    }
+
+    // Not upstream (#18162): the edits moved the trims' ends in UV, where a step is
+    // scaled by the surface's speed in 3D, and upstream leaves the edge tolerances as
+    // they were.
+    keep_trim_covered(k, b, eu_current, curr_holder, curr_before)?;
+    keep_trim_covered(k, b, eu_previous, prev_holder, prev_before)?;
+
+    // all done
+    Ok(true)
 }
 
 /// Whether every control point (or both ends of a line) of UV trim `curve` lies on the
@@ -4033,6 +4044,26 @@ struct TrimBefore {
 /// pieces cut once more (about 70 µs a piece on a dense loft net).
 const KEEP_COVERED_PIECES: usize = 64;
 
+/// Not upstream (#29854): whether the UV trim held at `holder` for `eu` is seen farther from its
+/// edge than its edge's tolerance and `reach`, the tolerance its corner is joined within, and was
+/// not so `before` its edit. A step that closes a gap moves a trim on the surface about as far as
+/// it moves the trim's end, but not beside a pole, where the end hardly moves.
+fn leaves_edge(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    holder: EdgeuseId,
+    before: Option<&TrimBefore>,
+    reach: f64,
+) -> Result<bool> {
+    let Some(before) = before else {
+        return Ok(false);
+    };
+    let reach = before.tolerance.max(reach);
+    let past = |trim| crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, trim, reach);
+    Ok(past(held_curve(b, holder)?)? && !past(&before.trim)?)
+}
+
 /// Not upstream (#18162): after [`fix_uv_trim_curves_notified`] edited the UV trim held at
 /// `holder` for `eu`, raises the edge's tolerance to the trim's enclosed distance from the
 /// edge curve (`trim_deviation_bound`) where it no longer covers the trim but covered it
@@ -4076,24 +4107,18 @@ const KEEP_COVERED_PIECES: usize = 64;
 /// (#18166, `crashes/stitched_corner`: three edges left uncovered by a budget for all
 /// pieces). The trim before the edit is bounded without a budget: it is bounded only where
 /// the edited trim raises.
-///
-/// `false`, with nothing raised, where the edit is to be undone (#29854): on a surface with a
-/// pole, whose corner is joined within `reach` (`None`: a surface without one), the edited trim is
-/// seen farther than that from its edge, and was not before. Without a pole the step that closes a
-/// gap moves the trim on the surface about as far as it moves the end; beside one, much farther.
 fn keep_trim_covered(
     k: &Kernel,
     b: &mut Brep,
     eu: EdgeuseId,
     holder: EdgeuseId,
-    before: Option<&TrimBefore>,
-    reach: Option<f64>,
-) -> Result<bool> {
+    before: Option<TrimBefore>,
+) -> Result<()> {
     let Some(before) = before else {
-        return Ok(true);
+        return Ok(());
     };
     let Some(e) = eu1::edge(b, eu)? else {
-        return Ok(true);
+        return Ok(());
     };
     let tolerance = b.edge(e)?.tolerance;
     // (an edit that left the trim as it was, its tolerance not lowered, uncovers nothing: the
@@ -4102,16 +4127,7 @@ fn keep_trim_covered(
     if tolerance >= before.tolerance
         && format!("{:?}", held_curve(b, holder)?.kind()) == format!("{:?}", before.trim.kind())
     {
-        return Ok(true);
-    }
-    if let Some(reach) = reach {
-        let past = |b: &Brep, trim: &Curve| {
-            let reach = before.tolerance.max(reach);
-            crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, trim, reach)
-        };
-        if past(b, held_curve(b, holder)?)? && !past(b, &before.trim)? {
-            return Ok(false);
-        }
+        return Ok(());
     }
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
     // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
@@ -4121,7 +4137,7 @@ fn keep_trim_covered(
         let seen =
             crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
         if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
-            return Ok(true);
+            return Ok(());
         }
         // Seen past half the tolerance: the tolerance is raised to twice what is seen, where the
         // trim before the edit is seen covered by its own tolerance the same way (as the proof
@@ -4135,7 +4151,7 @@ fn keep_trim_covered(
                 && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, need)
             {
                 crate::topology::edge::set_tolerance(b, e, need, true, true)?;
-                return Ok(true);
+                return Ok(());
             }
         }
     }
@@ -4154,7 +4170,7 @@ fn keep_trim_covered(
     let seen_past =
         crate::topology::edgeuse::p3::trim_seen_past(k, b, eu, &before.trim, before.tolerance)?;
     if seen_past && !was_covered(b)? {
-        return Ok(true);
+        return Ok(());
     }
     let bound = {
         let trim = held_curve(b, holder)?;
@@ -4170,10 +4186,10 @@ fn keep_trim_covered(
         )?
     };
     let Some(bound) = bound else {
-        return Ok(true);
+        return Ok(());
     };
     if !(bound.is_finite() && bound > tolerance) {
-        return Ok(true);
+        return Ok(());
     }
     // (a trim seen past its tolerance was found covered above)
     let covered = seen_past || was_covered(b)?;
@@ -4183,7 +4199,7 @@ fn keep_trim_covered(
     if covered && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, bound) {
         crate::topology::edge::set_tolerance(b, e, bound, true, true)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 /// `sm_FindBestUVCurve`: of the candidate UV curves (`None` entries skipped) with their

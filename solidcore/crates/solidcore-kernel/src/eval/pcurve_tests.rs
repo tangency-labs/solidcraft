@@ -4570,8 +4570,9 @@ fn a_loop_half_a_turn_open_beside_a_pole_turns_round_its_face() {
             assert!(area > 0., "seam at {seam}, from use {turn}: area {area}");
         }
     }
-    // the same half as a hole in the whole sphere's face runs clockwise, and stays so
-    let far = line([[1.5 * PI, off], [1.5 * PI, -off]]);
+    // half of the whole sphere's face as a hole in it, which the nearest whole turn joins
+    // clockwise, as a hole runs: it stays so
+    let far = line([[-FRAC_PI_2, off], [-FRAC_PI_2, -off]]);
     let near = line([[FRAC_PI_2, -off], [FRAC_PI_2, off]]);
     let part = |edge: u32, given| EdgeUse {
         edge,
