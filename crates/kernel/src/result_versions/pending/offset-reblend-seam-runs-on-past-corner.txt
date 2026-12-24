@@ -1,0 +1,1 @@
+offset: a round made again after an offset builds where its rail runs on past its corner along the circle of an earlier round on a ball (#19788)
