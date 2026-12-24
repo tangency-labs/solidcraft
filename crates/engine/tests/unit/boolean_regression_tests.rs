@@ -8226,6 +8226,39 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
 
+/// Two balls with one centre, the first turned about z, y and z, a quarter cut out of each along z.
+/// Growing one ball's face over the other reaches a pole, and the pad cut back to a hair short of
+/// it counted as clear of the pole: these joins were refused, each with another message. The volume
+/// is the ball's, 4/3 pi r^3, less the part of the turn both cuts take: 0, 40/360 and 45/360 of it.
+#[test]
+fn ball_parts_whose_growth_reaches_a_pole_still_join() {
+    for (radius, [a, b, c], cuts, both) in
+        [(6.0, [120, 30, 40], [45, 135], 0.0), (6.0, [220, 200, 290], [130, 180], 40.0), (10.876, [180, 90, 45], [135, 90], 45.0)]
+    {
+        let want = 4.0 / 3.0 * std::f64::consts::PI * radius * radius * radius * (1.0 - both / 360.0);
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {cuts:?}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": radius, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", cuts[0]), ("B", "QB", cuts[1])] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{a} {b} {c}, {cuts:?}");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-6 * want, "{a} {b} {c}, {cuts:?}: {volume}, not {want}");
+    }
+}
+
 /// The joins of #38360: balls of one size and centre, turned against each other, each with a
 /// wedge cut out through the poles, the wedges with nothing in common, so together they are the
 /// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
