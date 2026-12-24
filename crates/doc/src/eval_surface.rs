@@ -1544,13 +1544,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             };
             let analysis = mid::analyze(&mb.body, &opts)?;
             let chosen = mid::pairs_at(&mb.body, &analysis, &points)?;
-            let sheets = mid::sheets_with(&mb.body, &chosen, &mid::Build { carry_holes: *carry_holes, suppress_holes_below: below })?;
+            let build = mid::Build { carry_holes: *carry_holes, suppress_holes_below: below };
+            let (sheets, bodies) = mid::sheets_and_bodies(&mb.body, &chosen, &build, *stitch)?;
             let notes = mid::report_chosen(&analysis, &chosen, &sheets);
             mid::something_built(&sheets, &notes)?;
             // The sheets are read in the solid's own frame: a placement the solid has (a body
             // offset) goes with them, as a reduced mesh's does, unless the new body has its own.
             let source_offset = doc.model_body_offset(&mb).copied();
-            for (k, made) in mid::surface_bodies(&sheets, *stitch)?.into_iter().enumerate() {
+            for (k, made) in bodies?.into_iter().enumerate() {
                 let name = new_name(st, f, k);
                 let made = match source_offset.filter(|_| !doc.body_offsets.contains_key(&name)) {
                     Some(offset) => kernel::transform_matrix(&made, offset)?,
@@ -2910,7 +2911,8 @@ pub(super) fn shown_from(doc: &Document, first: &ModelBody, body: &ModelBody, co
 fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[String]) -> Result<Vec<Vec<Seg2>>> {
     let mut chains: Vec<Vec<Seg2>> = Vec::new();
     if let Some(sel) = profiles {
-        for r in solidcraft_sketch::merge_regions(&select_profiles(ss, sel)?) {
+        let regions = select_profiles(ss, sel).map_err(|e| if curves.is_empty() { or_open_curves(ss, e) } else { e })?;
+        for r in solidcraft_sketch::merge_regions(&regions) {
             chains.extend(std::iter::once(r.outer).chain(r.holes).map(|lp| lp.segs));
         }
     }
@@ -2919,6 +2921,18 @@ fn sheet_chains(ss: &SolvedSketch, profiles: Option<&ProfileSel>, curves: &[Stri
         return Err(DocError::Invalid("pick the profiles or curves".into()));
     }
     Ok(chains)
+}
+
+/// The refusal `e` of a sketch whose profiles a surface builder was to take. Where the sketch has
+/// open curves and no profile, it goes on to say that a surface can be built from those curves:
+/// they are taken only when they are picked.
+fn or_open_curves(ss: &SolvedSketch, e: DocError) -> DocError {
+    match e {
+        DocError::Invalid(why) if ss.profiles.is_empty() && !ss.ends.open.is_empty() => {
+            DocError::Invalid(format!("{why}; to build the surface from the sketch's open curves, list their ids in `curves`"))
+        }
+        e => e,
+    }
 }
 
 /// What a tapered surface extrude sweeps: the picked profiles, then each chain of the picked

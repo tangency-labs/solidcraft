@@ -196,6 +196,13 @@ pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Resul
     solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
 }
 
+/// [`solidcraft_kernel_solidcore::touch_on_plane`]: where a plane crosses a place at which a
+/// body touches itself.
+pub fn touch_on_plane(body: &Body, plane: &Plane) -> Result<Option<Vec3>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::touch_on_plane(body, plane)
+}
+
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
 /// Asked first of the kernel holding both surfaces (or importing the sheet), each part adopted over
 /// `[body]`; else solidcore's.
