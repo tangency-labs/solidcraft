@@ -2386,6 +2386,7 @@ mod bent_rod_saved;
 mod bent_tube_loop_reversed_saved;
 mod blend_fit;
 mod blend_surface_seam_saved;
+mod bore_rim_box_side;
 mod boundary_crown_saved;
 mod boundary_crown_thicken;
 mod chamfer_beside_a_seam_saved;
