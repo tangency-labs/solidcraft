@@ -1095,6 +1095,43 @@ fn a_query_finds_a_distance_on_a_face_projected_whole_by_the_edges_it_is_taken_f
     }
 }
 
+/// #36555: a distance between two corners of a face that was projected whole is on the faces it runs
+/// between, whether its corners are the ends of one side or lie across from each other. The box is
+/// 80 × 40 × 30: both heights run from its bottom (z 0) to its top (z 30), the width from x 0 to 80.
+#[test]
+fn a_query_finds_a_distance_between_corners_of_a_face_projected_whole_by_the_faces_it_runs_between() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [40, 0, 15], "body": "Box"}]}));
+    // The end of an outline's line at `at` on the plane.
+    let corner = |s: &Session, at: Vec2| {
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        let here = |point: usize| sketch.point(point).is_some_and(|p| p.dist(at) < 1e-6);
+        let end = |c: &solidcraft_sketch::Curve| match c.kind {
+            solidcraft_sketch::CurveKind::Line { a, .. } if here(a) => Some(format!("{}.start", c.id)),
+            solidcraft_sketch::CurveKind::Line { b, .. } if here(b) => Some(format!("{}.end", c.id)),
+            _ => None,
+        };
+        sketch.curves.iter().find_map(end).unwrap()
+    };
+    let [low, high, across, beside] = [(0.0, 0.0), (0.0, 30.0), (80.0, 30.0), (80.0, 0.0)].map(|(x, y)| corner(&s, Vec2::new(x, y)));
+    for (to, kind, text_at) in [(high, "vertical", [-20, 15]), (across, "vertical", [100, 15]), (beside, "horizontal", [40, -20])] {
+        run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": [low, to], "type": kind, "text_at": text_at}));
+    }
+    let of = |keys: &[u32]| keys.iter().map(|k| format!("dimension/{plane}/k{k}")).collect::<Vec<_>>();
+    for (face, wanted) in [
+        ([40, 20, 30], of(&[1, 2])),
+        ([40, 20, 0], of(&[1, 2])),
+        ([0, 20, 15], of(&[3])),
+        ([80, 20, 15], of(&[3])),
+        ([40, 0, 15], of(&[])),
+        ([40, 40, 15], of(&[])),
+    ] {
+        assert_eq!(ids(&run(&mut s, "annotation.query", json!({"on": {"face": face}}))), wanted, "{face:?}");
+    }
+}
+
 /// #36555: a height taken from two corners is the step's that made the faces it runs between, not the
 /// one's that cut the corners there; with a corner gone it is found by either.
 #[test]
