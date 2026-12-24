@@ -931,19 +931,25 @@ fn bowl_beside(edges: &[IsoEdge]) -> impl FnMut(usize, &[f64]) -> Result<Vec<Opt
     }
 }
 
-/// Each edge of the loop lies on the fill at its own parameter, along the straight pcurve each
-/// piece of it is given, and the pieces cover the edge from end to end.
+/// Each edge of the loop lies on the fill at its own parameter, along the pcurve each piece
+/// of it is given (straight between its points), and the pieces cover the edge from end to end.
 fn assert_edges_held(fill: &IsoFill, edges: &[IsoEdge]) {
     let mut covered = vec![0.0; edges.len()];
     for p in &fill.patches {
         for side in &p.sides {
-            let IsoSide::Edge { edge, from, to, uv: [a, b] } = *side else { continue };
-            covered[edge] += to - from;
-            for i in 0..=40 {
-                let x = i as f64 / 40.0;
-                let on = p.surface.eval(a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x).unwrap();
-                let want = eval_edge_h(&edges[edge], from + (to - from) * x).unwrap().project().unwrap();
-                assert!(on.dist(want) < 1e-9, "edge {edge} at {x} of [{from}, {to}]: {on:?}, not {want:?}");
+            let IsoSide::Edge { edge, from, to, uv: [a, b], via } = side else { continue };
+            covered[*edge] += to - from;
+            let mut line = vec![(*from, *a)];
+            line.extend(via.iter().copied());
+            line.push((*to, *b));
+            for ends in line.windows(2) {
+                let &[(from, a), (to, b)] = ends else { continue };
+                for i in 0..=40 {
+                    let x = i as f64 / 40.0;
+                    let on = p.surface.eval(a[0] + (b[0] - a[0]) * x, a[1] + (b[1] - a[1]) * x).unwrap();
+                    let want = eval_edge_h(&edges[*edge], from + (to - from) * x).unwrap().project().unwrap();
+                    assert!(on.dist(want) < 1e-9, "edge {edge} at {x} of [{from}, {to}]: {on:?}, not {want:?}");
+                }
             }
         }
     }
@@ -1027,7 +1033,7 @@ fn snapping_keeps_a_curves_ends_and_its_continuity() {
         let space = Space::new(p, knots).unwrap();
         // The line x = t, whose control points are at the Greville abscissae.
         let points = greville(&space).into_iter().map(|t| HPoint::weighted(Vec3::X * t, 1.0)).collect();
-        Curve { space, points }
+        super::Curve { space, points }
     };
     let ends = [0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0];
     // (degree, knots, breaks, the knots after)
