@@ -15,6 +15,9 @@
 //! rest; it does not know the mark and draws every such spline in chords.
 use serde_json::Value;
 
+/// Every curve the step marks has its weights saved.
+pub const EACH_FEATURE: &[&str] = &["weights"];
+
 pub fn step(v: &mut Value) -> crate::Result<()> {
     let Some(Value::Array(features)) = v.get_mut("features") else {
         return Ok(());
