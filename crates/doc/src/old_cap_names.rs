@@ -70,6 +70,14 @@ pub(crate) fn mark(doc: &mut Document) {
     }
 }
 
+impl Document {
+    /// Whether an open has names an older build gave to settle: of the pieces joins split bodies
+    /// into, or of the caps of two-sided extrudes.
+    pub fn has_names_to_settle(&self) -> bool {
+        self.pieces_named_before || self.features.iter().any(|f| !f.old_cap_names.is_empty())
+    }
+}
+
 /// `doc` with the old names of its features given as today, each looked up in `model`, its
 /// evaluation, on the bodies the feature was made on. A name that does not say its cap there, or of
 /// a feature that did not build, stays as it is and listed. `None` when that changes nothing.
@@ -103,12 +111,11 @@ fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
             if !f.old_cap_names.contains(part) {
                 continue;
             }
-            let mut now = before.bodies.iter().map(|b| face_named_as_both_caps(b, part, pick));
             // No body has two caps that shared this name: it means the same today.
             if !before.bodies.iter().any(|b| crate::name_lookup::shares_cap_name(b, part)) {
                 continue;
             }
-            let found: BTreeSet<String> = now.by_ref().flatten().collect();
+            let found: BTreeSet<String> = before.bodies.iter().filter_map(|b| face_named_as_both_caps(b, part, pick)).collect();
             match found.into_iter().collect::<Vec<_>>().as_slice() {
                 [one] => {
                     any |= part != one;
@@ -139,10 +146,7 @@ fn feature_renamed(f: &Feature, before: &ModelState) -> Option<Feature> {
                 }
             }
         }
-        for (key, value) in fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")) {
-            let _ = key;
-            each_name(value, None, &mut rename);
-        }
+        fields.iter_mut().filter(|(key, _)| !matches!(key.as_str(), "face_names" | "edge_names")).for_each(|(_, v)| each_name(v, None, &mut rename));
     }
     let mut new: Feature = serde_json::from_value(v).ok()?;
     new.old_cap_names = kept.into_iter().collect();

@@ -2433,16 +2433,33 @@ fn a_0_18_2_design_finds_the_cap_it_picked_of_two_with_one_name() {
 #[test]
 fn two_caps_with_one_old_name_are_told_apart_by_the_point_picked() {
     let mut s = two_sided_caps_design();
-    let mut renamed = 0;
-    for f in &mut std::sync::Arc::make_mut(&mut s.doc).features {
-        for name in f.face_names.iter_mut().filter(|name| **name == "F13:bottom#2#[F13:side:l2,F14:+x]") {
-            *name = "F13:bottom#[F13:side:l2,F14:+x]".into();
-            renamed += 1;
-        }
-    }
-    assert_eq!(renamed, 1, "the pin to `Grooved`");
+    let old = "F13:bottom#[F13:side:l2,F14:+x]";
+    let mut doc = (*s.doc).clone();
+    let pin = doc.features.iter_mut().find(|f| f.name == "Pin to grooved").unwrap();
+    assert_eq!(pin.face_names.len(), 1);
+    pin.face_names = vec![old.into()];
+    pin.old_cap_names = vec![old.into()];
+    s.set_doc(doc);
     s.refresh();
     check_two_sided_caps(&mut s);
+}
+
+/// Opened, a 0.18.2 design has the caps' names of today, with nothing unsaved, and saves no other. So
+/// a post moved until its lower cap lies where the upper one was picked takes the pin along: from -36
+/// and -33 to -33 and -30.
+#[test]
+fn a_0_18_2_design_keeps_its_caps_when_an_edit_moves_them() {
+    let mut s = two_sided_caps_design();
+    assert!(!s.document_differs());
+    let saved = s.doc.to_json();
+    for old in ["F2:bottom#2", "F7:top#1", "F10:bottom#2", "F13:bottom#2", "old_cap_names"] {
+        assert!(!saved.contains(old), "{old}");
+    }
+    for (post, pin) in [("Split", "Pin to split"), ("Grooved", "Pin to grooved")] {
+        run(&mut s, "timeline.edit", json!({"feature": post, "set": {"extent.distance": -33, "extent.distance2": -30}}));
+        let [got, _] = volumes_and_heights(&mut s)[pin];
+        assert!((got - 30.0 * PI).abs() < 1e-6 * got, "{pin}: {got} mm³, not {}", 30.0 * PI);
+    }
 }
 
 /// A cap picked today keeps to its name when an edit moves the other cap to where it was picked:
@@ -2460,6 +2477,31 @@ fn a_cap_picked_today_is_not_taken_for_the_other_one() {
     run(&mut s, "sketch.finish", json!({}));
     let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
     run(&mut s, "solid.extrude", pin);
+    for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
+        run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"extent.distance": distances[0], "extent.distance2": distances[1]}}));
+        let [got, _] = volumes_and_heights(&mut s)["Pin"];
+        assert!((got - height * PI).abs() < 1e-6 * got, "{got} mm³, not {}", height * PI);
+    }
+}
+
+/// The same for a cap a slot cuts, whose name says the faces around it: the slot goes through the
+/// upper end only, from 40 to 44, and through the lower one once the post is 42 to 46.
+#[test]
+fn a_slotted_cap_picked_today_is_not_taken_for_the_other_one() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let post = json!({"sketch": "Outline", "distance": 42, "distance2": -38, "operation": "new", "name": "Post", "body_name": "Post"});
+    run(&mut s, "solid.extrude", post);
+    let slot = json!({"corner": [-2, -20, 40], "length": 4, "width": 40, "height": 4, "operation": "cut", "targets": ["Post"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [5, 0], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pin = json!({"sketch": "Circle", "distance": 10, "to": [5, 0, 42], "operation": "new", "name": "Pin", "body_name": "Pin"});
+    run(&mut s, "solid.extrude", pin);
+    assert!(s.doc.features.iter().any(|f| f.face_names.iter().any(|n| n.starts_with("F2:top#["))), "the slot is in the cap's name");
     for (distances, height) in [([42, -38], 42.0), ([46, -42], 46.0)] {
         run(&mut s, "timeline.edit", json!({"feature": "Post", "set": {"extent.distance": distances[0], "extent.distance2": distances[1]}}));
         let [got, _] = volumes_and_heights(&mut s)["Pin"];
