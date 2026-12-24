@@ -486,8 +486,8 @@ pub struct SlideEdge {
     /// slides toward the face that has the first edge in the direction it is given, negative
     /// toward the face on the other side. Give this or `distance`.
     pub fraction: Option<f64>,
-    /// How far each point moves, in mm in a straight line, with the sign of `fraction`: shorter
-    /// than every edge the points slide along.
+    /// How far each point moves, in mm in a straight line, with the sign of `fraction`: at most
+    /// 0.999999 of the shortest edge the points slide along.
     pub distance: Option<f64>,
     /// `curved` (each point follows the curve through the point behind it, itself and the next
     /// point; the default) or `straight` (each point follows its cage edge).

@@ -342,7 +342,8 @@ the face beside its last selected edge. **Amount** is a share such as `25 %`
 or a length such as `3 mm`. A share moves every point by that part of its own
 edge, so the slid edge keeps its proportions between its neighbours where the
 edges differ in length. A length moves every point that far in a straight
-line and must be shorter than the shortest of those edges. A negative amount
+line and may be at most 0.999999 of the shortest of those edges; a longer one
+is refused with the longest length that slides. A negative amount
 slides to the other side. The view marks the edges the points can slide
 along; drag along one of them to set the share, from 0.1 % to 99 %. The
 preview follows, and Apply is one Undo step.
@@ -371,9 +372,15 @@ meet), and at an open rim toward the outside. The same selection may slide to
 the other side: the loop around the end of a box slides onto its sides, not
 onto the end face. It takes one path or loop at a time and no branches.
 Frozen points and the rim of a Form Surface stay while the other points
-slide; a selection of frozen points only is refused. With
+slide, also when the slide would move every point of the Form; a selection of
+frozen points only is refused. With
 symmetry on the mirror image slides alike; edges that lie in the mirror plane
-cannot leave it, and that slide is refused. A Form with local refinement or
+cannot leave it, and that slide is refused. A path that crosses the mirror
+plane but is not its own mirror image can ask a point and its mirror partner
+for places that are not mirror images, as when one ends the path and follows
+the curve while the other lies within it and slides straight; that slide is
+refused and names both points. Slide the whole mirrored path, or a path on one
+side of the plane. A Form with local refinement or
 dissolved seams is refused; slide before refining. Scripts use
 `form.prototype.slide_edge` with `edges`, `fraction` or `distance`, `path`
 (`curved` or `straight`) and `points` (`surface` or `control`); a positive
@@ -495,7 +502,7 @@ adds a finer level; the frozen points keep their place on the coarser level, and
 the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
-frozen points along (Pull leaves frozen points out, so it never moves them all), and so does a support that Match or a Form Surface follows
+frozen points along (Pull and Slide edge leave frozen points out, so they never move them all), and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
 unfreeze together; with circular symmetry, a point and all its turned copies
 around the axis. **Unfreeze** and **Unfreeze all** free them again. Each

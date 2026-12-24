@@ -1,7 +1,9 @@
 //! Slide Edge: the points of selected cage edges move along the cage edges beside them.
 use crate::Session;
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::Vec3;
 
 const COMMAND: &str = "form.prototype.slide_edge";
 
@@ -198,6 +200,128 @@ fn slide_leaves_frozen_points_where_they_are() {
     }
 }
 
+/// A torus of 12 points about Z whose tube grid turns by one step on each way around: point k lies
+/// k/12 of the way around the axis (20 mm out) and k/3 of the way around the tube (6 mm across),
+/// with the faces (k, k+1, k+4, k+3). The edges from k to k+1 are one closed loop through every
+/// point, straight through each of them, and point k+3 is point k turned by 90 degrees about Z. So
+/// a straight slide of that loop by a share f takes every point p to (1-f)·p + f·(p turned): one
+/// affine map of the whole Form.
+fn twisted_torus() -> Session {
+    let mut s = sheet();
+    let mut definition = form(&s).definition();
+    let points = (0..12)
+        .map(|k| {
+            let (around, tube) = (std::f64::consts::TAU * k as f64 / 12.0, std::f64::consts::TAU * k as f64 / 3.0);
+            let reach = 20.0 + 6.0 * tube.det_cos();
+            Vec3::new(reach * around.det_cos(), reach * around.det_sin(), 6.0 * tube.det_sin())
+        })
+        .collect();
+    let faces = (0..12).map(|k| vec![k, (k + 1) % 12, (k + 4) % 12, (k + 3) % 12]).collect();
+    definition.cage = solidcraft_feature_forms::Cage { points, faces, ..Default::default() };
+    s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
+    s
+}
+
+#[test]
+fn slide_that_moves_every_point_by_one_affine_map_still_leaves_frozen_points_where_they_are() {
+    let mut s = twisted_torus();
+    let loop_edges: Vec<[usize; 2]> = (0..12).map(|k| [k, (k + 1) % 12]).collect();
+    s.execute("form.prototype.freeze", &json!({"vertices":[0]})).unwrap();
+    let source = form(&s).control_positions();
+    let start = undo(&s);
+    // Half of each point's way to the point turned by 90 degrees, the frozen point 0 left out.
+    let halfway = |id: usize| (source[id] + source[(id + 3) % 12]) * 0.5;
+    let check = |s: &Session, points: &str, how: &str| {
+        let after = form(s).control_positions();
+        assert!(after[0].dist(source[0]) < 1e-9, "{points}, {how}: the frozen point went from {:?} to {:?}", source[0], after[0]);
+        assert_eq!(form(s).frozen, [0].into(), "{points}, {how}");
+        assert_eq!(undo(s), start + 1, "{points}, {how}");
+        if points == "control" {
+            assert!((1..12).all(|id| after[id].dist(halfway(id)) < 1e-9), "{points}, {how}: {after:?}");
+        } else {
+            assert!((1..12).any(|id| after[id].dist(source[id]) > 1.0), "{points}, {how}: nothing slid");
+        }
+    };
+    for points in ["control", "surface"] {
+        let params = json!({"edges":loop_edges,"fraction":0.5,"path":"straight","points":points});
+        s.execute(COMMAND, &params).unwrap();
+        check(&s, points, "the command");
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        s.execute("form.prototype.tool.preview", &json!({"slide_edge":params})).unwrap();
+        s.execute("form.prototype.tool.apply", &json!({})).unwrap();
+        check(&s, points, "the applied preview");
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert!(form(&s).control_positions().iter().zip(&source).all(|(a, b)| a.dist(*b) < 1e-9));
+    }
+}
+
+/// A sheet of 4 by 2 faces of 10 mm, mirrored about x = 0, whose middle row y = 0 is lifted by
+/// 1 mm. Above the row the faces are squares; below it the outer squares are cut into two
+/// triangles each, from (±10, 0) down to (±20, -10). So (±10, 0) has two edges below it and
+/// follows the curve of the cage only where it ends a path. Point (column c, row r) is 5r + c,
+/// with x = -20 + 10c and y = 10, 0, -10 for r = 0, 1, 2.
+fn cut_sheet() -> Session {
+    let mut s = sheet();
+    let mut definition = form(&s).definition();
+    let points =
+        (0..15).map(|id| Vec3::new(-20.0 + 10.0 * (id % 5) as f64, 10.0 - 10.0 * (id / 5) as f64, if id / 5 == 1 { 1.0 } else { 0.0 })).collect();
+    let (top, middle, bottom) = (|c: usize| c, |c: usize| 5 + c, |c: usize| 10 + c);
+    let mut faces: Vec<Vec<usize>> = (0..4).map(|c| vec![middle(c), middle(c + 1), top(c + 1), top(c)]).collect();
+    faces.extend((1..3).map(|c| vec![bottom(c), bottom(c + 1), middle(c + 1), middle(c)]));
+    faces.extend([
+        vec![middle(0), bottom(0), middle(1)],
+        vec![bottom(0), bottom(1), middle(1)],
+        vec![middle(3), bottom(3), bottom(4)],
+        vec![middle(3), bottom(4), middle(4)],
+    ]);
+    definition.cage = solidcraft_feature_forms::Cage { points, faces, ..Default::default() };
+    s.forms_prototype = Some(Box::new(crate::forms_prototype::Form::from_definition(definition, 1, None).unwrap()));
+    s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+    s
+}
+
+#[test]
+fn slide_refuses_a_path_whose_mirror_partners_would_not_slide_to_mirror_images() {
+    let mut s = cut_sheet();
+    // The whole middle row is its own mirror image. Toward +Y, (±10, 0) slide straight to z = 0.5
+    // (two edges below them), the others along the parabola z = 1 - y²/100 to 0.75.
+    let row: Vec<[usize; 2]> = (5..9).map(|id| [id, id + 1]).collect();
+    s.execute(COMMAND, &json!({"edges":row,"fraction":0.5,"points":"control"})).unwrap();
+    let zs = [0.75, 0.5, 0.75, 0.5, 0.75];
+    assert_eq!((5..10).map(|id| control(&s, id)).collect::<Vec<_>>(), (0..5).map(|c| [-20.0 + 10.0 * c as f64, 5.0, zs[c]]).collect::<Vec<_>>());
+    form(&s).symmetry.as_ref().unwrap().validate_reflection(&form(&s).cage).unwrap();
+    s.execute("form.prototype.undo", &json!({})).unwrap();
+    // From x = -10 to 20 the path crosses the plane but is not its own mirror image. Its end 6 at
+    // x = -10 follows the parabola to z = 0.75, its partner 8 at x = 10 lies within the path and
+    // slides straight to z = 0.5: no mirror image of both, and the mean (z = 0.625) is neither.
+    for points in ["control", "surface"] {
+        assert_eq!(
+            refused(&mut s, json!({"edges":row[1..],"fraction":0.5,"points":points})),
+            "point 6 and its mirror partner 8 would slide to places that are not mirror images; slide a path that is its own mirror image, or one on one side of the mirror plane",
+            "{points}"
+        );
+    }
+    // The straight way gives both the straight edge: that slide is mirrored and goes through.
+    s.execute(COMMAND, &json!({"edges":row[1..],"fraction":0.5,"points":"control","path":"straight"})).unwrap();
+    assert_eq!(
+        [6, 7, 8, 9, 5].map(|id| control(&s, id)),
+        [[-10.0, 5.0, 0.5], [0.0, 5.0, 0.5], [10.0, 5.0, 0.5], [20.0, 5.0, 0.5], [-20.0, 5.0, 0.5]]
+    );
+    // The symmetry takes a partner up to 2e-6 mm off its image. With (-10, 0) 1.5 µm off the row,
+    // the whole row, its own mirror image, still slides: 90 % of the way to y = 10.
+    let mut s = sheet();
+    let (ids, edges) = self::row(&s, 0.0);
+    s.execute("form.prototype.set_vertices", &json!({"vertices":[ids[1]],"positions":[[-10.0, 1.5e-6, 0.0]]})).unwrap();
+    s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+    s.execute(COMMAND, &json!({"edges":edges,"fraction":0.9,"points":"control","path":"straight"})).unwrap();
+    assert!(
+        ids.iter().zip(XS).all(|(&id, x)| form(&s).control_positions()[id].dist(Vec3::new(x, 9.0, 0.0)) < 1e-5),
+        "{:?}",
+        form(&s).control_positions()
+    );
+}
+
 /// A box of 40 x 20 x 20 mm with four faces along X, its faces anticlockwise seen from outside.
 fn long_box() -> Session {
     let mut s = Session::default();
@@ -263,7 +387,8 @@ fn slide_refusals_leave_the_form_history_and_recovery_unchanged() {
     let (_, rim) = row(&s, -20.0);
     let amount = "give either a fraction or a distance to slide by";
     let fraction = "the fraction must be above -1 and below 1, and not 0";
-    let reach = "the distance must be shorter than every edge the points slide along; the shortest is 10.000 mm";
+    // A millionth short of the 10 mm edges: 10 - 0.00001 mm.
+    let reach = "the distance can be at most 9.99999 mm: a millionth short of the shortest edge the points slide along";
     for (params, message) in [
         (json!({"edges":edges}), amount),
         (json!({"edges":edges,"fraction":0.3,"distance":2}), amount),
@@ -276,6 +401,7 @@ fn slide_refusals_leave_the_form_history_and_recovery_unchanged() {
         (json!({"edges":edges,"distance":-12}), reach),
         // Within a millionth of the edge is too far as well (5 nm short of 10 mm), and says the same.
         (json!({"edges":edges,"distance":9.999_995,"points":"control"}), reach),
+        (json!({"edges":edges,"distance":-9.999_991,"points":"control"}), reach),
         (json!({"edges":[],"fraction":0.3}), "subdivision: select edges to slide"),
         (json!({"edges":[edges[0],edges[0]],"fraction":0.3}), "subdivision: select distinct existing cage edges"),
         (
@@ -299,6 +425,13 @@ fn slide_refusals_leave_the_form_history_and_recovery_unchanged() {
     {
         assert!(s.execute(COMMAND, &unknown).is_err());
     }
+    // The length the refusal names slides, to either side.
+    let (ids, _) = row(&s, 0.0);
+    for distance in [9.99999, -9.99999] {
+        s.execute(COMMAND, &json!({"edges":edges,"distance":distance,"points":"control"})).unwrap();
+        assert_eq!(ids.map(|id| control(&s, id)), XS.map(|x| [x, distance, 0.0]));
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+    }
     // The rim slides inward.
     s.execute(COMMAND, &json!({"edges":rim,"fraction":0.3,"points":"control"})).unwrap();
     // Local refinement, and a dissolved seam, give the Form levels that Slide Edge does not take.
@@ -311,6 +444,17 @@ fn slide_refusals_leave_the_form_history_and_recovery_unchanged() {
     assert_eq!(refused(&mut dissolved, json!({"edges":edges[2..],"fraction":0.3})), base);
     let mut none = Session::default();
     assert_eq!(none.execute(COMMAND, &json!({"edges":edges,"fraction":0.3})).unwrap_err().to_string(), "no Form is being edited");
+}
+
+#[test]
+fn the_longest_distance_is_named_rounded_down_to_whole_nanometres() {
+    // A millionth short of edges of 10, 4, 0.5, 12.3456 and 150 mm, and of 2 µm.
+    for (edge, shown) in [(10.0, "9.99999"), (4.0, "3.999996"), (0.5, "0.499999"), (12.3456, "12.345587"), (150.0, "149.99985"), (0.002, "0.001999")]
+    {
+        let longest = edge * (1.0 - 1e-6);
+        assert_eq!(super::at_most_mm(longest), shown, "{edge}");
+        assert!(shown.parse::<f64>().unwrap() <= longest, "{edge}");
+    }
 }
 
 #[test]

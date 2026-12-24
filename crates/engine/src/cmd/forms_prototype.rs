@@ -146,7 +146,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
     CommandSpec::new("form.prototype.slide_edge", "Slide Form Edge", crate::checked!("form.prototype.slide_edge", slide_edge)).icon("edit")
         .noundo().doc_only().contract(&SLIDE_EDGE).output(output_schema_for::<params::Reply>)
-        .params("edges: [[a,b]], one path or one closed loop of cage edges of a Form without local refinement; fraction?: share of each point's way to the next point, above -1 and below 1, or distance?: mm each point moves in a straight line, shorter than every edge the points slide along (exactly one of the two, not 0); path?: curved|straight (curved: along the curve through the point, the next point and the point on the other side; straight where that way turns by more than 75 degrees, at a sharp point and along a selected crease); points?: surface|control. Positive slides toward the face that has edges[0] in the direction it is given, negative toward the other face. Each point slides along the one cage edge on that side; the faces, point numbers and creases stay. Frozen points and the rim of a Form Surface stay, mirror partners follow. One undoable edit; refused when a point has no single edge on that side or nothing moves."),
+        .params("edges: [[a,b]], one path or one closed loop of cage edges of a Form without local refinement; fraction?: share of each point's way to the next point, above -1 and below 1, or distance?: mm each point moves in a straight line, at most 0.999999 of the shortest edge the points slide along (exactly one of the two, not 0); path?: curved|straight (curved: along the curve through the point, the next point and the point on the other side; straight where that way turns by more than 75 degrees, at a sharp point and along a selected crease); points?: surface|control. Positive slides toward the face that has edges[0] in the direction it is given, negative toward the other face. Each point slides along the one cage edge on that side; the faces, point numbers and creases stay. Frozen points and the rim of a Form Surface stay, also when every other point moves, and mirror partners follow. One undoable edit; refused when a point has no single edge on that side, when a point and its mirror partner would not slide to mirror images (a path across the mirror plane that is not its own mirror image), or when nothing moves."),
     CommandSpec::new("form.prototype.symmetry", "Form Symmetry", crate::checked!("form.prototype.symmetry", symmetry)).icon("mirror")
         .noundo().doc_only().contract(&SYMMETRY).output(output_schema_for::<params::Reply>)
         .params("axis?: 0 (YZ), 1 (XZ), 2 (XY), or null to disable. Stable mirrored point partners are saved with the Form."),
@@ -813,6 +813,55 @@ fn smooth(s: &mut Session, p: &Value) -> Result<Value> {
 }
 /// The refusal of a slide that leaves every point where it is.
 const SLIDE_NOTHING: &str = "nothing moves: the points are held on the mirror plane or on the fixed rim of a Form Surface";
+/// How far apart, in mm, the moves of a point and of its copy under the symmetry may lie. The
+/// symmetry takes partners up to 2e-6 mm off their images, and a move takes that over from both
+/// ends of its edge; a pair that slides differently is far above this.
+const SLIDE_MIRRORED: f64 = 1e-5;
+/// The share of the shortest edge a distance may reach: the kernel's margin, a millionth short of
+/// the edge, as its slide compares it.
+const SLIDE_REACH: f64 = 1.0 - 1e-6;
+/// A length the kernel takes at most, in mm, for a refusal: rounded down to whole nanometres, and
+/// one nanometre less where the number shown reads back above the length, so that it is taken.
+fn at_most_mm(longest: f64) -> String {
+    use solidcraft_kernel::api::fit::trimmed_mm;
+    let nm = (longest * 1e6).floor();
+    Some(trimmed_mm(nm / 1e6))
+        .filter(|shown| shown.parse::<f64>().is_ok_and(|taken| taken <= longest))
+        .unwrap_or_else(|| trimmed_mm((nm - 1.0) / 1e6))
+}
+/// Refuse a slide that asks a point and one of its copies under the Form's symmetry for moves that
+/// are not copies of each other: the edit would put both at the mean of their places, and neither
+/// would slide as asked. `from` has where every point starts; the moves are compared in the Form's
+/// own frame, where its symmetry is.
+fn slide_mirrored(form: &crate::forms_prototype::Form, from: &[solidcraft_kernel::api::Vec3], ids: &[usize], positions: &[[f64; 3]]) -> Result<()> {
+    use cad_geom::vec_geom::Vec3Geom;
+    use solidcraft_kernel::api::Vec3;
+    let Some(symmetry) = &form.symmetry else { return Ok(()) };
+    let broken = |e: solidcraft_feature_forms::SubdivisionError| EngineError::Other(e.to_string());
+    let map = symmetry.map().map_err(broken)?;
+    let mut moves = std::collections::BTreeMap::new();
+    for (&id, p) in ids.iter().zip(positions) {
+        let start = from.get(id).copied().ok_or_else(|| EngineError::Other(format!("point {id} is not a point of this Form")))?;
+        moves.insert(id, form.local_vector(Vec3::new(p[0], p[1], p[2]) - start));
+    }
+    for (&id, &moved) in &moves {
+        for (k, copy) in symmetry.orbit(id).map_err(broken)?.into_iter().enumerate().skip(1) {
+            let Some(&copied) = moves.get(&copy) else { continue };
+            if copied.dist(map.vector(moved, k)) > SLIDE_MIRRORED {
+                return Err(EngineError::Other(if symmetry.circular.is_some() {
+                    format!(
+                        "point {id} and its turned copy {copy} would slide to places that are not turned copies; slide a path that turns into itself around the axis, or one within one sector"
+                    )
+                } else {
+                    format!(
+                        "point {id} and its mirror partner {copy} would slide to places that are not mirror images; slide a path that is its own mirror image, or one on one side of the mirror plane"
+                    )
+                }));
+            }
+        }
+    }
+    Ok(())
+}
 fn slide_edge(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_feature_forms::slide::{SlideAmount, slide_points};
     let args: params::SlideEdge = parse(p)?;
@@ -837,13 +886,17 @@ fn slide_edge(s: &mut Session, p: &Value) -> Result<Value> {
     let refused = |e: solidcraft_feature_forms::SubdivisionError| EngineError::Other(e.to_string());
     let rails = form.cage.slide_rails(&args.edges, back, args.path == params::SlidePath::Curved).map_err(refused)?;
     let moved = slide_points(&points, &rails, amount).map_err(refused)?.map_err(|far| {
-        EngineError::Other(format!("the distance must be shorter than every edge the points slide along; the shortest is {:.3} mm", far.shortest))
+        EngineError::Other(format!(
+            "the distance can be at most {} mm: a millionth short of the shortest edge the points slide along",
+            at_most_mm(far.shortest * SLIDE_REACH)
+        ))
     })?;
     let (ids, positions): (Vec<_>, Vec<_>) = moved.into_iter().map(|(id, p)| (id, [p.x, p.y, p.z])).unzip();
-    if surface {
-        // The edit's own refusal of frozen points only, before a solved edit adds its count to it.
-        form.without_frozen(&ids, &positions)?;
-    }
+    // Frozen points stay. Left in, a slide that moves every point by one map would place the whole
+    // Form, frozen points included. A selection of frozen points only is refused here, before a
+    // solved edit adds its count to the refusal.
+    let (ids, positions) = form.without_frozen(&ids, &positions)?;
+    slide_mirrored(form, &points, &ids, &positions)?;
     let before = form.revision;
     // Surface points are solved for, and that edit limits how many points it takes.
     edit_with_derived_fit(form, tolerance, |form| if surface { form.set_surface(&ids, &positions, true) } else { form.set(&ids, &positions, true) })
