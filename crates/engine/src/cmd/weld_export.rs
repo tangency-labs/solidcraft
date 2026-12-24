@@ -127,31 +127,37 @@ struct Side {
 
 /// What the intermittent weld `w` lays on its arrow side and on its other side of `world` (mm): the
 /// lengths its builder laid, so without the ones left out and what the joint's end or its From/To
-/// cuts off. None where the builder does not tell.
+/// cuts off. None where that is not known: a weld that does not build or is suppressed lays none.
 fn deposited(s: &Session, w: &WeldRecord, world: &Arc<ModelState>) -> [Option<f64>; 2] {
-    // Each side a weld of its own, so each is asked for its own lengths.
-    if let Some((arrow, other)) = w.settings.sides_apart() {
-        return [arrow, other].map(|side| {
-            let [length, _] = laid(&side, crate::weld_beads::told_on(&side, world).as_deref());
-            length
-        });
+    if w.suppressed {
+        return [None; 2];
     }
     let told = s.weld_built_on(w.id, world).or_else(|| crate::weld_beads::told_on(&w.settings, world));
-    laid(&w.settings, told.as_deref())
+    let Some(told) = told else { return [None; 2] };
+    let [arrow, other] = match w.settings.sides_apart() {
+        // Each side is a weld of its own, and the notices don't say which one a row is on: each is
+        // asked for its own.
+        Some((arrow, other)) => [arrow, other].map(|side| {
+            let [length, _] = laid(&side, &crate::weld_beads::told_on(&side, world)?);
+            length
+        }),
+        None => laid(&w.settings, &told),
+    };
+    let other_built = !told.iter().any(|notice| matches!(notice, WeldNotice::OtherSideNotBuilt { .. }));
+    [arrow, other.filter(|_| other_built || !w.settings.both_sides)]
 }
 
 /// The lengths `told`, a builder's notices of the weld `s`, says it laid on each side (mm); a weld
-/// on one side has the same on both. One that does not build lays none: it lists what its settings
-/// ask for, where they say it in full.
-fn laid(s: &WeldSettings, told: Option<&[WeldNotice]>) -> [Option<f64>; 2] {
-    let Some(told) = told else {
-        let asked = s.spans.as_ref().filter(|row| s.sections.is_empty() && s.extent.is_none() && (row.count == 1 || row.pitch_mm > row.length_mm));
-        return [asked.map(|row| f64::from(row.count) * row.length_mm); 2];
-    };
-    // A row its builder can't lay is built whole, and one along several sketch paths is told for
-    // the first only.
+/// on one side has the same on both.
+fn laid(s: &WeldSettings, told: &[WeldNotice]) -> [Option<f64>; 2] {
+    // The other types lay no row, one that can't be laid is built whole, a part standing in it
+    // shortens it, and one along several sketch paths is told for the first only.
     let paths = s.path.as_ref().map_or(1, |path| usize::from(!path.curves.is_empty()) + path.contours.len());
-    if told.contains(&WeldNotice::SpansNotShown) || paths > 1 {
+    if !["fillet", "butt", "edge", "seam"].contains(&s.weld_type.as_str())
+        || told.contains(&WeldNotice::SpansNotShown)
+        || told.contains(&WeldNotice::LengthsCut)
+        || paths > 1
+    {
         return [None; 2];
     }
     let (mut arrow, mut other) = (None, None);
@@ -166,13 +172,13 @@ fn laid(s: &WeldSettings, told: Option<&[WeldNotice]>) -> [Option<f64>; 2] {
     }
     // To a millionth of a millimetre, as the Weld panel writes lengths.
     let round = |length: f64| (length * 1e6).round() / 1e6;
-    let sum = [arrow, other].into_iter().flatten().reduce(|a, b| a + b).map(round);
     match (s.both_sides, s.weld_type.as_str()) {
-        (false, _) => [sum; 2],
-        // A fillet's two beads each have a row of their own.
+        (false, _) => [[arrow, other].into_iter().flatten().reduce(|a, b| a + b).map(round); 2],
+        // A fillet's two beads each have a row of their own; a groove's and an edge weld's share one.
         (true, "fillet") => [arrow.map(round), other.map(round)],
-        // Any other weld is laid on both sides at once, over one row.
-        (true, _) => [arrow.map(round); 2],
+        (true, "butt" | "edge") => [arrow.map(round); 2],
+        // A seam lies between its sheets, once.
+        (true, _) => [arrow.map(round), None],
     }
 }
 

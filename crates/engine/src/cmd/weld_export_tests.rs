@@ -96,7 +96,7 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
     let welds = list["welds"].as_array().unwrap();
     assert_eq!(welds.iter().map(|w| &w["number"]).collect::<Vec<_>>(), [&json!(1), &json!(3)]);
     let side =
-        json!({"weld_type": "fillet", "size": {"a": 4.0}, "spans": {"count": 5, "length_mm": 40.0, "pitch_mm": 100.0}, "deposited_length_mm": 200.0});
+        json!({"weld_type": "fillet", "size": {"a": 4.0}, "spans": {"count": 5, "length_mm": 40.0, "pitch_mm": 100.0}, "deposited_length_mm": null});
     let with = |name: &str| {
         let mut side = side.clone();
         side["side"] = json!(name);
@@ -105,7 +105,7 @@ fn the_json_list_holds_each_weld_with_its_sides_and_null_for_what_no_record_hold
     let expected = json!({
         "id": 12, "number": 3, "label": null, "weld_type": "fillet", "process": "135", "position": "PB", "wps": "WPS-014",
         "execution_class": null, "quality": "ISO 5817-C", "ndt": {"methods": {"MT": 10.0, "VT": 100.0}, "note": null},
-        "filler": "ISO 14341-A G 3Si1", "tail_text": null, "joint_length_mm": null, "deposited_length_mm": 400.0,
+        "filler": "ISO 14341-A G 3Si1", "tail_text": null, "joint_length_mm": null, "deposited_length_mm": null,
         "passes": [1, 2, 3], "layer_count": 3, "pass_total": 6, "sides": [with("arrow"), with("other")],
         "status": null, "status_reason": null,
     });
@@ -137,7 +137,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
                   ndt_pt_percent,ndt_mt_percent,ndt_ut_percent,ndt_rt_percent,ndt_note,filler,tail_text,status,status_reason,size_h2_mm,size_o_mm,side_weld_type";
     let rows = records(text);
     assert_eq!(rows[0], header.split(',').collect::<Vec<_>>());
-    assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"\"\n") && !text.contains('\r'), "{text}");
+    assert!(text.starts_with("\"id\",\"number\"") && text.ends_with("\"fillet\"\n") && !text.contains('\r'), "{text}");
     assert_eq!(rows.len(), 4);
     assert!(rows.iter().all(|row| row.len() == rows[0].len()));
     let named = |row: &[String]| -> BTreeMap<String, String> { rows[0].iter().cloned().zip(row.iter().cloned()).collect() };
@@ -156,7 +156,7 @@ fn the_csv_list_has_one_row_a_side_in_fixed_columns() {
             ["id", "number", "side_count", "weld_type", "size_a_mm", "spans_count", "spans_length_mm", "spans_pitch_mm", "deposited_length_mm"]
                 .map(|column| row[column].as_str())
                 .to_vec();
-        assert_eq!(got, ["12", "3", "2", "fillet", "4.0", "5", "40.0", "100.0", "200.0"]);
+        assert_eq!(got, ["12", "3", "2", "fillet", "4.0", "5", "40.0", "100.0", ""]);
         let got: Vec<&str> =
             ["passes", "layer_count", "pass_total", "process", "position", "wps", "quality", "filler"].map(|column| row[column].as_str()).to_vec();
         assert_eq!(got, ["1;2;3", "3", "6", "135", "PB", "WPS-014", "ISO 5817-C", "ISO 14341-A G 3Si1"]);
@@ -306,7 +306,7 @@ fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
     assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
 }
 
-/// A weld on the other side only is one side and one row, named `other`, with its own deposit.
+/// A weld on the other side only is one side and one row, named `other`.
 #[test]
 fn a_weld_on_the_other_side_alone_is_one_other_row() {
     let mut s = Session::default();
@@ -317,13 +317,13 @@ fn a_weld_on_the_other_side_alone_is_one_other_row() {
     let weld = &list["welds"][0];
     let sides = weld["sides"].as_array().unwrap();
     assert_eq!(sides.len(), 1, "{sides:?}");
-    assert_eq!((&sides[0]["side"], &sides[0]["deposited_length_mm"], &weld["deposited_length_mm"]), (&json!("other"), &json!(75.0), &json!(75.0)));
+    assert_eq!((&sides[0]["side"], &sides[0]["deposited_length_mm"], &weld["deposited_length_mm"]), (&json!("other"), &Value::Null, &Value::Null));
     let reply = run(&mut s, json!({"format": "csv"}));
     assert_eq!(reply["rows"], json!(1));
     let rows = records(reply["text"].as_str().unwrap());
     assert_eq!(rows.len(), 2, "the header and exactly one row");
     let row: BTreeMap<&str, &str> = rows[0].iter().map(String::as_str).zip(rows[1].iter().map(String::as_str)).collect();
-    assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", "75.0"));
+    assert_eq!((row["id"], row["side"], row["side_count"], row["deposited_length_mm"]), ("7", "other", "1", ""));
 }
 
 /// The JSON's sides and the CSV's rows of the list of `s`, each side's type, sizes and length.
@@ -358,6 +358,26 @@ fn each_side_is_listed_with_its_own_type_and_sizes() {
     assert_eq!(sides_listed(&mut s), [("fillet".to_string(), json!({"a": 5.0}), None), ("butt".to_string(), json!({"h": 1.0}), None)]);
 }
 
+/// A web standing along the middle of a 300 mm long base, with the weld `weld` (over a flat fillet
+/// of throat 5) in the corner between them.
+fn tee(weld: Value) -> Session {
+    let mut s = Session::default();
+    run_command(&mut s, "solid.box", json!({"length": 300, "width": 200, "height": 10, "corner": [0, -100, 0], "body_name": "Base"}));
+    let web = json!({"length": 300, "width": 10, "height": 60, "corner": [0, -5, 10], "operation": "new", "body_name": "Web"});
+    run_command(&mut s, "solid.box", web);
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([150., 50., 40.], [0., -1., 0.]).unwrap().into_iter().find(|h| (h.point[1] - 5.).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([150., 50., 80.], [0., 0., -1.]).unwrap().into_iter().find(|h| (h.point[2] - 10.).abs() < 1e-6).unwrap();
+    let mut params = json!({"weld_type": "fillet", "face": "flat", "size": {"a": 5}, "picks": {"line": [
+        {"face": side.point, "body": "Web", "index": side.face},
+        {"face": top.point, "body": "Base", "index": top.face}
+    ]}});
+    params.as_object_mut().unwrap().extend(weld.as_object().unwrap().clone());
+    run_command(&mut s, "weld.create", params);
+    s
+}
+
 /// #39390: the deposited length is what is laid on the joint, 300 mm long here: a length left out
 /// or cut off at the joint's end or by From/To counts for nothing, one set on its own for its own.
 #[test]
@@ -377,40 +397,30 @@ fn the_deposited_length_is_the_one_laid_on_the_joint() {
             json!({"spans": row(3), "both_sides": true, "sections": [{"number": 2, "skip": true, "other_side": true}]}),
             vec![(5.0, 120.0), (5.0, 80.0)],
         ),
+        ("other side alone", json!({"spans": row(3), "side": "other"}), vec![(5.0, 120.0)]),
         ("uneven", json!({"spans": row(6), "both_sides": true, "other_side": uneven}), vec![(5.0, 200.0), (3.0, 200.0)]),
     ] {
-        let mut s = Session::default();
-        run_command(&mut s, "solid.box", json!({"length": 300, "width": 200, "height": 10, "corner": [0, -100, 0], "body_name": "Base"}));
-        run_command(
-            &mut s,
-            "solid.box",
-            json!({"length": 300, "width": 10, "height": 60, "corner": [0, -5, 10], "operation": "new", "body_name": "Web"}),
-        );
-        let state = s.model.state();
-        let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
-        let side = web.face_hits_by_ray([150., 50., 40.], [0., -1., 0.]).unwrap().into_iter().find(|h| (h.point[1] - 5.).abs() < 1e-6).unwrap();
-        let top = base.face_hits_by_ray([150., 50., 80.], [0., 0., -1.]).unwrap().into_iter().find(|h| (h.point[2] - 10.).abs() < 1e-6).unwrap();
-        let mut params = json!({"weld_type": "fillet", "face": "flat", "size": {"a": 5}, "picks": {"line": [
-            {"face": side.point, "body": "Web", "index": side.face},
-            {"face": top.point, "body": "Base", "index": top.face}
-        ]}});
-        params.as_object_mut().unwrap().extend(weld.as_object().unwrap().clone());
-        run_command(&mut s, "weld.create", params);
+        let mut s = tee(weld);
         let want: Vec<_> = want.into_iter().map(|(a, length)| ("fillet".to_string(), json!({"a": a}), Some(length))).collect();
         assert_eq!(sides_listed(&mut s), want, "{what}");
     }
 }
 
-/// #39390: a weld that does not build has no laid length: count x length is listed where nothing
-/// else changes the row, and nothing where that would be wrong.
+/// #39390: a length that isn't known is empty: a weld on no part, one suppressed, and one a gusset
+/// stands in.
 #[test]
-fn a_weld_that_does_not_build_lists_no_length_its_edits_change() {
-    let skipped = solidcraft_doc::weld::WeldSection { number: 2, skip: true, ..Default::default() };
-    for (sections, extent, want) in [(vec![], None, Some(200.0)), (vec![skipped], None, None), (vec![], Some([0., 100.]), None)] {
-        let mut s = Session::default();
-        let spans = Some(WeldSpans { count: 5, length_mm: 40., pitch_mm: 60. });
-        weld(&mut s, 1, 1, WeldSettings { spans, sections, extent, ..WeldSettings::default() });
-        assert_eq!(sides_listed(&mut s), [("fillet".to_string(), json!({"a": 3.0}), want)]);
+fn a_length_that_is_not_known_is_left_empty() {
+    let spans = Some(WeldSpans { count: 5, length_mm: 40., pitch_mm: 60. });
+    let mut lost = Session::default();
+    weld(&mut lost, 1, 1, WeldSettings { spans, ..WeldSettings::default() });
+    let mut suppressed = tee(json!({"spans": {"count": 5, "length_mm": 40, "pitch_mm": 60}}));
+    assert_eq!(sides_listed(&mut suppressed)[0].2, Some(200.0));
+    suppressed.doc_mut().welds[0].suppressed = true;
+    let mut crossed = tee(json!({"spans": {"count": 5, "length_mm": 40, "pitch_mm": 60}}));
+    let gusset = json!({"length": 10, "width": 40, "height": 40, "corner": [15, 5, 10], "operation": "new", "body_name": "Gusset"});
+    run_command(&mut crossed, "solid.box", gusset);
+    for (what, s) in [("lost", &mut lost), ("suppressed", &mut suppressed), ("crossed", &mut crossed)] {
+        assert_eq!(sides_listed(s).iter().map(|side| side.2).collect::<Vec<_>>(), [None], "{what}");
     }
 }
 

@@ -217,9 +217,10 @@ carry the same `id`, and `side_count` says how many rows the weld has.
   elements added up as they are built, without the ones left out, with the lengths set on their
   own, and without what the joint's end or From/To cuts off; it is not the travel summed over
   passes. In the CSV it is that row's side. In the JSON the weld's value is the sum of its
-  sides when every side's length is known. A weld that does not build lists count × element length
-  when its row has no edited lengths and no From/To. It is `null` / empty where the length is not
-  known, and for a continuous weld, which may cover only part of its joint.
+  sides when every side's length is known. It is `null` / empty where the length is not known: for
+  a weld that does not build, is suppressed or was converted to bodies, for one another part runs
+  through, and for a continuous weld, which may cover only part of its joint. `spans` still says
+  what such a weld asks for.
 - `passes` is the saved passes per layer (JSON list, CSV `1;2;3`), with `layer_count` and
   `pass_total`; all three are `null` / empty for a weld with no pass layout.
 - `status` and `status_reason` are `null` / empty unless `"with_status": true` or `statuses` is
