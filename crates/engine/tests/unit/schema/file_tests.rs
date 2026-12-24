@@ -45,7 +45,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ExportSdfParams>(),
-        &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+        &[
+            "bodies",
+            "chord",
+            "expand_linked",
+            "gravity",
+            "kinematics",
+            "mesh_uris",
+            "model_uris",
+            "name",
+            "path",
+            "pose",
+            "quality",
+            "simple_collisions",
+            "static",
+        ],
     );
     assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
@@ -66,6 +80,7 @@ fn schemas_and_the_key_check_agree() {
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
+            "mesh_uris",
             "mimic",
             "model_threads",
             "model_uris",
@@ -80,6 +95,7 @@ fn schemas_and_the_key_check_agree() {
             "purpose",
             "quality",
             "render_setup",
+            "simple_collisions",
             "solids",
             "stamp",
             "static",
@@ -119,6 +135,7 @@ fn schemas_and_the_key_check_agree() {
             "solder_mask",
             "split_folder",
             "split_to_files",
+            "stackup",
             "structure",
             "svg_placement",
             "tab",
@@ -359,6 +376,17 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
     for (key, value) in [("static", json!("yes")), ("model_uris", json!(1)), ("name", json!("a/b")), ("bodies", json!(["Nope"]))] {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key) || e.contains("Nope") || e.contains("a/b"), "{key}: {e}");
+    }
+    // Mesh paths that are none of the four, a tick that is not true or false, and simple
+    // collision shapes for a model of one link, which has no links to fit them to (#35273).
+    for (key, value) in [("mesh_uris", json!("ftp")), ("simple_collisions", json!("yes")), ("simple_collisions", json!(true))] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
+        assert!(e.contains(key), "{key}: {e}");
+    }
+    // The older `model_uris` is `mesh_uris: model` when true and `relative` when false.
+    for (model_uris, mesh_uris) in [(true, "file"), (false, "file"), (false, "model"), (true, "relative")] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": model_uris, "mesh_uris": mesh_uris})).unwrap_err().to_string();
+        assert!(e.contains("disagree"), "{model_uris} {mesh_uris}: {e}");
     }
     assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);

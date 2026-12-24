@@ -1416,8 +1416,8 @@ impl FilletRemoval {
             )?;
             let start_dir: Vec3 = new_vtx_pt - b.vertex(vtx)?.point;
 
-            let end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
-            let tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
+            let mut end_surf = out_of_bounds_copy(b, self.end_face(which_end)?)?;
+            let mut tan_surf = out_of_bounds_copy(b, self.tan_face(which_side)?)?;
             let mut uv_domain_end = end_surf.natural_uv_domain_with_nurb(k)?;
             let mut uv_domain_tan = tan_surf.natural_uv_domain_with_nurb(k)?;
 
@@ -1425,20 +1425,47 @@ impl FilletRemoval {
             uv_domain_end.expand_relative(2.0);
             uv_domain_tan.expand_relative(2.0);
 
-            let int = end_surf
-                .point_based_surface_intersect(
-                    k,
-                    &uv_domain_end,
-                    &tan_surf,
-                    &uv_domain_tan,
-                    &surface0_points,
-                    &surface1_points,
-                    [false, false],
-                    [Some(start_dir), None],
-                    Some(tol),
-                    None,
-                )
-                .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+            // Not upstream: traced within the surfaces' own domains first; a trace that stops
+            // short of the new corner is made again with planes continued, as for the new
+            // edge (a plane imported or extruded at its face's size ends at the old corner).
+            // An edge that does not reach its vertex is no edge: refused.
+            let reach = 10.0 * tol;
+            let mut found = None;
+            for continued in [false, true] {
+                if continued {
+                    continue_plane(&mut end_surf, &uv_domain_end);
+                    continue_plane(&mut tan_surf, &uv_domain_tan);
+                }
+                let int = end_surf
+                    .point_based_surface_intersect(
+                        k,
+                        &uv_domain_end,
+                        &tan_surf,
+                        &uv_domain_tan,
+                        &surface0_points,
+                        &surface1_points,
+                        [false, false],
+                        [Some(start_dir), None],
+                        Some(tol),
+                        None,
+                    )
+                    .map_err(|e| stopped_after(RemovalStop::SideExtensionNotFound, e))?;
+                let Some(curve) = int.curve_3d.as_ref() else {
+                    continue;
+                };
+                let span = curve.natural_interval();
+                let mut reaches = false;
+                for t in [span.min(), span.max()] {
+                    reaches |= curve.evaluate_point(k, t)?.closer_than(reach, new_vtx_pt);
+                }
+                if reaches {
+                    found = Some(int);
+                    break;
+                }
+            }
+            let Some(int) = found else {
+                return Err(stopped(RemovalStop::SideExtensionNotFound));
+            };
             let Some(int_crv_3d) = int.curve_3d else {
                 return Err(stopped(RemovalStop::SideExtensionNotFound));
             };

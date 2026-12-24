@@ -517,12 +517,15 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 load_warnings: _,
                 faces_renumbered: _,
                 pieces_named_before: _,
+                joins_saved_as_one: _,
                 weld_touches: _,
                 body_name_log: _,
                 container_generator: _,
                 kernel: _,
                 deleted_feature_names: _,
                 user_parameter_groups: _,
+                // Design notes record changes; they draw nothing.
+                design_notes: _,
                 weld_symbol_look: _,
                 next_id,
                 $($field),*
@@ -589,6 +592,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         weld_execution_class,
         bend_notes,
         visibility,
+        hidden_sketch_copies,
         weld_sequence,
         plugin_data,
         plugin_data_omissions,
