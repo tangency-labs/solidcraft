@@ -2743,8 +2743,9 @@ fn numbered_sheet<'a>(st: &'a ModelState, body: Option<&str>, name: &str) -> Opt
 }
 
 /// The two walls of the sheet that the pick `name` at `p` is on, in a design that does not say
-/// ([`midsurface_sheet_by_walls`]), and whether another sheet could be the one picked. `None` where
-/// neither the walls nor the point on the numbered sheet tells.
+/// ([`midsurface_sheet_by_walls`]), and whether another sheet could be the one picked. Where the
+/// walls do not tell, it is the sheet the point is on: the one with the number, or, as builds number
+/// the sheets differently, the only other. `None` where that does not tell.
 pub(crate) fn midsurface_walls_in_use(
     st: &ModelState,
     body: Option<&str>,
@@ -2756,9 +2757,15 @@ pub(crate) fn midsurface_walls_in_use(
     let (b, face, unsure) = match midsurface_sheet_by_walls(st, body, name, p, (saved, walls), now) {
         Some((hit, doubtful)) => (st.bodies.get(hit.body)?, hit.face, doubtful),
         None => {
-            let (b, face) = numbered_sheet(st, body, name)?;
-            b.body.point_lies_on_face(face, p, saved_point_tolerance(b)).ok().flatten()?;
-            (b, face, false)
+            let (_, b, sheets) = sheets_beside(st, body, name)?;
+            let tol = saved_point_tolerance(b);
+            let held: Vec<usize> = sheets.into_iter().filter(|&f| b.body.point_lies_on_face(f, p, tol).ok().flatten().is_some()).collect();
+            let numbered = numbered_sheet(st, body, name).map(|(_, face)| face).filter(|face| held.contains(face));
+            match (numbered, held.as_slice()) {
+                (Some(face), _) => (b, face, false),
+                (None, [face]) => (b, *face, true),
+                _ => return None,
+            }
         }
     };
     Some((walls_beside(b, face, (walls, now))?, unsure))
