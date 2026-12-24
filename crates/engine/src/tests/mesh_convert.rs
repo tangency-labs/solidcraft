@@ -2224,3 +2224,62 @@ fn reconstruct_takes_unevenly_turning_frusta_as_cones() {
     let got = volume(&mut s);
     assert!((got - exact).abs() < 0.05, "{got} against {exact}");
 }
+
+/// A ball cut by two planes, 24 steps round, rings at latitudes 45°, 60° and 65.4°: its rows turn 15° and 5.4°, uneven
+/// only because the upper plane cuts the last one short, so it stays a sphere.
+///
+/// Between heights `R s1` and `R s2` (`s` the sine of the latitude) a ball holds `π R³ ((s2 - s1) - (s2³ - s1³) / 3)`:
+/// with `R` 14.71, `s1` 0.707107 and `s2` 0.909236, 694.20 mm³.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_a_ball_with_a_short_last_row() {
+    let n = 24u32;
+    let radius = 14.71;
+    let latitudes: [f64; 3] = [45.0, 60.0, 65.4];
+    let mut positions = Vec::new();
+    for latitude in latitudes {
+        let (up, out) = latitude.to_radians().det_sin_cos();
+        for i in 0..n {
+            let (sin, cos) = (std::f64::consts::TAU * f64::from(i) / f64::from(n)).det_sin_cos();
+            positions.extend([radius * out * cos, radius * out * sin, radius * up]);
+        }
+    }
+    let [s1, s2] = [latitudes[0], latitudes[2]].map(|latitude| latitude.to_radians().det_sin_cos().0);
+    positions.extend([0.0, 0.0, radius * s1, 0.0, 0.0, radius * s2]);
+    let (bottom, top) = (3 * n, 3 * n + 1);
+    let mut triangles = Vec::new();
+    for i in 0..n {
+        let k = (i + 1) % n;
+        for band in [0, n] {
+            let (a, b) = (band, band + n);
+            triangles.extend([a + i, a + k, b + k, a + i, b + k, b + i]);
+        }
+        triangles.extend([bottom, k, i, top, 2 * n + i, 2 * n + k]);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "cut-ball.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh());
+        assert!(solid.validity().is_empty());
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        let faces = &measurement.merged.face_types;
+        assert_eq!((faces.get("plane"), faces.get("sphere"), faces.values().sum::<usize>()), (Some(&2), Some(&1), 3), "{faces:?}");
+    }
+    let exact = PI * radius * radius * radius * ((s2 - s1) - (s2 * s2 * s2 - s1 * s1 * s1) / 3.0);
+    assert!((exact - 694.20).abs() < 0.01, "{exact}");
+    let got = volume(&mut s);
+    assert!((got - exact).abs() < 0.05, "{got} against {exact}");
+}

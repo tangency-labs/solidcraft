@@ -34,10 +34,7 @@ pub fn two_circles(
 ) -> Option<[(f64, f64); 2]> {
     let mut found: Vec<(f64, f64)> = Vec::new();
     for p in points {
-        let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
-        let h = dot(v, axis);
-        let out = [v[0] - axis[0] * h, v[1] - axis[1] * h, v[2] - axis[2] * h];
-        let r = dot(out, out).sqrt();
+        let (h, r) = meridian(p, origin, axis);
         if !found
             .iter()
             .any(|&(a, b)| (a - h).abs() <= tol && (b - r).abs() <= tol)
@@ -49,6 +46,38 @@ pub fn two_circles(
         }
     }
     found.try_into().ok()
+}
+
+/// Half the widest angle that a side of `facets` turns round the line through `origin` along the
+/// unit `axis`, of the sides on a circle round it (both ends at one height and radius within `tol`):
+/// half the coarsest step round the axis. `None` when no side is on such a circle.
+#[must_use]
+pub fn half_step(
+    facets: impl IntoIterator<Item = [[f64; 3]; 3]>,
+    origin: [f64; 3],
+    axis: [f64; 3],
+    tol: f64,
+) -> Option<f64> {
+    facets
+        .into_iter()
+        .flat_map(|[a, b, c]| [(a, b), (b, c), (c, a)])
+        .filter_map(|(p, q)| {
+            let ((h0, r0), (h1, r1)) = (meridian(p, origin, axis), meridian(q, origin, axis));
+            if (h1 - h0).abs() > tol || (r1 - r0).abs() > tol || r0.min(r1) <= tol {
+                return None;
+            }
+            let chord = [q[0] - p[0], q[1] - p[1], q[2] - p[2]];
+            Some(det::asin((dot(chord, chord).sqrt() / (r0 + r1)).min(1.0)))
+        })
+        .reduce(f64::max)
+}
+
+/// The height of `p` along the unit `axis` from `origin`, and its distance from that line.
+fn meridian(p: [f64; 3], origin: [f64; 3], axis: [f64; 3]) -> (f64, f64) {
+    let v = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+    let h = dot(v, axis);
+    let out = [v[0] - axis[0] * h, v[1] - axis[1] * h, v[2] - axis[2] * h];
+    (h, dot(out, out).sqrt())
 }
 
 /// Half the angle an arc of `radius` turns between two circles round one axis, each a height and a
@@ -93,5 +122,17 @@ mod tests {
         let sixth = std::f64::consts::FRAC_PI_6;
         assert!((half_turn(circles, 5.0) - sixth).abs() < 1e-12);
         assert!((half_turn(circles, 1.0) - 3.0 * sixth).abs() < 1e-12);
+    }
+
+    /// Round z, the side from (5, 0, 0) to (0, 5, 0) turns a quarter, so half of it is π/4; the other
+    /// two sides climb to (3, 0, 2) and are on no circle round z.
+    #[test]
+    fn the_step_round_the_axis_is_of_the_sides_on_a_circle() {
+        let (origin, axis) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        let facet = [[5.0, 0.0, 0.0], [0.0, 5.0, 0.0], [3.0, 0.0, 2.0]];
+        let step = half_step([facet], origin, axis, 1e-9).unwrap();
+        assert!((step - std::f64::consts::FRAC_PI_4).abs() < 1e-12);
+        let slant = [[5.0, 0.0, 0.0], [0.0, 4.0, 1.0], [3.0, 0.0, 2.0]];
+        assert!(half_step([slant], origin, axis, 1e-9).is_none());
     }
 }
