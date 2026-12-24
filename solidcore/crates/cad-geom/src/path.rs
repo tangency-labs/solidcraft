@@ -644,8 +644,8 @@ pub fn chord_bulges(points: &[Vec3], within: f64) -> Vec<f64> {
             let most = [
                 before,
                 after,
-                before.and(turn(k.checked_sub(2))),
-                after.and(turn(k.checked_add(1))),
+                before.and_then(|_| turn(k.checked_sub(2))),
+                after.and_then(|_| turn(k.checked_add(1))),
             ];
             let most = most.into_iter().flatten().fold(0.0, f64::max);
             (3.0 * most).min(within)
