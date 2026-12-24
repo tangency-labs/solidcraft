@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
@@ -167,20 +167,45 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// What [`ContactReadings`] can have noted. Each note is kept as one bit, by its place in this list,
-/// so no two can share one: a new note is a new line here, in any place, and where two changes each
-/// add a line, both stay. Notes last as long as one operation and are saved nowhere.
+/// What [`ContactReadings`] can have noted, each by a bit of its own. Two notes with one number do
+/// not compile, nor does a number that is not a single bit ([`Note::ALL`]). Notes last as long as
+/// one operation and are saved nowhere.
+///
+/// Changes under way have taken `1 << 4` to `1 << 12`: a new note takes `1 << 13` or above.
 #[derive(Clone, Copy, Debug)]
+#[repr(u32)]
 enum Note {
     /// A contact was measured as a region where the surfaces coincide.
-    Coincident,
+    Coincident = 1 << 0,
     /// A contact was measured as a line along which the surfaces touch.
-    Touching,
+    Touching = 1 << 1,
     /// A contact was given its exact helix ([`ContactReading::Exact`]).
-    Exact,
+    Exact = 1 << 2,
     /// An end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
-    PairTurned,
+    PairTurned = 1 << 3,
 }
+
+impl Note {
+    /// Every note, for the check below: a new one is listed here too.
+    const ALL: [Self; 4] = [
+        Self::Coincident,
+        Self::Touching,
+        Self::Exact,
+        Self::PairTurned,
+    ];
+}
+
+const _: () = {
+    let mut rest: &[Note] = &Note::ALL;
+    let mut taken = 0;
+    while let [note, others @ ..] = rest {
+        let bit = *note as u32;
+        assert!(bit.is_power_of_two(), "a note is a single bit");
+        assert!(taken & bit == 0, "two notes share a bit");
+        taken |= bit;
+        rest = others;
+    }
+};
 
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
@@ -190,7 +215,7 @@ enum Note {
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
-    given: Arc<AtomicU64>,
+    given: Arc<AtomicU32>,
     crossings: AddedCrossings,
 }
 
@@ -318,12 +343,12 @@ impl ContactReadings {
 
     /// Keeps `note`.
     fn keep(&self, note: Note) {
-        self.given.fetch_or(1 << note as u32, Ordering::Relaxed);
+        self.given.fetch_or(note as u32, Ordering::Relaxed);
     }
 
     /// Whether `note` was kept.
     fn has(&self, note: Note) -> bool {
-        self.given.load(Ordering::Relaxed) & (1 << note as u32) != 0
+        self.given.load(Ordering::Relaxed) & note as u32 != 0
     }
 
     /// How contacts are read.
@@ -2890,7 +2915,7 @@ pub struct Kernel {
     /// `Relaxed`: a kernel runs on one thread at a time (it is `Send`, not shared), so the
     /// count orders nothing between threads; a copy of the kernel (`cache_kernel`) takes its
     /// own count, never this one.
-    pub blend_operation_scopes: Arc<core::sync::atomic::AtomicU32>,
+    pub blend_operation_scopes: Arc<AtomicU32>,
     /// Not upstream (the SolidCraft fork's `SmWorkCounters`): counts of the work done by
     /// the steps of a boolean or a blend whose cost once grew with the square of the body's
     /// size, for tests and profiling. They change no result.
@@ -3106,7 +3131,7 @@ impl Kernel {
             // returns, so the certificates the parent finished serve the copy's workers too)
             certificates: Arc::clone(&k.certificates),
             // (inside the caller's operation: a scope opened on the copy keeps its memo)
-            blend_operation_scopes: Arc::new(core::sync::atomic::AtomicU32::new(
+            blend_operation_scopes: Arc::new(AtomicU32::new(
                 k.blend_operation_scopes.load(Ordering::Relaxed),
             )),
             // (building cache trees does none of the counted work)
