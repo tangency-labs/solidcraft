@@ -39423,6 +39423,178 @@ fn a_circle_to_hexagon_loft_s_foot_is_rounded() {
     assert!((volume - 48_672.627_963).abs() < 1e-3, "{volume}");
 }
 
+/// #35160: a block whose top is two cylinders of radius 18 crossed at right angles (along x and
+/// along z, y up), its four upright edges rounded at 5. The two diagonal creases where the
+/// cylinders meet cross at (0, 18, 0), where both cylinders' tops are tangent, so each crease
+/// fades to nothing there. Gives the body and its four crease pieces, those of the diagonal
+/// x = z first, then those of x = -z.
+fn crossed_cylinders() -> (Body, [usize; 4]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    let side = 28.0 / 3.0;
+    let block = make_box([-side, 15.0, -side], [2.0 * side, 11.5, 2.0 * side]).unwrap();
+    let along_z = make_cylinder([0.0, 0.0, -20.0], 18.0, 40.0).unwrap();
+    let along_x = make_cylinder([0.0, 0.0, -20.0], 18.0, 40.0).unwrap();
+    along_x
+        .transform(&[
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+    let body = boolean(block, along_z, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let body = boolean(body, along_x, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let uprights = [
+        [side, 24.0, side],
+        [-side, 24.0, side],
+        [side, 24.0, -side],
+        [-side, 24.0, -side],
+    ]
+    .map(|p| edge_at(&body, p));
+    blend(&body, Blend::Round, &uprights, &[5.0], &[], Corners::Filled).unwrap();
+    // a crease point 4 from the crossing along each diagonal: x = +-z, y^2 + 4^2 = 18^2
+    let y = det::sqrt(18.0 * 18.0 - 16.0);
+    let creases = [
+        [4.0, y, 4.0],
+        [-4.0, y, -4.0],
+        [4.0, y, -4.0],
+        [-4.0, y, 4.0],
+    ]
+    .map(|p| edge_at(&body, p));
+    (body, creases)
+}
+
+/// The creases of [`crossed_cylinders`] rounded the other way: one diagonal at `first`, then the
+/// other as a second blend at `second`. Each blend must build a valid single solid that keeps
+/// the crossing as a vertex. Gives the volume.
+fn crossed_cylinders_rounded_in_turn(first: f64, second: f64) -> f64 {
+    let (body, creases) = crossed_cylinders();
+    blend(
+        &body,
+        Blend::Round,
+        &creases[..2],
+        &[first],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap_or_else(|error| panic!("first diagonal at {first}: {error:?}"));
+    let rest = [
+        edge_at(&body, [4.0, det::sqrt(18.0 * 18.0 - 16.0), -4.0]),
+        edge_at(&body, [-4.0, det::sqrt(18.0 * 18.0 - 16.0), 4.0]),
+    ];
+    let made = blend(&body, Blend::Round, &rest, &[second], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("second diagonal at {second} after {first}: {error:?}"));
+    assert_eq!(made.dropped, vec![false; 2], "{first} then {second}");
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{first} then {second}: {check:?}");
+    assert_eq!(body.solid_count().unwrap(), 1, "{first} then {second}");
+    assert!(
+        vertex_lies_at(&body, [0.0, 18.0, 0.0]),
+        "{first} then {second}"
+    );
+    volume(&body)
+}
+
+/// #35160: the creases of [`crossed_cylinders`], all four pieces rounded in one blend: each round
+/// keeps its radius and shrinks to the crossing, which stays a vertex of the body (a pinch of
+/// four blends). This was refused as "no corner where its rounds meet could be built at this
+/// size" at 0.1, and failed at 5. At 5 the round is measured against the other route to the same
+/// solid, one diagonal and then the other ([`crossed_cylinders_rounded_in_turn`]): both build
+/// the same four rounds, so their volumes agree to 0.1% of the material the rounds take away.
+#[test]
+fn four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders() {
+    all_fixes();
+    let mut taken = Vec::new();
+    for radius in [0.1, 5.0] {
+        let (body, creases) = crossed_cylinders();
+        assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]));
+        let before = volume(&body);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &creases,
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|error| panic!("{radius}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; 4], "{radius}");
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{radius}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{radius}");
+        assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]), "{radius}");
+        // the creases are ridges: rounding them takes material away
+        let after = volume(&body);
+        assert!(after < before, "{radius}");
+        taken.push((before, after));
+    }
+    // a larger round takes more material away
+    assert!(taken[1].1 < taken[0].1, "{taken:?}");
+    let (before, at_once) = taken[1];
+    let in_turn = crossed_cylinders_rounded_in_turn(5.0, 5.0);
+    assert!(
+        (in_turn - at_once).abs() < 1e-3 * (before - at_once),
+        "one blend {at_once}, one diagonal then the other {in_turn}, before {before}"
+    );
+}
+
+/// #35160, the issue's second case: one diagonal of [`crossed_cylinders`] rounded at 5, then the
+/// other as a second blend at 3 and at 5. The second round's edge runs on a curve that goes past
+/// the edge's end to the crossing; its knot there is no through point of the trace. This failed
+/// at 3 and above with "Fillet Surface Computation Failure". A smaller second round leaves more
+/// material than a second round at 5.
+#[test]
+fn a_second_diagonals_round_after_the_first_shrinks_to_the_crossing_of_two_crossed_cylinders() {
+    all_fixes();
+    let (body, _) = crossed_cylinders();
+    let bare = volume(&body);
+    let at_3 = crossed_cylinders_rounded_in_turn(5.0, 3.0);
+    let at_5 = crossed_cylinders_rounded_in_turn(5.0, 5.0);
+    assert!(at_5 < at_3 && at_3 < bare, "{bare} {at_3} {at_5}");
+}
+
+/// #35160: the crossing of `four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders`
+/// asked to be set back 2: the setback corner is built there, as before the pinch, not the
+/// pinch's vertex the setback corner's edge loop cannot use. The blend builds a valid solid or
+/// refuses, never with the corner topology's internal defect.
+#[test]
+fn a_setback_at_the_crossing_of_two_crossed_cylinders_is_built_or_refused_plainly() {
+    all_fixes();
+    let (body, creases) = crossed_cylinders();
+    let back = [SetBack {
+        vertex: vertex_at(&body, [0.0, 18.0, 0.0]),
+        distance: 2.0,
+    }];
+    match blend(
+        &body,
+        Blend::Round,
+        &creases,
+        &[0.1],
+        &back,
+        Corners::Filled,
+    ) {
+        Ok(_) => {
+            let check = body.check(CheckLevel::All).unwrap();
+            assert!(check.is_valid(), "{check:?}");
+            assert_eq!(body.solid_count().unwrap(), 1);
+        }
+        Err(error) => {
+            let said = format!("{error:?} {error}");
+            assert!(
+                !said.contains("Defect") && !said.contains("not on a face"),
+                "{said}"
+            );
+        }
+    }
+}
+
 /// A planar link between two tangent bends. The R20 wall and R5 ramp
 /// change support at y = -9.603 and -9.024 respectively. The ball centre
 /// reaches them at -9.172 and -9.377 for R1.5, in the opposite order.

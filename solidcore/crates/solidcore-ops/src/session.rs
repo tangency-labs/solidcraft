@@ -8,8 +8,8 @@
 //!   body another call holds on that body's own lock. A call that holds two bodies at once
 //!   locks them in one order ([`Body::lock_pair`]), so calls on the same bodies in other orders
 //!   never wait on each other for good. Every call starts from the state a fresh kernel has
-//!   ([`start_clean`]: no blend station remembered; the kernel holds no position in a random
-//!   sequence, each sampling call draws from the start of the seed's),
+//!   ([`start_clean`]: no blend station remembered and no boolean under way; the kernel holds no
+//!   position in a random sequence, each sampling call draws from the start of the seed's),
 //!   so its result does not depend on the calls before it or on the kernel it is handed. At most
 //!   [`most_idle`] kernels wait between calls, however many once ran side by side. A kernel
 //!   holds no global state and a body's identities are valid only in the kernel that issued
@@ -626,13 +626,15 @@ fn take() -> Kernel {
 }
 
 /// A call starts from the state a fresh kernel has, whatever kernel it was handed and whatever
-/// ran on it before: it holds no position in a random sequence, and the stations the blend
-/// definitions solved last are forgotten. A call's result is then the same after any history
-/// and on any kernel of the pool, so calls side by side on several threads give what they give
-/// one after another. (The kernel's other caches never change a result, only its speed, and
-/// stay.)
+/// ran on it before: it holds no position in a random sequence, the stations the blend
+/// definitions solved last are forgotten, and no boolean is under way (one that failed part way
+/// leaves the context saying so, and solves on a surface go by it). A call's result is then the
+/// same after any history and on any kernel of the pool, so calls side by side on several threads
+/// give what they give one after another. (The kernel's other caches never change a result, only
+/// its speed, and stay.)
 fn start_clean(k: &mut Kernel) {
     *k.blend_station_memo.borrow_mut() = StationMemo::default();
+    k.context.set_doing_boolean(false);
 }
 
 /// A call's kernel, fit to use again, back among the idle ones (dropped when [`most_idle`] wait

@@ -42,6 +42,7 @@ use solidcore::topology::brep::p3::{
 use solidcore::topology::brep::p4::shrink_folded_faces;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
+use solidcore::topology::edge;
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, EntityRef, SolidError};
@@ -839,7 +840,8 @@ impl Witnesses {
     }
 }
 
-/// Not upstream (#35905): the vertices of a union's solid operands, which its result must hold.
+/// Not upstream (#35905): the vertices of a union's solid operands, and the middles of their
+/// closed edges (#37969), which its result must hold.
 /// A vertex lies on its operand's boundary, so it lies in the union's material or on its
 /// boundary, never in its void: where the result locates one in a void region past the
 /// vertex's tolerance (the same test, and the same tolerances, as [`Witnesses`]), the result
@@ -863,7 +865,7 @@ impl Witnesses {
 /// its volume right to that skin. There the whole boundary is asked ([`Held::holds_all`]).
 #[derive(Default)]
 struct Held {
-    /// Each vertex: point, 3D zone tolerance, and the operand it is a vertex of.
+    /// Each point ([`held_points`]), its 3D zone tolerance, and the operand it is of.
     points: Vec<([f64; 3], f64, usize)>,
     /// Copies of the operands, which the boolean consumes.
     operands: Vec<Brep>,
@@ -875,7 +877,7 @@ impl Held {
         if expect.solid() {
             for (i, b) in operands.iter().enumerate() {
                 held.points
-                    .extend(vertices(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
+                    .extend(held_points(k, b)?.into_iter().map(|(p, tol)| (p, tol, i)));
                 held.operands.push(brep_copy(k, b)?);
             }
         }
@@ -974,6 +976,31 @@ impl Held {
             _ => Done::Body(result, outward),
         })
     }
+}
+
+/// The points of `b`'s boundary that [`Held`] looks for, each with its zone tolerance: its
+/// vertices, and the middle of each closed edge. A cylinder has only its seam's two
+/// vertices, and where those lie on the other operand nothing else would tell that the cylinder
+/// was lost (#37969).
+fn held_points(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
+    let mut points = vertices(k, b)?;
+    let body_tol = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
+    for &e in b.edge_list() {
+        let rec = b.edge(e)?;
+        let p = match edge::closed_edge_middle(k, b, e) {
+            Ok(Some(p)) => p,
+            Err(stop) if stop.is_cancelled() => return Err(stop),
+            // an edge without a middle to read gives no point
+            Ok(None) | Err(_) => continue,
+        };
+        let tol = if rec.tolerance.is_finite() && rec.tolerance > 0.0 {
+            zone_tol3d(k, rec.tolerance)
+        } else {
+            body_tol
+        };
+        points.push(([p.x, p.y, p.z], tol.max(body_tol)));
+    }
+    Ok(points)
 }
 
 fn vertices(k: &Kernel, b: &Brep) -> KernelResult<Vec<([f64; 3], f64)>> {
