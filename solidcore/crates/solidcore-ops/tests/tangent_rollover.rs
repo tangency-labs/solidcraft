@@ -7111,7 +7111,9 @@ fn assert_window_blend_cut_off(
     let shells = common::kernel_copy(&b).1.shells().len();
     let e = edge_at(&b, [0.0, 0.0, CEILING]);
     // without the caller's last try for square walls, refused as before
-    // (`BlendOptions::square_wall_runs`), the part untouched
+    // (`BlendOptions::square_wall_runs`), the part untouched, and the refusal counted, which
+    // tells the caller the last try has something to answer
+    let counted = solidcore_ops::square_wall_refusals();
     let refused = blend(&b, kind, &[e], &[size], &[], Corners::Filled);
     assert!(
         matches!(
@@ -7122,6 +7124,10 @@ fn assert_window_blend_cut_off(
             })
         ),
         "{what}: {refused:?}"
+    );
+    assert!(
+        solidcore_ops::square_wall_refusals() > counted,
+        "{what}: the refusal is not counted"
     );
     assert!(
         (b.volume(1e-10).unwrap() - before).abs() < 1e-9,

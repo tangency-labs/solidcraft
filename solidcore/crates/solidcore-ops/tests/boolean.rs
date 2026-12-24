@@ -1736,6 +1736,88 @@ fn drill(x: f64, z: f64, depth: f64) -> Body {
     revolve(&profile, [x, 0.0, z], [0.0, 1.0, 0.0], TAU, true).unwrap()
 }
 
+/// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
+/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
+/// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
+/// line that ends inside the box's side.
+///
+/// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
+/// and the box's faces copied into the tube were not checked for the wrong side: they were built
+/// outside it, and the merge refused the result ("keeps faces that bound no material"). The
+/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
+/// second use went between two faces that leave the line in the same direction, so the box's
+/// inside opened to the outside ("the solid it bounded merged into the outside").
+///
+/// The volumes are of an independent integration of the sections, the tubes' closed forms.
+#[test]
+fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
+    all_fixes();
+    // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
+    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
+        let tube = boolean(
+            cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
+            cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let at = |z: f64| common::edge_at(&tube, [-0.6 * rim, 0.8 * rim, z]);
+        let rims = [at(-length), at(0.0)];
+        blend(
+            &tube,
+            Blend::Chamfer,
+            &rims,
+            &[size, size],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+        tube
+    };
+    let (outer, bore, length, size) = (13.94_f64, 5.54_f64, 39.2_f64, 0.45_f64);
+    let whole = PI * (outer * outer - bore * bore) * length
+        - 2.0 * PI * (bore * size * size + size * size * size / 3.0);
+    let common = 3_904.602_208_35;
+    let corner = [-16.728, -10.095, -40.5];
+    let sides = [33.456, 4.555_007_995_052_716, 38.8];
+    for (body, corner, sides, op, want) in [
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Intersect,
+            common,
+        ),
+        (
+            tube(outer, bore, length, bore, size, 35.0),
+            corner,
+            sides,
+            BooleanOp::Subtract,
+            whole - common,
+        ),
+        (
+            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
+            [-10.74, -8.949_996_860_942_552, -39.19],
+            [21.48, 10.981_900_519_503_808, 37.59],
+            BooleanOp::Union,
+            12_059.958_966_01,
+        ),
+    ] {
+        // as the app hands its bodies over, without the primitives' own copies
+        let block = through_record(&make_box(corner, sides).unwrap());
+        let made = boolean(through_record(&body), block, op)
+            .unwrap_or_else(|e| panic!("{op:?} at {corner:?}: {e:?}"))
+            .unwrap();
+        assert!(
+            near(volume(&made), want),
+            "{op:?}: {} {want}",
+            volume(&made)
+        );
+        let report = made.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: {}", report.text);
+    }
+}
+
 /// The bore meets the underside of the dome in a full circle. Each hole touches
 /// the circle at one point. Turning the sphere's seam between contacts used to
 /// lose the arc from the preceding contact to the seam (solidcore#3651).
@@ -18524,84 +18606,169 @@ fn a_boolean_whose_new_edge_use_finds_no_radial_sector_names_it() {
     assert_eq!(other.to_string(), "solidcore failed (status 1001)");
 }
 
-/// tangency-labs/solidcraft#37598: a tube with a 45° chamfer at both rims of one wall, and a box
-/// with one side a few 1e-6 inside that wall, which cuts the wall's circle in two points 0.015 to
-/// 0.02 mm apart. The box ends inside the tube's length, so along the wall the two touch in one
-/// line that ends inside the box's side.
-///
-/// The bore's wall (radius 5.54): the touching line's end counts as an open intersection loop,
-/// and the box's faces copied into the tube were not checked for the wrong side: they were built
-/// outside it, and the merge refused the result ("keeps faces that bound no material"). The
-/// outer wall (radius 8.95), joined: the line is drawn twice in the box's side, and its
-/// second use went between two faces that leave the line in the same direction, so the box's
-/// inside opened to the outside ("the solid it bounded merged into the outside").
-///
-/// The volumes are of an independent integration of the sections, the tubes' closed forms.
+/// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
+/// along Y) must cut cleanly on a 60 m block—at the origin, turned, moved far from the origin,
+/// and both—just as they do at 60 mm and 0.6 mm, and crossed cylinders must also union,
+/// subtract, and intersect cleanly at 60 m.
 #[test]
-fn a_box_side_a_hair_inside_a_chamfered_wall_builds() {
+fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
     all_fixes();
-    // a tube from z = -length to 0, both rims of its wall of radius `rim` chamfered
-    let tube = |outer: f64, bore: f64, length: f64, rim: f64, size: f64, seam: f64| -> Body {
-        let tube = boolean(
-            cylinder_with_seam([0.0, 0.0, -length], outer, length, seam),
-            cylinder_with_seam([0.0, 0.0, -length - 5.0], bore, length + 10.0, seam),
-            BooleanOp::Subtract,
-        )
-        .unwrap()
-        .unwrap();
-        let at = |z: f64| common::edge_at(&tube, [-0.6 * rim, 0.8 * rim, z]);
-        let rims = [at(-length), at(0.0)];
-        blend(
-            &tube,
-            Blend::Chamfer,
-            &rims,
-            &[size, size],
-            &[],
-            Corners::Filled,
-        )
-        .unwrap();
-        tube
+
+    let seam = 0.6131;
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
     };
-    let (outer, bore, length, size) = (13.94_f64, 5.54_f64, 39.2_f64, 0.45_f64);
-    let whole = PI * (outer * outer - bore * bore) * length
-        - 2.0 * PI * (bore * size * size + size * size * size / 3.0);
-    let common = 3_904.602_208_35;
-    let corner = [-16.728, -10.095, -40.5];
-    let sides = [33.456, 4.555_007_995_052_716, 38.8];
-    for (body, corner, sides, op, want) in [
-        (
-            tube(outer, bore, length, bore, size, 35.0),
-            corner,
-            sides,
-            BooleanOp::Intersect,
-            common,
-        ),
-        (
-            tube(outer, bore, length, bore, size, 35.0),
-            corner,
-            sides,
-            BooleanOp::Subtract,
-            whole - common,
-        ),
-        (
-            tube(8.95, 4.42, 39.4, 8.95, 0.7, 90.0),
-            [-10.74, -8.949_996_860_942_552, -39.19],
-            [21.48, 10.981_900_519_503_808, 37.59],
-            BooleanOp::Union,
-            12_059.958_966_01,
-        ),
-    ] {
-        // as the app hands its bodies over, without the primitives' own copies
-        let block = through_record(&make_box(corner, sides).unwrap());
-        let made = boolean(through_record(&body), block, op)
-            .unwrap_or_else(|e| panic!("{op:?} at {corner:?}: {e:?}"))
-            .unwrap();
-        assert!(
-            near(volume(&made), want),
-            "{op:?}: {} {want}",
-            volume(&made)
+
+    // Orthonormal 3D rotation matrix R from Pythagorean triples (row-vector convention p' = p * R + t).
+    let (ca, sa) = (3.0 / 5.0, 4.0 / 5.0);
+    let (cb, sb) = (5.0 / 13.0, 12.0 / 13.0);
+    let (cc, sc) = (8.0 / 17.0, 15.0 / 17.0);
+    let rz = [[ca, sa, 0.0], [-sa, ca, 0.0], [0.0, 0.0, 1.0]];
+    let rx = [[1.0, 0.0, 0.0], [0.0, cb, sb], [0.0, -sb, cb]];
+    let ry = [[cc, 0.0, -sc], [0.0, 1.0, 0.0], [sc, 0.0, cc]];
+    let mul3 = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| -> [[f64; 3]; 3] {
+        let mut out = [[0.0; 3]; 3];
+        for i in 0..3 {
+            for j in 0..3 {
+                out[i][j] = a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j];
+            }
+        }
+        out
+    };
+    let rot = mul3(mul3(rz, rx), ry);
+    let id = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let apply_pt = |r: [[f64; 3]; 3], t: [f64; 3], p: [f64; 3]| -> [f64; 3] {
+        [
+            p[0] * r[0][0] + p[1] * r[1][0] + p[2] * r[2][0] + t[0],
+            p[0] * r[0][1] + p[1] * r[1][1] + p[2] * r[2][1] + t[1],
+            p[0] * r[0][2] + p[1] * r[1][2] + p[2] * r[2][2] + t[2],
+        ]
+    };
+    let apply_dir = |r: [[f64; 3]; 3], v: [f64; 3]| -> [f64; 3] { apply_pt(r, [0.0; 3], v) };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases = [
+        ("0.6 mm", 0.01, 2.0e-5, id, [0.0; 3]),
+        ("60 mm", 1.0, 2.0e-5, id, [0.0; 3]),
+        ("60 mm (1.5e-5)", 1.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m origin", 1000.0, 2.0e-5, id, [0.0; 3]),
+        ("60 m (1.5e-5)", 1000.0, 1.5e-5, id, [0.0; 3]),
+        ("60 m (2.1e-5)", 1000.0, 2.1e-5, id, [0.0; 3]),
+        ("60 m turned", 1000.0, 2.0e-5, rot, [0.0; 3]),
+        ("60 m far", 1000.0, 2.0e-5, id, far),
+        ("60 m turned+far", 1000.0, 2.0e-5, rot, far),
+    ];
+
+    for (label, scale, overlap, rmat, shift) in cases {
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let r = 5.0 * scale;
+
+        let corners = [
+            apply_pt(rmat, shift, [0.0, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, 0.0, 0.0]),
+            apply_pt(rmat, shift, [lx, ly, 0.0]),
+            apply_pt(rmat, shift, [0.0, ly, 0.0]),
+        ];
+        let rect: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let block = extrude(
+            &rect,
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            lz,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let hole_z = cyl(
+            apply_pt(rmat, shift, [20.0 * scale, 20.0 * scale, 0.0]),
+            apply_dir(rmat, [0.0, 0.0, 1.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            lz,
         );
-        let report = made.check(CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "{op:?}: {}", report.text);
+        let after_z = boolean(block, hole_z, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: first cut failed: {e:?}"))
+            .expect("first cut must not be empty");
+
+        let hole_y = cyl(
+            apply_pt(
+                rmat,
+                shift,
+                [20.0 * scale + 2.0 * r - overlap, 0.0, 12.5 * scale],
+            ),
+            apply_dir(rmat, [0.0, 1.0, 0.0]),
+            apply_dir(rmat, [1.0, 0.0, 0.0]),
+            r,
+            ly,
+        );
+
+        let result = boolean(after_z, hole_y, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: second cut failed: {e:?}"))
+            .expect("second cut must not be empty");
+
+        assert!(
+            result.is_manifold_solid().unwrap(),
+            "{label}: result is not a manifold solid"
+        );
+        if !label.contains("turned") {
+            let report = result.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        }
+        let [faces, _, _] = result.counts().unwrap();
+        assert_eq!(faces, 8, "{label}: expected 8 faces");
+
+        let want = lx * ly * lz - PI * r * r * (lz + ly);
+        let got = result.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "{label}: volume {got} vs expected {want}"
+        );
+    }
+
+    // Two solid crossed cylinders at 60 m scale overlapping by 0.00002 mm: union, subtract,
+    // and intersect must all produce valid closed manifold solids.
+    let scale = 1000.0;
+    let r = 5.0 * scale;
+    let h = 25.0 * scale;
+    let overlap = 2.0e-5;
+    for (op, expected_faces) in [
+        (BooleanOp::Union, 6),
+        (BooleanOp::Subtract, 4),
+        (BooleanOp::Intersect, 2),
+    ] {
+        let a = cyl([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r, h);
+        let b = cyl(
+            [2.0 * r - overlap, -0.5 * h, 0.5 * h],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            r,
+            h,
+        );
+        let out = boolean(a, b, op)
+            .unwrap_or_else(|e| panic!("{op:?} of crossed cylinders failed: {e:?}"))
+            .expect("crossed cylinder boolean must not be empty");
+        assert!(
+            out.is_manifold_solid().unwrap(),
+            "{op:?}: result is not a manifold solid"
+        );
+        let report = out.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{op:?}: invalid body: {}", report.text);
+        let [faces, _, _] = out.counts().unwrap();
+        assert_eq!(faces, expected_faces, "{op:?}: unexpected face count");
     }
 }
