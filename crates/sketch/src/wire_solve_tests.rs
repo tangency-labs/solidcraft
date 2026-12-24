@@ -1468,6 +1468,23 @@ fn a_filleted_3d_corner_tied_to_moved_anchors_solves_with_zero_dof() {
 }
 
 #[test]
+fn a_filleted_corner_whose_ends_were_symmetric_stays_on_the_plane() {
+    let mut sk = Sketch::new();
+    let l0 = line(&mut sk, v(0.0, 0.0, -20.0), v(0.0, 0.0, -10.0));
+    let l1 = line(&mut sk, v(0.0, 0.0, -10.0), v(20.0, 0.0, -10.0));
+    sk.join_drawn_ends(&[l0.clone(), l1.clone()]).unwrap();
+    let plane = PlaneOf::Origin(OriginPlane::Yz);
+    let ends = [format!("{l0}.end"), format!("{l1}.start")].map(|r| sk.wire_point(&r).unwrap());
+    let [a, b] = ends;
+    let held = sk.add_wire_constraint(WireConstraintKind::Symmetric { a, b, plane: plane.clone() }).unwrap();
+    let done = sk.fillet_drawn_lines(&l0, &l1, 3.0).unwrap();
+    let corner = WirePoint { wire: done.corner.unwrap(), index: 0 };
+    assert_eq!(sk.point_operand_at(&corner), Some(v(0.0, 0.0, -10.0)));
+    let kept = sk.wire_constraints.iter().find(|c| c.id == held).unwrap();
+    assert_eq!(kept.kind, WireConstraintKind::OnPlane { p: corner, plane });
+}
+
+#[test]
 fn a_multi_corner_filleted_chain_tied_to_moved_anchors_solves_with_zero_dof() {
     let mut sk = Sketch::new();
     let pts = [v(0.0, 0.0, -30.0), v(0.0, 0.0, -15.0), v(20.0, 0.0, -15.0), v(20.0, 15.0, -15.0), v(40.0, 15.0, -15.0)];

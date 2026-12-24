@@ -1157,6 +1157,13 @@ fn symmetry_holds_3d_lines_across_an_origin_plane_and_a_model_face() {
     near(fit(&s, &q, 0), Vec3::new(170.0, 0.0, 25.0));
     let e = s.execute("sketch.constraint.symmetry", &json!({"a": a, "b": b, "line": "x"})).unwrap_err().to_string();
     assert!(e.contains("across a plane"), "{e}");
+    // What only the planar command does is refused, not read as something else.
+    for (key, value) in [("point", json!("origin")), ("point", Value::Null), ("mode", json!("lines"))] {
+        let mut p = json!({"a": a, "b": b, "line": "yz"});
+        p[key] = value;
+        let e = s.execute("sketch.constraint.symmetry", &p).unwrap_err().to_string();
+        assert!(e.contains("leave out"), "{key}: {e}");
+    }
 }
 
 #[test]

@@ -676,7 +676,7 @@ impl WireConstraintKind {
             }
             WireConstraintKind::Symmetric { plane, .. } => {
                 let (o, n) = plane_frame(plane);
-                out.extend((across(p(0), dual::of(o), dual::of(n)) - p(1)).xyz());
+                out.extend((constraint::across_plane(p(0), dual::of(o), dual::of(n)) - p(1)).xyz());
             }
             WireConstraintKind::OnPlane { plane, .. } => {
                 let (o, n) = plane_frame(plane);
@@ -758,11 +758,6 @@ impl WireConstraintKind {
 /// leaves out, see `WireConstraintKind::resolved`) reads as no plane.
 fn plane_frame(plane: &PlaneOf) -> (Vec3, Vec3) {
     plane.frame().unwrap_or((Vec3::ZERO, Vec3::ZERO))
-}
-
-/// The mirror image of `p` across the plane through `origin` with the unit `normal`.
-fn across<T: Num>(p: V<T>, origin: V<T>, normal: V<T>) -> V<T> {
-    p - normal.scale(constraint::plane_distance(p, origin, normal) * T::num(2.0))
 }
 
 /// A line's direction from `a` to `b`, or from `b` to `a` when `reversed`.
@@ -1029,6 +1024,12 @@ impl Sketch {
     /// Where a fit point is now.
     pub fn wire_point_at(&self, p: &WirePoint) -> Option<Vec3> {
         self.drawn_wire(&p.wire).and_then(|w| w.fit.get(p.index)).copied()
+    }
+
+    /// Where a point operand of a 3D constraint is now: a drawn 3D point, an included curve's end or
+    /// a 2D point (through the sketch's plane, once it is resolved).
+    pub fn point_operand_at(&self, p: &WirePoint) -> Option<Vec3> {
+        self.operand(&Ids::of(self), p).map(|op| op.at())
     }
 
     /// A point a 3D constraint may be held to (#10616), by reference: a drawn 3D point
@@ -1499,7 +1500,7 @@ impl Sketch {
         let ids = Ids::of(self);
         let place = |points: &[WirePoint]| points.iter().map(|p| self.operand(&ids, p).map(|o| o.at())).collect::<Option<Vec<Vec3>>>();
         if let (Some(u), Some(v), Some((o, n))) = (place(&from), place(&to), plane.frame()) {
-            let apart = |p: &Vec3, q: &Vec3| (across::<f64>(dual::of(*p), dual::of(o), dual::of(n)) - dual::of(*q)).len();
+            let apart = |p: &Vec3, q: &Vec3| (constraint::across_plane::<f64>(dual::of(*p), dual::of(o), dual::of(n)) - dual::of(*q)).len();
             let along: f64 = u.iter().zip(&v).map(|(p, q)| apart(p, q)).sum();
             let against: f64 = u.iter().zip(v.iter().rev()).map(|(p, q)| apart(p, q)).sum();
             if against < along {

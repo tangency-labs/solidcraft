@@ -184,6 +184,13 @@ impl Sketch {
                         *p = at.clone();
                     }
                 }
+                // Both ends held symmetric are one point now, which its own mirror image keeps on
+                // the plane.
+                if let WireConstraintKind::Symmetric { a, b, plane } = &c.kind
+                    && a == b
+                {
+                    c.kind = WireConstraintKind::OnPlane { p: a.clone(), plane: plane.clone() };
+                }
             }
             // Both lines' ends held alike now say one thing twice: once is enough.
             let mut twice: Vec<String> = Vec::new();

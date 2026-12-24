@@ -3726,7 +3726,7 @@ fn wire_glyph_anchors(sk: &solidcraft_engine::sketch::Sketch, k: &solidcraft_eng
     use solidcraft_engine::sketch::WireConstraintKind as W;
     match k {
         W::Coincident { a, .. } => sk.wire_point_at(a).into_iter().collect(),
-        W::Symmetric { a, b, .. } => [a, b].into_iter().filter_map(|p| sk.wire_point_at(p)).collect(),
+        W::Symmetric { a, b, .. } => [a, b].into_iter().filter_map(|p| sk.point_operand_at(p)).collect(),
         W::Fix { p, .. } | W::PointOnLine { p, .. } | W::PointOnCurve { p, .. } | W::OnPlane { p, .. } => sk.wire_point_at(p).into_iter().collect(),
         _ => k
             .wires()

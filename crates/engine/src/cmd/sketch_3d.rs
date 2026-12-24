@@ -1224,6 +1224,13 @@ pub(super) fn symmetry_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
     if !["a", "b"].iter().any(|k| p.get(*k).and_then(Value::as_str).is_some_and(|r| is_3d(sk, r))) {
         return Ok(None);
     }
+    // `point`, given at all, stands instead of `line`; `lines` leaves the ends free to slide.
+    if p.get("point").is_some() {
+        return Err(bad(cmd, "3D points and curves are symmetric across a plane, not about a point: leave out `point` and give the plane as `line`"));
+    }
+    if p.get("mode").and_then(Value::as_str) == Some("lines") {
+        return Err(bad(cmd, "3D lines mirror by their ends: leave out `mode`, or give `endpoints`"));
+    }
     let plane = plane_target(s, id, p.get("line").unwrap_or(&Value::Null), cmd)?.ok_or_else(|| {
         bad(cmd, "3D points and curves are symmetric across a plane: `line` must be xy, yz or xz, a construction plane's name, or {face: [x,y,z], body?} on a planar model face")
     })?;

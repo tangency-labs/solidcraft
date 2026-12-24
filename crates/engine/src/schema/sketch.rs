@@ -1099,7 +1099,7 @@ impl SymmetryMode {
 #[schemars(deny_unknown_fields, transform = symmetry_required)]
 pub struct SymmetryParams {
     /// The first point or curve (circles and arcs mirror their centres). It stays; the second
-    /// moves onto its mirror image.
+    /// moves onto its mirror image. In 3D, either may move unless it is fixed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Operand")]
     pub a: Option<Operand>,
