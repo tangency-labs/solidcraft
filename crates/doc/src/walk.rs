@@ -178,6 +178,8 @@ impl Walk for crate::document::SharedNet {}
 impl Walk for crate::document::EditField {}
 impl Walk for crate::document::EditFaceBase {}
 impl Walk for crate::document::NetMadeOn {}
+// A point's index in the net and its weight: a frame change leaves both.
+impl Walk for crate::document::DrivenPoint {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}

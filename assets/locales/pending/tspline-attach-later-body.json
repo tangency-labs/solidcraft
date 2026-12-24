@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.tspline.later_body": "{body} is made after {feature} in the timeline (by {maker}), so its edges can't be attached. Tip: move {feature} after {maker} in the timeline, then pick its edges.",
+    "ui.tspline.not_before_body": "{body} isn't in the model before {feature} in the timeline, so its edges can't be attached. Tip: move {feature} after the feature that makes {body}, then pick its edges."
+  },
+  "ja": {
+    "ui.tspline.later_body": "{body} はタイムラインで {feature} より後に（{maker} によって）作られるため、そのエッジには接続できません。ヒント: タイムラインで {feature} を {maker} の後に移動してから、エッジを選択してください。",
+    "ui.tspline.not_before_body": "{body} はタイムラインで {feature} より前のモデルにないため、そのエッジには接続できません。ヒント: {feature} を {body} を作るフィーチャーの後に移動してから、エッジを選択してください。"
+  },
+  "zh": {
+    "ui.tspline.later_body": "{body} 在时间线中由 {maker} 在 {feature} 之后创建，因此无法连接到它的边。提示：在时间线中将 {feature} 移到 {maker} 之后，然后再选择它的边。",
+    "ui.tspline.not_before_body": "在时间线中 {feature} 之前的模型里没有 {body}，因此无法连接到它的边。提示：将 {feature} 移到创建 {body} 的特征之后，然后再选择它的边。"
+  },
+  "de": {
+    "ui.tspline.later_body": "{body} entsteht im Verlauf nach {feature} (durch {maker}), daher können seine Kanten nicht angebunden werden. Tipp: Verschieben Sie {feature} im Verlauf hinter {maker} und wählen Sie dann seine Kanten.",
+    "ui.tspline.not_before_body": "{body} ist im Verlauf vor {feature} nicht im Modell, daher können seine Kanten nicht angebunden werden. Tipp: Verschieben Sie {feature} hinter das Merkmal, das {body} erzeugt, und wählen Sie dann seine Kanten."
+  },
+  "ko": {
+    "ui.tspline.later_body": "{body}은(는) 타임라인에서 {feature} 뒤에 ({maker}에 의해) 만들어지므로 그 모서리에 연결할 수 없습니다. 팁: 타임라인에서 {feature}을(를) {maker} 뒤로 이동한 다음 모서리를 선택하세요.",
+    "ui.tspline.not_before_body": "{body}은(는) 타임라인에서 {feature} 앞의 모델에 없으므로 그 모서리에 연결할 수 없습니다. 팁: {feature}을(를) {body}을(를) 만드는 피처 뒤로 이동한 다음 모서리를 선택하세요."
+  },
+  "ar": {
+    "ui.tspline.later_body": "يُنشأ {body} بعد {feature} في الخط الزمني (بواسطة {maker})، لذا لا يمكن الربط بحوافه. تلميح: انقل {feature} إلى ما بعد {maker} في الخط الزمني، ثم اختر حوافه.",
+    "ui.tspline.not_before_body": "لا يوجد {body} في النموذج قبل {feature} في الخط الزمني، لذا لا يمكن الربط بحوافه. تلميح: انقل {feature} إلى ما بعد الميزة التي تُنشئ {body}، ثم اختر حوافه."
+  },
+  "he": {
+    "ui.tspline.later_body": "{body} נוצר אחרי {feature} בציר הזמן (על ידי {maker}), ולכן אי אפשר לחבר למקצועות שלו. טיפ: העבירו את {feature} אל אחרי {maker} בציר הזמן, ואז בחרו את המקצועות שלו.",
+    "ui.tspline.not_before_body": "{body} אינו במודל לפני {feature} בציר הזמן, ולכן אי אפשר לחבר למקצועות שלו. טיפ: העבירו את {feature} אל אחרי התכונה שיוצרת את {body}, ואז בחרו את המקצועות שלו."
+  },
+  "vi": {
+    "ui.tspline.later_body": "{body} được tạo sau {feature} trong dòng thời gian (bởi {maker}) nên không thể gắn vào các cạnh của nó. Mẹo: chuyển {feature} đến sau {maker} trong dòng thời gian, rồi chọn các cạnh của nó.",
+    "ui.tspline.not_before_body": "{body} không có trong mô hình trước {feature} trong dòng thời gian nên không thể gắn vào các cạnh của nó. Mẹo: chuyển {feature} đến sau tính năng tạo ra {body}, rồi chọn các cạnh của nó."
+  }
+}

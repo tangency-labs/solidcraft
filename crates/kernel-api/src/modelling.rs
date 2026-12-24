@@ -52,6 +52,10 @@ pub enum FilletOverflow {
     /// The round rolls past the far edge on the face continued and is trimmed where it meets
     /// the face beyond, swallowing the edge (how fillets were built before #30466).
     RollPast,
+    /// As [`FilletOverflow::KeepEdges`], and a round filling an inner corner whose contact line
+    /// leaves its face partway across a sharp edge and comes back across it rolls on that edge
+    /// between the two crossings. Only to build again a round that was refused (#16948).
+    RideEdges,
 }
 
 /// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
@@ -673,6 +677,12 @@ pub trait Modelling: Backend {
     /// Everything `body` passes through as `motion` carries it (its swept volume), the body
     /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
     fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
+    /// [`Modelling::swept_volume`] where the kernel joins it directly, refused where only a slower
+    /// way round would: for asking what the motion meets, with [`Modelling::swept_parts`] where it
+    /// is refused. By default the swept volume itself.
+    fn swept_volume_direct(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error> {
+        self.swept_volume(body, motion)
+    }
     /// Bodies that together are [`Modelling::swept_volume`], not joined: for asking what the
     /// motion meets where they do not join into one solid. By default the swept volume itself.
     fn swept_parts(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Vec<Self::Form>, Self::Error> {

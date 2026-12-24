@@ -40,6 +40,7 @@
 //! nearest-edge search of `sm_InsideMaterial` keeps the first of equally near edges, in
 //! the face's edge order, as the fork's strict `<` does. There is no recursion.
 
+use super::edge_ride::{edge_ride, ride_beyond};
 use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
@@ -107,6 +108,21 @@ pub struct RailsFit {
     ///
     /// [`continued_cliff`]: RailClassificationContext::continued_cliff
     pub across_cliff_join: bool,
+    /// Not the fork's (#16948): a concave round's run off its face between the edge's ends
+    /// that leaves it and comes back onto it across the same sharp convex edge rides that edge
+    /// ([`edge_ride`]), taken only where [`RailClassificationContext::rides_edges`] and the
+    /// trim of [`Self::concave_overflow_trim`] are on: the ops blend's retry of a blend that took
+    /// it and then failed turns both off and gets the refusal it had.
+    pub rides_edge: bool,
+    /// Not the fork's (#16948): a run that could ride a sharp edge ([`ride_beyond`]) is judged as
+    /// off its face, [`RailClassificationContext::rides_edges`] being off. Read off the topology
+    /// alone: whether the edge has a pipe the ball can roll on is the ride's own question.
+    pub could_ride_edge: bool,
+    /// Not upstream (solidcraft#37597): a rail that ends on the edge past its face's side edge
+    /// ([`run_on_edges`]) leaves its face and comes back onto it before that: it crosses a gap in
+    /// the face, which the round ends at or runs on past
+    /// ([`RailClassificationContext::runs_on_past_gaps`]).
+    pub crosses_gap: bool,
 }
 
 /// `SmFilletSolver::IsKnifeEdge` (the fork's, tangency-labs/smlib `e418750`, WR-665):
@@ -1062,9 +1078,14 @@ impl FilletSolver {
         let mut return_across = Vec::new();
         let mut continued_cliffs = Vec::new();
         let mut across_cliff_join = false;
+        let mut crosses_gap = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
+        let rides_edges = context.rides_edges();
+        let mut ridden_edges = [Vec::new(), Vec::new()];
+        let mut could_ride_edge = false;
         let trims_concave_overflow = context.trims_concave_overflow();
+        let runs_on_past_gaps = context.runs_on_past_gaps();
         // the filleted edge (a rail that leaves its face across it is not leaving past a cliff)
         let filleted = match solver.solver().edgeuse(0)? {
             Some(u) => eu::edge(target, u)?,
@@ -1087,6 +1108,9 @@ impl FilletSolver {
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
                         across_cliff_join: false,
+                        rides_edge: false,
+                        could_ride_edge: false,
+                        crosses_gap: false,
                     },
                     passed_crossings,
                 ));
@@ -1147,6 +1171,9 @@ impl FilletSolver {
                     Some(e) => run_on_edges(target, fillets, context.corners(), e, rail)?,
                     None => Vec::new(),
                 };
+                // the same edges for a run that comes back onto the face, which has crossed a gap
+                // in it: none where the round is to run on past the gap
+                let across_gap: &[RunOnEdge] = if runs_on_past_gaps { &[] } else { &run_on };
 
                 let n = intervals.len();
                 let off_face = |j: usize| {
@@ -1187,6 +1214,7 @@ impl FilletSolver {
                     while off_face(j_last + 1) {
                         j_last += 1;
                     }
+                    crosses_gap |= !run_on.is_empty() && (closed_rail || (j > 0 && j_last + 1 < n));
                     // the run at the rail's start goes on from the run at its end
                     if across_seam && j == 0 {
                         continue;
@@ -1281,7 +1309,7 @@ impl FilletSolver {
                                     d,
                                     at,
                                     leaving,
-                                    &run_on,
+                                    across_gap,
                                 )? == Some(end)
                                 {
                                     passed = true;
@@ -1346,7 +1374,7 @@ impl FilletSolver {
                         d_leave,
                         leave,
                         true,
-                        &run_on,
+                        across_gap,
                     )? {
                         // A run between two stretches on the face that lies wholly past an
                         // end (it leaves and comes back past that end: through the face's
@@ -1367,7 +1395,7 @@ impl FilletSolver {
                             last.interval.max(),
                             &last.end,
                             false,
-                            &run_on,
+                            across_gap,
                         )?;
                         if back == Some(end) {
                             continue;
@@ -1399,8 +1427,9 @@ impl FilletSolver {
                         // the next edge of the loop is, and is judged.
                         if back.is_some() {
                             let fil_edge = filleted_edge(solver.solver(), target)?;
-                            let left = side_edge_ends(target, fil_edge, face, leave, &run_on)?;
-                            let came = side_edge_ends(target, fil_edge, face, &last.end, &run_on)?;
+                            let left = side_edge_ends(target, fil_edge, face, leave, across_gap)?;
+                            let came =
+                                side_edge_ends(target, fil_edge, face, &last.end, across_gap)?;
                             // the side edges it crosses leaving and coming back stand at the two
                             // ends between them: the side edge joining both (a loop of the edge
                             // and one other), or the side edges of the gap between the ends (a
@@ -1456,11 +1485,11 @@ impl FilletSolver {
                             // wall to it), and with no stretch in span between the crossings
                             // the rail never came back alongside the edge to reach it.
                             let out_past = past_end_through_side_edge(
-                                k, target, fil_edge, face, &curve, d_leave, leave, true, &run_on,
+                                k, target, fil_edge, face, &curve, d_leave, leave, true, across_gap,
                             )?;
                             let in_past = past_end_through_side_edge(
                                 k, target, fil_edge, face, &curve, d_back, &last.end, false,
-                                &run_on,
+                                across_gap,
                             )?;
                             let past_one_end = (out_past.is_some() && came.is_empty())
                                 || (in_past.is_some() && left.is_empty());
@@ -1567,6 +1596,38 @@ impl FilletSolver {
                             }
                         }
                     }
+                    // Not the fork's (#16948): a concave round's run off its face between the
+                    // edge's ends that leaves it and comes back onto it across the same sharp
+                    // edge, convex where the rail crosses it, whose face beyond carries on as no
+                    // plane, cylinder or cone rides that edge ([`edge_ride`]): no wall carried
+                    // on trims it, and the rollover recovery puts the run's ball on its pipe.
+                    // Not an overflow; taken only where asked for
+                    // (`RailClassificationContext::rides_edges`), else noted for the caller to
+                    // ask, and with the trim (off for the ops blend's retry)
+                    if trims_concave_overflow && !closed_rail && j > 0 && j_last + 1 < n {
+                        let back = match (last.end.point_class(), last.end.object()) {
+                            (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                EntityRef::Edge(e) => Some(e),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        if let Some(out) = side.filter(|&out| back == Some(out)) {
+                            if !is_concave_edge_at(k, target, out, leave.t_param())?
+                                && !is_concave_edge_at(k, target, out, last.end.t_param())?
+                            {
+                                if !rides_edges {
+                                    could_ride_edge |=
+                                        ride_beyond(&*solver, k, target, face, out)?.is_some();
+                                } else if edge_ride(&*solver, k, target, face, out, ii)?.is_some() {
+                                    if let Some(ridden) = ridden_edges.get_mut(ii) {
+                                        ridden.push(out);
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
                     fit = false;
                     left_across.push(side);
                     let leaves_into_material = judge_material
@@ -1660,6 +1721,10 @@ impl FilletSolver {
                 }
             }
         }
+        let rides_edge = ridden_edges.iter().any(|e| !e.is_empty());
+        if rides_edges {
+            solver.solver_mut().ridden_edges = ridden_edges;
+        }
         Ok((
             RailsFit {
                 fit,
@@ -1672,6 +1737,9 @@ impl FilletSolver {
                 wraps_past_both_ends,
                 concave_overflow_trim,
                 across_cliff_join,
+                rides_edge,
+                could_ride_edge,
+                crosses_gap,
             },
             passed_crossings,
         ))
