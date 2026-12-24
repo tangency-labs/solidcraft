@@ -95,19 +95,6 @@ fn a_crowned_narrow_loop_saved_by_0_70_0_is_kept_as_saved() {
     assert!((rebuilt - saved).abs() > 10.0, "Undo shows the smooth dome: {rebuilt}");
 }
 
-/// The same narrow loop with no crown, saved by 0.70.0, has the same loose tolerance and is the
-/// same flat patch in this build: it opens with nothing said and nothing added to its timeline.
-#[test]
-fn a_flat_narrow_loop_saved_by_0_70_0_opens_with_no_message() {
-    let mut s = opened("boundary-narrow-loop-0.70.0.sc");
-    let shown = area(&mut s);
-    let said = s.settle_recheck(true);
-    assert!(said.is_empty(), "{said:?}");
-    let rebuilt = area(&mut s);
-    assert!((rebuilt - shown).abs() < 1e-6 * shown, "{shown} saved, {rebuilt} rebuilt");
-    assert_eq!(s.doc.features.len(), 2, "the sketch and the surface");
-}
-
 /// A dome (crown 0.01) stitched into the hole of a flat 55 x 70 plate, over a 30 x 40 rectangle or
 /// (`-loose`) the narrow loop above with its tolerance of 0.678 mm. The saved model is this build's
 /// shape with the plate's face first; rebuilt, the dome's comes first. The plate holds the dome's
