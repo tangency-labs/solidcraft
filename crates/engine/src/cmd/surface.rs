@@ -743,6 +743,7 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
         faced,
         rails_leaning: false,
         measured_spacing: true,
+        measured_ends: true,
         stays_surface,
         connectors,
         leave,
@@ -1791,7 +1792,12 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
                     (Some(d), false)
                 }
             };
-            (xy(), None, None, Some(TrimCurves { sketch: SketchId(sketch), curves: ids, direction: direction.map(Dir), face_normal }))
+            (
+                xy(),
+                None,
+                None,
+                Some(TrimCurves { sketch: SketchId(sketch), curves: ids, direction: direction.map(Dir), face_normal, whole_curves: true }),
+            )
         }
         (None, None) => (plane_param(s, p.get("plane"), cmd)?, None, None, None),
     };
@@ -1838,7 +1844,8 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`iterations` must be 1 to 1000"));
     }
     let keep_edges = bool_(p, "keep_edges").unwrap_or(true);
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::new(format!("{:.6}", (size * 1e-3).max(1e-6))));
+    // The body's size is in millimetres; a number alone would be read in the design's unit.
+    let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::new(format!("{:.6} mm", (size * 1e-3).max(1e-6))));
     check_expr(s, tolerance.as_str(), Kind::Length, cmd, "tolerance")?;
     let kind = FeatureKind::SurfaceFair {
         body: BodyName::from(body),
@@ -1978,6 +1985,114 @@ mod tests {
         is(&opened, saved, "kept as saved");
         run(&mut opened, "edit.undo", json!({}));
         is(&opened, right, "rebuilt");
+    }
+
+    /// A lofted sheet trimmed at x = 40 and x = 160 and offset by 2 (#38551). The offset is a
+    /// spline over the trimmed part's parameter box only, so extending its x = 40 edge continues
+    /// it past that side, and the top section's line, carried on to the new corner, leaves the
+    /// top side too, by less than 3e-5 mm at 2 mm (the line's geodesic bends off the section).
+    ///
+    /// The values are the geometry's. Each section's y at one x is linear in z (34.2426, 34.6426,
+    /// 35.0426 at x = 50), so the trimmed edge is all but straight: 40 high in z, y changing by
+    /// about 0.6, hence between 40 and 40.02 long. Its corners are square to within 0.002 rad.
+    /// So the edge moved `d` across the surface adds between 40 d and 40.02 d of area (the
+    /// corners' slant adds under 0.002 d^2 = 0.05), and each new corner is `d` from the old one.
+    /// The old part of the sheet, and its far corners, stay where they were.
+    #[test]
+    fn extend_grows_the_trimmed_edge_of_an_offset_loft() {
+        let mut s = Session::default();
+        let sections: [(f64, [f64; 5]); 3] = [
+            (0.0, [30.0, 34.242640687119284, 36.0, 34.242640687119284, 30.0]),
+            (20.0, [30.0, 34.64264068711928, 36.8, 35.44264068711929, 31.6]),
+            (40.0, [30.0, 35.04264068711928, 37.6, 36.64264068711928, 33.2]),
+        ];
+        let mut picks = Vec::new();
+        for (i, (z, y)) in sections.iter().enumerate() {
+            let name = format!("S{i}");
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, y[0]], [50, y[1]], [100, y[2]], [150, y[3]], [200, y[4]]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            picks.push(json!({"sketch": name, "curves": ["s1"]}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": picks, "body_name": "Sheet"}));
+        for x in [40, 160] {
+            run(&mut s, "surface.trim", json!({"body": "Sheet", "plane": {"origin": [x, 0, 0], "normal": [1, 0, 0]}, "keep": [100, 37, 20]}));
+        }
+        run(&mut s, "surface.offset", json!({"body": "Sheet", "faces": [[100, 36.8, 20]], "distance": 2, "body_name": "O"}));
+        let corners = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let body = &state.body("O").unwrap().body;
+            (0..body.vertex_count()).filter_map(|v| body.vertex_point(v)).map(|p| [p.x, p.y, p.z]).collect::<Vec<_>>()
+        };
+        let apart2 = |a: &[f64; 3], b: &[f64; 3]| (0..3).map(|i| (a[i] - b[i]) * (a[i] - b[i])).sum::<f64>();
+        let (before, old_area) = (corners(&s), area(&s, "O"));
+        let (grown, far): (Vec<&[f64; 3]>, Vec<&[f64; 3]>) = before.iter().partition(|p| p[0] < 100.0);
+        assert_eq!((grown.len(), far.len()), (2, 2), "{before:?}");
+        for mode in ["natural", "curvature"] {
+            for d in [0.5, 2.0, 5.0] {
+                let case = format!("{mode} {d}");
+                run(
+                    &mut s,
+                    "surface.extend",
+                    json!({"body": "O", "edges": [[40.168128781625775, 31.85399925999364, 20.03188372133332]], "distance": d, "mode": mode}),
+                );
+                let added = area(&s, "O") - old_area;
+                assert!(added > 40.0 * d - 0.1 && added < 40.02 * d + 0.1, "{case}: {added} added");
+                let after = corners(&s);
+                for c in &grown {
+                    assert!(
+                        after.iter().any(|p| p[0] < c[0] && apart2(p, c) > (d - 1e-3) * (d - 1e-3) && apart2(p, c) < (d + 1e-3) * (d + 1e-3)),
+                        "{case}: no corner {d} past {c:?}: {after:?}"
+                    );
+                }
+                for c in &far {
+                    assert!(after.iter().any(|p| apart2(p, c) < 1e-12), "{case}: {c:?} moved: {after:?}");
+                }
+                let kept = run(
+                    &mut s,
+                    "inspect.classify_points",
+                    json!({"body": "O", "points": [grown[0], grown[1], [40.168128781625775, 31.85399925999364, 20.03188372133332]]}),
+                );
+                assert!(kept["results"].as_array().unwrap().iter().all(|p| p["class"] == "on"), "{case}: {kept}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+
+    /// The offset of the whole loft of #38551, not trimmed: past 2 mm its x = 200 edge can't be
+    /// extended all along, and it grows by the surface's side, 5 mm at the middle, with a warning.
+    /// The sheet keeps its four edges, and what follows in a saved design still builds: thickened by
+    /// 1, the volume is the sheet's area times 1, within the 0.2 % its curvature (radius over
+    /// 500 mm) can change it by.
+    #[test]
+    fn extend_of_a_whole_offset_loft_keeps_its_edges_and_can_be_thickened() {
+        let mut s = Session::default();
+        let mut picks = Vec::new();
+        for (i, y) in [
+            [30.0, 34.242640687119284, 36.0, 34.242640687119284, 30.0],
+            [30.0, 34.64264068711928, 36.8, 35.44264068711929, 31.6],
+            [30.0, 35.04264068711928, 37.6, 36.64264068711928, 33.2],
+        ]
+        .iter()
+        .enumerate()
+        {
+            let name = format!("S{i}");
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20 * i, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, y[0]], [50, y[1]], [100, y[2]], [150, y[3]], [200, y[4]]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            picks.push(json!({"sketch": name, "curves": ["s1"]}));
+        }
+        run(&mut s, "surface.loft", json!({"sections": picks, "body_name": "Sheet"}));
+        run(&mut s, "surface.offset", json!({"body": "Sheet", "faces": [[100, 36.8, 20]], "distance": 2, "body_name": "O"}));
+        let edges = run(&mut s, "model.edges", json!({"body": "O"}));
+        let side = edges["edges"].as_array().unwrap().iter().map(|e| e["mid"].clone()).find(|m| m[0].as_f64().unwrap() > 199.0).unwrap();
+        run(&mut s, "surface.extend", json!({"body": "O", "edges": [side], "distance": 5, "mode": "curvature"}));
+        assert_eq!(run(&mut s, "model.edges", json!({"body": "O"}))["edges"].as_array().unwrap().len(), 4);
+        let sheet = area(&s, "O");
+        run(&mut s, "surface.thicken", json!({"bodies": ["O"], "thickness": 1, "body_name": "T"}));
+        let state = s.world_state().unwrap();
+        let thick = solidcraft_kernel::measure(&state.body("T").unwrap().body).unwrap().volume;
+        assert!((thick / sheet - 1.0).abs() < 2e-3, "{thick} from {sheet}");
     }
 
     #[test]
@@ -13263,6 +13378,43 @@ mod tests {
             .collect();
         assert!(numbers.len() >= 2, "no energies in `{warning}`");
         (numbers[0], numbers[1])
+    }
+
+    /// Fair Surface's default tolerance is a thousandth of the body's size whatever the design's
+    /// units: the control points of the same sheet move as far in each, up to that limit.
+    #[test]
+    fn fair_surfaces_default_tolerance_is_the_same_length_in_every_unit() {
+        let mut moved = Vec::new();
+        for units in ["mm", "cm", "in", "m"] {
+            let mut s = Session::default();
+            run(&mut s, "document.units", json!({"units": units}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+            let near = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 6], [25, 8], [40, 2]]}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60, "name": "Q"}));
+            let far = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 4], [12, 12], [28, 10], [40, 5]]}))["curves"][0].clone();
+            run(&mut s, "sketch.finish", json!({}));
+            let sections = json!([{"sketch": "A", "curves": [near]}, {"sketch": "Q", "curves": [far]}]);
+            run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Sheet"}));
+            // The loft is the third feature, a sheet of one face.
+            run(
+                &mut s,
+                "surface.rebuild",
+                json!({"body": "Sheet", "faces": [{"name": "F3:face:0"}], "degree": {"u": 3, "v": 3}, "spans": {"u": 12, "v": 12}, "tolerance": "0.05 mm"}),
+            );
+            let limit = s.model.state().body("Sheet").unwrap().body.size() * 1e-3;
+            let reply = run(&mut s, "surface.fair", json!({"body": "Sheet"}));
+            let fair = s.doc.feature(reply["feature"].as_u64().unwrap()).unwrap();
+            let FeatureKind::SurfaceFair { tolerance, .. } = &fair.kind else { panic!("{:?}", fair.kind) };
+            assert_eq!(tolerance.as_str(), format!("{limit:.6} mm"), "{units}");
+            let warning = reply["warning"].as_str().unwrap();
+            let by: f64 = warning.split("moved up to ").nth(1).and_then(|w| w.split(' ').next()).and_then(|w| w.parse().ok()).unwrap();
+            // The whole step would move them further, 0.95 mm: the limit stops them at it, said to
+            // four decimals.
+            assert!((by - limit).abs() < 6e-5, "{units}: moved {by} mm, the limit is {limit} mm");
+            moved.push(by);
+        }
+        assert!(moved.iter().all(|by| (by - moved[0]).abs() < 1e-9), "{moved:?}");
     }
 
     /// Surface Fair on the fitted B-spline face of a patch on a rim that is not planar (a box's
