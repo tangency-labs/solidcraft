@@ -197,6 +197,8 @@ impl ExecutiveAccess<Handle> for Access {
             wraps_past_both_ends: false,
             concave_overflow_trim: false,
             across_cliff_join: false,
+            rides_edge: false,
+            could_ride_edge: false,
             crosses_gap: false,
         })
     }
@@ -824,6 +826,9 @@ fn state() -> FilletExecutive<Handle> {
         split_ends_at_notches: false,
         tolerance_factor: 1.0,
         took_concave_overflow_trim: false,
+        ride_edges: false,
+        took_edge_ride: false,
+        left_edge_ride: false,
         crossed_gap: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),

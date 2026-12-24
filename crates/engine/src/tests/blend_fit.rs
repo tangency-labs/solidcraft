@@ -2424,6 +2424,144 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
+/// A floor 20 x 20 x 2 and a wall 2 thick and 20 long at one side of it, 12 high at its ends and
+/// 10 at its middle under a degree 4 spline (#16948): the wall's profile drawn in a sketch and
+/// extruded, the spline from y = 20 to 0, or from 0 to 20 where `reversed`. The edge at the
+/// wall's foot runs through (2, 10, 2).
+fn dipping_wall(s: &mut Session, reversed: bool) {
+    let mut points = [[20.0, 12.0], [15.0, 12.0], [10.0, 12.0 - 16.0 / 3.0], [5.0, 12.0], [0.0, 12.0]];
+    let mut foot = [[0, 0], [20, 0]];
+    if reversed {
+        points.reverse();
+        foot.reverse();
+    }
+    run(s, "sketch.create", json!({"plane": "YZ"}));
+    run(s, "sketch.spline.control_point", json!({"points": points, "degree": 4}));
+    run(s, "sketch.line", json!({"points": ["s1.end", foot[0], foot[1], "s1.start"]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 2, "body_name": "Wall"}));
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 2, "operation": "join"}));
+}
+
+/// The one body's faces, edges, vertices and volume, after checking that it is closed.
+fn closed_counts(s: &mut Session) -> ([u64; 3], f64) {
+    let m = run(s, "inspect.measure", json!({}));
+    let body = &m["bodies"][0];
+    assert_eq!(body["closed"], true, "{m}");
+    (["faces", "edges", "vertices"].map(|n| body[n].as_u64().unwrap()), body["volume_mm3"].as_f64().unwrap())
+}
+
+/// #16948: a round at the foot of [`dipping_wall`], whose top dips under the round's contact line,
+/// keeps the result 0.69.0 gives it: the wall's flat side carried on, 11 faces. The round rolling
+/// on the wall's top edge is only for rounds refused otherwise (the maintainers on #35264), so a
+/// design saved before it opens as it was. The volumes are 0.69.0's own, measured with its
+/// released command line program: what is held here is that result, not a geometric truth.
+#[test]
+fn a_round_past_a_dipping_wall_that_0_69_0_builds_keeps_its_result() {
+    for reversed in [false, true] {
+        for (radius, saved) in [(9.0, 1_504.901_549_350_891_4), (8.5, 1_467.424_974_169_936_4)] {
+            let mut s = Session::default();
+            dipping_wall(&mut s, reversed);
+            run(&mut s, "solid.fillet", json!({"edges": [[2, 10, 2]], "radius": radius, "name": "Foot round"}));
+            let (counts, volume) = closed_counts(&mut s);
+            assert_eq!(counts, [11, 25, 16], "R{radius}, reversed {reversed}");
+            assert!((volume - saved).abs() < 1e-6, "R{radius}, reversed {reversed}: {volume} vs {saved}");
+        }
+    }
+}
+
+/// #16948: [`dipping_wall`] with its two ends cut askew, along y = x / 10 and y = 20 - x / 10. The
+/// wall's side cannot be carried on there (its ends are not square to the edge), so 0.69.0
+/// refuses the R9 round at its foot: its contact line, 11 high, leaves the wall where the wall is
+/// lower, between y = 4.59 and 15.41. It now rolls on the wall's top edge there.
+///
+/// Each count is the bracket's 8 faces, 18 edges and 12 vertices with what the round adds (4, 10
+/// and 6), as `a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there` in solidcore-ops
+/// counts them on the square bracket. The volume is worked out from the arch and the radius alone:
+///
+/// - the square bracket is the floor's part beside the wall, 18 x 20 x 2, and the wall,
+///   2 (20 x 12 - 32 x 20 / 30), under its top 12 - 32 (t (1 - t))^2 at y = 20 t;
+/// - each cut takes 40 off the floor and 2 off the wall over it, less 1.0539e-4, the dip there
+///   (32 (t (1 - t))^2 integrated over y < x / 10 and x < 2);
+/// - the round fills the space under the balls, 345.0854945367 between square ends (`dip_fill`
+///   in solidcore-ops' `tangent_rollover.rs`, the same to 1e-9 at 48 x 32 and at 72 x 48 Gauss
+///   nodes), and each cut takes off the part of it over y < x / 10, where the ball still touches the
+///   wall and the round is a cylinder: (11 x 81 (1 - pi / 4) - 121.5) / 10.
+#[test]
+fn a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge() {
+    let square = 18.0 * 20.0 * 2.0 + 2.0 * (20.0 * 12.0 - 32.0 * 20.0 / 30.0);
+    let bracket = square - 2.0 * (40.0 + 2.0 - 1.0539e-4);
+    let fill = 345.085_494_536_7 - 2.0 * (11.0 * 81.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 121.5) / 10.0;
+    for reversed in [false, true] {
+        let mut s = Session::default();
+        dipping_wall(&mut s, reversed);
+        for cut in [[[-1.0, -1.0], [21.0, -1.0], [21.0, 2.1], [-1.0, -0.1]], [[-1.0, 21.0], [21.0, 21.0], [21.0, 17.9], [-1.0, 20.1]]] {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [cut[0], cut[1], cut[2], cut[3], cut[0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 30, "operation": "cut"}));
+        }
+        let (counts, volume) = closed_counts(&mut s);
+        assert_eq!(counts, [8, 18, 12]);
+        assert!((volume - bracket).abs() < 1e-6, "{volume} vs {bracket}");
+        run(&mut s, "solid.fillet", json!({"edges": [[2, 10, 2]], "radius": 9, "name": "Foot round"}));
+        let (counts, volume) = closed_counts(&mut s);
+        assert_eq!(counts, [12, 28, 18], "reversed {reversed}");
+        // the solver's fit (1e-5) over the round's face of about 20 x 14
+        assert!((volume - bracket - fill).abs() < 20.0 * 14.0 * 1e-5, "reversed {reversed}: {volume} vs {}", bracket + fill);
+        let round = s.model.results.iter().find(|r| r.name == "Foot round").expect("the round");
+        assert!(round.error.is_none() && round.warning.is_none(), "{:?} {:?}", round.error, round.warning);
+    }
+}
+
+/// `dipping-wall-round-0.69.0.sc` was saved by SolidCraft 0.69.0 from
+/// `a_round_past_a_dipping_wall_that_0_69_0_builds_keeps_its_result`'s design at R9: 11 faces,
+/// 1504.9015 mm³. Opened now, the round is built again (the blend family's pending file) and
+/// comes out as saved, with no "came out differently" note.
+#[test]
+fn a_round_past_a_dipping_wall_saved_by_0_69_0_opens_unchanged() {
+    let saved = 1_504.901_549_350_891_4;
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": drafted_tray_fixture("dipping-wall-round-0.69.0.sc")}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let before = opened.model.recomputed;
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(opened.model.recomputed > before, "the round must be built again");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert_eq!(feature_error(&opened, "Foot round"), None);
+    let (counts, volume) = closed_counts(&mut opened);
+    assert_eq!(counts, [11, 25, 16]);
+    assert!((volume - saved).abs() < 1e-6, "{volume} vs {saved}");
+}
+
+/// `dipping-wall-round-refused-0.69.0.sc` was saved by SolidCraft 0.69.0 from
+/// `a_round_refused_past_a_dipping_wall_with_skewed_ends_rolls_on_its_top_edge`'s bracket, its
+/// foot rounded by the parameter R, set from 7.5 to 9 after: the release refused that, so it saved
+/// the bracket without the round, 1073.3335 mm³. Opened now, it is shown and kept as saved, the
+/// rebuild says it came out differently, and Undo shows the round built.
+#[test]
+fn a_round_refused_past_a_dipping_wall_saved_by_0_69_0_now_builds() {
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": drafted_tray_fixture("dipping-wall-round-refused-0.69.0.sc")}));
+    let refused = feature_error(&opened, "Foot round");
+    assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "0.69.0 refused it: {refused:?}");
+    let (counts, saved) = closed_counts(&mut opened);
+    assert_eq!(counts, [8, 18, 12]);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-9 * saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(feature_error(&opened, "Foot round"), None);
+    let (counts, volume) = closed_counts(&mut opened);
+    assert_eq!(counts, [12, 28, 18]);
+    let fill = 345.085_494_536_7 - 2.0 * (11.0 * 81.0 * (1.0 - std::f64::consts::FRAC_PI_4) - 121.5) / 10.0;
+    assert!((volume - saved - fill).abs() < 20.0 * 14.0 * 1e-5, "{volume} vs {}", saved + fill);
+}
+
 /// Two blocks 10 wide and 10 high, saved by SolidCraft 0.69.0 (`solidcraft-cli run --save
 /// --allow-errors`), their upright edge at the origin and top edge along x = 0 chamfered 0.8 and
 /// then the long top edge along y = 0 by the parameter `bevel`, raised from 0.3 to 2, which the
