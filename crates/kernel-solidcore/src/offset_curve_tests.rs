@@ -822,7 +822,8 @@ fn a_short_piece_of_an_arcs_offset_is_kept_beside_a_joined_face() {
             assert_eq!((o.curves.len(), &o.pieces[..]), (1, &[OffsetPiece::Picked][..]), "{o:?}");
             assert!(o.clipped && length(&o.curves[0]) < 1e-3, "{o:?}");
             assert!(points(&o.curves[0], 4).iter().all(|p| p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-3), "{o:?}");
-            assert!(o.spans.iter().all(|[from, to, whole]| (from / whole - 0.5).abs() < 1e-3 && (to / whole - 0.5).abs() < 1e-3), "{o:?}");
+            let halfway = |[from, to, whole]: &[f64; 3]| (from / whole - 0.5).abs() < 1e-3 && (to / whole - 0.5).abs() < 1e-3;
+            assert!(o.spans.iter().all(|s| s.as_ref().is_some_and(halfway)), "{o:?}");
         }
     }
 }
@@ -861,9 +862,10 @@ fn an_arc_whose_offset_runs_off_between_its_ends_is_cut_there() {
 /// second's comes after the first's.
 #[test]
 fn each_curve_says_where_along_its_source_it_comes_from() {
-    let near = |spans: &[[f64; 3]], at: &[[f64; 3]], by: f64| {
-        assert_eq!(spans.len(), at.len(), "{spans:?}");
-        assert!(spans.iter().flatten().zip(at.iter().flatten()).all(|(a, b)| (a - b).abs() < by), "{spans:?} {at:?}");
+    let near = |spans: &[Option<[f64; 3]>], at: &[[f64; 3]], by: f64| {
+        let known: Vec<[f64; 3]> = spans.iter().copied().map(Option::unwrap).collect();
+        assert_eq!(known.len(), at.len(), "{spans:?}");
+        assert!(known.iter().flatten().zip(at.iter().flatten()).all(|(a, b)| (a - b).abs() < by), "{spans:?} {at:?}");
     };
     let (c, s) = (2.0 / 5.0f64.sqrt(), 1.0 / 5.0f64.sqrt());
     let body = flat(&[[0.0, 0.0], [20.0, 0.0], [20.0, 10.0], [12.0 * c, 12.0 * s], [0.0, 16.0]]);
@@ -876,6 +878,26 @@ fn each_curve_says_where_along_its_source_it_comes_from() {
     let o = offset_on_face(&square, 0, OffsetFrom::Curves(&[line(9.0), line(5.5)]), 1.0, Vec3::new(3.0, 3.0, 0.0), TOL).unwrap();
     let l = 3.0 * 2.0f64.sqrt();
     near(&o.spans, &[[0.0, l, 2.0 * l], [l, 2.0 * l, 2.0 * l]], 1e-9);
+}
+
+/// Where along its source a curve comes from is told in mm along it, whatever its parameter does. The
+/// line y = 1 from x = 0 to 10 as a quadratic spline with its middle point at x = 1, x = 2 t + 8 t²,
+/// or at x = 9, x = 18 t - 8 t², or as a line: on a face whose top is at y = 2 but for a tooth from
+/// x = 2.08 to 3, offset 2 up only the tooth's part is on it, from 2.08 to 3 of 10. The parameters
+/// there are 0.4 and 0.5 of the first, 0.122 and 0.181 of the second.
+#[test]
+fn a_curve_says_where_it_comes_from_in_mm_whatever_the_sources_parameter() {
+    let body = flat(&[[0.0, 0.0], [10.0, 0.0], [10.0, 2.0], [3.0, 2.0], [3.0, 5.0], [2.08, 5.0], [2.08, 2.0], [0.0, 2.0]]);
+    let spline =
+        |x: f64| brep::Curve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![[0.0, 1.0, 0.0], [x, 1.0, 0.0], [10.0, 1.0, 0.0]] };
+    let line = brep::Curve::Line { start: [0.0, 1.0, 0.0], end: [10.0, 1.0, 0.0] };
+    for source in [spline(1.0), spline(9.0), line] {
+        let source = [(source, [0.0, 1.0])];
+        let o = offset_on_face(&body, 0, OffsetFrom::Curves(&source), 2.0, Vec3::new(2.5, 4.0, 0.0), TOL).unwrap();
+        assert_eq!(o.spans.len(), 1, "{o:?}");
+        let at = o.spans[0].unwrap();
+        assert!(at.iter().zip([2.08, 3.0, 10.0]).all(|(a, b)| (a - b).abs() < 1e-3), "{at:?} {source:?}");
+    }
 }
 
 /// An edge is read along its face's loop, whichever way its curve runs. Two sheets sewn along x = 20,
@@ -894,7 +916,7 @@ fn an_edges_curves_lie_along_it_as_its_faces_loop_runs() {
             let on = Vec3::new(x, 5.0, 0.0);
             let o = offset_on_face(&body, face_at(&body, on), OffsetFrom::Edge(Vec3::new(20.0, 8.0, 0.0)), 10.0, on, TOL).unwrap();
             assert_eq!(o.pieces[0], OffsetPiece::Picked, "{o:?}");
-            o.spans[0]
+            o.spans[0].unwrap()
         })
         .collect();
     assert_eq!(spans.iter().filter(|[from, to, _]| from > to).count(), 1, "{spans:?}");

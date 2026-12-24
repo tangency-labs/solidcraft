@@ -75,8 +75,8 @@ pub struct FaceOffset {
     /// in mm from the piece's start, and the length of the whole piece (a source's curves one after
     /// the other). An edge starts where its face's loop comes onto it; from and to are as the edge's
     /// own curve runs, so from is the larger where the loop runs against it. It tells the curves of
-    /// one piece apart.
-    pub spans: Vec<[f64; 3]>,
+    /// one piece apart. None where the piece can't be measured.
+    pub spans: Vec<Option<[f64; 3]>>,
     /// What [`OffsetPiece::Picked`] is here: the edge the offset was taken from, or for source
     /// curves the face picked. Another pick on the same faces names the same curves by it.
     pub picked: OffsetPiece,
