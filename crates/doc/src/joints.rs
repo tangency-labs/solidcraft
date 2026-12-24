@@ -4842,7 +4842,12 @@ fn build<'a>(
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);
-            if !(keep_first && nth == 0) {
+            // A flexible subassembly joined to nothing but its own parts stays where the design
+            // has it, so its joints move those parts as they do in the subassembly's own design:
+            // it is not afloat, whichever joint comes first (#36275). Its parts are the solver's
+            // copies: the subassembly's is the group's one occurrence the design has.
+            let on_its_own = group.len() > 1 && worlds.has(hold) && group.iter().filter(|occ| worlds.has(**occ)).count() == 1;
+            if !(on_its_own || keep_first && nth == 0) {
                 afloat.insert(hold);
             }
         }
@@ -5240,8 +5245,8 @@ pub use reach::ball_values_from_rotation_vector;
 #[path = "joints_face.rs"]
 mod face;
 pub use face::{
-    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, named_face_spot, pin_end, round_edge_axis_at,
-    round_end_at, round_ends_at, round_face_end_near,
+    between_face_pick, between_prism_ends, between_round_axis, end_faces, face_is_round, face_name_at, face_names_holding, named_face_spot, pin_end,
+    round_edge_axis_at, round_end_at, round_ends_at, round_face_end_near, single_rim_end,
 };
 #[path = "joints_relations.rs"]
 mod relations;
@@ -5774,6 +5779,34 @@ mod tests {
         let direction = face::x_axis(&doc, &st, 0, Some(&reference), Vec3::new(5.0, 4.0, 2.0)).unwrap().unwrap();
         // Projection from (5, 4, 2) onto the Z axis gives (0, 0, 2).
         assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
+    }
+
+    /// A hole that opens into a cross bore has a circle at its top only: its origin still names
+    /// the face and that end, so it follows the plate (#34468).
+    #[test]
+    fn round_origin_names_the_circular_end_of_a_hole_into_a_cross_bore() {
+        let cut = |a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body| {
+            solidcraft_kernel::boolean(a, b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap()
+        };
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 6.0)).unwrap();
+        let cross = solidcraft_kernel::cylinder(Vec3::new(30.0, -1.0, 3.0), Vec3::Y, 1.55, 22.0).unwrap();
+        let drill = solidcraft_kernel::cylinder(Vec3::new(30.0, 10.0, 3.0), Vec3::Z, 1.25, 4.0).unwrap();
+        let shape = cut(&cut(&plate, &cross), &drill);
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if (radius - 1.25).abs() < 1e-9))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Plate".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(31.25, 10.0, 5.8);
+        let Some(Snap::CircleCenter { face: Some(face), end: Some(end), .. }) = face::single_rim_end(&doc, &st, 0, pick, &names[wall]) else {
+            panic!("the circular end is named");
+        };
+        let round = face::named_round(&doc, &st, 0, pick, &face, Some(&end)).unwrap().unwrap();
+        assert!(round.centre.dist(Vec3::new(30.0, 10.0, 6.0)) < 1e-8);
+        assert!(round.z.dist(Vec3::Z) < 1e-8);
     }
 
     thread_local! {
