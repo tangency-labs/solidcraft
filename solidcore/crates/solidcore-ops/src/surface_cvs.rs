@@ -11,7 +11,7 @@ use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::geom::Rectangle;
-use solidcore::nurbs::knots::is_periodic;
+use solidcore::nurbs::knots::{is_periodic, same_parameter};
 use solidcore::nurbs::math::{CPoint, NOW};
 use solidcore::nurbs::net_check::check_net;
 pub use solidcore::nurbs::net_check::{
@@ -642,13 +642,6 @@ fn side_in(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     }
 }
 
-/// Whether the parameters `a` and `b`, on a range of length `range`, are one but for the rounding
-/// of getting to them: a cone's height is carried to its generator's parameters and back by the
-/// length of the generator, which can move an end by the last place.
-fn same_parameter(a: f64, b: f64, range: f64) -> bool {
-    (a - b).abs() <= 1e-12 * (1.0 + range.abs())
-}
-
 /// The side of the parameter box `domain` a pcurve lies on but for rounding ([`same_parameter`]).
 fn side_rounded(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     let Curve2::Spline { points: uv, .. } = pcurve else {
@@ -656,15 +649,15 @@ fn side_rounded(domain: [[f64; 2]; 2], pcurve: &Curve2) -> Option<Boundary> {
     };
     let [[u0, u1], [v0, v1]] = domain;
     [
-        (0, u0, u1 - u0, Boundary::Left),
-        (0, u1, u1 - u0, Boundary::Right),
-        (1, v0, v1 - v0, Boundary::Bottom),
-        (1, v1, v1 - v0, Boundary::Top),
+        (0, u0, [u0, u1], Boundary::Left),
+        (0, u1, [u0, u1], Boundary::Right),
+        (1, v0, [v0, v1], Boundary::Bottom),
+        (1, v1, [v0, v1], Boundary::Top),
     ]
     .into_iter()
-    .find(|&(k, at, range, _)| {
+    .find(|&(k, at, ends, _)| {
         uv.iter()
-            .all(|p| p.get(k).is_some_and(|&x| same_parameter(x, at, range)))
+            .all(|p| p.get(k).is_some_and(|&x| same_parameter(x, at, ends)))
     })
     .map(|(.., side)| side)
 }
@@ -2153,10 +2146,12 @@ fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     };
     let trimmed = Err(Error::Unsupported("a trimmed face"));
     let whole = [[u0, u1], [v0, v1]];
-    if !face.domain.iter().zip(&whole).all(|(on, of)| {
-        let range = of[1] - of[0];
-        same_parameter(on[0], of[0], range) && same_parameter(on[1], of[1], range)
-    }) {
+    if !face
+        .domain
+        .iter()
+        .zip(&whole)
+        .all(|(on, of)| same_parameter(on[0], of[0], *of) && same_parameter(on[1], of[1], *of))
+    {
         return trimmed;
     }
     let [Loop::Edges { edges }] = face.loops.as_slice() else {
