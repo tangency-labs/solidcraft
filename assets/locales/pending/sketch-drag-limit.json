@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.sketch_drag_limit": "Drag stopped to keep the circled equal-length lines from shrinking to zero."
+  },
+  "ar": {
+    "ui.sketch_drag_limit": "توقف السحب لمنع تقلص الخطوط المتساوية الطول المحددة بدوائر إلى طول صفري."
+  },
+  "de": {
+    "ui.sketch_drag_limit": "Das Ziehen wurde gestoppt, damit die eingekreisten, gleich langen Linien nicht auf Länge null schrumpfen."
+  },
+  "he": {
+    "ui.sketch_drag_limit": "הגרירה נעצרה כדי שהקווים שווי האורך המסומנים בעיגולים לא יתקצרו עד לאורך אפס."
+  },
+  "ja": {
+    "ui.sketch_drag_limit": "丸で示した等長の線分の長さがゼロにならないよう、ドラッグを停止しました。"
+  },
+  "ko": {
+    "ui.sketch_drag_limit": "원으로 표시된 길이가 같은 선분의 길이가 0이 되지 않도록 드래그를 멈췄습니다."
+  },
+  "vi": {
+    "ui.sketch_drag_limit": "Đã dừng kéo để các đoạn thẳng dài bằng nhau được khoanh tròn không co về độ dài bằng 0."
+  },
+  "zh": {
+    "ui.sketch_drag_limit": "已停止拖动，以免圈出的等长线段缩短至零。"
+  }
+}

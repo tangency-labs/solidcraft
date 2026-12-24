@@ -965,6 +965,9 @@ pub struct DragResult {
     pub at: [f64; 2],
     /// Whether work stopped at its budget after making progress: another frame can continue.
     pub retry: bool,
+    /// Equal-length line IDs that stopped a live drag to avoid collapsing to a point.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub collapse_limit: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

@@ -6,11 +6,12 @@ use super::{
 };
 use crate::{
     Budget, CurveKind, Sketch,
-    linalg::{Mat, rref},
     union_find::{find, union},
 };
+use cad_geom::cursor::{above_floor, cursor_direction, limit_scale, stationary, target_step, weighted};
 use cad_geom::det::DetMath;
 use cad_values::Vec2;
+use solidcore_numerics::tangent::{length, null_space, retract};
 use solidcraft_geom::prelude::*;
 
 const MAX_VARIABLES: usize = 400;
@@ -40,7 +41,7 @@ pub fn move_point_towards(
     budget: Option<&mut Budget>,
     valid: impl Fn(&Sketch, &Sketch) -> bool,
 ) -> bool {
-    move_cursor_towards(sk, &[(point, Vec2::X)], target, max_step, budget, valid)
+    move_cursor_towards(sk, &[(point, Vec2::X)], target, max_step, budget, |a, b, _| valid(a, b), None)
 }
 
 /// Move a grabbed position attached to a line toward the cursor. `grab.x` is its fraction
@@ -57,16 +58,84 @@ pub fn move_line_towards(
     budget: Option<&mut Budget>,
     valid: impl Fn(&Sketch, &Sketch) -> bool,
 ) -> bool {
+    let Some(pair) = line_axes(sk, line, grab) else { return false };
+    move_cursor_towards(sk, &pair, target, max_step, budget, |a, b, _| valid(a, b), None)
+}
+
+fn line_axes(sk: &Sketch, line: usize, grab: Vec2) -> Option<[(usize, Vec2); 2]> {
     if !grab.is_finite() {
-        return false;
+        return None;
     }
-    let Some(CurveKind::Line { a, b }) = sk.curves.get(line).map(|c| &c.kind) else { return false };
-    let (Some(pa), Some(pb)) = (sk.point(*a), sk.point(*b)) else { return false };
+    let CurveKind::Line { a, b } = &sk.curves.get(line)?.kind else { return None };
+    let (pa, pb) = (sk.point(*a)?, sk.point(*b)?);
     let d = pb - pa;
-    if !(d.dot(d) > 1e-18 && crate::model::in_range(pa + weighted(d, grab))) {
-        return false;
+    if !(d.len2() > 1e-18 && crate::model::in_range(pa + weighted(d, grab))) {
+        return None;
     }
-    move_cursor_towards(sk, &[(*a, Vec2::new(1.0 - grab.x, -grab.y)), (*b, grab)], target, max_step, budget, valid)
+    Some([(*a, Vec2::new(1.0 - grab.x, -grab.y)), (*b, grab)])
+}
+
+/// A single material point of a linkage. Line coordinates are as in [`move_line_towards`].
+pub enum LinkageGrip {
+    Point(usize),
+    Line { line: usize, grab: Vec2 },
+}
+
+/// Try a live step along a single remaining freedom. Use the previous solution only
+/// to suggest coordinates to hold constant. Check the reduced tangent at each step
+/// and every constraint before accepting the new pose. The caller must
+/// provide the report for this sketch. `None` leaves it unchanged. The probe
+/// limit is `max_step`. A finite `physical_step` bounds longer predictions.
+/// On success return the indices of equal lines that stopped further motion
+/// at the length floor. An ordinary successful drag returns an empty list.
+/// The validator's third argument lists lines guarded here by bounded
+/// steps and the absolute floor. Other lines still need squash protection.
+pub fn move_linkage_towards(
+    sk: &mut Sketch,
+    grip: LinkageGrip,
+    report: &super::SolveReport,
+    target: Vec2,
+    max_step: f64,
+    physical_step: f64,
+    budget: &mut Budget,
+    valid: impl Fn(&Sketch, &Sketch, &[usize]) -> bool,
+) -> Option<Vec<usize>> {
+    if super::cancelled()
+        || !report.ok()
+        || report.dof != 1
+        || report.sliding != 0
+        || report.point_determined.len() != sk.points.len()
+        || report.curve_determined.len() != sk.curves.len()
+    {
+        return None;
+    }
+    let points = report.point_determined.iter().enumerate().filter_map(|(i, &yes)| yes.then_some(i)).collect();
+    let radii = sk
+        .curves
+        .iter()
+        .zip(&report.curve_determined)
+        .enumerate()
+        .filter_map(|(i, (c, &yes))| (yes && matches!(c.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. })).then_some(i))
+        .collect();
+    let hold = Hold { points, radii };
+    let pair;
+    let axes: &[(usize, Vec2)] = match grip {
+        LinkageGrip::Point(p) => &[(p, Vec2::X)],
+        LinkageGrip::Line { line, grab } => {
+            let weights = line_axes(sk, line, grab)?;
+            pair = weights;
+            &pair
+        }
+    };
+    let mut limit = Vec::new();
+    let linkage = Linkage { hold: &hold, physical_step, limit: &mut limit };
+    move_cursor_towards(sk, axes, target, max_step, Some(budget), valid, Some(linkage)).then_some(limit)
+}
+
+struct Linkage<'a> {
+    hold: &'a Hold,
+    physical_step: f64,
+    limit: &'a mut Vec<usize>,
 }
 
 // Both callers' endpoint weights sum to (1, 0): translating the anchors translates the grab.
@@ -76,8 +145,10 @@ fn move_cursor_towards(
     target: Vec2,
     max_step: f64,
     mut budget: Option<&mut Budget>,
-    valid: impl Fn(&Sketch, &Sketch) -> bool,
+    valid: impl Fn(&Sketch, &Sketch, &[usize]) -> bool,
+    mut linkage: Option<Linkage<'_>>,
 ) -> bool {
+    let (hold, prediction) = linkage.as_ref().map_or((None, max_step), |l| (Some(l.hold), l.physical_step));
     let setup_work = sk.points.len().saturating_add(sk.curves.len()).saturating_add(sk.constraints.len()).max(1);
     if !within_budget(&mut budget, setup_work) {
         return false;
@@ -86,7 +157,7 @@ fn move_cursor_towards(
         return false;
     }
     let problem = sk.clone();
-    let mut lay = layout(&problem, &Hold::default());
+    let mut lay = layout(&problem, hold.unwrap_or(&Hold::default()));
     // The ends of a mirror axis are damped heavily so that an edit leaves the axis where it is.
     // Here each step is chosen in the sketch's own freedom, which may move the axis, and only the
     // small correction after it is solved: damped so, that uses up its iterations and the step is
@@ -110,7 +181,9 @@ fn move_cursor_towards(
     }
     let root = find(&mut parent, px);
     let vars: Vec<usize> = (0..lay.n).filter(|v| find(&mut parent, *v) == root).collect();
-    if vars.len() > MAX_VARIABLES {
+    // The linkage reduction has a smaller cap. Leave the remaining
+    // budget for the held solve before evaluating residuals or a Jacobian.
+    if vars.len() > MAX_VARIABLES || (hold.is_some() && vars.len() > 64) {
         return false;
     }
     let sub: Vec<_> =
@@ -134,6 +207,41 @@ fn move_cursor_towards(
         let base = points.first().map_or(Vec2::ZERO, |(p, _)| state.p(*p));
         points.iter().fold(base, |at, (p, w)| at + weighted(state.p(*p) - base, *w))
     };
+    // A grab near a pivot can move less than the linkage. Allow four times
+    // the cursor distance for prediction, subject to driving dimensions.
+    let prediction = if prediction.is_finite() { prediction.min(4.0 * target.dist(position(&x)).max(max_step)).max(max_step) } else { max_step };
+    // Equal lengths can vary together. Bound their change locally rather
+    // than applying the shortest one to the motion of the entire linkage.
+    let mut equal = Vec::new();
+    if hold.is_some() {
+        for (block, _) in &sub {
+            if let super::Block::User(_, crate::ConstraintKind::Equal { a, b }) = block {
+                for &line in [a, b] {
+                    if let Some(CurveKind::Line { a, b }) = problem.curves.get(line).map(|c| &c.kind) {
+                        equal.push((line, (*a, *b)));
+                    }
+                }
+            }
+        }
+    }
+    let vector = |sk: &Sketch, (a, b): (usize, usize)| sk.point(b).unwrap_or_default() - sk.point(a).unwrap_or_default();
+    // Keep a direction at the engine's 1 µm collapse threshold.
+    const MIN_EQUAL_LENGTH: f64 = 1e-3;
+    let guarded: Vec<_> = equal.iter().map(|&(curve, _)| curve).collect();
+    // A jump can flip a line without ever sampling the floor. Only a
+    // bounded step can identify which lines actually prevented motion.
+    let check_equal = |from: &Sketch, to: &Sketch| {
+        let mut short = Vec::new();
+        for &(curve, line) in &equal {
+            let before = vector(from, line);
+            let after = vector(to, line);
+            if !above_floor(before, after, 0.25, MIN_EQUAL_LENGTH)? {
+                short.push(curve);
+            }
+        }
+        Some(short)
+    };
+    let mut handled = false;
     let mut best = problem.clone();
     let mut spent = 0;
     // Held feasibility solves accept up to ACCEPT. A tiny, nearly feasible hard pin can
@@ -156,15 +264,23 @@ fn move_cursor_towards(
             trial_tol = ACCEPT;
         }
         apply(&mut best, &lay, &x);
-        if !in_range(&best) || !valid(&problem, &best) {
+        if !check_equal(&problem, &best).is_some_and(|short| short.is_empty()) {
+            // The starting pose already satisfies ACCEPT. Keep it as the
+            // baseline so a refinement cannot lower the floor or block reversal.
+            best.clone_from(&problem);
+            x = initial_x(&problem, &lay);
+            trial_tol = ACCEPT;
+        } else if !in_range(&best) || !valid(&problem, &best, &guarded) {
             return false;
         }
     }
+    let mut origin = None;
+    let mut steps = 0;
     let mut gain = 1.0_f64;
     for _ in 0..MAX_STEPS {
         let at = position(&x);
         let error = target - at;
-        if error.len() < 1e-7 || spent >= TOTAL_CORRECTION_ITERS {
+        if (error.len() < 1e-7 && (hold.is_none() || steps > 0)) || spent >= TOTAL_CORRECTION_ITERS {
             break;
         }
         let n = vars.len();
@@ -172,16 +288,43 @@ fn move_cursor_towards(
         if !within_budget(&mut budget, jacobian_work) {
             break;
         }
-        let (_, j, _) = local_system(&problem, &lay, &sub, &mut x, &col, n);
-        let Some(z) = null_space(j, &mut budget) else { break };
+        let (residual, j, _) = local_system(&problem, &lay, &sub, &mut x, &col, n);
+        if hold.is_some() {
+            origin.get_or_insert(residual);
+        }
+        if hold.is_some() && j.rows > 96 {
+            break;
+        }
+        let Some((z, corrector)) = null_space(&j, NULL_SPACE_TOL, hold.is_some(), |work| within_budget(&mut budget, work)) else { break };
         if z.is_empty() {
             break;
         }
         let mut direction = target_step(&z, &axes, error);
+        let old_cost = error.dot(error);
+        let minimum_gain = 1e-14 * old_cost.max(1.0);
+        // At the closest point, an ordinary hard pin can force a small
+        // off-path error into the design. Still probe both directions below:
+        // a circle's farthest point is stationary too.
+        let stationary = hold.is_some() && z.first().is_some_and(|q| stationary(q, &direction, &axes, minimum_gain));
         let norm = length(&direction);
         // Adapt to curvature of the reachable locus. Inside a circle the Gauss-Newton
         // cursor step can be arbitrarily small although useful freedom remains.
-        let scale = if norm > 0.0 { gain.min(max_step / norm) } else { gain };
+        let mut scale = if norm > 0.0 { gain.min(prediction / norm) } else { gain };
+        if !equal.is_empty() {
+            if !within_budget(&mut budget, equal.len().saturating_mul(16)) {
+                break;
+            }
+            let delta = |p: usize| {
+                let Some(i) = lay.pvar.get(p).copied().flatten().and_then(|v| col.get(v)).copied().filter(|&i| i < n) else {
+                    return Vec2::ZERO;
+                };
+                Vec2::new(direction.get(i).copied().unwrap_or_default(), direction.get(i + 1).copied().unwrap_or_default())
+            };
+            for &(_, (a, b)) in &equal {
+                // Predict at most 20% to leave room for correction up to 25%.
+                scale = limit_scale(scale, vector(&best, (a, b)), delta(a), delta(b), 0.20);
+            }
+        }
         for v in &mut direction {
             *v *= scale;
         }
@@ -196,8 +339,10 @@ fn move_cursor_towards(
             directions.push((v.iter().map(|x| x * max_step).collect(), true));
             directions.push((v.iter().map(|x| -x * max_step).collect(), true));
         }
-        let old_cost = error.dot(error);
         let mut accepted = None;
+        // Evidence belongs to this search only. A successful backtrack
+        // discards it, even if the next iteration runs out of work.
+        let mut blocked = Vec::new();
         'search: for (direction, probe) in directions {
             if length(&direction) < 1e-12 {
                 continue;
@@ -213,19 +358,47 @@ fn move_cursor_towards(
                         *t += alpha * d;
                     }
                 }
-                let Some((its, residual)) = lm_capped_with_budget(
-                    &problem,
-                    &lay,
-                    &sub,
-                    &vars,
-                    &mut trial,
-                    &col,
-                    CORRECTION_ITERS.min(TOTAL_CORRECTION_ITERS - spent),
-                    budget.as_deref_mut(),
-                ) else {
-                    break 'search;
+                // A failed chord iteration leaves the predictor intact for LM.
+                let quick = corrector.as_ref().and_then(|matrix| {
+                    let eval = residual_work(&lay, &sub);
+                    let bound = alpha * length(&direction) * 0.25;
+                    let charge = |work| {
+                        if spent >= TOTAL_CORRECTION_ITERS || super::cancelled() || !within_budget(&mut budget, eval.saturating_add(work)) {
+                            return false;
+                        }
+                        spent += 1;
+                        true
+                    };
+                    retract(matrix, origin.as_deref()?, z.first()?, &vars, &mut trial, bound, trial_tol, charge, |v| {
+                        system(&problem, &lay, &sub, v, false).0
+                    })
+                });
+                let residual = if let Some(error) = quick {
+                    error
+                } else {
+                    if hold.is_some() && (spent >= TOTAL_CORRECTION_ITERS || super::cancelled() || budget.as_ref().is_some_and(|b| b.exhausted())) {
+                        break 'search;
+                    }
+                    // Only the chord correction bounds its displacement. Shorten
+                    // a longer prediction before allowing LM to correct it.
+                    if prediction > max_step && alpha * length(&direction) > max_step {
+                        continue;
+                    }
+                    let Some((its, residual)) = lm_capped_with_budget(
+                        &problem,
+                        &lay,
+                        &sub,
+                        &vars,
+                        &mut trial,
+                        &col,
+                        CORRECTION_ITERS.min(TOTAL_CORRECTION_ITERS - spent),
+                        budget.as_deref_mut(),
+                    ) else {
+                        break 'search;
+                    };
+                    spent += its.max(1);
+                    residual
                 };
-                spent += its.max(1);
                 if !(residual < trial_tol) {
                     if budget.as_ref().is_some_and(|b| b.exhausted()) {
                         break 'search;
@@ -238,7 +411,7 @@ fn move_cursor_towards(
                 // rounding even along freedom that can't reach it (the far end of a line held only
                 // by its direction): taking such a step for the rounding moved that end a whole
                 // step, and step after step it walked away or collapsed its line to a point (#8944).
-                if !cost.is_finite() || cost >= old_cost - 1e-14 * old_cost.max(1.0) || next.dist(at) < trial_tol {
+                if !cost.is_finite() || cost >= old_cost - minimum_gain || next.dist(at) < trial_tol {
                     continue;
                 }
                 if !within_budget(&mut budget, setup_work.saturating_mul(4)) {
@@ -246,29 +419,68 @@ fn move_cursor_towards(
                 }
                 let mut candidate = best.clone();
                 apply(&mut candidate, &lay, &trial);
-                if !in_range(&candidate) || !valid(&best, &candidate) {
+                let Some(short) = check_equal(&best, &candidate) else {
+                    handled = true;
+                    continue;
+                };
+                handled |= !short.is_empty();
+                if !in_range(&candidate) || !valid(&best, &candidate, &guarded) {
+                    continue;
+                }
+                if !short.is_empty() {
+                    blocked = short;
                     continue;
                 }
                 accepted = Some((trial, candidate, ((if probe { 1.0 } else { scale }) * alpha * 1.5).clamp(1e-8, 1e8)));
                 break 'search;
             }
         }
-        let Some((next, candidate, next_gain)) = accepted else { break };
+        let Some((next, candidate, next_gain)) = accepted else {
+            if spent < TOTAL_CORRECTION_ITERS && !budget.as_ref().is_some_and(|b| b.exhausted()) {
+                handled |= stationary;
+                if !blocked.is_empty()
+                    && let Some(l) = &mut linkage
+                {
+                    blocked.sort_unstable();
+                    blocked.dedup();
+                    *l.limit = blocked;
+                }
+            }
+            break;
+        };
+        steps += 1;
         x = next;
         best = candidate;
-        gain = next_gain;
+        // In one dimension, recompute the projection at the new pose. Carrying
+        // over a clipped gain makes short drags crawl, or overshoot and oscillate.
+        gain = if hold.is_some() { 1.0 } else { next_gain };
+    }
+    if hold.is_some() {
+        if super::cancelled() {
+            return false;
+        }
+        // Keep the current pose at a limit or a settled projection.
+        if steps == 0 {
+            return handled;
+        }
     }
     // Full constraint validation includes constant blocks and disconnected components.
     if max_abs(&system(&best, &lay, &blocks, &mut x, false).0) >= ACCEPT {
         return false;
     }
+    // A long linkage with small steps can reach the iteration limit before
+    // spending its work allowance. Signal the cut for a retry without
+    // charging the steps twice. The engine also checks for actual motion.
+    if hold.is_some()
+        && (steps == MAX_STEPS || spent >= TOTAL_CORRECTION_ITERS)
+        && position(&x).dist(target) >= 1e-7
+        && let Some(budget) = budget
+    {
+        budget.charge(0, true);
+    }
     super::refresh_driven_dimensions(&mut best);
     *sk = best;
     true
-}
-
-fn length(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
 fn in_range(sk: &Sketch) -> bool {
@@ -277,113 +489,6 @@ fn in_range(sk: &Sketch) -> bool {
             .curves
             .iter()
             .all(|c| !matches!(c.kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if !crate::model::radius_in_range(r)))
-}
-
-fn null_space(j: Mat, budget: &mut Option<&mut Budget>) -> Option<Vec<Vec<f64>>> {
-    // A pivot processes at most all rows and columns. A rectangular matrix has at
-    // most as many pivots as its smaller dimension.
-    let reduction_work = j.rows.saturating_mul(j.cols).saturating_mul(j.rows.min(j.cols));
-    if !within_budget(budget, reduction_work) {
-        return None;
-    }
-    // Equilibrate before the rank analysis. A near-zero-length construction line makes its
-    // angle row's entries on that line ~1e7 while the same row's entries on the line it
-    // measures are ~1: per-row scaling alone hides those (physically meaningful) small
-    // entries below the pivot tolerance, and the null space then lets the measured line
-    // rotate freely (#7635). Scaling each column by its largest entry first brings the
-    // row's entries onto one scale; the null vectors are mapped back afterwards.
-    let mut col = vec![0.0_f64; j.cols];
-    for (c, m) in col.iter_mut().enumerate() {
-        for r in 0..j.rows {
-            *m = m.max(j.get(r, c).abs());
-        }
-    }
-    let inv: Vec<f64> = col.iter().map(|m| 1.0 / m.max(1.0)).collect();
-    let mut a = Mat::zeros(j.rows, j.cols);
-    for r in 0..j.rows {
-        let scale = (0..j.cols).map(|c| j.get(r, c).abs() * inv[c]).fold(0.0_f64, f64::max);
-        if scale > 0.0 {
-            for (c, &ic) in inv.iter().enumerate() {
-                a.set(r, c, j.get(r, c) * ic / scale);
-            }
-        }
-    }
-    let pivots = rref(&mut a, NULL_SPACE_TOL);
-    // Only the free directions are orthogonalized. In a nearly determined sketch,
-    // reserving work for a full basis could consume the frame before any motion.
-    let free = a.cols.saturating_sub(pivots.len());
-    let basis_work = a.cols.saturating_mul(free).saturating_mul(free);
-    if !within_budget(budget, basis_work) {
-        return None;
-    }
-    let mut z: Vec<Vec<f64>> = Vec::new();
-    for free in (0..a.cols).filter(|c| !pivots.contains(c)) {
-        let mut v = vec![0.0; a.cols];
-        if let Some(x) = v.get_mut(free) {
-            *x = 1.0;
-        }
-        for (row, &pivot) in pivots.iter().enumerate() {
-            if let Some(x) = v.get_mut(pivot) {
-                *x = -a.get(row, free);
-            }
-        }
-        for (x, &ic) in v.iter_mut().zip(&inv) {
-            *x *= ic;
-        }
-        for _ in 0..2 {
-            for q in &z {
-                let d: f64 = v.iter().zip(q).map(|(a, b)| a * b).sum();
-                for (a, b) in v.iter_mut().zip(q) {
-                    *a -= d * b;
-                }
-            }
-        }
-        let norm = length(&v);
-        if norm.is_finite() && norm > 1e-10 {
-            for x in &mut v {
-                *x /= norm;
-            }
-            z.push(v);
-        }
-    }
-    Some(z)
-}
-
-/// The second weight component multiplies a 90-degree rotation of the endpoint.
-fn weighted(v: Vec2, w: Vec2) -> Vec2 {
-    if w.y == 0.0 { v * w.x } else { Vec2::new(v.x * w.x - v.y * w.y, v.y * w.x + v.x * w.y) }
-}
-
-fn cursor_direction(v: &[f64], axes: &[(usize, Vec2)]) -> Vec2 {
-    axes.iter().fold(Vec2::ZERO, |at, (i, w)| at + weighted(Vec2::new(v.get(*i).copied().unwrap_or(0.0), v.get(*i + 1).copied().unwrap_or(0.0)), *w))
-}
-
-fn target_step(z: &[Vec<f64>], axes: &[(usize, Vec2)], error: Vec2) -> Vec<f64> {
-    let mut a = 0.0;
-    let mut b = 0.0;
-    let mut c = 0.0;
-    for q in z {
-        let Vec2 { x, y } = cursor_direction(q, axes);
-        a += x * x;
-        b += x * y;
-        c += y * y;
-    }
-    let high = 0.5 * (a + c + (a - c).det_hypot(2.0 * b));
-    let low = if high > 0.0 { (a * c - b * b).max(0.0) / high } else { 0.0 };
-    let axis = if a >= c { Vec2::new(high - c, b) } else { Vec2::new(b, high - a) }.normalized().unwrap_or(if a >= c { Vec2::X } else { Vec2::Y });
-    let other = Vec2::new(-axis.y, axis.x);
-    let mut u = if high > 1e-12 { axis * (axis.dot(error) / high) } else { Vec2::ZERO };
-    if low > high * 1e-8 {
-        u += other * (other.dot(error) / low);
-    }
-    let mut step = vec![0.0; z.first().map_or(0, Vec::len)];
-    for q in z {
-        let d = cursor_direction(q, axes).dot(u);
-        for (x, v) in step.iter_mut().zip(q) {
-            *x += d * v;
-        }
-    }
-    step
 }
 
 fn apply(sk: &mut Sketch, lay: &Layout, x: &[f64]) {
@@ -401,5 +506,190 @@ fn apply(sk: &mut Sketch, lay: &Layout, x: &[f64]) {
         {
             *r = *value;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ConstraintKind, solve};
+
+    #[test]
+    fn translating_a_short_perpendicular_does_not_lock_a_slider() {
+        for x in [0., 5000.] {
+            let mut s = Sketch::new();
+            let p = Vec2::new(x, 25.);
+            let d = Vec2::new(0.6, 0.8);
+            let a = s.add_point(p, None).unwrap();
+            let b = s.add_point(p + d.perp() * 20., None).unwrap();
+            let c = s.add_point(p + d * 20., None).unwrap();
+            let q = s.add_point(p + d * 0.2, None).unwrap();
+            for i in [a, b, c] {
+                s.points[i].fixed = true;
+            }
+            let line = |s: &mut Sketch, r| s.add_line(p, s.point(r).unwrap(), Some(a), Some(r), None).unwrap();
+            let upright = line(&mut s, b);
+            let guide = line(&mut s, c);
+            let short = line(&mut s, q);
+            s.add_constraint(ConstraintKind::PointOnCurve { p: q, c: guide }, None).unwrap();
+            s.add_constraint(ConstraintKind::Perpendicular { a: upright, b: short }, None).unwrap();
+            let r = solve(&mut s);
+            let target = p + d * 1.5;
+            let ok = move_linkage_towards(&mut s, LinkageGrip::Point(q), &r, target, 0.3, 1., &mut Budget::frame(), |_, _, _| true);
+
+            assert_eq!(r.dof, 1, "offset {x}");
+            assert!(ok == Some(Vec::new()) && s.point(q).unwrap().dist(target) < 1e-7);
+        }
+    }
+
+    fn equal_links(count: usize, length: f64) -> (Sketch, Vec<usize>, usize) {
+        let mut sk = Sketch::new();
+        let mut lines = Vec::new();
+        for i in 0..count {
+            let a = Vec2::new(0., i as f64 * 10.);
+            let i = sk.add_point(a, None).unwrap();
+            sk.points[i].fixed = true;
+            let line = sk.add_line(a, a + Vec2::X * length, Some(i), None, None).unwrap();
+            sk.add_constraint(ConstraintKind::Horizontal { l: line }, None).unwrap();
+            lines.push(line);
+        }
+        for &b in &lines[1..] {
+            sk.add_constraint(ConstraintKind::Equal { a: lines[0], b }, None).unwrap();
+        }
+        let p = sk.curves[lines[0]].kind.ends().unwrap().1;
+        (sk, lines, p)
+    }
+
+    #[test]
+    fn oversized_linkages_leave_the_frame_budget_for_fallback() {
+        for count in [32, 33] {
+            let (mut sk, _, p) = equal_links(count, 10.);
+            let report = solve(&mut sk);
+            assert_eq!(report.dof, 1);
+            let before = sk.clone();
+            let mut budget = Budget::new(sk.points.len() + sk.curves.len() + sk.constraints.len());
+            let result = move_linkage_towards(&mut sk, LinkageGrip::Point(p), &report, Vec2::X * 9., 0.1, 1., &mut budget, |_, _, _| true);
+            assert_eq!(result, None);
+            assert_eq!(sk, before);
+            // 64 variables attempt the next charge. 66 stop after setup.
+            assert_eq!(budget.exhausted(), count == 32);
+        }
+    }
+
+    #[test]
+    fn initial_refinement_cannot_move_the_equal_length_floor() {
+        let (mut sk, lines, p) = equal_links(2, 0.001);
+        let report = solve(&mut sk);
+        let other = sk.curves[lines[1]].kind.ends().unwrap().1;
+        // A solvable residual between TOL and ACCEPT. Refinement alone
+        // would split it across both lines and shorten the first below 1 µm.
+        sk.points[other].pos.x -= 4e-7;
+        let drag = |sk: &mut Sketch, x| {
+            move_linkage_towards(sk, LinkageGrip::Point(p), &report, Vec2::X * x, 0.001, 1., &mut Budget::frame(), |before, _, _| {
+                assert!(before.point(p).unwrap().x >= 0.001, "a refined pose below the floor became the next baseline");
+                true
+            })
+        };
+        let before = sk.clone();
+        // A failed refinement alone must not suppress fallback when the
+        // previous report no longer describes the available freedom.
+        let mut stale = sk.clone();
+        stale.constraints.remove(1);
+        let unchanged = stale.clone();
+        assert_eq!(drag(&mut stale, -1.), None);
+        assert_eq!(stale, unchanged);
+        assert_eq!(drag(&mut sk, -1.), Some(lines));
+        assert_eq!(sk, before);
+        assert_eq!(drag(&mut sk, 0.01), Some(vec![]));
+        assert!((sk.point(p).unwrap().x - 0.01).abs() < 1e-7);
+    }
+
+    #[test]
+    fn equal_links_stop_before_collapse_and_extend_on_reversal() {
+        let (mut sk, lines, p) = equal_links(2, 10.);
+        let report = solve(&mut sk);
+        assert_eq!(report.dof, 1);
+        for to in [-1., -1., 5.] {
+            let mut budget = Budget::frame();
+            let step = (sk.point(p).unwrap().x.abs() * 0.125).max(0.001);
+            let relative_floor = sk.point(p).unwrap().x * 1e-3;
+            let ok = move_linkage_towards(&mut sk, LinkageGrip::Point(p), &report, Vec2::X * to, step, 1., &mut budget, |_, after, guarded| {
+                after.point(p).unwrap().x >= relative_floor || lines.iter().all(|line| guarded.contains(line))
+            });
+
+            assert_eq!(ok.as_deref(), Some(if to < 0. { &lines[..] } else { &[] }));
+            for &line in &lines {
+                let end = sk.curves[line].kind.ends().unwrap().1;
+                let x = sk.point(end).unwrap().x;
+                if to < 0. {
+                    assert!((0.001..0.002).contains(&x), "{x}");
+                } else {
+                    assert!((x - to).abs() < 1e-7, "{x}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_linkage_step_checks_the_actual_freedom_and_commits_only_valid_motion() {
+        let mut sk = Sketch::new();
+        let p = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: 0, q: p, value: 10.0 }, None).unwrap();
+        let report = solve(&mut sk);
+        assert_eq!(report.dof, 1);
+        let attempt = |sk: &mut Sketch, budget: &mut Budget, allow| {
+            move_linkage_towards(sk, LinkageGrip::Point(p), &report, Vec2::new(10.0, 2.0), 1.0, 1.0, budget, |_, _, _| allow).is_some()
+        };
+        let before = sk.clone();
+        assert!(!attempt(&mut sk, &mut Budget::new(0), true));
+        assert!(!attempt(&mut sk, &mut Budget::frame(), false));
+        let token = crate::cancel::CancelToken::new();
+        token.cancel();
+        assert!(!crate::cancel::within(&token, || attempt(&mut sk, &mut Budget::frame(), true)));
+        assert_eq!(sk, before);
+
+        // A stale report cannot turn a two-dimensional null space into a linkage.
+        let mut free = sk.clone();
+        free.constraints.clear();
+        let start = free.clone();
+        assert!(!attempt(&mut free, &mut Budget::frame(), true));
+        assert_eq!(free, start);
+
+        assert!(attempt(&mut sk, &mut Budget::frame(), true));
+        let at = sk.point(p).unwrap();
+        assert!((at.len() - 10.0).abs() < TOL);
+        assert!(at.dist(Vec2::new(10.0, 2.0).normalized().unwrap() * 10.0) < 1e-5);
+    }
+
+    #[test]
+    fn a_settled_linkage_skips_the_pin_but_can_still_reverse() {
+        let mut sk = Sketch::new();
+        let p = sk.add_point(Vec2::new(10., 0.), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: 0, q: p, value: 10. }, None).unwrap();
+        let report = solve(&mut sk);
+        let drag =
+            |sk: &mut Sketch, target| move_linkage_towards(sk, LinkageGrip::Point(p), &report, target, 1., 1., &mut Budget::frame(), |_, _, _| true);
+        let before = sk.clone();
+        for _ in 0..3 {
+            assert_eq!(drag(&mut sk, Vec2::new(10.00005, 0.)), Some(vec![]));
+            assert_eq!(sk, before);
+        }
+        assert!(drag(&mut sk, Vec2::new(-10., 0.)).is_some());
+        assert!(sk.point(p).unwrap().x < 0.);
+        assert!(drag(&mut sk, Vec2::new(-10., 1.)).is_some());
+        assert!(sk.point(p).unwrap().y > 0.);
+    }
+
+    #[test]
+    fn correcting_a_redundant_row_keeps_the_initial_error_distribution() {
+        // A tiny angular error already within tolerance on a long side. Driving
+        // that angle to exactly zero would violate the opposite side's length.
+        let mut map = crate::linalg::Mat::zeros(2, 2);
+        map.set(0, 0, -1000.0);
+        let mut trial = [0.001, 1.0];
+        let error = retract(&map, &[3e-11, 0.0], &[0.0, 1.0], &[0, 1], &mut trial, 0.25, TOL, |_| true, |v| vec![v[0] / 1000.0 + 3e-11, v[0]]);
+        assert!(error.is_some_and(|e| e < TOL));
+        assert!(trial[0].abs() < TOL);
+        assert_eq!(trial[1], 1.0);
     }
 }

@@ -2611,6 +2611,37 @@ fn cursor_fallback_respects_an_exhausted_live_frame_budget() {
     assert!(pt(&s, "crank.end").dist(nearest) < 1e-4, "scripted motion retains the full cursor objective");
 }
 
+#[test]
+fn a_live_drag_can_turn_an_arm_on_a_long_constrained_base() {
+    let mut s = new_sketch();
+    let mut points: Vec<_> = (0..=24).map(|i| [10 * i, 0]).collect();
+    points.push([240, 10]);
+    let mut ids: Vec<_> = (0..24).map(|i| format!("base{i}")).collect();
+    ids.push("arm".into());
+    run(&mut s, "sketch.line", json!({"points":points,"ids":ids,"infer":false}));
+    for i in 0..24 {
+        let line = format!("base{i}");
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line":line}));
+        run(&mut s, "sketch.dimension", json!({"entities":[line],"value":10}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities":["arm"],"value":10}));
+    let pivot = v(240.0, 0.0);
+    // Close to the pivot a 0.005 mm cursor motion moves the end by nearly 1 mm.
+    for (entity, y, dx, dy) in [("arm.end", 10.0, 1.0, 1.0), ("arm", 5.0, 1.0, 1.0), ("arm", 0.05, 0.005, 0.0)] {
+        let goal = v(dx, y + dy);
+        let r = run(&mut s, "sketch.drag", json!({"entity":entity,"from":[240,y],"to":[240.0+dx,y+dy],"live":true}));
+        let nearest = pivot + goal * (10.0 / goal.len());
+        assert!(pt(&s, "arm.end").dist(nearest) < 1e-4, "{entity}: {r}");
+        assert_eq!(r["retry"], false);
+        assert_eq!(r["sketch"]["dof"], 1);
+        let at = pivot + goal * (y / goal.len());
+        run(&mut s, "sketch.drag", json!({"entity":entity,"from":[at.x,at.y],"to":[240,y],"live":true}));
+        run(&mut s, "sketch.drag_end", json!({}));
+        assert!(pt(&s, "arm.end").dist(v(240.0, 10.0)) < 1e-5);
+        assert!(pt(&s, "base23.end").dist(pivot) < 1e-8);
+    }
+}
+
 fn four_bar_drag_sketch() -> Session {
     let mut s = new_sketch();
     let x = -10.0 + (1600.0 - 400.0 + 52.0 * 52.0) / 104.0;

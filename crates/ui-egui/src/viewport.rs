@@ -693,6 +693,8 @@ pub struct ViewportState {
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
+    /// Equal-length lines blocking this frame's live gesture, in the editing view only.
+    drag_limit: Vec<String>,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -14683,6 +14685,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     }
+    // An interrupted gesture must not keep last frame's explanation. Only
+    // the tile editing the sketch owns it, including an unsnapped retry.
+    if crate::sketch_view::active_sketch(app).is_some() {
+        app.viewport.drag_limit.clear();
+    }
     // Dragging a sketch point of the active sketch moves it; the solver keeps the constraints.
     if app.tool.is_none()
         && app.dialog.is_none()
@@ -14842,8 +14849,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             // Each frame re-solves the sketch only (`live`); the model follows when the drag ends.
             let run_drag = |app: &mut SolveApp, drag_from: Vec2, target: Vec2| -> Vec2 {
                 let params = json!({"entity": id, "with": with, "from": [drag_from.x, drag_from.y], "to": [target.x, target.y], "live": true});
+                app.viewport.drag_limit.clear();
                 match app.session.execute("sketch.drag", &params) {
                     Ok(r) => {
+                        if !resp.drag_stopped()
+                            && let Some(lines) = r.get("collapse_limit").and_then(serde_json::Value::as_array)
+                        {
+                            app.viewport.drag_limit.extend(lines.iter().filter_map(|line| line.as_str().map(str::to_owned)));
+                        }
                         start.fold(&mut app.session.undo);
                         // Budget-limited progress continues even when the mouse stops. A stalled
                         // search asks for no more frames; release gets one bounded final attempt.
@@ -15381,6 +15394,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::sketch_line_arc::paint_mode(app, ui, &painter, &proj);
     crate::design_properties::overlay(app, &painter, &proj);
     crate::sketch_dims::show(app, ui, &proj);
+    paint_drag_limit(app, &painter, &proj);
     // After the constraint glyphs (`sketch_tools::show`), which would cover a pick's number, and
     // after `sketch_dims::show` has dropped the picks whose curve is gone (#28169).
     if let Some(tl) = app.tool.as_ref() {
@@ -15629,6 +15643,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // Nothing to show or time: an idle window skips the layout. The offer is checked too, as its clock
     // runs from the frames `due` sees.
     if !placement_hint
+        && drag_limit(app).is_empty()
         && app.status.is_none()
         && computing_since.is_none()
         && !welds_rebuilding
@@ -17339,6 +17354,38 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         {
             midpoint_marker(painter, screen, v.sel_edge, None);
         }
+    }
+}
+
+pub(crate) fn drag_limit(app: &SolveApp) -> &[String] {
+    if app.viewport.point_drag.is_some() && crate::sketch_view::active_sketch(app).is_some() { &app.viewport.drag_limit } else { &[] }
+}
+
+/// A line at the limit can be smaller than a pixel. Keep the warning
+/// visible even when sketch points and constraint symbols are hidden.
+fn paint_drag_limit(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
+    let lines = drag_limit(app);
+    if lines.is_empty() {
+        return;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = app.session.active_sketch.and_then(|sid| st.sketch(sid)) else { return };
+    let t = Tokens::view();
+    let screen = |i| ss.sketch.point(i).and_then(|p| proj.to_screen(ss.plane.to_world(p)));
+    for id in lines {
+        let Some(CurveKind::Line { a, b }) = ss.sketch.curve_index(id).and_then(|i| ss.sketch.curves.get(i)).map(|c| &c.kind) else { continue };
+        let (Some(a), Some(b)) = (screen(*a), screen(*b)) else { continue };
+        let at = a.lerp(b, 0.5);
+        // Four ticks distinguish a drag limit from an open profile end.
+        for stroke in [Stroke::new(5.0, t.sketch_halo), Stroke::new(2.5, t.warning)] {
+            painter.circle_stroke(at, 12.0, stroke);
+            for d in [vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)] {
+                painter.line_segment([at + d * 9.0, at + d * 17.0], stroke);
+            }
+        }
+        painter.line_segment([a, b], Stroke::new(3.0, t.warning));
+        painter.circle_filled(at, 3.0, t.warning);
+        crate::scenario::publish_handle(&format!("drag_limit:{id}"), at);
     }
 }
 

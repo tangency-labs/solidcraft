@@ -232,6 +232,23 @@ impl Vec3Geom for Vec3 {
     }
 }
 
+/// Cosine of the angle between two planar vectors and its derivatives
+/// with respect to the first and second vector, in that order. The caller
+/// supplies the product of lengths below which it clamps the denominator.
+/// At the clamp the derivative is ambiguous.
+#[must_use]
+pub fn cosine_with_gradient(u: Vec2, v: Vec2, min_product: f64) -> Option<(f64, Vec2, Vec2)> {
+    let (lu, lv) = (u.len(), v.len());
+    let scale = lu * lv;
+    if !(scale > min_product && scale > 0.0 && scale.is_finite()) {
+        return None;
+    }
+    let cos = u.dot(v) / scale;
+    let du = v / scale - u * (cos / (lu * lu));
+    let dv = u / scale - v * (cos / (lv * lv));
+    (cos.is_finite() && du.is_finite() && dv.is_finite()).then_some((cos, du, dv))
+}
+
 /// The squared length under which a line's direction is taken as no direction.
 const NO_DIRECTION_SQ: f64 = 1.0e-24;
 
@@ -594,6 +611,22 @@ mod tests {
         assert_eq!(near(v(5., 10., 7.), v(0.01, 0., 1.), 1e6), None);
         assert_eq!(near(v(5., 10., 7.), v(0., 0., 0.), 1e6), None);
         assert_eq!(near(v(f64::NAN, 10., 7.), v(0., -1., 0.), 1e6), None);
+    }
+
+    #[test]
+    fn cosine_derivatives_respect_length_and_direction() {
+        let u = Vec2::new(2., 0.);
+        let v = Vec2::new(3., 4.);
+        let (cos, du, dv) = cosine_with_gradient(u, v, 0.).unwrap();
+        // cos = 3/5. Rotation of u changes cos by 4/5 per radian.
+        // Rotating v changes it by the opposite amount. Scaling either
+        // vector alone leaves cos unchanged.
+        assert!((cos - 0.6).abs() < 1e-14);
+        assert!((du.dot(u.perp()) - 0.8).abs() < 1e-14);
+        assert!((dv.dot(v.perp()) + 0.8).abs() < 1e-14);
+        assert!(du.dot(u).abs() < 1e-14 && dv.dot(v).abs() < 1e-14);
+        assert!(cosine_with_gradient(u, v, 10.).is_none());
+        assert!(cosine_with_gradient(Vec2::ZERO, v, 0.).is_none());
     }
 
     #[test]

@@ -16,7 +16,7 @@ use solidcraft_geom::prelude::*;
 use std::f64::consts::{PI, TAU};
 
 use cad_values::Vec2;
-use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, Sketch, conic_rho_from_point};
+use solidcraft_sketch::{Analysis, Budget, ConstraintKind, CurveKind, Hold, LinkageGrip, Sketch, conic_rho_from_point};
 
 use super::{Ent, Left, counted_solve};
 
@@ -219,12 +219,75 @@ pub(super) fn drag_entity(
     // The sketch as the drag found it: no step may press one of its lines to no length.
     let mut as_found = Geometry::default();
     as_found.take(sk);
+    let cursor_step = |sk: &Sketch, points: &[bool], radii: &[bool]| {
+        let (size, driving) = smallest_size(sk, &hold, Some(Group { points, radii }));
+        let step = (size * SHORT_STEP_FRACTION).min(path.length()).max(MIN_STEP);
+        (step, driving * SHORT_STEP_FRACTION)
+    };
+    let valid = |before: &Sketch, after: &Sketch, guarded: &[usize]| {
+        let mut geometry = Geometry::default();
+        geometry.take(before);
+        !geometry.sweep_wrapped(after)
+            && !geometry.shrank(after)
+            && !geometry.flung(after, reach)
+            && !as_found.squashed(after, guarded)
+            && solidcraft_sketch::fillets_kept(before, after)
+    };
+    let followed_drag = |sk: &Sketch, moving, spent: bool, collapse_limit| {
+        let at = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
+        let reached = start.zip(at).map_or(0.0, |(start, at)| {
+            let d = to - start;
+            if at.dist(to) < 1e-6 || d.dot(d) == 0.0 { 1.0 } else { ((at - start).dot(d) / d.dot(d)).clamp(0.0, 1.0) }
+        });
+        let retry = spent && start.zip(at).is_some_and(|(a, b)| a.dist(b) > 1e-9);
+        (Dragged { reached, moving, line_grab, retry, collapse_limit }, Left::Solved)
+    };
+    let mut solves = Solves::default();
+    // A single freedom usually cannot satisfy both coordinates of a hard pin.
+    // On a large linkage it can consume the whole frame before cursor projection.
+    // Try the constrained cursor first if the previous analysis still applies.
+    if let (Some(budget), Some(ss)) = (frame.as_mut(), solved)
+        && with.is_empty()
+        && keep.is_none()
+        && natural.is_empty()
+        && ss.report.dof == 1
+        && ss.report.sliding == 0
+        && ss.report.ok()
+        && sk.patterns.is_empty()
+        && sk.groups.is_empty()
+        && sk.offsets.is_empty()
+        && sk.equations.is_empty()
+        && sk.wires.is_empty()
+        && sk.curves.iter().all(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Circle { .. }))
+        && same_linkage_pose(sk, &ss.sketch)
+        && let Some(grip) = match (e, line_grab) {
+            (Ent::Point(q), _) => Some(LinkageGrip::Point(q)),
+            (_, Some(g)) => Some(LinkageGrip::Line { line: g.curve, grab: g.local }),
+            _ => None,
+        }
+    {
+        let (points, radii) = sk.coupled(&hold.points, &hold.radii);
+        // Roughly 40 columns or more before reduction. Leave small drags and
+        // components with no determined points on the held path.
+        if points.iter().filter(|&&p| p).count() >= 20 && points.iter().zip(&ss.report.point_determined).any(|(&p, &fixed)| p && fixed) {
+            let (max_step, physical) = cursor_step(sk, &points, &radii);
+            let followed = solidcraft_sketch::move_linkage_towards(sk, grip, &ss.report, to, max_step, physical, budget, valid);
+            #[cfg(test)]
+            {
+                solves.work = budget.spent();
+                solves.cut = budget.exhausted();
+                last_drag::set(solves);
+            }
+            if let Some(limit) = followed {
+                return followed_drag(sk, moving, budget.exhausted(), limit);
+            }
+        }
+    }
     // Only success matters to these solves: the degrees of freedom of a sketch with the entity
     // held are not the sketch's. Each is seeded on the last solved state (`last`), so what the
     // constraints pin down keeps the orientation it had there. A failed or wrapping step is
     // undone (a failed solve leaves the step placed). Also returns whether the decomposition ran
     // out of budget.
-    let mut solves = Solves::default();
     // Whether the sketch follows step `t` (with the tangent lines' far ends held, else free).
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
@@ -252,7 +315,7 @@ pub(super) fn drag_entity(
             Step::Failed
         } else if last.sweep_wrapped(sk) {
             Step::Wrapped
-        } else if last.flung(sk, reach) || as_found.squashed(sk) {
+        } else if last.flung(sk, reach) || as_found.squashed(sk, &[]) {
             Step::Failed
         } else {
             return Step::Solved;
@@ -416,19 +479,10 @@ pub(super) fn drag_entity(
         && (failed.is_some() || line_grab.and_then(|g| g.point(sk)).is_some_and(|at| at.dist(to) > 1e-7))
     {
         let (points, radii) = sk.coupled(&hold.points, &hold.radii);
-        let size = smallest_size(sk, &hold, Some(Group { points: &points, radii: &radii }));
-        let max_step = (size * SHORT_STEP_FRACTION).min(path.length()).max(MIN_STEP);
+        let (max_step, _) = cursor_step(sk, &points, &radii);
         #[cfg(test)]
         let spent = frame.as_ref().map_or(0, Budget::spent);
-        let valid = |before: &Sketch, after: &Sketch| {
-            let mut geometry = Geometry::default();
-            geometry.take(before);
-            !geometry.sweep_wrapped(after)
-                && !geometry.shrank(after)
-                && !geometry.flung(after, reach)
-                && !as_found.squashed(after)
-                && solidcraft_sketch::fillets_kept(before, after)
-        };
+        let valid = |a: &Sketch, b: &Sketch| valid(a, b, &[]);
         let followed = match (e, line_grab) {
             (Ent::Point(q), _) => solidcraft_sketch::move_point_towards(sk, q, to, max_step, frame.as_mut(), valid),
             (_, Some(g)) => solidcraft_sketch::move_line_towards(sk, g.curve, g.local, to, max_step, frame.as_mut(), valid),
@@ -457,14 +511,7 @@ pub(super) fn drag_entity(
             }
             #[cfg(test)]
             last_drag::set(solves);
-            let at = line_grab.and_then(|g| g.point(sk)).or_else(|| if let Ent::Point(q) = e { sk.point(q) } else { None });
-            let reached = start.zip(at).map_or(0.0, |(start, at)| {
-                let d = to - start;
-                if at.dist(to) < 1e-6 || d.dot(d) == 0.0 { 1.0 } else { ((at - start).dot(d) / d.dot(d)).clamp(0.0, 1.0) }
-            });
-            let spent = out_of_frame || frame.as_ref().is_some_and(Budget::exhausted);
-            let retry = spent && start.zip(at).is_some_and(|(a, b)| a.dist(b) > 1e-9);
-            return (Dragged { reached, moving, line_grab, retry }, Left::Solved);
+            return followed_drag(sk, moving, out_of_frame || frame.as_ref().is_some_and(Budget::exhausted), Vec::new());
         }
     }
     #[cfg(test)]
@@ -479,7 +526,73 @@ pub(super) fn drag_entity(
         None => Left::Unsolved,
     };
     // The next frame goes on only from progress: a grab that can't move asks for no more.
-    (Dragged { reached: good, moving, line_grab, retry: out_of_frame && good > 0.0 }, left)
+    (Dragged { reached: good, moving, line_grab, retry: out_of_frame && good > 0.0, collapse_limit: Vec::new() }, left)
+}
+
+/// Release re-evaluates the model without writing the refined coordinates
+/// back to the document. A subsequent gesture can therefore see two solved
+/// versions of the same pose. Compare in scratch space only. The cursor
+/// still builds and validates its own system on the actual edit.
+fn same_linkage_pose(stored: &Sketch, evaluated: &Sketch) -> bool {
+    if stored == evaluated {
+        return true;
+    }
+    // Match the cursor's position stopping distance, below the solver's
+    // acceptance threshold. Keep locked coordinates and driving data exact.
+    const ROUNDING: f64 = 1e-7;
+    let mut pose = stored.clone();
+    for ((p, q), locked) in pose.points.iter_mut().zip(&evaluated.points).zip(stored.locked_points()) {
+        if !locked && p.pos.dist(q.pos) < ROUNDING {
+            p.pos = q.pos;
+        }
+    }
+    for (a, b) in pose.constraints.iter_mut().zip(&evaluated.constraints) {
+        if a.driven
+            && b.driven
+            && let (Some(x), Some(y)) = (a.kind.value(), b.kind.value())
+            && (x - y).abs() < ROUNDING
+        {
+            a.kind.set_value(y);
+        }
+    }
+    pose == *evaluated
+}
+
+#[test]
+fn only_lines_guarded_by_the_linkage_skip_the_relative_squash_check() {
+    let mut sk = Sketch::new();
+    let guarded = sk.add_line(Vec2::ZERO, Vec2::X * 10., None, None, None).unwrap();
+    let other = sk.add_line(Vec2::Y, Vec2::Y + Vec2::X * 10., None, None, None).unwrap();
+    let mut start = Geometry::default();
+    start.take(&sk);
+    let end = sk.curves[guarded].kind.ends().unwrap().1;
+    sk.points[end].pos.x = 0.005;
+    assert!(start.squashed(&sk, &[]));
+    assert!(!start.squashed(&sk, &[guarded]));
+    let end = sk.curves[other].kind.ends().unwrap().1;
+    sk.points[end].pos.x = 0.005;
+    assert!(start.squashed(&sk, &[guarded]));
+}
+
+#[test]
+fn pose_matching_keeps_locks_and_driving_values_exact() {
+    let mut stored = Sketch::new();
+    let p = stored.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+    stored.add_constraint(ConstraintKind::Distance { p: 0, q: p, value: 10.0 }, None).unwrap();
+    let mut evaluated = stored.clone();
+    evaluated.points[p].pos.y = 1e-9;
+    assert!(same_linkage_pose(&stored, &evaluated));
+    evaluated.points[p].pos.y = 1e-5;
+    assert!(!same_linkage_pose(&stored, &evaluated));
+    evaluated.points[p].pos.y = 0.0;
+    evaluated.points[0].pos.y = 1e-9;
+    assert!(!same_linkage_pose(&stored, &evaluated));
+    evaluated.points[0].pos.y = 0.0;
+    evaluated.constraints[0].kind.set_value(10.0 + 1e-9);
+    assert!(!same_linkage_pose(&stored, &evaluated));
+    stored.constraints[0].driven = true;
+    evaluated.constraints[0].driven = true;
+    assert!(same_linkage_pose(&stored, &evaluated));
 }
 
 /// The held solves of one drag: how many, their shared work (including cursor correction),
@@ -641,6 +754,7 @@ pub(super) struct Dragged {
     pub line_grab: Option<LineGrab>,
     /// Cursor work stopped at its budget after making progress; another frame can continue.
     pub retry: bool,
+    pub collapse_limit: Vec<usize>,
 }
 
 impl Dragged {
@@ -716,12 +830,14 @@ impl Geometry {
     /// Did the step press a line to (nearly) no length: under 1/1000 of what it had when this
     /// geometry was taken? A line with no length has no direction left for the constraints on
     /// it, so an end dragged past the point where its line would have to turn over stops there.
-    fn squashed(&self, sk: &Sketch) -> bool {
-        self.curves.iter().any(|(kind, _)| {
+    /// The linkage solver bounds each step of its Equal lines and checks
+    /// an absolute floor. A relative floor would stop long links too soon.
+    fn squashed(&self, sk: &Sketch, guarded: &[usize]) -> bool {
+        self.curves.iter().enumerate().any(|(i, (kind, _))| {
             let CurveKind::Line { a, b } = *kind else { return false };
             let (Some(a0), Some(b0)) = (self.pos.get(a), self.pos.get(b)) else { return false };
             let before = a0.dist(*b0);
-            before > 1e-3 && sk.point(a).zip(sk.point(b)).is_some_and(|(a1, b1)| a1.dist(b1) < before * 1e-3)
+            before > 1e-3 && sk.point(a).zip(sk.point(b)).is_some_and(|(a1, b1)| a1.dist(b1) < before * 1e-3) && !guarded.contains(&i)
         })
     }
 
@@ -1025,11 +1141,11 @@ fn plan_group(sk: &Sketch, e: Ent, with: &[Ent], d: Vec2) -> Option<(Path, Hold)
 /// step, found without grouping the sketch.
 fn step_count(sk: &Sketch, hold: &Hold, length: f64, fraction: f64) -> usize {
     let step = |size: f64| (size * fraction).max(MIN_STEP);
-    if length <= step(smallest_size(sk, hold, None)) {
+    if length <= step(smallest_size(sk, hold, None).0) {
         return 1;
     }
     let (points, radii) = sk.coupled(&hold.points, &hold.radii);
-    steps(length, step(smallest_size(sk, hold, Some(Group { points: &points, radii: &radii }))))
+    steps(length, step(smallest_size(sk, hold, Some(Group { points: &points, radii: &radii })).0))
 }
 
 /// What a solve moves together: per point and per curve radius.
@@ -1079,7 +1195,9 @@ fn extent(sk: &Sketch) -> f64 {
 /// over, so it does not shrink the steps. Nor does a distance between two held points (the
 /// dragged line's own length): held geometry moves as one. A circle's radius counts when the
 /// solve moves the radius itself (not merely its centre).
-fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
+/// Return the minimum both including and excluding Equal lines. The live
+/// linkage predictor limits those lines individually as their lengths vary.
+fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> (f64, f64) {
     // Point lists are built only to test a size smaller than the smallest so far against the
     // group; without a group nothing is built.
     let in_group = |points: &dyn Fn() -> Vec<usize>, curves: &[usize]| group.is_none_or(|g| g.has(&points(), curves));
@@ -1091,6 +1209,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     };
     let line_length = |l: usize| super::line_pts(sk, l).map(|(a, b)| a.dist(b));
     let points = |k: &ConstraintKind| sk.constraint_points(k);
+    let mut equal = f64::INFINITY;
     let mut min = f64::INFINITY;
     let mut take = |size: f64, counts: &dyn Fn() -> bool| {
         let size = size.abs();
@@ -1101,8 +1220,12 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
     for k in sk.constraints.iter().filter(|k| !k.driven).map(|k| &k.kind) {
         match *k {
             ConstraintKind::Equal { a, b } => {
-                if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min) {
-                    take(v, &|| in_group(&|| points(k), &[]));
+                if let Some(v) = line_length(a).into_iter().chain(line_length(b)).reduce(f64::min)
+                    && v > 1e-9
+                    && v < equal
+                    && in_group(&|| points(k), &[])
+                {
+                    equal = v;
                 }
             }
             ConstraintKind::Radius { c, value } => take(value, &|| radius_in_group(c)),
@@ -1123,7 +1246,7 @@ fn smallest_size(sk: &Sketch, hold: &Hold, group: Option<Group>) -> f64 {
             take(r, &|| radius_in_group(c));
         }
     }
-    min
+    (min.min(equal), min)
 }
 
 /// The length a driving dimension sets (a linear diameter's radius), if it sets one.

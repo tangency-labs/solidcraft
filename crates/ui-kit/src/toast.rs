@@ -37,6 +37,7 @@ pub enum Action {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lead {
     Dot(bool),
+    Warning,
     Spinner,
 }
 
@@ -305,6 +306,7 @@ pub fn show(ui: &egui::Ui, free: Rect, place: Place, text: String, lead: Lead, a
     let dot = pos2(r.left() + t.space_14, r.center().y.min(r.top() + inset.y + galley.size().y / 2.0));
     match lead {
         Lead::Spinner => egui::Spinner::new().size(t.space_12).color(t.text).paint_at(ui, Rect::from_center_size(dot, vec2(t.space_12, t.space_12))),
+        Lead::Warning => drop(painter.circle_filled(dot, 3.0, t.warning)),
         Lead::Dot(error) => drop(painter.circle_filled(dot, 3.0, if error { t.error } else { t.text })),
     }
     let text_top = r.min + inset;

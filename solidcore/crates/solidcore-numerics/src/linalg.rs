@@ -4,23 +4,34 @@
 /// Row-major dense matrix.
 #[derive(Clone, Debug)]
 pub struct Mat {
+    /// Number of rows.
     pub rows: usize,
+    /// Number of columns.
     pub cols: usize,
+    /// Entries in row-major order.
     pub data: Vec<f64>,
 }
 
 impl Mat {
+    /// A zero matrix of the given shape.
     pub fn zeros(rows: usize, cols: usize) -> Mat {
-        Mat { rows, cols, data: vec![0.0; rows.saturating_mul(cols)] }
+        Mat {
+            rows,
+            cols,
+            data: vec![0.0; rows.saturating_mul(cols)],
+        }
     }
+    /// Read an entry, returning zero outside the storage.
     pub fn get(&self, r: usize, c: usize) -> f64 {
         self.data.get(r * self.cols + c).copied().unwrap_or(0.0)
     }
+    /// Replace a stored entry.
     pub fn set(&mut self, r: usize, c: usize, v: f64) {
         if let Some(x) = self.data.get_mut(r * self.cols + c) {
             *x = v;
         }
     }
+    /// Increment a stored entry.
     pub fn add(&mut self, r: usize, c: usize, v: f64) {
         if let Some(x) = self.data.get_mut(r * self.cols + c) {
             *x += v;
@@ -50,7 +61,12 @@ pub fn solve_counted(a: Mat, b: Vec<f64>, ops: &mut f64) -> Option<Vec<f64>> {
 /// [`solve_counted`] that gives up (`None`) once `stop` answers true: it asks before each pivot
 /// column, so a large system stops part way through its elimination. Until then the same
 /// arithmetic, so the same solution.
-pub fn solve_unless(mut a: Mat, mut b: Vec<f64>, ops: &mut f64, stop: &dyn Fn() -> bool) -> Option<Vec<f64>> {
+pub fn solve_unless(
+    mut a: Mat,
+    mut b: Vec<f64>,
+    ops: &mut f64,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<f64>> {
     let n = a.rows;
     if a.cols != n || b.len() != n || n.checked_mul(n) != Some(a.data.len()) {
         return None;
@@ -68,7 +84,7 @@ pub fn solve_unless(mut a: Mat, mut b: Vec<f64>, ops: &mut f64, stop: &dyn Fn() 
                 piv = r;
             }
         }
-        if !(best > 1e-300) || !best.is_finite() {
+        if best <= 1e-300 || !best.is_finite() {
             return None;
         }
         a.swap_rows(k, piv);
@@ -123,20 +139,51 @@ fn reduce_for_analysis(a: &mut Mat, tol: f64) -> Vec<usize> {
     reduce(a, tol, &mut 0.0, f64::INFINITY, true).unwrap_or_default()
 }
 
-fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) -> Option<Vec<usize>> {
+fn reduce(
+    a: &mut Mat,
+    tol: f64,
+    ops: &mut f64,
+    budget: f64,
+    strongest: bool,
+) -> Option<Vec<usize>> {
+    reduce_columns(a, tol, ops, budget, strongest, a.cols)
+}
+
+/// Use the same strongest-pivot rule as sketch diagnostics so a weak early
+/// column cannot spuriously lock a linkage. Carry the right-hand sides
+/// through the row operations without pivoting on them.
+pub(crate) fn rref_with_rhs(a: &mut Mat, columns: usize, tol: f64) -> Option<Vec<usize>> {
+    reduce_columns(a, tol, &mut 0.0, f64::INFINITY, true, columns)
+}
+
+fn reduce_columns(
+    a: &mut Mat,
+    tol: f64,
+    ops: &mut f64,
+    budget: f64,
+    strongest: bool,
+    columns: usize,
+) -> Option<Vec<usize>> {
+    if a.rows.checked_mul(a.cols) != Some(a.data.len()) || columns > a.cols {
+        return None;
+    }
     let mut pivots = Vec::new();
     let mut row = 0;
     let mut support = Support::of(a);
     // The columns not pivoted on yet, where the strongest pivot is looked for.
     let mut open = vec![0; support.words];
-    (0..a.cols).for_each(|c| set_bit(&mut open, c));
-    for next in 0..a.cols {
+    (0..columns).for_each(|c| set_bit(&mut open, c));
+    for next in 0..columns {
         if row >= a.rows {
             break;
         }
         let mut piv = row;
         let mut col = if strongest { 0 } else { next };
-        let mut best = if strongest { 0.0 } else { a.get(row, next).abs() };
+        let mut best = if strongest {
+            0.0
+        } else {
+            a.get(row, next).abs()
+        };
         for r in row..a.rows {
             if strongest {
                 // Neither a row's zero nor an earlier pivot column, all zeros or NaN below its
@@ -162,7 +209,7 @@ fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) ->
                 }
             }
         }
-        if !(best > tol) {
+        if best.partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
             if strongest {
                 break;
             }
@@ -192,11 +239,17 @@ fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) ->
             // Row by row on slices: the same operations in the same order as element by element.
             let cols = a.cols;
             let (lo, hi) = (row.min(r), row.max(r));
-            let (head, tail) = a.data.split_at_mut(hi * cols);
+            let (head, tail) = a.data.split_at_mut_checked(hi * cols)?;
             let (pivot, target) = if row < r {
-                (head.get(lo * cols..lo * cols + cols)?, tail.get_mut(..cols)?)
+                (
+                    head.get(lo * cols..lo * cols + cols)?,
+                    tail.get_mut(..cols)?,
+                )
             } else {
-                let (p, t) = (tail.get(..cols)?, head.get_mut(lo * cols..lo * cols + cols)?);
+                let (p, t) = (
+                    tail.get(..cols)?,
+                    head.get_mut(lo * cols..lo * cols + cols)?,
+                );
                 (p, t)
             };
             // Outside both rows' supports the update adds -f times the pivot row's zero to the
@@ -207,8 +260,8 @@ fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) ->
                 for w in 0..support.words {
                     let (bits, mut left) = (support.word(r, w) | support.word(row, w), 0);
                     let span = w * 64..w * 64 + 64;
-                    if bits == u64::MAX
-                        && let (Some(xs), Some(vs)) = (target.get_mut(span.clone()), pivot.get(span))
+                    if let (u64::MAX, Some(xs), Some(vs)) =
+                        (bits, target.get_mut(span.clone()), pivot.get(span))
                     {
                         #[cfg(test)]
                         touched(64);
@@ -258,7 +311,11 @@ impl Support {
     /// Every entry of `a` but +0.0, each row's zero being +0.0.
     fn of(a: &Mat) -> Support {
         let words = a.cols.div_ceil(64);
-        let mut s = Support { words, bits: vec![0; a.rows.saturating_mul(words)], zero: vec![0.0; a.rows] };
+        let mut s = Support {
+            words,
+            bits: vec![0; a.rows.saturating_mul(words)],
+            zero: vec![0.0; a.rows],
+        };
         for r in 0..a.rows {
             s.reset(r, (0..a.cols).map(|c| a.get(r, c)), 0.0);
         }
@@ -293,8 +350,14 @@ impl Support {
 
     /// The columns of row `r` set in `mask` too, in order.
     fn ones<'a>(&'a self, r: usize, mask: &'a [u64]) -> impl Iterator<Item = usize> + 'a {
-        let row = self.bits.get(r * self.words..(r + 1) * self.words).unwrap_or_default();
-        row.iter().zip(mask).enumerate().flat_map(|(w, (b, m))| ones(b & m, w))
+        let row = self
+            .bits
+            .get(r * self.words..(r + 1) * self.words)
+            .unwrap_or_default();
+        row.iter()
+            .zip(mask)
+            .enumerate()
+            .flat_map(|(w, (b, m))| ones(b & m, w))
     }
 
     fn zero_of(&self, r: usize) -> f64 {
@@ -364,7 +427,7 @@ impl Reduced {
 
     /// [`determined_vars`] of the matrix.
     pub fn determined(&self) -> (Vec<bool>, usize) {
-        determined_from(&self.a, self.pivots.clone(), self.tol)
+        determined_from(&self.a, &self.pivots, self.tol)
     }
 
     /// The null space read on the columns `cols`: per free column, the entries on `cols` of the
@@ -407,7 +470,9 @@ pub fn null_mix(j: &Mat, tol: f64, weight: impl Fn(usize) -> f64) -> (Vec<f64>, 
     let free = (0..a.cols).filter(|c| !pivots.contains(c));
     for (k, f) in free.enumerate() {
         // A pivot row reads x_pivot + a[r][f]·x_f = 0 for this basis vector.
-        let peak = (0..pivots.len()).map(|r| a.get(r, f).abs()).fold(1.0_f64, f64::max);
+        let peak = (0..pivots.len())
+            .map(|r| a.get(r, f).abs())
+            .fold(1.0_f64, f64::max);
         let w = weight(k) / peak;
         if let Some(x) = n.get_mut(f) {
             *x += w;
@@ -429,7 +494,7 @@ pub fn rank_counted(j: &Mat, tol: f64, ops: &mut f64, budget: f64) -> Option<usi
 }
 
 /// [`determined_vars`] from the reduced matrix and its pivots.
-fn determined_from(a: &Mat, pivots: Vec<usize>, tol: f64) -> (Vec<bool>, usize) {
+fn determined_from(a: &Mat, pivots: &[usize], tol: f64) -> (Vec<bool>, usize) {
     let rank = pivots.len();
     let free: Vec<usize> = (0..a.cols).filter(|c| !pivots.contains(c)).collect();
     let mut det = vec![true; a.cols];
@@ -440,8 +505,9 @@ fn determined_from(a: &Mat, pivots: Vec<usize>, tol: f64) -> (Vec<bool>, usize) 
     }
     // Null vector for free column f: x_f = 1, x_pivot(r) = -a[r][f].
     for (r, pc) in pivots.iter().enumerate() {
-        if free.iter().any(|f| a.get(r, *f).abs() > tol)
-            && let Some(d) = det.get_mut(*pc)
+        if let Some(d) = det
+            .get_mut(*pc)
+            .filter(|_| free.iter().any(|f| a.get(r, *f).abs() > tol))
         {
             *d = false;
         }
@@ -451,7 +517,25 @@ fn determined_from(a: &Mat, pivots: Vec<usize>, tol: f64) -> (Vec<bool>, usize) 
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::indexing_slicing, clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn linkage_reduction_preserves_freedom_and_carries_the_rhs() {
+        // The first two rows differ by finite-difference noise. Pivoting on
+        // their first column amplifies that noise from 1e-9 to about 1e-5.
+        let mut a = Mat {
+            rows: 3,
+            cols: 4,
+            data: vec![1e-4, 0., 1., 2., 1e-4 + 1e-9, 0., 1., 2., 0., 1., 0.5, 4.],
+        };
+        // The largest entries belong to the right-hand side. Only the
+        // coefficients can pivot, and the free variable can stay at zero.
+        let pivots = rref_with_rhs(&mut a, 3, 1e-7).unwrap();
+        assert_eq!(pivots, [2, 1]);
+        assert_eq!(a.get(0, 3), 2.);
+        assert_eq!(a.get(1, 3), 3.);
+    }
 
     #[test]
     fn solves_and_detects_singular() {
@@ -478,7 +562,7 @@ mod tests {
                     piv = r;
                 }
             }
-            if !(best > 1e-300) || !best.is_finite() {
+            if best <= 1e-300 || !best.is_finite() {
                 return None;
             }
             a.swap_rows(k, piv);
@@ -532,11 +616,24 @@ mod tests {
                 let b: Vec<f64> = (0..n).map(|_| next()).collect();
                 let new = solve(a.clone(), b.clone()).unwrap();
                 let old = solve_by_elements(a, b).unwrap();
-                assert!(new.iter().zip(&old).all(|(x, y)| x.to_bits() == y.to_bits()), "n {n}, sparse {sparse}");
+                assert!(
+                    new.iter()
+                        .zip(&old)
+                        .all(|(x, y)| x.to_bits() == y.to_bits()),
+                    "n {n}, sparse {sparse}"
+                );
             }
         }
         // Wrong shapes are refused, not read past.
-        assert!(solve(Mat { rows: 2, cols: 2, data: vec![1.0; 3] }, vec![1.0, 1.0]).is_none());
+        assert!(solve(
+            Mat {
+                rows: 2,
+                cols: 2,
+                data: vec![1.0; 3]
+            },
+            vec![1.0, 1.0]
+        )
+        .is_none());
         assert!(solve(Mat::zeros(2, 3), vec![1.0, 1.0]).is_none());
     }
 
@@ -554,21 +651,40 @@ mod tests {
 
     /// `reduce` as it was, reading and updating every column of every row; `seen` counts the
     /// entries its pivot searches read and its eliminations update, as `touched` does.
-    fn reduce_dense(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool, seen: &mut u64) -> Option<Vec<usize>> {
+    fn reduce_dense(
+        a: &mut Mat,
+        tol: f64,
+        ops: &mut f64,
+        budget: f64,
+        strongest: bool,
+        seen: &mut u64,
+    ) -> Option<Vec<usize>> {
         let (mut pivots, mut row) = (Vec::new(), 0);
         for next in 0..a.cols {
             if row >= a.rows {
                 break;
             }
-            let (first, end) = if strongest { (0, a.cols) } else { (next, next + 1) };
-            let (mut piv, mut col, mut best) = (row, first, if strongest { 0.0 } else { a.get(row, first).abs() });
+            let (first, end) = if strongest {
+                (0, a.cols)
+            } else {
+                (next, next + 1)
+            };
+            let (mut piv, mut col, mut best) = (
+                row,
+                first,
+                if strongest {
+                    0.0
+                } else {
+                    a.get(row, first).abs()
+                },
+            );
             for (r, c) in (row..a.rows).flat_map(|r| (first..end).map(move |c| (r, c))) {
                 *seen += 1;
                 if a.get(r, c).abs() > best {
                     (best, piv, col) = (a.get(r, c).abs(), r, c);
                 }
             }
-            if !(best > tol) {
+            if best.partial_cmp(&tol) != Some(std::cmp::Ordering::Greater) {
                 if strongest {
                     break;
                 }
@@ -607,12 +723,28 @@ mod tests {
         TOUCHED.with(|t| t.set(0));
         let got = reduce(&mut new, tol, &mut new_ops, budget, strongest);
         let want = reduce_dense(&mut old, tol, &mut old_ops, budget, strongest, &mut seen);
-        let bits = |m: &Mat| m.data.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
-        let case = format!("{}x{}, tol {tol}, budget {budget}, strongest {strongest}", a.rows, a.cols);
+        // Arithmetic may choose either NaN sign. Compare every other bit,
+        // including payloads, infinities and the sign of zero.
+        let bits = |m: &Mat| {
+            m.data
+                .iter()
+                .map(|v| {
+                    if v.is_nan() {
+                        v.abs().to_bits()
+                    } else {
+                        v.to_bits()
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        let case = format!(
+            "{}x{}, tol {tol}, budget {budget}, strongest {strongest}",
+            a.rows, a.cols
+        );
         assert_eq!(got, want, "{case}");
         assert_eq!(new_ops.to_bits(), old_ops.to_bits(), "{case}");
         assert_eq!(bits(&new), bits(&old), "{case}");
-        (TOUCHED.with(|t| t.get()), seen)
+        (TOUCHED.with(std::cell::Cell::get), seen)
     }
 
     fn noise(mut seed: u64) -> impl FnMut() -> f64 {
@@ -629,7 +761,7 @@ mod tests {
     fn stairs(n: usize) -> Mat {
         let mut j = Mat::zeros(n, 2 * (n + 1));
         for i in 0..n {
-            let axis = if i % 2 == 0 { 1 } else { 0 };
+            let axis = usize::from(i % 2 == 0);
             j.set(i, 2 * i + axis, -1.0);
             j.set(i, 2 * (i + 1) + axis, 1.0);
         }
@@ -639,7 +771,15 @@ mod tests {
     #[test]
     fn sparse_reduce_matches_dense_bit_for_bit() {
         let mut next = noise(0x9e37_79b9_7f4a_7c15);
-        let specials = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300, -1e300, -0.0, 5e-324];
+        let specials = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            1e300,
+            -1e300,
+            -0.0,
+            5e-324,
+        ];
         for (rows, cols) in [(1, 1), (3, 5), (7, 4), (12, 30), (20, 130), (33, 70)] {
             for kind in 0..6 {
                 let mut a = Mat::zeros(rows, cols);
@@ -648,11 +788,14 @@ mod tests {
                     let v = match kind {
                         0 => u,
                         // Sparse, with -0.0 among the zeros and pivots of either sign.
-                        1 => [u * 20.0, -0.0, 0.0][usize::from(u.abs() >= 0.05) + usize::from(u.abs() >= 0.2)],
+                        1 => [u * 20.0, -0.0, 0.0]
+                            [usize::from(u.abs() >= 0.05) + usize::from(u.abs() >= 0.2)],
                         // Ties everywhere, and entries exactly at the tolerances below.
                         2 => [1.0, -1.0, 0.5, 0.0, -0.0][((u + 0.5) * 5.0) as usize % 5],
                         // Non-finite, huge and subnormal entries in a sparse matrix.
-                        3 if u.abs() < 0.02 => specials[((u + 0.02) * 175.0) as usize % specials.len()],
+                        3 if u.abs() < 0.02 => {
+                            specials[((u + 0.02) * 175.0) as usize % specials.len()]
+                        }
                         3 => [u, 0.0][usize::from(u.abs() >= 0.1)],
                         // Repeated rows: dependent constraints.
                         4 => a.get(r / 2, c) + [0.0, u][usize::from(r % 2 == 0 && u.abs() < 0.1)],
@@ -666,7 +809,14 @@ mod tests {
                     }
                     // The work budget runs out at the same update, with the matrix reduced as far.
                     let mut full = 0.0;
-                    reduce_dense(&mut a.clone(), 1e-9, &mut full, f64::INFINITY, strongest, &mut 0);
+                    reduce_dense(
+                        &mut a.clone(),
+                        1e-9,
+                        &mut full,
+                        f64::INFINITY,
+                        strongest,
+                        &mut 0,
+                    );
                     for budget in [0.0, cols as f64, full / 2.0, full - 1.0, full] {
                         assert_reduces_as_dense(&a, 1e-9, budget, strongest);
                     }
@@ -679,7 +829,10 @@ mod tests {
     fn sparse_reduce_touches_a_fraction_of_the_entries() {
         let j = stairs(200);
         let (new, old) = assert_reduces_as_dense(&j, 1e-7, f64::INFINITY, true);
-        assert!(new * 100 < old, "strongest: {new} entries touched, {old} before");
+        assert!(
+            new * 100 < old,
+            "strongest: {new} entries touched, {old} before"
+        );
         // In column order the search reads one column, as before; the eliminations of a chain
         // (x_i - x_i+1) update the three entries of the pivot rows above, not every column.
         let mut chain = Mat::zeros(200, 201);
@@ -688,7 +841,10 @@ mod tests {
             chain.set(i, i + 1, -1.0);
         }
         let (new, old) = assert_reduces_as_dense(&chain, 1e-8, f64::INFINITY, false);
-        assert!(new * 2 < old, "in column order: {new} entries touched, {old} before");
+        assert!(
+            new * 2 < old,
+            "in column order: {new} entries touched, {old} before"
+        );
         // A dense matrix touches no more than before.
         let mut next = noise(7);
         let mut d = Mat::zeros(40, 60);
@@ -698,9 +854,9 @@ mod tests {
     }
 
     /// Prints the entries `reduce` touches against the dense reduction's (dev build is enough:
-    /// these are counts). `cargo test -p solidcraft-sketch --lib bench_reduce_touched -- --ignored --nocapture`
+    /// these are counts). `cargo test -p solidcore-numerics --lib bench_reduce_touched -- --ignored --nocapture`
     #[test]
-    #[ignore]
+    #[ignore = "manual operation-count benchmark"]
     fn bench_reduce_touched() {
         println!("| Matrix | Before | After | Ratio |\n|---|---:|---:|---:|");
         let mut next = noise(7);
@@ -714,7 +870,10 @@ mod tests {
         ];
         for (name, a) in cases {
             let (new, old) = assert_reduces_as_dense(&a, 1e-7, f64::INFINITY, true);
-            println!("| {name} | {old} | {new} | {:.1}x |", old as f64 / new.max(1) as f64);
+            println!(
+                "| {name} | {old} | {new} | {:.1}x |",
+                old as f64 / new.max(1) as f64
+            );
         }
     }
 }

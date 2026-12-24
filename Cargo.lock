@@ -7512,6 +7512,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "solidcore-numerics",
  "solidcraft-geom",
  "solidcraft-kernel",
  "solidcraft-testkit",
