@@ -77,7 +77,8 @@ use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
 /// Gather independent geometry checks in input order. A missing result falls
 /// back to the serial walk. Ordinary failures are reported at the entity's
-/// position in that walk, while cancellation and unported operations stop it.
+/// position in that walk. An unported step is left to it too, so that whatever
+/// the walk finds or fails on first still comes first; only a cancel stops here.
 fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
     k: &Kernel,
     work: &[T],
@@ -94,7 +95,8 @@ fn precompute<T: Sync, Id: Ord + Send, Value: Send>(
             k.work_counters.add_counted(&counted);
             let Some((id, result)) = result else { continue };
             match result {
-                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Err(err) if err.is_cancelled() => return Err(err),
+                Err(err) if err.is_unported_or_cancelled() => {}
                 other => {
                     out.insert(id, other);
                 }

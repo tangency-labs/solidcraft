@@ -1084,8 +1084,15 @@ fn check_edges(
             ) {
                 for (res, counted) in made {
                     k.work_counters.add_counted(&counted);
-                    let (e, good, turned_back) = res?;
-                    prechecked.insert(e, (good, turned_back));
+                    match res {
+                        Ok((e, good, turned_back)) => {
+                            prechecked.insert(e, (good, turned_back));
+                        }
+                        Err(err) if err.is_cancelled() => return Err(err),
+                        // (an unported step: the walk meets it at its edge, after what it
+                        // reports or stops on before)
+                        Err(_) => {}
+                    }
                 }
             }
         }

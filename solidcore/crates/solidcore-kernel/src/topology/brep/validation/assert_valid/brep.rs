@@ -748,6 +748,25 @@ pub(super) fn try_bound_sampled_edge_face_gap_on_net(
     Ok(Some(upper))
 }
 
+/// Whether a face of `b` lies on a screw sweep or its normal offset. Its many turns make its gap
+/// samples worth taking beside each other. Only that hangs on it: which region is the infinite
+/// one is searched as for every body, since a shorter search can pass a body the usual one
+/// refuses ("Bad Infinite Region": a coil cut out of the rod it touches from inside).
+fn has_screw_wall(b: &Brep) -> bool {
+    use crate::surface::procedural_sweep::Motion;
+    b.face_list().iter().any(|&face| {
+        b.face(face)
+            .ok()
+            .and_then(|face| face.surface.as_ref())
+            .is_some_and(|s| {
+                s.kept_sweep()
+                    .is_some_and(|sweep| matches!(sweep.motion(), Motion::Screw(_)))
+                    || s.procedural_sweep()
+                        .is_some_and(|def| def.sweep.normal_offset_source().is_some())
+            })
+    })
+}
+
 /// The edge uses whose largest edge/face gap samples the walk of [`validate_and_update_body`]
 /// over `faces` may take: those it would measure, as far as the B-rep says before the walk
 /// writes anything, for [`eu1::prewarm_max_edge_face_gap`] to take beside each other first.
@@ -893,7 +912,7 @@ fn validate_and_update_body(
     if faces.len() >= 8
         && k.memoize_curve_caches
         && !crate::beside::declines(k)
-        && (memo.is_none() || p9::has_screw_wall(b))
+        && (memo.is_none() || has_screw_wall(b))
     {
         let to_warm = prewarm_list(k, b, &faces, only, memo, net_gaps.is_some())?;
         if to_warm.len() >= 4 {

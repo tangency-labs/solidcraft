@@ -986,9 +986,7 @@ pub(crate) fn screw_sweep(
     tolerance: f64,
     join_spline_walls: bool,
 ) -> Result<Body> {
-    screw_call(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls, |curves, options| {
-        solidcore_ops::sweep::screw_sweep_with(curves, origin, axis, pitch, turns, options)
-    })
+    screw_sweep_faces(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls).map(|(body, _)| body)
 }
 
 /// [`screw_sweep`] with the profile curve each face of the body comes from (see
@@ -1003,22 +1001,6 @@ pub(crate) fn screw_sweep_faces(
     tolerance: f64,
     join_spline_walls: bool,
 ) -> Result<(Body, Vec<Option<usize>>)> {
-    screw_call(profile, origin, axis, pitch, turns, law, tolerance, join_spline_walls, |curves, options| {
-        solidcore_ops::sweep::screw_sweep_faces_with(curves, origin, axis, pitch, turns, options)
-    })
-}
-
-fn screw_call<T>(
-    profile: &[Profile],
-    origin: [f64; 3],
-    axis: [f64; 3],
-    pitch: f64,
-    turns: f64,
-    law: Option<&[(f64, f64)]>,
-    tolerance: f64,
-    join_spline_walls: bool,
-    run: impl Fn(&[solidcore_ops::sweep::Curve], &solidcore_ops::sweep::ScrewSweepOptions<'_>) -> solidcore_ops::Result<T>,
-) -> Result<T> {
     if !screw_ok(origin, pitch, turns, tolerance) {
         return Err(Error::Argument);
     }
@@ -1040,7 +1022,7 @@ fn screw_call<T>(
     let curves = ops_curves(profile);
     let walls = if join_spline_walls { solidcore_ops::sweep::ScrewWalls::Joined } else { solidcore_ops::sweep::ScrewWalls::Pieces };
     let options = solidcore_ops::sweep::ScrewSweepOptions { law, tolerance, walls };
-    super::call::ops_as(call, &[], sweep_error, || run(&curves, &options))
+    super::call::ops_as(call, &[], sweep_error, || solidcore_ops::sweep::screw_sweep_faces_with(&curves, origin, axis, pitch, turns, &options))
 }
 
 /// Whether `profile` lies in one half-plane through the axis: the screw sweep's own section test

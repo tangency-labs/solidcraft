@@ -261,6 +261,9 @@ pub(super) fn face(
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
+    // (a precomputed failure is the walk's to meet: it runs the tests itself, on the face as it
+    // finds it, so what fails and what passes is what a walk on one thread decides)
+    let pre = pre.filter(Result::is_ok);
 
     // call the base class AssertValid
     if cx.bases() {

@@ -950,6 +950,108 @@ fn whole_turns_of_a_coil_that_touches_a_rod_from_inside_are_cut_out_of_it() {
     }
 }
 
+/// `body` as its record gives it back.
+fn kept(body: &Body) -> Body {
+    Body::from_record(&body.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// What an operation as the application runs it is told of each answer it asks about, in order,
+/// and what it settles on: the record's faces and edges, the volume and the check. The check is of
+/// the body its record gives back (as an application keeps a body), or says why there is none.
+fn decisions(a: &Body, b: &Body, op: solidcore_ops::boolean::BooleanOp) -> Vec<String> {
+    let said = std::cell::RefCell::new(Vec::new());
+    let made = solidcore_ops::session::settling_contacts(
+        || solidcore_ops::boolean::boolean(a.copy()?, b.copy()?, op),
+        |made| {
+            let (stands, words) = match made {
+                Ok(Some(body)) => {
+                    let report = kept(body).check(CheckLevel::All).unwrap();
+                    (report.is_valid(), format!("checked: {}", report.text))
+                }
+                Ok(None) => (true, "nothing left".to_owned()),
+                Err(e) => (false, format!("refused: {e}")),
+            };
+            said.borrow_mut().push(words);
+            stands
+        },
+    );
+    let mut said = said.into_inner();
+    said.push(match made {
+        Ok(Some(body)) => {
+            let record = body.to_record().unwrap().0;
+            let check = kept(&body).check(CheckLevel::All).unwrap().text;
+            let (faces, edges) = (record.faces.len(), record.edges.len());
+            let volume = body.volume(1e-9).unwrap();
+            format!("made: {faces} faces, {edges} edges, volume {volume:?}, check {check:?}")
+        }
+        Ok(None) => "made: nothing".to_owned(),
+        Err(e) => format!("made: refused, {e}"),
+    });
+    said
+}
+
+/// Coils and triangular threads that touch a rod, miss it by a hair or bite into it by one, from
+/// inside and outside: every answer on the way (what the check says of it, or why it is refused)
+/// and the body settled on are the same on one thread (a token that counts its polls keeps all
+/// work on the calling one) as with the checks and the boolean's preparation shared out.
+#[test]
+fn a_coil_or_thread_that_nearly_touches_a_rod_is_decided_alike_on_one_thread_and_many() {
+    use solidcore_ops::boolean::BooleanOp;
+    use solidcore_ops::cancel::{within, CancelToken};
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let mut cases = 0;
+    for (i, &(radius, pitch, turns)) in [(7.0, 3.0, 1.0), (11.0, 4.0, 0.3), (9.5, 2.5, 1.6)]
+        .iter()
+        .enumerate()
+    {
+        let rod =
+            solidcore_ops::make_cylinder([0.0, 0.0, -1.5], radius, pitch * turns + 3.0).unwrap();
+        for (j, gap) in [0.0, 1e-6, -1e-4].into_iter().enumerate() {
+            // (inside and outside in turns, so that each gap and each rod has both)
+            let inside = (i + j) % 2 == 0;
+            let side = if inside { -1.0 } else { 1.0 };
+            // (the point the tool reaches nearest to the rod's wall, `gap` short of it)
+            let reach = radius + side * gap;
+            let tool = if i % 2 == 0 {
+                vec![circle(
+                    [0.0, reach + side * 0.8, 0.0],
+                    Z,
+                    [1.0, 0.0, 0.0],
+                    0.8,
+                )]
+            } else {
+                polygon(&[
+                    [0.0, reach, 0.0],
+                    [0.0, reach + side * 0.9, 0.7],
+                    [0.0, reach + side * 0.9, -0.7],
+                ])
+            };
+            let coil = screw_sweep_with(&tool, [0.0; 3], Z, pitch, turns, &options).unwrap();
+            let op = if inside {
+                BooleanOp::Subtract
+            } else {
+                BooleanOp::Union
+            };
+            let many = decisions(&rod, &coil, op);
+            let one = within(&CancelToken::after_polls(u64::MAX), || {
+                decisions(&rod, &coil, op)
+            });
+            assert_eq!(
+                many, one,
+                "radius {radius}, pitch {pitch}, {turns} turns, gap {gap:e}, inside {inside}"
+            );
+            cases += 1;
+        }
+    }
+    assert_eq!(cases, 9);
+}
+
 /// #36481: a coil whose section is a closed spline with a straight side of length 1 lying along
 /// the rod's wall. The two share a strip, not a line, so the exact helix of a touching contact is
 /// not for them: the answer, a refusal included, is the one the general intersection gives, which
