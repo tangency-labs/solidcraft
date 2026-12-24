@@ -1116,6 +1116,90 @@ fn a_rim_round_partly_on_the_top_rolls_onto_the_foot_round_partway() {
     }
 }
 
+/// SolidCraft #36528: a post of radius 10 from z = 0 to 20 with a side boss of radius 5.8 about
+/// the line x = 0, z = 10, out to y = -20, its foot rounded 4, then both rims of the post rounded
+/// `r`.
+///
+/// The foot round's ball rolls outside both cylinders, 10 + 4 from the post's axis and 5.8 + 4
+/// from the boss's, so its centres run along
+///
+///   S(t) = (x, -sqrt(14^2 - x^2), 10 + 9.8 sin t),  x = 9.8 cos t,
+///
+/// and the foot round is the tube of radius 4 about S, touching the post at 10 / 14 of the way
+/// out to S. The upper rim's ball has its centre at z = 20 - r and rolls on the post until its
+/// contact there, at that height, comes to the foot round's edge: where 9.8 sin t = 10 - r, at
+///
+///   x = 10/14 sqrt(9.8^2 - (10 - r)^2),  y = -10/14 sqrt(14^2 - 9.8^2 + (10 - r)^2)
+///
+/// (r 3.7: 5.3619, -8.4410; r 4.1: 5.5893, -8.2922) and at -x. Between the two it rolls on the
+/// foot round, 4 + r from S. By symmetry S's nearest point at x = 0 is its top (0, -14, 19.8), so
+/// the centre there is at y = -14 + sqrt((4 + r)^2 - (r - 0.2)^2), and the contact is r / (4 + r)
+/// of the way from it to S (r 3.7: 0, -10.4371, 17.9818; r 4.1: 0, -10.4942, 17.8741). The lower
+/// rim is the mirror image in z = 10.
+///
+/// The foot round's edge is an inner loop of the post's side, so the foot round was taken for the
+/// wall of a cut in the rim round's band and intersected with that round, which only touches it
+/// along the contact line. What the intersection traced beside the line was a crease to trim
+/// the round at.
+fn assert_rims_past_a_rounded_side_boss_build(sizes: &[f64]) {
+    use solidcore_ops::affine::{rotation, translation};
+    fixes();
+    for &r in sizes {
+        let boss = make_cylinder([0.0; 3], 5.8, 20.0).unwrap();
+        // its axis turned from +Z to -Y
+        boss.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], PI / 2.0).unwrap())
+            .unwrap();
+        boss.transform(&translation([0.0, 0.0, 10.0]).unwrap())
+            .unwrap();
+        let post = make_cylinder([0.0; 3], 10.0, 20.0).unwrap();
+        let b = boolean(post, boss, BooleanOp::Union).unwrap().unwrap();
+        let foot = edge_near(&b, [0.0, -10.0, 15.8]);
+        blend(&b, Blend::Round, &[foot], &[4.0], &[], Corners::Filled).unwrap();
+        let rims = [
+            edge_at(&b, [-8.0, -6.0, 20.0]),
+            edge_at(&b, [-8.0, -6.0, 0.0]),
+        ];
+        blend(&b, Blend::Round, &rims, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("r {r}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+
+        let rise = 10.0 - r;
+        let x = 10.0 / 14.0 * (9.8 * 9.8 - rise * rise).sqrt();
+        let y = -10.0 / 14.0 * (196.0 - 9.8 * 9.8 + rise * rise).sqrt();
+        let reach = 4.0 + r;
+        let centre = -14.0 + (reach * reach - det::powi(r - 0.2, 2)).sqrt();
+        let middle = [
+            0.0,
+            centre + r / reach * (-14.0 - centre),
+            20.0 - r + r / reach * (r - 0.2),
+        ];
+        for lower in [false, true] {
+            let at = |p: [f64; 3]| [p[0], p[1], if lower { 20.0 - p[2] } else { p[2] }];
+            for side in [-x, x] {
+                let crossing = at([side, y, 20.0 - r]);
+                let off = nearest_vertex(&b, crossing);
+                assert!(off < 1e-4, "r {r}: no vertex at {crossing:?} ({off})");
+            }
+            // the contact line passes the middle (within `edge_near`'s 1e-4)
+            edge_near(&b, at(middle));
+        }
+    }
+}
+
+/// Sizes at which the trimmed round did not sew into the body (status 1001).
+#[test]
+fn rim_rounds_that_roll_onto_a_side_boss_s_foot_round_partway_sew_in() {
+    assert_rims_past_a_rounded_side_boss_build(&[2.5, 3.7, 4.1]);
+}
+
+/// Sizes at which SolidCraft 0.70 got the trimmed round in, but not as a closed solid (1, 3.5) or
+/// with scrap faces beside the contact line (3.9).
+#[test]
+fn rim_rounds_that_roll_onto_a_side_boss_s_foot_round_partway_close() {
+    assert_rims_past_a_rounded_side_boss_build(&[1.0, 3.5, 3.9]);
+}
+
 /// A real miss between the sections that propose the rollover (#15767 review): the foot round
 /// is cut by a slot 0.04 wide and 2 deep, from the top z = 5 up through the foot round, across
 /// x = -38.6 to -36.3 at y = `ys`, halfway between two of the 17 sections along x = -36 (0.105

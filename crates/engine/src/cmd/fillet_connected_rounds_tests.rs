@@ -2489,3 +2489,39 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     println!("constant {constant}, variable {variable}");
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
+
+/// `rim-rounds-past-a-side-boss-0.69.0.sc` was saved by SolidCraft 0.69.0: a 20 x 20 mm cylinder with
+/// a side boss whose foot is rounded 4 mm, both of the cylinder's rims rounded 3.9 mm (#36528).
+/// 0.69.0 left scraps of the boss's round beside the rims' rounds, each under 0.002 mm² and lying
+/// within 0.005 mm of the round that now covers it, so the body rebuilt without them keeps its
+/// volume within 0.0001 mm³ for them, and within 0.01 mm³ with the refitted edges. Its faces are
+/// not the saved ones, so it opens as saved, says that the body came out differently and keeps it;
+/// Undo shows the rebuilt one. The rims then take 3 mm: a larger round takes more, so the volume
+/// grows. 3.5 mm and 3.7 mm are still refused
+/// and not covered here.
+#[test]
+fn rim_rounds_past_a_side_boss_saved_by_0_69_0_rebuild_and_take_a_smaller_size() {
+    // Opened as a window opens it: shown as saved, and rebuilt when the recheck is settled.
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": fixture("rim-rounds-past-a-side-boss-0.69.0.sc")}));
+    let sound = |s: &mut Session, when: &str| {
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+        let measured = run(s, "inspect.measure", json!({}));
+        assert!(measured["body_count"] == 1 && measured["bodies"][0]["closed"] == true, "{when}: {measured}");
+        measured["total"]["volume_mm3"].as_f64().unwrap()
+    };
+    let saved = sound(&mut opened, "shown as saved");
+    // Said only when the rebuild ran and was taken: one cut short leaves the saved model and
+    // says nothing, and the volumes here are too close to tell the two apart.
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = sound(&mut opened, "kept as saved");
+    assert!((kept - saved).abs() < 1e-6, "{kept}, saved {saved}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = sound(&mut opened, "rebuilt");
+    assert!((rebuilt - saved).abs() < 1e-2, "{rebuilt}, saved {saved}");
+    let rounds = opened.doc.features.last().map(|f| f.id).unwrap();
+    run(&mut opened, "timeline.edit", json!({"feature": rounds, "set": {"radius": "3 mm"}}));
+    let smaller = sound(&mut opened, "3 mm");
+    assert!(smaller > rebuilt, "3 mm: {smaller}, 3.9 mm: {rebuilt}");
+}
