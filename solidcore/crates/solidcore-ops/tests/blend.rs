@@ -17606,6 +17606,159 @@ fn a_chamfer_of_a_cylinder_meeting_a_sphere_is_measured_along_both_faces() {
     );
 }
 
+/// Two rings about the z axis, by their tubes' circles in the half plane (rho, z): the centre and
+/// the radius of each. The volume a chamfer of `d` at the corner `at`, where the two circles
+/// cross, changes when the rings are put together by `op`, by hand.
+///
+/// Both feet are the straight distance `d` from the corner, each on its own ring's circle: a turn
+/// of `2 asin(d / 2r)` round it, to the side where the ring's surface is still there (outside the
+/// other ring or inside it, as `op` says). The region has the corner and the two feet as its
+/// corners: the triangle between them, and for each circle the segment between its arc and its
+/// chord, added where the centre is on the triangle's side of the chord and taken off where it is
+/// not. A segment of half angle `u` has the area `r^2 (u - sin u cos u)` and its centroid
+/// `2 r sin^3 u / (3 (u - sin u cos u))` from the circle's centre. By Pappus the volume is `2 pi`
+/// times the first moment about the axis.
+#[allow(clippy::needless_range_loop)] // each ring beside the other
+fn rings_chamfer_changes(
+    rings: [([f64; 2], f64); 2],
+    at: [f64; 2],
+    op: solidcore_ops::BooleanOp,
+    d: f64,
+) -> f64 {
+    use solidcore_ops::BooleanOp;
+    let from = |p: [f64; 2], c: [f64; 2]| (p[0] - c[0]).hypot(p[1] - c[1]);
+    // whether the first ring's surface is kept inside the second, and the second's inside the first
+    let inside = match op {
+        BooleanOp::Union => [false, false],
+        BooleanOp::Subtract => [false, true],
+        BooleanOp::Intersect => [true, true],
+    };
+    let mut feet = [[0.0; 2]; 2];
+    for i in 0..2 {
+        let ((c, r), (other, reach)) = (rings[i], rings[1 - i]);
+        let turn = 2.0 * det::asin(d / (2.0 * r));
+        let start = det::atan2(at[1] - c[1], at[0] - c[0]);
+        let on = |a: f64| [c[0] + r * det::cos(a), c[1] + r * det::sin(a)];
+        let (one, two) = (on(start + turn), on(start - turn));
+        assert_ne!(from(one, other) < reach, from(two, other) < reach);
+        feet[i] = if (from(one, other) < reach) == inside[i] {
+            one
+        } else {
+            two
+        };
+    }
+    let cross = |p: [f64; 2], q: [f64; 2], s: [f64; 2]| {
+        (q[0] - p[0]) * (s[1] - p[1]) - (q[1] - p[1]) * (s[0] - p[0])
+    };
+    let mut moment =
+        0.5 * cross(at, feet[0], feet[1]).abs() * (at[0] + feet[0][0] + feet[1][0]) / 3.0;
+    for i in 0..2 {
+        let (c, r) = rings[i];
+        let u = det::asin(d / (2.0 * r));
+        let area = r * r * (u - det::sin(u) * det::cos(u));
+        let out = 2.0 * r * det::powi(det::sin(u), 3) / (3.0 * (u - det::sin(u) * det::cos(u)));
+        // from the centre through the chord's middle
+        let middle = 0.5 * (at[0] + feet[i][0]) - c[0];
+        let rho = c[0] + middle / (r * det::cos(u)) * out;
+        // the arc bulges away from its centre
+        let same = cross(at, feet[i], c) * cross(at, feet[i], feet[1 - i]) > 0.0;
+        moment += if same { area * rho } else { -area * rho };
+    }
+    2.0 * PI * moment
+}
+
+/// #38856: an equal chamfer of the circles where two rings about one axis meet, 20 / 5 at z = 0
+/// and 22 / 4 at z = 5, joined, cut and intersected. With the seams of the two rings at different
+/// angles each circle is two arcs, which run opposite ways, so the ring that is first of the
+/// edge's two faces is the other one on each. The offsets on the rings' curves (not the same on
+/// the two, as their tubes bend differently) were compared in that order, never agreed, and the
+/// chamfer was measured on two straight faces: 19% too small joined and 29% too large intersected
+/// (3.7227 for 4.6066, 6.5946 for 5.0972). With both seams at one angle, where each circle is one
+/// edge, it was right. Every way of making and turning the second ring takes the volume by hand
+/// ([`rings_chamfer_changes`]; the issue's six values, worked out apart, check it).
+#[test]
+fn an_equal_chamfer_where_two_rings_meet_is_its_size_wherever_their_seams_are() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::sweep::revolve;
+    use solidcore_ops::{make_torus, BooleanOp};
+
+    all_fixes();
+    let rings = [([20.0, 0.0], 5.0), ([22.0, 5.0], 4.0)];
+    // the two crossings of the circles: `along` from the first centre towards the second, and as
+    // far as the root to either side
+    let apart = 29f64.sqrt();
+    let along = (25.0 - 16.0 + 29.0) / (2.0 * apart);
+    let side = (25.0 - along * along).sqrt();
+    let corners = [1.0, -1.0].map(|s: f64| {
+        [
+            20.0 + (2.0 * along - 5.0 * s * side) / apart,
+            (5.0 * along + 2.0 * s * side) / apart,
+        ]
+    });
+    let revolved = || {
+        revolve(
+            &[Curve::Arc {
+                center: [22.0, 0.0, 5.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 4.0,
+                start: 0.0,
+                end: 2.0 * PI,
+            }],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            2.0 * PI,
+            true,
+        )
+        .unwrap()
+    };
+    let d = 0.3;
+    for (op, by_issue) in [
+        (BooleanOp::Union, [4.6066, 6.3510]),
+        (BooleanOp::Subtract, [4.8380, 6.6223]),
+        (BooleanOp::Intersect, [5.0972, 6.8836]),
+    ] {
+        for (corner, by_issue) in corners.into_iter().zip(by_issue) {
+            let want = rings_chamfer_changes(rings, corner, op, d);
+            assert!((want - by_issue).abs() < 1e-4, "{op:?}: {want}");
+            for (made, turn, arcs) in [
+                ("a torus", 0.0, 1),
+                ("a torus", 35.1, 2),
+                ("a revolved circle", -28.6, 2),
+                ("a revolved circle", 180.0, 2),
+            ] {
+                let case = format!("{op:?} at {corner:?}, {made} turned {turn}");
+                let second = if made == "a torus" {
+                    make_torus([0.0, 0.0, 5.0], 22.0, 4.0).unwrap()
+                } else {
+                    revolved()
+                };
+                second.transform(&turn_about(2, turn)).unwrap();
+                let first = make_torus([0.0; 3], 20.0, 5.0).unwrap();
+                let body = boolean(first, second, op).unwrap().unwrap();
+                let order = body.own_order();
+                let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+                let circle: Vec<usize> = (0..samples.len())
+                    .filter(|&i| {
+                        samples[i].iter().all(|p| {
+                            (p[2] - corner[1]).abs() < 1e-5
+                                && (p[0].hypot(p[1]) - corner[0]).abs() < 1e-5
+                        })
+                    })
+                    .collect();
+                assert_eq!(circle.len(), arcs, "{case}: the circle's arcs");
+                let before = body.volume(1e-12).unwrap();
+                blend(&body, Blend::Chamfer, &circle, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{case}: the chamfer does not build: {e:?}"));
+                let report = body.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {report}");
+                let got = (body.volume(1e-12).unwrap() - before).abs();
+                assert!(rel(got, want) < 1e-6, "{case}: {got} against {want}");
+            }
+        }
+    }
+}
+
 /// The cone of radius 12 at z = 0 and `top` at z = 30 without what lies past the plane
 /// y = `flat`, and the volume an equal chamfer of `d` takes off it along the edge at `side` x
 /// (1 or -1), picked at half the height.

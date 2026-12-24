@@ -21,7 +21,7 @@ use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{
-    narrowest_wedge_station, widest_wedge_bound, widest_wedge_station,
+    narrowest_wedge_station, sides_kept_along_chains, widest_wedge_bound, widest_wedge_station,
 };
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
 use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
@@ -145,12 +145,14 @@ fn refused_size(id: EdgeId, size: ChamferSize, wedge: f64) -> SolidError {
 /// One edge's chamfer for [`FilletSession::prepare_chamfers_along`]: on straight sections, and
 /// where its faces bend in an exact section ([`exact_section`]) on their curves, or beside a cone
 /// on its section at the edge's middle ([`beside_a_cone`]), with those offsets in the order first
-/// size, second ([`crate::blend::chamfer_section`]); and whether it is solved at every station.
+/// size, second ([`crate::blend::chamfer_section`]); whether it is solved at every station; and
+/// its faces, the one the first size is along first.
 #[derive(Clone, Copy)]
 struct Prepared {
     straight: ChamferDefinition,
     curved: Option<(ChamferDefinition, [f64; 2])>,
     stationwise: bool,
+    faces: [Option<crate::topology::FaceId>; 2],
 }
 
 /// How far each face of edges uses `u0`, `u1` bends towards the other face in the section square
@@ -532,6 +534,44 @@ fn chain_takes_curved(members: impl IntoIterator<Item = Option<[f64; 2]>>, tol: 
         }
     }
     low.iter().zip(high).all(|(lo, hi)| hi - lo <= tol)
+}
+
+/// Which of `edges` have their two faces, of `faces` (the first size's face first; `None` for an
+/// edge not asked about), the other way round from the edge that sets the side of their tangent
+/// chain, as [`sides_kept_along_chains`] carries a side along it. None of them where the sides
+/// cannot be followed.
+///
+/// # Errors
+///
+/// A cancellation.
+fn faces_turned_along_chains(
+    k: &Kernel,
+    b: &crate::Brep,
+    edges: &[EdgeId],
+    faces: &[Option<[crate::topology::FaceId; 2]>],
+) -> Result<Vec<bool>> {
+    let mut turned = vec![false; edges.len()];
+    let (mut asked, mut leans) = (Vec::new(), Vec::new());
+    for (&id, pair) in edges.iter().zip(faces) {
+        if let Some([first, second]) = *pair {
+            asked.push(id);
+            // the first face of the first edge on a chain sets its side
+            leans.push([(first, 1.0), (second, 0.0)]);
+        }
+    }
+    let kept = match sides_kept_along_chains(k, b, &asked, &leans) {
+        Ok(kept) => kept,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(turned),
+    };
+    let on_chain = turned
+        .iter_mut()
+        .zip(faces)
+        .filter_map(|(slot, pair)| pair.map(|[first, _]| (slot, first)));
+    for ((slot, first), kept) in on_chain.zip(kept) {
+        *slot = kept != first;
+    }
+    Ok(turned)
 }
 
 /// Whether edge use `u` bounds a face on a plane.
@@ -2212,10 +2252,13 @@ impl FilletSession<'_> {
                     _ => on_cone,
                 }
             };
+            let target: &crate::Brep = &*self.objects.target;
+            let (first, second) = if on_second { (u1, u0) } else { (u0, u1) };
             built.push(Some(Prepared {
                 straight: chamfer,
                 curved,
                 stationwise,
+                faces: [eu1::face(target, first)?, eu1::face(target, second)?],
             }));
             knife_sizes.push(None);
         }
@@ -2229,6 +2272,12 @@ impl FilletSession<'_> {
         // with offsets they do not have, and the chamfer would find no room there: then the
         // whole chain keeps its straight sections. They agree within half the body's tolerance,
         // as `planar_anchor_within_tolerance` takes planar offsets to.
+        //
+        // Equal sizes name no first face, so the sizes' frame is each edge's own face order, which
+        // can turn over along the chain (the circle where two rings meet, split at both rings'
+        // seams into arcs that run opposite ways): the offsets are then the same on each face
+        // but swapped (#38856). Where they do not agree in the sizes' frame they are compared
+        // face by face (`faces_turned_along_chains`).
         let chain_tol = 0.5 * self.objects.target.tolerance();
         let curved_offsets = |i: usize| -> Option<[f64; 2]> {
             built
@@ -2237,6 +2286,34 @@ impl FilletSession<'_> {
                 .flatten()
                 .and_then(|p| p.curved)
                 .map(|(_, r)| r)
+        };
+        let takes_curved = |index: usize, turned: &[bool]| -> bool {
+            chain_takes_curved(
+                (0..edges.len())
+                    .filter(|&other| chains.get(other) == chains.get(index))
+                    .map(|other| {
+                        let [a, b] = curved_offsets(other)?;
+                        let turned = turned.get(other).copied().unwrap_or(false);
+                        Some(if turned { [b, a] } else { [a, b] })
+                    }),
+                chain_tol,
+            )
+        };
+        let apart = (0..edges.len())
+            .any(|index| curved_offsets(index).is_some() && !takes_curved(index, &[]));
+        let turned = if apart {
+            let faces: Vec<_> = built
+                .iter()
+                .map(|entry| {
+                    let edge = (*entry)?;
+                    edge.curved?;
+                    let [first, second] = edge.faces;
+                    Some([first?, second?])
+                })
+                .collect();
+            faces_turned_along_chains(k, &*self.objects.target, edges, &faces)?
+        } else {
+            Vec::new()
         };
         let mut chamfers = Vec::new();
         let mut on_curves = Vec::new();
@@ -2251,6 +2328,7 @@ impl FilletSession<'_> {
                 straight,
                 curved,
                 stationwise,
+                ..
             }) = entry
             else {
                 let [r1, r2] = knife_sizes
@@ -2264,12 +2342,7 @@ impl FilletSession<'_> {
                 on_curves.push(false);
                 continue;
             };
-            let whole_chain = chain_takes_curved(
-                (0..edges.len())
-                    .filter(|&other| chains.get(other) == chains.get(index))
-                    .map(curved_offsets),
-                chain_tol,
-            );
+            let whole_chain = takes_curved(index, &[]) || takes_curved(index, &turned);
             let (chamfer, on_curve) = match curved {
                 Some((c, _)) if whole_chain && !stationwise => (c, true),
                 _ => (straight, false),

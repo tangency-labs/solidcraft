@@ -1,0 +1,1 @@
+blend: an equal chamfer of a circle split at both faces' seams, where the two faces bend differently, is measured on their curves, so it is the size asked (#38856)
