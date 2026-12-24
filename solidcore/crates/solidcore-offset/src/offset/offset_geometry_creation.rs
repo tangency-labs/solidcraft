@@ -71,7 +71,9 @@
 //!   edge takes it on one turn at both its ends: of the parameters of that one point, the
 //!   one nearest where the edge's middle drops onto the curve (`passages_on_one_turn`;
 //!   of that drop's own passages the one farthest from the curve's ends, `middle_passage`),
-//!   not whichever rounding leaves nearest the base vertex. Solidcore-native, no fork
+//!   not whichever rounding leaves nearest the base vertex. `extend_trim_edges` knows where
+//!   the edge itself runs on the curve it continued, and that span's middle is taken, not a
+//!   drop, whose solve can give a point of another turn only (#38395). Solidcore-native, no fork
 //!   commit.
 //! - **An edge between coplanar planes, at its vertex's image.** `trim_extended_edge` takes
 //!   the vertex's image as an end candidate, as for a lamina edge, for an edge between two
@@ -5532,6 +5534,7 @@ impl OffsetGeometryCreation {
                 curve_3d,
                 uv_curve_base,
                 uv_curve_other_base,
+                None,
                 mark,
             )?
             .filter(|t| !t.across_seam)
@@ -6421,7 +6424,10 @@ impl OffsetGeometryCreation {
     }
 
     /// [`Self::trim_extended_edge`] with the order of its trim points: the trim interval,
-    /// and whether the edge's offset is inverted (see [`TrimmedEdge`]).
+    /// and whether the edge's offset is inverted (see [`TrimmedEdge`]). `own_span` is where
+    /// the edge itself runs on `curve_3d`, where that is known: `ExtendTrimEdges` continues
+    /// the edge's own UV curve past both ends of this interval, and the lifted curve keeps
+    /// its parameters.
     ///
     /// # Errors
     ///
@@ -6438,6 +6444,7 @@ impl OffsetGeometryCreation {
         curve_3d: O,
         uv_curve_base: Option<O>,
         uv_curve_other_base: Option<O>,
+        own_span: Option<Extent1d>,
         mark: MarkType,
     ) -> Result<Option<TrimmedEdge<O>>> {
         // locals
@@ -6517,8 +6524,11 @@ impl OffsetGeometryCreation {
         let mut periodic_ends = Vec::new();
         let mut periodic_corner = Some(true);
         // (not upstream) where the base edge's middle drops onto the curve, once it is asked
-        // for: one parameter for both ends
-        let mut edge_middle: Option<Option<f64>> = None;
+        // for: one parameter for both ends. Where the edge's own span on the curve is known,
+        // its middle is that span's (#38395): the drop's solve does not give every turn of a
+        // curve that runs round more than once, and a middle on another turn than the edge
+        // gave its two ends the rest of the circle between them.
+        let mut edge_middle: Option<Option<f64>> = own_span.map(|own| Some(own.evaluate(0.5)));
         // for two iterations - find a one 3DCurve trim point
         for i in 0..2 {
             let mut solutions: SolutionArray<O> = SolutionArray::with_capacity(16);
@@ -9443,6 +9453,7 @@ impl OffsetGeometryCreation {
             lifted_h,
             Some(uv_curve_extended_h),
             other_uv_h,
+            Some(ivl),
             mark,
         )?;
 
@@ -9997,6 +10008,7 @@ impl OffsetGeometryCreation {
                 c3,
                 Some(uv1),
                 Some(uv2),
+                None,
                 mark,
             ) {
                 Err(e) if is_tangent_end_off_curve(&e) => {
