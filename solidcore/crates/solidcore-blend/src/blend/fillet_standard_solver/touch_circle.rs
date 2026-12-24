@@ -94,8 +94,9 @@ pub fn fillet_curve_corners(
 /// One piece of a round between its law's corners ([`LawBall::span`]) has none inside it, so
 /// only its curves are looked at, and so for a law fitted along its edge's arc length, which has
 /// none ([`FilletLaw::joins_smoothly`]): the slopes at its knots differ by rounding, and a round
-/// split at such knots, hundred-thousandths of the edge apart, came out off its own edges. Under
-/// [`with_law_corners_as_before`], only the curves are looked at for any round, as before; each
+/// split at such knots, hundred-thousandths of the edge apart, came out off its own edges. Such a
+/// round is split at them only under [`with_smooth_laws_split`]; each knot passed over is counted
+/// ([`smooth_laws_left_whole`]). Under [`with_law_corners_as_before`], only the curves are looked at for any round, as before; each
 /// corner found through the law alone is counted ([`law_only_corners_found`]).
 ///
 /// # Errors
@@ -117,13 +118,10 @@ pub fn round_corners(
     if law_corners_as_before() {
         return Ok(corners);
     }
-    let Some(law) = ball
-        .law
-        .as_ref()
-        .filter(|law| law.span.is_none() && !law.law.joins_smoothly)
-    else {
+    let Some(law) = ball.law.as_ref().filter(|law| law.span.is_none()) else {
         return Ok(corners);
     };
+    let left_smooth = law.law.joins_smoothly && !smooth_laws_split();
     // (none where the law cannot say, as the solver's `is_at_radius_corner` has it)
     let Ok(law_corners) = law.law.corner_parameters(&law.interval, law.reverse) else {
         return Ok(corners);
@@ -149,6 +147,10 @@ pub fn round_corners(
             .filter(|&knot| (knot - at).abs() <= tol)
             .min_by(|a, b| (a - at).abs().total_cmp(&(b - at).abs()));
         if let Some(knot) = knot.filter(|knot| !corners.contains(knot)) {
+            if left_smooth {
+                note_smooth_law_left_whole();
+                continue;
+            }
             corners.push(knot);
             note_law_only_corner();
         }
@@ -157,17 +159,23 @@ pub fn round_corners(
     Ok(corners)
 }
 
-// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These two cross a retry that
+// solidcore keeps its state in the `Kernel` (solidcore/AGENTS.md). These cross a retry that
 // solidcore-ops makes as a second call, which may run on another kernel, so they are kept per
 // thread, as `fillet_executive::session` keeps its count of chains chamfered station by station
-// for the same kind of retry (T-7073). Only `with_law_corners_as_before` sets the switch, and it
-// puts it back on return and on a panic; the count only grows and is read as a difference.
+// for the same kind of retry (T-7073). Only `with_law_corners_as_before` and
+// `with_smooth_laws_split` set the switches, and they put them back on return and on a panic; the
+// counts only grow and are read as differences.
 std::thread_local! {
     /// [`with_law_corners_as_before`] is running on this thread.
     static LAW_CORNERS_AS_BEFORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many corners this thread's rounds have found through their laws alone
     /// ([`law_only_corners_found`]).
     static LAW_ONLY_CORNERS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// [`with_smooth_laws_split`] is running on this thread.
+    static SMOOTH_LAWS_SPLIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many knots of smooth laws this thread's rounds were not split at
+    /// ([`smooth_laws_left_whole`]).
+    static SMOOTH_LEFT_WHOLE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// How many corners [`round_corners`] has found on this thread through a radius law alone,
@@ -193,6 +201,39 @@ pub fn with_law_corners_as_before<T>(f: impl FnOnce() -> T) -> T {
     }
     let _restore = Restore(LAW_CORNERS_AS_BEFORE.with(|c| c.replace(true)));
     f()
+}
+
+/// How many knots of laws that join smoothly [`round_corners`] has passed over on this thread,
+/// where the law's slopes differ by rounding: a count that only grows. A caller whose blend failed
+/// with the count moved may try it again split there ([`with_smooth_laws_split`]).
+#[must_use]
+pub fn smooth_laws_left_whole() -> u64 {
+    SMOOTH_LEFT_WHOLE.with(std::cell::Cell::get)
+}
+
+/// `f`, with the rounds it makes on this thread split at the knots of a smooth law where its slopes
+/// differ by rounding, as at a corner of any other law.
+pub fn with_smooth_laws_split<T>(f: impl FnOnce() -> T) -> T {
+    /// Puts the setting before back when dropped: on return and on a panic out of `f` alike.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SMOOTH_LAWS_SPLIT.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SMOOTH_LAWS_SPLIT.with(|c| c.replace(true)));
+    f()
+}
+
+/// Whether [`with_smooth_laws_split`] is running on this thread.
+fn smooth_laws_split() -> bool {
+    SMOOTH_LAWS_SPLIT.with(std::cell::Cell::get)
+}
+
+/// Count one knot of a smooth law passed over ([`smooth_laws_left_whole`]).
+fn note_smooth_law_left_whole() {
+    SMOOTH_LEFT_WHOLE.with(|c| c.set(c.get().wrapping_add(1)));
 }
 
 /// Whether [`with_law_corners_as_before`] is running on this thread.

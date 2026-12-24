@@ -20504,6 +20504,7 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
 /// fitted along the rim's arc length is halved to pieces a hundred-thousandth of the rim long next
 /// to the middle point, and there rounding makes the slopes at its knots differ by more than the
 /// corner test allows. The round was split at those knots and left the rim's edges up to 0.0027 mm.
+/// The last six rims do not build whole, and are split there.
 ///
 /// The volume is the cylinder's less, round the rim, the corner between the two faces and the
 /// circle of the radius `r` there: its area is (1 - pi/4) r^2 and its centroid lies
@@ -20511,21 +20512,28 @@ fn a_variable_round_whose_split_at_a_slight_law_corner_fails_is_built_as_before(
 /// angle. That circle is square to the rim where the ball's is tilted by the law's slope, which
 /// takes less than 3e-4 mm3 more here.
 #[test]
-fn a_smooth_variable_round_of_a_cylinder_rim_is_not_split() {
+fn a_smooth_variable_round_of_a_cylinder_rim_is_split_only_where_it_does_not_build_whole() {
     use solidcore::blend::fillet_standard_solver::touch_circle::law_only_corners_found;
     use std::f64::consts::PI;
     all_fixes();
-    // the cylinder's radius and height, the round's radius at the seam, the middle point
+    // the cylinder's radius and height, the round's radius at the seam, the middle point, and
+    // whether the round is split
     let cases = [
-        (31.15, 13.3, 0.948, (0.5, 1.277)),
-        (6.0, 18.0, 0.187, (0.47, 0.335)),
-        (8.0, 30.85, 1.271, (0.58, 1.238)),
-        (40.37, 6.09, 0.5, (0.5, 0.661)),
-        (9.0, 18.99, 0.5, (0.5, 0.635)),
-        (26.76, 34.03, 3.0, (0.5, 3.015)),
+        (31.15, 13.3, 0.948, (0.5, 1.277), false),
+        (6.0, 18.0, 0.187, (0.47, 0.335), false),
+        (8.0, 30.85, 1.271, (0.58, 1.238), false),
+        (40.37, 6.09, 0.5, (0.5, 0.661), false),
+        (9.0, 18.99, 0.5, (0.5, 0.635), false),
+        (26.76, 34.03, 3.0, (0.5, 3.015), false),
+        (5.74, 23.0, 0.5, (0.72, 0.699), true),
+        (36.0, 15.91, 3.0, (0.54, 3.701), true),
+        (9.0, 34.0, 1.5, (0.7, 1.633), true),
+        (19.38, 9.0, 1.5, (0.72, 1.252), true),
+        (7.52, 25.49, 1.0, (0.64, 1.106), true),
+        (5.05, 22.0, 0.5, (0.38, 0.736), true),
     ];
     let mut failures = Vec::new();
-    for (radius, height, r0, (at, r1)) in cases {
+    for (radius, height, r0, (at, r1), is_split) in cases {
         let case = format!("cylinder {radius} x {height}, {r0} to {r1} at {at}");
         // two cubics meeting at the middle point with no slope, that of the line between the
         // rim's two ends, and leaving the ends along the line to the middle point
@@ -20540,8 +20548,8 @@ fn a_smooth_variable_round_of_a_cylinder_rim_is_not_split() {
             failures.push(format!("{case}: {e:?}"));
             continue;
         }
-        if law_only_corners_found() != split {
-            failures.push(format!("{case}: split"));
+        if (law_only_corners_found() != split) != is_split {
+            failures.push(format!("{case}: split is not {is_split}"));
         }
         let report = b.check(CheckLevel::All).unwrap();
         if !report.is_valid() {

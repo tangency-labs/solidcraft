@@ -12524,24 +12524,43 @@ fn fillet_variable_impl(
 /// round built smoothly across the corner, a little off its balls there. That answer, its
 /// result or its refusal, is then the fillet's. The split does not yet build every such corner:
 /// a corner 0.04 mm from the end of a 40 mm edge (1.5 to 2.99854 to 3, at 0.999) left a face on no
-/// piece, where the round as before builds. A cancellation, a fuel limit
-/// or a body changed meanwhile ends it at once.
+/// piece, where the round as before builds.
+///
+/// A round by a smooth law goes the other way: it is built whole, and where that failed, `attempt`
+/// again with the round split at the knots where the law's slopes differ by rounding. Some rounds
+/// of a cylinder's rim build only so (solidcraft#39228). Where that fails too, the first refusal is
+/// the fillet's. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn law_corners_or_as_before<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_standard_solver::touch_circle::{
-        law_only_corners_found, with_law_corners_as_before,
+        law_only_corners_found, smooth_laws_left_whole, with_law_corners_as_before,
+        with_smooth_laws_split,
     };
-    let before = law_only_corners_found();
+    let (before, whole) = (law_only_corners_found(), smooth_laws_left_whole());
     // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
     // result only on the body still so
     let edits = body.edits_now();
     let made = attempt();
+    let cornered = law_only_corners_found() != before;
     match made {
-        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
-        Err(_) if law_only_corners_found() == before => made,
-        Err(_) => {
-            crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => {
+            return made
         }
+        Err(_) if smooth_laws_left_whole() != whole => {
+            let split =
+                crate::body::expecting_unchanged(body, edits, || with_smooth_laws_split(&attempt));
+            if matches!(
+                split,
+                Ok(_) | Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)
+            ) {
+                return split;
+            }
+        }
+        Err(_) => {}
     }
+    if !cornered {
+        return made;
+    }
+    crate::body::expecting_unchanged(body, edits, || with_law_corners_as_before(&attempt))
 }
 
 /// [`fillet_variable_impl`]'s one attempt.
