@@ -2678,7 +2678,7 @@ fn first_hole_size(s: &Session, family: &str, p: &Value, cmd: &str) -> Result<St
 /// `parts.insert` itself uses, so a dialog shows the part a script would insert.
 fn hole_size(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.hole_size";
-    let args: PartsHoleSizeParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let args: PartsHoleSizeParams = crate::schema::read(cmd, p)?;
     if args.picks.is_empty() || args.picks.len() > MAX_HOLES {
         return Err(bad(cmd, "`picks` takes 1 to 1000 bore wall or rim picks"));
     }
@@ -2821,6 +2821,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let c = run(s, "component.create", create)?;
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
+    // A component takes its name trimmed, and a blank one is numbered: the reply and the seats say what it is called.
+    let name = s.doc.components.iter().find(|x| x.id == comp).map_or(name, |x| x.name.clone());
     build(s, &family, &sh, mode, None)?;
     let material_name = str_(p, "material").unwrap_or("Steel");
     let canonical = s.doc.material_name(material_name).ok_or_else(|| bad(cmd, format!("unknown material `{material_name}` (see material.list)")))?;
@@ -2883,10 +2885,7 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
                 // drill is narrower and the cone goes higher. With no bore known, there is no move.
                 // A wood screw's cone is seated the same way, so in a countersink only as wide as its
                 // head its rim stands proud of the face by the rim's height.
-                let at_rim = match sh {
-                    Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => [0.0, 0.0, -k - wall.shank_offset(Some(d))],
-                    _ => [0.0, 0.0, 0.0],
-                };
+                let at_rim = [0.0, 0.0, countersunk_seat(&sh, wall.radius).unwrap_or(0.0)];
                 // On a flat face: seated at the picked point, its z the face's outward normal.
                 let host = match seat_origin {
                     SeatOrigin::Named(origin) => origin,
@@ -3221,6 +3220,22 @@ fn hole_picks(p: &Value, cmd: &str) -> Result<Vec<Vec3>> {
     }
 }
 
+/// The shank's radius less the bore's (`radius`, 0 where no bore is known, which moves nothing):
+/// how far a countersunk head's seat moves along the axis past the foot of its cone.
+fn bore_offset(radius: f64, diameter: Option<f64>) -> f64 {
+    diameter.filter(|_| radius > 0.0).map_or(0.0, |d| d / 2.0 - radius)
+}
+
+/// Where on its axis a countersunk screw `sh` is seated in a bore of `radius` (0: none known): the
+/// foot of its head's cone, moved by the bore's radius over the shank's ([`bore_offset`]), so that
+/// its 90° cone lies on the countersink's. `None` for any other part, seated at its origin.
+fn countersunk_seat(sh: &Shape, radius: f64) -> Option<f64> {
+    match sh {
+        Shape::Screw { d, head: Head::Countersunk { k, .. }, .. } => Some(-k - bore_offset(radius, Some(*d))),
+        _ => None,
+    }
+}
+
 /// Where a pick on a hole's rim seats a part.
 #[derive(Clone, Copy, Debug)]
 struct HoleWall {
@@ -3254,7 +3269,7 @@ impl HoleWall {
     }
 
     fn shank_offset(&self, diameter: Option<f64>) -> f64 {
-        diameter.filter(|_| self.radius > 0.0).map_or(0.0, |d| d / 2.0 - self.radius)
+        bore_offset(self.radius, diameter)
     }
 
     /// The two picks seat on one hole: at one point, or on one axis line with walls that meet.
@@ -3316,7 +3331,13 @@ fn resolve_insert_pick(
         return Ok((wall, path.clone(), origin));
     }
     if let Some((wall, outward)) = curved_mouth(body, pick) {
-        return Ok((wall, path.clone(), SeatOrigin::At(Some(outward))));
+        // A hole that opens into a cross bore has a circular rim at one end only: that end, by name,
+        // so the part follows the hole and not a point (#34468).
+        // The rim is also an edge of the face it is drilled into, round or not: the wall's own radius.
+        let named = pick_cylinder_face(body, pick, Some(wall.radius))
+            .and_then(|face| named_bore_origin(s, placed, st, source, *component, path, &wall, face, cmd))
+            .map(SeatOrigin::Named);
+        return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(outward)))));
     }
     let planar_faces: Vec<usize> = match pick.kind {
         BorePickKind::Face => vec![pick.index],
@@ -3333,10 +3354,28 @@ fn resolve_insert_pick(
             && let Some(on) = body.body.point_lies_on_face(face, pick.point.0, tol).ok().flatten()
         {
             let wall = HoleWall { at: on, seat: on, axis: None, ends: None, open: true, radius: 0.0 };
-            return Ok((wall, path.clone(), SeatOrigin::At(Some(normal.vec()))));
+            // The rim of a hole that opens into a cross bore: its round face has one circular rim only, so
+            // the part is joined to that rim by name and follows the hole (#34468).
+            let named = matches!(pick.kind, BorePickKind::Edge)
+                .then(|| pick_cylinder_face(body, pick, None))
+                .flatten()
+                .and_then(|round| named_bore_origin(s, placed, st, source, *component, path, &wall, round, cmd))
+                .map(SeatOrigin::Named);
+            return Ok((wall, path.clone(), named.unwrap_or(SeatOrigin::At(Some(normal.vec())))));
         }
     }
     Err(bad(cmd, format!("pick {} must be on a cylindrical face, rim, or flat face", index + 1)))
+}
+
+/// The cylindrical face a bore pick is on: the face itself, or the round one of the picked rim's faces.
+fn pick_cylinder_face(body: &solidcraft_doc::ModelBody, pick: &BorePick, of_radius: Option<f64>) -> Option<usize> {
+    let faces = match pick.kind {
+        BorePickKind::Face => vec![pick.index],
+        BorePickKind::Edge => body.body.topology().edge_faces(pick.index),
+    };
+    faces.into_iter().find(|&face| {
+        matches!(solidcraft_kernel::face_surface(&body.body, face), Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) if of_radius.is_none_or(|r| (radius - r).abs() <= 1e-9 * r.max(1.0)))
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3354,16 +3393,24 @@ fn named_bore_origin(
     let source_body = st.body(source)?;
     let circle = solidcraft_doc::naming::face_names(source_body).get(face).filter(|n| !n.is_empty()).cloned()?;
     let inv = placed.path_transform(component, path).and_then(|m| solidcraft_doc::mat_inverse(&m))?;
-    let mut snap =
-        solidcraft_doc::joints::Snap::CircleCenter { pick: solidcraft_doc::apply_point(&inv, wall.at), face: Some(circle), end: None, x: None };
+    let at = solidcraft_doc::apply_point(&inv, wall.at);
+    let mut snap = solidcraft_doc::joints::Snap::CircleCenter { pick: at, face: Some(circle.clone()), end: None, x: None };
     solidcraft_doc::joints::pin_end(placed, st, component, &mut snap);
+    // A round face with one circular rim only (a hole into a cross bore) has no two rims to pin an end by.
+    // That rim must be where the part is seated: under a curved mouth the one circle is the hole's floor.
+    let lone_rim = solidcraft_kernel::cylinder_between_rims(&source_body.body, face).is_none();
+    if matches!(snap, solidcraft_doc::joints::Snap::CircleCenter { end: None, .. })
+        && let Some(single) = solidcraft_doc::joints::single_rim_end(placed, st, component, at, &circle)
+    {
+        snap = single;
+    }
     let solidcraft_doc::joints::Snap::CircleCenter { face: Some(circle), end: Some(end), .. } = snap else {
         return None;
     };
     let origin = BoreOrigin { body: source.to_string(), occurrence: path.last().copied().unwrap_or(0), path: path.to_vec(), circle, end };
     let value = reply(cmd, &origin).ok()?;
-    super::joints::origin_param(s, Some(&value), cmd).ok()?;
-    Some(value)
+    let resolved = super::joints::origin_param(s, Some(&value), cmd).ok()?;
+    (!lone_rim || super::joints::same_place(s, &resolved, at)).then_some(value)
 }
 
 /// [`hole_wall_in`] for a single pick, reading the scene itself.
@@ -3906,6 +3953,73 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
     }
 }
 
+/// A countersunk screw's seats follow a change of its size (#35494). Its seat joint holds it at
+/// the point on its axis that [`countersunk_seat`] gives for its size and the hole's bore, as
+/// `parts.fastener` seated it, and the size changes both the head and the shank. So each joint
+/// that holds an occurrence of `comp` at the old size's seat point, its z along the axis, goes to
+/// the new size's: the bore is the round face the joint's other side is on, as `st` (the design
+/// before the resize rolled it back) has it, and a flat face has none. A joint at any other point
+/// of the part (one made by hand) stays where it is, as does a seat whose hole has changed size
+/// since, in its own feature or a later one (it is at no seat of the old size, or its face is
+/// gone), or one on the mouth of a hole in a curved face, whose joint names no bore. A change of
+/// length alone moves nothing.
+fn reseat_countersunk(s: &mut Session, st: &solidcraft_doc::ModelState, comp: u64, old: &Shape, new: &Shape) {
+    use solidcraft_doc::joints::{JointOrigin, Snap};
+    let doc = &s.doc;
+    // The new seat of `o`, held against `host`, where it is on the part at the old size's seat.
+    let reseated = |o: &JointOrigin, host: &JointOrigin| -> Option<f64> {
+        let Snap::Point { point, z: Some(z), x: None } = &o.snap else { return None };
+        let on_part = doc.occurrences.iter().any(|x| x.id == o.part() && x.component == comp);
+        if !on_part || point.x != 0.0 || point.y != 0.0 || z.x != 0.0 || z.y != 0.0 || z.z.abs() != 1.0 {
+            return None;
+        }
+        let radius = match host.snap {
+            Snap::CircleCenter { .. } => doc.origin_radius(st, host).ok()?,
+            _ => 0.0,
+        };
+        let was = countersunk_seat(old, radius)?;
+        if (point.z - was).abs() > 1e-9 * was.abs().max(1.0) {
+            return None;
+        }
+        countersunk_seat(new, radius)
+    };
+    let moves: Vec<(usize, bool, f64)> = doc
+        .assembly
+        .joints
+        .iter()
+        .enumerate()
+        .flat_map(|(i, j)| [reseated(&j.a, &j.b).map(|z| (i, true, z)), reseated(&j.b, &j.a).map(|z| (i, false, z))])
+        .flatten()
+        .collect();
+    if moves.is_empty() {
+        return;
+    }
+    let joints = &mut s.doc_mut().assembly.joints;
+    for (i, on_a, z) in moves {
+        let Some(j) = joints.get_mut(i) else { continue };
+        if let Snap::Point { point, .. } = &mut (if on_a { &mut j.a } else { &mut j.b }).snap {
+            point.z = z;
+        }
+    }
+}
+
+/// Whether `rest`, what a component's name has behind its part's library name `default`, is only what
+/// [`solidcraft_doc::copy_name`] numbers copies with (` (2)`, ` (2)(3)`) or nothing: the name is then
+/// as automatic as the library's.
+fn is_copy_number(default: &str, rest: &str) -> bool {
+    let number = |n: &str| n.strip_suffix(')').is_some_and(|n| n.parse::<u64>().is_ok_and(|i| i >= 2 && i.to_string() == n));
+    let open = if default.ends_with(')') { "(" } else { " (" };
+    rest.is_empty() || rest.strip_prefix(open).is_some_and(|numbers| numbers.split('(').all(number))
+}
+
+/// The name a resized part takes: the library's for the new size, with the number its copy had
+/// (#36033), or the next free one when another component has that name.
+fn resized_name(d: &solidcraft_doc::Document, comp: u64, default: &str, copy_number: &str) -> String {
+    let name = format!("{default}{copy_number}");
+    let taken = |n: &str| d.components.iter().any(|c| c.id != comp && c.name == n);
+    if copy_number.is_empty() || !taken(&name) { name } else { solidcraft_doc::copy_name(default, taken) }
+}
+
 fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parts.resize";
     let key = match p.get("component") {
@@ -3936,13 +4050,21 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         None => part_name(&part.family, size, sh),
     };
     let old_default = shape(&part.family, &part.size, part.length).ok().map(|old| named(&part.size, &old));
-    let follows = old_name.is_some() && old_name == old_default;
+    let copy_number = match (&old_name, &old_default) {
+        (Some(name), Some(default)) => name.strip_prefix(default.as_str()).filter(|rest| is_copy_number(default, rest)),
+        _ => None,
+    };
+    let follows = copy_number.is_some();
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
         let st = s.model.state();
         let placed = s.doc.body_frames_with_source(&st);
         (st, placed)
     });
+    // The holes a countersunk screw is seated in, as the design has them (#35494): rolled back to
+    // rebuild the part below, it would show a hole a later feature widened as it was before.
+    let old_shape = shape(&part.family, &part.size, part.length).ok();
+    let seated_in = old_shape.as_ref().and_then(|old| countersunk_seat(old, 0.0)).map(|_| s.model.state());
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
@@ -3966,6 +4088,9 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let new_kinds = feature_kinds(s, &made);
     s.doc_mut().restore_feature_configuration(held, &same_kinds_map(&old_kinds, &new_kinds));
     follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
+    if let (Some(old), Some(st)) = (&old_shape, &seated_in) {
+        reseat_countersunk(s, st, comp, old, &sh);
+    }
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
         s.doc_mut().materials.entry(name).or_insert_with(|| "Steel".to_string());
@@ -3985,7 +4110,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         .insert(comp, solidcraft_doc::StandardPart { family: part.family.clone(), size: size.clone(), length: shape_len(&sh), thread: mode.saved() });
     let mut name = old_name.clone().unwrap_or_else(|| default_name.clone());
     if let (true, Some(old)) = (follows, old_name.as_deref()) {
-        name = default_name.clone();
+        name = resized_name(&s.doc, comp, &default_name, copy_number.unwrap_or_default());
         let d = s.doc_mut();
         if let Some(c) = d.components.iter_mut().find(|c| c.id == comp) {
             c.name = name.clone();
@@ -4746,6 +4871,92 @@ mod tests {
         assert!((hi.x - lo.x - 17.92).abs() < 1e-3, "{lo:?} {hi:?}");
     }
 
+    /// #35494: a countersunk screw resized to another size sits as one inserted at that size does,
+    /// its seat moved for the new head and shank. In the clearance countersink of an M6, an M5
+    /// resized to M6 sits flush (it kept the M5's seat, 1.12 mm lower), and resized back it sits as
+    /// an M5 inserted there does. In a tapped countersink, whose bore is narrower than the shank, an
+    /// M6 resized to M8 sits flush too. A change of length alone keeps the seat.
+    #[test]
+    fn a_countersunk_screw_resized_sits_as_one_inserted_at_its_new_size() {
+        let clearance =
+            json!({"position": [20, 15, 10], "type": "countersink", "diameter": 6.6, "cs_diameter": 13.44, "cs_angle": "90 deg", "depth": 10});
+        let tapped =
+            json!({"position": [20, 15, 10], "type": "countersink", "thread": "M8x1.25", "cs_diameter": 17.92, "cs_angle": "90 deg", "depth": 10});
+        // A plate with `hole`, a `size` screw 20 long seated at `at` on its rim, and that screw's component.
+        let seated = |hole: &Value, size: &str, at: [f64; 3]| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+            run(&mut s, "solid.hole", hole.clone());
+            let r = run(&mut s, "parts.fastener", json!({"family": "countersunk_socket_screw", "size": size, "length": 20, "at": at}));
+            assert!(r["joint"].as_u64().is_some(), "{r}");
+            (s, r["component"].clone())
+        };
+        let z = |s: &Session| {
+            let (lo, hi) = bbox(s, "CSK");
+            [lo.z, hi.z]
+        };
+        let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-6 && (a[1] - b[1]).abs() < 1e-6;
+
+        let rim = [23.3, 15.0, 6.4];
+        let (m6, _) = seated(&clearance, "M6", rim);
+        let (m5, _) = seated(&clearance, "M5", rim);
+        let (want6, want5) = (z(&m6), z(&m5));
+        assert!((want6[1] - 10.0).abs() < 0.02 && (want5[1] - 8.88).abs() < 0.02, "{want6:?} {want5:?}");
+        let (mut s, screw) = seated(&clearance, "M5", rim);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M6", "length": 20}));
+        assert!(near(z(&s), want6), "{:?} {want6:?}", z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M5", "length": 20}));
+        assert!(near(z(&s), want5), "{:?} {want5:?}", z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "length": 25}));
+        assert!(near(z(&s), [want5[1] - 25.0, want5[1]]), "{:?} {want5:?}", z(&s));
+
+        // The tap drill is 6.8, so the bore's wall is at r = 3.4 and meets the countersink at z = 4.44.
+        let rim = [23.4, 15.0, 4.3];
+        let (m8, _) = seated(&tapped, "M8", rim);
+        let want8 = z(&m8);
+        assert!((want8[1] - 10.0).abs() < 0.02, "{want8:?}");
+        let (mut s, screw) = seated(&tapped, "M6", rim);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M8", "length": 20}));
+        assert!(near(z(&s), want8), "{:?} {want8:?}", z(&s));
+
+        // A DIN 7997 wood screw has a rim above its cone and is seated the same way: in a 90°
+        // countersink Ø9 over a Ø4.5 bore, a 4 resized to 3.5 sits as a 3.5 inserted there, its
+        // head top at 9.18, not at the 4's 9.70.
+        let wood = json!({"position": [20, 15, 10], "type": "countersink", "diameter": 4.5, "cs_diameter": 9, "cs_angle": "90 deg", "depth": 10});
+        let screwed = |size: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Board"}));
+            run(&mut s, "solid.hole", wood.clone());
+            let r = run(&mut s, "parts.fastener", json!({"family": "wood_screw", "size": size, "length": 30, "at": [23.5, 15, 9]}));
+            assert!(r["joint"].as_u64().is_some(), "{r}");
+            (s, r["component"].clone())
+        };
+        let wood_z = |s: &Session| {
+            let (lo, hi) = bbox(s, "Wood Screw");
+            [lo.z, hi.z]
+        };
+        let (want4, want35) = (wood_z(&screwed("4").0), wood_z(&screwed("3.5").0));
+        assert!((want4[1] - 9.70).abs() < 0.02 && (want35[1] - 9.18).abs() < 0.02, "{want4:?} {want35:?}");
+        let (mut s, screw) = screwed("4");
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "3.5", "length": 30}));
+        assert!(near(wood_z(&s), want35), "{:?} {want35:?}", wood_z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "4", "length": 30}));
+        assert!(near(wood_z(&s), want4), "{:?} {want4:?}", wood_z(&s));
+
+        // A bore widened since by a later hole is not the one the screw was seated in (its joint no
+        // longer finds the face): its seat stays at the point it had, though the resize rebuilds the
+        // screw in the timeline before that hole, where the bore is still the old one.
+        let (mut s, screw) = seated(&clearance, "M5", [23.3, 15.0, 6.4]);
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "type": "simple", "diameter": 6.8, "depth": 10}));
+        let seat = |s: &Session| match &s.doc.assembly.joints[0].b.snap {
+            solidcraft_doc::joints::Snap::Point { point, .. } => point.z,
+            other => panic!("{other:?}"),
+        };
+        let was = seat(&s);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M6", "length": 20}));
+        assert_eq!(seat(&s), was);
+    }
+
     /// #2091: the second and larger ISO sizes, M2, M2.5, M14, M24 and M30, are in the screw, bolt,
     /// nut and washer tables (they stopped at M3 and M20).
     #[test]
@@ -4957,6 +5168,22 @@ mod tests {
         let (lo, hi) = bbox(&s, "SHCS M8x20");
         assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
         assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+    }
+
+    /// The reply names the component the insert made, as the design holds it: a name is trimmed, and a
+    /// blank one is numbered like any new component.
+    #[test]
+    fn the_reply_names_the_component_as_the_design_holds_it() {
+        let mut s = Session::default();
+        let padded = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "name": "  Pin A  "}));
+        assert_eq!(padded["name"], json!("Pin A"), "{padded}");
+        let blank = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "name": "   "}));
+        let held = s.doc.components.iter().find(|c| Some(c.id) == blank["component"].as_u64()).map(|c| c.name.clone());
+        assert_eq!(blank["name"].as_str(), held.as_deref(), "{blank}");
+        assert_ne!(blank["name"], json!("   "), "{blank}");
+        // The name the reply gives finds the part again.
+        let resized = run(&mut s, "parts.resize", json!({"component": blank["name"], "size": "M8"}));
+        assert_eq!(resized["component"], blank["component"], "{resized}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
@@ -6210,6 +6437,88 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(names_of(&s, comp), (old.clone(), vec![format!("{old}:1"), format!("{old}:2")]));
+    }
+
+    /// A Paste New copy's name is the library's with a number: it follows the size and keeps the
+    /// number, or takes the next free one. A name somebody typed stays (#36033).
+    #[test]
+    fn resizing_a_pasted_copy_renames_it_with_its_number() {
+        let mut s = Session::default();
+        let bolt = |size: &str, length: u32| json!({"family": "hex_bolt", "size": size, "length": length});
+        let id = |r: &Value| r["component"].as_u64().unwrap();
+        let first = id(&run(&mut s, "parts.insert", bolt("M8", 25)));
+        let copy = id(&run(&mut s, "component.paste_new", json!({"component": first, "translate": [40, 0, 0]})));
+        let old = names_of(&s, copy);
+        assert_eq!(old, ("Hex Bolt M8x25 (2)".to_string(), vec!["Hex Bolt M8x25 (2):1".to_string()]));
+
+        let r = run(&mut s, "parts.resize", json!({"component": copy, "size": "M6", "length": 35}));
+        assert_eq!(r["name"], "Hex Bolt M6x35 (2)");
+        assert_eq!(names_of(&s, copy), ("Hex Bolt M6x35 (2)".to_string(), vec!["Hex Bolt M6x35 (2):1".to_string()]));
+        assert_eq!(names_of(&s, first).0, "Hex Bolt M8x25");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names_of(&s, copy), old, "one undo");
+
+        // Another component has the number at the new size: the next free one.
+        let small = id(&run(&mut s, "parts.insert", bolt("M6", 35)));
+        let taken = id(&run(&mut s, "component.paste_new", json!({"component": small, "translate": [80, 0, 0]})));
+        assert_eq!(names_of(&s, taken).0, "Hex Bolt M6x35 (2)");
+        let r = run(&mut s, "parts.resize", json!({"component": copy, "size": "M6", "length": 35}));
+        assert_eq!(r["name"], "Hex Bolt M6x35 (3)");
+        // A change that is no change of size keeps the number it has.
+        let r = run(&mut s, "parts.resize", json!({"component": copy, "thread": "modeled"}));
+        assert_eq!(r["name"], "Hex Bolt M6x35 (3)");
+
+        // A copy of a copy, and names nobody but the user gives.
+        for (name, after) in [
+            ("Hex Bolt M6x35 (3)(2)", "Hex Bolt M8x25 (3)(2)"),
+            ("Hex Bolt M6x35 (custom)", "Hex Bolt M6x35 (custom)"),
+            ("Hex Bolt M6x35 (2) left", "Hex Bolt M6x35 (2) left"),
+            ("Hex Bolt M6x350", "Hex Bolt M6x350"),
+            ("Hex Bolt M6x35 (02)", "Hex Bolt M6x35 (02)"),
+            ("Hex Bolt M6x35(2)", "Hex Bolt M6x35(2)"),
+            ("Hinge bolt (2)", "Hinge bolt (2)"),
+        ] {
+            run(&mut s, "component.rename", json!({"component": copy, "name": name}));
+            let r = run(&mut s, "parts.resize", json!({"component": copy, "size": "M8", "length": 25}));
+            assert_eq!(r["name"], after, "{name}");
+            assert_eq!(names_of(&s, copy), (after.to_string(), vec![format!("{after}:1")]));
+            run(&mut s, "edit.undo", json!({}));
+        }
+    }
+
+    /// The copy keeps the grade the library put in its name, and what names its placement follows.
+    #[test]
+    fn resizing_a_graded_copy_keeps_the_grade_and_a_combine_naming_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0]}));
+        let first = screw(&mut s, json!({"point": [0, 0, 10], "grade": "A2"}));
+        let copy = run(&mut s, "component.paste_new", json!({"component": first, "translate": [100, 0, 0]}))["component"].as_u64().unwrap();
+        run(&mut s, "occurrence.copy", json!({"component": copy, "translate": [100, 0, 0]}));
+        let (first_name, _) = names_of(&s, first);
+        let (old, _) = names_of(&s, copy);
+        assert_eq!(old, format!("{first_name} (2)"));
+        let body = s.model.state().bodies.iter().find(|b| s.doc.model_body_component(b) == copy).unwrap().name.clone();
+        let tool = format!("{body} ({old}:2)");
+        let r = run(&mut s, "solid.combine", json!({"target": "Body1", "tools": [tool], "operation": "cut", "keep_tools": true}));
+        let combine = r["feature"].as_u64().unwrap();
+        let r = run(&mut s, "parts.resize", json!({"component": copy, "size": "M8"}));
+        let new = first_name.replace("M6", "M8") + " (2)";
+        assert_eq!(r["name"], new);
+        assert!(new.ends_with("A2 (2)"), "{new}");
+        assert!(s.model.result(combine).unwrap().error.is_none());
+        let tools = s.doc.features.iter().find_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Combine { tools, .. } => Some(tools.iter().map(|t| t.0.clone()).collect::<Vec<_>>()),
+            _ => None,
+        });
+        assert_eq!(tools, Some(vec![format!("{body} ({new}:2)")]));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(names_of(&s, copy), (old.clone(), vec![format!("{old}:1"), format!("{old}:2")]), "one undo");
+
+        // A copy of the copy has a number of its own behind the first one.
+        let again = run(&mut s, "component.paste_new", json!({"component": copy, "translate": [0, 100, 0]}))["component"].as_u64().unwrap();
+        assert_eq!(names_of(&s, again).0, format!("{first_name} (2)(2)"));
+        let r = run(&mut s, "parts.resize", json!({"component": again, "size": "M8"}));
+        assert_eq!(r["name"], first_name.replace("M6", "M8") + " (2)(2)");
     }
 
     #[test]
