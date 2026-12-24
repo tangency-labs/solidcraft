@@ -4425,8 +4425,9 @@ enum InTurn {
 /// (not upstream, tangency-labs/solidcraft#34108) Whether a blend's fillet sessions build an
 /// End across a notch split along the notch's line, each part of its cap on its own face
 /// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
-/// second try, after the first left a body whose pointer check failed; every blend inside that
-/// try (its turns, its pieces) is asked it too.
+/// second try, after the first left a body whose pointer check failed, or was refused at an end
+/// between two faces ([`end_refused_on_one_face`]); every blend inside that try (its turns, its
+/// pieces) is asked it too.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SplitEnds {
     No,
@@ -4561,6 +4562,9 @@ fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
 /// every release has built it. Where it is refused and there was such a seam, all of it runs once
 /// more with the seam taken off the chain ([`with_band_seams`], #34107). Refused both times: the
 /// first refusal, or of two size refusals the one whose largest fit is larger.
+///
+/// A round still refused at an end between two faces is built once more with that end split
+/// between them ([`or_split_between_end_faces`]).
 #[allow(clippy::too_many_arguments)]
 fn blend_impl_in(
     body: &Body,
@@ -4589,7 +4593,7 @@ fn blend_impl_in(
             Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile
         )
     };
-    match with_band_seams(false, || or_split_at_crossings(run)) {
+    let made = match with_band_seams(false, || or_split_at_crossings(run)) {
         (Err(refused), true) if !stops(&refused) => {
             match with_band_seams(true, || or_split_at_crossings(run)).0 {
                 Err(e) if !stops(&e) => Err(larger_fit(refused, e)),
@@ -4597,6 +4601,107 @@ fn blend_impl_in(
             }
         }
         (made, _) => made,
+    };
+    if kind != Blend::Round || split == SplitEnds::AtNotches {
+        return made;
+    }
+    or_split_between_end_faces(body, order, edges, made, || {
+        blend_impl_in(
+            body,
+            order,
+            kind,
+            edges,
+            sizes,
+            edge_turns,
+            setbacks,
+            corners,
+            options,
+            in_turn,
+            SplitEnds::AtNotches,
+        )
+    })
+}
+
+/// (not upstream, tangency-labs/solidcraft#39124) `made`, a round's blend; where it was refused at
+/// an end one face cannot close ([`end_refused_on_one_face`]) and an edge of it ends between two
+/// faces ([`ends_between_two_faces`]), what `split` makes, the blend with such an end split along
+/// the line the two faces meet in. Where that does not build, the first refusal stands.
+fn or_split_between_end_faces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    made: Result<Blended>,
+    split: impl FnOnce() -> Result<Blended>,
+) -> Result<Blended> {
+    let refused = match made {
+        Err(e) if end_refused_on_one_face(&e) => e,
+        made => return made,
+    };
+    if !ends_between_two_faces(body, order, edges)? {
+        return Err(refused);
+    }
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match crate::attempts::run("ops.blend.split_between_end_faces", split) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
+/// Whether `e` is how a round is refused whose end lies on one end face continued, where the
+/// round's contact on the other side then runs off its wall: the wall's edge there is nearer
+/// than the continued face. The rail that left the wall is not taken on, or the round's face
+/// is not closed (both status 1001).
+fn end_refused_on_one_face(e: &Error) -> bool {
+    matches!(e, Error::BlendFailed { status: 1001, phrase, .. }
+        if phrase.contains("Fillet Solver Error: Unable to Process Rollover")
+            || phrase.contains("Fillet Surface Computation Failure: Fillet Face Creation Error"))
+}
+
+/// Whether one of `edges` ends at a vertex of four edges, of which the one across from it lies
+/// on neither of its faces: two faces meet there, and the end lies partly on each. `false`
+/// where the question cannot be asked: it decides whether a refused round is built once more.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn ends_between_two_faces(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+) -> Result<bool> {
+    let run = |b: &Brep, list: &[EdgeId]| {
+        for e in edges.iter().filter_map(|&i| list.get(i).copied()) {
+            let sides = edge::faces(b, e, None)?;
+            let (s, z) = edge::start_end_vertices(b, e)?;
+            for v in [s, z].into_iter().flatten() {
+                let round = vertex::edges(b, v, None)?;
+                if round.len() != 4 {
+                    continue;
+                }
+                for x in round {
+                    if x != e && !edge::faces(b, x, None)?.iter().any(|f| sides.contains(f)) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+        Ok(false)
+    };
+    let asked = match order {
+        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
+            with_body("ends_between_two_faces", &copy, |_, b| {
+                run(b, &mapped.edges)
+            })
+        }),
+        None => measure_body("ends_between_two_faces", body, |_, b| run(b, b.edge_list())),
+    };
+    match asked {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        asked => Ok(asked.unwrap_or(false)),
     }
 }
 

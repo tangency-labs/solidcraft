@@ -2489,3 +2489,24 @@ fn a_variable_fillet_of_one_radius_along_a_twice_notched_rim_is_the_constant_fil
     println!("constant {constant}, variable {variable}");
     assert!((variable - constant).abs() < 1e-6 * constant, "{variable}, constant {constant}");
 }
+
+/// #39124, its commands: one inside edge between two flat walls, whose closing faces change slope
+/// exactly at both of its ends (-1 and -0.5 below, 0 and -0.85 above, 40 apart). The Fillet was
+/// refused ("Unable to Process Rollover"). By hand, with each end on both of its faces: the depth
+/// between the walls and the ball times the height there, integrated across the edge.
+#[test]
+fn a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[20,0],[40,-12],[40,30],[0,30]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plan", "profiles":"all", "distance":140, "operation":"new", "body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":0, "name":"Side"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-70],[20,-50],[40,-40],[40,-73],[20,-90],[0,-90]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":200, "direction":"symmetric", "operation":"intersect"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges":[[20,0,65]], "radius":2}));
+    let added = volume(&mut s) - before;
+    assert!((added - 1.081_357).abs() < 1e-5, "{added}");
+}
