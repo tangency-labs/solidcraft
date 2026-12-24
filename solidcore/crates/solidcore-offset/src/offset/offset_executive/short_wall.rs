@@ -722,15 +722,14 @@ impl<F: Fn(FaceId) -> Result<Option<Section>>> Walls<'_, F> {
         for &f in &faces {
             self.k
                 .check_cancelled("offset::offset_executive::short_wall")?;
-            match (self.of)(f)? {
-                Some(s) => sections.push((f, s)),
-                None => {
-                    let surface = face2::surface(self.b, f)?;
-                    prismatic &= matches!(
-                        surface.and_then(AnalyticSupport::of),
-                        Some(AnalyticSupport::Plane { .. })
-                    );
-                }
+            if let Some(s) = (self.of)(f)? {
+                sections.push((f, s));
+            } else {
+                let surface = face2::surface(self.b, f)?;
+                prismatic &= matches!(
+                    surface.and_then(AnalyticSupport::of),
+                    Some(AnalyticSupport::Plane { .. })
+                );
             }
         }
         let mut points = Vec::new();
