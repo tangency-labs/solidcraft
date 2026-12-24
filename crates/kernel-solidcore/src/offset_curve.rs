@@ -525,6 +525,13 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
     offset_on_face_to(body, face, from, distance, toward, tolerance, false)
 }
 
+/// [`offset_on_face`] on face `face` alone, whatever is joined to it: nothing runs on across a
+/// smooth edge, and an edge's offset is that edge's, not its tangent chain's. For a caller that
+/// lays something on the face picked (a row of spots along one edge of it).
+pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
+    offset(body, face, from, distance, toward, tolerance, false, false)
+}
+
 /// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`
 /// (the side point stays where it was picked; the offset goes the other way). From a face's edge
 /// the offset always goes into the face, so `flip` is refused there.
@@ -536,6 +543,21 @@ pub fn offset_on_face_to(
     toward: Vec3,
     tolerance: f64,
     flip: bool,
+) -> Result<FaceOffset> {
+    offset(body, face, from, distance, toward, tolerance, flip, true)
+}
+
+/// [`offset_on_face_to`], running on onto the faces joined smoothly where `runs_on`.
+#[allow(clippy::too_many_arguments)]
+fn offset(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: Vec3,
+    tolerance: f64,
+    flip: bool,
+    runs_on: bool,
 ) -> Result<FaceOffset> {
     if flip && matches!(from, OffsetFrom::Edge(_)) {
         return Err(KernelError::Invalid(
@@ -551,10 +573,11 @@ pub fn offset_on_face_to(
     let size = body.size().max(1e-9);
     let accept = size * 1e-6 + 1e-6;
     // the faces joined to this one across smooth edges, this one first (alone where the walk
-    // fails; a stop is passed on)
+    // fails, or where the offset is not to run on; a stop is passed on)
     let mut warnings: Vec<String> = Vec::new();
-    let form = match body.ops_body_result("offset curve", || KernelError::Invalid("offset curve: a mesh body".into())) {
-        Ok(form) => Some(form),
+    let read = runs_on.then(|| body.ops_body_result("offset curve", || KernelError::Invalid("offset curve: a mesh body".into())));
+    let form = match read.transpose() {
+        Ok(form) => form,
         Err(e @ KernelError::Stopped(_)) => return Err(e),
         Err(e) => {
             // a lone face has none to run on to
