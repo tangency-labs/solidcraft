@@ -55,3 +55,55 @@ fn a_crowned_circle_saved_by_0_70_0_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
+
+/// The area of the design's one body, `B`.
+fn area(s: &mut Session) -> f64 {
+    let measured = run(s, "inspect.measure", json!({}));
+    let bodies = measured["bodies"].as_array().unwrap();
+    assert!(bodies.len() == 1 && bodies[0]["name"] == "B", "{measured}");
+    bodies[0]["area_mm2"].as_f64().unwrap()
+}
+
+/// Opens the fixture `name` as a window does: shown as it was saved, not rebuilt yet.
+fn opened(name: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    s
+}
+
+/// #38810: `boundary-crown-narrow-loop-0.70.0.sc`, saved by SolidCraft 0.70.0, holds a Boundary
+/// Surface with crown 0.02 through the lines (0, 0), (29.18519, 50.48365), (12.39874, 31.77571),
+/// (0.30116, 20.51877): a narrow loop with an inward corner. Its edges and corners state a
+/// tolerance of 0.678 mm, though they lie on the face within 0.00001 mm. Along the loop's 120 mm
+/// that much allows more area than the face has, so 0.70.0's lumpy crown passed for this build's
+/// smooth one, and the design changed shape with nothing said.
+///
+/// 0.70.0 measures its own surface as 303.204 mm² (#38810). It is kept, and said to be.
+#[test]
+fn a_crowned_narrow_loop_saved_by_0_70_0_is_kept_as_saved() {
+    let saved = 303.204;
+    let mut s = opened("boundary-crown-narrow-loop-0.70.0.sc");
+    let shown = area(&mut s);
+    assert!((shown - saved).abs() < 1e-3, "shown as 0.70.0 saved it: {shown}");
+    let said = s.settle_recheck(true);
+    assert!(said.len() == 1 && said[0].starts_with("B came out differently"), "{said:?}");
+    let kept = area(&mut s);
+    assert!((kept - saved).abs() < 1e-3, "kept as saved: {kept}");
+    run(&mut s, "edit.undo", json!({}));
+    let rebuilt = area(&mut s);
+    assert!((rebuilt - saved).abs() > 10.0, "Undo shows the smooth dome: {rebuilt}");
+}
+
+/// The same narrow loop with no crown, saved by 0.70.0, has the same loose tolerance and is the
+/// same flat patch in this build: it opens with nothing said and nothing added to its timeline.
+#[test]
+fn a_flat_narrow_loop_saved_by_0_70_0_opens_with_no_message() {
+    let mut s = opened("boundary-narrow-loop-0.70.0.sc");
+    let shown = area(&mut s);
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "{said:?}");
+    let rebuilt = area(&mut s);
+    assert!((rebuilt - shown).abs() < 1e-6 * shown, "{shown} saved, {rebuilt} rebuilt");
+    assert_eq!(s.doc.features.len(), 2, "the sketch and the surface");
+}

@@ -27,7 +27,9 @@
 //! along a flat one is looked at in every piece of it: a narrow bump can lie between those points. Last,
 //! the faces that are not the same surface in the same place must have the same area together, and a solid
 //! the same volume: a face folded over itself inside its own outline covers the same points. Rounding that
-//! differs between builds and operating systems stays far inside the tolerances.
+//! differs between builds and operating systems stays far inside the tolerances. A body can state a tolerance
+//! far looser than its edges need, though, and a face could then change by all of it unseen (#38810): where the
+//! edges are found to lie together and on their faces, the faces are compared once more, to [`SNUG`].
 
 use cad_geom::det::DetMath;
 use cad_geom::narrow_bump::{Along, FlatSide};
@@ -44,6 +46,13 @@ use std::sync::{Arc, Condvar, Mutex};
 const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
+
+/// How far apart (mm) the faces of two bodies may lie whose edges lie together, however loose the
+/// tolerances the bodies state: what Compare Bodies takes as agreeing unless told otherwise.
+const SNUG: f64 = 0.01;
+/// How near each other, and to their faces, edges lie together for that (mm): well under [`SNUG`],
+/// so what the edges are off by is never taken for a changed face.
+const EDGES_MEET: f64 = SNUG / 10.0;
 
 /// What a body whose flat side came back curved between the points looked at is said to differ by.
 const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn with";
@@ -85,10 +94,44 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     // Then every edge and face: one held the same way in the same place is the same; any other
     // must lie on the other body's edges or faces, both ways round, within tolerance.
     let tol = body_tolerance(a).max(body_tolerance(b));
-    if let Some(what) = moved_edge(a, b, tol).or_else(|| changed_face(a, b, tol)) {
+    if let Some(what) = moved_edge(a, b, tol) {
         return Some(with_volume(what, saved, rebuilt));
     }
-    changed_size(a, b, tol)
+    let changed = |tol: f64| changed_face(a, b, tol).map(|what| with_volume(what, saved, rebuilt)).or_else(|| changed_size(a, b, tol));
+    // A loose tolerance can hide a changed face. It is stated for the edges and corners, so where
+    // those lie together it is no reason for the faces between them to differ.
+    changed(tol).or_else(|| if tol > SNUG && edges_meet(a, b) { changed(SNUG) } else { None })
+}
+
+/// The faces of `a`, and those of `b`, that are not the other's surface within `tol` in the same
+/// place in the order.
+fn other_surfaces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> [Vec<usize>; 2] {
+    let surface_tol = body_tolerance(a).min(tol);
+    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
+    [a, b].map(|x| (0..x.face_count()).filter(|i| !same(*i)).collect())
+}
+
+/// Whether the edges of `a` and `b` lie within [`EDGES_MEET`] of each other, and those of the faces
+/// that are not the same surface in both within it of those faces' surfaces, whatever tolerance
+/// the bodies state: a STEP file's edge can lie as far off its face as it states, and where such a
+/// face ends is then open to that much. A body where that is not so, or cannot be told, is left to
+/// its stated tolerance. `false` too where those faces are all planes, cylinders, cones, spheres
+/// and tori, which their edges hold in place.
+fn edges_meet(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let [of_a, of_b] = other_surfaces(a, b, SNUG);
+    if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
+        return false;
+    }
+    if moved_edge(a, b, EDGES_MEET).is_some() {
+        return false;
+    }
+    [(a, of_a), (b, of_b)].into_iter().all(|(body, faces)| {
+        let (query, edges) = (solidcraft_kernel::query::Query::of(body), face_edges(body));
+        faces.into_iter().all(|f| {
+            let mut points = edges.get(f).into_iter().flatten().flat_map(|e| edge_points(body, *e));
+            points.all(|p| query.face_contains(f, solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]), EDGES_MEET))
+        })
+    })
 }
 
 /// The area or volume that differs between bodies `a` and `b` whose corners, edges and faces lie in
@@ -105,10 +148,7 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
 /// changes the volume by up to `tol` times its area, with a millionth for the rounding, as in
 /// [`with_volume`].
 fn changed_size(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
-    let surface_tol = body_tolerance(a);
-    let same = |i: usize| a.face_exact(i).zip(b.face_exact(i)).is_some_and(|(x, y)| solidcraft_kernel::same_exact_surface(&x, &y, surface_tol));
-    let (of_a, of_b): (Vec<usize>, Vec<usize>) =
-        ((0..a.face_count()).filter(|i| !same(*i)).collect(), (0..b.face_count()).filter(|i| !same(*i)).collect());
+    let [of_a, of_b] = other_surfaces(a, b, tol);
     if of_a.iter().all(|i| analytic(a, *i)) && of_b.iter().all(|i| analytic(b, *i)) {
         return None;
     }
@@ -499,7 +539,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: 
 /// A face of either body held otherwise than the other's in its place, with a point inside it
 /// off all the other's faces, said in plain words: a face moved or bulging another way.
 fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64) -> Option<String> {
-    let surface_tol = body_tolerance(a);
+    let surface_tol = body_tolerance(a).min(tol);
     let mut targets: Option<(Vec<Vec<usize>>, Vec<Vec<usize>>)> = None;
     let mut on: Option<(Target, Target)> = None;
     for i in 0..a.face_count() {
@@ -2109,6 +2149,38 @@ mod tests {
             .count();
         assert!(moved > 100, "the faces come back in another order: {moved}");
         assert!(solves <= 2 * probes, "{solves} solves for {probes} points");
+    }
+
+    /// A Boundary Surface through four lines with an inward corner, its curves listed from `first`,
+    /// raised by `crown`. Listed from the first line its edges state a tolerance of 0.678 mm.
+    fn narrow_crown(first: usize, crown: f64) -> Session {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        let corners = [[0.0, 0.0], [29.18519, 50.48365], [12.39874, 31.77571], [0.30116, 20.51877]];
+        for k in 0..4 {
+            s.execute("sketch.line", &json!({"points": [corners[k], corners[(k + 1) % 4]]})).unwrap();
+        }
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let curves: Vec<String> = (0..4).map(|k| format!("l{}", (first + k) % 4 + 1)).collect();
+        s.execute("surface.boundary", &json!({"sketch": "S", "curves": curves, "crown": crown, "body_name": "B"})).unwrap();
+        s
+    }
+
+    /// A loose tolerance hides no change of a face whose edges lie where they were (#38810), and
+    /// makes none up. A dome is `crown` times the loop's size high, so a crown of 0.022 for 0.02
+    /// raises its middle by a tenth, about 0.12 mm: far less than the 0.678 mm the edges state, and
+    /// with too little area to tell. The loop listed from another of its lines is the same dome, its
+    /// edges in another order.
+    #[test]
+    fn a_loose_tolerance_hides_no_changed_face_and_makes_none_up() {
+        let (was, turned, higher) = (narrow_crown(0, 0.02), narrow_crown(1, 0.02), narrow_crown(0, 0.022));
+        let states = [&was, &turned, &higher].map(|s| s.model.state());
+        let [was, turned, higher] = [0, 1, 2].map(|k| states[k].body("B").unwrap());
+        assert!(super::body_tolerance(&was.body) > 0.1, "a loose tolerance: {}", super::body_tolerance(&was.body));
+        assert_eq!(difference(was, Some(turned)), None, "the same dome");
+        assert_eq!(difference(turned, Some(was)), None, "the same dome");
+        let why = difference(was, Some(higher)).expect("a higher dome");
+        assert!(why.starts_with("its face through"), "{why}");
     }
 
     /// Manual timing up to about 2000 reordered faces (44 x 44 holes): `cargo test --profile ci -p solidcraft-engine

@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/boundary-crown-narrow-loop-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: a Boundary Surface with a crown through four lines, the design of #38810, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/boundary-narrow-loop-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: the same Boundary Surface with no crown, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |
