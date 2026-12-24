@@ -1173,6 +1173,70 @@ fn a_cube_reduced_to_fit_saved_by_0_69_0_keeps_its_size() {
     stays_as_saved_until_its_size_changes("reduced-cube-half-side-0.69.0.sc", "Round", 9.99, rounded(9.99), rounded(10.0));
 }
 
+/// A 10 x 25 x 9.9 bar with its four long edges asked at 6, reduced to fit, as SolidCraft 0.69.0
+/// saved it (`reduced-bar-long-edges-0.69.0.sc`): reduced to 4.95, so `(4 - pi) 4.95^2` is gone along
+/// 25. A refusal's suggestion may name another size than it did, but a reduced radius is still
+/// searched from the size it was: made new the bar comes out as 0.69.0 made it, and the saved file
+/// opens and rechecks with nothing to say.
+#[test]
+fn a_bar_s_round_reduced_to_fit_comes_out_as_0_69_0_reduced_it() {
+    let want = 25.0 * (10.0 * 9.9 - (4.0 - PI) * 4.95 * 4.95);
+    let mut fresh = Session::default();
+    run(&mut fresh, "solid.box", json!({"length": 10, "width": 25, "height": 9.9, "corner": [0, 0, 0]}));
+    let along = json!([[0, 12.5, 0], [10, 12.5, 0], [0, 12.5, 9.9], [10, 12.5, 9.9]]);
+    run(&mut fresh, "solid.fillet", json!({"edges": along, "radius": 6, "fit": "reduce"}));
+    let made = volume(&mut fresh);
+    assert!((made - want).abs() < 1e-6, "made here: {made} vs {want}");
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reduced-bar-long-edges-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let kept = volume(&mut opened);
+    assert!((kept - want).abs() < 1e-6, "opened: {kept} vs {want}");
+}
+
+/// The radius a refusal suggests builds, as it is shown: read back off the words, as the Fillet
+/// dialog's button reads it, on widths whose half has more decimals than are shown and on a
+/// pentagon's prism. Each is half the width to the decimals shown.
+#[test]
+fn a_radius_a_refusal_suggests_builds_as_it_is_shown() {
+    let read = |s: &mut Session, edges: &serde_json::Value, r: f64, what: &str| -> f64 {
+        let refused = s.execute("solid.fillet", &json!({"edges": edges, "radius": r})).map(|_| ()).expect_err(what);
+        match refused.largest_fit() {
+            Some(solidcraft_kernel::BlendFit::Radius(named)) => named,
+            other => panic!("{what}: {other:?} in {refused}"),
+        }
+    };
+    for w in [20.0, 20.0 / 3.0, 7.123_456_789, 13.333_333_4, 333.33] {
+        for long in [1.0, 2.5] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": w, "width": w * long, "height": w, "corner": [0, 0, 0]}));
+            let mid = w * long / 2.0;
+            let edges = json!([[0, mid, 0], [w, mid, 0], [0, mid, w], [w, mid, w]]);
+            for over in [1.001, 1.2] {
+                let what = format!("{w} x {long}, asked {over} of half");
+                let named = read(&mut s, &edges, w / 2.0 * over, &what);
+                assert!((named - w / 2.0).abs() < 2e-6, "{what}: {named}");
+                run(&mut s, "solid.fillet", json!({"edges": edges, "radius": named}));
+                let (got, want) = (volume(&mut s), w * long * (w * w - (4.0 - PI) * named * named));
+                assert!((got - want).abs() < 1e-9 * want, "{what}, at {named}: {got} vs {want}");
+                run(&mut s, "edit.undo", json!({}));
+            }
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let at: Vec<[f64; 2]> = (0..5).map(|i| (0.3 + f64::from(i) * PI * 0.4).det_sin_cos()).map(|(y, x)| [7.7 * x, 7.7 * y]).collect();
+    run(&mut s, "sketch.line", json!({"points": at, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 31}));
+    let rim: Vec<[f64; 3]> = (0..5).map(|i| [(at[i][0] + at[(i + 1) % 5][0]) / 2.0, (at[i][1] + at[(i + 1) % 5][1]) / 2.0, 31.0]).collect();
+    let named = read(&mut s, &json!(rim), 7.0, "a pentagon's prism");
+    run(&mut s, "solid.fillet", json!({"edges": rim, "radius": named}));
+}
+
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
 /// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
 /// hole stands inside the round's band (the round's face reaches 17 from the axis), and its
@@ -2141,6 +2205,145 @@ fn a_tapered_round_beside_a_cavity_saved_by_0_69_0_stays_clear_of_it() {
         assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", opened.model.results);
         let kept = volume(&mut opened);
         assert!((kept - want).abs() < 1e-3, "{file}, as saved: {kept} vs {want}");
+    }
+}
+
+/// A design saved by the 0.69.0 release (#36478): a 20 cube's corner cut 1 x 3, both edges of the
+/// cut rounded 5. 0.69.0 rounded one of them and left the other as it was, saying nothing. The
+/// ball rolls off the cut onto the faces beyond it, so the round is the uncut corner's:
+/// 8000 - 20 (1 - pi/4) 5^2. The design opens as saved, the rebuild says it came out differently
+/// and keeps it, and Undo gives the right round.
+#[test]
+fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved_volume = 7921.930171068047;
+    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 25.0;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/uneven-strip-round-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {} vs {want}", volume(&mut opened));
+}
+
+/// Blends of a strip's two edges that a release built wrong and that are refused now. A corner cut
+/// 1 x 3 with a boss of radius 0.3 sqrt(10) standing 3 out of it, both edges rounded 5: 0.69.0
+/// rounded one edge and left the other, 0.70.0 left material standing round the boss's foot. A corner cut
+/// 1 x 2 with a bore of 0.4 through the part near it, rounded 4.9193: 0.70.0 left one edge sharp. A corner
+/// cut 3 x 3 with a boss of radius 0.4 standing 2.5 on the end face at (3.5, 19.4), both edges chamfered 3:
+/// 0.70.0 took the boss away with all it stood on. Each design
+/// opens as saved, the rebuild says it came out differently and keeps it, and Undo gives the part
+/// before the blend, the blend's error on it.
+#[test]
+fn strip_blends_saved_wrong_and_refused_now_are_kept_and_say_so() {
+    let boss = 8000.0 - 20.0 * 1.5 + PI * 0.9 * 3.0;
+    let hole = 8000.0 - 20.0 - PI * 0.16 * 20.0;
+    let end_boss = 8000.0 - 20.0 * 4.5 + PI * 0.16 * 2.5;
+    let (large, sharp) = ("larger than the faces beside its edges allow", "leave this edge out, or use a smaller radius");
+    for (file, saved, before, why) in [
+        ("uneven-strip-boss-round-0.69.0.sc", 7931.70494683819, boss, large),
+        ("uneven-strip-boss-round-0.70.0.sc", 7904.528999979615, boss, large),
+        ("strip-over-hole-round-0.70.0.sc", 7937.989053637766, hole, sharp),
+        ("strip-boss-chamfer-0.70.0.sc", 7789.116882454315, end_boss, "take away all the material under the boss"),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: shown as saved at first: {}", volume(&mut opened));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{file}: {said}");
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: kept as saved: {}", volume(&mut opened));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((volume(&mut opened) - before).abs() < 1e-6, "{file}: rebuilt: {} vs {before}", volume(&mut opened));
+        let said: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.as_ref()).map(|e| e.to_string()).collect();
+        assert!(matches!(said.as_slice(), [e] if e.contains(why)), "{file}: {said:?}");
+    }
+}
+
+/// A corner cut 1 x 1 with a slot across one edge, that edge picked below the slot only and the other
+/// whole, rounded 2.872 and saved by 0.70.0. The two run over different lengths, so each has its own
+/// round, and they meet in a crease below the slot. The slotted part, 7987.849991945, loses
+/// the round's section `r^2 (tan(pi/8) - pi/8)` over 20 and over 5.06, less what the two share over
+/// 5.06 and what the slot had already taken of the first: 7983.469598705. The design opens and
+/// rebuilds as saved.
+#[test]
+fn a_strip_round_beside_a_slot_saved_by_0_70_0_stays_as_saved() {
+    let want = 7983.469598705;
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-beside-slot-round-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - want).abs() < 1e-6, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{said}");
+}
+
+/// A corner cut 3 x 3 with a slot across one edge, both edges chamfered 2.6 with every piece picked,
+/// then a hole drilled clear of them, saved by 0.70.0. 0.70.0 cut the interrupted edge's chamfer on
+/// through the material beside the slot (the strip chamfered whole, then slotted: 7670.252043944).
+/// Each chamfer now runs over its own edge's length: 7671.149851841, both by the sections' areas. The
+/// design opens as saved, the rebuild says it came out differently and keeps it with the hole, and
+/// Undo gives the new shape, the hole still in it.
+#[test]
+fn a_strip_chamfer_beside_a_slot_saved_by_0_70_0_is_kept_and_says_so() {
+    let (saved, now) = (7670.252043944, 7671.149851841);
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-beside-slot-chamfer-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "as saved: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "the hole still builds");
+}
+
+/// A strip's end edge picked besides its two sides (#36478: a 20 cube's upright edge chamfered 1,
+/// rounds of 1.722, which the strip is too narrow for). Taking the strip out takes its end edge
+/// with it, and the corner's round alone (8000 - 20 (1 - pi/4) 1.722^2 = 7987.273) left that pick
+/// out without a word: the round is refused, as in 0.69.0, the part as it was.
+#[test]
+fn a_strip_s_end_edge_rounded_with_its_sides_is_not_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 20}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, 20, 10]], "distance": 1}));
+    let before = volume(&mut s);
+    assert!((before - 7990.0).abs() < 1e-6, "{before}");
+    let picks = json!({"edges": [[1, 20, 10], [0, 19, 10], [0.5, 19.5, 20]], "radius": 1.722});
+    let e = s.execute("solid.fillet", &picks).unwrap_err().to_string();
+    assert!(e.contains("larger than the faces beside its edges allow"), "{e}");
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+}
+
+/// Designs saved by the 0.69.0 release (#36478): a 20 cube's upright edge chamfered 3, the strip's
+/// two edges kept only where they do not face each other (one from z = 0 to 8, the other from 12
+/// to 20), both blended wider than half the strip. Each blend stops at its edge's ends: a chamfer
+/// `d` of a 135 degree edge takes `d^2 sin(135) / 2` a length, a round `r` `r^2 (tan(pi/8) -
+/// pi/8)`, off the 7703 of the notched part. The chamfered one then has the strip moved out by
+/// 0.2, whose saved volume is 0.69.0's own. They open and rebuild to the same shape.
+#[test]
+fn blends_of_strip_edges_apart_saved_by_0_69_0_rebuild_as_saved() {
+    let round = 7703.0 - 16.0 * 5.2 * 5.2 * ((PI / 8.0).det_tan() - PI / 8.0);
+    let chamfer = 7703.0 - 16.0 * 0.5 * 2.2 * 2.2 * 0.5_f64.sqrt();
+    for (file, saved, later) in
+        [("strip-edges-apart-chamfer-0.69.0.sc", 7680.9047272912785, true), ("strip-edges-apart-round-0.69.0.sc", round, false)]
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: shown as saved: {}", volume(&mut opened));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: rebuilt as saved: {}", volume(&mut opened));
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        if later {
+            run(&mut opened, "timeline.delete", json!({"feature": "Later"}));
+            assert!((volume(&mut opened) - chamfer).abs() < 1e-6, "{file}: without the move: {}", volume(&mut opened));
+        }
     }
 }
 

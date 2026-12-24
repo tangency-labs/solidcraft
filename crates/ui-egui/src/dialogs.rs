@@ -7606,6 +7606,9 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
     let kernel = error.contains("SMLib")
         || error.contains("the operation failed")
         || error.contains("not supported yet")
+        // a variable round's room (`blend_variable`)
+        || error.contains("the room for the blend runs out")
+        || error.contains("close to a point at both ends")
         || error.contains("kernel internal error")
         || error.contains("the rounds would leave openings");
     if none_fits || (any_size && kernel) {

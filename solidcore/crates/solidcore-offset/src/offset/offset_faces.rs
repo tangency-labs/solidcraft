@@ -136,7 +136,7 @@ use crate::blend::fillet_removal::FilletRemoval;
 use crate::blend::fillet_section::station::as_b_spline;
 use crate::blend::fillet_solver::p1::FilletSolverType;
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
-use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};
+use crate::blend::identify_fillet::{identify_fillet, FilletIdentification, IdentifyFilletOptions};
 use crate::boolean::api_brep::boolean_union;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::CurveKind;
@@ -155,6 +155,7 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::det;
+use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::geom::Rectangle;
 use crate::nurbs::knots::Side;
@@ -175,6 +176,7 @@ use crate::topology::brep::p5::{
     remove_splits_of_one_surface, remove_topological_edges_and_vertices, stitch_and_orient,
     StitchAndOrientOptions,
 };
+use crate::topology::brep::seam_turn::{join_across_seam, seam_split};
 use crate::topology::brep::validation::assert_valid;
 use crate::topology::edgeuse::p1::primary_edgeuse;
 use crate::topology::edgeuse::p3::normalized_evaluate;
@@ -592,6 +594,212 @@ pub struct Followed {
     pub corner_on: Option<FaceId>,
 }
 
+/// Not in the fork (tangency-labs/solidcraft#37278): [`identify_fillet`], asked again of a face it
+/// finds no fillet with the face's surface trimmed to the face ([`trimmed_fillet`]).
+///
+/// # Errors
+///
+/// Those of [`identify_fillet`]; a cancellation of the trim.
+fn identify_round(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    options: &IdentifyFilletOptions,
+) -> Result<FilletIdentification> {
+    let whole = identify_fillet(k, b, f, options)?;
+    if whole.is_fillet {
+        return Ok(whole);
+    }
+    Ok(trimmed_round(k, b, f, options)?.unwrap_or(whole))
+}
+
+/// [`trimmed_fillet`], the surface left as it was where that finds none or fails.
+///
+/// # Errors
+///
+/// A cancellation of the trim.
+fn trimmed_round(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    options: &IdentifyFilletOptions,
+) -> Result<Option<FilletIdentification>> {
+    let trimmed = b.with_rollback(
+        |b| trimmed_fillet(k, b, f, options),
+        |r| matches!(r, Ok(Some(_))),
+    );
+    match trimmed {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        found => found,
+    }
+}
+
+/// `f` as a fillet once its surface is trimmed to it, or `None`. [`identify_fillet`] looks for the
+/// two contact lines at the ends of the surface, and a round's surface can run on past them: a
+/// sheet metal bend's cylinder does where the bend was cut from a longer one, and a cylinder joined
+/// to a corner is whole. Such a round was no blend to the move, which left it where it was. The
+/// trimmed surface is the same one over less of its domain.
+///
+/// A piece of a split cylinder or cone, trimmed to itself, also ends at two tangent edges, but the
+/// face past them is another piece of its own surface ([`on_target`]): it rolls on nothing there
+/// and is no fillet.
+///
+/// # Errors
+///
+/// Those of [`identify_fillet`] and the trim. The caller rolls the trim back.
+fn trimmed_fillet(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    options: &IdentifyFilletOptions,
+) -> Result<Option<FilletIdentification>> {
+    let own = match crate::topology::face::p2::surface(b, f)? {
+        Some(s) if !matches!(s.kind(), SurfaceKind::Plane(_)) => [s.clone_for_evaluation()?],
+        _ => return Ok(None),
+    };
+    let naming = b.naming();
+    let recorded = b.geometry_owner_keys().clone();
+    let keys =
+        |e: EntityRef| crate::topology::owner_identity_of(naming, recorded.get(&e).copied(), e);
+    crate::topology::face::p1::shrink_geometry_exactly(k, b, f, &keys)?;
+    let id = identify_fillet(k, b, f, options)?;
+    if !id.is_fillet {
+        return Ok(None);
+    }
+    for &e in id.rail_edges_min.iter().chain(&id.rail_edges_max) {
+        if let Some(beside) = face_across(b, e, f)? {
+            if on_target(k, b, beside, &own, options.tol_3d)? {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(id))
+}
+
+/// Not in the fork (tangency-labs/solidcraft#37278): the round that `f` is a piece of, where the
+/// seam of its cylinder splits it, joined into one face ([`join_across_seam`]) and recognised
+/// ([`trimmed_fillet`]). Where the seam lies is the cylinder's parameterisation, not the body's, so
+/// a round must not follow a face or stay by it. `None`, and `b` as it was, where no seam splits
+/// `f`, the other piece is one of the moved `faces`, or the two are no round.
+///
+/// # Errors
+///
+/// A cancellation of the join or the trim.
+fn round_across_seam(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    faces: &[FaceId],
+    options: &IdentifyFilletOptions,
+) -> Result<Option<(FaceId, FilletIdentification)>> {
+    let joined = b.with_rollback(
+        |b| {
+            for e in face_edges(b, f)? {
+                let Some(split) = seam_split(k, b, e, &[])? else {
+                    continue;
+                };
+                if split.faces.iter().any(|g| faces.contains(g)) {
+                    return Ok(None);
+                }
+                let round =
+                    join_across_seam(k, b, split.edge, split.faces, split.ends, &split.turned)?;
+                return Ok(trimmed_fillet(k, b, round, options)?.map(|id| (round, id)));
+            }
+            Ok(None)
+        },
+        |r| matches!(r, Ok(Some(_))),
+    );
+    match joined {
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+        found => found,
+    }
+}
+
+/// Not in the fork (tangency-labs/solidcraft#37278): whether the round `f`, of which only the trim
+/// told ([`trimmed_fillet`]), is on a convex edge: its cylinder or cone faces away from its axis.
+/// Another surface is told by its `bulge` ([`Recognised::Blend`]), and is none without one.
+fn stands_out(k: &Kernel, b: &Brep, f: FaceId, bulge: Option<f64>) -> Result<bool> {
+    if let Some(SurfaceKind::Cone(c)) = crate::topology::face::p2::surface(b, f)?
+        .as_ref()
+        .map(|s| s.kind())
+    {
+        let Some((at, normal)) = outward_normal(k, b, f)? else {
+            return Ok(false);
+        };
+        let position = c.rev().position();
+        let axis = position.z_axis().unitize()?;
+        let from_axis = at - position.origin();
+        return Ok(normal.dot(from_axis - axis * axis.dot(from_axis)) > 0.0);
+    }
+    bulge.map_or(Ok(false), |bulge| bulges_out(b, f, bulge))
+}
+
+/// Not in the fork (tangency-labs/solidcraft#37278): whether the round `round` is the small end of
+/// a link whose large end a cut has parted from the link's sides, so that no edge tells of it
+/// ([`Recognised::EndOfLink`]): another cylinder of the body, larger, along the same direction and
+/// facing out too, touches both planes the round rolls on from inside. Two edges within
+/// [`TANGENCY_TOL_DEG`] of tangent leave `r (1 - cos)` between such a plane and the cylinder.
+///
+/// # Errors
+///
+/// Those of the topology's queries and of [`level`].
+fn small_end_of_cut_link(k: &Kernel, b: &Brep, round: &Followed, tol: f64) -> Result<bool> {
+    let Some(face) = round.blend else {
+        return Ok(false);
+    };
+    let Some(Level::Cylinder {
+        origin,
+        axis,
+        radius,
+        sign,
+    }) = level(k, b, face)?
+    else {
+        return Ok(false);
+    };
+    let mut sides = Vec::new();
+    for rail in round.rails.into_iter().flatten() {
+        let Some(side) = face_across(b, rail, face)? else {
+            return Ok(false);
+        };
+        let Some(plane) = consumed::plane(b, side)? else {
+            return Ok(false);
+        };
+        sides.push(plane);
+    }
+    if sign < 0.0 || sides.len() != 2 {
+        return Ok(false);
+    }
+    let slack = 1.0 - det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        let Some(Level::Cylinder {
+            origin: at,
+            axis: along,
+            radius: larger,
+            sign: out,
+        }) = level(k, b, f)?
+        else {
+            continue;
+        };
+        let apart = at - origin;
+        if out < 0.0
+            || larger <= radius + tol
+            || axis.cross(along).length() > slack
+            || (apart - axis * axis.dot(apart)).length() <= tol
+        {
+            continue;
+        }
+        let touches = |p: &consumed::Plane| {
+            (p.normal.dot(at - p.origin) + larger).abs() <= tol + larger * slack
+        };
+        if sides.iter().all(touches) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // ---- SmOffsetFacesExecutive ------------------------------------------------------------
 
 /// The face move whose tangent blends follow (`SmOffsetFacesExecutive`, not upstream).
@@ -619,6 +827,26 @@ pub struct OffsetFacesExecutive {
     /// (not in the fork) The blends from this one on are put back once the others are there: a
     /// bend's outside round, once its inside one is ([`Self::rounds_behind`]).
     behind_from: Option<usize>,
+    /// (not in the fork, tangency-labs/solidcraft#37278) Whether the faces move into the body: a
+    /// round on a convex edge left where it is is then cut by the moved face, and leaves no step.
+    inward: bool,
+    /// (not in the fork, tangency-labs/solidcraft#37278) What becomes of the rounds only the trim
+    /// tells of.
+    trimmed: TrimmedRounds,
+}
+
+/// Not in the fork (tangency-labs/solidcraft#37278): what a move does with the rounds only the trim
+/// tells of ([`trimmed_fillet`]) that it can go without: the convex ones beside a face moved in,
+/// and those at the ends of a picked round.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum TrimmedRounds {
+    /// They follow; none met yet.
+    #[default]
+    Follow,
+    /// They follow, and one was met: refused, the move can be made again without them.
+    Met,
+    /// They stay where they are: the second try.
+    Stay,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -629,6 +857,10 @@ enum Recognised {
     Blend(Box<Followed>, f64),
     /// The two faces it rolls on do not meet at an angle: it blends no edge.
     NoEdge,
+    /// It turns through more than half a circle, a link's large end: the two faces it rolls on
+    /// (these) meet behind it, and it blends no edge either (not in the fork,
+    /// tangency-labs/solidcraft#37278).
+    EndOfLink([FaceId; 2]),
     /// A blend that cannot be taken off and put back, and why.
     Unsupported(&'static str),
 }
@@ -709,12 +941,21 @@ impl OffsetFacesExecutive {
     #[allow(clippy::too_many_lines)] // one fork routine
     pub fn collect(
         &mut self,
-        k: &Kernel,
+        k: &mut Kernel,
         b: &mut Brep,
         faces: &[FaceId],
         tol: f64,
     ) -> Result<Vec<Followed>> {
         let mut blends: Vec<Followed> = Vec::new();
+        let mut ends_of_links: Vec<[FaceId; 2]> = Vec::new();
+        let mut only_trimmed: Vec<FaceId> = Vec::new();
+        let options = IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        };
         for &moved in faces {
             for e in face_edges(b, moved)? {
                 if !edge::is_manifold(b, e)?
@@ -722,7 +963,7 @@ impl OffsetFacesExecutive {
                 {
                     continue;
                 }
-                let Some(blend) = face_across(b, e, moved)? else {
+                let Some(mut blend) = face_across(b, e, moved)? else {
                     continue;
                 };
                 if faces.contains(&blend) {
@@ -732,19 +973,17 @@ impl OffsetFacesExecutive {
                     continue;
                 }
 
-                let id = identify_along(
-                    k,
-                    b,
-                    blend,
-                    e,
-                    &IdentifyFilletOptions {
-                        tol_3d: tol,
-                        tangency_tol_deg: TANGENCY_TOL_DEG,
-                        require_tangent: true,
-                        require_manifold: true,
-                        want_min_max_radii: false,
-                    },
-                )?;
+                let mut id = identify_along(k, b, blend, e, &options)?;
+                if !id.is_fillet {
+                    let trimmed = b.with_rollback(
+                        |b| self.trimmed_beside(k, b, blend, faces, &options),
+                        |r| matches!(r, Ok(Some(_))),
+                    )?;
+                    if let Some((round, found)) = trimmed {
+                        (blend, id) = (round, found);
+                        only_trimmed.push(round);
+                    }
+                }
                 // A tangent neighbour that is no blend (a piece of the same surface, a
                 // step) is the local operation's, as before.
                 if !id.is_fillet
@@ -755,15 +994,74 @@ impl OffsetFacesExecutive {
                 match Self::recognised(k, b, blend, &id, tol)? {
                     Recognised::Blend(followed, _) => blends.push(*followed),
                     Recognised::NoEdge => {}
+                    Recognised::EndOfLink(supports) => ends_of_links.push(supports),
                     Recognised::Unsupported(why) => {
                         return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
                     }
                 }
             } // end iter every edge of a moved face
         } // end iter every moved face
+
+        // (not in the fork, tangency-labs/solidcraft#37278) The small end of a link rolls on the
+        // two faces its large end does. The large end stays where it is, so the small one does too,
+        // also where a cut has parted the large end from the moved face.
+        let mut following = Vec::new();
+        for blend in blends {
+            let mut supports = Vec::new();
+            for rail in blend.rails.into_iter().flatten() {
+                if let Some(f) = blend.blend {
+                    supports.extend(face_across(b, rail, f)?);
+                }
+            }
+            let of_a_link = ends_of_links
+                .iter()
+                .any(|link| link.iter().all(|f| supports.contains(f)))
+                || (blend.blend.is_some_and(|f| only_trimmed.contains(&f))
+                    && small_end_of_cut_link(k, b, &blend, tol)?);
+            if !of_a_link {
+                following.push(blend);
+            }
+        }
+        let mut blends = following;
         Self::ball_corners(k, b, faces, &mut blends, tol)?;
         self.followed = blends.len();
         Ok(blends)
+    }
+
+    /// Not in the fork (tangency-labs/solidcraft#37278): the face `f` beside a moved one as a round
+    /// that only its trimmed surface tells of ([`trimmed_round`], [`round_across_seam`]); `None`
+    /// for a round that stays ([`TrimmedRounds::Stay`]). The caller rolls the body back then.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::recognised`] and of the topology's queries; a cancellation.
+    fn trimmed_beside(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        f: FaceId,
+        faces: &[FaceId],
+        options: &IdentifyFilletOptions,
+    ) -> Result<Option<(FaceId, FilletIdentification)>> {
+        let found = match trimmed_round(k, b, f, options)? {
+            Some(id) => Some((f, id)),
+            None => round_across_seam(k, b, f, faces, options)?,
+        };
+        let Some((round, id)) = found else {
+            return Ok(None);
+        };
+        let bulge = match Self::recognised(k, b, round, &id, options.tol_3d)? {
+            Recognised::Blend(_, bulge) => Some(bulge),
+            Recognised::Unsupported(_) => None,
+            Recognised::NoEdge | Recognised::EndOfLink(_) => return Ok(Some((round, id))),
+        };
+        if self.inward && stands_out(k, b, round, bulge)? {
+            if self.trimmed == TrimmedRounds::Stay {
+                return Ok(None);
+            }
+            self.trimmed = TrimmedRounds::Met;
+        }
+        Ok(Some((round, id)))
     }
 
     /// Not in the fork (tangency-labs/solidcore#3755): the ball corners of the followed
@@ -919,7 +1217,7 @@ impl OffsetFacesExecutive {
         k: &Kernel,
         b: &mut Brep,
         blend: FaceId,
-        id: &crate::blend::identify_fillet::FilletIdentification,
+        id: &FilletIdentification,
         tol: f64,
     ) -> Result<Recognised> {
         // (each contact line one edge, or pieces of one line, `one_line_rail`)
@@ -977,13 +1275,15 @@ impl OffsetFacesExecutive {
                 .ok_or_else(|| failed(OffsetFailure::FaceHasNoSurface { face: blend }))?;
             let domain = surf.natural_uv_domain_with_nurb(k)?;
             let mut normals = [crate::math::Vec3::UNDEF; 2];
-            for (normal, on) in normals.iter_mut().zip([on0, on1]) {
+            let mut feet = [crate::math::Point2::default(); 2];
+            for ((normal, foot), on) in normals.iter_mut().zip(&mut feet).zip([on0, on1]) {
                 let dp =
                     surf.drop_point::<NoObject>(k, on, &domain, &DropPointOptions::default())?;
                 if !dp.success {
                     return Err(no_section());
                 }
                 *normal = surf.evaluate_normal(k, dp.result_uv, Side::Left, Side::Left)?;
+                *foot = dp.result_uv;
             }
             let cos = normals[0].dot(normals[1]) / (normals[0].length() * normals[1].length());
             let limit = det::cos(TANGENCY_TOL_DEG * (crate::math::PI / 180.0));
@@ -991,6 +1291,27 @@ impl OffsetFacesExecutive {
             let at_an_angle = cos > -limit && cos < limit;
             if !at_an_angle {
                 return Ok(Recognised::NoEdge);
+            }
+            // (not in the fork, tangency-labs/solidcraft#37278) Nor does a round of more than
+            // half a turn, a link's large end: the faces it rolls on meet behind it. The normal
+            // in the middle of its section then points away from the sum of those at its ends.
+            // (A section is open; along a closed contact line both feet are at one parameter.)
+            let mut middle = feet[0] + (feet[1] - feet[0]) * 0.5;
+            if surf
+                .is_closed(k, &domain, SurfParamType::U, Some(tol), false)?
+                .0
+            {
+                middle.x = feet[0].x;
+            }
+            if surf
+                .is_closed(k, &domain, SurfParamType::V, Some(tol), false)?
+                .0
+            {
+                middle.y = feet[0].y;
+            }
+            let across = surf.evaluate_normal(k, middle, Side::Left, Side::Left)?;
+            if across.dot(normals[0].unitize()? + normals[1].unitize()?) <= 0.0 {
+                return Ok(Recognised::EndOfLink(supports));
             }
             // across the section the surface's normals turn away from each other where
             // they point away from the centre of the section's circle
@@ -2752,6 +3073,16 @@ fn apply_draft_rim(
     }
 }
 
+/// How many outlines the faces of `b` have beside one each: a hole or a pin on a face adds one.
+fn inner_outlines(b: &Brep) -> Result<usize> {
+    let mut inner = 0;
+    for f in crate::topology::brep::p1::faces(b, None)? {
+        let outlines = crate::topology::face::p2::loops(b, f, false, None)?.len();
+        inner += outlines.saturating_sub(1);
+    }
+    Ok(inner)
+}
+
 /// Whether `e`, or the error of a stage it comes from, is an offset face's loops crossing.
 fn loops_crossed(e: &SolidError) -> bool {
     std::iter::successors(Some(e), |e| e.cause())
@@ -4371,10 +4702,10 @@ fn identify_along(
     blend: FaceId,
     rail: EdgeId,
     options: &IdentifyFilletOptions,
-) -> Result<crate::blend::identify_fillet::FilletIdentification> {
+) -> Result<FilletIdentification> {
     use crate::blend::identify_fillet::identify_fillet_u_or_v;
     use crate::nurbs::b_spline_surface::p1::SurfParamType;
-    let has = |id: &crate::blend::identify_fillet::FilletIdentification| {
+    let has = |id: &FilletIdentification| {
         id.is_fillet && (id.rail_edges_min.contains(&rail) || id.rail_edges_max.contains(&rail))
     };
     let id = identify_fillet(k, b, blend, options)?;
@@ -4841,7 +5172,7 @@ impl OffsetFacesExecutive {
         // (SmTemporaryChangeValue on m_bEditingEnabled)
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let r = self.offset_faces_editing(k, b, faces, distance);
+        let r = self.offset_faces_or_leave_rounds(k, b, faces, distance);
         b.set_editing_enabled(editing);
         // (not upstream: the port's cached topology fields, true for the caller)
         b.refresh_cached_topology();
@@ -4883,6 +5214,8 @@ impl OffsetFacesExecutive {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
+        self.inward = false;
+        self.trimmed = TrimmedRounds::Follow;
         if faces.is_empty() || faces.len() != surfaces.len() {
             return Err(Failure::new(
                 OP,
@@ -5257,6 +5590,64 @@ impl OffsetFacesExecutive {
         local_operation_simple(k, b, &faces, onto)
     }
 
+    /// Not in the fork (tangency-labs/solidcraft#37278): [`Self::offset_faces_editing`], a move that
+    /// is refused with rounds only the trim tells of made again from the body as it was with those
+    /// rounds left where they are ([`TrimmedRounds::Stay`]). A lug's round tip made by joining a
+    /// cylinder follows the lug's side; where it cannot be taken off (the sides meet far away, or
+    /// a bore cuts it), or would take the tip past a hole in it, which would be gone, the moved side
+    /// cuts it instead. That failing too, the first try stands.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::offset_faces_editing`].
+    fn offset_faces_or_leave_rounds(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        faces: &[FaceId],
+        distance: f64,
+    ) -> Result<()> {
+        self.inward = distance < 0.0;
+        self.trimmed = TrimmedRounds::Follow;
+        let holes = inner_outlines(b)?;
+        // (`true`: made, but with a hole of the part gone)
+        let first = b.with_rollback(
+            |b| {
+                self.offset_faces_editing(k, b, faces, distance)?;
+                let can_stay = self.trimmed == TrimmedRounds::Met && self.inward;
+                Ok(can_stay && inner_outlines(b)? < holes)
+            },
+            |r| matches!(r, Ok(false)),
+        );
+        let first = match first {
+            Ok(true) => None,
+            Err(e) if self.trimmed == TrimmedRounds::Met && !e.is_unported_or_cancelled() => {
+                Some(e)
+            }
+            r => return r.map(|_| ()),
+        };
+        let (refusal, reason, followed) = (self.refusal, self.reason.clone(), self.followed);
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        self.trimmed = TrimmedRounds::Stay;
+        let second = b.with_rollback(
+            |b| self.offset_faces_editing(k, b, faces, distance),
+            Result::is_ok,
+        );
+        self.trimmed = TrimmedRounds::Follow;
+        match second {
+            Err(e) if !e.is_unported_or_cancelled() => {}
+            r => return r,
+        }
+        if let Some(first) = first {
+            return self.stand_by(first, refusal, reason, followed);
+        }
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.offset_faces_editing(k, b, faces, distance)
+    }
+
     fn offset_faces_editing(
         &mut self,
         k: &mut Kernel,
@@ -5449,7 +5840,7 @@ impl OffsetFacesExecutive {
             require_manifold: true,
             want_min_max_radii: false,
         };
-        let found = match identify_fillet(k, b, face, &options) {
+        let found = match identify_round(k, b, face, &options) {
             Ok(id) if id.is_fillet => Self::recognised(k, b, face, &id, tol),
             Ok(_) => return Ok(false),
             Err(e) => Err(e),
@@ -5518,7 +5909,7 @@ impl OffsetFacesExecutive {
                     require_manifold: true,
                     want_min_max_radii: false,
                 };
-                let found = match identify_fillet(k, b, other, &options) {
+                let found = match identify_round(k, b, other, &options) {
                     Ok(id) if id.is_fillet => Self::recognised(k, b, other, &id, tol),
                     Ok(_) => continue,
                     Err(e) => Err(e),
@@ -5697,25 +6088,27 @@ impl OffsetFacesExecutive {
                 if moved.contains(&across) || blends.iter().any(|x| x.blend == Some(across)) {
                     continue;
                 }
-                let id = identify_fillet(
-                    k,
-                    b,
-                    across,
-                    &IdentifyFilletOptions {
-                        tol_3d: tol,
-                        tangency_tol_deg: TANGENCY_TOL_DEG,
-                        require_tangent: true,
-                        require_manifold: true,
-                        want_min_max_radii: false,
-                    },
-                )?;
+                let options = IdentifyFilletOptions {
+                    tol_3d: tol,
+                    tangency_tol_deg: TANGENCY_TOL_DEG,
+                    require_tangent: true,
+                    require_manifold: true,
+                    want_min_max_radii: false,
+                };
+                let mut id = identify_fillet(k, b, across, &options)?;
+                if !id.is_fillet && self.trimmed != TrimmedRounds::Stay {
+                    if let Some(found) = trimmed_round(k, b, across, &options)? {
+                        self.trimmed = TrimmedRounds::Met;
+                        id = found;
+                    }
+                }
                 if !id.is_fillet || id.rail_edges_min.contains(&e) || id.rail_edges_max.contains(&e)
                 {
                     continue;
                 }
                 match Self::recognised(k, b, across, &id, tol)? {
                     Recognised::Blend(followed, _) => blends.push(*followed),
-                    Recognised::NoEdge => {}
+                    Recognised::NoEdge | Recognised::EndOfLink(_) => {}
                     Recognised::Unsupported(why) => {
                         return Err(self.refuse(OffsetFacesRefusal::Unsupported, why, None));
                     }
@@ -6810,7 +7203,7 @@ mod tests {
             .unwrap();
         let tol = b.tolerance();
         let mut ex = OffsetFacesExecutive::new();
-        let blends = ex.collect(&k, &mut b, &[wall], tol).unwrap();
+        let blends = ex.collect(&mut k, &mut b, &[wall], tol).unwrap();
         assert_eq!(ex.followed_blends(), 1);
         assert_eq!(ex.refusal(), OffsetFacesRefusal::None);
         let rb = &blends[0];
@@ -6834,7 +7227,7 @@ mod tests {
         let top = face_where(&b, |p| (p.z - 20.0).abs() < 1e-6);
         let tol = b.tolerance();
         let mut ex = OffsetFacesExecutive::new();
-        let mut blends = ex.collect(&k, &mut b, &[top], tol).unwrap();
+        let mut blends = ex.collect(&mut k, &mut b, &[top], tol).unwrap();
         assert_eq!(blends.len(), 1);
         assert_eq!(blends[0].solver, FilletSolverType::ConstRadius);
         assert!(
@@ -6902,7 +7295,10 @@ mod tests {
         let bottom = face_where(&b, |p| (p.z - 0.0).abs() < 1e-6);
         let tol = b.tolerance();
         let mut ex = OffsetFacesExecutive::new();
-        assert!(ex.collect(&k, &mut b, &[bottom], tol).unwrap().is_empty());
+        assert!(ex
+            .collect(&mut k, &mut b, &[bottom], tol)
+            .unwrap()
+            .is_empty());
         assert_eq!(ex.followed_blends(), 0);
     }
 

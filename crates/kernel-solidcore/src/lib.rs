@@ -163,6 +163,7 @@ mod issue_871_tests;
 #[cfg(test)]
 mod join_between_caps_tests;
 pub use solidcore_ops::joint_offset;
+pub use solidcore_ops::with_searched_sizes;
 pub use solidcore_ops::with_voids_kept;
 pub mod loft_blend;
 mod loft_centerline;
@@ -296,6 +297,7 @@ pub use blend::SETBACK_AT_LEAST;
 pub use blend::blend_edge_groups;
 pub use blend::blend_edge_middles;
 pub use blend::blend_edges;
+pub use blend::blend_too_large;
 pub use blend::built_fit_note;
 pub use blend::chamfer_max;
 pub use blend::chamfer_max_why;

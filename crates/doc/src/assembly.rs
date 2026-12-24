@@ -830,7 +830,13 @@ impl FeatureKind {
         }
         // An Edit Face's displacements are vectors in its body's frame: they turn with the
         // frame, as its face pick moves with it, and never shift.
-        if let FeatureKind::EditFace { field, .. } = self {
+        if let FeatureKind::EditFace { field, driven, .. } = self {
+            // Not rewritten by a frame that only shifts: the expressions stay as they were typed.
+            if m[..3] != IDENTITY[..3] {
+                for d in driven {
+                    map_vector_expr(m, &mut d.by);
+                }
+            }
             for v in &mut field.vectors {
                 let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
                 *v = [turned.x, turned.y, turned.z];
