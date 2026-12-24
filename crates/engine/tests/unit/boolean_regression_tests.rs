@@ -8757,3 +8757,49 @@ fn blend_that_ends_on_a_slot() {
         assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
     }
 }
+
+/// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
+/// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
+/// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave
+/// the volumes for centres on the axis, and a join was refused. The sliver's volume is the
+/// integral, over the angle about the ring's axis and the height, of (rt^2 - rb^2) / 2, where the
+/// ring's tube at rt lies beyond the ball at rb (Gauss, 160,000 points): 5.382293 and 2798.581389
+/// mm³. In the third the centre lies a hair along the axis too, so that the crossing is not even about
+/// the ring's seam: 1.128142 mm³.
+#[test]
+fn a_ring_a_hair_off_the_axis_of_the_ball_round_it_keeps_its_sliver() {
+    use std::f64::consts::PI;
+    for (major, minor, off, up, sliver) in
+        [(150.0, 50.0, 0.01, 0.0, 5.382293), (1690.161, 184.863, 0.1, 0.0, 2798.581389), (273.0, 39.0, 0.003, 0.000453, 1.128142)]
+    {
+        let radius: f64 = major + minor;
+        let ball = 4.0 / 3.0 * PI * radius.powi(3);
+        let ring = 2.0 * PI * PI * major * minor * minor;
+        for (operation, expected) in [("cut", ball - ring + sliver), ("intersect", ring - sliver), ("join", ball + sliver)] {
+            let mut s = crate::session();
+            s.execute("solid.torus", &json!({"major": major, "minor": minor, "center": [0, 0, 0], "operation": "new", "body_name": "Ring"})).unwrap();
+            s.execute("solid.sphere", &json!({"radius": radius, "center": [off, 0, up], "operation": "new", "body_name": "Ball"})).unwrap();
+            s.execute("solid.combine", &json!({"target": "Ball", "tools": ["Ring"], "operation": operation}))
+                .unwrap_or_else(|e| panic!("{operation} {major} {off}: {e}"));
+            let made = volume(&s, "Ball");
+            assert!((made - expected).abs() < 1e-2 * sliver, "{operation} {major} {off}: {made} for {expected}");
+        }
+    }
+}
+
+/// Two equal cones 0.000021 mm apart, two kernel tolerances, join as one: the arcs their walls
+/// cross in, kept as crossings, left no order of the faces round an edge of the rims (#38841). The
+/// volume is the one cone's, pi h (R^2 + R r + r^2) / 3; the other adds under 0.05 mm³.
+#[test]
+fn two_cones_two_tolerances_apart_join_as_one() {
+    let axis = [0.4165568119860687, -0.08569124423875997, 0.9050621155748462];
+    let mut s = crate::session();
+    for (name, base) in [("A", [0.0; 3]), ("B", [1.871982616429468e-05, -3.225751611955073e-06, -8.921254837892818e-06])] {
+        let cone = json!({"base": base, "axis": axis, "radius": 26.3, "top_radius": 13.15, "height": 49.7, "operation": "new", "body_name": name});
+        s.execute("solid.cone", &cone).unwrap();
+    }
+    s.execute("solid.combine", &json!({"target": "B", "tools": ["A"], "operation": "join"})).unwrap();
+    let one = std::f64::consts::PI * 49.7 * (26.3 * 26.3 + 26.3 * 13.15 + 13.15 * 13.15) / 3.0;
+    let made = volume(&s, "B");
+    assert!((made - one).abs() < 0.05, "{made} for {one}");
+}
