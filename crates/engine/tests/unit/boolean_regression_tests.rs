@@ -8023,6 +8023,64 @@ fn turned_balls_cut_through_their_poles_join() {
     }
 }
 
+/// #37410: balls of radius 6 on one centre, A turned so that its own pole stands at longitude
+/// `turns[2]` and latitude 90 - `turns[1]`, each with a quarter of longitudes taken off from its
+/// `quarters` angle on. The refused joins are those where A's pole stands inside A's own quarter,
+/// so the piece of B's ball that fills it holds a pole of A's sphere between its edges.
+///
+/// Every piece is a wedge of longitudes, and a degree of longitude is 4/3 pi 6^3 / 360 = 0.8 pi.
+/// With `both` the degrees both balls lose, the join has 360 - `both` of them, A less B the 90 B
+/// loses less `both`, and what the two share 360 - (180 - `both`). The first row is the issue's:
+/// quarters 45..135 and 195..285 have nothing in common, so its join is the whole ball,
+/// 904.7787 mm3. The last is its second script, 90..100 lost by both: 350 * 0.8 pi = 879.6459.
+#[test]
+fn turned_balls_join_where_a_pole_stands_in_the_cut() {
+    for (turns, quarters, center, both) in [
+        // the pole in the middle of the cut, the seam on either side of the ball
+        ([225, 90, 90], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        ([45, 90, 90], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        ([15, 90, 90], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        // the other pole in the cut, and a piece of A's seam left on B's sphere
+        ([225, 90, 300], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        // the pole on the cut's edge, and on its corner
+        ([225, 90, 135], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        ([225, 0, 90], [45, 195], [0.0, 0.0, 0.0], 0.0),
+        ([190, 90, 90], [10, 90], [-97.09, 51.12, -50.09], 10.0),
+    ] {
+        for (operation, degrees) in [("join", 360.0 - both), ("cut", 90.0 - both), ("intersect", 180.0 + both)] {
+            let case = format!("{turns:?} {quarters:?} {operation}");
+            let want = degrees * 0.8 * std::f64::consts::PI;
+            let mut s = crate::session();
+            let mut run = |command: &str, params: Value| {
+                s.execute(command, &params).unwrap_or_else(|e| panic!("{case} {command}: {e}"));
+            };
+            for name in ["A", "B"] {
+                run("solid.sphere", json!({"center": center, "radius": 6, "operation": "new", "body_name": name}));
+            }
+            for (axis, angle) in [[0, 0, 1], [0, 1, 0], [0, 0, 1]].into_iter().zip(turns) {
+                run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": center, "angle": format!("{angle} deg")}));
+            }
+            for ((body, tool), angle) in [("A", "QA"), ("B", "QB")].into_iter().zip(quarters) {
+                let corner = [center[0], center[1], center[2] - 21.0];
+                run("solid.box", json!({"corner": corner, "length": 42, "width": 42, "height": 42, "operation": "new", "body_name": tool}));
+                run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": center, "angle": format!("{angle} deg")}));
+                run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+            }
+            run("solid.combine", json!({"target": "A", "tools": ["B"], "operation": operation}));
+            let state = s.model.state();
+            if operation == "join" {
+                assert_eq!(state.bodies.len(), 1, "{case}");
+            }
+            let mut got = 0.0;
+            for b in &state.bodies {
+                assert!(b.body.validity().is_empty(), "{case}: {:?}", b.body.validity());
+                got += solidcraft_kernel::measure(&b.body).unwrap().volume;
+            }
+            assert!((got - want).abs() < 1e-6 * want, "{case}: {got} expected {want}");
+        }
+    }
+}
+
 /// #37283: two balls of radius 120 at the origin, each turned from its own half circle and with a
 /// wedge of longitudes taken off by a prism along Z, then joined. A is turned about X and loses
 /// 270..360 degrees, B is turned about Z and loses 210..276.46618394499177, so the join lacks the

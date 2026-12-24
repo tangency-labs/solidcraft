@@ -1674,6 +1674,22 @@ impl Surface {
             return Ok(failure);
         }
 
+        // Not upstream (tangency-labs/solidcraft#37410): the drops are a grid of points, so a
+        // pole of this sphere between them is not seen, and the domain they give stops short of
+        // it (at 71.6 degrees for a quarter of a ball, `[45, 135]` of longitude, holding the pole
+        // of a ball turned against it). The merged face then has its seam's trims cut off there,
+        // far from the edge. The poles inside the other sphere's domain are placed exactly.
+        let reach = match (self.kind(), other.kind()) {
+            (SurfaceKind::Sphere(this), SurfaceKind::Sphere(that)) => {
+                ignored(other.convert_domain_from_nurbs_to_step(k, &other_dom))?
+                    .map(|step| this.pole_reach(that, &step, tol))
+            }
+            _ => None,
+        };
+        if let Some(reach) = reach.filter(|r| !r.poles.has_negative_length()) {
+            pole_v = pole_v.union(&reach.poles);
+        }
+
         // Since we created the new domain just by dropping points, as opposed to dropping
         // boundary curves, we should expand it a bit. A pole the drops reached bounds the
         // domain in v exactly: it joins after the expansion.
@@ -1754,6 +1770,19 @@ impl Surface {
             };
             update_domain = clamp(update_domain);
             new_domain = clamp(new_domain);
+        }
+        // Not upstream (tangency-labs/solidcraft#37410): round a pole inside the covered domain
+        // every longitude is covered, the turn this sphere spans or its own angles completed.
+        if reach.is_some_and(|r| r.whole_turn) {
+            let own = orig_domain.u_interval();
+            let hi = if own.length() >= 360.0 - EFF_ZERO_SQRT {
+                own.max()
+            } else {
+                own.min() + 360.0
+            };
+            let whole = |d: Extent2d| Extent2d::from_bounds(own.min(), d.min().y, hi, d.max().y);
+            update_domain = whole(update_domain);
+            new_domain = whole(new_domain);
         }
         // (status ignored upstream; passed on as the fork does)
         self.adjust_step_uv_domain(k, &update_domain)?;
@@ -3263,6 +3292,90 @@ mod tests {
             whole
                 .cover_coincident_surface_deferring_trims(&k, &torus, 1.0e-6, None)?
                 .success
+        );
+        Ok(())
+    }
+
+    /// solidcraft#37410: a ball of radius 6 whose axis lies in the equator of another at
+    /// longitude `pole`, its seam through the other's upper pole, covers the other's lune of
+    /// longitudes 45 to 135. What it covers, in its own angles.
+    fn lune_on_a_turned_ball(pole: f64) -> Result<Extent2d> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::det;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let ball = |x: Vec3, y: Vec3| -> Result<Surface> {
+            let at = Axis2Placement::new(Vec3::new(1.0, 2.0, 0.5), x, y);
+            Ok(Surface::from(Sphere::create_canonical(&k, &at, 6.0)?))
+        };
+        let (sin, cos) = (det::sin(pole.to_radians()), det::cos(pole.to_radians()));
+        // z = x cross y = (cos, sin, 0)
+        let mut this = ball(Vec3::Z, Vec3::new(sin, -cos, 0.0))?;
+        let other = ball(Vec3::X, Vec3::Y)?;
+        let lune = other.convert_domain_from_step_to_nurbs(
+            &k,
+            &Extent2d::from_bounds(45.0, -90.0, 135.0, 90.0),
+        )?;
+        let covered =
+            this.cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, Some(&lune))?;
+        assert!(covered.success, "pole {pole}: {covered:?}");
+        Ok(covered.covered_step_domain.expect("a covered domain"))
+    }
+
+    /// solidcraft#37410: a pole inside the covered lune, at its middle or anywhere between the
+    /// points dropped on it, is in the covered domain, with every longitude round it. The other
+    /// pole is far outside: every longitude of the lune is less than 90 degrees from `pole`, so
+    /// the whole lune lies within 90 degrees of the pole, at latitudes from 0 up, and the 2% added
+    /// below that are 1.8 degrees.
+    #[test]
+    fn a_sphere_covers_the_pole_inside_the_other_ones_domain() -> Result<()> {
+        for pole in [90.0, 60.0, 107.3, 134.9] {
+            let covered = lune_on_a_turned_ball(pole)?;
+            assert_eq!(covered.max().y, 90.0, "pole {pole}: {covered:?}");
+            assert!(covered.min().y > -2.0, "pole {pole}: {covered:?}");
+            assert_eq!(covered.min().x, 0.0, "pole {pole}: {covered:?}");
+            assert_eq!(covered.max().x, 360.0, "pole {pole}: {covered:?}");
+        }
+        Ok(())
+    }
+
+    /// solidcraft#37410: a pole on the lune's side is in the covered domain; one 5 degrees
+    /// outside is not, and adds nothing: the lune's nearest point is at 85 degrees of latitude,
+    /// its farthest at -5 (longitude 45, 95 degrees from the pole), and 2% of those 90 degrees
+    /// are added, 86.8 at most.
+    #[test]
+    fn a_pole_on_the_side_of_a_covered_domain_counts_and_one_outside_does_not() -> Result<()> {
+        assert_eq!(lune_on_a_turned_ball(135.0)?.max().y, 90.0);
+        let covered = lune_on_a_turned_ball(140.0)?;
+        assert!(
+            covered.max().y > 84.0 && covered.max().y < 87.0,
+            "{covered:?}"
+        );
+        Ok(())
+    }
+
+    /// solidcraft#37410: with both axes one, the poles are the lune's corners: both are in the
+    /// covered domain, and its longitudes stay the lune's (with the 2% added), not a whole turn.
+    #[test]
+    fn a_pole_on_the_corner_of_a_covered_domain_adds_no_longitudes() -> Result<()> {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::surface::sphere::Sphere;
+        let k = Kernel::default();
+        let at = Axis2Placement::IDENTITY;
+        let mut this = Surface::from(Sphere::create_canonical(&k, &at, 6.0)?);
+        let other = this.clone();
+        let lune = other.convert_domain_from_step_to_nurbs(
+            &k,
+            &Extent2d::from_bounds(45.0, -90.0, 135.0, 90.0),
+        )?;
+        let covered = this
+            .cover_coincident_surface_deferring_trims(&k, &other, 1.0e-6, Some(&lune))?
+            .covered_step_domain
+            .expect("a covered domain");
+        assert_eq!((covered.min().y, covered.max().y), (-90.0, 90.0));
+        assert!(
+            covered.min().x > 40.0 && covered.max().x < 140.0,
+            "{covered:?}"
         );
         Ok(())
     }

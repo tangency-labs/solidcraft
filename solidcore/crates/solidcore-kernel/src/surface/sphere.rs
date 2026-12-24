@@ -241,6 +241,18 @@ pub struct SphereStepInversion {
     pub answered: bool,
 }
 
+/// What part of another sphere's domain a sphere's own poles and seam lie in
+/// ([`Sphere::pole_reach`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PoleReach {
+    /// The latitudes, in degrees, of the poles within the domain or on its boundary
+    /// ([`Extent1d::has_negative_length`] when there is none).
+    pub(crate) poles: Extent1d,
+    /// Every longitude is reached: a pole lies inside the domain, or the seam runs through its
+    /// inside.
+    pub(crate) whole_turn: bool,
+}
+
 /// A sphere (`SmSphere`): the surface of revolution of a meridian circle of radius
 /// [`Sphere::radius`] about the Z axis of the placement. STEP parameters are the
 /// longitude `u` (from the X axis about Z) and the latitude `v` (from the equator
@@ -3092,6 +3104,97 @@ impl Sphere {
             on_surface: on_surf,
             answered: true,
         }
+    }
+
+    /// Not upstream (solidcraft#37410): the poles of this sphere that lie in `other_step`, a
+    /// domain of `other` in its STEP parameters, and whether that domain reaches every
+    /// longitude of this sphere. The two are one sphere within `tol`, turned against each other.
+    ///
+    /// The images of a domain's boundary and of any grid of its points do not tell this: round a
+    /// pole they come as near as the grid lies to it and no nearer. A pole is placed in the
+    /// domain by its direction from `other`'s centre, and counts as on the boundary within
+    /// `tol`. One farther outside than that adds nothing.
+    ///
+    /// The seam is half a great circle between the poles. With a pole inside the domain every
+    /// longitude is inside too. Without one the seam can still run inside the domain from a pole
+    /// on its boundary to the other pole on it, which no walk along the boundary sees: then
+    /// three points of it, 45 degrees of latitude apart, are in the domain and not all of them
+    /// on its boundary. A seam that leaves the domain anywhere crosses its boundary there, and
+    /// the walk sees that.
+    #[must_use]
+    pub(crate) fn pole_reach(&self, other: &Self, other_step: &Extent2d, tol: f64) -> PoleReach {
+        let tol_deg = (tol / self.radius * 180.0 / PI).max(EFF_ZERO_SQRT);
+        let position = &self.base.position;
+        let centre = position.origin() - other.base.position.origin();
+        let depth =
+            |direction: Vec3| other.depth_in_domain(other_step, centre + direction * self.radius);
+        let mut reach = PoleReach {
+            poles: Extent1d::new(),
+            whole_turn: false,
+        };
+        for latitude in [-90.0_f64, 90.0] {
+            let at = depth(position.z_axis() * 1.0_f64.copysign(latitude));
+            if at >= -tol_deg {
+                reach.poles.add_value(latitude);
+            }
+            reach.whole_turn |= at > tol_deg;
+        }
+        // (a sphere that is not a whole turn has no seam, only the sides of its own part)
+        let own = self.base.anal_uv_domain;
+        if !reach.whole_turn
+            && !reach.poles.has_negative_length()
+            && own.x_length() >= 360.0 - EFF_ZERO_SQRT
+        {
+            let seam = deg2rad(own.min().x);
+            let equator = position.x_axis() * det::cos(seam) + position.y_axis() * det::sin(seam);
+            let mut within = true;
+            let mut inside = false;
+            for latitude in [-45.0, 0.0, 45.0] {
+                let v = deg2rad(latitude);
+                let at = depth(equator * det::cos(v) + position.z_axis() * det::sin(v));
+                within &= at >= -tol_deg;
+                inside |= at > tol_deg;
+            }
+            reach.whole_turn = within && inside;
+        }
+        reach
+    }
+
+    /// How far inside `step_domain`, a domain in this sphere's STEP parameters, the direction
+    /// `from_centre` lies, in degrees seen from the centre: negative outside. The two sides of a
+    /// whole turn and a pole the latitudes end at bound nothing. Exact where the answer is small
+    /// against a degree, and of the right sign everywhere.
+    fn depth_in_domain(&self, step_domain: &Extent2d, from_centre: Vec3) -> f64 {
+        let position = &self.base.position;
+        let length = from_centre.length();
+        let x = from_centre.dot(position.x_axis()) / length;
+        let y = from_centre.dot(position.y_axis()) / length;
+        let z = from_centre.dot(position.z_axis()) / length;
+        let off_axis = det::hypot(x, y);
+        let latitude = det::atan2(z, off_axis) * 180.0 / PI;
+        let (low, high) = (step_domain.min(), step_domain.max());
+        let mut depth = f64::INFINITY;
+        if low.y > -90.0 + EFF_ZERO_SQRT {
+            depth = depth.min(latitude - low.y);
+        }
+        if high.y < 90.0 - EFF_ZERO_SQRT {
+            depth = depth.min(high.y - latitude);
+        }
+        let turn = high.x - low.x;
+        if turn < 360.0 - EFF_ZERO_SQRT {
+            // the longitude past the domain's lower side, and how far that is from its sides
+            let past = (det::atan2(y, x) * 180.0 / PI - low.x).rem_euclid(360.0);
+            let (side, sign) = if past <= turn {
+                (past.min(turn - past), 1.0)
+            } else {
+                ((past - turn).min(360.0 - past), -1.0)
+            };
+            // the distance from a side, half a great circle: past a quarter turn its nearest
+            // point is a pole
+            let distance = off_axis * det::sin(deg2rad(side.min(90.0)));
+            depth = depth.min(sign * distance * 180.0 / PI);
+        }
+        depth
     }
 
     // ---- transform ------------------------------------------------------------------

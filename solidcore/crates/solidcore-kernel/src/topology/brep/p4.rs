@@ -704,7 +704,7 @@ fn faceuse_post_insert(b: &mut Brep, fu: FaceuseId, lu: LoopuseId) -> Result<()>
 
 /// Moves `lu` to index 0 of its face use's `loopuses` list so the promoted outer loop
 /// stays head of the face's loop list (validity-and-tolerances.md: outer loop first).
-fn move_loopuse_to_front(b: &mut Brep, lu: LoopuseId, op: &'static str) -> Result<()> {
+pub(crate) fn move_loopuse_to_front(b: &mut Brep, lu: LoopuseId, op: &'static str) -> Result<()> {
     let fu = deref(loopuse::faceuse(b, lu)?, op)?;
     let list = &mut b.faceuse_mut(fu)?.loopuses;
     if !list.contains(&lu) {

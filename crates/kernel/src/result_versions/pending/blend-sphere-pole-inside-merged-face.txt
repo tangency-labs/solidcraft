@@ -1,0 +1,1 @@
+blend: two faces of one sphere turned against each other merge over the pole that lies between them, and the seam of the sphere that goes is taken out, so balls cut through each other's poles join (#37410)
