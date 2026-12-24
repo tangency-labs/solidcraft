@@ -117,6 +117,7 @@ fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
         let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
         let look = items.iter().find(|i| i.id == command && i.enabled).unwrap();
         crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+        assert!(h.app.session.camera.is_none(), "the menu should follow the view immediately for {preset}");
         h.frames(90);
         let back = h.app.cam.back();
         assert!(back.x.abs() > 0.999999);
@@ -129,17 +130,37 @@ fn look_at_edge_menu_and_ctrl_8_share_the_camera_and_flip() {
 }
 
 #[test]
-fn look_at_finished_curve_menu_keeps_zoom_instead_of_fitting_the_sketch() {
+fn look_at_mixed_face_and_edge_menu_accepts_the_rim_of_a_curved_wall() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.nav = "fusion".into();
+    h.app.preferences.look_at_anim = false;
+    h.app.run("solid.cylinder", json!({"body_name":"Round","radius":5,"height":10})).unwrap();
+    let wall = json!({"type":"face","body":"Round","point":[3,4,5]});
+    let rim = json!({"type":"edge","body":"Round","point":[3,4,10]});
+    h.app.run("select.set", json!({"items":[wall,rim]})).unwrap();
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    assert!(near(h.app.cam.target, Vec3::new(0., 0., 10.)));
+}
+
+#[test]
+fn finished_curve_menu_offers_both_preserved_zoom_and_whole_sketch_framing() {
     let (mut h, sketch) = far_sketch();
     let id = h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.curves[0].id.clone();
     h.app.session.selection = vec![solidcraft_engine::Sel::ExternalSketchCurve { sketch, id }];
     h.app.cam.distance = 20.;
     h.app.cam.pitch = 0.3;
     let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
-    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
-    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    let normal = items.iter().find(|i| i.id == "view.normal_to" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, normal, egui::Pos2::ZERO);
     assert!(h.app.cam.back().z > 0.999999);
     assert_eq!(h.app.cam.distance, 20.);
+    let look = items.iter().find(|i| i.id == "ui.lookAt" && i.enabled).unwrap();
+    crate::context_menu::run_item(&mut h.app, look, egui::Pos2::ZERO);
+    assert!(near(h.app.cam.target, Vec3::new(340., 490., 8.)));
+    assert!(h.app.cam.distance > 20.);
 }
 
 /// The viewport menu's Look At (#4105): the same turn as the navigation bar's, for the planar

@@ -284,7 +284,8 @@ Shift+middle orbits freely in **Fusion (Middle pan, Shift orbit)** and **Invento
 Select a straight model edge and press **Ctrl+8** (**Look At**) to look along it at the
 picked point. A circle or arc faces you with its centre in view. Other planar edges
 face you at the pick. A finished sketch curve uses its sketch plane, even for an open
-line. A spatial curve without a known plane has no single viewing direction.
+line. In its right-click menu, **Normal to Selection** keeps your zoom and **Look At**
+frames the whole sketch. A spatial curve without a known plane has no single viewing direction.
 Repeat to flip sides while keeping scale and projection.
 
 With **SolidWorks (Middle orbit, Shift zoom)**, right-click a planar face, supported

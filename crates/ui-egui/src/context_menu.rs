@@ -1567,28 +1567,25 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "select.invert", "Invert Selection"));
         v.push(Item::sep());
     }
-    let look_at_pick = || {
-        let normal = cmd(app, "view.normal_to", "Normal to Selection");
-        if app.preferences.nav == "solidworks" {
-            normal.with(json!({"camera": app.cam}))
-        } else {
-            act("ui.lookAt", "Look At", "lookat").on(normal.enabled)
-        }
-    };
+    // Leave the camera to app.start so menu picks use Ctrl+8's visible-area centring.
+    let normal_to = || cmd(app, "view.normal_to", "Normal to Selection");
+    let look_at = |enabled| act("ui.lookAt", "Look At", "lookat").on(enabled);
     if let Some(sketch) = sketch.filter(|_| !solid) {
         let mut items = sketch_items(app, sketch, true);
-        // Keep the browser's whole-sketch framing separate from a viewport curve pick.
+        // Keep Look At for the entire sketch alongside the zoom-preserving curve action.
         if curve_owner == Some(sketch)
-            && let Some(item) = items.iter_mut().find(|i| i.id == "ui.lookAt")
+            && let Some(index) = items.iter().position(|i| i.id == "ui.lookAt")
         {
-            *item = look_at_pick();
+            items.insert(index + 1, normal_to());
         }
         v.extend(items);
     } else if has(|s| matches!(s, Sel::Face { .. })) {
         let face = sel.iter().find_map(|s| if let Sel::Face { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
         let (feature, sketch) = feature_and_sketch(app, picked_face_feature(app));
+        let normal = normal_to();
+        let can_look_at = normal.enabled;
         if app.preferences.nav == "solidworks" {
-            v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
+            v.push(normal);
             v.push(Item::sep());
         }
         let planar = |s: &&Sel| matches!(s, Sel::Face { body, index, .. } if crate::dialogs::planar_face(&app.session, body, *index).is_some());
@@ -1634,7 +1631,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
         v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
-        v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
+        v.push(look_at(can_look_at));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));
         // The face right-clicked (else the last planar one selected) starts a section on its
@@ -1684,7 +1681,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.retain(|i| i.enabled || i.is_sep() || i.id == "ui.repeat");
     } else if has(|s| matches!(s, Sel::Edge { .. })) {
         let body = sel.iter().find_map(|s| if let Sel::Edge { body, .. } = s { Some(body.clone()) } else { None }).unwrap_or_default();
-        v.push(look_at_pick());
+        let normal = normal_to();
+        v.push(if app.preferences.nav == "solidworks" { normal } else { look_at(normal.enabled) });
         v.push(cmd(app, "solid.fillet", "Fillet"));
         v.push(cmd(app, "solid.chamfer", "Chamfer"));
         v.push(Item::sep());

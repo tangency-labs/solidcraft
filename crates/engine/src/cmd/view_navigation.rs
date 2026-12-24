@@ -348,12 +348,12 @@ fn normal_target(s: &Session) -> Option<(cad_values::Vec3, cad_values::Vec3)> {
             let sk = &solved.sketch;
             let index = sk.curve_index(id)?;
             let at = sk.center(index).or_else(|| {
-                let kind = &sk.curves.get(index)?.kind;
-                if let solidcraft_sketch::CurveKind::Spline { periodic: true, pts, .. } = kind {
-                    return sk.point(*pts.first()?);
+                // A bowed curve can lie entirely outside a tight view of its chord midpoint.
+                match &sk.curves.get(index)?.kind {
+                    solidcraft_sketch::CurveKind::Spline { pts, .. } => sk.point(*pts.first()?),
+                    solidcraft_sketch::CurveKind::Conic { a, .. } => sk.point(*a),
+                    _ => Some(sk.line_or_arc_seg(index)?.mid()),
                 }
-                let (a, b) = kind.ends()?;
-                Some(sk.point(a)?.lerp(sk.point(b)?, 0.5))
             })?;
             Some((solved.plane.to_world(at), solved.plane.normal()))
         }
@@ -1204,6 +1204,19 @@ mod tests {
             assert!(cam.back().dot(Vec3::Y).abs() > 0.999999);
             assert!(cam.target.dist(Vec3::new(57., 20., 13.)) < 1e-8);
         }
+    }
+
+    #[test]
+    fn normal_to_selection_aims_at_the_start_of_a_bowed_conic() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        let sketch = s.active_sketch.unwrap();
+        let conic = s.execute("sketch.conic", &json!({"start":[0,50],"end":[20,50],"apex":[10,70],"rho":0.5})).unwrap();
+        let id = conic["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.selection = vec![Sel::ExternalSketchCurve { sketch, id }];
+        s.execute("view.normal_to", &json!({})).unwrap();
+        assert!(s.camera.unwrap().target.dist(Vec3::new(0., 50., 0.)) < 1e-8);
     }
 
     #[test]
