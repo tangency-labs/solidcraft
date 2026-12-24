@@ -9402,6 +9402,42 @@ mod tests {
         assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
     }
 
+    /// A side that comes to no line of its own is not extended (#36215). The end of `B`, a curved
+    /// sheet leaning a twentieth, extended runs through the curved sheet `A` twice. It ends at the
+    /// first line; `A` is cut along the second too, and the side of `B` nearest that one heads
+    /// toward `A` only by the lean. Extended with the end, that side ran some 450 mm along to the
+    /// surface of `A`, far off `A` itself, `B` 7228 mm² for 769 without a word, and the second line,
+    /// which it was extended for, was gone. So `B` is what Surface Extend makes of its end alone up
+    /// to `A`, and the feature warns of the second line.
+    #[test]
+    fn mutual_trim_extends_no_side_that_comes_to_no_line_of_its_own() {
+        let build = || {
+            let mut s = Session::default();
+            for (name, plane, points, distance) in [
+                ("A", json!("XY"), json!([[0, 0], [3, 3], [7, 5], [14, 6]]), 40),
+                ("B", json!({"origin": [-6, -4, 12], "x_dir": [20, 0, -1], "y_dir": [0, 1, 0]}), json!([[0, 0], [-14, -8], [-30, -10]]), 20),
+            ] {
+                run(&mut s, "sketch.create", json!({"name": format!("S{name}"), "plane": plane}));
+                run(&mut s, "sketch.spline.fit_point", json!({"points": points}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": format!("S{name}"), "curves": ["s1"], "distance": distance, "body_name": name}));
+            }
+            s
+        };
+        let mut alone = build();
+        run(&mut alone, "surface.extend", json!({"body": "B", "edges": [[-5.5, -4, 22]], "up_to": {"body": "A"}}));
+        let mut s = build();
+        let trim = json!({"body": "B", "with": "A", "keep": [-19.5, -12, 22.7], "keep_with": [7, 5, 20], "extend": true});
+        let out = run(&mut s, "surface.trim", trim);
+        let warning = out["warning"].as_str().unwrap_or_default();
+        assert!(
+            warning.contains("the first surface is extended at one side only") && warning.contains("comes to no line the other is cut along"),
+            "{out}"
+        );
+        let want = area(&alone, "B");
+        assert!(want < 800.0 && (area(&s, "B") - want).abs() < 1e-6 * want, "{} against {want}", area(&s, "B"));
+    }
+
     /// Surface Fillet reaches the same Mutual Trim (#36215): between the lopsided arch of
     /// [`floor_and_lopsided_arch`] and a floor as long as it (y 2…8, so the seam runs the whole
     /// length of both cuts and the round ends square at y = 2 and 8), with `extend`, it still
