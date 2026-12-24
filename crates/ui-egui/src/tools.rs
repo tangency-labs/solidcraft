@@ -702,24 +702,26 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     .map(|r| r.to_string())
             };
             let three_d = takes_plane_pick(tool.cmd) && picks_in_3d(app, &tool);
+            // An axis is drawn over an origin plane behind it, and is what the click is on: for
+            // Parallel and Perpendicular that plane is never taken in its place, nor any plane
+            // behind the axis (#39709). Faces and other planes keep their order.
+            let direction = three_d && takes_axis_direction(tool.cmd);
+            let on_axis = direction && hits.iter().any(|h| matches!(h, Hit::Axis { .. }));
             let plane_pick = || {
                 if !three_d {
                     return None;
                 }
-                // An axis is drawn over an origin plane behind it, and is what the click is on: for
-                // Parallel and Perpendicular that plane is never taken in its place (#39709).
-                let direction = takes_axis_direction(tool.cmd);
-                let face_or_axis = hits.iter().find_map(|h| match h {
+                let mut behind_axis = false;
+                hits.iter().find_map(|h| match h {
                     Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
-                    Hit::Axis { name, feature: None } => axis_direction_pick(app, &tool, name),
+                    Hit::Axis { name, feature } => {
+                        behind_axis = true;
+                        if direction && feature.is_none() { axis_direction(name) } else { None }
+                    }
+                    Hit::Plane { feature: None, .. } if on_axis => None,
+                    Hit::Plane { .. } if direction && behind_axis => None,
+                    Hit::Plane { name, .. } => Some(name.clone()),
                     _ => None,
-                });
-                let on_axis = direction && hits.iter().any(|h| matches!(h, Hit::Axis { .. }));
-                face_or_axis.or_else(|| {
-                    hits.iter().filter(|_| !on_axis).find_map(|h| match h {
-                        Hit::Plane { name, .. } => Some(name.clone()),
-                        _ => None,
-                    })
                 })
             };
             if let Some(id) = entity
@@ -1453,7 +1455,12 @@ fn picks_in_3d(app: &SolveApp, tool: &Tool) -> bool {
 /// An origin axis as the direction Parallel or Perpendicular holds a 3D line to (#39709), or None
 /// for every other tool and in a flat sketch.
 fn axis_direction_pick(app: &SolveApp, tool: &Tool, name: &str) -> Option<String> {
-    (takes_axis_direction(tool.cmd) && matches!(name, "X" | "Y" | "Z") && picks_in_3d(app, tool)).then(|| json!({"axis": name}).to_string())
+    if takes_axis_direction(tool.cmd) && picks_in_3d(app, tool) { axis_direction(name) } else { None }
+}
+
+/// Origin axis `name` as the operand of a direction constraint.
+fn axis_direction(name: &str) -> Option<String> {
+    matches!(name, "X" | "Y" | "Z").then(|| json!({"axis": name}).to_string())
 }
 
 /// Origin axis `name` as a constraint operand: the sketch's own `x` / `y`, unless a curve or point
@@ -1470,8 +1477,9 @@ fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
-/// clicking it in the view. False when there is no such tool.
-pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
+/// clicking it in the view. False when there is no such tool. A construction axis (`feature`) is
+/// no origin axis, though it may be called `X`: it gives no direction to hold a 3D line to.
+pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str, feature: Option<u64>) -> bool {
     let Some(mut tool) = app.tool.take() else { return false };
     // A dimension measures the axis's projection against the other pick, as a click in the view does.
     if matches!(tool.kind, Kind::Dimension) && matches!(name, "X" | "Y" | "Z") && tool.picks.len() < 2 {
@@ -1492,7 +1500,9 @@ pub(crate) fn pick_axis_from_browser(app: &mut SolveApp, name: &str) -> bool {
         return true;
     }
     let picked = match tool.kind {
-        Kind::Pick(n) => axis_pick(app, &tool, name).or_else(|| axis_direction_pick(app, &tool, name)).map(|id| (n, id)),
+        Kind::Pick(n) => {
+            axis_pick(app, &tool, name).or_else(|| if feature.is_none() { axis_direction_pick(app, &tool, name) } else { None }).map(|id| (n, id))
+        }
         _ => None,
     };
     let Some((n, id)) = picked else {

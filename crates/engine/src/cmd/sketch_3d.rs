@@ -1110,10 +1110,26 @@ pub(super) fn relation_3d(s: &mut Session, p: &Value, cmd: &str) -> Result<Optio
         if !sk.is_drawn_line(&line) {
             return Err(bad(cmd, "with an origin axis, this takes a drawn 3D line"));
         }
-        let (axis, square) = match axis {
-            AxisName::X => (Axis::X, OriginPlane::Yz),
-            AxisName::Y => (Axis::Y, OriginPlane::Xz),
-            AxisName::Z => (Axis::Z, OriginPlane::Xy),
+        let world = match axis {
+            AxisName::X => Axis::X,
+            AxisName::Y => Axis::Y,
+            AxisName::Z => Axis::Z,
+        };
+        // The axis is the design's, and the line is kept in its component's coordinates: the
+        // component's own axis that lies along it is the one held to.
+        let in_component = sk.wire_index(&line).and_then(|i| sk.wires.get(i)).is_some_and(|w| w.space == WireSpace::Component);
+        let along =
+            if in_component { Axis::along(solidcraft_doc::apply_vector(&inverse_owner_frame(s, p, cmd)?, world.unit())) } else { Some(world) };
+        let Some(axis) = along else {
+            return Err(bad(
+                cmd,
+                "the component is turned so that none of its own axes lies along that origin axis; draw a line along the axis and use it instead",
+            ));
+        };
+        let square = match axis {
+            Axis::X => OriginPlane::Yz,
+            Axis::Y => OriginPlane::Xz,
+            Axis::Z => OriginPlane::Xy,
         };
         let kind = if cmd == "sketch.constraint.parallel" {
             WireConstraintKind::AlongAxis { line, axis }

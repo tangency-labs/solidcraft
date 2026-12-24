@@ -28,8 +28,8 @@ fn second_frame() -> (Session, u64, u64, u64) {
     (s, component, first, second)
 }
 
-/// Parallel to an origin axis runs along it, and Perpendicular to it runs square to it, in the
-/// axes of the component the sketch is in, whichever of the two is picked first (#39709).
+/// Parallel to an origin axis runs along it, and Perpendicular to it runs square to it, for the
+/// design's axes also in a component turned by 90°, whichever of the two is picked first (#39709).
 #[test]
 fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
     for (i, axis) in ["X", "Y", "Z"].into_iter().enumerate() {
@@ -41,7 +41,8 @@ fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
                 let (a, b) = (json!(line), json!({"axis": axis}));
                 let (a, b) = if axis_first { (b, a) } else { (a, b) };
                 run(&mut s, cmd, json!({"a": a, "b": b}));
-                let sk = s.doc.sketch(sketch).unwrap();
+                let world = s.world_state().unwrap();
+                let sk = &world.sketch(sketch).unwrap().sketch;
                 let fit = &sk.wires[sk.wire_index(&line).unwrap()].fit;
                 let d = fit[1] - fit[0];
                 let along = [d.x, d.y, d.z][i].abs() / d.dist(Vec3::ZERO);
@@ -50,6 +51,25 @@ fn a_3d_line_is_parallel_or_square_to_an_origin_axis() {
             }
         }
     }
+}
+
+/// In a component turned by 30° about Z, only the Z axis lies along one of the component's own:
+/// X is refused with the reason, and the line stays as it was (#39709).
+#[test]
+fn an_origin_axis_askew_to_the_component_is_refused_with_the_reason() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name":"Askew"}));
+    let (component, occurrence) = (c["component"].as_u64().unwrap(), c["occurrence"].as_u64().unwrap());
+    run(&mut s, "occurrence.move", json!({"occurrence":occurrence,"axis":[0,0,1],"angle":"30 deg","translate":[5,6,7]}));
+    run(&mut s, "component.activate", json!({"component":component,"occurrence":occurrence,"path":[occurrence]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Askew path"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[17,32,45],[21,37,52]]}))["curves"][0].as_str().unwrap().to_string();
+    let before = s.doc.to_json();
+    let said = s.execute("sketch.constraint.parallel", &json!({"a": line, "b": {"axis": "X"}})).unwrap_err().to_string();
+    assert!(said.contains("none of its own axes"), "{said}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "sketch.constraint.parallel", json!({"a": line, "b": {"axis": "Z"}}));
 }
 
 #[test]
