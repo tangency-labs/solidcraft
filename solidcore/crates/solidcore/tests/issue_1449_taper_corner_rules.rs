@@ -926,6 +926,55 @@ fn a_slot_that_closes_between_round_lips_leaves_their_groove() {
     assert_rel(v, want, 1e-6);
 }
 
+/// #38852: a 60 x 40 plate with a slot 6 wide in its top that ends in a full round 4 above the
+/// bottom, drafted in by 5 and by 8 over 10. The bottom touches the round at d = 2, where the plate
+/// falls into two pieces; it passes the round's centre, 7 above it, at d = 7. Drafted in by 8 it
+/// was refused, as if a wall closed on the far end.
+///
+/// The section at d is the rectangle (60 - 2d)(40 - 2d) less the slot, 2r wide with r = 3 + d: the
+/// strip above the higher of the round's centre and the bottom line, and the part of the round
+/// between the two while the bottom line is the lower.
+#[test]
+fn a_side_that_comes_past_the_centre_of_a_slots_round_end_still_splits_the_plate() {
+    let mut k = kernel();
+    let points = [
+        p(0.0, 0.0),
+        p(60.0, 0.0),
+        p(60.0, 40.0),
+        p(28.0, 40.0),
+        p(28.0, 7.0),
+        p(22.0, 7.0),
+        p(22.0, 40.0),
+        p(0.0, 40.0),
+    ];
+    let curves = outline(&k, &points, &[(4, p(25.0, 4.0))]);
+    let section = |d: f64| {
+        let (r, under) = (3.0 + d, 7.0 - d);
+        let round = disc_strip(r, under.max(0.0));
+        let strip = 2.0 * r * (40.0 - d - d.max(7.0));
+        (60.0 - 2.0 * d) * (40.0 - 2.0 * d) - round - strip
+    };
+    // the closed forms of the same plate four times as high, worked out on their own
+    for (lean, four) in [(5.0, 62_691.373_534), (8.0, 50_612.908_057)] {
+        // in parts that end where the bottom reaches the round and its centre
+        let mut parts = simpson(section, 0.0, 2.0, 1);
+        parts += simpson(section, 2.0, lean.min(7.0), 20_000);
+        if lean > 7.0 {
+            parts += simpson(section, 7.0, lean, 1);
+        }
+        let want = 10.0 * parts / lean;
+        assert_rel(want, four / 4.0, 1e-7);
+        let degrees = det::atan2(lean, 10.0).to_degrees();
+        for corner in [
+            OffsetCornerType::LinearExtension,
+            OffsetCornerType::CurveExtension,
+        ] {
+            let (_, v) = built(&mut k, &curves, degrees, corner);
+            assert_rel(v, want, 1e-6);
+        }
+    }
+}
+
 /// #38852: a block with a slot in its top and one in its bottom, a web 4 thick between their
 /// floors, every inside corner rounded 1, drafted in 20 degrees over 10. The web closes along its
 /// whole length at d = 2, with no wall used up there: refused in the middle of it at 2 / tan 20,

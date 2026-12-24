@@ -2094,14 +2094,14 @@ fn across(w: &Wall, f: f64, q: Point3, n: Vec3) -> f64 {
 /// move to, and the wall `s` across the section from it first touch, both moving in: the
 /// distance left between them at a height fraction, and the point they touch at there. The
 /// round's centre stays, a line's distance from it and an arc's radius change by the height, so
-/// the distance left is affine in it. `None` for a wall that faces away from the round.
+/// the distance left is affine in it, and below 0 once they have touched, also where a line has
+/// come past the centre. `None` for an arc about the round's own centre.
 fn round_contact(c: &Wall, s: &Wall, moves: f64, f: f64, n: Vec3) -> Option<(f64, Point3)> {
     let (center, _, r) = section(c, f);
     let (p, d, rs) = section(s, f);
     if !s.arc {
         let m = moves * n.cross(d);
-        let left = (center - p).dot(m);
-        return (left > 0.0).then(|| (left - r, center - r * m));
+        return Some(((center - p).dot(m) - r, center - r * m));
     }
     let between = center.distance(p);
     if !(between > EFF_ZERO) {
@@ -2158,6 +2158,10 @@ fn round_event(
             let Some((g0, _)) = round_contact(round, wall, moves, from, n) else {
                 continue;
             };
+            // a line with the round's centre behind it faces away from the round
+            if !wall.arc && !(g0 + section(round, from).2 > 0.0) {
+                continue;
+            }
             let f = if g0.abs() <= tol {
                 // touching at the height of the event just taken
                 if !(from > 0.0) {
