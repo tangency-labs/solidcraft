@@ -970,6 +970,82 @@ fn blends_between_the_rims_of_two_boxes_sew_to_them() {
     }
 }
 
+/// A slot 10 tall from height `z`: half cylinders of radius `r` round points `h` either side of the
+/// z axis, along x or along y, and the flat sides between them. With a point on each edge of its
+/// rim at height `rim`.
+fn slot(r: f64, h: f64, along_x: bool, z: f64, rim: f64) -> (Body, [Vec3; 4]) {
+    use solidcore_record::{Seg2, Vec2};
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let turned = |x: f64, y: f64| if along_x { Vec2::new(x, y) } else { Vec2::new(-y, x) };
+    let quarter = if along_x { 0.0 } else { FRAC_PI_2 };
+    let segs = vec![
+        Seg2::Line { a: turned(-h, -r), b: turned(h, -r) },
+        Seg2::Arc { center: turned(h, 0.0), radius: r, start: quarter - FRAC_PI_2, sweep: PI },
+        Seg2::Line { a: turned(h, r), b: turned(-h, r) },
+        Seg2::Arc { center: turned(-h, 0.0), radius: r, start: quarter + FRAC_PI_2, sweep: PI },
+    ];
+    let region = solidcore_record::Region2 { outer: solidcore_record::Loop2 { segs }, holes: vec![] };
+    let body = crate::extrude(&solidcore_record::Plane::XY, &[region], z, z + 10.0).unwrap().remove(0);
+    let picks = [(0.0, -r), (h + r, 0.0), (0.0, r), (-h - r, 0.0)].map(|(x, y)| {
+        let p = turned(x, y);
+        Vec3::new(p.x, p.y, rim)
+    });
+    (body, picks)
+}
+
+#[test]
+fn a_blend_refined_between_two_slots_keeps_the_pairing_of_its_first_stations() {
+    // The slots of `blend-ending-on-a-slot-0.71.0.sc`. The cubic through 41 stations lies 0.032 off
+    // their rims beside the rounds' ends, so the blend takes more stations, along the pairing the
+    // 41 have: its seam still ends on the upper rim where 0.71.0 put it. Paired again on more
+    // stations, it ends 0.51 further round.
+    //
+    // The volume, by the divergence theorem outside the kernel: both slots, 24768.637, and the
+    // region inside the cross-sections between them (each a cubic up the lower wall to its partner,
+    // at equal fractions of the two rims' lengths), 33803.885 on 641 stations and on 321.
+    let (low, rim_low) = slot(10.0, 10.0, true, 0.0, 10.0);
+    let (high, rim_high) = slot(15.042234337, 17.481777999, false, 40.0, 40.0);
+    let blend =
+        |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, [Continuity::G2, Continuity::G0], [0.0; 2], None, None, 41, stitch).unwrap();
+    let (made, gap) = blend(false);
+    assert!(gap <= BLEND_FIT, "the boundary lies on the rims: {gap}");
+    let (surf, [[u0, _], [_, v1]]) = the_face(&made).unwrap();
+    let seam = surf.point([u0, v1]).unwrap();
+    assert!(seam.dist(Vec3::new(-13.421931, -24.272991, 40.0)) < 1e-3, "the seam ends at {seam:?}");
+    let (solid, _) = blend(true);
+    assert!(solid.is_manifold_solid().unwrap(), "one closed solid");
+    let volume = crate::measure(&solid).unwrap().volume;
+    assert!((volume - 58572.522).abs() < 0.02, "the volume is {volume}");
+}
+
+#[test]
+fn a_refined_blend_between_two_slots_reports_its_gap_and_sews_within_it() {
+    // Beside a round's end the boundary strays most between the samples of its gap: read at the
+    // samples alone, each of these gaps is 6 to 7 % short, more than the twentieth Stitch is given
+    // over it, and the blend stays open. The distances here are from the slots' own outlines.
+    let off = |x: f64, y: f64, r: f64, h: f64| ((x - x.clamp(-h, h)).det_hypot(y) - r).abs();
+    for (r0, h0, r1, h1, rise, orders) in [
+        (11.35, 18.47, 5.43, 6.08, 9.67, [Continuity::G2, Continuity::G0]),
+        (8.23, 18.13, 15.66, 7.79, 27.64, [Continuity::G1, Continuity::G1]),
+        (7.29, 21.24, 11.48, 18.10, 26.91, [Continuity::G1, Continuity::G1]),
+    ] {
+        let (low, rim_low) = slot(r0, h0, true, 0.0, 10.0);
+        let (high, rim_high) = slot(r1, h1, false, 10.0 + rise, 10.0 + rise);
+        let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0; 2], None, None, 41, stitch).unwrap();
+        let (made, gap) = blend(false);
+        let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+        let real = (0..8000)
+            .map(|i| {
+                let u = u0 + (u1 - u0) * f64::from(i) / 8000.0;
+                let (p, q) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
+                off(p.x, p.y, r0, h0).max(off(q.y, q.x, r1, h1))
+            })
+            .fold(0.0, f64::max);
+        assert!(gap <= BLEND_FIT && (gap - real).abs() < 0.01 * real, "radius {r0} to {r1}: a gap of {gap}, {real} measured");
+        assert!(blend(true).0.is_manifold_solid().unwrap(), "radius {r0} to {r1}: one closed solid");
+    }
+}
+
 #[test]
 fn a_blend_keeps_the_first_fit_that_passes_its_check() {
     // Fits of 10 and more fail SMLib's check, those of 20 and more fold or stray from the chains.

@@ -1232,10 +1232,18 @@ fn turning(r: &Brep, sides: &[Side], line: &ChainLine, points: &[Station], leave
     rim_pairing::turning(&points.iter().map(|s| s.p).collect::<Vec<_>>(), leaves.as_deref())
 }
 
-/// The largest sampled distance from the bridge boundary to the chain it was built on: sampled
-/// four times between neighbouring stations (at `params` along the face) and at least 256 times
-/// evenly. The first boundary runs at `v0`, the second at `v1`. Excursions between samples can be
-/// missed.
+/// The share of the largest sampled gap a sample must reach for its peak to be sought: an
+/// excursion half a station gap long, sampled four times to the gap, reads at least this much of
+/// its peak.
+const PEAK_READ: f64 = 0.7;
+/// The thirds taken off the stretch round a sample to find its peak: to 1/25 of the stretch.
+const PEAK_THIRDS: usize = 8;
+
+/// The largest distance from the bridge boundary to the chain it was built on: sampled four times
+/// between neighbouring stations (at `params` along the face) and at least 256 times evenly, then
+/// read at the peak beside each sample that may stand next to the largest. Stitch sews within
+/// this distance and a twentieth, and a sample alone can read 8 % short. The first boundary runs
+/// at `v0`, the second at `v1`. Excursions between samples can be missed.
 fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
@@ -1246,12 +1254,28 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
     }));
     at.sort_by(f64::total_cmp);
     at.dedup_by(|x, y| (*x - *y).abs() < 1e-12);
-    let mut worst: f64 = 0.0;
-    for f in at {
+    let off = |f: f64| -> Result<f64> {
         let q = surf.point([u0 + (u1 - u0) * f, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
-        let distance =
-            line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
-        worst = worst.max(distance);
+        line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))
+    };
+    let sampled = at.into_iter().map(|f| Ok((f, off(f)?))).collect::<Result<Vec<_>>>()?;
+    let largest = sampled.iter().fold(0.0_f64, |w, (_, d)| w.max(*d));
+    let mut worst = largest;
+    for w in sampled.windows(3) {
+        let [(before, x), (_, y), (after, z)] = w else { continue };
+        if *y < PEAK_READ * largest || y < x || y < z {
+            continue;
+        }
+        let (mut lo, mut hi) = (*before, *after);
+        for _ in 0..PEAK_THIRDS {
+            let (m1, m2) = (lo + (hi - lo) / 3.0, hi - (hi - lo) / 3.0);
+            if off(m1)? < off(m2)? {
+                lo = m1;
+            } else {
+                hi = m2;
+            }
+        }
+        worst = worst.max(off(0.5 * (lo + hi))?);
     }
     Ok(worst)
 }
@@ -1304,13 +1328,14 @@ fn support_faces(r: &Brep, chain: &Chain, leave: Vec3, size: f64, choice: FaceCh
     Ok(out)
 }
 
-/// Where the second chain's stations start, and which way they run, so that they pair with the
-/// first chain's `a` station by station. An open chain runs from the end `seam` (a point on it)
-/// is nearer, or else the way that puts its ends nearer their partners. A closed chain runs round
-/// the same way as the first (by their area vectors; the nearer pairing when they stand almost
-/// at right angles), from `seam` when given, or else from the start that puts each station
-/// closest to its partner: two rims whose seams sit apart would otherwise give a twisted blend.
-fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<Station>> {
+/// Where the second chain's stations start (as an arclength), and whether they run backwards, so
+/// that they pair with the first chain's `a` station by station. An open chain runs from the end
+/// `seam` (a point on it) is nearer, or else the way that puts its stations nearer their
+/// partners. A closed chain runs round the same way as the first (by their area vectors; the
+/// nearer pairing when they stand almost at right angles), from `seam` when given, or else from
+/// the start that puts each station closest to its partner: two rims whose seams sit apart would
+/// otherwise give a twisted blend.
+fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<(f64, bool)> {
     let count = a.len();
     let cost =
         |start: f64, backwards: bool| -> Result<f64> { Ok(line.stations(count, start, backwards)?.iter().zip(a).map(|(q, p)| p.p.dist(q.p)).sum()) };
@@ -1328,7 +1353,10 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
         Ok((best.0, best.1))
     };
     if !line.closed {
-        return line.stations(count, 0.0, open_backwards(a, line, seam)?);
+        return match seam {
+            Some(p) => Ok(line.start_at_seam(p)),
+            None => Ok((0.0, cost(0.0, true)? < cost(0.0, false)?)),
+        };
     }
     let total = line.length();
     let spacing = total / (count.max(2) - 1) as f64;
@@ -1345,7 +1373,7 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
         (backwards, Some(start))
     };
     if let Some(p) = seam {
-        return line.stations(count, line.start_at_seam(p).0, backwards);
+        return Ok((line.start_at_seam(p).0, backwards));
     }
     // The best of starts four to a station spacing, narrowed down to the square root of the
     // rounding unit of a spacing, where a cost smooth near its least stops telling nearby starts
@@ -1371,17 +1399,7 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
         }
         start = 0.5 * (lo + hi);
     }
-    line.stations(count, start, backwards)
-}
-
-/// Whether the open chain `line` runs backwards to pair with the first chain's `a` stations: from
-/// the end `seam` is nearer, or else the way that puts its stations nearer their partners.
-fn open_backwards(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<bool> {
-    if let Some(p) = seam {
-        return Ok(line.start_at_seam(p).1);
-    }
-    let cost = |backwards: bool| -> Result<f64> { Ok(line.stations(a.len(), 0.0, backwards)?.iter().zip(a).map(|(q, p)| p.p.dist(q.p)).sum()) };
-    Ok(cost(true)? < cost(false)?)
+    Ok((start, backwards))
 }
 
 /// Points along each open chain for pairing its stations, in the order the chain runs.
@@ -1404,12 +1422,12 @@ const PAIRING_SAMPLES: usize = 2049;
 /// closed chain does not blend to an open one. `align` sets the direction each side leaves in
 /// instead (points in world space, projected into the face); `crown` how full each side is;
 /// `stitch` sews the blend to its two bodies where their
-/// boundaries meet. The reply's `gap`, if any, is the largest sampled distance from the blend
-/// boundaries to the input chains. A blend whose boundary strays more than [`BLEND_FIT`] from its
-/// chains at `samples` even stations is rebuilt on more, up to [`MAX_REFINED_STATIONS`]: between
-/// chains paired square they bunch where the chains or their faces turn and thin out gradually
-/// either side (`station_fractions`), with one on every joint between a chain's edges, where the
-/// face may change how it bends (`with_breaks`).
+/// boundaries meet. The reply's `gap`, if any, is the largest distance found from the blend
+/// boundaries to the input chains ([`boundary_gap`]). A blend whose boundary strays more than
+/// [`BLEND_FIT`] from its chains at `samples` even stations is rebuilt on more along the same
+/// pairing, up to [`MAX_REFINED_STATIONS`]: between chains paired square they bunch where the
+/// chains or their faces turn and thin out gradually either side (`station_fractions`), with one
+/// on every joint between a chain's edges, where the face may change how it bends (`with_breaks`).
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1448,23 +1466,23 @@ pub fn blend_between(
     let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::PastEdge)?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
     let leave = |direction: Vec3| if align.is_some() { Leave::Along(direction) } else { Leave::Across(direction) };
-    let seam_b = seam.map(|[_, q]| q);
+    // Found once, at `samples` stations: found again at each count, a closed chain's start moves.
+    let (start_b, backwards_b) = pair_with(&line_a.stations(samples, start_a, backwards_a)?, &line_b, seam.map(|[_, q]| q))?;
     // Two open chains blended square to their edges pair square across; `align` leans the pairs.
     let pairing = if line_a.closed || align.is_some() {
         None
     } else {
-        let backwards_b = open_backwards(&line_a.stations(samples, start_a, backwards_a)?, &line_b, seam_b)?;
         let points = |line: &ChainLine, backwards: bool| -> Result<Vec<Vec3>> {
             Ok(line.stations(PAIRING_SAMPLES, 0.0, backwards)?.iter().map(|s| s.p).collect())
         };
-        rim_pairing::square_pairing(&points(&line_a, backwards_a)?, &points(&line_b, backwards_b)?).map(|p| (p, backwards_b))
+        rim_pairing::square_pairing(&points(&line_a, backwards_a)?, &points(&line_b, backwards_b)?)
     };
     // The paired stations at `params` (fractions of the pairing), each with its spine.
     let paired = |params: &[f64]| -> Result<Option<(Vec<Station>, Vec<Station>, Vec<Vec3>)>> {
-        let Some((pairing, backwards_b)) = &pairing else { return Ok(None) };
+        let Some(pairing) = &pairing else { return Ok(None) };
         let Some((pairs, spine)) = pairing.pairs(params) else { return Ok(None) };
         let a = line_a.stations_at(&pairs.iter().map(|[f, _]| *f).collect::<Vec<_>>(), backwards_a)?;
-        let b = line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), *backwards_b)?;
+        let b = line_b.stations_at(&pairs.iter().map(|[_, f]| *f).collect::<Vec<_>>(), backwards_b)?;
         Ok(Some((a, b, spine)))
     };
     // Stations not paired square are even.
@@ -1473,7 +1491,7 @@ pub fn blend_between(
             Some((a, b, spine)) => (a, b, spine, params.to_vec(), breaks),
             None => {
                 let stations_a = line_a.stations(params.len(), start_a, backwards_a)?;
-                let stations_b = pair_with(&stations_a, &line_b, seam_b)?;
+                let stations_b = line_b.stations(params.len(), start_b, backwards_b)?;
                 (stations_a, stations_b, Vec::new(), even(params.len()), &[][..])
             }
         };
@@ -1497,14 +1515,14 @@ pub fn blend_between(
         // of the pairing, read at partner stations, and where a chain passes from one edge to the
         // next, where its bend may change at once.
         let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
-            (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
+            (Some(pairing), Some((at_a, at_b, _))) => {
                 let turn_a = turning(record_a, &sides_a, &line_a, &at_a, leave(leave_a));
                 let turn_b = turning(record_b, &sides_b, &line_b, &at_b, leave(leave_b));
                 let joints = line_a
                     .joints(backwards_a)
                     .into_iter()
                     .filter_map(|f| pairing.measure_at(0, f))
-                    .chain(line_b.joints(*backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
+                    .chain(line_b.joints(backwards_b).into_iter().filter_map(|f| pairing.measure_at(1, f)))
                     .collect::<Vec<f64>>();
                 Some((turn_a.iter().zip(&turn_b).map(|(x, y)| x + y).collect::<Vec<f64>>(), joints))
             }
