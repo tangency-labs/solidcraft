@@ -1679,12 +1679,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     if let Some(operation) = trailing_cut_options(&d.kind) {
         cut_options(host, &mut d.extra, operation);
     }
-    transfer_appearance_row(d, host);
+    transfer_appearance_row(app, d, host);
     enter
 }
 
 /// Copy once at creation. Editing dimensions must leave subsequent paint edits alone.
-pub(super) fn transfer_appearance_row(d: &mut Dialog, host: &mut impl ToolBody) {
+pub(super) fn transfer_appearance_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     use crate::dialogs_surface::Surf;
     let offers_transfer = match &d.kind {
         Kind::Move { .. } => {
@@ -1709,7 +1709,7 @@ pub(super) fn transfer_appearance_row(d: &mut Dialog, host: &mut impl ToolBody) 
         ) => true,
         _ => false,
     };
-    if d.editing.is_none() && offers_transfer {
+    if d.editing.is_none() && offers_transfer && app.session.doc.has_transferable_appearance(&app.session.model.state()) {
         let mut transfer = d.extra.get("transfer_appearance").and_then(Value::as_bool).unwrap_or(true);
         render(host, [Field::toggle("transfer_appearance", "ui.transfer_appearance", &mut transfer).with_help(tr!("ui.transfer_appearance_tip"))]);
         if transfer {

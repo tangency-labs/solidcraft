@@ -1003,6 +1003,22 @@ fn a_pick_box_that_stops_showing_hands_the_next_pick_on() {
     assert!(scenario::rect_of("dialog:field:ui.cell_grid.cell_sketch").is_none());
 }
 
+#[test]
+fn transfer_appearance_row_requires_a_finish() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    for painted in [false, true] {
+        if painted {
+            h.app.run("appearance.assign", json!({"bodies":["Plate"],"color":"#297acd"})).unwrap();
+        }
+        let mut d = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+        draw_form(&mut h, &mut d, "solid.fillet");
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        let shown = nodes.iter().any(|(_, n)| n.role() == egui::accesskit::Role::CheckBox && n.label() == Some("Transfer appearance"));
+        assert_eq!(shown, painted);
+    }
+}
+
 fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl FnOnce(&mut Dialog)) {
     let mut h = fixture();
     let mut d = representative(&h, command);
@@ -1047,7 +1063,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "solid.rib" | "solid.web" | "solid.align" | "sheet.flange" | "sheet.hem" | "sheet.fold" | "sheet.jog" | "joint.create" => &["Flip"],
         "inspect.section" => &["Hatch lines", "Show Planes"],
         "solid.move" => &["Create Copy"],
-        "solid.combine" => &["Keep Tools", "New Component", "Transfer appearance"],
+        "solid.combine" => &["Keep Tools", "New Component"],
         "sheet.convert" => &["Keep Original Body"],
         "solid.thread" => &["Modeled", "Automatic size"],
         "solid.boundary_fill" => &["Remove Tools"],
