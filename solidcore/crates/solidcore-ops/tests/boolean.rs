@@ -4843,6 +4843,34 @@ fn a_box_notches_a_periodic_spline_loft_and_leaves_valid_trim_curves() {
     assert!(full_check.is_valid(), "{}", full_check.text);
 }
 
+/// #36677: a lofted half and its mirror image, meeting face to face in the plane x = 0. The
+/// end walls lean 6° to 7° out of that plane, so a wall and its mirror image cross at about
+/// 13° along the cut edge they share, and the curve computed for them weaves about that edge
+/// by up to 1.4e-4. Its pieces were imprinted beside the edge and the join was refused
+/// ("wrong sector"). The halves share a face and no volume, so the join holds twice a half,
+/// each cut leaves its target as it is, and the intersection is empty.
+#[test]
+fn a_half_with_leaning_end_walls_joins_to_its_mirror_image() {
+    all_fixes();
+    let body = traced_operands("issue_36677_mirrored_halves");
+    let half = volume(&body("half"));
+    // the reporter's reading of one half
+    assert!((half - 6664.092).abs() < 1e-3, "{half}");
+    for (a, b) in [("half", "mirrored"), ("mirrored", "half")] {
+        for (op, want) in [(BooleanOp::Union, 2.0 * half), (BooleanOp::Subtract, half)] {
+            let made = boolean(body(a), body(b), op).unwrap().unwrap();
+            assert_eq!(made.solid_count().unwrap(), 1, "{a} {op:?} {b}");
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{a} {op:?} {b}: {}", report.text);
+            let v = volume(&made);
+            // a sliver 1.4e-4 wide along the 40 mm of shared edges, under a tolerance deep
+            assert!((v - want).abs() < 1e-5, "{a} {op:?} {b}: {v}, not {want}");
+        }
+        let common = boolean(body(a), body(b), BooleanOp::Intersect).unwrap();
+        assert!(common.is_none(), "{a} and {b} share no volume");
+    }
+}
+
 /// #29376's join as SolidCraft passed it: a cylinder of radius 40 and height 6, and a bead
 /// swept along a helix on its side face, the profile starting on the helix. The path is a
 /// spline fitted to 0.01, so the two bead edges that should lie on the cylinder weave about
