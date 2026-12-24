@@ -2110,6 +2110,18 @@ pub fn first_overlap(_bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
     refused("an overlap between bodies")
 }
 
+/// Why a shared part of this volume and box can't be that of two bodies of these volumes and
+/// boxes: always given in the stub build, which measures no body.
+pub fn overlap_out_of_bounds(_volume: f64, _bbox: &cad_geom::Aabb3, _a: (f64, &cad_geom::Aabb3), _b: (f64, &cad_geom::Aabb3)) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
+/// Why a shared part as big as the smaller of two bodies can't be theirs: always given in the
+/// stub build, which classifies no point.
+pub fn whole_body_overlap_contradicted(_volume: f64, _centroid: Vec3, _volumes: (f64, f64), _a: &Body, _b: &Body) -> Option<String> {
+    Some(NO_KERNEL.into())
+}
+
 /// Every planar face of `body` lying in `plane` within `tolerance`.
 ///
 /// # Errors

@@ -18,7 +18,7 @@ use std::sync::{Arc, OnceLock};
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
 use solidcraft_kernel::profile::KernelTimes;
-use solidcraft_kernel::{Body, KernelFormMask};
+use solidcraft_kernel::{Body, KernelFormMask, overlap_out_of_bounds, whole_body_overlap_contradicted};
 
 use crate::params::{bad, num, string_list};
 use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
@@ -1136,70 +1136,6 @@ fn unchecked_overlap_invalid(m: &solidcraft_kernel::MassMeasure, a: &Body, b: &B
         .or_else(|| whole_body_overlap_contradicted(m.volume, m.centroid, (ma.volume, mb.volume), a, b))
 }
 
-/// How many of the smaller body's faces [`whole_body_overlap_contradicted`] probes under at most.
-const WHOLE_BODY_PROBE_FACES: usize = 64;
-
-/// Verifies a claimed whole-body overlap (`volume >= 0.999 * min(va, vb)`) via exact point
-/// classification: if the boolean claims that essentially all of the smaller body sits inside the
-/// other body, at least one point in the smaller body's material must not classify strictly
-/// [`solidcraft_kernel::PointClass::Outside`] the enclosing body.
-///
-/// The points are the kernel's, one just under each face of the smaller body
-/// ([`solidcraft_kernel::Body::material_points`]), so they lie in its material whatever its
-/// shape: in the walls of a hollow tube, whose centre and box quarter points all fall in the hole.
-/// For these input-body probes only `all_outside` refuses the overlap, because a single outside
-/// probe under a tiny protrusion (such as a stem or chamfer tip clearing a plate) does not
-/// contradict a genuine 99.99%+ overlap. When the overlap claims 99.99%+ of the smaller body, the
-/// measured overlap's own `centroid` is also checked: if it lies strictly inside the smaller body
-/// yet strictly outside the other body, the claimed whole-body overlap is refused. When no
-/// material point can be sampled (or `material_points` fails), the pair is reported as not checked
-/// rather than silently accepted.
-fn whole_body_overlap_contradicted(volume: f64, centroid: cad_values::Vec3, (va, vb): (f64, f64), a: &Body, b: &Body) -> Option<String> {
-    let smaller_vol = va.abs().min(vb.abs());
-    if !smaller_vol.is_finite() || smaller_vol <= 0.0 || volume < smaller_vol * (1.0 - 1e-3) {
-        return None;
-    }
-    let (inner, outer) = if va.abs() <= vb.abs() { (a, b) } else { (b, a) };
-    if inner.is_mesh() || outer.is_mesh() || inner.is_surface() || outer.is_surface() {
-        return None;
-    }
-    let interior = match inner.material_points(WHOLE_BODY_PROBE_FACES) {
-        Ok(points) if !points.is_empty() => points,
-        Ok(_) => {
-            return Some(
-                "not checked: the shared part equals the whole smaller body, yet no material point of the smaller body could be sampled to verify it"
-                    .into(),
-            );
-        }
-        Err(e) => {
-            return Some(format!("not checked: the shared part equals the whole smaller body, and sampling its material points failed ({e})"));
-        }
-    };
-    // A failed or cancelled classification leaves the claim unverified, like failed sampling above; no
-    // exact body reaches this error in a test without a stub kernel.
-    let outer_classes = match outer.classify_points(&interior) {
-        Ok(classes) => classes,
-        Err(e) => {
-            return Some(format!(
-                "not checked: the shared part equals the whole smaller body, and classifying its material points against the other body failed ({e})"
-            ));
-        }
-    };
-    let all_outside = outer_classes.iter().all(|&c| c == solidcraft_kernel::PointClass::Outside);
-    let exact_whole_with_outside_centroid = !all_outside
-        && volume >= smaller_vol * (1.0 - 1e-4)
-        && centroid.is_finite()
-        && inner.classify_point(centroid).ok() == Some(solidcraft_kernel::PointClass::Inside)
-        && outer.classify_point(centroid).ok() == Some(solidcraft_kernel::PointClass::Outside);
-    if all_outside || exact_whole_with_outside_centroid {
-        return Some(
-            "not checked: the shared part equals the whole smaller body, yet its interior points classify outside the other body; the boolean misread this pair"
-                .into(),
-        );
-    }
-    None
-}
-
 /// [`unchecked_overlap_invalid`] on the measured numbers.
 fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
     if !m.volume.is_finite() || m.volume <= 0.0 {
@@ -1245,27 +1181,6 @@ fn unchecked_overlap_out_of_bounds(m: &solidcraft_kernel::MassMeasure, (va, ba):
     let bbox_tol = m.bbox.diagonal() * 1e-6 + 1e-9;
     if !m.bbox.inflated(bbox_tol).contains(m.centroid) {
         return Some("not checked: the shared part's centroid lies outside its own bounding box".into());
-    }
-    None
-}
-
-/// [`impossible_overlap`] on the measured numbers.
-fn overlap_out_of_bounds(volume: f64, bbox: &Aabb3, (va, ba): (f64, &Aabb3), (vb, bb): (f64, &Aabb3)) -> Option<String> {
-    let smaller = va.abs().min(vb.abs());
-    let size = ba.diagonal().max(bb.diagonal()).max(1.0);
-    if volume > smaller * (1.0 + 1e-6) + 1e-9 * size.det_powi(3) {
-        return Some(format!(
-            "not checked: the shared part measured {volume:.3} mm³, more than the smaller body's {smaller:.3} mm³; the boolean misread this pair"
-        ));
-    }
-    let tol = 1e-6 * size;
-    let axes = [
-        (bbox.min.x, bbox.max.x, ba.min.x.max(bb.min.x), ba.max.x.min(bb.max.x)),
-        (bbox.min.y, bbox.max.y, ba.min.y.max(bb.min.y), ba.max.y.min(bb.max.y)),
-        (bbox.min.z, bbox.max.z, ba.min.z.max(bb.min.z), ba.max.z.min(bb.max.z)),
-    ];
-    if !axes.iter().all(|&(min, max, low, high)| min >= low - tol && max <= high + tol) {
-        return Some("not checked: the shared part reaches outside where the two bodies' boxes overlap; the boolean misread this pair".into());
     }
     None
 }

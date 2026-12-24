@@ -194,4 +194,35 @@ fn the_first_solids_that_share_material_are_found() {
     }
     let far = block(200.0, 0.0, 30.0);
     assert_eq!(first_overlap(&[&far, &a, &block(30.0, 0.0, 30.0), &rod(15.0, 4.0)]).unwrap(), Some([1, 3]));
+    // A body in two pieces counts as one, by its place in the list, whichever piece is met.
+    let two = crate::join_apart(&[a.clone(), far.clone()]).unwrap().unwrap();
+    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0), &rod(215.0, 4.0)]).unwrap(), Some([0, 2]));
+    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)]).unwrap(), None);
+}
+
+/// A boolean that misreads solids that only touch hands back one of them whole (#21553). Such a part
+/// is not taken for one the two share: outside where their boxes meet for a block on another's
+/// side, and for a pin in its bore, whose box lies in the plate's, by points of the pin. What the
+/// plate and a wider pin do share is taken: a ring of π (6² - 5²) 10 = 110π mm³.
+#[test]
+fn a_misread_shared_part_is_not_taken_for_an_overlap() {
+    let whole = |body: &Body| crate::measure_mass(body).unwrap();
+    let pin = |r: f64| cylinder(v(15.0, 10.0, 0.0), v(0.0, 0.0, 1.0), r, 10.0).unwrap();
+    let block = |x: f64| box_solid(v(x, 0.0, 0.0), v(x + 30.0, 20.0, 10.0)).unwrap();
+    let drill = cylinder(v(15.0, 10.0, -1.0), v(0.0, 0.0, 1.0), 5.0, 12.0).unwrap();
+    let plate = crate::boolean(&block(0.0), &drill, crate::BoolOp::Cut).unwrap().unwrap();
+    let ring = crate::boolean(&plate, &pin(6.0), crate::BoolOp::Intersect).unwrap().unwrap();
+    assert!((whole(&ring).volume - 110.0 * std::f64::consts::PI).abs() < 1e-6, "{}", whole(&ring).volume);
+    for (what, part, a, b, theirs) in [
+        ("a block beside it", block(30.0), block(0.0), block(30.0), false),
+        ("a pin in its bore", pin(5.0), plate.clone(), pin(5.0), false),
+        ("the plate for that pin", plate.clone(), plate.clone(), pin(5.0), false),
+        ("the ring of a wider pin", ring, plate.clone(), pin(6.0), true),
+        ("a pin in full material", pin(5.0), block(0.0), pin(5.0), true),
+    ] {
+        for (first, second) in [(&a, &b), (&b, &a)] {
+            let why = misread(&whole(&part), first, second);
+            assert_eq!(why.is_none(), theirs, "{what}: {why:?}");
+        }
+    }
 }
