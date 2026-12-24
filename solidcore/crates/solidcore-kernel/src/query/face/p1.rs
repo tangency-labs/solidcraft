@@ -2043,6 +2043,17 @@ mod tests {
                 .all(|(i, &c)| ray.min_at(i) <= c && c <= ray.max_at(i)),
             "{ray:?}"
         );
+        // #34228 review: the same face in the mirror check. A vertex reflected onto the top of
+        // the bulge lies in the whole box, so the plane is not ruled out there; it lies outside
+        // the loose box, which the closest-point solve skips the face by, so its answer for that
+        // point is not used.
+        let top = Point3::new(0.5, 0.5, 1.0);
+        let (whole, loose) = crate::query::api_queries::mirror_face_boxes(&k, &b, face).unwrap();
+        assert!(whole.contains_point(top, 0.05), "{whole:?}");
+        assert!(
+            loose.is_some_and(|b| !b.contains_point(top, 0.025)),
+            "{loose:?}"
+        );
     }
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Vec2;

@@ -87,7 +87,7 @@ use crate::query::normal::{certify as certify_normal, Sense, UnitVector};
 use crate::surface::surface::p1::zone_tol_3d;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep_cache::CacheObject;
 use crate::topology::edgeuse::p3::{evaluate_binormal, evaluate_binormal_in, BinormalOptions};
 use crate::topology::{
@@ -1772,6 +1772,29 @@ const MIRROR_REACH_TOLERANCES: f64 = 10.0;
 /// imported body's edges may lie farther off its faces than any tolerance it records.
 const MIRROR_REACH_FLOOR: f64 = 0.05;
 
+/// For [`mirrored_vertex_off_boundary`], a box the whole of `face` lies in, and the face's loose
+/// box ([`face_bounding_box`]) where that one can miss part of the face, `None` elsewhere. The
+/// loose box of a face linear in one direction holds only its edges and vertices, and such a face
+/// can bulge past them between interior knots, so its surface box
+/// ([`crate::query::face::p1::linear_face_surface_box`]) is added. A plane has nothing to bulge.
+pub(crate) fn mirror_face_boxes(
+    k: &Kernel,
+    brep: &Brep,
+    face: FaceId,
+) -> Result<(Extent3d, Option<Extent3d>)> {
+    let loose = face_bounding_box(k, brep, face, false)?;
+    let surface = crate::topology::face::surface(brep, face)?;
+    if surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
+        return Ok((loose, None));
+    }
+    Ok(
+        match crate::query::face::p1::linear_face_surface_box(k, brep, face)? {
+            Some(surface_box) => (loose.union(&surface_box), Some(loose)),
+            None => (loose, None),
+        },
+    )
+}
+
 /// Whether `brep` is proved not to be its own mirror image in the plane through `origin` square
 /// to `normal`, without mirroring it: the image of one of its vertices is farther from every
 /// face than `MIRROR_REACH_TOLERANCES` times the largest tolerance of the body, its faces,
@@ -1817,16 +1840,16 @@ pub fn mirrored_vertex_off_boundary(
     let reach = (MIRROR_REACH_TOLERANCES * tolerance).max(MIRROR_REACH_FLOOR);
     let mut boxes = Vec::new();
     for &face in &faces {
-        boxes.push(face_bounding_box(&*k, brep, face, false)?);
+        boxes.push(mirror_face_boxes(&*k, brep, face)?);
     }
-    // the faces each image may be on: a face lies inside its own box
+    // the faces each image may be on: a face lies inside its whole box
     let near: Vec<Vec<usize>> = images
         .iter()
         .map(|p| {
             boxes
                 .iter()
                 .enumerate()
-                .filter(|(_, b)| b.contains_point(*p, reach))
+                .filter(|(_, (whole, _))| whole.contains_point(*p, reach))
                 .map(|(f, _)| f)
                 .collect()
         })
@@ -1845,10 +1868,19 @@ pub fn mirrored_vertex_off_boundary(
     for (p, near) in images.iter().zip(&near) {
         let mut off = true;
         for &f in near {
-            let (Some(&face), Some(Some(shape))) = (faces.get(f), shapes.get(f)) else {
+            let (Some(&face), Some(Some(shape)), Some((_, loose))) =
+                (faces.get(f), shapes.get(f), boxes.get(f))
+            else {
                 off = false;
                 break;
             };
+            // The solve skips a face whose loose box is farther than the nearest edge it has
+            // found. Where the face can reach past that box, a far answer proves nothing for a
+            // point outside it.
+            if loose.is_some_and(|b| !b.contains_point(*p, 0.5 * reach)) {
+                off = false;
+                break;
+            }
             let solved = face_closest_point_in_shape(&*k, shape, &objects, (id, face), *p);
             if status_is_no_answer(solved)?.is_none_or(|c| c.distance <= reach) {
                 off = false;
