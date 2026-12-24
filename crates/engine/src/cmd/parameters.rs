@@ -48,7 +48,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "name, expression (number or text), value?: another name for expression (read when expression is not given as a number or text), \
          unit?: a unit expressions know (mm, in, deg, kg, mm³, m²…; every one is listed in \
-         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; a text \
+         docs/book/src/guide/parameters.md), \"\" or text (new parameters default to their value's kind's unit, a length the design's units; for a \
+         feature's size or a sketch dimension it goes with a plain number, and is refused where it would change another expression; a text \
          parameter's expression is its text, quotes round it optional, or a words expression it is built from, which it follows: \
          'STRIP-' + number(k, 0); sketch texts' words are built from it), comment?, \
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \

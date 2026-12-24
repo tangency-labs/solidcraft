@@ -397,7 +397,9 @@ pub struct ParamChangeKeys {
     pub value: Option<Value>,
     /// The unit: a unit expressions know (`mm`, `in`, `deg`, `kg`, `mm³`, `m²`…; each is listed in
     /// docs/book/src/guide/parameters.md), `""` (no unit) or `text`. Default: the parameter's own,
-    /// or for a new one its value's kind's unit, a length in the design's units.
+    /// or for a new one its value's kind's unit, a length in the design's units. A feature's size or
+    /// a sketch dimension has no unit of its own: a plain number is read in the one given, and
+    /// another expression that would change with it is refused.
     #[serde(default, deserialize_with = "unit_text")]
     pub unit: Option<String>,
     /// A note to show with the parameter.

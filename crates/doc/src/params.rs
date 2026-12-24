@@ -768,6 +768,50 @@ impl Document {
         }
     }
 
+    /// `e` for the feature input `name` of `kind`, with the `unit` given for it: a plain number gets
+    /// the unit written after it, as a parameter in that unit would read it. An input keeps no unit
+    /// of its own, so an expression whose value would be another one in that unit is refused, and so
+    /// is a unit of another kind. An empty unit is none given.
+    fn with_given_unit(&self, name: &str, e: &str, kind: Kind, unit: &str) -> Result<String> {
+        let unit = unit.trim();
+        if unit.is_empty() {
+            return Ok(e.to_string());
+        }
+        let Some((of, size)) = expr::unit_info(unit) else {
+            return Err(DocError::Expr(expr::unit_problem(unit).unwrap_or_else(|| format!("unknown unit `{unit}`"))));
+        };
+        if of != kind {
+            return Err(DocError::Invalid(format!("`{name}` takes {}, so its unit can't be `{unit}`", expr::kind_word(kind))));
+        }
+        if kind == Kind::Unitless {
+            return Ok(e.to_string());
+        }
+        if expr::is_bare_number(e) {
+            let unit = if matches!(unit, "°" | "degree" | "degrees") { "deg" } else { unit };
+            return Ok(format!("{} {unit}", e.trim()));
+        }
+        let (vals, _) = self.param_values();
+        let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
+        let value = |d: expr::Defaults| expr::eval_with_defaults(e, &look, d).and_then(|v| v.to_kind_in(kind, d));
+        let own = expr::Defaults { len: doc_len(self.units.trim()), ..expr::Defaults::default() };
+        let given = match kind {
+            Kind::Length => expr::Defaults { len: size, ..own },
+            Kind::Angle => expr::Defaults { ang: size, ..own },
+            Kind::Mass => expr::Defaults { mass: size, ..own },
+            Kind::Volume => expr::Defaults { vol: size, ..own },
+            Kind::Area => expr::Defaults { area: size, ..own },
+            Kind::Unitless => own,
+        };
+        match (value(own), value(given)) {
+            (Ok(a), Ok(b)) if (a - b).abs() > 1e-9 * a.abs().max(b.abs()) => Err(DocError::Invalid(format!(
+                "`{name}` is a feature's size, which has no unit of its own: write `{unit}` after the numbers in `{}` instead of giving `unit`",
+                e.trim()
+            ))),
+            // The same either way, or an error the change reports itself.
+            _ => Ok(e.to_string()),
+        }
+    }
+
     pub fn change_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
         if self.is_driven_param(name) {
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
@@ -779,7 +823,8 @@ impl Document {
         }
         let mut next = self.clone();
         let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
-        let expr_s = self.with_design_unit(expr_s, kind);
+        let expr_s = self.with_given_unit(name, expr_s, kind, unit.unwrap_or_default())?;
+        let expr_s = self.with_design_unit(&expr_s, kind);
         if let Some(f) = next.features.get_mut(i)
             && let Some((_, e, _)) = f.kind.inputs_mut().into_iter().nth(k)
         {

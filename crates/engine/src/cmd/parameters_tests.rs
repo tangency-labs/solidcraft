@@ -72,6 +72,33 @@ fn width_follows_an_expression() {
     assert!(e.contains("expected a length, got an angle"), "{e}");
 }
 
+/// #39410: a unit given for a feature's size or a sketch dimension is used for a plain number, as a
+/// user parameter's is. Where it would change another expression, is of another kind or is no unit,
+/// it is refused and nothing changes; where it makes no difference it is taken.
+#[test]
+fn a_unit_given_for_a_features_size_is_used_or_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "parameters.add", json!({"name": "h", "expression": "10 mm"}));
+    let value = |s: &mut Session, name: &str| row(&run(s, "parameters.list", json!({"filter": "all"})), name)["value"].as_f64().unwrap();
+    for name in ["d1", "h"] {
+        run(&mut s, "parameters.change", json!({"name": name, "expression": "5", "unit": "in"}));
+        assert!((value(&mut s, name) - 127.0).abs() < 1e-9, "{name}");
+    }
+    assert!(rel(volume(&mut s), 127.0 * 20.0 * 10.0) < 1e-9);
+    for (expression, unit, why) in
+        [("h + 1", "in", "write `in` after the numbers in `h + 1`"), ("5", "deg", "`d1` takes a length"), ("5", "furlong", "unknown unit `furlong`")]
+    {
+        let e = err(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!(e.contains(why), "{expression} {unit}: {e}");
+        assert!((value(&mut s, "d1") - 127.0).abs() < 1e-9, "{expression} {unit}");
+    }
+    for (expression, unit, want) in [("30 mm", "in", 30.0), ("h / 2", "in", 63.5), ("7", "", 7.0), ("h + 1", "mm", 128.0)] {
+        run(&mut s, "parameters.change", json!({"name": "d1", "expression": expression, "unit": unit}));
+        assert!((value(&mut s, "d1") - want).abs() < 1e-9, "{expression} {unit}: {}", value(&mut s, "d1"));
+    }
+}
+
 /// Setting a value back reuses the earlier results and says so: the features it restored are
 /// reported next to `recomputed`, so `recomputed: 0` is not mistaken for "nothing changed". A
 /// sketch dimension set back solves the sketch again from its current state (value edits
