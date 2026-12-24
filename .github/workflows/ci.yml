@@ -46,7 +46,8 @@
 # - `full-ci`, added once the review of the head is done: everything a pull request tests, once, for that
 #   very head. The event of adding it starts the run, so a label left on from an older head does nothing
 #   after a push; remove it and add it again for the new head. A failed run is repeated with "Re-run failed
-#   jobs", which keeps the event.
+#   jobs", which keeps the event. It counts only when bherbruck or jyviko adds it: from anyone else it
+#   starts no more than approved-for-ci does, and full-ci-label.yml takes it off again.
 # A push that only merges main into a change that already passed (scripts/ci/main_merge.py) carries that
 # result and runs the repository checks. Merge groups and batches test what their diff reaches, as
 # a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
@@ -136,7 +137,7 @@ concurrency:
   # another tool adding approved-for-ci again must not stop a full run. Only `full-ci` replaces the run
   # of the head's push, and a push replaces both.
   # A re-run (attempt 2 or later, often of an older commit) gets a group of its own, so it never cancels the live run for the PR's current head.
-  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-label-{0}', github.run_id) || '' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}${{ github.run_attempt > 1 && format('-rerun-{0}', github.run_id) || '' }}${{ github.event.action == 'labeled' && !(github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login)) && format('-label-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -270,6 +271,8 @@ jobs:
           # The label this run's `labeled` event added, else empty: full-ci asks for the full run,
           # checks:refresh for fresh fast checks (see `carried` below).
           ADDED_LABEL: ${{ github.event.action == 'labeled' && github.event.label.name || '' }}
+          # Whether the account that added it may start the full run (full-ci from others does not).
+          MAY_START_FULL: ${{ contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login) }}
           REPO_ID: ${{ github.repository_id }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -596,7 +599,7 @@ jobs:
           if [ "$EVENT_NAME" = pull_request ]; then windows=false; oracle=false; doctests=false; fi
           # A pull request's full run is the one its reviewed head gets when full-ci is added. Without
           # approved-for-ci (not cleared) the label starts nothing more than a push does.
-          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVED" = true ] && [ "$ADDED_LABEL" = full-ci ]; then full_run=true; fi
+          if [ "$EVENT_NAME" = pull_request ] && [ "$APPROVED" = true ] && [ "$ADDED_LABEL" = full-ci ] && [ "$MAY_START_FULL" = true ]; then full_run=true; fi
           # Until a maintainer adds approved-for-ci, a pull request gets a quick compile instead of
           # Clippy, the tests and the doc tests.
           quick=false
@@ -637,13 +640,14 @@ jobs:
               python=false
               typescript=false
             elif [ "$full_run" != true ]; then
-              # Approved, not reviewed at this head yet: the fast checks. approved-for-ci added again
-              # on a head whose Clippy passed has nothing to do.
+              # Approved, not reviewed at this head yet: the fast checks. approved-for-ci added again,
+              # or full-ci from an account that may not start it, on a head whose Clippy passed has nothing
+              # to do.
               echo "Fast checks only: the full run starts when full-ci is added to the reviewed head."
               echo "The full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
               lint=true
               solidcore_lint=$solidcore
-              if [ "$ADDED_LABEL" = approved-for-ci ]; then
+              if [ "$ADDED_LABEL" = approved-for-ci ] || [ "$ADDED_LABEL" = full-ci ]; then
                 linted=$(merge_state --linted | sed -n 's/^linted=//p')
                 if [ -n "$linted" ]; then
                   echo "Clippy already passed on this head in $linted."

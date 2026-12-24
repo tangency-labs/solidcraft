@@ -24,9 +24,10 @@ permissions:
   contents: read
 
 # A push replaces the pull request's running check; on the same commit a second run waits for the
-# first. A label other than full-ci starts a run that does nothing, in a group of its own.
+# first. A label other than full-ci, or full-ci added by anyone but the two accounts below, starts a
+# run that does nothing, in a group of its own.
 concurrency:
-  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'full-ci' && format('-ignored-{0}', github.run_id) || '' }}
+  group: macos-check-${{ github.ref }}${{ github.event.action == 'labeled' && !(github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login)) && format('-ignored-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
 jobs:
@@ -34,5 +35,5 @@ jobs:
   # adds a skipped "macOS", and the real results are "macOS / ...", which it therefore never replaces.
   macos:
     name: macOS
-    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action == 'labeled' && github.event.label.name == 'full-ci' && contains(github.event.pull_request.labels.*.name, 'approved-for-ci'))
+    if: github.event_name != 'pull_request' || (!github.event.pull_request.draft && github.event.action == 'labeled' && github.event.label.name == 'full-ci' && contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login) && contains(github.event.pull_request.labels.*.name, 'approved-for-ci'))
     uses: ./.github/workflows/macos-check-jobs.yml
