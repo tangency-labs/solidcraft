@@ -3,6 +3,7 @@
 //! the solver can use it with trial values.
 
 use cad_geom::det::DetMath;
+use cad_geom::polyline::{point_segment_distance, segment_side};
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
@@ -834,25 +835,12 @@ pub fn polyline_signed_dist(poly: &[Vec2], q: Vec2) -> f64 {
     let mut best = (f64::INFINITY, 1.0);
     for w in poly.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let dist = segment_dist(a, b, q);
+        let dist = point_segment_distance(q, a, b);
         if dist < best.0 {
-            best = (dist, segment_side(a, b, q));
+            best = (dist, segment_side(q, a, b));
         }
     }
     best.0 * best.1
-}
-
-/// Distance from `q` to the segment `a`-`b`.
-fn segment_dist(a: Vec2, b: Vec2, q: Vec2) -> f64 {
-    let d = b - a;
-    let l2 = d.len2();
-    let t = if l2 > 0.0 { ((q - a).dot(d) / l2).clamp(0.0, 1.0) } else { 0.0 };
-    q.dist(a + d * t)
-}
-
-/// 1 when `q` is on the left of the segment `a`-`b` or in line with it, else -1.
-fn segment_side(a: Vec2, b: Vec2, q: Vec2) -> f64 {
-    if (b - a).cross(q - a) >= 0.0 { 1.0 } else { -1.0 }
 }
 
 /// Segments of a polyline that share one bounding box in [`polyline_signed_dists`].
@@ -862,17 +850,7 @@ const DIST_CHUNK: usize = 16;
 struct Chunk<'a> {
     first: usize,
     points: &'a [Vec2],
-    lo: Vec2,
-    hi: Vec2,
-}
-
-impl Chunk<'_> {
-    /// The square of a distance no segment of the chunk is nearer to `q` than, but for rounding.
-    fn apart2(&self, q: Vec2) -> f64 {
-        let x = (self.lo.x - q.x).max(q.x - self.hi.x).max(0.0);
-        let y = (self.lo.y - q.y).max(q.y - self.hi.y).max(0.0);
-        x * x + y * y
-    }
+    bounds: cad_geom::Aabb2,
 }
 
 /// [`polyline_signed_dist`] of each of `points`, the same to the last bit. Segments whose
@@ -886,12 +864,9 @@ pub(crate) fn polyline_signed_dists(poly: &[Vec2], points: &[Vec2]) -> Vec<f64> 
         .step_by(DIST_CHUNK)
         .filter_map(|first| {
             let points = poly.get(first..(first + DIST_CHUNK + 1).min(poly.len()))?;
-            let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
-            for p in points {
-                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
-                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
-            }
-            Some(Chunk { first, points, lo, hi })
+            let mut bounds = cad_geom::Aabb2::EMPTY;
+            points.iter().for_each(|p| bounds.add(*p));
+            Some(Chunk { first, points, bounds })
         })
         .collect();
     let size = |p: &Vec2| p.x.abs().max(p.y.abs());
@@ -908,7 +883,7 @@ pub(crate) fn polyline_signed_dists(poly: &[Vec2], points: &[Vec2]) -> Vec<f64> 
             for (k, chunk) in chunks.get(start).map(|c| (start, c)).into_iter().chain(others) {
                 // Room for the rounding of the measured distances, far above it.
                 let reach = best.0 + 1e-12 * (best.0 + scale);
-                let skip = chunk.apart2(q) > reach * reach;
+                let skip = chunk.bounds.distance2_to(q) > reach * reach;
                 #[cfg(test)]
                 dist_work::add(1 + if skip { 0 } else { chunk.points.len().saturating_sub(1) }, 0);
                 if skip {
@@ -916,10 +891,10 @@ pub(crate) fn polyline_signed_dists(poly: &[Vec2], points: &[Vec2]) -> Vec<f64> 
                 }
                 for (i, w) in chunk.points.windows(2).enumerate() {
                     let [a, b] = w else { continue };
-                    let dist = segment_dist(*a, *b, q);
+                    let dist = point_segment_distance(q, *a, *b);
                     let i = chunk.first + i;
                     if dist < best.0 || (dist == best.0 && dist.is_finite() && i < best.2) {
-                        best = (dist, segment_side(*a, *b, q), i);
+                        best = (dist, segment_side(q, *a, *b), i);
                         near = k;
                     }
                 }
