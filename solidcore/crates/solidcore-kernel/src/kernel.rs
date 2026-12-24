@@ -167,14 +167,17 @@ pub enum NodeEnds {
     Paired,
 }
 
-/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
-/// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
-/// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
+/// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, whether a dip of a
+/// curve through a plane that is as thin as the tolerance is two crossings or one contact
+/// ([`Self::taking_thin_dips`]), and what was in doubt: which readings
+/// [`ContactReading::Measured`] gave, whether [`NodeEnds::Straight`] drew an end that
+/// [`NodeEnds::Paired`] leaves as traced, and whether there was such a dip. A clone notes into the same record, so
 /// what an operation's worker threads read is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
+    thin_dips: bool,
     given: Arc<AtomicU8>,
     crossings: AddedCrossings,
 }
@@ -256,6 +259,7 @@ impl ContactReadings {
     const TOUCHING: u8 = 2;
     const EXACT: u8 = 4;
     const PAIR_TURNED: u8 = 8;
+    const THIN_DIP: u8 = 16;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -304,6 +308,35 @@ impl ContactReadings {
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
     pub(crate) fn note_pair_turned(&self) {
         self.given.fetch_or(Self::PAIR_TURNED, Ordering::Relaxed);
+    }
+
+    /// These readings, with a curve's dip through a plane read as two crossings also where it is
+    /// past the tolerance only over part of the way between them (not upstream,
+    /// tangency-labs/solidcraft#31834), and none given yet. Without this such a dip is one contact.
+    #[must_use]
+    pub fn taking_thin_dips(self) -> Self {
+        Self {
+            thin_dips: true,
+            given: Arc::default(),
+            ..self
+        }
+    }
+
+    /// Whether a thin dip is two crossings ([`Self::taking_thin_dips`]).
+    pub(crate) const fn takes_thin_dips(&self) -> bool {
+        self.thin_dips
+    }
+
+    /// Notes that a curve had a thin dip ([`Self::taking_thin_dips`]).
+    pub(crate) fn note_thin_dip(&self) {
+        self.given.fetch_or(Self::THIN_DIP, Ordering::Relaxed);
+    }
+
+    /// Whether some curve had a thin dip, so an operation that failed with these may succeed with
+    /// [`Self::taking_thin_dips`].
+    #[must_use]
+    pub fn had_thin_dip(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::THIN_DIP != 0
     }
 
     /// How contacts are read.

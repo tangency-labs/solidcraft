@@ -249,12 +249,18 @@ fn reading_contacts<R>(readings: ContactReadings, f: impl FnOnce() -> R) -> R {
 /// where none does, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
+/// Where a curve of one body dips through a plane of the other no deeper than about the tolerance,
+/// the dip is first taken for a touch, and where no answer above stands the operation runs once
+/// more with every such dip cut ([`ContactReadings::taking_thin_dips`],
+/// tangency-labs/solidcraft#31834).
+///
 /// Where a curve's solve left a plane's crossing out and it was added ([`AddedCrossings`],
 /// tangency-labs/solidcraft#36862), and no answer stands, all of that is done once more without
 /// such crossings, and what it answers then is returned, a refusal too: the answer there was before
 /// crossings were added, which a caller may act on.
 ///
-/// `stands` is asked of an answer only where a contact was in doubt or a crossing was added. It is
+/// `stands` is asked of an answer only where a contact or a thin dip was in doubt or a crossing
+/// was added. It is
 /// to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_contacts<T>(attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
     settling_contacts_held(attempt, stands, |_, _| None)
@@ -317,7 +323,10 @@ fn settled<T>(
         readings = by(ContactReading::default());
         first = reading_contacts(readings.clone(), &mut *attempt);
     }
-    let others = readings.others().map(by).collect();
+    let thin = readings
+        .had_thin_dip()
+        .then(|| by(ContactReading::default()).taking_thin_dips());
+    let others = readings.others().map(by).chain(thin).collect();
     settling(first, others, attempt, stands)
 }
 

@@ -4898,7 +4898,7 @@ impl<'t, O: SolutionObject + 't> CurvePropertyGs<'t, O> {
 impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// Not upstream (tangency-labs/solidcraft#31834): for
     /// [`CurvePropertyType::PlaneIntersection`], whether the curve lies farther from the plane
-    /// than two bodies' tolerances together somewhere on the way between two of its single
+    /// than two bodies' tolerances together on the way between two of its single
     /// crossings with it, so that they are two crossings and not one contact.
     ///
     /// [`GlobalSolver::identical_solutions`] calls two crossings one wherever their parameters
@@ -4917,14 +4917,20 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// ever read from a point that is not past the limit: with only such readings, or a curve
     /// kind without a rounding bound, the two stay one solution, as before.
     ///
-    /// Any one reading is a proof, so one past the limit at 1/4, 1/2 or 3/4 of the way is enough:
-    /// between two crossings of a circle the middle is the farthest, and a curve that turns
-    /// unevenly may leave the plane nearer one of them.
+    /// Any one reading is a proof, and all of 1/4, 1/2 and 3/4 of the way past the limit give two
+    /// crossings. Where only some are, the dip is as thin as the tolerance, and either answer can
+    /// be the one a boolean builds from: it places faces by stepping off the crossing into the
+    /// stretch beside it, where faces no farther apart than the limit read as lying on each other.
+    /// Such a dip is noted, and is one solution unless the kernel's readings take thin dips
+    /// ([`crate::kernel::ContactReadings::taking_thin_dips`]): an operation that fails with it as
+    /// one contact is done again with it as two crossings.
     ///
     /// On a closed curve two crossings either side of its ends have parameters a whole interval
     /// apart and are never called identical, so the way between them never runs through the
     /// ends. A plane the curve touches, or runs along within the bound, keeps one solution.
     fn curve_leaves_plane_between(&self, sol1: &Solution<O>, sol2: &Solution<O>) -> Result<bool> {
+        /// How far along the way between the crossings the curve is read.
+        const AT: [f64; 3] = [0.25, 0.5, 0.75];
         if self.property != CurvePropertyType::PlaneIntersection
             || sol1.solution_type != SolutionType::SingleValue
             || sol2.solution_type != SolutionType::SingleValue
@@ -4937,7 +4943,8 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
-        for f in [0.25, 0.5, 0.75] {
+        let mut past = 0;
+        for f in AT {
             let t = t1 + (t2 - t1) * f;
             let Some(point) = ignored(curve.evaluate_point(k, t))? else {
                 return Ok(false);
@@ -4953,11 +4960,14 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
                 + offset.abs();
             let along = normal.x.abs() + normal.y.abs() + normal.z.abs();
             let rounding = (error * along + gamma(4) * terms) * (1.0 + gamma(8));
-            if gap.is_finite() && gap > bound + rounding {
-                return Ok(true);
-            }
+            past += usize::from(gap.is_finite() && gap > bound + rounding);
         }
-        Ok(false)
+        if (1..AT.len()).contains(&past) {
+            let readings = k.contact_readings();
+            readings.note_thin_dip();
+            return Ok(readings.takes_thin_dips());
+        }
+        Ok(past == AT.len())
     }
 }
 
