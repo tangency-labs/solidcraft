@@ -3483,6 +3483,36 @@ fn coaxial_plane_meeting(circle: Coaxial, plane: Tangent, quadric: &Implicit) ->
     }
 }
 
+/// The bound over a piece of an edge beside two surfaces turned about one line, where they
+/// meet on `circle` ([`net::Net::meeting_circle`]): the distance of the edge's point from
+/// that circle, `√((h − h*)² + (ρ − ρ*)²)` for its height `h` along the axis and distance
+/// `ρ` from it, its square enclosed by its mean-value form over the piece.
+fn coaxial_net_piece(over: Dv, mid: Dv, dt: Ivl, circle: &net::MeetingCircle) -> PieceBound {
+    let still = |v: Ivl| Di {
+        v,
+        d: Ivl::from(0.0),
+    };
+    let square = |x: Dv| {
+        let a = Dv::constant(circle.axis);
+        let v = x.sub(Dv::constant(circle.origin));
+        let h = v.dot(a);
+        let radial = v.sub(a.scale(h));
+        let up = h - still(circle.h);
+        let out = radial.dot(radial).sqrt() - still(circle.rho);
+        up * up + out * out
+    };
+    let at = square(mid);
+    let enclosed = mean_value(square(over), at, dt);
+    if !enclosed.hi.is_finite() {
+        return PieceBound::Unknown;
+    }
+    PieceBound::Value {
+        upper: round_up(sqrt(enclosed.hi.max(0.0))),
+        lower: sqrt(at.v.lo.max(0.0)),
+        crosses: false,
+    }
+}
+
 /// The most halvings of an edge's parameter interval in [`edge_interval_maximum`].
 const MAX_INTERVAL_HALVINGS: usize = 40;
 
@@ -4639,6 +4669,12 @@ fn kept_straight_edge_corner(
 /// left undecided past the caps, has no certified bound here:
 /// [`OffsetFailure::ReachUncertified`].
 ///
+/// A surface of revolution beside a plane, cylinder, cone, sphere or torus turned about the
+/// same line, crossing it along the edge (not tangent), where those sections are not proved:
+/// they meet on a circle about that line,
+/// proved once on the surface's own net, and the edge's distance from the circle bounds the
+/// reach.
+///
 /// An edge's bound by pieces is taken from `bounds` where the operation already found it from
 /// the edge's other face ([`EdgeBounds`]), and recorded there otherwise.
 ///
@@ -4897,6 +4933,63 @@ pub fn local_extension_reach_across(
                     None => net_moved = true,
                 }
             }
+            // surfaces turned about one line, where the normal sections are not proved: they
+            // meet on a circle about it, which the edge is as far from however it is turned
+            let coaxial = |q: &Implicit,
+                           n: &net::Net,
+                           bounds: &mut EdgeBounds|
+             -> Result<Option<(f64, bool, bool)>> {
+                let Some(cn) = edge_nurbs(b, e)? else {
+                    return Ok(None);
+                };
+                let interval = edge::interval(b, e)?;
+                let middle = 0.5 * (interval.min() + interval.max());
+                let Some((p, _)) = point_and_tangent(&cn, Ivl::from(middle))? else {
+                    return Ok(None);
+                };
+                // only where the faces as they stand cross along the edge: moved off a
+                // tangency, they cross or part, and which side the faces keep is not
+                // proved here
+                let standing = |face: Option<FaceId>| -> Result<Option<Exact>> {
+                    let Some(face) = face else {
+                        return Ok(None);
+                    };
+                    match crate::topology::face::p2::surface(b, face)? {
+                        Some(s) => exact_class(k, s, tolerance),
+                        None => Ok(None),
+                    }
+                };
+                let (Some(first), Some(second)) = (standing(own_face)?, standing(other_face)?)
+                else {
+                    return Ok(None);
+                };
+                let ((Exact::Net(net), beside) | (beside, Exact::Net(net))) = (first, second)
+                else {
+                    return Ok(None);
+                };
+                let beside = match beside {
+                    Exact::Plane(t) => Implicit::Plane {
+                        origin: t.point,
+                        normal: t.raw,
+                    },
+                    Exact::Quadric(s) | Exact::Torus(s) => s,
+                    Exact::Net(_) => return Ok(None),
+                };
+                let at_edge = Vec3::new(p.x.v.mid(), p.y.v.mid(), p.z.v.mid());
+                if !net.crosses_at(&beside, at_edge, tangent_sine)? {
+                    return Ok(None);
+                }
+                let Some(circle) = n.meeting_circle(k, q, [p.x.v, p.y.v, p.z.v])? else {
+                    return Ok(None);
+                };
+                let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                    Ok(coaxial_net_piece(over.0, mid.0, dt, &circle))
+                };
+                let pair =
+                    EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                // a length to extend by ([`Slack::Part`]), not recorded
+                pieces_to(&piece, Slack::Part, bounds, pair, None).map(Some)
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -5122,8 +5215,11 @@ pub fn local_extension_reach_across(
                     };
                     pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
                 }
-                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
-                    return Err(uncertified())
+                (Exact::Torus(q), Exact::Net(n)) | (Exact::Net(n), Exact::Torus(q)) => {
+                    match coaxial(q, n, bounds)? {
+                        Some(found) => found,
+                        None => return Err(uncertified()),
+                    }
                 }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5138,7 +5234,19 @@ pub fn local_extension_reach_across(
                         b.extend(n.bits());
                         b
                     });
-                    pieces(&piece, bounds, pair, surfaces.as_deref())?
+                    match pieces(&piece, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => {
+                            let flat = Implicit::Plane {
+                                origin: plane.point,
+                                normal: plane.raw,
+                            };
+                            match coaxial(&flat, n, bounds)? {
+                                Some(found) => found,
+                                None => return Err(err),
+                            }
+                        }
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(q), Exact::Net(n)) | (Exact::Net(n), Exact::Quadric(q)) => {
                     let guess = std::cell::Cell::new(None);
@@ -5160,7 +5268,13 @@ pub fn local_extension_reach_across(
                     } else {
                         Slack::Tolerance
                     };
-                    pieces_to(&piece, slack, bounds, pair, surfaces.as_deref())?
+                    match pieces_to(&piece, slack, bounds, pair, surfaces.as_deref()) {
+                        Err(err) if reach_uncertified(&err) => match coaxial(q, n, bounds)? {
+                            Some(found) => found,
+                            None => return Err(err),
+                        },
+                        found => found?,
+                    }
                 }
                 (Exact::Quadric(a), Exact::Quadric(c)) => {
                     let pair =
