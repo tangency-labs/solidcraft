@@ -40383,8 +40383,10 @@ fn added_between(low: [f64; 2], high: [f64; 2], r: f64) -> f64 {
 /// face that closes the part changes slope exactly at the edge's end. One end face continued
 /// over the whole end can leave the other wall, and 17 of these 49 pairs of ends were refused:
 /// every one with the lower end "0.5, 1" or the upper end "0.5, -0.5", and some with "0, 0.5"
-/// below. Such a round now ends on both faces, each continued to the line they meet in. The other
-/// 32 build as before, some with an end on one face continued.
+/// below. Such a round now ends on both faces, each continued to the line they meet in, and has the
+/// volume worked out by hand. The other 32 build as before: what each adds is the measured value of
+/// a build without the split, which is up to 0.0036 off the one by hand where an end lies on one
+/// face continued.
 #[test]
 fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
     all_fixes();
@@ -40399,8 +40401,74 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
         [-0.5, 0.5],
         [0.5, -0.5],
     ];
-    for (i, &low) in slopes.iter().enumerate() {
-        for (j, &high) in slopes.iter().enumerate() {
+    // what each pair adds without the split, measured; not a number where it was refused
+    let without_split = [
+        [
+            1.625_812,
+            1.624_606,
+            1.625_378,
+            1.625_595,
+            1.624_823,
+            1.625_595,
+            f64::NAN,
+        ],
+        [
+            1.626_245,
+            1.625_039,
+            1.625_812,
+            1.626_028,
+            1.625_256,
+            1.626_028,
+            f64::NAN,
+        ],
+        [
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ],
+        [
+            1.624_964,
+            f64::NAN,
+            f64::NAN,
+            1.624_747,
+            f64::NAN,
+            f64::NAN,
+            f64::NAN,
+        ],
+        [
+            1.626_028,
+            1.624_823,
+            1.625_595,
+            1.625_812,
+            1.625_039,
+            1.625_812,
+            f64::NAN,
+        ],
+        [
+            1.624_051,
+            1.622_846,
+            1.622_846,
+            1.623_062,
+            1.623_062,
+            1.622_290,
+            f64::NAN,
+        ],
+        [
+            1.626_028,
+            1.624_823,
+            1.625_595,
+            1.625_812,
+            1.625_039,
+            1.625_812,
+            f64::NAN,
+        ],
+    ];
+    for (&low, row) in slopes.iter().zip(without_split) {
+        for (&high, before_split) in slopes.iter().zip(row) {
             let b = flared_walls_between(low, high);
             let before = volume(&b);
             let e = nearest_edge(&b, [20.0, 0.0, 30.0]);
@@ -40409,14 +40477,12 @@ fn a_round_on_an_inside_edge_ends_where_its_end_face_changes_slope() {
                 .unwrap_or_else(|e| panic!("{label}: {e:?}"));
             assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{label}");
             let got = volume(&b) - before;
-            let refused_before = i == 2 || j == 6 || (i == 3 && [1, 2, 4, 5].contains(&j));
-            let want = added_between(low, high, 2.0);
-            // an end on one face continued differs from one on both by less than 0.004
-            let within = if refused_before { 1e-5 } else { 4e-3 };
-            assert!(
-                (got - want).abs() < within,
-                "{label}: {got}, by hand {want}"
-            );
+            let want = if before_split.is_nan() {
+                added_between(low, high, 2.0)
+            } else {
+                before_split
+            };
+            assert!((got - want).abs() < 1e-5, "{label}: {got}, not {want}");
         }
     }
 }
