@@ -204,12 +204,11 @@ fn at_fault(net: &[Vec<Vec3>], sides: &[Side]) -> Option<CurveId> {
 /// cannot read is taken as one that does not, so that it is built as it always was; a cancel stops
 /// the construction.
 fn doubles_back(k: &Kernel, s: &BSplineSurface) -> Step<bool> {
-    match fails_net_fold_test(k, &KernelSurface::from(s.clone())) {
-        Ok(back) => Ok(back),
-        Err(_) => {
-            k.check_cancelled(OP)?;
-            Ok(false)
-        }
+    if let Ok(back) = fails_net_fold_test(k, &KernelSurface::from(s.clone())) {
+        Ok(back)
+    } else {
+        k.check_cancelled(OP)?;
+        Ok(false)
     }
 }
 
