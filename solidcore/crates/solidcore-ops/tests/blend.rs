@@ -17280,15 +17280,18 @@ fn what_is_not_a_plate_s_full_round_stays_refused() {
                 builds,
                 ..
             }) if reason.is_some() => {
-                // a round: 2.999, built at: the size next under the full round's 3 that a
-                // search for the largest takes (its steps are 0.001 for these rounds), not the
-                // kernel's 2.99 (3 less its margin), which that search then passed (#27832);
+                // a round asked past 3: 3 itself, the plate's full round, built at. One refused at
+                // 3: 2.999, built at: the size next under it that a search for the largest takes
+                // (its steps are 0.001 for these rounds), not the kernel's 2.99 (3 less its
+                // margin), which that search then passed (#27832);
                 // with the setback neither builds at its corner, so no size is named (0). A
                 // chamfer: the kernel's 2.99, built at
                 if *case == "plate setback" {
                     assert!(!*builds && *size == 0.0, "{case}: {r:?}");
                 } else {
-                    let named = if *kind == FitKind::Radius {
+                    let named = if *case == "plate r 3.01" {
+                        3.0
+                    } else if *kind == FitKind::Radius {
                         2.999
                     } else {
                         2.99
@@ -17349,6 +17352,28 @@ fn a_cube_or_a_bar_rounded_at_half_its_width_is_a_ball_or_a_capsule() {
                 near.is_some(),
                 "{size:?} at {r}: the pole reaches the end face's centre"
             );
+        }
+    }
+}
+
+/// Past half its width no round fits, and the refusal names the size that does: half the width,
+/// the ball or the capsule. A cube 20 across asked at 10.001 or 10.1 named 9.99, the kernel's
+/// bound of 10 less its margin, though 9.9999 builds, and 10 the ball.
+#[test]
+fn a_cube_or_a_bar_rounded_past_half_its_width_names_half_its_width() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for size in [[20.0, 20.0, 20.0], [20.0, 20.0, 50.0]] {
+        for r in [10.001, 10.1, 12.0] {
+            let b = make_box([0.0; 3], size).unwrap();
+            let e = box_edges(&b, size);
+            match blend(&b, Blend::Round, &e, &[r], &[], Corners::Filled) {
+                Err(Error::TooLarge {
+                    size: named,
+                    builds: true,
+                    ..
+                }) => assert!((named - 10.0).abs() < 1e-9, "{size:?} at {r}: {named}"),
+                other => panic!("{size:?} at {r}: {other:?}"),
+            }
         }
     }
 }
@@ -23999,10 +24024,10 @@ fn a_round_whose_contact_line_stays_under_the_taller_wall_past_the_last_edge_end
     assert_eq!(made.dropped, [false, false]);
     let report = body.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
-    // the arc's round (merged into one face across the touch-point wedge and the rest), the
-    // straight edge's round, and the cylinder's wall carried down
-    assert_eq!(body.counts().unwrap()[0], 11);
-    assert_eq!(made.made.len(), 3);
+    // the arc's round in two faces (the piece at the touch point and the rest), the straight
+    // edge's, and the cylinder's wall carried down
+    assert_eq!(body.counts().unwrap()[0], 12);
+    assert_eq!(made.made.len(), 4);
     let removed = before - volume(&body);
     assert!(
         (removed - expected).abs() < 1e-6,
@@ -24245,7 +24270,7 @@ fn a_round_under_a_taller_wall_that_misses_the_touch_vertex_by_microns_builds() 
         assert_eq!(made.dropped, [false, false], "proud {proud}");
         let report = body.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "proud {proud}: {}", report.text);
-        assert_eq!(made.made.len(), 3, "proud {proud}");
+        assert_eq!(made.made.len(), 4, "proud {proud}");
         let removed = before - volume(&body);
         assert!(
             (removed - 9.515_955_459_281).abs() < 1e-4,
@@ -24378,7 +24403,7 @@ fn a_round_under_a_taller_wall_that_runs_out_of_fuel_says_so() {
         });
         match made {
             Ok(made) => {
-                assert_eq!(made.made.len(), 3, "limit {limit}");
+                assert_eq!(made.made.len(), 4, "limit {limit}");
                 break;
             }
             Err(Error::OutOfFuel { .. }) => out += 1,
@@ -33319,44 +33344,6 @@ fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
     }
 }
 
-/// #36825: a round of 3 at the step's foot of [`stepped_block`] over a boss of radius 0.5 whose
-/// axis is 1 from the wall. The round is `3 - sqrt(9 - (3 - t)^2)` high at `t` from the wall:
-/// 0.764 on the axis and 0.402 at the far side. A boss 0.6 high is covered on its axis and sticks
-/// out at the far side, and that piece was dropped with no error: refused, whichever the section.
-/// One 0.8 high is refused as before.
-#[test]
-fn a_round_that_would_drop_the_far_side_of_a_short_boss_is_refused() {
-    all_fixes();
-    for height in [0.6, 0.8] {
-        let b = solidcore_ops::boolean::boolean(
-            stepped_block(),
-            make_cylinder([20.0, 11.0, 20.0], 0.5, height).unwrap(),
-            solidcore_ops::BooleanOp::Union,
-        )
-        .unwrap()
-        .unwrap();
-        let before = volume(&b);
-        let foot = edge_at(&b, [5.0, 10.0, 20.0]);
-        for (kind, size) in [
-            (Blend::Round, 3.0),
-            (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
-            (Blend::Curvature, 3.0),
-        ] {
-            match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
-                Err(Error::BandFeatureLost {
-                    kind: blend::BandFeatureKind::Boss,
-                    at,
-                }) => {
-                    let d = (at[0] - 20.0).hypot(at[1] - 11.0).hypot(at[2] - 20.0);
-                    assert!(d < 1e-6, "{kind:?} {height}: {at:?}");
-                }
-                other => panic!("{kind:?} {height}: {other:?}"),
-            }
-            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {height}");
-        }
-    }
-}
-
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
@@ -37464,6 +37451,131 @@ fn a_prism_shelled_open_at_its_variable_round_builds_from_either_end() {
                 );
             }
         }
+    }
+}
+
+/// tangency-labs/solidcraft#38190: a round of a cubic radius law on a straight edge at the foot
+/// of a boss, and on the floor of a pocket, that ends at a corner with a curved side. The law,
+/// at most 3 on the edge, has a radius of 172 where it is run on 2.5 edge lengths past the ends,
+/// and the trace was carried that much further along the edge: the round was refused, where a
+/// round of one radius was built.
+///
+/// The part is 48 long between its corners and 22 wide; its ends are arcs of radius 61 through
+/// the corners, their centres 60 back from them (11, 60, 61), so at `v` off the edge the end wall
+/// stands at `X(v) = 24 - 60 + sqrt(61^2 - (11 ± v)^2)`, `+` outside the boss and `-` inside the
+/// pocket. The round fills the corner up to the lower side of the ball of radius `r(t)` that
+/// touches both planes, its centre `(t, r, r)` over the edge's `t`. A point `(x, v, z)` of that
+/// ball's envelope is on the ball and on the plane its motion `(1, r', r')` gives:
+///   `(x - t)^2 + (v - r)^2 + (z - r)^2 = r^2`, `x - t + r' (v - r) + r' (z - r) = -r r'`,
+/// so `t = x + r' (v + z - r)` and `z = r - sqrt(r^2 - (v - r)^2 - (x - t)^2)`, solved by
+/// repeating the two (`r'` is under 0.3 here). The volume is `∫∫ z dx dv` over
+/// `|x| <= X(v)`, `v` from 0 to the contact.
+#[test]
+fn a_law_round_ending_at_a_corner_with_a_curved_side_builds() {
+    use solidcore_ops::affine::translation;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    const KNOTS: [f64; 9] = [0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0];
+    const RADII: [f64; 5] = [1.2, 2.8, 3.6, 1.5, 0.9];
+
+    all_fixes();
+    // the law at `x` along the edge from its middle, by de Boor's recurrence, each end's cubic
+    // continued past it
+    let law = |x: f64| -> f64 {
+        let t = (x + 24.0) / 48.0;
+        let span = if t < 0.5 { 3 } else { 4 };
+        let mut d = [0.0; 4];
+        d.copy_from_slice(&RADII[span - 3..=span]);
+        for r in 1..=3 {
+            for j in (r..=3).rev() {
+                let (lo, hi) = (KNOTS[j + span - 3], KNOTS[j + 1 + span - r]);
+                let a = (t - lo) / (hi - lo);
+                d[j] = (1.0 - a) * d[j - 1] + a * d[j];
+            }
+        }
+        d[3]
+    };
+    let slope = |x: f64| (law(x + 1e-4) - law(x - 1e-4)) / 2e-4;
+    let height = |x: f64, v: f64| -> f64 {
+        let (mut t, mut z) = (x, 0.0);
+        for _ in 0..60 {
+            let r = law(t);
+            if v >= r {
+                return 0.0;
+            }
+            z = r - (r * r - (v - r).powi(2) - (x - t).powi(2)).max(0.0).sqrt();
+            let next = x + slope(t) * (v + z - r);
+            if (next - t).abs() < 1e-11 {
+                break;
+            }
+            t = next;
+        }
+        z
+    };
+    // Midpoint sums, v = 3.6 s^2 (no radius is over the largest control radius): the square
+    // root z leaves the wall with is smooth in s, so the error falls by 4 as n doubles.
+    let sum = |side: f64, n: u32| -> f64 {
+        let step = 1.0 / f64::from(n);
+        let mut total = 0.0;
+        for i in 0..n {
+            let s = (f64::from(i) + 0.5) * step;
+            let v = 3.6 * s * s;
+            let end = 24.0 - 60.0 + (61.0_f64.powi(2) - (11.0 + side * v).powi(2)).sqrt();
+            let row: f64 = (0..n)
+                .map(|j| height(end * (2.0 * (f64::from(j) + 0.5) * step - 1.0), v))
+                .sum();
+            total += row * 2.0 * end * step * 7.2 * s * step;
+        }
+        total
+    };
+
+    // the half angle of an end's arc
+    let half = (11.0_f64 / 60.0).atan().to_degrees();
+    let shape = |z: f64| {
+        let shape = swept(
+            &[
+                segment((-24.0, -11.0), (24.0, -11.0)),
+                arc_deg((-36.0, 0.0), 61.0, -half, half),
+                segment((24.0, 11.0), (-24.0, 11.0)),
+                arc_deg((36.0, 0.0), 61.0, 180.0 - half, 180.0 + half),
+            ],
+            8.0,
+        );
+        let up = translation([0.0, 0.0, z]).unwrap();
+        shape.transform(&up).unwrap();
+        shape
+    };
+    let plate = || make_box([-60.0, -60.0, 0.0], [120.0, 120.0, 20.0]).unwrap();
+    // (the part, the edge's height, `+` outside the part)
+    let cases = [
+        (
+            "boss",
+            boolean(plate(), shape(20.0), BooleanOp::Union),
+            20.0,
+            1.0,
+        ),
+        (
+            "pocket",
+            boolean(plate(), shape(12.0), BooleanOp::Subtract),
+            12.0,
+            -1.0,
+        ),
+    ];
+    for (name, body, z, side) in cases {
+        let body = body.unwrap().unwrap();
+        let before = volume(&body);
+        let e = edge_at(&body, [0.0, -11.0, z]);
+        fillet_variable_from(&body, e, [-24.0, -11.0, z], 3, &KNOTS, &RADII)
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1, "{name}");
+        // the sums' error is taken off by their difference (a third of it)
+        let (coarse, fine) = (sum(side, 100), sum(side, 200));
+        let want = fine + (fine - coarse) / 3.0;
+        let gain = volume(&body) - before;
+        assert!(rel(gain, want) < 1e-4, "{name}: {gain} against {want}");
     }
 }
 

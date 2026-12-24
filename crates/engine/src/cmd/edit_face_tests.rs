@@ -448,3 +448,357 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
     let v = volume(&s, "Can");
     assert!((v - cylinder).abs() <= 1e-6 * cylinder, "{v} {cylinder}");
 }
+
+/// A 10 x 10 x 10 box and the parameter `lift` (2 mm), with the four corner points of the box's
+/// top, on its exact form, as `[i, j]`.
+fn box_and_lift(s: &mut Session) -> Vec<[usize; 2]> {
+    run(s, "parameters.add", json!({"name": "lift", "expression": "2 mm"}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    edit_points(s, "Box", TOP).into_iter().map(|(at, _)| at).collect()
+}
+
+const TOP: [f64; 3] = [5.0, 5.0, 10.0];
+
+fn set_lift(s: &mut Session, expression: &str) {
+    run(s, "parameters.change", json!({"name": "lift", "expression": expression}));
+}
+
+#[track_caller]
+fn box_is(s: &Session, when: &str, want: f64) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{when}: {:?}", s.model.results);
+    let v = volume(s, "Box");
+    assert!((v - want).abs() <= 1e-6 * want, "{when}: {v}, want {want}");
+}
+
+/// The top of a box raised by a parameter is a box as tall as the parameter says, 100 mm² times
+/// 10 mm and the lift, whatever the parameter is changed to: zero gives the box back. A move given
+/// as numbers beside it stays as it was, and the expression is saved and opened again.
+#[test]
+fn a_move_given_as_an_expression_follows_its_parameter() {
+    let mut s = Session::default();
+    let top = box_and_lift(&mut s);
+    let mut moves: Vec<Value> = top.iter().map(|at| json!({"at": at, "by": [0, 0, "lift * 2"]})).collect();
+    moves.extend(top.iter().map(|at| json!({"at": at, "by": [0, 0, 1]})));
+    let r = run(&mut s, "surface.edit_face", json!({"face": TOP, "body": "Box", "moves": moves, "freeform": true}));
+    assert!((r["largest_move_mm"].as_f64().unwrap_or(f64::NAN) - 5.0).abs() < 1e-12, "2 x 2 + 1: {r}");
+    box_is(&s, "lift 2", 1500.0);
+    set_lift(&mut s, "7 mm");
+    box_is(&s, "lift 7", 2500.0);
+    set_lift(&mut s, "0 mm");
+    box_is(&s, "lift 0", 1100.0);
+    let kept = s.doc.features.iter().find_map(|f| match &f.kind {
+        solidcraft_doc::FeatureKind::EditFace { driven, .. } => Some(driven.clone()),
+        _ => None,
+    });
+    let kept = kept.expect("the Edit Face");
+    assert_eq!(kept.len(), 1, "one expression, one entry: {kept:?}");
+    assert_eq!((kept[0].by[2].as_str(), kept[0].points.len()), ("lift * 2", 4), "{kept:?}");
+
+    let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+    let doc: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+    assert!(doc.features.iter().any(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::EditFace { driven, .. } if *driven == kept)));
+}
+
+/// In an inch design a number in a move is in mm, as it always was, beside an expression too; text
+/// without a unit is in inches, as in every other length.
+#[test]
+fn a_number_beside_an_expression_stays_in_mm_in_an_inch_design() {
+    for (by, rise) in [(json!([0, 0, 2]), 2.0), (json!([0, 0, "2"]), 50.8), (json!([0, 0, "lift"]), 2.0)] {
+        let mut s = Session::default();
+        let top = box_and_lift(&mut s);
+        run(&mut s, "document.units", json!({"units": "in"}));
+        let moves: Vec<Value> = top.iter().map(|at| json!({"at": at, "by": by})).collect();
+        run(&mut s, "surface.edit_face", json!({"face": TOP, "body": "Box", "moves": moves, "freeform": true}));
+        box_is(&s, &by.to_string(), 100.0 * (10.0 + rise));
+    }
+    // Along the top by 3 mm and up by the lift: each wall leans, the volume is the box's height.
+    let mut s = Session::default();
+    let top = box_and_lift(&mut s);
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let moves: Vec<Value> =
+        top.iter().map(|at| json!({"at": at, "by": [0, 0, "lift"]})).chain(top.iter().map(|at| json!({"at": at, "by": [0, 0, 3]}))).collect();
+    run(&mut s, "surface.edit_face", json!({"face": TOP, "body": "Box", "moves": moves, "freeform": true}));
+    box_is(&s, "3 mm and the lift", 1500.0);
+}
+
+/// An expression is checked like a number, whatever it comes to now: a point a lock holds and one
+/// past the net are refused though the move is zero, and so is a name the design doesn't have.
+#[test]
+fn an_expression_is_refused_where_a_number_is() {
+    let mut s = Session::default();
+    panel(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "0 mm"}));
+    let (_, before) = net(&mut s);
+    let one = |at: [u64; 2], by: &str| json!({"face": ON_PANEL, "moves": [{"at": at, "by": [0, by, 0]}], "locks": {"v_min": "g1", "u_min": "g1"}});
+    assert!(refused(&mut s, one([1, 1], "lift")).contains("lock"));
+    assert!(refused(&mut s, one([40, 1], "lift")).contains("outside the net"));
+    assert!(refused(&mut s, json!({"face": ON_PANEL, "moves": [{"at": [1, 1], "by": [0, "missing", 0]}]})).contains("missing"));
+    assert_eq!(net(&mut s).1, before, "nothing was changed");
+}
+
+/// An edit given as an expression, moved with its panel into a component turned a quarter turn
+/// about X, keeps its place in the world, and still follows its parameter along the direction it
+/// was given: the moved point goes on along the world's Y and Z, not the component's.
+#[test]
+fn an_expression_moved_into_a_turned_component_keeps_its_direction() {
+    let mut s = Session::default();
+    panel(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "lift", "expression": "2 mm"}));
+    let plain = world_net(&s);
+    run(&mut s, "surface.edit_face", json!({"face": ON_PANEL, "moves": [{"at": [1, 1], "by": [0, "2 * lift", 3]}]}));
+    let before = world_net(&s);
+    let features: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+    let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+    run(
+        &mut s,
+        "occurrence.move",
+        json!({"occurrence": placed, "translate": [0, 50, 0], "axis": [1, 0, 0], "angle": "90 deg", "capture": true, "move_grounded": true}),
+    );
+    run(&mut s, "component.move_features", json!({"features": features, "component": part}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "every feature still builds");
+    let apart = |a: &[[f64; 3]], b: &[[f64; 3]]| {
+        a.iter().zip(b).map(|(a, b)| [a[0] - b[0], a[1] - b[1], a[2] - b[2]]).filter(|d| d.iter().any(|c| c.abs() > 1e-9)).collect::<Vec<_>>()
+    };
+    assert_eq!(apart(&world_net(&s), &before), Vec::<[f64; 3]>::new(), "the edit is where it was");
+    set_lift(&mut s, "5 mm");
+    // The rebuilt face can list the same net with u and v the other way round: points are told
+    // apart by where they are, not by their place in the list.
+    let after = world_net(&s);
+    let only_in = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().copied().filter(|p| !b.iter().any(|q| near(*p, *q))).collect::<Vec<_>>();
+    let (left, came) = (only_in(&plain, &after), only_in(&after, &plain));
+    let ([from], [to]) = (left.as_slice(), came.as_slice()) else { panic!("one point moved: {left:?} to {came:?}") };
+    let by = [to[0] - from[0], to[1] - from[1], to[2] - from[2]];
+    assert!(near(by, [0.0, 10.0, 3.0]), "by (0, 2 x 5, 3): {by:?}");
+}
+
+/// Form mode: the whole top raised by an expression, then by a number. Undo and Redo take the
+/// expression with them, and Finish keeps it: the box is 10 mm, the lift and 1 mm tall.
+#[test]
+fn form_mode_keeps_a_move_s_expression_through_undo_and_finish() {
+    for points in ["surface", "control"] {
+        let mut s = Session::default();
+        box_and_lift(&mut s);
+        let opened = run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+        let ids: Vec<usize> = (0..opened["points"].as_array().unwrap().len()).collect();
+        let kept = |s: &Session| s.forms_prototype.as_ref().map_or(0, |f| f.driven.len());
+        run(&mut s, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "lift"], "points": points}));
+        assert_eq!(kept(&s), 1);
+        run(&mut s, "form.prototype.undo", json!({}));
+        assert_eq!(kept(&s), 0, "Undo takes the expression back");
+        let r = run(&mut s, "form.prototype.redo", json!({}));
+        assert_eq!(kept(&s), 1, "Redo brings it again");
+        let up: Vec<[f64; 3]> =
+            serde_json::from_value::<Vec<[f64; 3]>>(r["points"].clone()).unwrap().iter().map(|p| [p[0], p[1], p[2] + 1.0]).collect();
+        assert!(up.iter().all(|p| (p[2] - 13.0).abs() < 1e-9), "the cage shows the lift: {up:?}");
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": up}));
+        run(&mut s, "form.prototype.commit", json!({}));
+        box_is(&s, points, 1300.0);
+        set_lift(&mut s, "5 mm");
+        box_is(&s, points, 1600.0);
+    }
+}
+
+/// Form mode, weights: two corners of the top take all of the lift and two take half, so the top
+/// leans and the box is on average 10 mm and three quarters of the lift tall. A Form that edits no
+/// face keeps no expressions.
+#[test]
+fn form_mode_moves_points_by_their_share_of_an_expression() {
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    let opened = run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let weights: Vec<f64> = points.iter().map(|p| if p[0] < 5.0 { 1.0 } else { 0.5 }).collect();
+    run(&mut s, "form.edit_face.move", json!({"vertices": ids, "weights": weights, "by": [0, 0, "lift"], "points": "control"}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "lift 2", 1150.0);
+    set_lift(&mut s, "4 mm");
+    box_is(&s, "lift 4", 1300.0);
+
+    let mut form = Session::default();
+    run(&mut form, "form.prototype.create", json!({"primitive": "box"}));
+    let other = form.execute("form.edit_face.move", &json!({"vertices": [0], "by": [0, 0, "1 mm"]}));
+    assert!(other.is_err_and(|e| e.to_string().contains("only Edit Face")));
+}
+
+/// A box whose top an Edit Face raised by 2 mm, saved by 0.69.0 and by 0.70.0, before moves could
+/// be expressions: it opens as it was saved (100 mm² x 12 mm), and rebuilds the same way when the
+/// box's height changes from 10 to 14 mm.
+#[test]
+fn an_edit_face_saved_by_a_release_opens_and_rebuilds_as_before() {
+    for file in ["edit-face-raised-0.69.0.sc", "edit-face-raised-0.70.0.sc"] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        box_is(&s, file, 1200.0);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        box_is(&s, file, 1200.0);
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "14 mm"}));
+        box_is(&s, file, 1600.0);
+    }
+}
+
+/// The open Edit Face of [`box_and_lift`]'s top, all its points up by `lift`.
+fn lift_in_form(s: &mut Session) -> Vec<usize> {
+    box_and_lift(s);
+    let opened = run(s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+    let ids: Vec<usize> = (0..opened["points"].as_array().unwrap().len()).collect();
+    run(s, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "lift"], "points": "control"}));
+    ids
+}
+
+/// An autosave of an open Edit Face brings back the face it edits and its expressions, those Undo
+/// and Redo bring back too: Finish makes the Edit Face (100 mm² x 12 mm), which follows. A saved
+/// source whose net or moves don't fit its cage is refused.
+#[test]
+fn an_autosaved_edit_face_comes_back_with_its_expressions() {
+    let mut s = Session::default();
+    let ids = lift_in_form(&mut s);
+    run(&mut s, "form.edit_face.move", json!({"vertices": ids, "by": [0, 0, "2 * lift"], "points": "control"}));
+    run(&mut s, "form.prototype.undo", json!({}));
+    let bytes = crate::recovery::capture_bytes(&s).unwrap();
+    let mut back = crate::recovery::restore_bytes(&bytes, None).unwrap();
+    let kept = |s: &Session| s.forms_prototype.as_ref().unwrap().driven.clone();
+    assert_eq!(kept(&back), kept(&s));
+    assert_eq!(back.forms_prototype.as_ref().unwrap().edit_face, s.forms_prototype.as_ref().unwrap().edit_face);
+    run(&mut back, "form.prototype.redo", json!({}));
+    assert_eq!(kept(&back).len(), 2);
+    run(&mut back, "form.prototype.undo", json!({}));
+    run(&mut back, "form.prototype.commit", json!({}));
+    box_is(&back, "lift 2", 1200.0);
+    set_lift(&mut back, "5 mm");
+    box_is(&back, "lift 5", 1500.0);
+
+    use crate::forms_prototype::draft::Draft;
+    let draft = Draft::capture(s.forms_prototype.as_ref().unwrap(), false).encode().unwrap();
+    let draft: Value = serde_json::from_slice(&draft).unwrap();
+    assert!(Draft::restore(&s, &serde_json::to_vec(&draft).unwrap()).is_ok());
+    for (at, wrong) in [
+        ("/edit_face/count/0", json!(9)),
+        ("/edit_face/point_of/0", json!(999)),
+        ("/edit_face/start", json!([])),
+        ("/edit_face", Value::Null),
+        ("/source/driven/0/shares/0/0", json!(999)),
+        ("/source/driven/0/by/0", json!("1".repeat(5000))),
+    ] {
+        let mut bad = draft.clone();
+        *bad.pointer_mut(at).unwrap() = wrong;
+        assert!(Draft::restore(&s, &serde_json::to_vec(&bad).unwrap()).is_err(), "{at}");
+    }
+}
+
+/// A parameter renamed while Edit Face is open is renamed in its moves, undone ones too; a rename
+/// refused with the rest of its command is not; and it can't be deleted from under them.
+#[test]
+fn an_open_edit_face_follows_its_parameters_name() {
+    let mut s = Session::default();
+    lift_in_form(&mut s);
+    let named = |s: &Session| s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string();
+    let refused = s.execute("parameters.change", &json!({"name": "lift", "new_name": "up", "expression": "no_such_name + 1"}));
+    assert!(refused.is_err());
+    assert_eq!(named(&s), "lift");
+    let deleted = s.execute("parameters.delete", &json!({"name": "lift"}));
+    assert!(deleted.is_err_and(|e| e.to_string().contains("the open Edit Face")));
+    run(&mut s, "form.prototype.undo", json!({}));
+    run(&mut s, "parameters.rename", json!({"name": "lift", "new_name": "rise"}));
+    run(&mut s, "form.prototype.redo", json!({}));
+    assert_eq!(named(&s), "rise");
+    // Undo of the rename would leave the moves with a name nothing has: refused, nothing changed.
+    let undone = s.execute("edit.undo", &json!({}));
+    assert!(undone.is_err_and(|e| e.to_string().contains("`rise`")));
+    assert!(named(&s) == "rise" && s.doc.has_parameter("rise"));
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "rise 2", 1200.0);
+    run(&mut s, "parameters.change", json!({"name": "rise", "expression": "5 mm"}));
+    box_is(&s, "rise 5", 1500.0);
+}
+
+/// The design's unit changed while Edit Face is open: a kept number keeps the size it had, in a
+/// move Undo took back and on a turned body too. The box's top goes up by `lift + 1`: 2 mm and 1
+/// mm (1300 mm3), or 2 mm and 1 inch (100 mm2 x 37.4 mm); with `lift` at 5 mm later, 3 more.
+#[test]
+fn an_open_edit_face_keeps_its_size_when_the_design_units_change() {
+    for (from, to, tall) in [("mm", "in", 13.0), ("mm", "cm", 13.0), ("in", "mm", 37.4), ("in", "ft", 37.4)] {
+        for undone in [false, true] {
+            let mut s = Session::default();
+            box_and_lift(&mut s);
+            run(&mut s, "document.units", json!({"units": from}));
+            run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+            run(&mut s, "form.edit_face.move", json!({"vertices": [0, 1, 2, 3], "by": [0, 0, "lift + 1"], "points": "control"}));
+            if undone {
+                run(&mut s, "form.prototype.undo", json!({}));
+            }
+            run(&mut s, "document.units", json!({"units": to}));
+            if undone {
+                run(&mut s, "form.prototype.redo", json!({}));
+            }
+            let when = format!("{from} to {to}, undone {undone}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string(), format!("lift + 1 {from}"), "{when}");
+            run(&mut s, "form.prototype.commit", json!({}));
+            box_is(&s, &when, 100.0 * tall);
+            set_lift(&mut s, "5 mm");
+            box_is(&s, &when, 100.0 * (tall + 3.0));
+        }
+    }
+}
+
+/// A count is a length in the design's unit too. A number whose unit can't be written in refuses
+/// the change of units, and so does an Undo or Redo over one: nothing is changed by it.
+#[test]
+fn a_change_of_units_that_would_resize_an_open_edit_face_is_refused() {
+    let open = |s: &mut Session, by: &str| {
+        run(s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+        run(s, "form.edit_face.move", json!({"vertices": [0, 1, 2, 3], "by": [0, 0, by], "points": "control"}));
+    };
+    let kept = |s: &Session| s.forms_prototype.as_ref().unwrap().driven[0].by[2].to_string();
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    run(&mut s, "parameters.add", json!({"name": "n", "expression": "3", "unit": ""}));
+    open(&mut s, "n");
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "n", 1300.0);
+
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    open(&mut s, "max(lift, 1)");
+    let changed = s.execute("document.units", &json!({"units": "in"}));
+    assert!(changed.is_err_and(|e| e.to_string().contains("`max(lift, 1)`")));
+    assert_eq!((s.doc.units.as_str(), kept(&s).as_str()), ("mm", "max(lift, 1)"));
+
+    // mm, then inches, then Edit Face: Undo would make the inch a millimetre.
+    let mut s = Session::default();
+    box_and_lift(&mut s);
+    run(&mut s, "document.units", json!({"units": "in"}));
+    open(&mut s, "lift + 1");
+    let undone = s.execute("edit.undo", &json!({}));
+    assert!(undone.is_err_and(|e| e.to_string().contains("`lift + 1`")));
+    assert_eq!((s.doc.units.as_str(), kept(&s).as_str()), ("in", "lift + 1"));
+    // With its unit written it reads the same either way, so Undo goes on.
+    run(&mut s, "form.prototype.close", json!({}));
+    open(&mut s, "lift + 1 in");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.units, "mm");
+    run(&mut s, "form.prototype.commit", json!({}));
+    box_is(&s, "undone", 3740.0);
+}
+
+/// A cage point half a millimetre from the farthest place one may be still moves back in by an
+/// expression, and a move past it is refused.
+#[test]
+fn a_move_by_an_expression_is_limited_only_where_it_goes() {
+    for points in ["control", "surface"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        let opened = run(&mut s, "form.edit_face", json!({"face": TOP, "body": "Box", "freeform": true}));
+        let far = json!([99_999.5, 0, 0]);
+        assert!(opened["points"].as_array().unwrap().len() > 1);
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": [0], "positions": [far]}));
+        run(&mut s, "form.edit_face.move", json!({"vertices": [0], "by": ["-0.1 mm", 0, 0], "points": points}));
+        let x = s.forms_prototype.as_ref().unwrap().control_positions()[0].x;
+        assert!(x < 99_999.5, "{points}: {x}");
+        assert!(s.execute("form.edit_face.move", &json!({"vertices": [0], "by": ["9 mm", 0, 0], "points": points})).is_err());
+    }
+}

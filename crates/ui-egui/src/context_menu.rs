@@ -194,6 +194,9 @@ pub enum Target {
     LoftOutline,
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
+    /// A rim marker of a T-spline Fill, in the Opening tool or the cage editor: Corner, Straight,
+    /// Remove.
+    TsplineRimMark,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`), or the design's Canvases folder (`c0`).
     Folder {
@@ -347,6 +350,8 @@ pub struct MenuState {
     pub confirm: Option<crate::delete::Pending>,
     /// A selected part has no free joint value for the explicit assembly Move command.
     pub(crate) joint_move_warning: Option<crate::joint_handles::Blocked>,
+    /// Extract to File's full check for the open component menu.
+    pub(crate) extract_trial: ExtractTrial,
     /// Identical copies Extract to File found, waiting to be linked too.
     pub link_copies: Option<crate::linked_source::Copies>,
     /// The Properties window: title and measurements.
@@ -886,6 +891,7 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
         Target::TsplineCage => crate::tspline_edit::menu_items(app),
+        Target::TsplineRimMark => crate::tspline_rim::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
         Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
@@ -1282,6 +1288,12 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
+    if app.session.sheet_sketching() {
+        v.extend(alignment_items(&app.session.selection));
+        if !v.is_empty() {
+            v.push(Item::sep());
+        }
+    }
     let drawing = app.session.drawing("drawing.inspect").ok();
     // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
     let list = app.menu.parts_list.filter(|_| drawing.is_some());
@@ -2514,14 +2526,10 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         }
     } else if id != 0 {
         // Offered even when the component can't go, greyed out with the reason (#18623).
-        own.push(
-            act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-        );
+        own.push(act("ui.extractComponent", "Extract to File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         // The part file of a Linked design (`.scprt`), offered only at the top of the design.
         if doc.components.iter().any(|c| c.id == id && c.parent == 0) {
-            own.push(
-                act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(app.session.extract_refusal(id)),
-            );
+            own.push(act("ui.savePartFile", "Save as Part File…", "export").with(json!({"component": id})).off_because(extract_refusal(app, id)));
         }
     }
     if id == 0 {
@@ -2769,7 +2777,9 @@ fn break_link(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, ents: &[St
 }
 
 fn alignment_items(selection: &[Sel]) -> Vec<Item> {
-    let Some(points) = crate::selection::alignment_points(selection) else { return Vec::new() };
+    // A selected constraint glyph does not change which sketch points alignment takes.
+    let geometry: Vec<_> = selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
+    let Some(points) = crate::selection::alignment_points(&geometry) else { return Vec::new() };
     vec![
         act("ui.horizontalConstraint", "Horizontal Constraint", "c_hv")
             .with(json!({"points": points, "mode": "horizontal", "if_redundant": "refuse"})),
@@ -3106,9 +3116,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let geometry: Vec<Sel> = app.session.selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
     let n = ents.len();
     let (l, p) = (lines.len(), points.len());
-    // Two points, or a point and a line, align horizontally or vertically: one row for each.
+    // Points, or a point and a line, align horizontally or vertically: one row for each.
     let mut align = Vec::new();
-    if p == 2 && n == 2 {
+    if p >= 2 && p == n {
         align.extend(alignment_items(&geometry));
     }
     if p == 1
@@ -3128,7 +3138,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     let mut c: Vec<Item> = solidcraft_engine::command_specs()
         .into_iter()
         .filter(|spec| spec.tab == "SKETCH" && spec.panel == "CONSTRAINTS" && spec.id != "sketch.constraint.fix")
-        // Two points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
+        // Points, or a point and a line, have their own Horizontal and Vertical rows (`align`).
         .filter(|spec| {
             align.is_empty()
                 || !matches!(spec.id, "sketch.constraint.horizontal_vertical" | "sketch.constraint.horizontal" | "sketch.constraint.vertical")
@@ -4093,6 +4103,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
         Target::TsplineCage => crate::tspline_edit::active(app),
+        Target::TsplineRimMark => crate::tspline_rim::menu_valid(app),
     };
     if found {
         return Ok(());
@@ -4154,6 +4165,79 @@ pub fn describe(app: &SolveApp) -> Value {
         // A rename begun in another design is given up at the next frame; never reported for this one.
         "rename": app.menu.rename.as_ref().filter(|r| r.session == app.session.uid).map(|r| r.text.clone()),
     })
+}
+
+/// Extract to File's full check for the component menu last opened: what was asked (the session,
+/// its revision and the component), the answer on its way, and the answer.
+#[derive(Default)]
+pub(crate) struct ExtractTrial {
+    asked: Option<(u64, u64, u64)>,
+    job: Option<std::sync::mpsc::Receiver<Option<String>>>,
+    why: Option<String>,
+}
+
+impl ExtractTrial {
+    #[cfg(test)]
+    pub(crate) fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+}
+
+/// Once a frame: while a component's menu is open, ask the full check beside the window, once for
+/// each revision of the design, and take its answer. A change to the design drops both.
+pub(crate) fn refresh_extract_trial(app: &mut SolveApp, ctx: &egui::Context) {
+    let now = (app.session.uid, app.session.revision);
+    if app.menu.extract_trial.asked.is_some_and(|(uid, revision, _)| (uid, revision) != now) {
+        app.menu.extract_trial = ExtractTrial::default();
+    }
+    if app.viewport.context_menu.is_some()
+        && let Target::Component { id } = app.menu.target
+        && id != 0
+        && app.menu.extract_trial.asked != Some((now.0, now.1, id))
+    {
+        // The cheap check's reason needs no trial.
+        let job = if app.session.extract_refusal(id).is_none() { try_extract_beside(&app.session, id) } else { None };
+        app.menu.extract_trial = ExtractTrial { asked: Some((now.0, now.1, id)), job, why: None };
+    }
+    let trial = &mut app.menu.extract_trial;
+    let Some(job) = &trial.job else { return };
+    match job.try_recv() {
+        Ok(why) => {
+            trial.why = why;
+            trial.job = None;
+            ctx.request_repaint();
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => ctx.request_repaint_after(std::time::Duration::from_millis(100)),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => trial.job = None,
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn try_extract_beside(session: &solidcraft_engine::Session, id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    let mut copy = session.scratch();
+    // The trial reads the design's links from its folder.
+    copy.path = session.path.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("extract-trial".into())
+        .spawn(move || {
+            let _ = tx.send(copy.extract_trial_refusal(id));
+        })
+        .ok()?;
+    Some(rx)
+}
+
+/// No threads on the web: the trial would hold the window, so the entry keeps the cheap check.
+#[cfg(target_arch = "wasm32")]
+fn try_extract_beside(_session: &solidcraft_engine::Session, _id: u64) -> Option<std::sync::mpsc::Receiver<Option<String>>> {
+    None
+}
+
+/// Why Extract to File and Save as Part File are off for component `id`, or `None`: the cheap
+/// check, then the full one once it has answered for the design as it is.
+fn extract_refusal(app: &SolveApp, id: u64) -> Option<String> {
+    let trial = &app.menu.extract_trial;
+    app.session.extract_refusal(id).or_else(|| trial.why.clone().filter(|_| trial.asked == Some((app.session.uid, app.session.revision, id))))
 }
 
 /// Every entry of a target's menu, its rows first and then what their flyouts hold, level by

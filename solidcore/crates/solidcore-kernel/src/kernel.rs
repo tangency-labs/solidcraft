@@ -37,7 +37,7 @@
 
 use core::cell::{Cell, RefCell};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
 use crate::geom::context::Context;
@@ -176,6 +176,79 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    crossings: AddedCrossings,
+}
+
+/// The crossings of a plane that a curve's solve left out and that are read from the curve's
+/// control points instead (`surface::surface::plane_crossings`, not upstream,
+/// tangency-labs/solidcraft#36862): whether an operation's intersections add them, and whether
+/// they added any. An operation whose result is refused with them is done again without. A clone
+/// notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct AddedCrossings {
+    left_out: bool,
+    added: Arc<AtomicBool>,
+    dips: Arc<Mutex<Vec<Dip>>>,
+}
+
+/// A place where a curve of one body that goes through a plane of the other, by a crossing that was
+/// added, is farthest from that plane between two crossings: the pieces of the bodies there are to
+/// lie on the side it is on ([`AddedCrossings::dips`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Dip {
+    /// The point of the curve.
+    pub at: [f64; 3],
+    /// How many times the tolerance of the solve it is away from the plane.
+    pub tolerances: f64,
+}
+
+impl AddedCrossings {
+    /// Such crossings stay left out, as the solve left them.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// As these, with a record of its own.
+    #[must_use]
+    pub fn watched(&self) -> Self {
+        Self {
+            left_out: self.left_out,
+            ..Self::default()
+        }
+    }
+
+    /// Notes that some crossing was added.
+    pub fn note(&self) {
+        self.added.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some crossing was added.
+    #[must_use]
+    pub fn any(&self) -> bool {
+        self.added.load(Ordering::Relaxed)
+    }
+
+    /// Notes where the curves a crossing was added to are farthest from the plane.
+    pub fn note_dips(&self, dips: &[Dip]) {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(dips);
+    }
+
+    /// Where the curves a crossing was added to are farthest from the plane, between each two of
+    /// their crossings.
+    #[must_use]
+    pub fn dips(&self) -> Vec<Dip> {
+        self.dips
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
 }
 
 impl ContactReadings {
@@ -191,6 +264,26 @@ impl ContactReadings {
             reading,
             ..Self::default()
         }
+    }
+
+    /// These readings, adding crossings as `crossings` says and noting them there.
+    #[must_use]
+    pub fn with_crossings(self, crossings: &AddedCrossings) -> Self {
+        Self {
+            crossings: crossings.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the crossings a curve's solve left out.
+    #[must_use]
+    pub const fn crossings(&self) -> &AddedCrossings {
+        &self.crossings
+    }
+
+    /// Whether a plane's crossings that a curve's solve left out are added ([`AddedCrossings`]).
+    pub(crate) const fn adds_crossings(&self) -> bool {
+        !self.crossings.left_out
     }
 
     /// Readings with the ends at nodes drawn by `node_ends`, with none given yet.
@@ -452,6 +545,36 @@ impl InsetCrossings {
     /// Cuts them from here on, or not. Whether one was cut since this was last called.
     pub fn set_cut(&self, cut: bool) -> bool {
         self.cut.set(cut);
+        self.met.replace(false)
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#37233): whether an inset leaves alone the short walls
+/// that close up between a corner of the void and one of the material, and whether it met any
+/// that it did not. Only a shell asks for it: one that was refused after such a wall was taken
+/// out is made again with those walls left to the merge.
+#[derive(Debug, Default)]
+pub struct ShortWalls {
+    left_alone: Cell<bool>,
+    met: Cell<bool>,
+}
+
+impl ShortWalls {
+    /// Whether such walls are left alone.
+    #[must_use]
+    pub fn left_alone(&self) -> bool {
+        self.left_alone.get()
+    }
+
+    /// Notes that one was taken out.
+    pub fn note(&self) {
+        self.met.set(true);
+    }
+
+    /// Leaves them alone from here on, or not. Whether one was taken out since this was last
+    /// called.
+    pub fn leave_alone(&self, leave: bool) -> bool {
+        self.left_alone.set(leave);
         self.met.replace(false)
     }
 }
@@ -2757,6 +2880,9 @@ pub struct Kernel {
     /// Not upstream (tangency-labs/solidcraft#37129): how a shell's insets of two plane faces
     /// that share an edge are taken where they cross again further along it.
     pub inset_crossings: InsetCrossings,
+    /// Not upstream (tangency-labs/solidcraft#37233): how a shell takes a short wall that closes
+    /// up beside a corner of the void.
+    pub short_walls: ShortWalls,
     /// Not upstream (tangency-labs/solidcore#2489): while `Some`, each fillet session that
     /// finishes filleting appends the faces it made in its target, each with what made it
     /// ([`crate::blend::definition_check`]), for the check that every blend face is a
@@ -2809,8 +2935,7 @@ pub(crate) struct StripProbe {
 
 /// One run of [`StripProbe`]: the drop at tolerance `tol`, with `extra` added to the
 /// strip's enclosure, the dropped curve's gap and N's piece's gap (in that order), and,
-/// with `event_on_n`, a synthetic interval end on N at the middle of its piece; with
-/// `split`, each curve of one interval split beside its start on an edge.
+/// with `event_on_n`, a synthetic interval end on N at the middle of its piece.
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct StripProbeRun {
@@ -2820,9 +2945,6 @@ pub(crate) struct StripProbeRun {
     pub(crate) extra: [f64; 3],
     /// A synthetic interval end on N inside its piece.
     pub(crate) event_on_n: bool,
-    /// Each curve of one interval that starts on an edge is split a millionth of the way
-    /// along it, at a point classified where the start is (a curve that comes back to it).
-    pub(crate) split: bool,
 }
 
 impl Default for Kernel {
@@ -2973,6 +3095,7 @@ impl Kernel {
             work_counters: WorkCounters::default(),
             // (building cache trees insets no face)
             inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             // (building cache trees makes no blend faces)
             blend_face_log: None,
             // (building cache trees rolls no round)
@@ -3118,6 +3241,7 @@ impl Kernel {
             blend_operation_scopes: Arc::default(),
             work_counters: WorkCounters::default(),
             inset_crossings: InsetCrossings::default(),
+            short_walls: ShortWalls::default(),
             blend_face_log: None,
             rolled_creases: Vec::new(),
             coons_tangency_log: RefCell::new(None),
