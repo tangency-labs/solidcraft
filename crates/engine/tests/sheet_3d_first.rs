@@ -392,8 +392,9 @@ fn check_4_a_rip_against_a_curved_wall_leaves_the_gap_metal_to_metal() {
 /// each other and build. At 60 mm they run through each other, and one sheet can't be in one place twice: the
 /// flange is refused, both walls are named, and the design is as it was.
 ///
-/// With one of each, the short wall stands under the long one: the boxes around them overlap (y from 29.4 to 40
-/// and z up to 10.6, inside 0 to 42.4 both ways), and the metal is 11.28 mm apart, so it builds.
+/// With one of each, the short wall stands beside the long one, which leans over it. The boxes around them overlap
+/// (the short one is at y from 29.4 to 40 and reaches 10.6 mm down, the long one at y from 0 to 42.4 and 42.4 mm
+/// down), and their metal is 11.28 mm apart, so it builds.
 #[test]
 fn check_5_walls_that_run_through_each_other_are_refused_naming_both() {
     let walls = |s: &mut Session, height: &str| {
