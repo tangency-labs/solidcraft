@@ -132,9 +132,18 @@ fn pairs_tested(o: &Outcome) -> u64 {
     o.as_ref().ok().and_then(|v| v["pairs_tested"].as_u64()).unwrap_or(0)
 }
 
-/// How many positions a sweep of an occurrence of `bodies` bodies keeps from its box pass.
-fn kept_positions(bodies: usize) -> usize {
+/// How many positions a sweep of an occurrence of `bodies` bodies keeps with their placed bodies.
+fn placed_positions(bodies: usize) -> usize {
     MAX_KEPT_PLACEMENTS / bodies
+}
+
+/// The whole reply of the command on `p`, but for the time it took, with the positions it posed.
+fn whole_reply(s: &mut Session, p: &Value) -> (Value, usize) {
+    pose_counts::take();
+    let mut reply = run(s, SWEEP, p.clone());
+    let poses = pose_counts::take();
+    assert!(reply.as_object_mut().unwrap().remove("elapsed_ms").is_some(), "{reply}");
+    (reply, poses)
 }
 
 /// Every pair measured, by name, as a sorted list: overlap, gap (its bits) or unchecked.
@@ -155,8 +164,8 @@ fn box_bits(b: &Aabb3) -> [u64; 6] {
     [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits)
 }
 
-/// What a posed copy places, to the bit: the occurrences, the joints' values, the moves not
-/// captured yet and every body's world box.
+/// What a posed copy places, to the bit: the occurrences, the joints' values and the values Capture
+/// Position goes back to, the moves not captured yet and every body's world box.
 fn copy_state(t: &Session) -> Vec<String> {
     let mut out = Vec::new();
     for o in &t.doc.occurrences {
@@ -168,6 +177,7 @@ fn copy_state(t: &Session) -> Vec<String> {
     for (o, m) in &t.pending_moves {
         out.push(format!("move {o} {:?}", m.map(|row| row.map(f64::to_bits))));
     }
+    out.push(format!("bases {:?}", t.pending_joint_bases));
     for b in &t.world_state().unwrap().bodies {
         out.push(format!("body {} {:?}", b.name, box_bits(&world_box(b))));
     }
@@ -175,7 +185,8 @@ fn copy_state(t: &Session) -> Vec<String> {
 }
 
 /// The premise of the change: a position posed again, after others, is the same copy, and
-/// measures the same once its world was placed (as the box pass leaves the copies it keeps).
+/// measures the same once its world was placed (as the box pass leaves the copies it keeps). So
+/// does a copy kept without its placed bodies.
 #[test]
 fn posing_a_position_again_gives_the_same_copy() {
     let cases = [(slider(), "Rail", [10.0, -2.5, 3.0, -10.0, 0.0]), (hinge(), "Hinge", [0.0, 45.0, 180.0, 97.5, -30.0])];
@@ -194,7 +205,14 @@ fn posing_a_position_again_gives_the_same_copy() {
         for (&x, (state, measured)) in positions.iter().zip(&firsts).rev() {
             let mut t = pose(&s, &motion, x, &cache).unwrap();
             assert_eq!(&copy_state(&t), state, "{name} at {x}");
+            let mut aside = set_aside(&t, &s);
+            assert!(Arc::ptr_eq(&aside.doc, &t.doc) && Arc::ptr_eq(&aside.model.state(), &t.model.state()), "{name} at {x}");
+            assert!(!Arc::ptr_eq(&aside.world_state().unwrap(), &t.world_state().unwrap()), "{name} at {x}: placed again");
+            assert_eq!(&copy_state(&aside), state, "{name} at {x}, set aside");
             assert_eq!(&seen_list(&measure(&mut t, &pairs).unwrap()), measured, "{name} at {x}");
+            // Measured afresh, not from the pairs the others measured.
+            aside.clearance_cache = Arc::default();
+            assert_eq!(&seen_list(&measure(&mut aside, &pairs).unwrap()), measured, "{name} at {x}, set aside");
         }
     }
 }
@@ -234,17 +252,20 @@ fn positions_past_the_kept_ones_are_posed_again() {
     let mut s = slider();
     let b = occurrence(&s, "B");
     let p = json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 0.3});
+    // One more than the positions kept with their placed bodies.
+    let kept = placed_positions(1) + 1;
+    let _guard = pose_counts::DesignLimitGuard::set(kept);
     let (o, before, after) = parity(&mut s, &p, false);
     let n = steps(&o);
-    let kept = kept_positions(1);
     assert!(n > kept, "{n} positions");
     assert_eq!(after, n + (n - kept), "{o:?}");
     assert_eq!(before, 2 * n, "{o:?}");
 }
 
-/// The bound counts the occurrence's bodies: one of two bodies keeps half as many positions.
+/// Past the positions kept with their placed bodies (half as many for an occurrence of two), the
+/// designs alone are kept: no position is posed again.
 #[test]
-fn an_occurrence_of_more_bodies_keeps_fewer_positions() {
+fn positions_past_the_placed_ones_are_not_posed_again() {
     let mut s = Session::default();
     block(&mut s, "A", "BA", 0.0);
     block(&mut s, "B", "BB", 20.0);
@@ -258,9 +279,8 @@ fn an_occurrence_of_more_bodies_keeps_fewer_positions() {
     let p = json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 0.5});
     let (o, before, after) = parity(&mut s, &p, true);
     let n = steps(&o);
-    let kept = kept_positions(2);
-    assert!(n > kept, "{n} positions");
-    assert_eq!(after, n + (n - kept), "{o:?}");
+    assert!(n > placed_positions(2), "{n} positions");
+    assert_eq!(after, n, "{o:?}");
     assert_eq!(before, 2 * n, "{o:?}");
 }
 
@@ -717,7 +737,7 @@ fn bench_sweep_clearance_poses() {
     }
     let more = [
         ("slider refined, 5 positions", json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 5, "contact_tolerance": 0.05})),
-        ("slider, 101 positions (past the kept)", json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 0.2})),
+        ("slider, 101 positions (past the placed)", json!({"occurrence": b, "joint": "Rail", "from": 10, "to": -10, "step": 0.2})),
         ("slide, 7 positions (unchanged)", json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 30, "step": 5})),
     ];
     for (name, p) in more {
@@ -855,6 +875,65 @@ fn multi_body_hinge_sweep_matches_reference_numerically() {
         let reply = o.as_ref().expect("sweep succeeds");
         assert_eq!(reply["pairs"][0]["min_clearance"].as_f64(), Some(0.0), "{reply}");
     }
+}
+
+/// Stops the sweep once its box pass is done.
+struct AfterTheBoxes;
+
+impl solidcraft_kernel::watch::Watch for AfterTheBoxes {
+    fn cancelled(&self) -> bool {
+        pose_counts::boxed()
+    }
+    fn progress(&self, _: &'static str, _: usize, _: usize) {}
+}
+
+/// #32751: an occurrence of more bodies than a sweep keeps placed is still posed once per
+/// position, and the whole reply is the one of a sweep that keeps no copy.
+#[test]
+fn a_sweep_of_many_bodies_poses_each_position_once() {
+    const BODIES: usize = MAX_KEPT_PLACEMENTS + 1;
+    let mut s = multi_body_hinge(BODIES, false);
+    let b = occurrence(&s, "B");
+    assert_eq!(placed_positions(BODIES), 0);
+    let p = json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 180, "step": 60, "clearance": 6});
+    let (o, before, after) = parity(&mut s, &p, true);
+    assert_eq!((steps(&o), before, after), (4, 8, 4), "{o:?}");
+
+    // Worked out by hand. The cubes are 5 to 15 mm from the axis at (15, 5). `BB0` is level with
+    // `BA` (x 0 to 10): 10 mm off at 0; at 60 its nearest corner is at x = 15 + 5 cos 60 - 5 sin 60
+    // = 13.17, y = 5 + 5 sin 60 + 5 cos 60 = 11.83, so 3.66 mm from the edge of `BA` at (10, 10); in
+    // it at 120 and 180. `BB1` is 5 mm above: hypot(3.66, 5) = 6.2 mm off at 60, 5 mm at 120 and
+    // 180. `BB2` is 20 mm above, and `BC` 60 mm or more away: every other pair is culled.
+    let (reply, poses) = whole_reply(&mut s, &p);
+    assert_eq!(poses, 4, "{reply}");
+    assert_eq!((&reply["pairs_tested"], &reply["pairs_culled"]), (&json!(2), &json!(2 * BODIES - 2)), "{reply}");
+    let [low, above] = reply["pairs"].as_array().unwrap().as_slice() else { panic!("{reply}") };
+    assert_eq!((&low["a"], &low["b"], &low["min_clearance"], &low["at"]), (&json!("BB0"), &json!("BA"), &json!(0.0), &json!(120.0)), "{reply}");
+    assert_eq!((&low["overlap_intervals"], &low["first_contact"]), (&json!([[60.0, 180.0]]), &json!(60.0)), "{reply}");
+    assert_eq!((&above["a"], &above["b"]), (&json!("BB1"), &json!("BA")), "{reply}");
+    assert!((above["min_clearance"].as_f64().unwrap() - 5.0).abs() < 1e-6, "{reply}");
+    assert_eq!((&above["overlap_intervals"], &above["first_contact"]), (&json!([[120.0, 180.0]]), &json!(120.0)), "{reply}");
+
+    // Refined to 20 degrees, each pair's 60 degrees before its first contact are halved twice, at
+    // positions of its own: four more poses.
+    let mut refined = p.clone();
+    refined["contact_tolerance"] = json!(20);
+    for (p, kept_poses) in [(&p, 4), (&refined, 8)] {
+        let (kept, poses) = whole_reply(&mut s, p);
+        assert_eq!(poses, kept_poses, "{kept}");
+        let _guard = pose_counts::DesignLimitGuard::set(0);
+        let (posed_again, poses) = whole_reply(&mut s, p);
+        assert!(poses >= kept_poses + 4, "every position posed again: {poses}");
+        assert_eq!(kept.to_string(), posed_again.to_string(), "{p}");
+    }
+
+    // Stopped with every position kept and none measured: refused, and the next sweep is the same.
+    pose_counts::take_kept_rows();
+    pose_counts::take();
+    let stopped = solidcraft_kernel::watch::watching(Arc::new(AfterTheBoxes), || super::sweep_clearance(&mut s, &p));
+    assert!(stopped.unwrap_err().to_string().contains("cancelled"));
+    assert_eq!(pose_counts::take(), 4);
+    assert_eq!(whole_reply(&mut s, &p).0.to_string(), reply.to_string());
 }
 
 /// #32748: an elongated bar that only touches a fixed obstacle at non-axis-aligned angles is never

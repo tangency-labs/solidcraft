@@ -12,6 +12,7 @@
 //! is set glyph by glyph, as it always was. Text on paper is laid out by the same rule (`paper_text`).
 
 use cad_geom::det::DetMath;
+use cad_geom::rigid::Rigid2;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -1219,8 +1220,22 @@ struct Path {
     closed: bool,
 }
 
+/// The open path's end-to-end direction determines which way the text runs.
+/// Use the same tolerance for laying it out and for turning its group.
+struct OpenPath {
+    first: Vec2,
+    last: Vec2,
+    length: f64,
+}
+
+impl OpenPath {
+    fn reads_forward(&self) -> bool {
+        self.last.x >= self.first.x - 1e-9 * self.length
+    }
+}
+
 impl Path {
-    fn new(points: &[Vec2], reverse: bool) -> Result<Path> {
+    fn prepare(points: &[Vec2]) -> Result<(Vec<Vec2>, Option<OpenPath>)> {
         let mut pts: Vec<Vec2> = Vec::with_capacity(points.len());
         for p in points {
             if !p.is_finite() {
@@ -1238,11 +1253,17 @@ impl Path {
             return Err(SketchError::Invalid("the text's path has no length".into()));
         }
         let closed = first.dist(last) <= 1e-9 * length.max(1.0);
-        let readable = if closed {
+        Ok((pts, (!closed).then_some(OpenPath { first, last, length })))
+    }
+
+    fn new(points: &[Vec2], reverse: bool) -> Result<Path> {
+        let (mut pts, open) = Self::prepare(points)?;
+        let closed = open.is_none();
+        let readable = if let Some(path) = open {
+            path.reads_forward()
+        } else {
             // Clockwise: the text stands on the outside.
             Ring::from(pts.clone()).signed_area() <= 0.0
-        } else {
-            last.x >= first.x - 1e-9 * length
         };
         if readable == reverse {
             pts.reverse();
@@ -1340,6 +1361,20 @@ impl Sketch {
         };
         let path = self.text_path(style)?;
         saved_text_geometry_with_missing(font.as_deref(), text, *at, *height, *angle, style, path.as_deref())
+    }
+
+    /// Would the usual left-to-right layout swap ends after a group turns?
+    /// If so the text's reverse flag must change to keep it on the same end.
+    pub fn text_path_swaps_ends(&self, path: &str, turn: f64) -> bool {
+        if turn == 0.0 {
+            return false;
+        }
+        let Some(ci) = self.curve_index(path) else { return false };
+        let Ok((_, Some(now))) = Path::prepare(&self.polyline(ci)) else { return false };
+        // The curve is already in its new pose. Undo just the turn of its chord.
+        let previous = Rigid2::turn(-turn).vector(now.last - now.first);
+        let before = OpenPath { first: Vec2::ZERO, last: previous, length: now.length };
+        now.reads_forward() != before.reads_forward()
     }
 
     /// The points of the curve a text runs along, if it runs along one.
@@ -1705,6 +1740,36 @@ mod tests {
         }
         assert_eq!(ob.loops[0].len(), 5);
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    /// A block 12 high whose left side starts with a handle turned back on it: just past the turn its
+    /// radius is 0.00048, under its limit of 0.0012 (the box diagonal, 12.2, over 10000), and the
+    /// kernel refuses it as drawn. The contour ends 4e-7 from where it began, as a font's rounded
+    /// steps leave it, so a line that long closes it there. The curve before that line meets the
+    /// side all the same, so it is none that the corner has to stay clear of.
+    #[test]
+    fn a_tight_curve_where_the_contour_closes_a_rounding_error_off_gets_its_corner() {
+        let v = Vec2::new;
+        for gap in [0.0, 4e-7] {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: vec![vec![]],
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise: 12.0 / 500.0,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            ob.cubic(v(-0.05, 0.06), v(-0.2, -8.0), v(-2.0, -12.0));
+            ob.line(v(3.0, -12.0));
+            ob.line(v(3.0, -1.0));
+            ob.cubic(v(2.0, 0.3), v(1.0, 0.2), v(0.0, gap));
+            ob.line(Vec2::ZERO);
+            ob.finish();
+            assert_eq!(ob.loops[0].len(), if gap > 0.0 { 5 } else { 4 });
+            assert!(matches!(ob.loops[0][0], Seg2::Cubic { .. }), "the side bends too far to be a line");
+            let how = text_corners::corner_for(&ob.loops, ob.noise, 12.0).unwrap();
+            assert!(how.is_some(), "no corner with a gap of {gap}");
+        }
     }
 
     #[test]
