@@ -398,3 +398,57 @@ fn a_chamfer_the_trim_keeps_nothing_of_names_where_it_stays_on_its_faces() {
     let class = solidcore::error::blend::no_room_class(NoRoomReason::OverflowKeepsNothing);
     assert_eq!(class as u16, 129);
 }
+
+// ---- a Mitre Turn whose rail runs past its side edge's end ----------------------------
+
+/// SolidCraft #37670: a 37.5 x 12.5 x 22.5 box, its top front edge (y = 0, z = 22.5)
+/// chamfered `d` (the chamfer's plane `z - y = 22.5 - d`), then the chamfer's lower edge and
+/// the upright front-left edge (x = 0, y = 0) under that edge's end rounded together, R`r`.
+/// The two rounds meet at a Mitre Turn at (0, 0, 22.5 - d), whose side edge is the chamfer's
+/// edge on the left face x = 0, from that vertex to (0, d, 22.5). The upright round's rail on
+/// the left face lies at y = r: past R = d it runs past that edge's end onto the top, and the
+/// mitre has no side face to end on there (a bare status 1001 before, the corner's
+/// "CalcFilletIntSideFace"). The fillet alone is refused for it as no room
+/// (`EndOverflowsSideEdge`), naming R = d, the radius whose rail reaches the edge's end
+/// (the ball touching the left face at (0, d, 22.5) and the front face y = 0), and the part
+/// is left as it was; the named size builds one sound solid. (Through solidcore-ops the two
+/// rounds are then built in turns: `blend_crossing.rs`.)
+#[test]
+fn a_mitre_turn_whose_rail_runs_past_its_side_edge_names_the_radius_reaching_its_end() {
+    let mut k = kernel();
+    for (d, r) in [(2.0, 2.01), (2.0, 2.5), (2.0, 3.0), (1.0, 1.5), (3.0, 3.1)] {
+        let mut b = create_box(&mut k, Point3::ZERO, 37.5, 12.5, 22.5).unwrap();
+        blend(&mut k, &mut b, &[Point3::new(18.75, 0.0, 22.5)], d, 0).unwrap();
+        let chamfered = 37.5 * 12.5 * 22.5 - d * d / 2.0 * 37.5;
+        let before = volume_of(&k, &mut b);
+        assert!(
+            (before - chamfered).abs() <= 1e-9 * chamfered,
+            "d {d}: chamfered {before}, want {chamfered}"
+        );
+        let edges = [
+            Point3::new(18.75, 0.0, 22.5 - d),
+            Point3::new(0.0, 0.0, 10.0),
+        ];
+        let (reason, fit, kind) = refusal(blend(&mut k, &mut b, &edges, r, 1));
+        assert_eq!(
+            reason,
+            Some(NoRoomReason::EndOverflowsSideEdge),
+            "d {d}, R{r}"
+        );
+        assert_eq!(kind, FitKind::Radius, "d {d}, R{r}");
+        assert!((fit - d).abs() <= 1e-6 * d, "d {d}, R{r}: fit {fit}");
+        let after = volume_of(&k, &mut b);
+        assert!(
+            (after - before).abs() <= 1e-9 * before,
+            "d {d}, R{r}: the part changed"
+        );
+        blend(&mut k, &mut b, &edges, fit, 1).unwrap_or_else(|e| panic!("d {d}, R{fit}: {e:?}"));
+        assert_eq!(lumps(&b), 1, "d {d}, R{fit}: one lump");
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(
+            check.lines().is_empty(),
+            "d {d}, R{fit}: {:?}",
+            check.lines()
+        );
+    }
+}

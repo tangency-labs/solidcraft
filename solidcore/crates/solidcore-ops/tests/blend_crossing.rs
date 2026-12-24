@@ -12,6 +12,9 @@
 //! (SolidCraft #19967).
 //! And rounds on both edges of a boss's side wall as high as the radius, each band the whole
 //! wall, refused and not built open (SolidCraft #20532).
+//! And the lower edge of a box's chamfer rounded with the upright edge under its end, wider
+//! than the chamfer, the upright round's rail running past the chamfer onto the top: the two
+//! rounds built in turns, mitred where they cross (SolidCraft #37670).
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, clippy::panic)] // test helpers
 use solidcore::math::det;
 
@@ -1902,6 +1905,115 @@ fn rounds_meet_at_a_slight_turn_where_the_top_bends_into_a_round() {
             assert!(
                 (corner - want).abs() < 0.06 * want,
                 "{what}: {corner}, not about {want}"
+            );
+        }
+    }
+}
+
+/// SolidCraft #37670: the 37.5 x 12.5 x 22.5 box with its top front edge (y = 0, z = 22.5)
+/// chamfered `d`, its chamfer's lower edge (y = 0, z = 22.5 - d) and the upright front-left
+/// edge (x = 0, y = 0) under that edge's end rounded together, R`r`.
+fn chamfered_box(d: f64) -> (Body, [usize; 2]) {
+    let b = make_box([0.0; 3], [37.5, 12.5, 22.5]).unwrap();
+    let top = edge_at(&b, [18.75, 0.0, 22.5]);
+    blend(&b, Blend::Chamfer, &[top], &[d], &[], Corners::Filled).unwrap();
+    let edges = [
+        edge_at(&b, [18.75, 0.0, 22.5 - d]),
+        edge_at(&b, [0.0, 0.0, 10.0]),
+    ];
+    (b, edges)
+}
+
+/// The volume of [`chamfered_box`] rounded R`r` on both edges: the chamfered box less what
+/// each round takes off its wedge, along its whole edge, less what the two take off together
+/// where they cross (the mitre is the union of the two rounds' prisms, `docs/generic-blend.md`
+/// §3.2).
+///
+/// - The upright round's section, `r^2 (1 - pi / 4)`, up to the chamfer (`z = 22.5 - d`);
+///   above it the chamfer's plane `z - y = 22.5 - d` cuts the section at `y = t`, `t = z -
+///   (22.5 - d)`, leaving `A(t) = r (r - t) - F(r - t)` up to `t = min(d, r)`, `F(a) = (a
+///   sqrt(r^2 - a^2) + r^2 asin(a / r)) / 2`. Where `r > d` the section keeps `A(d) > 0` up to
+///   the top: the round runs on past the chamfer onto the top face.
+/// - The chamfer edge's round, between faces 135 degrees apart: `r^2 (tan(pi / 8) - pi / 8)`
+///   along the box's 37.5.
+/// - Both: over the chamfer round's section (`y` from 0 to `r (1 - 1 / sqrt 2)`, between its
+///   arc and the chamfer), the upright round's depth `r - sqrt(r^2 - (r - y)^2)` along x.
+///   With `u = r - y` and `s = sqrt(r^2 - u^2)` that is `int (r - s) (r sqrt 2 - u - s) du`
+///   from `r / sqrt 2` to `r`, in closed form below.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn chamfered_box_rounded(d: f64, r: f64) -> f64 {
+    let (l, w, h) = (37.5, 12.5, 22.5);
+    let s2 = 2.0_f64.sqrt();
+    let s = |u: f64| (r * r - u * u).max(0.0).sqrt();
+    let pi = std::f64::consts::PI;
+    let f = |a: f64| (a * s(a) + r * r * det::asin((a / r).min(1.0))) / 2.0;
+    // an antiderivative of f
+    let int_f = |a: f64| {
+        (-det::powi(s(a), 3) / 3.0 + r * r * (a * det::asin((a / r).min(1.0)) + s(a))) / 2.0
+    };
+    let m = d.min(r);
+    let upright = (h - d) * r * r * (1.0 - pi / 4.0)
+        + ((r * r * r / 2.0 - int_f(r)) - (r * (r - m) * (r - m) / 2.0 - int_f(r - m)));
+    let lower = r * r * (s2 - 1.0 - pi / 8.0) * l;
+    // an antiderivative of (r - s)(r sqrt 2 - u - s) = r^2 sqrt 2 - r u - (1 + sqrt 2) r s
+    // + u s + s^2
+    let p = |u: f64| {
+        r * r * s2 * u - r * u * u / 2.0 - (1.0 + s2) * r * f(u) - det::powi(s(u), 3) / 3.0
+            + r * r * u
+            - det::powi(u, 3) / 3.0
+    };
+    let both = p(r) - p(r / s2);
+    l * w * h - d * d / 2.0 * l - (upright + lower - both)
+}
+
+/// SolidCraft #37670: [`chamfered_box`]'s two edges rounded together. Up to R = d the upright
+/// round's rail on the left face (y = r) ends on the edge between that face and the chamfer,
+/// which reaches y = d, and the Mitre Turn at their shared vertex builds them in one session.
+/// Past it the rail runs past that edge's end onto the top face, where the round's end is cut
+/// by the chamfer and the top both: no side face holds the mitre's end there (a bare status
+/// 1001, "CalcFilletIntSideFace", before). The corner is refused for it, naming R = d, and
+/// noted as a pair of bands crossing past an end of the side edge, so the two rounds are built
+/// in turns. Each order builds the same solid, the closed form of
+/// [`chamfered_box_rounded`], and so does the session up to R = d: the volume runs on
+/// continuously across R = d.
+#[test]
+fn a_chamfer_s_lower_edge_rounded_with_the_upright_edge_under_it_past_the_chamfer_builds() {
+    all_fixes();
+    for (d, r) in [
+        (2.0, 1.0),
+        (2.0, 2.0),
+        (2.0, 2.01),
+        (2.0, 2.5),
+        (2.0, 3.0),
+        (1.0, 0.9),
+        (1.0, 1.5),
+        (3.0, 2.5),
+        (3.0, 3.1),
+    ] {
+        let want = chamfered_box_rounded(d, r);
+        let (b, edges) = chamfered_box(d);
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("d {d}, R{r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "d {d}, R{r}");
+        let got = volume(&b);
+        assert!(
+            (got - want).abs() < 1e-6,
+            "d {d}, R{r}: volume {got}, want {want}"
+        );
+        // one round after the other, either way, builds the same solid
+        let at = [[18.75, 0.0, 22.5 - d], [0.0, 0.0, 10.0]];
+        for order in [[0, 1], [1, 0]] {
+            let (b, _) = chamfered_box(d);
+            for i in order {
+                // the edge picked again: the first round renumbers the part's edges
+                let edge = edge_at(&b, at[i]);
+                blend(&b, Blend::Round, &[edge], &[r], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("d {d}, R{r}, order {order:?}: {e:?}"));
+            }
+            let got = volume(&b);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "d {d}, R{r}, order {order:?}: volume {got}, want {want}"
             );
         }
     }

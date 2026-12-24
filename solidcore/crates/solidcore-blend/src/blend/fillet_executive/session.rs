@@ -4852,11 +4852,63 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
             setback_refusal,
             extended_surfaces,
             set_back_fills,
+            bands_crossing_past_ends,
             ..
         } = self;
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // Not the fork's (SolidCraft #37670): a Mitre Turn whose rail on the side edge's face
+        // runs past that edge's far end has no side face to end on there
+        // ([`crate::blend::blend_corner::end::turn_refusal_past_side_edge`]): refused, naming
+        // the largest radius whose rail reaches the end, and its two blends noted as a pair
+        // whose bands cross past an end of the side edge ([`FilletSession::bands_crossing_past_ends`]),
+        // which the caller can build one after the other: the later one's round then ends on
+        // the earlier one's face and the faces beyond, as the global merge cuts it
+        let refusal = {
+            let lookup = SweptSessionSolvers {
+                solvers: solvers.as_slice(),
+                executive: Some(&*executive),
+            };
+            crate::blend::blend_corner::end::turn_refusal_past_side_edge(
+                k, target, pseudo, corner, &lookup,
+            )?
+        };
+        if let Some(refusal) = refusal {
+            if let Some([first, second]) = corner.solver_eus.as_deref().and_then(|eus| match eus {
+                [a, b] => Some([*a, *b]),
+                _ => None,
+            }) {
+                let pair = [
+                    crate::topology::edgeuse::p1::edge(target, first)?
+                        .ok_or_else(|| invalid("turn's edge use has no edge"))?,
+                    crate::topology::edgeuse::p1::edge(target, second)?
+                        .ok_or_else(|| invalid("turn's edge use has no edge"))?,
+                ];
+                if !bands_crossing_past_ends
+                    .chunks(2)
+                    .any(|c| c == pair || c.iter().rev().eq(pair.iter()))
+                {
+                    bands_crossing_past_ends.extend(pair);
+                }
+            }
+            executive.error.note_error(
+                crate::blend::fillet_geom::p1::FilletErrorType::NoRoom,
+                Some(&refusal.comment),
+            );
+            executive.error.no_room = refusal.reason;
+            executive.note_fit_radius(
+                refusal.fit,
+                refusal
+                    .edge
+                    .map(|e| FilletObject::Topology(FilletBody::Target, EntityRef::Edge(e))),
+                crate::blend::fillet_executive::p3::FitKind::Radius,
+            );
+            return Err(SolidError::blend(
+                "SmBlendCorner::CalcCornerEdgeGeom",
+                crate::error::blend::BlendFailure::CornerRefused,
+            ));
+        }
         // Not the fork's: the Mitre turn that ends on its end face places Q, where its
         // crease meets that face, once both rounds are traced; its mitre and end ribs are
         // then built between placed ends by their own kinds. A corner whose crease does not

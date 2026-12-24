@@ -3015,6 +3015,121 @@ fn refuse_end_past_side_edge(
         .ok_or_else(|| unbuildable(OP, CornerStep::EndRailNotPastSideEdge))
 }
 
+/// Not the fork's (SolidCraft #37670): a Mitre Turn of two blends at a vertex of three edges
+/// whose rail on the face it shares with the side edge (the third edge, unblended) runs past
+/// that edge's far end P. The rail's end there is not on the side edge, and the mitre has no
+/// single side face to end on: past P the round's end is cut partly by the side edge's other
+/// face and partly by the faces beyond P (a box's upright edge rounded with the lower edge of
+/// a chamfer narrower than the radius, the rail on the side face running on past the chamfer
+/// onto the top). The corner is refused, as an End whose rail runs past its side edge is
+/// ([`end_refusal_past_side_edge`]), naming the largest radius whose rail still reaches P,
+/// the least over the two blends; the refusal's reason is
+/// [`crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge`]. `None` where the
+/// corner is no such Turn, where every rail end the corner placed on the side edge lies on
+/// it within the corner's tolerance (a rail end found past P on an edge beyond, across a
+/// seam or a tangent run-on, is on that edge and is kept), or where no blend's rail runs
+/// past P.
+///
+/// # Errors
+/// Those of the topology lookups, the drops on the side edge and
+/// `radius_reaching_side_edge_end`.
+pub fn turn_refusal_past_side_edge(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+) -> Result<Option<EndRefusal>> {
+    let Some(blend) = corner.blend else {
+        return Ok(None);
+    };
+    if !blend.is_mitre_turn(corner.all_eus.as_deref()) {
+        return Ok(None);
+    }
+    let (Some(solver_eus), Some(all_eus)) =
+        (corner.solver_eus.as_deref(), corner.all_eus.as_deref())
+    else {
+        return Ok(None);
+    };
+    let [first_eu, second_eu] = solver_eus else {
+        return Ok(None);
+    };
+    let blended = [edge_of(target, *first_eu)?, edge_of(target, *second_eu)?];
+    let mut side = None;
+    for &eu in all_eus {
+        if !blended.contains(&edge_of(target, eu)?) {
+            if side.is_some() {
+                return Ok(None);
+            }
+            side = Some(eu);
+        }
+    }
+    let Some(side_eu) = side else {
+        return Ok(None);
+    };
+    let side_edge = edge_of(target, side_eu)?;
+    if edge::is_closed(target, side_edge)? {
+        return Ok(None);
+    }
+    // a rail end the corner placed on the side edge's line past P
+    let curve = curve_of(target, side_edge)?;
+    let interval = edge::interval(target, side_edge)?;
+    let mut off = false;
+    for &fv in &corner.vertices {
+        let record = pseudo.fillet_vertex(fv)?;
+        if record.point_class() != PointClassType::Edgeuse || !record.is_processed() {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(on)) = record.point_class_object() else {
+            continue;
+        };
+        if edge_of(target, on)? != side_edge {
+            continue;
+        }
+        let point = pseudo.vertex_point(fv)?;
+        let on_side = curve.drop_point(
+            k,
+            &interval,
+            point,
+            None,
+            BIG_DOUBLE,
+            None,
+            SolverOperation::Minimize,
+        )?;
+        if !on_side.success || on_side.distance > corner.approx_tol_3d {
+            off = true;
+        }
+    }
+    if !off {
+        return Ok(None);
+    }
+    let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
+    let mut least: Option<(f64, EdgeId)> = None;
+    for (&fil_eu, &edge) in solver_eus.iter().zip(&blended) {
+        let fil_faces = [face_of(target, fil_eu)?, radial_face(target, fil_eu)?];
+        // the rail's face F is the blend's face that the side edge bounds; G its other face
+        let other_face = match (
+            side_faces.contains(&fil_faces[0]),
+            side_faces.contains(&fil_faces[1]),
+        ) {
+            (true, false) => fil_faces[1],
+            (false, true) => fil_faces[0],
+            _ => continue,
+        };
+        let (past, fit) =
+            radius_reaching_side_edge_end(k, target, corner, solvers, fil_eu, side_eu, other_face)?;
+        if past && least.is_none_or(|(l, _)| fit < l) {
+            least = Some((fit, edge));
+        }
+    }
+    Ok(least.map(|(fit, edge)| EndRefusal {
+        comment: describe_end_past_side_edge(fit),
+        fit,
+        edge: Some(edge),
+        reason: Some(crate::blend::fillet_executive::NoRoomReason::EndOverflowsSideEdge),
+    }))
+}
+
 /// The fork's `SmBlendCorner::FitOfEndPastSideEdges` (41a39ec): before the corner is
 /// built, at an End on its end face of a constant round (`const_radius`: the solver's
 /// type is `SM_FS_CONST_RADIUS` or `SM_FS_CONST_RADIUS_ASSISTED`), the least radius at
