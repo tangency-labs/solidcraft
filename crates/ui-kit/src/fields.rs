@@ -2265,7 +2265,7 @@ pub fn wide_cell_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &st
                             .corner_radius(t.control_radius),
                     )
                     .background_color(if invalid { t.form_error_fill } else { t.input_fill() })
-                    .text_color(if invalid { t.error_ink() } else { t.form_ink });
+                    .text_color(if invalid { t.error_ink_over(t.control_fill) } else { t.form_ink });
                 let mut response = ui.add(editor);
                 // The area's first frame is a sizing pass that disables its widgets, and egui
                 // takes the focus from a disabled one: hand it straight back.

@@ -1527,7 +1527,17 @@ impl Tokens {
     /// The ink for error text and symbols on `form_error_fill`: `form_error` where it reads there
     /// at 4.5:1, else that red moved toward the form's ink until it does (#30991).
     pub fn error_ink(&self) -> Color32 {
-        readable_ink(self.form_error, self.form_ink, &[composite(self.form_error_fill, self.dialog_body.to_opaque())])
+        self.error_ink_over(self.dialog_body)
+    }
+
+    /// Ink for the tinted error box over the surface that backs it.
+    pub fn error_ink_over(&self, background: Color32) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[composite(self.form_error_fill, background.to_opaque())])
+    }
+
+    /// Error reports sit directly on the dialog body, without the tinted box.
+    pub fn error_report_ink(&self) -> Color32 {
+        readable_ink(self.form_error, self.form_ink, &[self.dialog_body])
     }
 
     /// Default for theme files that omit card_fill; built-in palettes retain their glass overlays.
@@ -2100,6 +2110,22 @@ mod tests {
             }
         }
         assert_eq!(PaperLine::ALL.map(PaperLine::index), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn translucent_error_fill_keeps_readable_red_on_a_dark_editor_popup() {
+        let mut t = Tokens::light();
+        t.dialog_body = Color32::WHITE;
+        t.control_fill = Color32::BLACK;
+        t.form_ink = Color32::BLACK;
+        t.form_error = Color32::from_rgb(255, 128, 128);
+        t.form_error_fill = Color32::from_black_alpha(64);
+
+        let popup = composite(t.form_error_fill, t.control_fill);
+        assert!(contrast_ratio(t.error_ink(), composite(t.form_error_fill, t.dialog_body)) >= 4.5);
+        let ink = t.error_ink_over(t.control_fill);
+        assert_eq!(ink, t.form_error);
+        assert!(contrast_ratio(ink, popup) >= 4.5);
     }
 
     #[test]

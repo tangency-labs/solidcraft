@@ -702,7 +702,12 @@ fn error_text_reads_on_its_box_in_every_theme() {
     let files = builtin().iter().map(|t| (t.id.clone(), resolve(t)));
     let mut lifted = Vec::new();
     for (name, t) in own.chain(files) {
-        let ground = solidcraft_theme::composite(t.form_error_fill, t.dialog_body);
+        let body = t.dialog_body.to_opaque();
+        assert!(solidcraft_theme::contrast_ratio(t.error_report_ink(), body) >= 4.5, "{name}: error report on dialog body");
+        if solidcraft_theme::contrast_ratio(t.form_error, body) >= 4.5 {
+            assert_eq!(t.error_report_ink(), t.form_error, "{name}: a readable report keeps its red");
+        }
+        let ground = solidcraft_theme::composite(t.form_error_fill, body);
         let ratio = |ink| solidcraft_theme::contrast_ratio(ink, ground);
         assert!(ratio(t.error_ink()) >= 4.5, "{name}: {:?} on {ground:?} is {:.2}", t.error_ink(), ratio(t.error_ink()));
         if ratio(t.form_error) >= 4.5 {
