@@ -1752,6 +1752,51 @@ mod tests {
         }
     }
 
+    /// #39522: a net with weights has them off by the extraction's rounding, `gamma_{24 (p + q) + 48}`
+    /// of the largest, and about a point `p` out that comes into the coordinates `p` times over. With
+    /// weights from 0.001 to 100 on a net of degree 3 by 1 it passes the least of them between 2^29
+    /// and 2^30 out (`144 u 100 2^29 = 0.00086`): bounded at the first, refused at the second. The
+    /// same net without weights has none to be off, and is bounded at both.
+    #[test]
+    fn weights_are_refused_where_the_point_is_too_far_out_to_prove_them() {
+        let k = Kernel::default();
+        let points: Vec<Point3> = (0..5)
+            .flat_map(|i| [0.0, 2.0].map(|y| Point3::new(f64::from(i), y, 0.0)))
+            .collect();
+        let weights = [1.0, 1.0, 1e-3, 1.0, 1.0, 1.0, 1.0, 100.0, 1.0, 1.0];
+        let net = |weights: Option<&[f64]>| {
+            Surface::from(
+                BSplineSurface::create_canonical(&CanonicalSurfaceData {
+                    u_degree: 3,
+                    v_degree: 1,
+                    control_points: &points,
+                    form: BSplineSurfaceForm::Unspecified,
+                    u_multiplicities: &[4, 1, 4],
+                    v_multiplicities: &[2, 2],
+                    u_knots: &[0.0, 0.5, 1.0],
+                    v_knots: &[0.0, 1.0],
+                    knot_type: KnotType::Unspecified,
+                    weights,
+                    uv_domain: None,
+                })
+                .unwrap(),
+            )
+        };
+        let (weighted, plain) = (net(Some(&weights)), net(None));
+        let [.., stored] = stored_net(&k, &weighted);
+        assert_eq!(stored, weights);
+        let about = |s: &Surface, out: i32| {
+            let p = Point3::new(det::powi(2.0_f64, out), 1.0, 0.0);
+            surface_distance_lower_bound(&k, s, None, p, 0.0)
+        };
+        assert!(about(&weighted, 29).is_ok() && about(&plain, 30).is_ok());
+        let refused = about(&weighted, 30);
+        assert!(
+            matches!(refused, Err(SolidError::Unsupported { .. })),
+            "{refused:?}"
+        );
+    }
+
     /// A sheet of degree `p` in u with one simple interior knot `t`, a ridge at the knot,
     /// the point above the ridge: the extraction's `p - 1` insertions round each new
     /// coefficient on the size of the net, which only the extraction term
@@ -1759,9 +1804,10 @@ mod tests {
     /// ([`exact_at_knot`]), is a point of the sheet, so `bound^2 <= |p - C(t)|^2`, or the
     /// bound is refused. The first case was found by hill climbing the extraction's
     /// rounding against the bound with that term removed (a ridge 2^23.7 out, degree 5):
-    /// with the term its weights are not proved positive and the bound is refused, without
-    /// it the bound claims more than the distance. 32 ridges of degree 2 to 6 up to 2^20
-    /// out follow, all bounded.
+    /// with the term the bound holds, without it the bound claims more than the distance.
+    /// 32 ridges of degree 2 to 6 up to 2^20 out follow, all bounded. Their nets have no
+    /// weights; `weights_are_refused_where_the_point_is_too_far_out_to_prove_them` has one
+    /// that does.
     #[test]
     fn an_extracted_ridge_is_bounded_below_its_knot_point() {
         let k = Kernel::default();
@@ -1818,15 +1864,17 @@ mod tests {
                         le(&Exact::of(bound).square(), &exact2);
                         bounded += 1;
                     }
-                    // the charges, carried through the translation, leave the weights
-                    // unproved far out: refused, never over-claimed
+                    // no over-claim, but not counted
                     Err(SolidError::Unsupported { .. }) => {}
                     Err(e) => panic!("{e:?}"),
                 }
             }
             bounded
         };
-        // refused with the term: its weights are not proved positive
+        // both bounds are below the exact distance (`le` above). The bound was refused while
+        // the term counted for the weights as well: 1.5e-7 of a coordinate, 1.4e7 out, is 2
+        // on a weight of one. A net without weights has them one exactly, so the point times
+        // one is not off (#39522).
         let found = check(
             5,
             f64::from_bits(0x3fd4_b75d_5285_638b),
@@ -1842,7 +1890,7 @@ mod tests {
             ]
             .map(f64::from_bits),
         );
-        assert_eq!(found, 0);
+        assert_eq!(found, 2);
         let mut rng = Samples::new();
         let mut bounded = 0;
         for i in 0..32_i32 {
@@ -1934,8 +1982,7 @@ mod tests {
     /// its pieces are far finer than that rounding, and must stay at or below the exact
     /// distance (`p - c` is exact, so `|p - c| - r` is within 1e-15 of it). (The translation's
     /// and the subdivisions' own charges, of the same order, keep it below without the term
-    /// too: the term is the proof's, see `notes-kprim/HANDOFF.md`. At 2^30 the term leaves the
-    /// weights unproved: refused, never over-claimed.)
+    /// too: the term is the proof's, see `notes-kprim/HANDOFF.md`.)
     #[test]
     fn a_far_sphere_is_bounded_below_its_exact_distance() {
         let mut k = Kernel::default();
