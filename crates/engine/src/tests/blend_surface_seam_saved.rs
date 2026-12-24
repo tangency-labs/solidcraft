@@ -58,6 +58,34 @@ fn a_blend_folded_at_an_imported_rims_seam_saved_by_0_69_0_says_it_came_out_diff
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
+/// #38505, review: rims of several edges keep the start they had. A 16 x 12.8 block 10 high (Low) and
+/// an 8 x 6.4 one 30 above it (High), both centered on the z axis, joined by a stitched G3 blend
+/// between Low's top outline and High's bottom one: one solid, as before the round rims' fix. A start
+/// moved to a corner by a rounding error had the blend refused.
+///
+/// No section of a blend of like outlines leaves the range between them, so its volume lies between
+/// `30 · 8 · 6.4` = 1536 and `30 · 16 · 12.8` = 6144, over the blocks' own 2048 and 512.
+#[test]
+fn a_blend_between_two_blocks_outlines_keeps_building() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-8, -6.4, 0], "length": 16, "width": 12.8, "height": 10, "body_name": "Low"}));
+    run(&mut s, "solid.box", json!({"corner": [-4, -3.2, 40], "length": 8, "width": 6.4, "height": 10, "operation": "new", "body_name": "High"}));
+    let rim = |x: f64, y: f64, z: f64| json!([[x, 0, z], [0, y, z], [-x, 0, z], [0, -y, z]]);
+    run(
+        &mut s,
+        "surface.blend",
+        json!({
+            "from": {"body": "Low", "edges": rim(8.0, 6.4, 10.0)},
+            "to": {"body": "High", "edges": rim(4.0, 3.2, 40.0)},
+            "continuity": ["g3", "g3"],
+            "stitch": true
+        }),
+    );
+    assert_eq!(s.model.state().bodies.len(), 1, "one solid");
+    let got = volume(&mut s) - 2048.0 - 512.0;
+    assert!((1536.0..6144.0).contains(&got), "the blend holds {got}");
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top

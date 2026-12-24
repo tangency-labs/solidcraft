@@ -1,1 +1,1 @@
-make: a blend surface between two closed rims whose seams line up starts on the second rim's own vertex, not a rounding error beside it (#38505)
+make: a blend surface between two rims whose seams line up, the second one closed edge, starts on that rim's own vertex, not a rounding error beside it (#38505)

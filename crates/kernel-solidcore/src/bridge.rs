@@ -265,24 +265,14 @@ impl ChainLine {
         (0..count).map(|i| self.at(start + sign * total * i as f64 / (count.max(2) - 1) as f64)).collect()
     }
 
-    /// The arclength of the closed chain's own vertex nearest arclength `s` round the chain, when
-    /// one lies within `reach` of it.
-    fn vertex_near(&self, s: f64, reach: f64) -> Option<f64> {
+    /// The arclength of the one vertex of a closed chain of a single edge (a circle's rim), when
+    /// arclength `s` lies within `reach` of it round the chain. `None` for a chain of several edges.
+    fn only_vertex_near(&self, s: f64, reach: f64) -> Option<f64> {
+        // the edge's first sample is the vertex it starts at
+        let first = self.samples.first().filter(|_| self.curves.len() == 1)?;
         let total = self.length();
-        let mut nearest: Option<(f64, f64)> = None;
-        let mut before = None;
-        for x in &self.samples {
-            // an edge's first sample is the vertex it starts at
-            if before.replace(x.edge) == Some(x.edge) {
-                continue;
-            }
-            let round = (s - x.s).rem_euclid(total);
-            let apart = round.min(total - round);
-            if apart <= reach && nearest.is_none_or(|(d, _)| apart < d) {
-                nearest = Some((apart, x.s));
-            }
-        }
-        nearest.map(|(_, at)| at)
+        let round = (s - first.s).rem_euclid(total);
+        (round.min(total - round) <= reach).then_some(first.s)
     }
 
     /// The chain edges `p` (a station on chain edge `edge`) lies on: that edge, and the edge before
@@ -1004,8 +994,10 @@ fn pair_with(a: &[Station], line: &ChainLine, seam: Option<Vec3>) -> Result<Vec<
     // radius-18 rim paired with a radius-4 one). The blend's seam then runs a hair off the rim's
     // vertex, too near for the stitch to split the rim there, and the rim laid on the closed
     // blend crosses its seam by that hair at one end, or not, as the size has it (#38505). A
-    // vertex that pairs as closely, to the rounding of the cost, is the start itself.
-    if let Some(vertex) = line.vertex_near(start, spacing / 4.0) {
+    // vertex that pairs as closely, to the rounding of the cost, is the start itself. That holds
+    // for a rim of one closed edge, whose vertex is its seam. A rim of several edges, a square's,
+    // has corners all round: its start stays where the search ended.
+    if let Some(vertex) = line.only_vertex_near(start, spacing / 4.0) {
         let stations = line.stations(count, vertex, backwards)?;
         let at_vertex: f64 = stations.iter().zip(a).map(|(q, p)| p.p.dist(q.p)).sum();
         // Each distance is out by a few rounding units of its two points' coordinates and its own
