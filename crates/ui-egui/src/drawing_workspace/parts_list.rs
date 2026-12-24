@@ -103,7 +103,7 @@ impl Draft {
 pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let number = text.strip_suffix("mm").unwrap_or(text).trim();
-    number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
+    crate::ui_kit::parse_number(number).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
 }
 
 /// The Parts List tool's own card ([`drawing_parts_list_tool_panel`]). While placing, it says how

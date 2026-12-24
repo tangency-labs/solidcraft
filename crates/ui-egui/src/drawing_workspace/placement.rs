@@ -47,7 +47,7 @@ const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidd
 /// `0..360°` in steps of `0.01°` via [`kept_turn`].
 pub(super) fn parse_angle_deg(typed: &str) -> Option<f64> {
     let stripped = typed.trim().trim_end_matches('°').trim().trim_end_matches("deg").trim();
-    let value = stripped.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    let value = crate::ui_kit::parse_number(stripped)?;
     Some(kept_turn(value))
 }
 
