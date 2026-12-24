@@ -4170,10 +4170,10 @@ impl Session {
     pub fn rebuild_on_kernel(&mut self) {
         // A rebuild beside the window ran on the kernel before: it is started again on this one
         // once the design is rebuilt, so it never brings that kernel's model back.
-        let rechecking = self.recheck.take().is_some();
+        let rechecking = self.recheck.take().map(|recheck| recheck.names());
         self.rebuild_from_nothing(None);
-        if rechecking {
-            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        if let Some(names) = rechecking {
+            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), names, self.model.state(), self.validation());
         }
     }
 
@@ -8209,8 +8209,8 @@ impl Session {
         self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
-        if computed.recheck.is_some() && self.recheck.is_none() {
-            self.recheck = cmd::open_saved_model::Recheck::start(self.doc.clone(), None, self.model.state(), self.validation());
+        if let Some(recheck) = computed.recheck.as_ref().filter(|_| self.recheck.is_none()) {
+            self.recheck = cmd::open_saved_model::Recheck::start_named(self.doc.clone(), recheck.names(), self.model.state(), self.validation());
         }
         let prev_world_cache = std::mem::replace(&mut self.world_cache, computed.world_cache);
         // The joints in error for that model, as the computation's own refresh found them (#27039).

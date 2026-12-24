@@ -8037,8 +8037,9 @@ pub struct Document {
     #[serde(skip)]
     pub faces_renumbered: bool,
     /// An older build saved this design, and may have named the pieces a join split a body into otherwise
-    /// than this one (#37253): the open compares them with its saved bodies. Never saved; ignored by equality.
-    #[serde(skip)]
+    /// than this one (#37253): the open compares them with its saved bodies. Saved only while that is still to
+    /// be done, so a later open does it; ignored by equality.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
     /// Process-local log of simultaneous body renames leading to this design; ignored by equality.
     #[serde(skip)]
