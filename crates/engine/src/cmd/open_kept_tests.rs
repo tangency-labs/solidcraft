@@ -997,57 +997,30 @@ fn a_look_is_lost_only_with_its_face() {
     assert_eq!(said(&boxed(500., 1)).as_deref(), Some("the appearance of 2 faces could not be kept"));
 }
 
-/// #38544: a Midsurface of a wall drafted 1.5 degrees on both sides, with a hole of radius 10,
-/// saved by a build that made the sheet's hole of straight edges (stood in for by a square hole of
-/// 16: no file of a release is kept for this), opens with the sheet as saved, says it came out
-/// differently, and Undo shows this build's: the sheet on the plane y = 3, 100 x 80 less a true
-/// circle of radius 10.
+/// #38544: `midsurface-drafted-round-hole-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli
+/// run --save`): a 100 x 6 x 80 wall drafted 1.5 degrees on both sides with a hole of radius 10
+/// through it, and its Midsurface `Mid`. 0.70.0 made the sheet's hole of many short straight edges
+/// inside the circle, so it left the sheet a little too large. It opens as saved, says that Mid came
+/// out differently, and Undo shows this build's sheet: 100 x 80 less a true circle of radius 10,
+/// with the wall's four sides and the hole's two halves for edges.
 #[test]
-fn a_drafted_midsurface_another_build_saved_with_a_straight_edged_hole_is_kept_and_told() {
-    let dir = tempfile::tempdir().unwrap();
-    let made = |round: bool| {
-        let mut s = Session::default();
-        s.execute("solid.box", &json!({"body_name": "Wall", "length": 100, "width": 6, "height": 80, "corner": [0, 0, 0]})).unwrap();
-        s.execute("solid.draft", &json!({"faces": [[50, 0, 40], [50, 6, 40]], "neutral": "XY", "angle": 1.5})).unwrap();
-        if round {
-            s.execute("solid.cylinder", &json!({"base": [50, -10, 40], "axis": "Y", "radius": 10, "height": 30, "operation": "cut"})).unwrap();
-        } else {
-            s.execute("solid.box", &json!({"length": 16, "width": 30, "height": 16, "corner": [42, -10, 32], "operation": "cut"})).unwrap();
-        }
-        s.execute("surface.midsurface", &json!({"body": "Wall", "max_thickness": 12, "body_name": "Mid"})).unwrap();
-        s
+fn a_drafted_midsurface_0_70_0_saved_with_a_straight_edged_hole_is_kept_and_told() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/midsurface-drafted-round-hole-0.70.0.sc");
+    let sheet = |s: &Session| {
+        let state = s.model.state();
+        let body = &state.body("Mid").unwrap().body;
+        (solidcraft_kernel::measure(body).unwrap().area, body.edge_count())
     };
-    let area = |s: &Session| solidcraft_kernel::measure(&s.model.state().body("Mid").unwrap().body).unwrap().area;
-    let (this_build, older) = (made(true), made(false));
     let circle = 8000.0 - 100.0 * std::f64::consts::PI;
-    assert!((area(&this_build) - circle).abs() < 1e-3, "a true circle: {}", area(&this_build));
-    assert!((area(&older) - (8000.0 - 256.0)).abs() < 1e-3, "the stand-in: {}", area(&older));
-
-    // That build's sheet in this design's model: the sheet is the one body of a single face.
-    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
-    let sheet = older.model.state().body("Mid").unwrap().body.clone();
-    let mut swapped = 0;
-    for body in saved.bodies.iter_mut().filter(|b| b.face_count() == 1) {
-        *body = sheet.clone();
-        swapped += 1;
-    }
-    assert_eq!(swapped, 1, "the saved model holds the sheet once");
-    for feature in saved.records["features"].as_array_mut().unwrap() {
-        if let Some(tag) = feature.get_mut("results").and_then(Value::as_object_mut) {
-            for number in tag.values_mut() {
-                *number = json!(number.as_u64().unwrap() + 1);
-            }
-        }
-    }
-    let path = with_stale_model(dir.path(), "drafted-midsurface.sc", &this_build.doc, &saved);
-
-    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    let mut window = windowed();
     window.execute("doc.open", &json!({"path": path})).unwrap();
-    assert!((area(&window) - area(&older)).abs() < 1e-3, "shown as saved: {}", area(&window));
+    let saved = sheet(&window);
+    assert!(saved.0 > circle + 0.1 && saved.0 < circle + 1.0 && saved.1 > 50, "shown as saved, with straight edges: {saved:?}");
     let said = window.settle_recheck(true).join(" ");
-    assert!(said.contains("Mid") && said.contains("came out differently"), "{said}");
-    assert!((area(&window) - area(&older)).abs() < 1e-3, "kept as saved: {}", area(&window));
+    assert!(said.contains("Mid came out differently"), "{said}");
+    assert_eq!(sheet(&window).1, saved.1, "kept as saved");
     window.execute("edit.undo", &json!({})).unwrap();
-    assert!((area(&window) - circle).abs() < 1e-3, "Undo shows the true circle: {}", area(&window));
+    let rebuilt = sheet(&window);
+    assert!((rebuilt.0 - circle).abs() < 1e-3 && rebuilt.1 == 6, "Undo shows the true circle: {rebuilt:?}");
     crate::wait_for_kept_designs();
 }
