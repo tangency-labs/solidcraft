@@ -7458,6 +7458,35 @@ fn a_cancelled_feature_check_marks_the_features_stale_and_keeps_no_model() {
     drop(end);
 }
 
+/// #37271: a feature whose kernel call was stopped (its design's token, not a watcher's Cancel)
+/// has no result. Its error is not kept in the cache its copies share, no model is saved with it,
+/// and the next evaluation builds it.
+#[test]
+fn a_feature_its_designs_stop_cut_short_is_evaluated_again_and_never_saved() {
+    let mut doc = Document::new("stopped feature");
+    block(&mut doc, "A", Vec3::ZERO, [10.0, 10.0, 10.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    block(&mut doc, "B", Vec3::new(20.0, 0.0, 0.0), [10.0, 10.0, 10.0]);
+    let (a, b) = (doc.features[0].id, doc.features[1].id);
+    let stop = kernel::Stop::new();
+    stop.stop();
+    let mut stopped = model.clone();
+    stop.within(|| stopped.evaluate(&doc));
+    assert!(stopped.result(a).unwrap().error.is_none(), "built before the stop");
+    let error = stopped.result(b).unwrap().error.clone().expect("the stopped kernel refuses B");
+    assert!(error.contains("cancelled"), "{error}");
+    assert!(stopped.is_stale(), "B is to be evaluated again");
+    assert!(stopped.saved(&doc).is_none(), "no model is saved with a stopped feature");
+    // The copy that was stopped, and the model it was copied from, both build B.
+    for (name, model) in [("stopped", &mut stopped), ("source", &mut model)] {
+        model.evaluate(&doc);
+        assert_eq!(model.result(b).unwrap().error, None, "{name}");
+        assert_eq!(model.state().bodies.len(), 2, "{name}");
+        assert!(!model.is_stale() && model.saved(&doc).is_some(), "{name}");
+    }
+}
+
 /// #20633: a window is woken once when an import's check of its parts ends, and not at all while
 /// it runs, so an untouched window draws nothing for the minutes a large import's check takes.
 #[test]

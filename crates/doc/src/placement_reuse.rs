@@ -1205,6 +1205,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             start_angle: _,
             clockwise: _,
             end_cut: _,
+            sizing: _,
             operation,
             targets,
             target_features,
