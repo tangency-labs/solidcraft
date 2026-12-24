@@ -450,6 +450,7 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
         if let Some(names) = names
             && names.iter().any(|n| !n.is_empty())
         {
+            f.loose_face_picks = solidcraft_doc::loose_face_picks(&st, &f.kind, &names);
             f.face_names = names;
         }
     }

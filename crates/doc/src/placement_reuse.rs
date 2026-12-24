@@ -1481,6 +1481,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        loose_face_picks,
         participants,
         touching,
         keep_removed,
@@ -1514,6 +1515,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *loose_face_picks == b.loose_face_picks
         && *participants == b.participants
         && *touching == b.touching
         && *keep_removed == b.keep_removed

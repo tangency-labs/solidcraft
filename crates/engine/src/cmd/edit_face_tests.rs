@@ -505,14 +505,17 @@ fn form_mode_keeps_the_edit_face_through_a_whole_cage_scale_and_its_undo() {
 
 /// Two lofted sheets, one above the other, each 40 mm high and both on the parameter `z0`,
 /// stitched into one sheet `W`. Each is lofted through three splines, 0, 7 and 10 mm out along Y
-/// from the outer edge to the seam at `z0 + 40`.
+/// from the outer edge to the seam at `z0 + 40`. The parameter `grow` raises the seam and all of
+/// the upper sheet, so only the lower face gets taller.
 fn stitched_sheet(s: &mut Session) {
     run(s, "parameters.add", json!({"name": "z0", "expression": "0 mm"}));
+    run(s, "parameters.add", json!({"name": "grow", "expression": "0 mm"}));
     for (name, heights) in [("Low", [(0, 0), (20, 7), (40, 10)]), ("Up", [(40, 10), (60, 7), (80, 0)])] {
         let mut sections = Vec::new();
         for (z, y) in heights {
             let sketch = format!("{name} {z}");
-            run(s, "sketch.create", json!({"plane": "XY", "offset": format!("z0+{z}"), "name": sketch}));
+            let grow = if z >= 40 { "+grow" } else { "" };
+            run(s, "sketch.create", json!({"plane": "XY", "offset": format!("z0+{z}{grow}"), "name": sketch}));
             let r = run(s, "sketch.spline.fit_point", json!({"points": [[0, y], [50, y + 8], [100, y]]}));
             run(s, "sketch.finish", json!({}));
             sections.push(json!({"sketch": sketch, "curves": [r["curves"][0]]}));
@@ -556,6 +559,40 @@ fn a_loose_pick_on_a_stitched_sheet_keeps_its_face_when_the_sheet_moves() {
             for (p, q) in now.iter().flatten().zip(start.iter().flatten()) {
                 let want = moved([0.0, 0.0, z0], *q);
                 assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() <= 1e-6), "{command}, z0 = {z0}: {p:?}, want {want:?}");
+            }
+        }
+    }
+}
+
+/// A face picked a little off it that then changes shape is still the face the feature works on
+/// (#37147): the lower face of the sheet grows by 2 or 10 mm, or shrinks by 5 mm, under a pick that
+/// stays nearest it. What is made is what the same pick makes on a sheet that has that size
+/// already, and it is the same with the design saved and opened in between.
+#[test]
+fn a_loose_pick_keeps_a_face_that_changes_shape() {
+    const OFF_LOWER: [f64; 3] = [50.0, 15.2, 20.0];
+    let offset = json!({"faces": [OFF_LOWER], "body": "W", "distance": "5 mm", "body_name": "Made"});
+    let edit = json!({"face": OFF_LOWER, "body": "W", "moves": [{"at": [1, 1], "by": [0, 5, 0]}]});
+    for (command, params, made) in [("surface.offset", offset, "Made"), ("surface.edit_face", edit, "W")] {
+        let mut s = Session::default();
+        stitched_sheet(&mut s);
+        run(&mut s, command, params.clone());
+        assert_eq!(s.doc.features.last().unwrap().loose_face_picks, [0], "{command}");
+        let saved = serde_json::to_value(s.doc.as_ref()).unwrap();
+        let opened: solidcraft_doc::Document = serde_json::from_value(saved).unwrap();
+        assert_eq!(opened.features.last().unwrap().loose_face_picks, [0], "{command}: saved and opened");
+        for grow in [2.0, 10.0, -5.0, 0.0] {
+            let set = json!({"name": "grow", "expression": format!("{grow} mm")});
+            let r = run(&mut s, "parameters.change", set.clone());
+            assert_eq!(r["errors"], json!([]), "{command}, grow = {grow}: {r}");
+            let mut fresh = Session::default();
+            stitched_sheet(&mut fresh);
+            run(&mut fresh, "parameters.change", set);
+            run(&mut fresh, command, params.clone());
+            let (now, want) = (nets(&s, made), nets(&fresh, made));
+            assert_eq!(now.iter().map(Vec::len).collect::<Vec<_>>(), want.iter().map(Vec::len).collect::<Vec<_>>(), "{command}, grow = {grow}");
+            for (p, q) in now.iter().flatten().zip(want.iter().flatten()) {
+                assert!(p.iter().zip(q).all(|(a, b)| (a - b).abs() <= 1e-6), "{command}, grow = {grow}: {p:?}, want {q:?}");
             }
         }
     }

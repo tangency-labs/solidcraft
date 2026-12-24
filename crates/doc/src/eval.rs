@@ -6389,6 +6389,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         face_names,
         plain_face_names,
         piece_face_names,
+        loose_face_picks,
         participants,
         shell_piece_order,
         kernel_piece_order,
@@ -6429,6 +6430,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *face_names == b.face_names
         && *plain_face_names == b.plain_face_names
         && *piece_face_names == b.piece_face_names
+        && *loose_face_picks == b.loose_face_picks
         && *participants == b.participants
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
@@ -30195,6 +30197,12 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
                 }
                 notes.push(format!("face `{n}` is no longer named so: the one face at [{}, {}, {}] is used", p.x, p.y, p.z));
             }
+            // A pick made a little off its face was given the name of the face nearest it. With that
+            // name gone (the face changed shape, say), the pick still says where the face was: the
+            // feature takes the face nearest it, as it did before such a pick had a name (#37147).
+            None if f.loose_face_picks.contains(&k) => {
+                notes.push(format!("face `{}` was not found by name: the face nearest the pick is used; check it", crate::name_lookup::quoted(n)));
+            }
             None => return Err(DocError::reselect(n.as_str())),
         }
     }
@@ -40371,6 +40379,33 @@ fn loose_pick_name(kind: &FeatureKind, st: &ModelState, pts: &[Vec3], p: Vec3) -
     let name = crate::naming::face_names(b).get(face).filter(|n| !n.is_empty()).cloned()?;
     let hit = crate::name_lookup::locate_face_on_body(st, Some(&b.name), &name, p)?;
     ((hit.body, hit.face) == (i, face)).then_some(name)
+}
+
+/// Which of the face points of `kind` lie too far off their face in `st` to be named by it, so
+/// that `names` ([`face_point_names`] of the same points) has the name of the face nearest them:
+/// [`crate::Feature::loose_face_picks`].
+pub fn loose_face_picks(st: &ModelState, kind: &FeatureKind, names: &[String]) -> Vec<usize> {
+    let body = match kind {
+        FeatureKind::SurfaceOffset { .. } | FeatureKind::EditFace { .. } => kind.face_body(),
+        _ => return Vec::new(),
+    };
+    let scoped;
+    let tight = match body {
+        Some(body) => {
+            scoped = ModelState { bodies: st.bodies.iter().filter(|b| b.name == body).cloned().collect(), ..ModelState::default() };
+            &scoped
+        }
+        None => st,
+    };
+    let pts = kind.face_points();
+    crate::naming::face_names_at(tight, &pts)
+        .iter()
+        .zip(names)
+        .zip(&pts)
+        .enumerate()
+        .filter(|(_, ((tight, name), p))| tight.is_empty() && !name.is_empty() && loose_pick_name(kind, st, &pts, **p).as_ref() == Some(*name))
+        .map(|(slot, _)| slot)
+        .collect()
 }
 
 /// The names of the faces a feature's face points lie on (empty where none), found in

@@ -7278,6 +7278,11 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// The places in [`Self::face_names`] whose pick lay a little off its face when it was made, so
+    /// the name is of the face nearest it (Offset Surface and Edit Face, #37147). When such a name
+    /// finds no face, the feature takes the face nearest the pick again, and says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_face_picks: Vec<usize>,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -10524,6 +10529,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            loose_face_picks: Vec::new(),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
