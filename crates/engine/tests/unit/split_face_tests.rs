@@ -278,12 +278,18 @@ fn a_design_saved_before_finds_split_pieces_by_their_former_names() {
     let top = solidcraft_doc::naming::strip_piece(&name).to_string();
     let k = s.doc.features.iter().position(|f| f.name == "Raise").unwrap();
     // As an older build saved the Offset Face's pick: the disc by the top's bare name, in a file
-    // without the change that lets Offset Faces save a face's own name for all its pieces.
+    // without the change that lets Offset Faces save a face's own name for all its pieces: not named
+    // among its pending changes or, once format 99 has taken the change in, saved as format 98.
     let mut old: solidcraft_doc::Document = (*s.doc).clone();
     old.features[k].face_names = vec![top.clone()];
     let mut file: serde_json::Value = serde_json::from_str(&old.to_json()).unwrap();
-    if let Some(pending) = file.get_mut("format_pending").and_then(serde_json::Value::as_array_mut) {
-        pending.retain(|p| p != "offset-faces-whole-split-face");
+    let change = "offset-faces-whole-split-face";
+    match file.get_mut("format_pending").and_then(serde_json::Value::as_array_mut) {
+        Some(pending) if pending.iter().any(|p| p == change) => pending.retain(|p| p != change),
+        _ => {
+            file["format"] = json!(solidcraft_doc::format::format_string(98));
+            file.as_object_mut().unwrap().remove("format_pending");
+        }
     }
     let mut t = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
     t.refresh();
