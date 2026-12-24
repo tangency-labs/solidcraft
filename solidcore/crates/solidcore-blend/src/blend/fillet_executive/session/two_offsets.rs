@@ -660,15 +660,14 @@ fn note_narrow_rim(
         let (Some(&id), Some(slot)) = (edges.get(other), widest.get_mut(other)) else {
             return Err(defect(OP_ALONG, ONE_PER_EDGE));
         };
-        let open = match *slot {
-            Some(w) => w,
-            None => {
-                let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
-                match widest_wedge_bound(k, b, id, gap) {
-                    Ok(bound) => bound.wedge,
-                    Err(e) if e.is_cancelled() => return Err(e),
-                    Err(_) => continue,
-                }
+        let open = if let Some(w) = *slot {
+            w
+        } else {
+            let gap = edge::tolerance(b, id)? / (2.0 * size.right_wedge_reach());
+            match widest_wedge_bound(k, b, id, gap) {
+                Ok(bound) => bound.wedge,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => continue,
             }
         };
         *slot = Some(open);
