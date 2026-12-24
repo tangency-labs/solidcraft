@@ -3985,6 +3985,66 @@ fn a_slide_that_does_not_join_directly_is_refused_directly() {
     assert!((v - whole).abs() < 1e-6 * whole, "{v}");
 }
 
+/// Flat rings slid in their plane, within 2 degrees of where their surface starts and ends: no
+/// union with a prism for each face builds these. In the last, of radii 9.382 and 3.475, the
+/// curves where the faces' prisms meet do not close, and the other ways round are tried for that
+/// too. The volumes are
+/// the integral of [`a_standing_ring_moved_a_little_is_whole`], 2 (outer radius) times the slide
+/// more than the ring's outer disc at each height less the lens its hole keeps (none once the
+/// slide is longer than the hole is wide), the same to 1e-12 at 2000 and 200 000 steps.
+#[test]
+fn a_ring_slid_almost_along_its_seam() {
+    all_fixes();
+    for (big, r, by, volume) in [
+        (
+            1.486,
+            0.423,
+            [
+                0.028_884_422_891_916_277 * 0.2565,
+                -0.999_582_758_011_662_1 * 0.2565,
+                0.0,
+            ],
+            6.537_231_009_262,
+        ),
+        (
+            14.478,
+            3.954,
+            [-0.006_826 * 5.725, -0.999_977 * 5.725, 0.0],
+            7_078.808_495_260_6,
+        ),
+        (
+            13.4,
+            2.672,
+            [
+                -0.015_934_271_847_282_07 * 54.554,
+                0.999_873_041_431_109_3 * 54.554,
+                0.0,
+            ],
+            13_075.520_623_960_5,
+        ),
+        (
+            9.382,
+            3.475,
+            [
+                -0.014_288_471_277_190_335 * 10.5462,
+                -0.999_897_914_583_564_4 * 10.5462,
+                0.0,
+            ],
+            4_869.198_395_792,
+        ),
+    ] {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        let slide = Motion::Slide { by };
+        let v = swept_volume(&ring, &slide).unwrap().volume(1e-10).unwrap();
+        assert!(
+            (v - volume).abs() < 1e-6 * volume,
+            "{big} / {r} by {by:?}: {v}, expected {volume}"
+        );
+        // a search that asks for many slides does not wait for it
+        assert!(swept_volume_direct(&ring, &slide).is_err(), "{big} / {r}");
+    }
+}
+
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
 /// silhouette along the path times the path's length.
 ///
