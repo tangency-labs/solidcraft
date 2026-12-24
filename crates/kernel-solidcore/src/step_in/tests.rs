@@ -476,6 +476,105 @@ fn a_ball_written_as_a_cap_and_the_rest_round_it_imports_whole() {
     }
 }
 
+/// The ball of radius 5 about the origin with a round opening of radius 1.5 facing each of
+/// `openings` (unit axis directions), each closed by a flat disc √22.75 from the centre. The
+/// sphere is one face with a bound for each rim and no seam, its placement's axis along `axis`
+/// and its reference along `reference`.
+fn ball_with_openings(openings: &[[f64; 3]], axis: [f64; 3], reference: [f64; 3]) -> String {
+    let at = 22.75_f64.sqrt();
+    let point = |p: [f64; 3]| format!("({:.15},{:.15},{:.15})", p[0], p[1], p[2]);
+    let mut t = format!(
+        "{HEAD}#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',{});\n#3=DIRECTION('',{});\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n#5=SPHERICAL_SURFACE('',#4,5.);\n",
+        point(axis),
+        point(reference)
+    );
+    let (mut bounds, mut faces) = (Vec::new(), Vec::new());
+    for (k, &d) in openings.iter().enumerate() {
+        // Square to the opening's axis: the next coordinate axis round.
+        let x = [d[2].abs(), d[0].abs(), d[1].abs()];
+        let centre = d.map(|c| c * at);
+        let start: [f64; 3] = std::array::from_fn(|i| centre[i] + 1.5 * x[i]);
+        let n = 100 + 20 * k;
+        let id = |i: usize| n + i;
+        t += &format!("#{}=CARTESIAN_POINT('',{});\n#{}=VERTEX_POINT('',#{});\n", id(0), point(start), id(1), id(0));
+        t += &format!(
+            "#{}=CARTESIAN_POINT('',{});\n#{}=DIRECTION('',{});\n#{}=DIRECTION('',{});\n",
+            id(2),
+            point(centre),
+            id(3),
+            point(d),
+            id(4),
+            point(x)
+        );
+        t += &format!("#{}=AXIS2_PLACEMENT_3D('',#{},#{},#{});\n#{}=CIRCLE('',#{},1.5);\n", id(5), id(2), id(3), id(4), id(6), id(5));
+        t += &format!("#{}=EDGE_CURVE('',#{},#{},#{},.T.);\n", id(7), id(1), id(1), id(6));
+        t += &format!(
+            "#{}=ORIENTED_EDGE('',*,*,#{},.F.);\n#{}=EDGE_LOOP('',(#{}));\n#{}=FACE_BOUND('',#{},.T.);\n",
+            id(8),
+            id(7),
+            id(9),
+            id(8),
+            id(10),
+            id(9)
+        );
+        t += &format!(
+            "#{}=ORIENTED_EDGE('',*,*,#{},.T.);\n#{}=EDGE_LOOP('',(#{}));\n#{}=FACE_OUTER_BOUND('',#{},.T.);\n",
+            id(11),
+            id(7),
+            id(12),
+            id(11),
+            id(13),
+            id(12)
+        );
+        t += &format!("#{}=PLANE('',#{});\n#{}=ADVANCED_FACE('',(#{}),#{},.T.);\n", id(14), id(5), id(15), id(13), id(14));
+        bounds.push(format!("#{}", id(10)));
+        faces.push(format!("#{}", id(15)));
+    }
+    t += &format!("#6=ADVANCED_FACE('',({}),#5,.T.);\n", bounds.join(","));
+    t += &format!("#7=CLOSED_SHELL('',(#6,{}));\n", faces.join(","));
+    t += "#8=MANIFOLD_SOLID_BREP('Ball',#7);\n#9=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#8),#70);\n";
+    t += &context(70, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    t += TAIL;
+    t
+}
+
+/// A ball with round openings, its face bounded by their rims alone, imports as the sphere less
+/// the caps the discs cut off, whichever way the sphere's own axis points. Two openings facing
+/// each other made the face be taken for the small caps: every axis through a point of one rim
+/// ends on the other. By hand: each cap is h = 5 − √22.75 high and holds πh²(15 − h)/3, so the
+/// volume is 4π·5³/3 less that for each opening; the area is 4π·5² less 2π·5·h and plus the
+/// disc's 2.25π for each.
+#[test]
+fn a_ball_with_several_openings_imports_as_the_sphere_less_their_caps() {
+    use std::f64::consts::PI;
+    let h = 5.0 - 22.75_f64.sqrt();
+    let (x, back, z) = ([1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    for (what, openings) in [
+        ("three, two facing each other", vec![z, x, back]),
+        ("two facing each other", vec![x, back]),
+        ("two at 90 degrees", vec![z, x]),
+        ("one", vec![z]),
+    ] {
+        let n = openings.len() as f64;
+        let volume = 4.0 / 3.0 * PI * 125.0 - n * PI * h * h * (15.0 - h) / 3.0;
+        let area = 100.0 * PI - n * (10.0 * PI * h - 2.25 * PI);
+        for (along, axis) in [("y", [0.0, 1.0, 0.0]), ("z", z)] {
+            let what = format!("{what}, the sphere's axis along {along}");
+            let imp = step_import(&ball_with_openings(&openings, axis, x)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+            assert!(
+                !imp.warnings.iter().any(|w| w.contains("turned") || w.contains("left out") || w.contains("surfaces")),
+                "{what}: {:?}",
+                imp.warnings
+            );
+            assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+            let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+            assert!(rel(m.area, area) < 1e-6, "{what}: area {} vs {area}", m.area);
+        }
+    }
+}
+
 /// A ring, a torus of radii 20 and 5 about z cut flat by the plane x = 23 (#25090): two faces
 /// sharing one closed spline edge, the flat inside it and the rest of the torus outside it. The
 /// torus face's one loop runs clockwise about the torus, so it bounds all of the torus but the
@@ -502,6 +601,73 @@ fn a_ring_cut_flat_imports_as_the_torus_less_the_cap_its_one_loop_bounds() {
     assert_eq!((m.faces, m.edges, m.vertices, m.shells), (2, 3, 2, 1));
     let volume = 2.0 * PI * PI * 20.0 * 25.0 - 131.036_361_658_9;
     assert!((m.volume - volume).abs() < 0.06, "volume {} vs {volume}", m.volume);
+}
+
+/// The same ring with its flat's plane a hair off the edge round it (#39138), further than the
+/// 1e-5 mm the file states allows an exact pcurve: moved along x either way, or turned about y.
+/// The flat's loop still runs the way it did, so the ring is still the rest of the torus; from
+/// 5e-6 mm on it came in as the piece ground off, 131.04 mm³. The flat lies in a box of 19.6 × 8
+/// mm, so moving it by `off` changes the volume by less than 160 × `off`, on top of the 0.06 mm³
+/// the file's spline is off by.
+///
+/// Written with the torus's loop the other way round, the faces disagree about the edge they
+/// share, and the ring is still read as the piece.
+#[test]
+fn a_ring_whose_flat_lies_a_hair_off_its_edge_is_still_the_ring() {
+    use std::f64::consts::PI;
+    let file = include_str!("../../../../tests/step-regressions/torus_ring_flat_one_loop.step");
+    let piece = 131.036_361_658_9;
+    let ring = 2.0 * PI * PI * 20.0 * 25.0 - piece;
+    let volume = |what: &str, text: &str| {
+        let imp = step_import(text).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let turned = imp.warnings.iter().any(|w| w.contains("turned over"));
+        (measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}")).volume, turned)
+    };
+    let (at, along) = ("#138=CARTESIAN_POINT('',(23.0,0.0,0.0));", "#139=DIRECTION('',(1.0,0.0,0.0));");
+    let backwards = ("#144=ORIENTED_EDGE('',*,*,#134,.F.);", "#144=ORIENTED_EDGE('',*,*,#134,.T.);");
+    assert!([at, along, backwards.0].iter().all(|line| file.contains(line)));
+    for off in [1e-6, 5e-6, 1e-5, 1e-4, 1e-3, 3e-3] {
+        for x in [23.0 - off, 23.0 + off] {
+            let moved = file.replace(at, &format!("#138=CARTESIAN_POINT('',({x:?},0.0,0.0));"));
+            let near = 0.06 + 160.0 * off;
+            let (got, turned) = volume(&format!("flat at {x}"), &moved);
+            assert!((got - ring).abs() < near && !turned, "flat at {x}: {got} for {ring}");
+            let (got, _) = volume(&format!("flat at {x}, backwards"), &moved.replace(backwards.0, backwards.1));
+            assert!((got - piece).abs() < near, "flat at {x}, its loop backwards on the ring: {got} for {piece}");
+        }
+    }
+    for lean in [1e-5, 1e-4] {
+        let leaning = file.replace(along, &format!("#139=DIRECTION('',(1.0,0.0,{lean:?}));"));
+        let (got, turned) = volume(&format!("flat leaning {lean}"), &leaning);
+        assert!((got - ring).abs() < 0.06 + 160.0 * 4.0 * lean && !turned, "flat leaning {lean}: {got} for {ring}");
+    }
+}
+
+/// So is a ball's flat (#39138): the ball of radius 5 cut at z = 3 with its axis along x or y,
+/// where only the flat tells which side of the circle the ball is on, its plane up to 3e-3 mm off
+/// the circle. It came in as the cap, 52π/3 mm³, for 448π/3. Moving the flat by `off` changes the
+/// volume by its area times that, 16π × `off`.
+#[test]
+fn a_ball_whose_flat_lies_a_hair_off_its_edge_is_still_the_ball() {
+    use std::f64::consts::PI;
+    let ball = 448.0 * PI / 3.0;
+    for (what, axis, reference) in [("x", "1.,0.,0.", "0.,0.,1."), ("y", "0.,1.,0.", "1.,0.,0."), ("z", "0.,0.,1.", "1.,0.,0.")] {
+        let text = ball_cut_flat("0.,0.,1.", ".T.", ".F.", axis, reference);
+        let plane = "#5=PLANE('',#4);";
+        assert!(text.contains(plane));
+        for off in [-3e-3_f64, -1e-4, -1e-5, 1e-5, 1e-4, 3e-3] {
+            let moved = text.replace(
+                plane,
+                &format!("#90=CARTESIAN_POINT('',(0.,0.,{:?}));\n#91=AXIS2_PLACEMENT_3D('',#90,#2,#3);\n#5=PLANE('',#91);", 3.0 + off),
+            );
+            let imp = step_import(&moved).unwrap_or_else(|e| panic!("{what}, {off}: {e}"));
+            assert!(imp.bodies.len() == 1 && imp.bodies[0].closed, "{what}, {off}: {:?}", imp.warnings);
+            let got = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}, {off}: {e}")).volume;
+            assert!((got - ball).abs() < 1e-3 + 16.0 * PI * off.abs() * 1.01, "{what}, {off}: {got} for {ball}");
+        }
+    }
 }
 
 /// The same on a sphere (#25090): a ball of radius 5 cut flat by the plane z = 3, written as the
@@ -1963,6 +2129,59 @@ fn a_ball_with_a_through_hole_and_a_flat_whose_axes_are_turned_imports_whole() {
     }
 }
 
+/// #39255: a ball of radius 10 with two holes of radius 2 side by side, one touching the sphere's
+/// seam and one across it. The seam runs from pole to pole, so it is the sphere's own; taken for a
+/// seam between rims, it was left out, and the ball came in as the two hole walls alone. A hole
+/// whose axis lies w from the centre takes 2√(R² − ρ²) at each distance ρ from the parallel through
+/// it, integrated over its disc: w = √20 and w = 4.
+#[test]
+fn a_ball_with_one_hole_touching_its_seam_and_one_across_it_imports_whole() {
+    let imp = step_import(include_str!("../../../../tests/step-regressions/ball_two_holes_one_touching_the_seam.step")).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].closed && imp.warnings.is_empty(), "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(rel(m.volume, 3739.897664) < 1e-6, "{}", m.volume);
+    assert_eq!(m.faces, 3);
+}
+
+/// Balls whose seams between rims are more than one edge each: one seam in two edges end to end and
+/// one in three (a hole of radius 8.863 through a ball of radius 12.5, cut flat too), and one running on
+/// from the second rim to a dead end at the pole the sphere was drawn about (two flats facing each
+/// other). Both came in closed as the wrong side of the ball. By hand: the ball less the hole,
+/// (4/3) π (R² − r²)^(3/2), or the whole ball, less π h² (3R − h) / 3 for each flat, h = R −
+/// √(R² − r²) for a flat with a rim of radius r. The same wherever the file starts the loop.
+#[test]
+fn a_ball_whose_rims_are_joined_by_seams_of_several_edges_imports_whole() {
+    use std::f64::consts::PI;
+    let cap = |ball: f64, rim: f64| {
+        let h = ball - (ball * ball - rim * rim).sqrt();
+        PI * h * h * (3.0 * ball - h) / 3.0
+    };
+    let inner: f64 = 12.5 * 12.5 - 8.863207988483653 * 8.863207988483653;
+    let hole = 4.0 / 3.0 * PI * inner * inner.sqrt() - cap(12.5, 3.8318898139938735);
+    let flats = 4.0 / 3.0 * PI - cap(1.0, 0.5540088262701404) - cap(1.0, 0.8279239644406157);
+    for (what, text, whole) in [
+        (
+            "seams in two and three edges",
+            include_str!("../../../../tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step"),
+            hole,
+        ),
+        ("a seam that runs on to a pole", include_str!("../../../../tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step"), flats),
+    ] {
+        // The sphere's loop is the longest.
+        let list = text.split("EDGE_LOOP('',(").skip(1).filter_map(|l| l.split(')').next()).max_by_key(|l| l.len()).unwrap();
+        let mut edges: Vec<&str> = list.split(',').collect();
+        for start in 0..edges.len() {
+            let imp = step_import(&text.replace(list, &edges.join(","))).unwrap();
+            assert_eq!(imp.bodies.len(), 1, "{what} from {start}: {:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("turned")), "{what} from {start}: {:?}", imp.warnings);
+            let m = measure(&imp.bodies[0].body).unwrap();
+            assert!(imp.bodies[0].closed && rel(m.volume, whole) < 1e-6, "{what} from {start}: {} vs {whole}", m.volume);
+            edges.rotate_left(1);
+        }
+    }
+}
+
 /// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
 /// parallel to the axis and written with no seam (#34324). The seam it gets lies on a quarter line
 /// of the revolution, the first that the cuts leave clear: they are put across the first, the
@@ -2080,6 +2299,74 @@ fn a_part_read_finer_than_its_file_states_keeps_its_vertices_within_their_tolera
     assert!(imp.warnings.iter().any(|w| w.ends_with("read at 1.739e-5 mm")), "{:?}", imp.warnings);
     assert_eq!(crate::validation::failing_check(&body.body).unwrap(), crate::validation::Checked::Passed, "{:?}", imp.warnings);
     assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+}
+
+/// Whether every side of every triangle is run the other way by another one, corners at one place
+/// taken as one.
+fn mesh_closes(mesh: &solidcraft_geom::Mesh) -> bool {
+    let key = |i: u32| {
+        let p = mesh.positions[i as usize];
+        [p.x, p.y, p.z].map(|c| (c * 1e6).round() as i64)
+    };
+    let mut open = std::collections::HashMap::new();
+    for t in &mesh.triangles {
+        let [a, b, c] = t.map(key);
+        for (from, to) in [(a, b), (b, c), (c, a)] {
+            if from != to {
+                *open.entry((from.min(to), from.max(to))).or_insert(0_i32) += if from < to { 1 } else { -1 };
+            }
+        }
+    }
+    !mesh.triangles.is_empty() && open.values().all(|&n| n == 0)
+}
+
+/// A 12 × 8 × 6 box whose one top edge is a cubic B-spline ending at x = 11.74, 0.26 mm short of
+/// its vertex at x = 12, in a file stating 0.01 mm. The curve is carried on straight to the
+/// vertex, so the box is the whole one, 12 × 8 × 6 = 576 mm3 and 2 (96 + 72 + 48) = 432 mm2, and
+/// meshes closed. The same box with the curve reaching the vertex reads as written. A curve
+/// ending at x = 11.5 misses more than 1/32 of its 12 mm edge (0.375 mm) and is left as written,
+/// with the warning.
+#[test]
+fn a_spline_edge_that_stops_short_of_its_vertex_is_carried_on_to_it() {
+    let short = include_str!("../../../../tests/step-regressions/box_edge_short_of_its_vertex.step");
+    let ending = |second: &str, third: &str, last: &str| {
+        short.replace("(3.9133333333333336,", second).replace("(7.826666666666667,", third).replace("(11.74,", last)
+    };
+    let closed = ending("(4.0,", "(8.0,", "(12.0,");
+    for (text, carried) in [(short, true), (closed.as_str(), false)] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let body = &imp.bodies[0];
+        assert!(body.closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let note = "1 B-spline edges that stop short of a vertex carried on straight to it (up to 2.600e-1 mm)";
+        assert_eq!(imp.warnings.iter().any(|w| w.contains(note)), carried, "{:?}", imp.warnings);
+        let m = measure(&body.body).unwrap();
+        assert_eq!(m.faces, 6);
+        assert!(rel(m.volume, 576.0) < 1e-9, "volume {}", m.volume);
+        assert!(rel(m.area, 432.0) < 1e-9, "area {}", m.area);
+        assert!(mesh_closes(&body.body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap()));
+    }
+    let far = ending("(3.8333333333333335,", "(7.666666666666667,", "(11.5,");
+    let imp = step_import(&far).unwrap();
+    assert!(imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("carried on")), "{:?}", imp.warnings);
+}
+
+/// The box of `a_spline_edge_that_stops_short_of_its_vertex_is_carried_on_to_it` read face by
+/// face, as a refused solid is recovered: the short edge bounds two of the six faces, so both say
+/// they carried it, and the note for the faces together counts it once.
+#[test]
+fn faces_read_one_by_one_report_the_splines_they_carried_on() {
+    let text = include_str!("../../../../tests/step-regressions/box_edge_short_of_its_vertex.step");
+    let ex = solidcore_step::p21::parse(text).unwrap();
+    let units = solidcore_step::units::context(&ex, 9);
+    let faces = solidcore_step::topology::read_faces_with(&ex, 212, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
+    assert_eq!(faces.len(), 6);
+    let carried: Vec<(u64, f64)> = faces.iter().flat_map(|f| f.carried.iter().copied()).collect();
+    assert_eq!(carried.len(), 2, "{carried:?}");
+    let note = solidcore_step::topology::carried_note(&carried).unwrap();
+    assert_eq!(note, "1 B-spline edges that stop short of a vertex carried on straight to it (up to 2.600e-1 mm)");
 }
 
 /// Two cylinders of radius 17.65 and height 10, one on the other, whose axes are 1 um apart, in a
@@ -3740,6 +4027,64 @@ fn a_length_unit_the_file_cannot_state_is_named_in_the_warnings() {
     assert!(radian.iter().any(|w| w.contains("length unit #22") && w.contains("1 mm per unit")), "{radian:?}");
     let none = part("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
     assert!(none.iter().any(|w| w.contains("names no length unit") && w.contains("1 mm per unit")), "{none:?}");
+}
+
+/// A solid of one side face about z from radius 1 at z = 0 to radius `top` at z = 1, on the
+/// surface `side`, and two flat ends (`#961`). Both rim circles are trimmed by parameters.
+fn trimmed_rim_solid(top: f64, side: &str) -> String {
+    let turn = std::f64::consts::TAU;
+    let lean = top - 1.0;
+    let trims = format!("(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({turn:?})),.T.,.PARAMETER.");
+    format!(
+        "#900=CARTESIAN_POINT('',(1.,0.,0.));\n#901=CARTESIAN_POINT('',({top:?},0.,1.));\n#902=VERTEX_POINT('',#900);\n#903=VERTEX_POINT('',#901);\n\
+         #904=DIRECTION('',(0.,0.,1.));\n#905=DIRECTION('',(1.,0.,0.));\n#906=CARTESIAN_POINT('',(0.,0.,0.));\n#907=CARTESIAN_POINT('',(0.,0.,1.));\n\
+         #908=AXIS2_PLACEMENT_3D('',#906,#904,#905);\n#909=AXIS2_PLACEMENT_3D('',#907,#904,#905);\n\
+         #910=CIRCLE('',#908,1.);\n#911=CIRCLE('',#909,{top:?});\n\
+         #912=TRIMMED_CURVE('',#910,{trims});\n#913=TRIMMED_CURVE('',#911,{trims});\n\
+         #914=DIRECTION('',({lean:?},0.,1.));\n#915=VECTOR('',#914,1.);\n#916=LINE('',#900,#915);\n\
+         #920=EDGE_CURVE('',#902,#902,#912,.T.);\n#921=EDGE_CURVE('',#903,#903,#913,.T.);\n#922=EDGE_CURVE('',#902,#903,#916,.T.);\n\
+         #923=ORIENTED_EDGE('',*,*,#920,.T.);\n#924=ORIENTED_EDGE('',*,*,#922,.T.);\n#925=ORIENTED_EDGE('',*,*,#921,.F.);\n#926=ORIENTED_EDGE('',*,*,#922,.F.);\n\
+         #927=EDGE_LOOP('',(#923,#924,#925,#926));\n#928=FACE_OUTER_BOUND('',#927,.T.);\n#930={side};\n#931=ADVANCED_FACE('',(#928),#930,.T.);\n\
+         #940=DIRECTION('',(0.,0.,-1.));\n#941=AXIS2_PLACEMENT_3D('',#906,#940,#905);\n#942=PLANE('',#941);\n\
+         #943=ORIENTED_EDGE('',*,*,#920,.F.);\n#944=EDGE_LOOP('',(#943));\n#945=FACE_OUTER_BOUND('',#944,.T.);\n#946=ADVANCED_FACE('',(#945),#942,.T.);\n\
+         #950=PLANE('',#909);\n#951=ORIENTED_EDGE('',*,*,#921,.T.);\n#952=EDGE_LOOP('',(#951));\n#953=FACE_OUTER_BOUND('',#952,.T.);\n#954=ADVANCED_FACE('',(#953),#950,.T.);\n\
+         #960=CLOSED_SHELL('',(#931,#946,#954));\n#961=MANIFOLD_SOLID_BREP('Turned',#960);\n"
+    )
+}
+
+/// An angle unit the file leaves out is named in the warnings only where an angle is read: a
+/// cylinder has none, though its rims are trimmed circles (the edges' vertices bound them), a
+/// cone's face has its semi angle.
+#[test]
+fn a_missing_angle_unit_is_named_only_where_an_angle_is_read() {
+    let part = |angle: &str, top: f64, side: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &trimmed_rim_solid(top, side);
+        t += "#20=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNIT_ASSIGNED_CONTEXT((#21,#22))REPRESENTATION_CONTEXT('',''));\n";
+        t += &format!("#21=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));\n#22={angle};\n");
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#961),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        let import = step_import(&t).unwrap();
+        assert!(import.bodies[0].closed, "{:?}", import.warnings);
+        // A frustum of height 1 from radius 1 to `top`: pi (1 + top + top^2) / 3, the cylinder's
+        // pi at top = 1.
+        let want = std::f64::consts::PI * (1.0 + top + top * top) / 3.0;
+        let volume = measure(&import.bodies[0].body).unwrap().volume;
+        assert!(rel(volume, want) < 1e-6, "volume {volume}, want {want}");
+        import.warnings.into_iter().filter(|w| w.contains("angle unit")).collect::<Vec<_>>()
+    };
+    let radian = "(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.))";
+    let none = "(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))";
+    let cylinder = "CYLINDRICAL_SURFACE('',#908,1.)";
+    // Semi angle atan(1/2): the radius grows by half over the height of 1.
+    let cone = "CONICAL_SURFACE('',#908,1.,0.4636476090008061)";
+    assert!(part(none, 1.0, cylinder).is_empty());
+    assert!(part(radian, 1.5, cone).is_empty());
+    let noted = part(none, 1.5, cone);
+    assert_eq!(noted.len(), 1, "{noted:?}");
+    assert!(noted[0].contains("representation context #20") && noted[0].ends_with("angles are read as radians"), "{noted:?}");
 }
 
 /// A cube part (in cm) placed twice in a millimetre assembly: the file asks one brep item for
@@ -7839,6 +8184,28 @@ fn an_elliptic_ring_whose_seam_is_opposite_its_splines_start_keeps_its_volume() 
         let imp = step_import(text).unwrap();
         assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
         let m = measure(&imp.bodies[0].body).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
+    }
+}
+
+/// Rings of an elliptic tube on one closed rational spline surface whose first and last control
+/// points come out of the writer's arithmetic a rounding apart, their faces' seam away from the
+/// spline's start (#38249). One is a ring of revolution in three faces, which came in closed with
+/// 115.9774 mm³; the other is stretched along two axes and tilted, in two faces, and came in as
+/// open surfaces. The volume is Pappus' 2π · M · π · a · b, times the stretch, with M, a, b and the
+/// stretch as the files were written from them.
+#[test]
+fn elliptic_rings_whose_splines_ends_are_a_rounding_apart_are_whole_solids() {
+    for (text, faces, want) in [
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_ends_a_rounding_apart.step"), 3, 132.398945298),
+        (include_str!("../../../../tests/step-regressions/elliptic_ring_stretched_ends_a_rounding_apart.step"), 2, 44.484154720),
+    ] {
+        let imp = step_import(text).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap();
+        assert_eq!(m.faces, faces);
         assert!(rel(m.volume, want) < 1e-6, "volume {} vs {want}: {:?}", m.volume, imp.warnings);
     }
 }
