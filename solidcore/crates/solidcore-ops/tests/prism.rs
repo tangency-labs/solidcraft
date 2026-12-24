@@ -2045,7 +2045,7 @@ fn a_drilled_box_moved_is_the_prism_it_was() {
     let drilled = |r: f64| {
         let stock = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
         let cutter = make_cylinder([10.0, 10.0, -1.0], r, 12.0).unwrap();
-        solidcore_ops::boolean::boolean(stock, cutter, BooleanOp::Subtract)
+        boolean(stock, cutter, BooleanOp::Subtract)
             .unwrap()
             .unwrap()
     };
