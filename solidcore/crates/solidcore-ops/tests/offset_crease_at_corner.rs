@@ -9,7 +9,7 @@
 
 use solidcore_ops::boolean::boolean;
 use solidcore_ops::prism::extrude_planar_regions;
-use solidcore_ops::{offset_faces, Body, BooleanOp, CheckLevel};
+use solidcore_ops::{blend, offset_faces, Blend, Body, BooleanOp, CheckLevel, Corners};
 use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 /// The corner's x, and that of every crease.
@@ -137,4 +137,27 @@ fn a_crease_at_a_corner_stays_when_a_wall_beside_it_moves() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The first wall moved out 1.5 past a crease with the corner rounded 1. The corner goes to x = 23,
+/// where the part is 40 high on both sides of it, and the round stays clear of the crease at x = 20,
+/// so it adds 40 times the area between the walls and its arc: `tan(a / 2) - a / 2` for walls that
+/// turn by `a`, here `tan a = 1 / 2`.
+#[test]
+fn a_crease_at_a_rounded_corner_stays_when_a_wall_beside_it_moves() {
+    let (flat, upper) = ([0.0, 0.0], [-0.5, 0.0]);
+    let b = part(-0.5, flat, upper);
+    let edge = solidcore_ops::pick::edges(&b, &[[S, 0.0, 20.0]], 1e-6)
+        .unwrap()
+        .unwrap();
+    blend(&b, Blend::Round, &edge, &[1.0], &[], Corners::Filled).unwrap();
+    let order = b.to_record().unwrap().1;
+    let f = b.face_at(&order, [10.0, 0.0, 20.0], 1e-3).unwrap();
+    offset_faces(&b, &order, &[f.expect("a wall")], 1.5).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let half = 0.5_f64.atan() / 2.0;
+    let want = by_hand(-0.5, flat, upper, [1.5, 0.0]) + 40.0 * (half.tan() - half);
+    let got = b.volume(1e-10).unwrap();
+    assert!((got - want).abs() < 1e-7 * want, "{got}, not {want}");
 }
