@@ -172,3 +172,26 @@ fn a_second_move_never_cuts_a_small_lip_off() {
         }
     }
 }
+
+/// A waisted ring's end moved in and then a little farther out: its wall carried on round its arc
+/// makes a body the final check refuses, so it runs on straight, as before #37284.
+#[test]
+fn an_end_moved_in_and_out_again_builds() {
+    let (arc, turn, inner) = ([20.10067590179942, 19.571798382721923, 20.630689874928507, 4.750950352975526], 262.878_f64, 11.058118846127037);
+    let [r0, rm, r1, h] = arc;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [r0, 0], "through": [rm, h / 2.0], "end": [r1, h]}));
+    for line in [[[inner, 0.0], [inner, h]], [[r0, 0.0], [inner, 0.0]], [[r1, h], [inner, h]]] {
+        run(&mut s, "sketch.line", json!({"points": line}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "angle": format!("{turn} deg")}));
+    let at = |z: f64| json!([-10.310792548007244, 11.679262800699822, z]);
+    run(&mut s, "solid.offset_face", json!({"faces": [at(0.0)], "distance": -0.2331}));
+    run(&mut s, "solid.transform_face", json!({"face": at(-0.2331), "translate": [0, 0, 0.2491]}));
+    let volume = volume(&mut s);
+    let top = 0.2331 - 0.2491;
+    let want = below(arc, turn, top) - turn * std::f64::consts::PI / 360.0 * inner * inner * (h - top);
+    assert!((volume - want).abs() < 1e-7 * want, "{volume} against {want}");
+}
