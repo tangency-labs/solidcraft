@@ -9,7 +9,9 @@ use cad_values::{Plane, Vec2};
 use serde_json::{Value, json};
 use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
-use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, END_TOL, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within};
+use solidcraft_sketch::{
+    ConstraintKind, Curve, CurveKind, END_TOL, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within, touches_by_corner,
+};
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
 use super::sketch_store;
@@ -5517,7 +5519,7 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
             // At a smooth corner that is almost tangent the copies always meet, but rounding can hide
             // it: a round there would turn all the way about the corner (#38542). The offset's
             // refresh does the same.
-            found = intersections_within(&piece_shape(x), &piece_shape(y), TOL * 10.0);
+            found = touches_by_corner(&piece_shape(x), start_of(x), (e, s0), &piece_shape(y), end_of(y), TOL * 10.0);
         }
         let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
         Some(match (meet, touch(k, l)) {

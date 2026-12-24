@@ -322,6 +322,25 @@ fn an_almost_tangent_line_and_arc_offset_without_a_round_and_a_notch_with_one() 
         let state = session.model.state();
         assert_eq!(state.sketch(sketch).unwrap().sketch.offsets.last().unwrap().outputs.len(), 3, "{distance} mm");
     }
+    // Two short arcs that turn back on themselves: their copies part by 0.001 mm at the corner and
+    // come within 5e-7 of touching 0.1 mm past the arcs' ends, which is not where they join.
+    let mut session = crate::session();
+    run(&mut session, "sketch.create", json!({"plane":"XY","name":"Cusp"}));
+    let sketch = session.active_sketch.unwrap();
+    let (first, second) = ([0.009999998333333416, -0.000004999999582366854], [0.009998098393657636, -0.0001949876339857326]);
+    run(&mut session, "sketch.arc.center_point", json!({"center":[0,-10],"start":first,"end":[0,0]}));
+    run(&mut session, "sketch.arc.center_point", json!({"center":[0.1999866669333308, 9.998000066665778],"start":[0,0],"end":second}));
+    run(&mut session, "sketch.offset", json!({"curves":["a1"],"distance":0.0005002458333478105,"side":[-1,0]}));
+    let state = session.model.state();
+    let sk = &state.sketch(sketch).unwrap().sketch;
+    let outputs = &sk.offsets.last().unwrap().outputs;
+    assert_eq!(outputs.len(), 3, "a round joins the copies");
+    for output in outputs {
+        let CurveKind::Arc { a, b, .. } = sk.curves[sk.curve_index(output).unwrap()].kind else { panic!("{output} is no arc") };
+        for point in [a, b] {
+            assert!(sk.points[point].pos.dist(Vec2::ZERO) < 0.011, "{output} ends away from the arcs: {:?}", sk.points[point].pos);
+        }
+    }
 }
 
 /// A curve drawn from a corner of an offset of lines and arcs gets a point of its own there,
