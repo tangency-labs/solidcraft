@@ -1978,6 +1978,10 @@ struct NearFace {
     /// A box that holds whatever a solve on the face answers; `None` where there is none: the
     /// face is never ruled out.
     held: Option<Extent3d>,
+    /// Whether the loose box the solver looks the face up by holds the whole of it. Where it does
+    /// not (a bulge between interior knots, [`whole_face_box`]), a solve with a known distance
+    /// would pass the face over by that box, so it is asked without one.
+    bounded: bool,
     /// The rectangle of its parameters the face is trimmed to, where it is one.
     rectangle: Option<Extent2d>,
     /// Whether the side its surface's normal points to and the other one are material.
@@ -2083,7 +2087,14 @@ pub fn nearest_face_distances(
         let made = Shape::new(k, &(id, &*brep), &[], &[(id, face)], &[], &[]);
         #[cfg(test)]
         let made = forced::on_shape(near.len(), made);
+        let loose = probe(face_reach_box(k, brep, face))?;
         let held = probe(whole_face_box(k, brep, face))?.filter(Extent3d::is_defined);
+        // (to the tolerance the solve looks past the box by)
+        let past = probe(face_reach_tolerance(brep, face))?.unwrap_or_default();
+        let bounded = match (&loose, &held) {
+            (Some(loose), Some(held)) => held.is_contained_by(loose, past),
+            _ => false,
+        };
         let held = match (held, probe(widest_tolerance(brep, face))?) {
             (Some(mut held), Some(tol)) => {
                 held.expand_absolute(tol);
@@ -2095,6 +2106,7 @@ pub fn nearest_face_distances(
             face,
             shape: probe(made)?,
             held,
+            bounded,
             rectangle: trim.filter(|t| t.rectangular).map(|t| t.uv_domain),
             sides: [up, down],
         });
@@ -2110,6 +2122,7 @@ pub fn nearest_face_distances(
         let Some((n, shape)) = near.get(at).and_then(|n| Some((n, n.shape.as_ref()?))) else {
             return Ok(FaceAnswer::Missing);
         };
+        let known = known.filter(|_| n.bounded);
         let solved = face_point_solution(k, shape, &objects, (id, n.face), p, known);
         #[cfg(test)]
         let solved = forced::on_solve(at, j, solved);
@@ -4189,7 +4202,8 @@ mod tests {
     /// A face quadratic in U and linear in V with an interior V knot, flat at z = 0 but for its
     /// middle, which reaches z = 1 while its edges stay at 0 (as in `contact_crossings`), under a
     /// flat face at z = 1.4: the top of the bulge lies on the first and 0.4 from the second, which
-    /// is asked first. By its edges' box alone the bulge would be 1 away and passed over.
+    /// is asked first. By its edges' box alone the bulge would be 1 away and passed over, by the
+    /// search over the faces and by the solve on that face, once 0.4 is known.
     #[test]
     fn nearest_face_distances_reach_a_face_that_bulges_between_its_edges() {
         use crate::geom::tol::USE_DEFAULT;
