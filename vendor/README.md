@@ -135,10 +135,6 @@ SolidCraft changes to egui and eframe:
   each platform's code (`other_button_number`) and the web runner its `button` 5 and up, where
   upstream drops them. Tests: `buttons_are_numbered_in_order` (egui) and
   `further_mouse_buttons_reach_egui_by_number` (egui-winit).
-- `crates/egui-winit/src/lib.rs`: a mouse button released after the pointer left the window reaches
-  egui, where the pointer was when it left (`button_event_pos`). Upstream drops it, so the button
-  stayed down until the next press (#35589). Test:
-  `a_release_outside_the_window_is_reported_where_the_pointer_left`.
 - `crates/egui/src/data/input/viewport_info.rs`, `crates/egui-winit/src/lib.rs`
   (`update_viewport_info`): `ViewportInfo::native_window`, the handle of the native window a
   viewport is shown in (the `HWND` on Windows, `None` elsewhere). Windows asks a window what is

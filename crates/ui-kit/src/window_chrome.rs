@@ -486,6 +486,8 @@ const BUTTONS: [PointerButton; 3] = [PointerButton::Primary, PointerButton::Seco
 /// grab took the release), and a press of a button egui still holds means its release was lost.
 /// The window's right and bottom edges are outside it, and a leave reported again while the
 /// pointer is already outside (Windows has two ways of reporting one) is no new leave (#35589).
+/// A release right after such a leave, with no motion between, does not reach egui: that drag goes
+/// on when the pointer comes back, and the next press of the button ends it.
 /// Either way the stale press is let go first, away from where it was pressed so it is no click.
 fn release_lost_presses(ctx: &egui::Context, raw: &mut egui::RawInput, pen_touches: &[egui::TouchId]) {
     let window = raw.screen_rect.unwrap_or_else(|| ctx.viewport_rect());
@@ -1624,26 +1626,29 @@ mod tests {
         }
     }
 
-    /// The same way out, but the button is let go outside after the repeated leave: the release is
-    /// reported where the pointer left, ends the drag there, and nothing is held on the way back.
+    /// The same way out, but the button is let go outside right after the repeated leave, where the
+    /// release does not reach egui: the drag goes on when the pointer comes back, and the next
+    /// press of the button ends it and is a press of its own.
     #[test]
-    fn a_widgets_drag_released_outside_after_a_repeated_leave_ends_there() {
-        let (at, out) = (pos2(50.0, 290.0), pos2(450.0, 290.0));
+    fn a_drag_whose_release_is_lost_after_a_repeated_leave_ends_at_the_next_press() {
+        let (at, out, back) = (pos2(50.0, 290.0), pos2(450.0, 290.0), pos2(200.0, 150.0));
         let mut h = Hooked::new();
-        let stopped = std::cell::Cell::new(false);
+        let dragged = std::cell::Cell::new(false);
         let widget = |ui: &mut egui::Ui| {
             let response = ui.interact(Rect::from_center_size(at, vec2(20.0, 16.0)), egui::Id::unique("edge-drag"), egui::Sense::drag());
-            stopped.set(response.drag_stopped());
+            dragged.set(response.dragged());
         };
         h.frame(vec![Event::PointerMoved(at)], true, widget);
         h.frame(h.press(at, Default::default()), true, widget);
         h.frame(vec![Event::PointerGone, Event::PointerMoved(out)], true, widget);
         h.frame(vec![Event::PointerGone], true, widget);
-        assert!(!stopped.get());
-        let up = Event::PointerButton { pos: out, button: PointerButton::Primary, pressed: false, modifiers: Default::default() };
+        h.frame(vec![Event::PointerMoved(back)], true, widget);
+        assert!(dragged.get(), "nothing said the button was let go");
+        h.frame(h.press(back, Default::default()), true, widget);
+        assert!(!dragged.get(), "the next press ends the drag");
+        assert!(h.ctx.input(|i| i.pointer.primary_down()), "and is held itself");
+        let up = Event::PointerButton { pos: back, button: PointerButton::Primary, pressed: false, modifiers: Default::default() };
         h.frame(vec![up], true, widget);
-        assert!(stopped.get(), "the release ends it");
-        h.frame(vec![Event::PointerMoved(pos2(200.0, 290.0))], true, widget);
         assert!(!h.ctx.input(|i| i.pointer.primary_down()));
     }
 
