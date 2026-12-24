@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use solidcore_record::brep::Brep;
+use solidcore_record::brep::{Brep, Loop};
 
 use super::parallel::{Part, placed, record_part, workers};
 use super::{ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, M4, StepImport, StepMetadata, StepNode};
@@ -523,6 +523,37 @@ pub fn records_noted(mut records: ImportRecords, imp: &StepImport, notes: Vec<St
     let noted = Arc::new(noted);
     super::remember((digest.hash, digest.bytes, None), false, &noted, digest.bytes <= super::KEEP_SMALL_BYTES);
     Ok((records, noted))
+}
+
+/// `records` with the tolerance of each edge raised to the gap its record really has between the
+/// edge and a face it bounds, where that is more than its tolerance and at most `most` mm. For a
+/// body an earlier version built and saved with such a gap (#39228): the reader
+/// ([`checked_record_brep`]) takes a gap the record states, and refuses one it does not. `None`
+/// where nothing is to be raised, and where something else is wrong with the records or a gap is
+/// larger.
+#[must_use]
+pub fn records_stating_their_gaps(records: &ImportRecords, most: f64) -> Option<SharedRecords> {
+    use solidcore_ops::record_check::{Mismatch, Problem, Record, agreement};
+    let mut stated = records.clone();
+    let mut raised = false;
+    for brep in stated.bodies.iter_mut().filter_map(|b| b.brep.as_mut()) {
+        // An edge is looked at in three places in each of its uses.
+        let uses: usize = brep.faces.iter().flat_map(|f| &f.loops).map(|l| if let Loop::Edges { edges } = l { edges.len() } else { 0 }).sum();
+        let mut left = uses.saturating_mul(3);
+        while let Err(Mismatch { record, problem }) = agreement(brep) {
+            let (Record::Use { face, r#loop, position }, Problem::Off { gap, .. }) = (record, problem) else { return None };
+            if !(gap <= most) || left == 0 {
+                return None;
+            }
+            left -= 1;
+            let Some(Loop::Edges { edges }) = brep.faces.get(face as usize)?.loops.get(r#loop as usize) else { return None };
+            let edge = edges.get(position as usize)?.edge as usize;
+            // A hundredth more, for what lies between the places looked at.
+            brep.edges.get_mut(edge)?.tolerance = 1.01 * gap;
+            raised = true;
+        }
+    }
+    raised.then(|| SharedRecords::new(stated))
 }
 
 /// Zero-allocation streaming sink that computes the `DefaultHasher` key, exact byte length and
