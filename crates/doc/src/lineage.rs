@@ -1842,7 +1842,7 @@ pub(crate) fn order_lumps(bodies: &mut crate::BodySlice, origin: &Arc<crate::nam
 /// (`ModelBody::separated_from`) into the family of the body it was split off (#37253). A pattern
 /// joins copy by copy: one copy's join splits the piece off, and a later copy that doesn't meet
 /// the piece makes the rest again, so the two no longer come from one stage of the record.
-fn gather_separated(bodies: &[crate::ModelBody], feature: u64, families: &mut Vec<Vec<usize>>) {
+fn gather_separated(bodies: &crate::BodySlice, feature: u64, families: &mut Vec<Vec<usize>>) {
     for (i, b) in bodies.iter().enumerate() {
         let Some((parent, _)) = b.separated_from.as_ref().filter(|(_, join)| *join == feature) else { continue };
         let Some(rest) = bodies.iter().position(|b| b.name == *parent).filter(|rest| *rest != i) else { continue };
