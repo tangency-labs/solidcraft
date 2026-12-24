@@ -1093,7 +1093,6 @@ fn halves_in_u(piece: &Piece) -> [Piece; 2] {
     let half = |h: [Bernstein2; 4], uv: [f64; 4]| Piece {
         h,
         err,
-        unweighted: None,
         lower: 0.0,
         depth: piece.depth + 1,
         uv,

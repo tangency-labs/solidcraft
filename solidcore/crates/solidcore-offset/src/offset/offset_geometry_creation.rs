@@ -936,14 +936,6 @@ pub trait OffsetExecutive<O> {
     fn refines_rounded_thread_corners(&self) -> bool {
         false
     }
-    /// Not upstream (solidcraft#34749): the point where the offsets of the faces around the
-    /// original vertex `vertex` meet, where it was worked out before they were mated (the end of
-    /// a strip's closed part, `closing_strips`); `None` unless the adapter says so.
-    fn known_corner(&self, vertex: O) -> Option<Point3> {
-        let _ = vertex;
-        None
-    }
-
     /// Not upstream (tangency-labs/solidcraft#36673): whether an edge of a local operation ends
     /// on the kept edge of two faces that meet within [`BLUNT_EDGE_DEG`] of tangentially;
     /// `false` unless the adapter says so.
@@ -3414,15 +3406,10 @@ fn repeats(
     Ok(false)
 }
 
-/// How many times finer than the rest an edge is intersected that ends at a corner worked out
-/// before the mating ([`OffsetExecutive::known_corner`]).
-const KNOWN_CORNER_MARCH: f64 = 64.0;
-
 /// How many times the tolerance apart two traces of one branch may lie ([`one_band`]). A trace
 /// within `d` of two surfaces that meet at the angle `θ` is within `d / sin θ` of their
 /// intersection, so where the surfaces are nearly tangent the traces part by many times `d`. The
-/// two traces of a mitre of #25995's dome, shelled 2.999, 2.9999 and 4 mm thick, part by 4 to
-/// 16 times it.
+/// two traces of a mitre of #25995's dome part by 4 to 16 times it.
 const TRACE_SPREAD: f64 = 64.0;
 
 /// Not upstream (#34749): whether pieces `a` and `b` of `ssi` are proved to trace one curve of the
@@ -3439,8 +3426,8 @@ const TRACE_SPREAD: f64 = 64.0;
 /// [`MAX_HALVINGS`] times in all, widest first. Nothing is read at samples; what is not proved
 /// keeps both pieces.
 ///
-/// Pinned by the engine's `the_dome_of_25995_shells_at_every_wall`: without it an edge of the
-/// 2.999, 2.9999 and 4 mm walls ends at the tangent point where its branch comes twice, and
+/// Pinned by the engine's `the_dome_of_25995_shells`: without it an edge of the 2.999 and 4 mm
+/// walls with the bottom open ends at the tangent point where its branch comes twice, and
 /// those walls are refused. And by `two_curves_with_a_third_midway_between_them_stay_two`: with the
 /// middles between them read at four points of each knot span, one of the two was dropped.
 ///
@@ -7380,40 +7367,6 @@ impl OffsetGeometryCreation {
                 }
             } // end 2nd iteration branch
 
-            // Not upstream (solidcraft#34749): the end of a strip's closed part
-            // (`closing_strips`), where the offsets of the strip and of its two neighbours meet
-            // at a fraction of a degree. Each edge there cut by the third offset would end
-            // where the solve's tolerance let it, hundredths of a millimetre from the others;
-            // the corner was worked out from the three surfaces, and every edge ends at it.
-            if let Some(corner) = executive.known_corner(base_vertex) {
-                let tol_3d = self.this_approx_tol_3d * 10.0;
-                let feet = Self::point_solve(
-                    k,
-                    brep,
-                    curve_3d,
-                    SolverOperation::Minimize,
-                    corner,
-                    tol_3d,
-                    Some(tol_3d),
-                    SolutionRequested::All,
-                )?;
-                let nearest = feet
-                    .as_slice()
-                    .iter()
-                    .min_by(|a, b| a.start.solution_value.total_cmp(&b.start.solution_value));
-                if let Some(foot) = nearest {
-                    let param = foot.start.param(0)?;
-                    trim_ivl.add_value(param);
-                    if let Some(end) = ends.get_mut(i) {
-                        *end = param;
-                    }
-                    if let Some(cut) = cuts.get_mut(i) {
-                        *cut = true;
-                    }
-                    continue;
-                }
-            }
-
             if executive.refines_thread_corners()
                 && !executive.is_kept_pinch(base_vertex)
                 && !brep.edge_is_closed(base_edge)?
@@ -10566,23 +10519,6 @@ impl OffsetGeometryCreation {
         // locals for surf/surf intersection
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
         let mut march_tol = ssi_tol;
-        // Not upstream (solidcraft#34749): at a corner worked out before the mating the two
-        // surfaces cross at a fraction of a degree, so a curve within the tolerance of both can
-        // lie many times that beside their intersection, and end off the corner
-        let vertices = [
-            brep.edgeuse_vertex(edgeuse)?,
-            match brep.edgeuse_mate(edgeuse)? {
-                Some(mate) => brep.edgeuse_vertex(mate)?,
-                None => None,
-            },
-        ];
-        if vertices
-            .into_iter()
-            .flatten()
-            .any(|v| executive.known_corner(v).is_some())
-        {
-            march_tol = ssi_tol / KNOWN_CORNER_MARCH;
-        }
         if executive.refines_thread_corners() {
             let supports = [surface_of(brep, surf1)?, surface_of(brep, surf2)?];
             if supports.iter().any(|surface| {
@@ -14702,7 +14638,7 @@ mod tests {
     /// the tolerance and their deviations allow. Everything between them lies on both planes to
     /// that measure, so they are one curve, and the later is dropped. Kept, the join through the
     /// tangent point beside them saw two ways on and took none, and the edge ended there: the
-    /// 2.999, 2.9999 and 4 mm walls of #25995's dome were refused.
+    /// 2.999 and 4 mm walls of #25995's dome with its bottom open were refused.
     #[test]
     fn one_branch_traced_twice_between_nearly_tangent_surfaces_is_one_curve() {
         let k = Kernel::default();
