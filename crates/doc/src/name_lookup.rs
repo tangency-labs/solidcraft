@@ -4384,9 +4384,14 @@ mod tests {
         add([0., 0., 0.], ["110", "60", "4"], Operation::NewBody);
         add([30., 0., 4.], ["2", "60", "20"], Operation::Join);
         add([50., 40., 4.], ["40", "2", "20"], Operation::Join);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let opts = crate::midsurface::Options { max_thickness: 7., ..Default::default() };
+        let pairs = crate::midsurface::analyze(&model.state().bodies[0].body, &opts).unwrap().pairs;
+        let faces = pairs.iter().flat_map(|pair| pair.points).map(|[x, y, z]| crate::FacePick(Vec3::new(x, y, z))).collect();
         let midsurface = FeatureKind::SurfaceMidsurface {
             body: None,
-            faces: vec![crate::FacePick(Vec3::new(80., 20., 4.))],
+            faces,
             max_thickness: "7".into(),
             min_thickness: None,
             min_aspect: None,
@@ -4397,7 +4402,6 @@ mod tests {
             tolerance: None,
         };
         let id = doc.add_feature(midsurface, None).unwrap();
-        let mut model = Model::new();
         model.evaluate(&doc);
         let st = model.state();
         let (at, sheets) = st.bodies.iter().enumerate().find(|(_, b)| b.body.is_surface()).unwrap();
