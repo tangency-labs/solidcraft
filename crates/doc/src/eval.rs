@@ -22029,13 +22029,17 @@ fn hole_reach(
     // the wall's thickness) is a through hole. Exact classification in the bodies there: material
     // just above the bottom, air just past it; a point within a body's tolerance of its boundary
     // is neither, and the hole is then not taken to exit there; nor is it where the kernel
-    // cannot tell.
+    // cannot tell. Those two points are `eps` away, which on a large part is far more than a
+    // floor a design can leave, so the floor is asked for too: none may be left between the
+    // bottom and the face it comes out of ([`floor_under`]). A floor 0.00002 thick under a block
+    // 25 deep, or 0.01 thick under one 25000 deep, was drilled through (#38450).
     let at = |h: f64| *position + dir * (-h);
     let eps = size * 1e-6;
     let classes = |h: f64| hole_point_classes(st, at(h), mesh_scope).collect::<std::result::Result<Vec<_>, _>>();
     let exits = depth.is_some()
         && classes(bottom + eps).is_ok_and(|c| c.contains(&kernel::PointClass::Inside))
-        && classes(bottom - eps).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
+        && classes(bottom - eps).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside))
+        && !floor_under(st, at(bottom), dir, |b| !b.body.is_mesh() || in_hole_scope(mesh_scope, b));
     // Its bore runs on past the exit face as it does above the entry, never to the material
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
     // crossed it and the cut left half of it across the exit (#17873).
@@ -22168,10 +22172,11 @@ fn countersink_cuts(rc: f64, r: f64, rb: f64) -> Option<bool> {
 /// it is then cut as deep as it says. `reach` is the hole's own.
 fn recess_past_exit(st: &ModelState, position: &Vec3, dir: Vec3, recess: f64, rc: f64, reach: f64, cut: &[String]) -> Option<f64> {
     let size = hole_axis_size(st, position, dir);
-    // Nearly every recess ends inside the material, which one point past its floor tells.
-    let past = *position + dir * (recess + size * 1e-6);
-    let mut cuts = st.bodies.iter().filter(|b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name)) && may_hold(b, past));
-    if cuts.any(|b| matches!(b.body.classify_point(past), Ok(kernel::PointClass::Inside))) {
+    // Nearly every recess ends inside the material, which its floor tells ([`floor_under`]): a
+    // layer left under it stays. A point a millionth of the part past the floor was asked, which
+    // on a large part lies past the exit face under a layer 0.00002 thick, and the comparison
+    // below, at a billionth of the part, then took the floor to lie on that face (#38449).
+    if floor_under(st, *position + dir * recess, dir, |b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name))) {
         return None;
     }
     let FarExit::At(exit) = hole_last_exit(st, position, dir, reach, cut) else { return None };
@@ -22186,6 +22191,21 @@ fn recess_past_exit(st: &ModelState, position: &Vec3, dir: Vec3, recess: f64, rc
     }
     let (run, near) = hole_run_on(st, &exit_plane, rc, (size * 0.01).max(0.1), cut);
     near.is_empty().then_some(exit + run)
+}
+
+/// Whether material is left under `bottom`, the floor of a hole or of its recess drilled along
+/// `dir`, in the bodies `asked` picks: a layer between it and the face the hole would come out
+/// of. A point within a body's tolerance of a face is on it, so a layer as thick as the
+/// tolerance (0.00002 under a 2e-5 body) puts the floor itself on the face; the point is taken
+/// half a tolerance back up the hole, where only a layer thinner than half the tolerance, or
+/// none, leaves it on the face or in the air (#38450, #38449). Exact: the bodies classify it.
+fn floor_under(st: &ModelState, bottom: Vec3, dir: Vec3, asked: impl Fn(&ModelBody) -> bool) -> bool {
+    st.bodies.iter().filter(|b| asked(b) && may_hold(b, bottom)).any(|b| {
+        let up = bottom - dir * (b.body.tolerance() / 2.0);
+        #[cfg(test)]
+        cost_tests::count(|c| c.hole_points += 1);
+        matches!(b.body.classify_point(up), Ok(kernel::PointClass::Inside))
+    })
 }
 
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the

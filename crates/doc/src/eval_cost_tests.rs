@@ -6365,7 +6365,9 @@ fn plate_hole_among_bodies(others: usize, under: bool) -> (f64, Option<f64>, Cou
 /// comes out there (#17873), in the bodies whose boxes hold those points only (#19946). It
 /// classified both points in every body of the design: 2 x 21 classifications with 20 boxes far
 /// away, which in a design of hundreds of imported parts cost minutes for each evaluation of its
-/// holes. A body touching the plate where the hole ends is still asked.
+/// holes. A body touching the plate where the hole ends is still asked. A hole that comes out
+/// there asks one point more, half a tolerance above its bottom, to know that it leaves no floor
+/// (#38450), in the same bodies.
 #[test]
 fn a_hole_classifies_its_bottom_in_the_bodies_there_only() {
     let through = 20_000.0 - std::f64::consts::PI * 1.5 * 1.5 * 2.0;
@@ -6373,7 +6375,7 @@ fn a_hole_classifies_its_bottom_in_the_bodies_there_only() {
         let (plate, under, work) = plate_hole_among_bodies(others, false);
         assert!((plate - through).abs() < 1e-6 * through, "{others} boxes: {plate}");
         assert_eq!(under, None);
-        assert_eq!(work.hole_points, 2, "{others} boxes: {work:?}");
+        assert_eq!(work.hole_points, 3, "{others} boxes: {work:?}");
     }
     let (plate, under, work) = plate_hole_among_bodies(20, true);
     assert!((plate - through).abs() < 1e-6 * through, "{plate}");
