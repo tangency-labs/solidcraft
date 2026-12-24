@@ -1578,6 +1578,12 @@ pub struct ListedJoint {
     pub angle: f64,
     /// Whether the joint is suppressed (it places nothing).
     pub suppressed: bool,
+    /// Whether the joint places nothing now though it isn't suppressed itself: a part it joins is
+    /// not placed (the active configuration suppresses it, or the pattern that placed it is
+    /// suppressed or rolled back), or the position marker it is held from is rolled back. Left
+    /// out when it isn't.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inactive: bool,
     /// Whether the joint is shown in the viewport.
     pub visible: bool,
     /// The direction in the world along which `offset` is measured (a's frame z), `null` when a's

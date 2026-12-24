@@ -213,7 +213,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
          joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); inactive?: true (it places nothing now, though suppressed is false: a part it joins is not placed, as when the active configuration suppresses it); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -791,22 +791,25 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
 
 /// Joint chains joined to nothing grounded, which the solver holds afloat: each chain's
 /// occurrences and joints, by name.
-fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
+///
+/// `active` is the design's active assembly, the one solved: a joint on a part that is not placed
+/// now (the active configuration suppresses it) holds nothing afloat (#38976).
+fn floating_chains(s: &Session, active: &Document, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
     let placed = |o: u64| sol.reaches_ground(o);
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
-    let held = s.doc.held_joints(&s.model.state());
+    let held = active.held_joints(&s.model.state());
     let held_ids: BTreeSet<u64> = held.iter().map(|h| h.id).collect();
     let own = |j: &Joint| !held_ids.contains(&j.id);
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
-    for j in s.doc.assembly.joints.iter().chain(&held).filter(|j| !j.suppressed && !errors.contains(&j.id)) {
+    for j in active.assembly.joints.iter().chain(&held).filter(|j| !j.suppressed && !errors.contains(&j.id)) {
         if !placed(j.a.occurrence) && !placed(j.b.occurrence) {
             next.entry(j.a.occurrence).or_default().push((j.b.occurrence, j));
             next.entry(j.b.occurrence).or_default().push((j.a.occurrence, j));
         }
     }
-    let ends: BTreeSet<u64> = s.doc.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    let ends: BTreeSet<u64> = active.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
     // As `occurrence_name` finds them, from one look at the design.
     let mut names = HashMap::new();
     for o in &s.doc.occurrences {
@@ -5387,7 +5390,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let mut omitted = Omitted::default();
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
-    let vals = active_joint_values(&s.doc);
+    let active = s.doc.active_assembly();
+    let vals = joints::joint_values(&active.assembly);
+    let taken: BTreeSet<u64> = active.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| j.id).collect();
     // Each row's frames from lookups made once: a search of the design for each took seconds.
     let origins = joints::OriginResolver::new(&s.doc, &st);
     let js: Vec<ListedJoint> = s
@@ -5430,6 +5435,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 angle: expr::round_reported(j.angle.to_degrees()),
                 offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
+                inactive: !j.suppressed && !taken.contains(&j.id),
                 visible: s.joint_visible(j.id),
                 frame_a,
                 frame_b: world(&j.b, false),
@@ -5440,7 +5446,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let mut solved = solve_report(&sol, p);
     filter::narrow_dof(&mut solved.dof, rows.occurrence_set(), bool_(p, "dof_free_only").unwrap_or(false), &mut omitted);
-    let mut floating = floating_chains(s, &sol);
+    let mut floating = floating_chains(s, &active, &sol);
     if rows.any() {
         // Only the chains holding a joint the filters keep, by id: two joints can share a name.
         let kept: BTreeSet<u64> = js.iter().map(|j| j.id).collect();

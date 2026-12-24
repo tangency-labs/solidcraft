@@ -3717,6 +3717,39 @@ fn a_filtered_list_tells_floating_chains_apart_by_joint_not_name() {
     assert_eq!(l["omitted"]["floating"], 1, "{l}");
 }
 
+/// Parts the active configuration suppresses are not floating, and the joints on them are listed
+/// as inactive, with their own `suppressed` as it was (#38976). A chain still placed floats as
+/// before, and so does what is left of a chain that loses its grounded part.
+#[test]
+fn joints_on_parts_a_configuration_suppresses_are_inactive_and_not_floating() {
+    let mut s = Session::default();
+    for (i, name) in ["Base", "Gear", "Belt", "P", "Q"].into_iter().enumerate() {
+        part(&mut s, name, [20.0 * i as f64, 0.0, 0.0]);
+    }
+    let [base, gear, belt] = ["Base", "Gear", "Belt"].map(|name| occ(&s, name));
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    pin(&mut s, "rigid", "Gear on Base", "Base", "Gear", Vec3::new(20.0, 1.0, 1.0), Vec3::Z);
+    pin(&mut s, "rigid", "Belt on Gear", "Gear", "Belt", Vec3::new(40.0, 1.0, 1.0), Vec3::Z);
+    pin(&mut s, "slider", "Glide", "P", "Q", Vec3::new(80.0, 1.0, 1.0), Vec3::X);
+    run(&mut s, "config.configure", json!({"occurrences": [base, gear, belt]}));
+    let key = |id: u64| format!("suppress_occurrence:{id}");
+    run(&mut s, "config.row", json!({"name": "Off", "from": "Default", "values": {key(gear): true, key(belt): true}}));
+    run(&mut s, "config.row", json!({"name": "No base", "from": "Default", "values": {key(base): true}}));
+    let glide = json!({"occurrences": ["P:1", "Q:1"], "joints": ["Glide"]});
+    let left = json!({"occurrences": ["Gear:1", "Belt:1"], "joints": ["Belt on Gear"]});
+    let listed = |s: &mut Session, row: &str| {
+        run(s, "config.activate", json!({"row": row}));
+        let l = run(s, "joint.list", json!({}));
+        let joints = l["joints"].as_array().unwrap();
+        assert!(joints.len() == 3 && joints.iter().all(|j| j["suppressed"] == false), "{l}");
+        let inactive: Vec<String> = joints.iter().filter(|j| j["inactive"] == true).map(|j| j["name"].as_str().unwrap().to_string()).collect();
+        (inactive, l["floating"].clone())
+    };
+    assert_eq!(listed(&mut s, "Default"), (vec![], json!([glide])));
+    assert_eq!(listed(&mut s, "Off"), (vec!["Gear on Base".to_string(), "Belt on Gear".to_string()], json!([glide])));
+    assert_eq!(listed(&mut s, "No base"), (vec!["Gear on Base".to_string()], json!([left, glide])));
+}
+
 /// `quiet: true` leaves the per-occurrence lists out of joint answers, and `moved` says whether
 /// a drive moved anything: driving a joint to where it is moves nothing, with no reason given.
 #[test]
