@@ -188,6 +188,10 @@ const NO_READ_BACK: &[&str] = &[];
 /// and `ball_two_flats_seam_runs_on_to_a_pole.step` each have one such arc too. Theirs was measured
 /// from the equator already, and its axis and reference direction are now worked out from the sphere's
 /// frame: of all their lines only those two DIRECTIONs differ, by at most 2.3e-16 in a number.
+/// `ball_two_holes_one_touching_the_seam.step` has one too. Its reference direction, worked out from
+/// the sphere's frame, is (1, 0, 0) where it was (1, 0, -0). That is a direction the file already
+/// has, so the export has one DIRECTION less and the lines after it are numbered one lower. Every
+/// other line is the same text.
 #[rustfmt::skip]
 const DIGESTS: &[(&str, &str)] = &[
     ("solidcore/crates/solidcore-step/tests/fixtures/ball-seam-in-two-arcs.step", "49e061c0f07fcd59"),
@@ -238,7 +242,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-regressions/ball_through_hole_beside_flat_axes_turned.step", "269544dbc5ace452"),
     ("tests/step-regressions/ball_through_hole_seams_in_two_and_three_edges.step", "8c11e609432bf566"),
     ("tests/step-regressions/ball_two_flats_seam_runs_on_to_a_pole.step", "822ab99e97d14f8b"),
-    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "5b50e1879221c959"),
+    ("tests/step-regressions/ball_two_holes_one_touching_the_seam.step", "2f0c71cd65267387"),
     ("tests/step-regressions/bar_stepped_end_sloped.step", "9321edb557e6fba3"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "8874302889a04b64"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "7614453f81959c23"),
