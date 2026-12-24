@@ -186,6 +186,27 @@ or a folder whose subfolders are library folders (`folder`), named by its whole 
 computer or a network share (never a relative path or a device). Libraries are used in that order; a
 library whose id an earlier one has is listed as unavailable, naming the first.
 
+A file in `materials/` holds an entry in the catalog's shape (`id`, `revision`, `provenance`,
+`definition`), or a material card alone, the shape the built-in cards are written in:
+
+```json
+{"id": "al-2024-t3-sheet", "look": "appearance-aluminum-satin", "card": {"schema_version": 3}}
+```
+
+(The card is shortened here; `docs/physical-material-cards.md` describes it.) SolidCraft
+makes the entry when it reads the file:
+
+- the entry's id is the library's id, `/` and the file's `id`;
+- its name is the card's `designation` and its density is the card's `density`, which it must have;
+- its provenance is the library's;
+- `look` names an appearance by its id within the library's own `appearances/`, or else a built-in
+  one. It may be `null`. A card that names an appearance of its library that can't be used is
+  refused with it;
+- its revision is computed, so a change to the card, its appearance or the library's provenance gives
+  the entry a new one.
+
+SolidCraft never writes this shape: an entry changed in the app is saved in the catalog's shape.
+
 The app scans each place on a thread of its own: at start, when the list changes and on
 `library.places.refresh`. The window never waits for a scan. A library place follows the network
 rules a design's links follow. A scan reads at most:

@@ -1191,11 +1191,27 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
     past
 }
 
+/// Why a flat export finds no built sketch `id`, and what builds it again (#35227): the sketch is
+/// suppressed, or it is after the history marker. Any other cause keeps the plain refusal.
+fn not_built(s: &Session, id: u64) -> EngineError {
+    let Some((at, f)) = s.doc.features.iter().enumerate().find(|(_, f)| f.id == id) else {
+        return EngineError::Other("that sketch is not evaluated".into());
+    };
+    let why = if f.suppressed {
+        format!("`{}` is suppressed, so it is not built: unsuppress it to export it", f.name)
+    } else if s.doc.marker.is_some_and(|marker| at >= marker) {
+        format!("`{}` is after the history marker, so it is not built: move the marker past it to export it", f.name)
+    } else {
+        "that sketch is not evaluated".to_string()
+    };
+    EngineError::Other(why)
+}
+
 fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_dxf";
     let id = sketch_store::target(s, p, cmd)?;
     let st = s.model.state();
-    let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+    let ss = st.sketch(id).ok_or_else(|| not_built(s, id))?;
     let sk = &ss.sketch;
 
     let units_val = p.get("units").filter(|v| !v.is_null());
@@ -1535,7 +1551,7 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.export_svg";
     let id = sketch_store::target(s, p, cmd)?;
     let st = s.model.state();
-    let ss = st.sketch(id).ok_or_else(|| EngineError::Other("that sketch is not evaluated".into()))?;
+    let ss = st.sketch(id).ok_or_else(|| not_built(s, id))?;
     let sk = &ss.sketch;
 
     if let Some(v) = p.get("units").filter(|v| !v.is_null())
@@ -3720,6 +3736,37 @@ EOF
         }
         // Asked for the text, the count already says there is nothing in it.
         assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
+    }
+
+    /// A sketch that is not built has no curves to export (#35227). With the history marker
+    /// before the sketch, or the sketch suppressed, Save As DXF and Save As SVG say which, and
+    /// what builds it again; once it is built again, both export it.
+    #[test]
+    fn a_flat_export_of_a_sketch_not_built_says_why_and_what_builds_it() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Plate"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "Plate", "distance": 5})).unwrap();
+        let exports = [("sketch.export_dxf", "entities"), ("sketch.export_svg", "elements")];
+        let plate = json!({"sketch": "Plate"});
+        s.execute("timeline.roll_to_start", &json!({})).unwrap();
+        for (cmd, _) in exports {
+            let err = s.execute(cmd, &plate).unwrap_err().to_string();
+            assert!(err.contains("`Plate` is after the history marker, so it is not built: move the marker past it"), "{cmd}: {err}");
+        }
+        s.execute("timeline.roll_to_end", &json!({})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature": "Plate", "suppressed": true})).unwrap();
+        for (cmd, _) in exports {
+            let err = s.execute(cmd, &plate).unwrap_err().to_string();
+            assert!(err.contains("`Plate` is suppressed, so it is not built: unsuppress it"), "{cmd}: {err}");
+            assert!(!err.contains("history marker"), "{cmd}: {err}");
+        }
+        s.execute("timeline.suppress", &json!({"feature": "Plate", "suppressed": false})).unwrap();
+        for (cmd, count) in exports {
+            let out = s.execute(cmd, &plate).unwrap();
+            assert!(out[count].as_u64().is_some_and(|n| n > 0), "{cmd}: {out}");
+        }
     }
 
     /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
