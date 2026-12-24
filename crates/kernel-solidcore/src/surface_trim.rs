@@ -444,6 +444,32 @@ pub(crate) fn trim_dropped_curves(
     })
 }
 
+/// `body` with each face cut along its own `chains` (the face, in `body`'s order, and curves on it
+/// that meet end to end), keeping the regions the faces nearest `points` lie in
+/// (`trim_faces_by_curves`): as [`trim_dropped_curves`], whose lines cut every face they drop onto.
+pub(crate) fn trim_faces_by_curves(
+    name: &str,
+    body: &Body,
+    chains: &[(usize, Vec<solidcraft_smlib::sweeps::Curve>)],
+    points: &[Vec3],
+    refusal: fn(solidcraft_smlib::Error) -> KernelError,
+) -> Result<Body> {
+    let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    crate::guard(name, || {
+        let (target, order) = crate::splitface::tagged(name, body)?;
+        let named = |face: usize| if order.faces.is_empty() { Some(face) } else { order.faces.iter().position(|&f| f == face) };
+        let chains = chains
+            .iter()
+            .map(|(face, c)| named(*face).map(|f| (f, c.clone())).ok_or_else(|| KernelError::Invalid(format!("{name}: the body has no face {face}"))))
+            .collect::<Result<Vec<_>>>()?;
+        let result = target.trim_faces_by_curves(&chains, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
+        let (mut out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
+        // An authored boundary: later rebuilds keep it.
+        out.regularization_protected = true;
+        Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
+    })
+}
+
 /// A dropped-curve trim's refusal in the user's words: curves that divide no face, and what
 /// solidcore refuses with a reason of its own (a curve that lands on no face, a point to keep
 /// on a cut line); anything else as SMLib's failure.
@@ -1359,7 +1385,8 @@ mod tests {
             vec![Seg2::Line { a: Vec2::new(3.0, -5.0), b: Vec2::new(3.0, 15.0) }],
             vec![Seg2::Line { a: Vec2::new(7.0, -5.0), b: Vec2::new(7.0, 15.0) }],
         ];
-        let tool = SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None };
+        let tool =
+            SplitTool::Curves { plane: Plane { origin: Vec3::new(0.0, 0.0, 5.0), ..Plane::XY }, curves: lines, along: None, one_curve: Vec::new() };
         let mid = trim(&sq, &tool, Vec3::new(5.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&mid), 40.0) < 1e-9, "{}", area(&mid));
         let outer = trim_keep(&sq, &tool, TrimKeep::Regions(&[Vec3::new(1.0, 5.0, 0.0), Vec3::new(9.0, 5.0, 0.0)])).unwrap();
@@ -1374,10 +1401,10 @@ mod tests {
         let sq = rect(&Plane::XY, 0.0, 0.0, 20.0, 20.0);
         let plane = Plane { origin: Vec3::new(0.0, 0.0, 10.0), ..Plane::XY };
         let curves = vec![vec![Seg2::Line { a: Vec2::new(5.0, -5.0), b: Vec2::new(5.0, 25.0) }]];
-        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)) };
+        let tool = SplitTool::Curves { plane, curves: curves.clone(), along: Some(Vec3::new(1.0, 0.0, -1.0)), one_curve: Vec::new() };
         let t = trim(&sq, &tool, Vec3::new(1.0, 5.0, 0.0)).unwrap();
         assert!(rel(area(&t), 300.0) < 1e-9, "{}", area(&t));
-        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X) };
+        let flat = SplitTool::Curves { plane, curves, along: Some(Vec3::X), one_curve: Vec::new() };
         assert!(trim(&sq, &flat, Vec3::new(1.0, 5.0, 0.0)).is_err());
     }
 
@@ -1397,7 +1424,7 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, 12.0), radius: a, start: PI, sweep: PI },
         ];
         let front = Plane { y: Vec3::Z, ..Plane::XZ };
-        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None };
+        let tool = SplitTool::Curves { plane: front, curves: vec![slot], along: None, one_curve: Vec::new() };
         // The round ends: x = a·sin φ, the disc's height 2a·cos φ, dx = a·cos φ dφ (Simpson).
         let n = 4000;
         let f = |phi: f64| 2.0 * a * a * phi.det_cos().det_powi(2) * r / (r * r - (a * phi.det_sin()).det_powi(2)).sqrt();
