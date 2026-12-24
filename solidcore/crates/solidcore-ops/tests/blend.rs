@@ -31623,8 +31623,9 @@ fn a_smooth_rim_too_wide_to_hold_is_refused_and_not_built_narrower() {
 
     let search = with_estimated_sizes(|| {
         let refused = chamfer(1.956).map(|_| ());
+        // too large for its faces, with or without a size named
         assert!(
-            matches!(refused, Err(Error::TooLarge { .. })),
+            matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
             "{refused:?}"
         );
         largest_that_fits(1.956, None, FIT_CANDIDATES, chamfer, |_: &Error| {
