@@ -2077,6 +2077,61 @@ fn a_value_that_over_constrains_a_sketch_names_what_it_conflicts_with() {
     assert_eq!(named, want, "{e}: the two angles and the Parallel, not the join to the origin");
 }
 
+/// A circle of diameter 36 centred on the origin, with line `rim` from (18,0) out to (40,10)
+/// starting on it, and line `far` that has nothing to do with either.
+fn line_from_a_dimensioned_circle() -> (Session, String) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 18, "id": "c1"}));
+    let d = run(&mut s, "sketch.dimension", json!({"entities": ["c1"], "type": "diameter", "value": 36}));
+    run(&mut s, "sketch.line", json!({"points": [[18, 0], [40, 10]], "ids": ["rim"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[60, 0], [80, 10]], "ids": ["far"], "infer": false}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    if !sk.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::PointOnCurve { .. })) {
+        run(&mut s, "sketch.constraint.coincident", json!({"a": "rim.start", "b": "c1"}));
+    }
+    (s, d["param"].as_str().unwrap().to_string())
+}
+
+/// #36177: Fix on a line is a flag, not a constraint, so the ids in the refusal could not lead
+/// to it. The fixed line starts 18 from the circle's centre: 26 asks for 13. Only the fixed line
+/// in the way is named, not another one.
+#[test]
+fn a_dimension_change_a_fixed_line_blocks_names_the_line() {
+    let (mut s, d) = line_from_a_dimensioned_circle();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rim", "far"], "fixed": true}));
+    let before = s.doc.to_json();
+    let e = err(&mut s, "parameters.change", json!({"name": d, "expression": "26"}));
+    assert!(e.contains("its constraints would conflict (k"), "{e}");
+    assert!(e.contains("; `rim` (a line) is fixed, so it cannot move: Fix/Unfix releases it; the values were not changed"), "{e}");
+    assert!(!e.contains("`far`"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // Released, the same value is taken: the line's start follows the circle to 13 from its centre.
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["rim"], "fixed": false}));
+    run(&mut s, "parameters.change", json!({"name": d, "expression": "26"}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let start = sk.point(sk.resolve_point("rim.start").unwrap()).unwrap();
+    assert!(((start.x * start.x + start.y * start.y).sqrt() - 13.0).abs() < 1e-6, "{start:?}");
+}
+
+/// A conflict that is there without the fixed line does not blame it: the parallel lines' angles
+/// to a third line disagree whether or not an unrelated line is fixed.
+#[test]
+fn a_fixed_line_that_takes_no_part_in_a_conflict_is_not_named() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 0]], "ids": ["a"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 10], [30, 11]], "ids": ["b"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [60, 15]], "ids": ["c"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[80, 0], [90, 5]], "ids": ["far"], "infer": false}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "a"], "type": "angle", "value": "A = 30 deg"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["c", "b"], "type": "angle", "value": "B = 30 deg"}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "a", "b": "b"}));
+    run(&mut s, "sketch.constraint.fix", json!({"entities": ["far"], "fixed": true}));
+    let e = err(&mut s, "parameters.change", json!({"name": "A", "expression": "40 deg"}));
+    assert!(e.contains("would conflict (") && !e.contains("fixed"), "{e}");
+}
+
 /// A finished sketch with one line (0,0)-(30,0) whose length is dimensioned to parameter `L`.
 fn line_dimensioned_by_a_parameter() -> (Session, u64) {
     let mut s = Session::default();
