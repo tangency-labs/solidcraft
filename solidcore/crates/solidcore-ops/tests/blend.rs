@@ -6539,7 +6539,7 @@ fn width_on_the_flat(b: &Body, width: impl Fn(Vec3) -> f64) -> [f64; 2] {
     let edges = brep.edge_list();
     assert_eq!(samples.len(), edges.len());
     let mut range = [f64::INFINITY, f64::NEG_INFINITY];
-    for (points, &e) in samples.iter().zip(&edges) {
+    for (points, &e) in samples.iter().zip(edges) {
         let on_flat = |p: &[f64; 3]| p[2].abs() < 1e-6 && p[0].abs() < 20.0 && p[1].abs() < 20.0;
         if points.is_empty() || !points.iter().all(on_flat) {
             continue;
