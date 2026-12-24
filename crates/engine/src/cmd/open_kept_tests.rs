@@ -1232,6 +1232,72 @@ fn a_body_an_older_version_kept_hides_one_that_came_out_differently() {
     crate::wait_for_kept_designs();
 }
 
+/// The body an older version kept can contain others, which it took away (`Remove Bodies in Block`,
+/// #35653). Built again, it is there once too: as saved where a block and its cube stay apart now, as
+/// rebuilt where they are joined again. The copies that version made of it keep their names, and a
+/// design it is linked into gets each body once.
+#[test]
+fn a_kept_body_that_contains_others_is_there_once_when_it_builds_again() {
+    use solidcraft_doc::{FeatureKind, newer_file::RawFeature};
+    for (pairs, joined, copies) in [(1, false, 0), (1, true, 0), (2, false, 0), (2, true, 0), (1, false, 1), (1, true, 1)] {
+        let what = format!("{pairs} blocks, joined again: {joined}, {copies} copies");
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = Session::default();
+        for (i, (block, cube)) in [("Block", "Other"), ("Slab", "Peg")].into_iter().take(pairs).enumerate() {
+            let (x, side) = (100 * i, 100 * i + 10);
+            let whole = json!({"body_name": block, "length": 10, "width": 20, "height": 30, "corner": [x, 0, 0], "operation": "new"});
+            first.execute("solid.box", &whole).unwrap();
+            let small = json!({"body_name": cube, "length": 5, "width": 5, "height": 5, "corner": [side, 2, 5], "operation": "new"});
+            first.execute("solid.box", &small).unwrap();
+            first.execute("solid.combine", &json!({"target": block, "tools": [cube], "operation": "join"})).unwrap();
+        }
+        // Three features for each block: itself, its cube and the join.
+        let mut unread = (*first.doc).clone();
+        for of_block in unread.features.chunks_mut(3) {
+            of_block[0].kind = FeatureKind::NewerFileFeature { raw: RawFeature(Box::new(json!({"type": "gyroid_lattice"}))) };
+            of_block[2].suppressed = true;
+        }
+        let mut older = Session::opened(unread, None);
+        crate::cmd::open_saved_model::keep_saved_model(&mut older, &first.model.saved(&first.doc).unwrap());
+        assert_eq!(older.doc.features.iter().filter(|f| f.name.starts_with("Remove Bodies in ")).count(), pairs, "the case this is about");
+        if copies > 0 {
+            let row = json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 1 + copies, "spacing1": 40});
+            older.execute("solid.pattern.rectangular", &row).unwrap();
+        }
+        let shown = placed(&mut older);
+        assert!(shown.len() == pairs + copies && shown.iter().all(|(_, volume, _)| *volume == 6_125_000), "{what}: {shown:?}");
+        let mut back = (*older.doc).clone();
+        for (of_block, read) in back.features.chunks_mut(3).zip(first.doc.features.chunks(3)) {
+            of_block[0].kind = read[0].kind.clone();
+            of_block[2].suppressed = !joined;
+        }
+        let path = with_stale_model(dir.path(), "back.sc", &back, &older.model.saved(&older.doc).unwrap());
+        for (mut s, said) in opened_both_ways(&path) {
+            assert_eq!(placed(&mut s), shown, "{what}: {said}");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {said}");
+            assert_eq!(said.matches("again, which").count(), pairs, "{what}, each is said: {said}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(volumes(&s).len() == shown.len() + pairs && s.undo.is_empty(), "{what}, one undo step gives both back: {:?}", volumes(&s));
+            assert!(super::kept_body::holds_both(&s.doc, &s.model.saved(&s.doc).unwrap()), "{what}");
+            s.execute("edit.redo", &json!({})).unwrap();
+            assert_eq!(placed(&mut s), shown, "{what}, redone");
+            if !joined && copies == 0 {
+                s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+                assert_eq!(volumes(&s).len(), 2 * pairs, "{what}: {:?}", volumes(&s));
+                assert!((volume(&s, "Block") - 6000.0).abs() < 1e-6 && (volume(&s, "Other") - 125.0).abs() < 1e-6, "{what}");
+            }
+        }
+        let mut linked = Session::default();
+        let reply = linked.execute("component.insert_design", &json!({"path": path})).unwrap();
+        let places = |bodies: Vec<(String, i64, [i64; 3])>| {
+            bodies.into_iter().map(|(_, volume, low)| (volume, low)).collect::<std::collections::BTreeSet<_>>()
+        };
+        let now = placed(&mut linked);
+        assert!(now.len() == shown.len() && places(now) == places(shown), "{what}, linked: {reply}");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// Two bodies that were both there when the design was saved, the Remove feature deleted by hand,
 /// are both meant: nothing is left out and nothing is said.
 #[test]

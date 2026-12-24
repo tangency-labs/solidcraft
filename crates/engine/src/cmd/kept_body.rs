@@ -36,7 +36,7 @@ pub struct KeptBody {
     pub base: u64,
     /// The Remove feature that takes the rebuilt body away; `None` when the design no longer
     /// built the body, so there is no rebuilt one to use. It may take only other bodies away, which
-    /// the saved one contains, and `rebuilt` is not built then.
+    /// the saved one contains, and `rebuilt` was not built when it was added.
     pub remove: Option<u64>,
     /// The body's name now.
     pub body: String,
@@ -246,13 +246,23 @@ impl Session {
     }
 
     /// Give each saved body (its base feature, and the name of the rebuilt body in its place) a
-    /// Remove feature for the rebuilt one, as [`super::open_saved_model`] adds it.
+    /// Remove feature for the rebuilt one, as [`super::open_saved_model`] adds it. One that takes
+    /// only others away gets it too, and loses those that are gone: they would fail it.
     fn hide_rebuilt(&mut self, built: Vec<(u64, String)>) {
         if built.is_empty() {
             return;
         }
         let mut doc = (*self.doc).clone();
+        let kept = kept_as_saved(&self.doc);
         for (base, name) in built {
+            if let Some(remove) = kept.iter().find(|k| k.base == base).and_then(|k| k.remove) {
+                let state = self.model.state_before(remove);
+                if let Some(FeatureKind::Remove { bodies, .. }) = doc.feature_mut(remove).map(|f| &mut f.kind) {
+                    bodies.retain(|b| state.body(&b.0).is_some());
+                    bodies.push(BodyName(name));
+                }
+                continue;
+            }
             let Some(at) = doc.feature_index(base) else { continue };
             let (component, marker) = (doc.features.get(at).map_or(0, |f| f.component), doc.marker);
             let taken = |n: &str| doc.features.iter().any(|f| f.name == n);
@@ -354,13 +364,20 @@ impl Session {
     }
 }
 
+/// Whether nothing takes the rebuilt body of `k` away if the features before it build one: the saved
+/// body has no Remove feature, or one that takes only others away, which it contains (#35653).
+pub(super) fn rebuilt_not_removed(doc: &Document, k: &KeptBody) -> bool {
+    let remove = k.remove.and_then(|id| doc.feature(id)).map(|f| &f.kind);
+    !matches!(remove, Some(FeatureKind::Remove { bodies, .. }) if bodies.iter().any(|b| b.0 == k.rebuilt))
+}
+
 /// The bodies `doc` keeps as they were saved because the version that saved it last (`saved`, its
 /// model) could not build them, and that `model` builds again: a newer version's feature an older
 /// one can't read (#38762). Both would stand in one place. Only a body whose own feature did not
 /// build there counts: with two bodies in the saved model, both are meant.
 pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: &solidcraft_doc::SavedModel) -> Vec<KeptBody> {
     let mut kept = kept_as_saved(doc);
-    kept.retain(|k| k.remove.is_none() && model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none()));
+    kept.retain(|k| rebuilt_not_removed(doc, k) && model.result(k.base).is_some_and(|r| !r.skipped && r.error.is_none()));
     if kept.is_empty() {
         return kept;
     }
@@ -374,11 +391,11 @@ pub(super) fn built_again(doc: &Document, model: &solidcraft_doc::Model, saved: 
 /// kept it: the design is compared with its file's own model again ([`built_again`]).
 pub(super) fn holds_both(doc: &Document, model: &solidcraft_doc::SavedModel) -> bool {
     let kept = kept_as_saved(doc);
-    if kept.iter().all(|k| k.remove.is_some()) {
+    if !kept.iter().any(|k| rebuilt_not_removed(doc, k)) {
         return false;
     }
     let built = model.built_features();
-    kept.iter().filter(|k| k.remove.is_none() && built.contains(&k.base)).any(|k| {
+    kept.iter().filter(|k| rebuilt_not_removed(doc, k) && built.contains(&k.base)).any(|k| {
         let before = doc.features.iter().take_while(|f| f.id != k.base);
         before.filter(|f| built.contains(&f.id)).any(|f| f.body_names.contains(&k.rebuilt))
     })
@@ -515,7 +532,7 @@ pub(super) fn settle_built_again(s: &mut Session, saved: &solidcraft_doc::SavedM
 /// the assembly gets the body once, as the design has it when it is opened itself. The file is not
 /// changed. Returns what to say.
 pub(super) fn settle_linked(part: &mut Session, bytes: &[u8]) -> Vec<String> {
-    if kept_as_saved(&part.doc).iter().all(|k| k.remove.is_some()) {
+    if !kept_as_saved(&part.doc).iter().any(|k| rebuilt_not_removed(&part.doc, k)) {
         return Vec::new();
     }
     let saved = solidcraft_io::read_stale_model(bytes).filter(|model| !model.is_unchecked());
