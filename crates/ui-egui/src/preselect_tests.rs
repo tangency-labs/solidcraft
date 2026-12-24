@@ -3849,6 +3849,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         extend: true,
         hold: None,
         section: Default::default(),
+        picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&fillet);
     assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
@@ -3866,6 +3867,7 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         flip: true,
         trim: FilletTrim::None,
         extend: false,
+        picks_on_bodies: true,
     };
     let (k, (id, p)) = edit(&chamfer);
     assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
@@ -3931,6 +3933,7 @@ fn surface_fillet_dialog_picks_a_hold_line() {
         extend: false,
         hold: Some(saved),
         section: Default::default(),
+        picks_on_bodies: true,
     };
     let (kind, inputs, extra) = crate::dialogs_surface::for_feature(&app, &fillet, &IDENTITY, &[]).unwrap();
     let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
