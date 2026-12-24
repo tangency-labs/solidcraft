@@ -327,7 +327,7 @@ fn a_copy_named_after_its_file_takes_the_new_name_with_its_drawing() {
         let drawings: Vec<String> = s.doc.drawings.iter().map(|d| d.name.clone()).collect();
         (s.doc.name.clone(), drawings)
     };
-    let borrowed = named(None, "1771-10-0001.sc");
+    let borrowed = named(None, "Bracket-0001.sc");
     // The window saves a picture with the design; the copy carries it, keyed to the copy.
     let mut picture = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
     picture.extend(512u32.to_be_bytes().into_iter().chain(384u32.to_be_bytes()).chain([0; 16]));
@@ -335,8 +335,58 @@ fn a_copy_named_after_its_file_takes_the_new_name_with_its_drawing() {
     let pictured =
         solidcraft_io::write_design_container_with_thumbnail(&doc, solidcraft_io::DesignCompression::Fast, None, None, Some(&picture)).unwrap();
     std::fs::write(&borrowed, pictured).unwrap();
-    assert_eq!(copy(&borrowed, "1771-10-0002.sc"), ("1771-10-0002".to_string(), vec!["1771-10-0002".to_string()]));
-    assert_eq!(solidcraft_io::read_design_thumbnail_file(&text(&out.join("1771-10-0002.sc"))), Some(picture));
+    assert_eq!(copy(&borrowed, "Bracket-0002.sc"), ("Bracket-0002".to_string(), vec!["Bracket-0002".to_string()]));
+    assert_eq!(solidcraft_io::read_design_thumbnail_file(&text(&out.join("Bracket-0002.sc"))), Some(picture));
     let own = named(Some("Stair stringer"), "stringer.sc");
     assert_eq!(copy(&own, "stringer-2.sc"), ("Stair stringer".to_string(), vec!["Stair stringer".to_string()]));
+}
+
+/// A drawing kept in a `.scdwg` file of its own beside the assembly is listed and copied with it:
+/// it takes the new name, keeps its extension, and opens the copied assembly.
+#[test]
+fn a_drawing_file_beside_an_assembly_is_copied_and_opens_the_copied_assembly() {
+    let f = Folder::new("drawing-file");
+    let (src, out) = (f.dir("src"), f.dir("out"));
+    let (plate, skid, sheet) = (src.join("plate.scprt"), src.join("skid.scasm"), src.join("skid.scdwg"));
+    part(&plate, 5);
+    linking(&skid, &[&plate]);
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": skid}));
+    run(&mut s, "drawing.create", json!({"name": "skid"}));
+    run(&mut s, "drawing.save_file", json!({"path": sheet}));
+    run(&mut s, "file.save", json!({"path": skid}));
+    std::fs::write(src.join("broken.scdwg"), b"not a drawing").unwrap();
+    let before = std::fs::read(&sheet).unwrap();
+
+    let mut s = Session::default();
+    let listed = run(&mut s, "file.copy_with_links.list", json!({"path": skid}));
+    let items = listed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 3, "the skid, its plate and the drawing file: {listed}");
+    let drawing = items.iter().find(|i| i["path"] == text(&sheet)).unwrap_or_else(|| panic!("{listed}"));
+    assert_eq!((&drawing["kind"], &drawing["used_by"]), (&json!("drawing"), &json!([text(&skid)])));
+    assert_eq!(listed["skipped"], json!([text(&src.join("broken.scdwg"))]), "one that can't be read is named");
+
+    let copy = |sheet_name: &str| {
+        json!({"path": skid, "folder": out, "copy": [
+            {"path": skid, "name": "skid-2.scasm"}, {"path": plate, "name": "plate-2.scprt"}, {"path": sheet, "name": sheet_name},
+        ]})
+    };
+    let e = refused(&mut s, "file.copy_with_links", copy("skid-2.sc"));
+    assert!(e.contains(".scdwg"), "{e}");
+    assert_eq!(std::fs::read_dir(&out).unwrap().count(), 0, "a refused copy writes nothing");
+    run(&mut s, "file.copy_with_links", copy("skid-2.scdwg"));
+
+    let copied = solidcraft_io::read_drawing_file(&text(&out.join("skid-2.scdwg"))).unwrap();
+    assert_eq!(copied.name, "skid-2");
+    let sources: Vec<_> = copied.sources.iter().filter_map(|x| x.path.as_deref()).collect();
+    assert_eq!(sources, ["skid-2.scasm"], "kept relative to the drawing file's folder");
+    assert_eq!(std::fs::read(&sheet).unwrap(), before, "the original is unchanged");
+
+    // With the originals gone, the copy still opens the copied assembly with the drawing in it.
+    std::fs::remove_dir_all(&src).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": out.join("skid-2.scdwg")}));
+    assert_eq!(s.path.as_deref(), Some(text(&out.join("skid-2.scasm")).as_str()));
+    assert_eq!(s.doc.drawings.len(), 1);
+    assert_eq!(links(&out.join("skid-2.scasm")), vec![(text(&out.join("plate-2.scprt")), Some(false))]);
 }

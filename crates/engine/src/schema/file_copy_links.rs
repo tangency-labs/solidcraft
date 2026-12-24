@@ -1,6 +1,6 @@
 //! Contracts and result types for Copy Design with Links (`cmd/file_copy_links.rs`): `file.copy_with_links.list`
-//! lists a saved design, the files it links (all the way down) and the designs whose drawings draw
-//! any of them; `file.copy_with_links` copies the ones picked into a folder under new names, their links
+//! lists a saved design, the files it links (all the way down) and the designs and drawing
+//! files that draw any of them; `file.copy_with_links` copies the ones picked into a folder under new names, their links
 //! pointing at each other's copies and every file left out still linked where it is.
 
 use schemars::JsonSchema;
@@ -14,7 +14,8 @@ pub struct CopyLinksListParams {
     /// no unsaved changes.
     #[serde(default)]
     pub path: Option<String>,
-    /// Also list the designs in the same folders whose drawings draw a listed design (default true).
+    /// Also list the designs and drawing files (`.scdwg`) in the same folders that draw a listed
+    /// design (default true).
     #[serde(default)]
     pub drawings: Option<bool>,
 }
@@ -24,8 +25,8 @@ pub struct CopyLinksListParams {
 pub struct CopyLinksItem {
     /// The file, as a whole path.
     pub path: String,
-    /// `design` (the design copied, or one it links), `drawing` (a design whose drawings draw a
-    /// listed design) or `file` (a linked STEP or other source file, copied byte for byte).
+    /// `design` (the design copied, or one it links), `drawing` (a design whose drawings,
+    /// or a drawing file (`.scdwg`) that, draw a listed design) or `file` (a linked STEP or other source file, copied byte for byte).
     pub kind: String,
     /// The listed files that link or draw it; empty for the design copied.
     pub used_by: Vec<String>,
@@ -41,7 +42,7 @@ pub struct CopyLinksListResult {
     /// The design copied, as a whole path.
     pub design: String,
     pub items: Vec<CopyLinksItem>,
-    /// Design files in the searched folders that could not be read while looking for drawings.
+    /// Design and drawing files in the searched folders that could not be read while looking for drawings.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub skipped: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

@@ -1,6 +1,6 @@
-//! Copy Design with Links: a saved design, the files it links all the way down, and the designs in
-//! the same folders whose drawings draw any of them, copied into one folder under new names. Each
-//! copied design's links and drawing sources point at the copies; a file not copied (a library part)
+//! Copy Design with Links: a saved design, the files it links all the way down, and the designs and
+//! drawing files (`.scdwg`) in the same folders that draw any of them, copied into one folder under
+//! new names. Each copied design's links and each drawing's sources point at the copies; a file not copied (a library part)
 //! keeps being linked where it is. `file.copy_with_links.list` says what there is to copy, for the
 //! dialog that picks and renames; `file.copy_with_links` writes the copies. Neither changes the
 //! design that is open.
@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&LIST_CONTRACT)
         .output(output_schema_for::<CopyLinksListResult>)
-        .params("path?, drawings?; the saved design, every file it links all the way down, and the designs beside them whose drawings draw one"),
+        .params("path?, drawings?; the saved design, every file it links all the way down, and the designs and drawing files beside them that draw one"),
 ];
 
 #[cfg(target_arch = "wasm32")]
@@ -93,12 +93,41 @@ mod native {
         Ok(absolute(Path::new(path)))
     }
 
-    /// A design file's bytes and its design, or why it can't be read.
+    /// A design file's bytes and its design, or why it can't be read. A drawing file (`.scdwg`)
+    /// reads as a design holding only its drawing, so its sources are found, renamed and pointed at
+    /// the copies as a design's own drawings' are; [`written`] writes it as a drawing file again.
     fn read_design(path: &Path) -> std::result::Result<(Vec<u8>, Document), String> {
         let shown = whole(path);
         let bytes = solidcraft_io::vfs::read_design_path(&shown, None, solidcraft_io::limits::max_design_bytes()).map_err(|e| e.to_string())?;
-        let doc = solidcraft_io::read_design(&bytes).map_err(|e| e.to_string())?;
+        let doc = if solidcraft_io::is_drawing_path(&shown) {
+            let drawing = solidcraft_io::read_drawing(&bytes).map_err(|e| e.to_string())?;
+            Document { drawings: vec![std::sync::Arc::new(drawing)], ..Document::default() }
+        } else {
+            solidcraft_io::read_design(&bytes).map_err(|e| e.to_string())?
+        };
         Ok((bytes, doc))
+    }
+
+    /// The bytes of `doc`'s copy at `at`, `original` being the file it was read from.
+    fn written(doc: &Document, original: &[u8], at: &str) -> Result<Vec<u8>> {
+        if solidcraft_io::is_drawing_path(at) {
+            let drawing = doc.drawings.first().ok_or_else(|| bad(COPY, format!("{at}: the drawing file holds no drawing")))?;
+            return Ok(solidcraft_io::write_drawing_container(drawing)?);
+        }
+        if extension(at) == "json" {
+            return Ok(solidcraft_io::write_design(doc)?);
+        }
+        // The copy draws the same model: its picture and display mesh come along, keyed to the
+        // copy, so a file browser and the Home page show it before it is opened.
+        let preview = solidcraft_io::read_design_preview(original);
+        let thumbnail = solidcraft_io::read_design_thumbnail(original);
+        Ok(solidcraft_io::write_design_container_with_thumbnail(
+            doc,
+            solidcraft_io::DesignCompression::Fast,
+            preview.as_ref(),
+            None,
+            thumbnail.as_deref(),
+        )?)
     }
 
     /// The files `doc`, saved at `from`, names, each with its kind: its component links' (a linked
@@ -137,8 +166,8 @@ mod native {
     }
 
     /// The design at `top`, every file it links all the way down, and (with `drawings`) the designs
-    /// in the folders of the listed designs whose drawings draw one of them, with their own links. A
-    /// design there that draws nothing listed yet is kept as a candidate and looked at again whenever
+    /// and drawing files in the folders of the listed designs that draw one of them, with their own
+    /// links. A file there that draws nothing listed yet is kept as a candidate and looked at again whenever
     /// the list grows, so a drawing of a design another drawing brings in is found too.
     fn find(top: &Path, drawings: bool) -> Result<Found> {
         let mut found = Found { items: Vec::new(), skipped: Vec::new() };
@@ -233,7 +262,7 @@ mod native {
         Ok(found)
     }
 
-    /// The design files in `folder`, sorted. A folder that can't be listed, or an entry in it that
+    /// The design and drawing files in `folder`, sorted. A folder that can't be listed, or an entry in it that
     /// can't be read, goes in `skipped`, so the list says it may be missing drawings.
     fn design_files(folder: &Path, skipped: &mut Vec<String>) -> Vec<PathBuf> {
         if solidcraft_io::vfs::check(&whole(folder)).is_err() {
@@ -255,7 +284,10 @@ mod native {
         if unread {
             skipped.push(whole(folder));
         }
-        files.retain(|f| solidcraft_io::is_design_path(&whole(f)) && f.is_file());
+        files.retain(|f| {
+            let path = whole(f);
+            (solidcraft_io::is_design_path(&path) || solidcraft_io::is_drawing_path(&path)) && f.is_file()
+        });
         files.sort();
         files
     }
@@ -323,9 +355,11 @@ mod native {
             if !plain_name(&pick.name) {
                 return Err(bad(COPY, format!("`{}` is not a file name", pick.name)));
             }
-            let fits = if item.kind == FILE { extension(&pick.name) == extension(&item.path) } else { solidcraft_io::is_design_path(&pick.name) };
+            // A linked file and a drawing file keep their extension; a design may take any design's.
+            let same = item.kind == FILE || solidcraft_io::is_drawing_path(&item.path);
+            let fits = if same { extension(&pick.name) == extension(&item.path) } else { solidcraft_io::is_design_path(&pick.name) };
             if !fits {
-                let keep = if item.kind == FILE { format!(".{}", extension(&item.path)) } else { format!(".{}", solidcraft_io::DESIGN_EXT) };
+                let keep = if same { format!(".{}", extension(&item.path)) } else { format!(".{}", solidcraft_io::DESIGN_EXT) };
                 return Err(bad(COPY, format!("`{}`: keep the {keep} extension", pick.name)));
             }
             if !names.insert(pick.name.to_lowercase()) {
@@ -378,21 +412,7 @@ mod native {
                 map_paths(&mut doc, |path| dest.get(&absolute(Path::new(path))).map(|to| whole(to)).unwrap_or_else(|| path.to_string()));
                 let at = whole(&to);
                 filed(&mut doc, Some(&at), &at);
-                // The copy draws the same model: its picture and display mesh come along, keyed to
-                // the copy, so a file browser and the Home page show it before it is opened.
-                let contents = if extension(&at) == "json" {
-                    solidcraft_io::write_design(&doc)?
-                } else {
-                    let preview = solidcraft_io::read_design_preview(bytes);
-                    let thumbnail = solidcraft_io::read_design_thumbnail(bytes);
-                    solidcraft_io::write_design_container_with_thumbnail(
-                        &doc,
-                        solidcraft_io::DesignCompression::Fast,
-                        preview.as_ref(),
-                        None,
-                        thumbnail.as_deref(),
-                    )?
-                };
+                let contents = written(&doc, bytes, &at)?;
                 (bytes.clone(), contents)
             } else {
                 let bytes = solidcraft_io::vfs::read_design_path(&whole(&from), None, solidcraft_io::limits::max_step_bytes())

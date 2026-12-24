@@ -524,7 +524,7 @@ mod tests {
         let drawing = h.app.session.drawing("test").unwrap();
         let subject = crate::sheet_views::subject(drawing.id, drawing.sheets[0].id);
         h.app.run("drawing.close", json!({})).unwrap();
-        let (from, to) = (h.dir.join("1771-10-0001.sc"), h.dir.join("1771-10-0002.sc"));
+        let (from, to) = (h.dir.join("Bracket-0001.sc"), h.dir.join("Bracket-0002.sc"));
         h.app.run("file.save", json!({"path": from})).unwrap();
         h.app.run("tab.view.open", json!({"kind": "sheet", "subject": subject})).unwrap();
         let (from, to) = (from.to_string_lossy().into_owned(), to.to_string_lossy().into_owned());
