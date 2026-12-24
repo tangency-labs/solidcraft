@@ -2871,6 +2871,22 @@ impl SolveApp {
                         self.set_status(w.to_string(), false);
                     }
                 }
+                "mesh.reduce" => {
+                    if let (Some(original), Some(target), Some(achieved)) = (
+                        v.get("original_triangles").and_then(Value::as_u64),
+                        v.get("target_triangles").and_then(Value::as_u64),
+                        v.get("achieved_triangles").and_then(Value::as_u64),
+                    ) {
+                        let key = if achieved > target { "ui.mesh_reduce_shortfall" } else { "ui.mesh_reduce_result" };
+                        self.set_status(
+                            solidcraft_ui_text::Locale::for_language(&self.preferences.language).format(
+                                key,
+                                &[("original", &original.to_string()), ("target", &target.to_string()), ("achieved", &achieved.to_string())],
+                            ),
+                            false,
+                        );
+                    }
+                }
                 // Sections left without a slab are drawn like the others: say so, and why.
                 "mesh.section_stack" => {
                     let mut left = v
@@ -2890,22 +2906,6 @@ impl SolveApp {
                             reason = &language.diagnostic(first)
                         );
                         self.set_localized_status(status, false);
-                    }
-                }
-                "mesh.reduce" => {
-                    if let (Some(original), Some(target), Some(achieved)) = (
-                        v.get("original_triangles").and_then(Value::as_u64),
-                        v.get("target_triangles").and_then(Value::as_u64),
-                        v.get("achieved_triangles").and_then(Value::as_u64),
-                    ) {
-                        let key = if achieved > target { "ui.mesh_reduce_shortfall" } else { "ui.mesh_reduce_result" };
-                        self.set_status(
-                            solidcraft_ui_text::Locale::for_language(&self.preferences.language).format(
-                                key,
-                                &[("original", &original.to_string()), ("target", &target.to_string()), ("achieved", &achieved.to_string())],
-                            ),
-                            false,
-                        );
                     }
                 }
                 "view.fit" | "view.home" => self.frame_view(id == "view.home"),
