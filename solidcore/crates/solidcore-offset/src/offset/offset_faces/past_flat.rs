@@ -439,6 +439,36 @@ impl Outline {
         self.rims.iter().flat_map(|r| r.points).collect()
     }
 
+    /// The side of the plane `flat` all of the outline lies on ([`side_of`]), its arcs by the
+    /// points of them farthest to either side: the ends and the middle of a whole circle are two
+    /// points across from each other, and a slot's two long sides can pass both by.
+    fn side(&self, flat: consumed::Plane) -> Option<f64> {
+        let normal = self.plane.normal;
+        let mut outline = self.all_points();
+        let out = (flat.normal - normal * flat.normal.dot(normal)).unitize_or_z();
+        for rim in &self.rims {
+            let Beside::Round(round) = rim.beside else {
+                continue;
+            };
+            // (a circle: the round stands square on the plane)
+            let slope = round.axis.dot(normal);
+            if round.axis.cross(normal).length() > ALONG {
+                continue;
+            }
+            let centre = round.origin
+                + round.axis * ((self.plane.origin - round.origin).dot(normal) / slope);
+            let [from, middle, _] = rim.points;
+            let (start, half) = (from - centre, middle - centre);
+            for farthest in [out * start.length(), out * -start.length()] {
+                // on the arc: no farther round from its middle than its ends are
+                if rim.ends[0] == rim.ends[1] || farthest.dot(half) >= start.dot(half) {
+                    outline.push(centre + farthest);
+                }
+            }
+        }
+        side_of(&outline, flat, self.slack)
+    }
+
     /// The round across another edge at the vertex `v`, that stays.
     fn round_at(&self, v: Option<VertexId>) -> Option<Round> {
         v?;
@@ -451,7 +481,6 @@ impl Outline {
     /// The nearest place short of `distance` where the plane leaves a flat side it carries on,
     /// or a corner of it on such a side leaves the round beside it.
     fn leaves(&self, distance: f64) -> Option<Leaves> {
-        let outline = self.all_points();
         let mut first: Option<Leaves> = None;
         let mut nearer = |after: f64, round: Round, corner: bool| {
             if after.abs() < distance.abs()
@@ -465,9 +494,8 @@ impl Outline {
             }
         };
         // (the flat carried on past the edge, not trimmed)
-        let carried = |flat: consumed::Plane| {
-            side_of(&outline, flat, self.slack).is_some_and(|side| side * distance < 0.0)
-        };
+        let carried =
+            |flat: consumed::Plane| self.side(flat).is_some_and(|side| side * distance < 0.0);
         for rim in &self.rims {
             let Beside::Flat(flat) = rim.beside else {
                 continue;
@@ -570,14 +598,11 @@ impl Outline {
     /// another together: each a notch, a slot or a hole with flat walls. No two of one lie on one
     /// plane.
     fn notches(&self) -> Vec<Vec<consumed::Plane>> {
-        let outline = self.all_points();
         let mut left: Vec<(consumed::Plane, &Rim)> = self
             .rims
             .iter()
             .filter_map(|rim| match rim.beside {
-                Beside::Flat(flat) if side_of(&outline, flat, self.slack).is_none() => {
-                    Some((flat, rim))
-                }
+                Beside::Flat(flat) if self.side(flat).is_none() => Some((flat, rim)),
                 _ => None,
             })
             .collect();
@@ -661,7 +686,6 @@ impl Outline {
             }
         }
 
-        let outline = self.all_points();
         let middle = centre + along * (height * 0.5);
         let mut cut: Vec<consumed::Plane> = Vec::new();
         let mut drilled: Vec<Round> = Vec::new();
@@ -669,7 +693,7 @@ impl Outline {
             let tool = match rim.beside {
                 Beside::Other => return Ok(None),
                 Beside::Flat(flat) => {
-                    let Some(side) = side_of(&outline, flat, self.slack) else {
+                    let Some(side) = self.side(flat) else {
                         // (a notch's: cut below, with the others of the notch)
                         continue;
                     };

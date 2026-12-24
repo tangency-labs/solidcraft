@@ -1133,3 +1133,29 @@ fn a_cones_top_moved_past_a_notch_or_a_slot_closes_over_it() {
         assert!(near(got, want, 1e-8), "{what}: {got}, want {want}");
     }
 }
+
+/// The same (#38686) where a square hole through the top runs out of the cone's side: the hole
+/// of side a stands at -(x + a) .. -x and y = -a/2 .. a/2, and the top's new disc is wider than
+/// where the hole's two outer corners leave the cone. The part is the raised cone cut by the
+/// same box.
+#[test]
+fn a_cones_top_moved_past_a_square_hole_that_runs_out_of_its_side() {
+    for (r0, r1, h, x, a, d) in [
+        (16.8, 6.95, 26.96, 1.187, 2.545, 8.883),
+        (11.64, 7.45, 19.64, 3.043, 3.639, 17.213),
+        (11.02, 5.52, 20.4, 1.547, 2.573, 12.163),
+    ] {
+        let mut k = Kernel::default();
+        let mut holed = |top: f64, height: f64| {
+            let cone = create_cone(&mut k, Point3::new(0.0, 0.0, 0.0), r0, top, height).unwrap();
+            let at = Point3::new(-x - a, -a / 2.0, -50.0);
+            let tool = create_box(&mut k, at, a, a, 250.0).unwrap();
+            boolean_difference(&mut k, cone, tool).unwrap()
+        };
+        let mut b = holed(r1, h);
+        let mut raised = holed(r1 + (r1 - r0) / h * d, h + d);
+        let want = volume(&k, &mut raised);
+        let (got, _) = plane_moved(&mut k, &mut b, h, d);
+        assert!(near(got, want, 1e-8), "{x}: {got}, want {want}");
+    }
+}
