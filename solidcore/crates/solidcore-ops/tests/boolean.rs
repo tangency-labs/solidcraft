@@ -2032,6 +2032,7 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
 ///   corners at z = 5, C0 and Cn at z = 7.5 and the n − 1 between at z = 7.4, the four where the
 ///   roof's ends cross the first and last chord at z = 7.4 and 7.5, and the cone's foot at each
 ///   roof end: 2n + 20.
+///
 /// The cone only touches the corners: no vertex or edge is left on it there. With one shell of
 /// genus 0, and the top and the bore's wall each holding a second loop, V − E + F = 4.
 #[test]
