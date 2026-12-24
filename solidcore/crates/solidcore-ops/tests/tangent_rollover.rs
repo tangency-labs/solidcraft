@@ -9826,3 +9826,133 @@ mod seam_beside_a_slanted_end {
         }
     }
 }
+
+/// Regression tests for `#35695` (`1c`): a `6 mm` body round cut obliquely (`9 deg`) by a notch
+/// whose inner corner is rounded `0.5 mm`, then rounding the resulting lip tangent chain at
+/// `0.25 mm` and `0.5 mm`.
+mod oblique_notch_on_body_round {
+    use super::*;
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+
+    fn notch_on_two_cyls_part(
+        r_lo: f64,
+        r_hi: f64,
+        tilt_deg: f64,
+        u_floor: f64,
+        r_notch: f64,
+    ) -> (Body, Vec<usize>) {
+        use solidcore_record::Seg2;
+        let v = Vec2::new;
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        let a_lo = (5.0 / r_lo).min(0.4);
+        let a_hi = (5.0 / r_hi).min(0.5 * PI);
+        let lo_end = v(r_lo * (1.0 - det::cos(a_lo)), 8.0 - r_lo * det::sin(a_lo));
+        let hi_end = v(r_hi * (1.0 - det::cos(a_hi)), 8.0 + r_hi * det::sin(a_hi));
+        let xz_segs = vec![
+            Seg2::Arc {
+                center: v(r_lo, 8.0),
+                radius: r_lo,
+                start: PI + a_lo,
+                sweep: -a_lo,
+            },
+            Seg2::Arc {
+                center: v(r_hi, 8.0),
+                radius: r_hi,
+                start: PI,
+                sweep: -a_hi,
+            },
+            line(hi_end, v(20.0, hi_end.y)),
+            line(v(20.0, hi_end.y), v(20.0, lo_end.y)),
+            line(v(20.0, lo_end.y), lo_end),
+        ];
+        let xz_plane = Plane {
+            origin: Vec3::new(0.0, -4.0, 0.0),
+            x: Vec3::new(1.0, 0.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let block = extrude_planar_regions(
+            &xz_plane,
+            &[Region2 {
+                outer: Loop2 { segs: xz_segs },
+                holes: vec![],
+            }],
+            -8.0,
+            0.0,
+        )
+        .unwrap();
+
+        let tilt = tilt_deg.to_radians();
+        let (s, c) = (det::sin(tilt), det::cos(tilt));
+        let sketch = Plane {
+            origin: Vec3::new(0.0, 0.0, 8.0),
+            x: Vec3::new(-s, 0.0, c),
+            y: Vec3::new(0.0, 1.0, 0.0),
+        };
+        let rect = Region2 {
+            outer: Loop2::polygon(&[
+                v(u_floor, -1.5),
+                v(12.0, -1.5),
+                v(12.0, 6.0),
+                v(u_floor, 6.0),
+            ]),
+            holes: vec![],
+        };
+        let cutter = extrude_planar_regions(&sketch, &[rect], -20.0, 4.0).unwrap();
+        let part = boolean(block, cutter, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+
+        let p_inner = [-u_floor * s + 10.0 * c, -1.5, 8.0 + u_floor * c + 10.0 * s];
+        let inner_edge = edge_at(&part, p_inner);
+        blend(
+            &part,
+            Blend::Round,
+            &[inner_edge],
+            &[r_notch],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap();
+
+        let mid_hi = 0.5 * a_hi;
+        let seed = edge_at(
+            &part,
+            [
+                r_hi * (1.0 - det::cos(mid_hi)),
+                -1.5,
+                8.0 + r_hi * det::sin(mid_hi),
+            ],
+        );
+        let chain =
+            solidcore_ops::tangent_chain(&part, None, &[seed], &[], 2.0_f64.to_radians()).unwrap();
+        (part, chain.members)
+    }
+
+    #[test]
+    fn oblique_notch_lip_chain_rounds_across_tangent_seams() {
+        fixes();
+        for (r_lo, r_hi, tilt_deg, u_floor, r) in [
+            (20.0, 18.0, 2.0, 0.05, 0.5),
+            (20.0, 18.0, 2.0, 0.1, 0.25),
+            (30.0, 25.0, 2.0, 0.05, 0.5),
+            (30.0, 25.0, 4.0, 0.1, 0.25),
+            (20.0, 6.0, 0.3, 0.01, 0.5),
+            (20.0, 6.0, 0.5, 0.02, 0.25),
+        ] {
+            let (b, edges) = notch_on_two_cyls_part(r_lo, r_hi, tilt_deg, u_floor, 0.5);
+            let v0 = b.volume(1e-9).unwrap();
+            let radii = vec![r; edges.len()];
+            let res =
+                blend(&b, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap_or_else(|e| {
+                    panic!("2cyl ({r_lo},{r_hi}) tilt={tilt_deg} u={u_floor} r={r}: {e:?}")
+                });
+            assert!(res.holes.is_empty());
+            assert!(res.dropped.iter().all(|&d| !d));
+            assert_eq!(res.made.len(), edges.len() + 1);
+            let report = b.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{report}");
+            assert!(v0 - b.volume(1e-9).unwrap() > 0.0);
+        }
+    }
+}
