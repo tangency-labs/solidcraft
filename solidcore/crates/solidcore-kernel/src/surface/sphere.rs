@@ -3123,7 +3123,9 @@ impl Sphere {
     /// the walk sees that.
     #[must_use]
     pub(crate) fn pole_reach(&self, other: &Self, other_step: &Extent2d, tol: f64) -> PoleReach {
-        let tol_deg = (tol / self.radius * 180.0 / PI).max(EFF_ZERO_SQRT);
+        // (what the angles below are rounded by: some operations on degrees of up to 180)
+        let rounding = 64.0 * 180.0 * f64::EPSILON;
+        let tol_deg = tol / self.radius * 180.0 / PI + rounding;
         let position = &self.base.position;
         let centre = position.origin() - other.base.position.origin();
         let depth =
@@ -3142,7 +3144,7 @@ impl Sphere {
         // (a sphere that is not a whole turn has no seam, only the sides of its own part)
         let own = self.base.anal_uv_domain;
         if !reach.whole_turn
-            && !reach.poles.has_negative_length()
+            && reach.poles.length() > 90.0 // both poles
             && own.x_length() >= 360.0 - EFF_ZERO_SQRT
         {
             let seam = deg2rad(own.min().x);
