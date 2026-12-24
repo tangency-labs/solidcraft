@@ -12786,6 +12786,56 @@ fn features_follow_the_curve_a_fillet_or_chamfer_draws_across_a_corner() {
     assert!((area - 250.0).abs() < 0.1, "{area}");
 }
 
+#[test]
+fn a_rounded_corner_where_a_closed_list_starts_keeps_the_way_it_runs() {
+    // A 38.98 x 26.96 rectangle, listed from its first corner, with a 2 mm box patterned along
+    // it. Rounding the corner between the last curve and the first keeps the copies going along
+    // the bottom first. With a 4 mm wall in place of the closing side, a radius that uses it up
+    // must not turn the list round either.
+    let closed: &[[f64; 2]] = &[[60.0, 0.0], [98.98, 0.0], [98.98, 26.96], [60.0, 26.96], [60.0, 0.0]];
+    let walled: &[[f64; 2]] = &[[64.0, 0.0], [98.98, 0.0], [98.98, 26.96], [60.0, 26.96], [60.0, 4.0], [64.0, 0.0]];
+    let cases =
+        [(closed, "c3", "c0", 4.52, [[59.0, -1.0], [75.1, -2.3], [91.6, -2.3], [96.7, 9.1], [95.7, 24.6]]), (walled, "c3", "c4", 6.0, [[0.0; 2]; 5])];
+    for (points, a, b, radius, expected) in cases {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        let mut ids = Vec::new();
+        for (i, ends) in points.windows(2).enumerate() {
+            let id = format!("c{i}");
+            run(&mut s, "sketch.line", json!({"points": ends, "ids": [id]}));
+            ids.push(id);
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let start = points[0];
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 2, "width": 2, "height": 2, "center": [start[0], start[1], 1], "operation": "new", "name": "Bead"}),
+        );
+        run(&mut s, "solid.pattern.path", json!({"bodies": ["Body1"], "path_sketch": "Path", "path": ids, "count": 5, "spacing": 16.49}));
+        let corners = |s: &Session| -> Vec<[f64; 2]> {
+            let bodies = &s.model.state().bodies;
+            bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().bbox.min).map(|p| [p.x, p.y]).collect()
+        };
+        let before = corners(&s);
+        run(&mut s, "sketch.edit", json!({"sketch": "Path"}));
+        run(&mut s, "sketch.fillet", json!({"a": a, "b": b, "radius": radius}));
+        run(&mut s, "sketch.finish", json!({}));
+        let report = run(&mut s, "document.inspect", json!({"measure": false}));
+        assert!(report["timeline"].as_array().unwrap().iter().all(|f| f["error"].is_null()), "{report}");
+        let after = corners(&s);
+        assert_eq!(after.len(), 5, "{after:?}");
+        if expected[0][0] > 0.0 {
+            for (got, want) in after.iter().zip(expected) {
+                assert!((got[0] - want[0]).abs() < 0.1 && (got[1] - want[1]).abs() < 0.1, "{after:?}");
+            }
+        } else {
+            // The second copy is on the first side either way.
+            assert!((after[1][0] - before[1][0]).abs() < 4.0 && (after[1][1] - before[1][1]).abs() < 4.0, "{before:?} then {after:?}");
+        }
+    }
+}
+
 /// Every way a line break is written starts a new line, and the characters that print nothing and that the font has no
 /// glyph for are left out: none of them is set as the `?` of a missing glyph, as a text typed with `\n` and without
 /// them is not.

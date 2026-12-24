@@ -58,6 +58,8 @@ impl Joined<'_> {
         let drop: Vec<usize> = mine.iter().enumerate().filter(|(_, c)| c.is_some_and(|c| self.gone.iter().any(|g| g == c))).map(|(i, _)| i).collect();
         let [a, b] = self.sides.map(side);
         let at = match (a, b) {
+            // The corner where a closed list's last curve meets its first: the new one goes last.
+            (Some(a), Some(b)) if a != b && self.wraps(mine, a.min(b), a.max(b)) => mine.len(),
             (Some(a), Some(b)) if a != b => a.min(b) + 1,
             (Some(_), _) | (_, Some(_)) => *drop.first()?,
             // Both sides used up whole, so no curve meets the new one: the list named them both.
@@ -65,6 +67,24 @@ impl Joined<'_> {
             _ => return None,
         };
         Some((drop, at))
+    }
+
+    /// Whether the sides at `lo` and `hi` are the first and last curves the list keeps, and the
+    /// list closes there: a curve it keeps lies between them, or a used-up one outside them.
+    fn wraps(&self, mine: &[Option<&str>], lo: usize, hi: usize) -> bool {
+        let gone = |c: &Option<&str>| c.is_some_and(|c| self.gone.iter().any(|g| g == c));
+        let (mut between, mut outside) = ((false, false), false);
+        for (i, c) in mine.iter().enumerate() {
+            if i < lo || i > hi {
+                if !gone(c) {
+                    return false;
+                }
+                outside = true;
+            } else if i > lo && i < hi {
+                if gone(c) { between.0 = true } else { between.1 = true }
+            }
+        }
+        !between.0 && (between.1 || outside)
     }
 
     fn put<T>(list: &mut Vec<T>, (drop, at): (Vec<usize>, usize), new: T) {
