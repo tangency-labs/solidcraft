@@ -4,6 +4,7 @@
 //! a fillet's quarter round, a bend or a slot's end has none. Read from the body record's analytic
 //! labels and its edges' own curves, so no mesh decides it. The caller names the rims and draws.
 
+use cad_geom::axis_geom::cone_radius_level_with;
 use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -35,6 +36,17 @@ pub struct RoundAxis {
     pub faces: Vec<usize>,
     /// Their edges that are circles round the axis, ascending: the rims a side view sees edge-on.
     pub rims: Vec<usize>,
+    /// How far each of the faces reaches along the axis and how wide it is there, in their order.
+    pub parts: Vec<RoundPart>,
+}
+
+/// One cylinder or cone face of a round feature: the stretch of the axis it goes round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RoundPart {
+    /// The axis from the face's lowest reach along it to its highest, in the record's frame.
+    pub ends: [Vec3; 2],
+    /// The face's radius level with each end.
+    pub radii: [f64; 2],
 }
 
 /// A body the scan refuses, in its words.
@@ -92,6 +104,18 @@ fn axis_of(frame: &Frame) -> Option<(Vec3, Vec3)> {
     (point.is_finite() && axis.is_finite()).then_some((point, axis))
 }
 
+/// The radius of the cylinder or cone `surface` level with each of `ends`, points of its axis.
+fn radii(surface: &Surface, ends: [Vec3; 2]) -> Option<[f64; 2]> {
+    match surface {
+        Surface::Cylinder { radius, .. } => Some([*radius; 2]),
+        Surface::Cone { frame, radius_at_origin, half_angle } => {
+            let (origin, axis) = axis_of(frame)?;
+            Some(ends.map(|end| cone_radius_level_with(origin, axis, *radius_at_origin, *half_angle, end)))
+        }
+        _ => None,
+    }
+}
+
 /// How far `p` lies from the line through `q` along the unit `axis`.
 fn off_line(p: Vec3, q: Vec3, axis: Vec3) -> f64 {
     let d = p - q;
@@ -103,11 +127,13 @@ fn off_line(p: Vec3, q: Vec3, axis: Vec3) -> f64 {
 fn reach(record: &Brep, point: Vec3, axis: Vec3, faces: Vec<usize>, tol: f64, budget: &mut usize) -> Result<Option<RoundAxis>, Refused> {
     let Some(x) = axis.any_perp().normalized() else { return Ok(None) };
     let y = axis.cross(x);
-    let mut seen = Seen { point, axis, x, y, tol, span: (f64::INFINITY, f64::NEG_INFINITY), angles: Vec::new(), budget };
+    let mut seen = Seen { point, axis, x, y, tol, span: NOWHERE, face: NOWHERE, angles: Vec::new(), budget };
     let mut whole = false;
     let mut rims = Vec::new();
+    let mut parts = Vec::new();
     for &face in &faces {
         let Some(f) = record.faces.get(face) else { continue };
+        seen.face = NOWHERE;
         let mut uses: BTreeMap<u32, usize> = BTreeMap::new();
         for l in &f.loops {
             if let Loop::Edges { edges } = l {
@@ -149,6 +175,7 @@ fn reach(record: &Brep, point: Vec3, axis: Vec3, faces: Vec<usize>, tol: f64, bu
                     }
                     if tolerance.is_finite() && *tolerance >= 0.0 {
                         seen.span = (seen.span.0 - tolerance, seen.span.1 + tolerance);
+                        seen.face = (seen.face.0 - tolerance, seen.face.1 + tolerance);
                     }
                 }
                 curve => {
@@ -157,6 +184,11 @@ fn reach(record: &Brep, point: Vec3, axis: Vec3, faces: Vec<usize>, tol: f64, bu
                     }
                 }
             }
+        }
+        let (low, high) = seen.face;
+        if low.is_finite() && high.is_finite() {
+            let ends = [point + axis * low, point + axis * high];
+            parts.extend(radii(&f.surface, ends).map(|radii| RoundPart { ends, radii }));
         }
     }
     if !whole && !past_half_turn(&mut seen.angles) {
@@ -168,8 +200,11 @@ fn reach(record: &Brep, point: Vec3, axis: Vec3, faces: Vec<usize>, tol: f64, bu
     }
     rims.sort_unstable();
     rims.dedup();
-    Ok(Some(RoundAxis { ends: [point + axis * low, point + axis * high], faces, rims }))
+    Ok(Some(RoundAxis { ends: [point + axis * low, point + axis * high], faces, rims, parts }))
 }
+
+/// The reach of nothing: any point widens it to itself.
+const NOWHERE: (f64, f64) = (f64::INFINITY, f64::NEG_INFINITY);
 
 /// What the boundary of one axis's faces shows: how far along the axis it reaches, and the angles
 /// round it of its points off the axis.
@@ -180,18 +215,26 @@ struct Seen<'a> {
     y: Vec3,
     tol: f64,
     span: (f64, f64),
+    /// How far along the axis the face being read reaches.
+    face: (f64, f64),
     angles: Vec<f64>,
     budget: &'a mut usize,
 }
 
 impl Seen<'_> {
+    /// The faces, and the one being read, reach along the axis from `low` to `high`.
+    fn reaches(&mut self, low: f64, high: f64) {
+        self.span = (self.span.0.min(low), self.span.1.max(high));
+        self.face = (self.face.0.min(low), self.face.1.max(high));
+    }
+
     /// A boundary point: its angle, if off the axis, and its reach along it when `along`.
     fn at(&mut self, p: Vec3, along: bool) -> Result<(), Refused> {
         *self.budget = self.budget.checked_sub(1).ok_or(Refused("a body with more curve points than a scan reads"))?;
         let d = p - self.point;
         let t = d.dot(self.axis);
         if along {
-            self.span = (self.span.0.min(t), self.span.1.max(t));
+            self.reaches(t, t);
         }
         if (d - self.axis * t).len() > self.tol {
             self.angles.push(d.dot(self.y).det_atan2(d.dot(self.x)));
@@ -206,7 +249,7 @@ impl Seen<'_> {
         let mid = (centre - self.point).dot(self.axis);
         let half = semi[0].dot(self.axis).det_hypot(semi[1].dot(self.axis));
         if mid.is_finite() && half.is_finite() {
-            self.span = (self.span.0.min(mid - half), self.span.1.max(mid + half));
+            self.reaches(mid - half, mid + half);
         }
     }
 }

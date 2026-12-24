@@ -5,6 +5,7 @@ use std::f64::consts::TAU;
 
 use crate::kernel::PlanarPiece;
 use cad_values::{Plane, Seg2, Vec2, Vec3};
+use solidcraft_feature_drawing::round_axes::RoundPart;
 use solidcraft_geom::prelude::*;
 
 use super::dimension::{Lookup, ModelEdge, Status, check_edge, edge_candidates};
@@ -207,6 +208,8 @@ fn check_scan(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<()> {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LineCandidate {
     pub ends: [Vec3; 2],
+    /// The cylinder and cone faces it is the axis of: where along it each goes, and how wide.
+    pub parts: Vec<RoundPart>,
     pub indices: Vec<usize>,
     pub sources: Vec<ModelEdge>,
     pub exact: bool,
@@ -237,7 +240,7 @@ pub fn axis_lines(body: &ModelBody, path: &[u64], basis: &Plane) -> Result<Vec<L
             indices.push(index);
             sources.push(edge);
         }
-        out.push(LineCandidate { ends: axis.ends, indices, sources, exact });
+        out.push(LineCandidate { ends: axis.ends, parts: axis.parts, indices, sources, exact });
     }
     Ok(out)
 }
