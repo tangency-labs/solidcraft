@@ -1070,12 +1070,14 @@ impl Document {
         Ok(Some(ends.map(|p| apply_point(&frame, p))))
     }
 
-    /// The two ends of the one straight edge `edge` finds on `model`, found by its name wherever it
+    /// The ends and the middle of the one edge `edge` finds on `model`, found by its name wherever it
     /// went, exactly and in its body's own place, unplaced, where the kernel reads the body. `None`
-    /// when it isn't found as one edge, or isn't straight.
-    pub fn straight_edge_ends(&self, model: &Model, edge: &ModelEdge) -> Option<[Vec3; 2]> {
-        let (part, ReferenceShape::StraightEdge(_)) = self.reference_shape(model, Reference::Edge(edge))? else { return None };
-        own_ends(model.state().bodies.get(part.body)?, part.index)
+    /// when it isn't found as one edge.
+    pub fn exact_edge_points(&self, model: &Model, edge: &ModelEdge) -> Option<EdgePoints> {
+        let (part, _) = self.reference_shape(model, Reference::Edge(edge))?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        Some(EdgePoints { ends: own_ends(b, part.index), middle: solidcraft_kernel::edge_middle(&b.body, part.index).ok().flatten() })
     }
 
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
@@ -2298,6 +2300,15 @@ pub struct ReferencePart {
     path: Vec<u64>,
     edge: bool,
     index: usize,
+}
+
+/// Points of an edge on its own curve ([`Document::exact_edge_points`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgePoints {
+    /// Its two vertices, one point twice for a closed edge; `None` without them.
+    pub ends: Option<[Vec3; 2]>,
+    /// The point halfway along its parameter; `None` where its curve doesn't evaluate.
+    pub middle: Option<Vec3>,
 }
 
 /// A cylinder as a view shows it ([`Document::seen_cylinder`]), in the design's frame.

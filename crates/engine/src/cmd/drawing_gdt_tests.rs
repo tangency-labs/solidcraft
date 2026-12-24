@@ -1736,6 +1736,58 @@ fn a_height_on_an_assemblys_plane_is_a_width_on_a_moved_and_on_a_turned_part() {
     }
 }
 
+/// #36558: a height between two upright edges is told from the ends it is measured to, not from the
+/// points the edges were picked at, which are halfway up; on the part as made and where it was moved.
+#[test]
+fn a_height_between_two_upright_edges_is_told_from_the_ends_it_is_measured_to() {
+    // A 30 mm cube, and one whose right third was cut down to 20: the right edge ends there. On the
+    // cube, 30 is the bottom to the top. On the other, 20 is the bottom to the cut's floor, which face
+    // each other, and 10 is that floor to the top, which both face up: a step, no size.
+    let cut = json!({"corner": [20, -1, 20], "length": 11, "width": 32, "height": 11, "operation": "cut", "targets": ["Box"]});
+    let rows = [(None, 0.0, 30.0, "width"), (Some(&cut), 0.0, 20.0, "width"), (Some(&cut), 30.0, 20.0, "unknown")];
+    for moved in [0, 200] {
+        for (cut, left, right, shape) in rows {
+            let row = format!("moved {moved}, from {left} to {right}");
+            let mut s = Session::default();
+            let part = run(&mut s, "component.create", json!({"name": "Block"}));
+            run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 30, "body_name": "Box"}));
+            if let Some(cut) = cut {
+                run(&mut s, "solid.box", cut.clone());
+            }
+            run(&mut s, "component.activate", json!({"component": 0}));
+            if moved != 0 {
+                run(&mut s, "occurrence.move", json!({"occurrence": part["occurrence"], "translate": [moved, 0, 0], "move_grounded": true}));
+            }
+            let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+            let top = if cut.is_some() { 20.0 } else { 30.0 };
+            for (x, middle) in [(moved, 15.0), (moved + 30, top / 2.0)] {
+                run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"edge": [x, 0, middle], "body": "Box"}]}));
+            }
+            let end = |s: &Session, x: i32, z: f64| {
+                let points = &s.doc.annotations.planes[0].sketch.points;
+                let there = |p: Vec2| (p.x - f64::from(x)).abs() < 1e-6 && (p.y - z).abs() < 1e-6;
+                points.iter().find(|p| there(p.pos)).unwrap_or_else(|| panic!("{row}: no point at {x}, {z}")).id.clone()
+            };
+            let ends = json!([end(&s, moved, left), end(&s, moved + 30, right)]);
+            let height = run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": ends, "type": "vertical", "text_at": [moved - 20, 15]}));
+            assert!((height["measured"].as_f64().unwrap() - (right - left).abs()).abs() < 1e-6, "{row}: {height}");
+            let on = json!({"dimension": "k1"});
+            let choices = run(&mut s, "annotation.choices", json!({"plane": plane, "controls": on}));
+            assert_eq!(choices["shape"], shape, "{row}: {choices}");
+            // A diameter zone fits no distance between two faces, and nothing is asked of a step's.
+            run(
+                &mut s,
+                "annotation.frame.add",
+                json!({"plane": plane, "controls": on, "at": [moved - 60, 15], "characteristic": "position", "tolerance_mm": 0.1, "diameter": true}),
+            );
+            let found = if shape == "width" { "zone_shape" } else { "not_a_size" };
+            let checked = run(&mut s, "annotation.check", json!({}));
+            assert_eq!(checked["counts"], json!([{"kind": found, "count": 1}]), "{row}: {checked}");
+            assert!(checked.get("unchecked").is_none(), "{row}: {checked}");
+        }
+    }
+}
+
 /// #36558: a datum that isn't found could be the feature itself, so that rule doesn't pass; and the
 /// choices for a pick are read off the model as it is now, never as it was before an edit.
 #[test]
