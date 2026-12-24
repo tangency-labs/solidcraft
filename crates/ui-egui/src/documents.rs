@@ -3376,6 +3376,9 @@ pub(crate) fn close_clean_tab(
         }
         None => None,
     };
+    if let Some(slot) = app.docs.slot_mut(at) {
+        slot.jobs.chat_jobs.prune_draining_saves();
+    }
     let Some(slot) = app.docs.slot(at) else {
         return Err("document.close: background tab unavailable".into());
     };
@@ -3398,6 +3401,7 @@ pub(crate) fn close_clean_tab(
     if app.file_picker_busy()
         || app.file_load.holds_tab(tab_id, slot.session.path.as_deref())
         || app.saving.is_some()
+        || slot.jobs.chat_jobs.is_saving()
         || app.docs.save_prompt_busy()
         || app.docs.group.is_some()
     {
@@ -3472,7 +3476,14 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     } else {
         None
     };
-    if app.file_picker_busy() || app.file_load.busy() || app.saving.is_some() || app.docs.save_prompt_busy() || app.docs.group.is_some() {
+    app.chat_jobs.prune_draining_saves();
+    if app.file_picker_busy()
+        || app.file_load.busy()
+        || app.saving.is_some()
+        || app.chat_jobs.is_saving()
+        || app.docs.save_prompt_busy()
+        || app.docs.group.is_some()
+    {
         return Err("finish the file operation or save prompt before closing a document".into());
     }
     if app.docs.count() == 1 && active_is_blank(app) {

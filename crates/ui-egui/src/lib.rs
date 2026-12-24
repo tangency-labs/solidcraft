@@ -2507,7 +2507,13 @@ impl SolveApp {
         if id == "document.list" {
             return documents::command(self, id, &params);
         }
-        if self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || edit_in_place::saving_finish_host(self) {
+        self.chat_jobs.prune_draining_saves();
+        if self.file_load_holds()
+            || self.file_picker.is_some()
+            || self.saving.is_some()
+            || (self.chat_jobs.is_saving() && matches!(id, "file.save" | "file.save_as"))
+            || edit_in_place::saving_finish_host(self)
+        {
             return Err("a file operation is in progress".into());
         }
         if self.session.forms_prototype.is_some() {
@@ -7231,6 +7237,7 @@ impl SolveApp {
             || self.saving.is_some()
             || self.control_job.is_some()
             || self.chat_jobs.job.is_some()
+            || self.chat_jobs.is_saving()
             || self.agent.busy()
     }
 
@@ -7477,6 +7484,7 @@ impl SolveApp {
 
         control_joint_drive::poll(self, ctx);
         agent_chat::bridge::poll_waits(self, ctx);
+        self.chat_jobs.prune_draining_saves();
         let has_background_chat = self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty());
         if self.control_held.is_empty() && self.chat_jobs.held.is_empty() {
             self.control_checks_waiting = false;

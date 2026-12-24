@@ -106,6 +106,14 @@ impl Deferred {
     }
 }
 
+/// A cancelled off-thread `file.save` or `file.save_as` whose worker thread has not yet exited.
+/// Kept until `done` resolves so guards keep protecting the tab and target path against concurrent
+/// writes.
+pub(crate) struct DrainingSave {
+    pub(crate) done: std::sync::mpsc::Receiver<Option<Value>>,
+    pub(crate) path: Option<String>,
+}
+
 /// Per-tab agent chat control requests and off-thread jobs (used when `agent_shared_session` is
 /// off). Moves with the design's [`DocJobs`] on tab switch so background tabs keep executing tool
 /// calls against their own session without touching the foreground tab.
@@ -114,15 +122,38 @@ pub(crate) struct ChatJobs {
     pub(crate) held: std::collections::VecDeque<crate::control::ControlRequest>,
     pub(crate) job: Option<crate::control_job::ControlJob>,
     pub(crate) answering: Vec<crate::control_job::ControlJob>,
+    /// Cancelled `Work::Save` workers still running to exit on their thread.
+    pub(crate) draining_saves: Vec<DrainingSave>,
     /// On a tab in the background, the first held request waits for the SMLib checks its design
     /// left running ([`crate::control_job::background_checks_hold`]).
     pub(crate) checks_waiting: bool,
 }
 
 impl ChatJobs {
+    /// Drop cancelled save workers that have finished or disconnected; returns whether any remain.
+    pub(crate) fn prune_draining_saves(&mut self) -> bool {
+        self.draining_saves.retain(|save| matches!(save.done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+        !self.draining_saves.is_empty()
+    }
+
     /// Whether this tab has any queued or in-flight control work (agent chat or background MCP).
     pub(crate) fn is_busy(&self) -> bool {
-        self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty()
+        self.job.is_some() || !self.answering.is_empty() || !self.held.is_empty() || !self.draining_saves.is_empty()
+    }
+
+    /// Whether this tab has an off-thread `file.save` or `file.save_as` worker in flight
+    /// (including one cancelled whose worker thread has not yet exited).
+    pub(crate) fn is_saving(&self) -> bool {
+        self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_save) || !self.draining_saves.is_empty()
+    }
+
+    /// Every target path named by an in-flight or draining off-thread save on this tab.
+    pub(crate) fn saving_paths(&self) -> impl Iterator<Item = &str> {
+        self.job
+            .as_ref()
+            .and_then(crate::control_job::ControlJob::save_path)
+            .into_iter()
+            .chain(self.draining_saves.iter().filter_map(|save| save.path.as_deref()))
     }
 
     /// Whether this tab has any queued or in-flight agent chat tool work (excluding external MCP).
@@ -159,13 +190,16 @@ impl ChatJobs {
         self.held = kept;
         if self.job.as_ref().is_some_and(crate::control_job::ControlJob::is_chat)
             && let Some(job) = self.job.take()
+            && let Some(draining) = job.cancel_for_close()
         {
-            job.cancel_for_close();
+            self.draining_saves.push(draining);
         }
         let mut i = 0;
         while i < self.answering.len() {
             if self.answering[i].is_chat() {
-                self.answering.remove(i).cancel_for_close();
+                if let Some(draining) = self.answering.remove(i).cancel_for_close() {
+                    self.draining_saves.push(draining);
+                }
             } else {
                 i += 1;
             }
@@ -183,11 +217,15 @@ impl ChatJobs {
             };
             let _ = req.reply.send(reply);
         }
-        if let Some(job) = self.job.take() {
-            job.cancel_for_close();
+        if let Some(job) = self.job.take()
+            && let Some(draining) = job.cancel_for_close()
+        {
+            self.draining_saves.push(draining);
         }
         for job in self.answering.drain(..) {
-            job.cancel_for_close();
+            if let Some(draining) = job.cancel_for_close() {
+                self.draining_saves.push(draining);
+            }
         }
     }
 }

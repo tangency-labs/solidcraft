@@ -390,7 +390,7 @@ fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
-fn save_command(step: &Value) -> Option<&'static str> {
+pub(crate) fn save_command(step: &Value) -> Option<&'static str> {
     let id = solidcraft_engine::find_command(command(step)?)?.id;
     matches!(id, "file.save" | "file.save_as").then_some(id)
 }
@@ -1008,6 +1008,7 @@ pub fn handle(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> 
 /// `save_job::tick` answers once the save is taken up. A save the window would not start there
 /// at once runs here, as [`handle`] runs it.
 pub(crate) fn handle_saving_off_thread(app: &mut SolveApp, ctx: &egui::Context, req: &ControlRequest) -> Outcome {
+    app.chat_jobs.prune_draining_saves();
     let Some(command) = save_off_thread(app, req) else { return handle(app, ctx, req) };
     as_agent_request(
         app,
@@ -1034,6 +1035,7 @@ fn save_off_thread(app: &SolveApp, req: &ControlRequest) -> Option<&'static str>
     let waits = app.file_load_holds()
         || app.file_picker.is_some()
         || app.saving.is_some()
+        || app.chat_jobs.is_saving()
         || crate::edit_in_place::saving_finish_host(app)
         || session.forms_prototype.is_some()
         || session.provisional
