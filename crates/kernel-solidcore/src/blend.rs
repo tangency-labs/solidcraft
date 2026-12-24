@@ -1810,9 +1810,13 @@ const CLEARLY_FURTHER: f64 = 2.0;
 /// - lie beside some of the copied edge, not wholly past its end, where the next edge along one
 ///   line begins.
 ///
+/// An edge that lies past its end from the point and runs on smoothly into one that lies beside it is
+/// left out: the round end of a short slot, near its straight side, is not another edge to choose.
+///
 /// Of edges along one line it is the nearer, and it is blended at its middle. `None` where there
 /// is no such edge, and where another is less than [`CLEARLY_FURTHER`] times as far across: a
-/// corner that is chamfered already leaves two, one on each side of where it was. Picks near no edge at all are refused, as [`blend_edges`] refuses them.
+/// corner that is chamfered already leaves two, one on each side of where it was. Picks near no
+/// edge at all are refused, as [`blend_edges`] refuses them.
 pub fn blend_edges_along(body: &Body, sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     let at: Vec<Vec3> = sought.iter().map(|s| s.at).collect();
     let mut found = Vec::with_capacity(sought.len());
@@ -1856,6 +1860,14 @@ fn nearest_across(body: &Body, among: &[usize], s: &EdgeSought) -> Result<Option
         if beside && same_way(&b, s) {
             fit.push((e, b));
         }
+    }
+    // An edge past its end that runs on smoothly from one beside the point is that one's next piece.
+    if fit.len() > 1 {
+        let mut next: Vec<usize> = Vec::new();
+        for &(e, _) in fit.iter().filter(|(_, b)| b.past <= tie) {
+            next.extend(chain_of(body, &[e], &[])?);
+        }
+        fit.retain(|(e, b)| b.past <= tie || !next.contains(e));
     }
     let Some(&(nearest, near)) = fit.iter().min_by(|a, b| a.1.across.total_cmp(&b.1.across)) else { return Ok(None) };
     let (mut taken, mut past) = (nearest, near.past);
