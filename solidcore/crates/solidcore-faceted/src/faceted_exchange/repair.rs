@@ -13,10 +13,10 @@
 //!    and makes edges of three or four facets. A crack is closed by step 4 instead, with facets
 //!    over the corners it has. An open edge with an open corner of another face on it (to a
 //!    micrometre, between its ends) is split there, so faces that meet part way along an edge
-//!    share whole edges (a T-junction, common in exports from CAD). Before that, where the
-//!    mesh is not closed, a strip of facets of no area along an edge goes, and the facets beside
-//!    it are split at each other's corners there ([`take_out_strips`]); facets that leaves given
-//!    twice are put right as above.
+//!    share whole edges (a T-junction, common in exports from CAD). Before that, in a
+//!    piece with an edge of more than two facets, a strip of facets of no area along an edge
+//!    goes, and the facets beside it are split at each other's corners there
+//!    ([`take_out_strips`]); facets that leaves given twice are put right as above.
 //! 2. Each sheet is turned one way ([`difference::orient`]), so a hole's rim runs one way.
 //! 3. An edge that more than two facets share (a fin, a flap, a wall inside the part) keeps the
 //!    two that best continue each other: one each way along it, held to the rest by the most
@@ -1242,18 +1242,21 @@ fn ends_along(points: &[V3], tris: &[Tri], strip: &Strip) -> Option<Vec<u32>> {
         .then(|| ends.into_iter().map(|(_, c)| c).collect())
 }
 
-/// Strips of facets of no area ([`Strip`]) taken out of a mesh that is not closed, before its
-/// holes are looked for. Such a strip has no surface, but where both sides of it share a corner
-/// its facets make an edge of four, and [`untangle`] could keep two of them there and take off
-/// the two facets with area: a notch, which the fill then closed as part of the solid (#38834).
-/// The strip did join the two faces, so each facet beside it is split at every corner on its side
-/// where another facet beside the strip ends, and the faces meet edge for edge without it.
-/// Nothing moves. Facets the splits leave given twice are put right again ([`drop_doubles`]): a
-/// fin of which the strip had split one side comes to be facets back to back. A strip
-/// [`ends_along`] cannot order stays, and so does every strip of a mesh whose every edge has two
-/// facets, which [`remove_slivers`] takes out. Where one that stays has an edge of more than two
-/// facets, all stay: [`untangle`] can still cut its notch there, and with the others gone a mesh
-/// that was refused for them could close round it. Each split is recorded in `splits` as
+/// Strips of facets of no area ([`Strip`]) taken out of each piece (facets joined by shared
+/// sides) that has an edge of more than two facets, before the holes are looked for. Such a strip
+/// has no surface, but where both sides of it share a corner its facets make an edge of four, and
+/// [`untangle`] could keep two of them there and take off the two facets with area: a notch,
+/// which the fill then closed as part of the solid (#38834). The strip did join the two faces, so
+/// each facet beside it is split at every corner on its side where another facet beside the strip
+/// ends, and the faces meet edge for edge without it. Nothing moves. Facets the splits leave
+/// given twice are put right again ([`drop_doubles`]): a fin of which the strip had split one
+/// side comes to be facets back to back.
+///
+/// Every strip of a piece without such an edge stays, whatever the rest of the mesh is like: it
+/// can be a side of a solid under a micrometre thick, which would be lost with it. So does a
+/// strip [`ends_along`] cannot order. Where that one has an edge of more than two facets, all
+/// stay: [`untangle`] can still cut its notch there, and with the others gone a mesh that was
+/// refused for them could close round it. Each split is recorded in `splits` as
 /// [`split_at_corners`] records its own. Returns how many facets of the strips went, how many
 /// sides were split, and how many doubled facets went.
 fn take_out_strips(
@@ -1268,7 +1271,7 @@ fn take_out_strips(
         return Ok((0, 0, 0));
     }
     let uses = edge_uses(tris);
-    if uses.values().all(|n| *n == 2) {
+    if uses.values().all(|n| *n <= 2) {
         return Ok((0, 0, 0));
     }
     let crowded = |t: &Tri| {
@@ -1276,6 +1279,17 @@ fn take_out_strips(
             .into_iter()
             .any(|(a, b)| uses.get(&key(a, b)).is_some_and(|n| *n > 2))
     };
+    // A piece without such an edge keeps its strips, whatever the rest of the mesh is like.
+    let piece = pieces(tris);
+    let tangled: BTreeSet<usize> = tris
+        .iter()
+        .zip(&piece)
+        .filter(|(t, _)| crowded(t))
+        .map(|(_, of)| *of)
+        .collect();
+    for (slot, of) in gone.iter_mut().zip(&piece) {
+        *slot &= tangled.contains(of);
+    }
     let (thin, thin_tris): (Vec<usize>, Vec<Tri>) = tris
         .iter()
         .enumerate()

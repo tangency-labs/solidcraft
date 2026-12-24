@@ -1214,13 +1214,51 @@ fn no_strip_goes_where_one_with_a_crowded_edge_has_to_stay() {
             .chain(more)
             .collect()
     };
-    // With none it stays alone; with five, more than two solids have, the box's strip stays too.
+    // With none it has no crowded edge and stays alone; with five, more than two solids have, the
+    // box's strip stays too.
     for (along, goes) in [(0, true), (5, false)] {
         let mut tris = mesh(along);
         let taken = take_out_strips(&points, &mut tris, &mut Vec::new(), go).unwrap();
         assert_eq!(taken.0 > 0, goes, "{along}");
         assert_eq!(tris != mesh(along), goes, "{along}");
         assert!(tris.contains(&[first, first + 1, first + 2]), "{along}");
+    }
+}
+
+#[test]
+fn a_solid_under_a_micrometre_thick_stays_whole_beside_a_damaged_box() {
+    // A box of 6000 mm³ and a tetrahedron apart from it, whose base A, B, C is 300 mm long and
+    // 0.8 µm high and whose corner D lies 1000 mm over it: 300 x 0.0008 / 2 x 1000 / 3 = 40 mm³.
+    // This far out a base that low counts as of no area.
+    let tetrahedron = [
+        [5000.0, 0.0, 0.0],
+        [5300.0, 0.0, 0.0],
+        [5150.0, 0.0008, 0.0],
+        [6000.0, 0.0, 1000.0],
+    ];
+    assert!(no_area(&tetrahedron, [0, 2, 1]));
+    for (points, facets) in [cuboid([0.0; 3], [30.0, 20.0, 10.0]), box_with_a_strip()] {
+        let first = points.len() as u32;
+        let (a, b, c, d) = (first, first + 1, first + 2, first + 3);
+        // Apart from the box, then with the box's corner 1 on corner A.
+        for along in [0.0, 4970.0] {
+            let all: Vec<V3> = points
+                .iter()
+                .map(|p| [p[0] + along, p[1], p[2]])
+                .chain(tetrahedron)
+                .collect();
+            // A facet of the box is missing; then one of the tetrahedron too.
+            for missing in [None, Some([b, c, d])] {
+                let triangles: Vec<Tri> = facets
+                    .iter()
+                    .copied()
+                    .chain([[a, c, b], [a, b, d], [b, c, d], [c, a, d]])
+                    .filter(|t| *t != [3, 4, 7] && Some(*t) != missing)
+                    .collect();
+                let r = repaired(&all, &triangles);
+                assert_solid(&r, 6040.0, 1e-6);
+            }
+        }
     }
 }
 
@@ -1259,7 +1297,11 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
     // and last covers two stretches, so each fan ends with a facet a stretch.
     let n = 40_000u32;
     let mut points: Vec<V3> = (0..=n).map(|i| [f64::from(i), 0.0, 0.0]).collect();
-    points.extend([[0.0, 9000.0, 0.0], [0.0, 0.0, 9000.0]]);
+    points.extend([
+        [0.0, 9000.0, 0.0],
+        [0.0, 0.0, 9000.0],
+        [0.0, 9000.0, 9000.0],
+    ]);
     let (up, out) = (n + 1, n + 2);
     let mut tris: Vec<Tri> = (0..n).step_by(2).map(|i| [i, i + 2, up]).collect();
     let odd: Vec<u32> = std::iter::once(0)
@@ -1269,17 +1311,20 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
     tris.extend(odd.windows(2).map(|w| [w[1], w[0], out]));
     let fans = tris.len();
     tris.extend((0..n - 1).map(|i| [i, i + 1, i + 2]));
+    // A third facet on the first stretch: the piece has a crowded edge.
+    tris.push([0, 1, n + 3]);
     let mut splits = Vec::new();
     let taken = take_out_strips(&points, &mut tris, &mut splits, go).unwrap();
     // Every even side is split, and every odd one but the two of one stretch at the ends.
     assert_eq!(taken, (n as usize - 1, fans - 2, 0));
-    assert_eq!(tris.len(), 2 * n as usize);
+    assert_eq!(tris.len(), 2 * n as usize + 1);
     assert_eq!(splits.len(), 2 * (fans - 2));
     let uses = edge_uses(&tris);
-    assert!((0..n).all(|i| uses.get(&key(i, i + 1)) == Some(&2)));
+    assert!((1..n).all(|i| uses.get(&key(i, i + 1)) == Some(&2)));
+    assert_eq!(uses.get(&key(0, 1)), Some(&3));
 
-    // Left as they are: a facet of no area no other facet runs along, a strip that turns a
-    // corner, and one with more facets along it than two solids have.
+    // Left as they are, each with a crowded edge: facets of no area no other facet runs along, a
+    // strip that turns a corner, and one with more facets along it than two solids have.
     let points = vec![
         [0.0, 0.0, 0.0],
         [1.0, 0.0, 0.0],
@@ -1291,7 +1336,7 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
         [2.0, 0.0, -1.0],
         [2.0, 1.0, 1.0],
     ];
-    let lone = vec![[0, 1, 2]];
+    let lone = vec![[0, 1, 2], [0, 2, 3], [1, 0, 2]];
     let crowded: Vec<Tri> = [[0, 1, 3]]
         .into_iter()
         .chain((4..9).map(|c| [0, 3, c]))
@@ -1302,11 +1347,11 @@ fn a_long_strip_is_taken_out_in_one_go_and_one_that_cannot_be_ordered_stays() {
             let a = 0.045 * f64::from(i);
             [0.044 * det::cos(a), 0.044 * det::sin(a), 0.0]
         })
-        .chain([[0.0, 0.0, 1.0]])
+        .chain([[0.0, 0.0, 1.0], [0.0, 0.0, -1.0]])
         .collect();
     let bent: Vec<Tri> = (0..40)
         .map(|i| [i, i + 1, i + 2])
-        .chain([[0, 1, 42]])
+        .chain([[0, 1, 42], [1, 0, 43]])
         .collect();
     assert!(bent[..40].iter().all(|t| no_area(&bent_points, *t)));
     for (points, mesh) in [(&points, lone), (&points, crowded), (&bent_points, bent)] {
