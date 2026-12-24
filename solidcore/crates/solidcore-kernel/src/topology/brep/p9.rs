@@ -68,7 +68,7 @@ use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::object::NotifyOperation;
 use crate::kernel::Kernel;
-use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
+use crate::math::{Point3, Vec3, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::query::brep::BrepQuery;
@@ -570,7 +570,7 @@ fn exterior_beside_a_plane(
         };
         hull.extend(points);
     }
-    let rounding = EFF_ZERO * (1.0 + bounds.max_dimension());
+    let rounding = crate::math::EFF_ZERO * (1.0 + bounds.max_dimension());
     for (face, origin, normal) in planes {
         k.check_cancelled(OP)?;
         for outward in [normal, -normal] {
