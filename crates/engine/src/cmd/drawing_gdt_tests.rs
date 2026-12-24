@@ -1207,33 +1207,89 @@ fn a_step_files_datums_without_a_relationship_go_by_their_letters() {
     }
 }
 
-/// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
-/// same letter on its component. The sample's tolerances F2, F3 and F4 name a second A here, #9216,
-/// whose datum feature #9214 names no face; the sample's own A comes in, and no tolerance names it.
-/// Without the fix F2 and F4 named it.
-#[test]
-fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
+/// The sample block with a second `DATUM` A, #9216, that its tolerances F2, F3 and F4 name in place
+/// of the sample's own #216, and with `records`.
+fn sample_with_a_second_datum_a(records: &[&str]) -> String {
     let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
     let text = std::fs::read_to_string(sample).unwrap();
     let own = "#216=DATUM('A','',#17,.F.,'A');";
     assert!(text.contains(own) && !text.contains("#921"));
-    let unread = "#9214=DATUM_FEATURE('A','',#17,.T.);\n#9216=DATUM('A','',#17,.F.,'A');\n#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
-    let text = text.replace(".F.,#216,", ".F.,#9216,").replace(own, &format!("{own}\n{unread}"));
-    let path = std::env::temp_dir().join(format!("solidcraft-pmi-unread-datum-{}.step", std::process::id()));
+    let second = format!("{own}\n#9216=DATUM('A','',#17,.F.,'A');\n{}", records.join("\n"));
+    text.replace(".F.,#216,", ".F.,#9216,").replace(own, &second)
+}
+
+/// `text` inserted with its PMI as component `Block` of a new design, whose annotations have no
+/// findings; and the reply's `pmi`.
+fn pmi_of(text: &str, file: &str) -> (Session, Value) {
+    let path = std::env::temp_dir().join(format!("solidcraft-pmi-{file}-{}.step", std::process::id()));
     std::fs::write(&path, text).unwrap();
     let mut s = Session::default();
-    let reply = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true}));
+    let reply = run(&mut s, "file.insert_step", json!({"path": path.to_string_lossy(), "pmi": true, "name": "Block"}));
     std::fs::remove_file(&path).unwrap();
-    // Datums A and B and the flatness F1, which names no datum.
-    assert_eq!((reply["pmi"]["datums"].as_u64(), reply["pmi"]["tolerances"].as_u64()), (Some(2), Some(1)), "{reply}");
-    let not_read = [
-        "datum A: #9214 names no face, edge or vertex",
-        "tolerance `F2`: its datum A did not come in",
-        "tolerance `F3`: its datum A did not come in",
-        "tolerance `F4`: its datum A did not come in",
-    ];
-    assert_eq!(reply["pmi"]["not_read"], json!(not_read), "{reply}");
     assert_eq!(run(&mut s, "annotation.check", json!({}))["findings"], json!([]));
+    (s, reply["pmi"].clone())
+}
+
+/// A tolerance whose datum's feature can't be read is listed, not put on another datum that has the
+/// same letter on its component, and so is the datum. The feature #9214 of the second A names no
+/// face, as a plain or a complex instance and tied to its datum either way round, or is a datum
+/// target; the sample's own A comes in. Without the fix F2 and F4 named that one.
+#[test]
+fn a_tolerance_whose_datum_was_not_read_does_not_take_another_of_its_letter() {
+    let plain = "#9214=DATUM_FEATURE('A','',#17,.T.);";
+    let complex = "#9214=(COMPOSITE_GROUP_SHAPE_ASPECT()COMPOSITE_SHAPE_ASPECT()DATUM_FEATURE()SHAPE_ASPECT('A','',#17,.T.));";
+    let target = "#9214=PLACED_DATUM_TARGET_FEATURE('','',#17,.T.,'1');";
+    let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
+    let other_way = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9216,#9214);";
+    let no_face = "datum A: #9214 names no face, edge or vertex";
+    let not_a_feature = "datum A: #9214, a PLACED_DATUM_TARGET_FEATURE, is not read as its feature";
+    for (feature, tie, why) in [(plain, tied, no_face), (plain, other_way, no_face), (complex, tied, no_face), (target, tied, not_a_feature)] {
+        let (_, pmi) = pmi_of(&sample_with_a_second_datum_a(&[feature, tie]), "unread-datum");
+        // Datums A and B and the flatness F1, which names no datum.
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(1)), "{feature}: {pmi}");
+        let not_read = [
+            why,
+            "tolerance `F2`: its datum A did not come in",
+            "tolerance `F3`: its datum A did not come in",
+            "tolerance `F4`: its datum A did not come in",
+        ];
+        assert_eq!(pmi["not_read"], json!(not_read), "{feature}");
+    }
+}
+
+/// A file may write datum A twice on one face, as two datum features or as two `DATUM`s of one: it
+/// is one datum, and tolerances that name either name it. The same letter on another face is
+/// another datum, which is left out with the tolerances that name it.
+#[test]
+fn a_datum_a_step_file_writes_twice_on_one_face_is_one_datum() {
+    let feature = "#9214=DATUM_FEATURE('A','',#17,.T.);";
+    let tied = "#9217=SHAPE_ASPECT_RELATIONSHIP('','',#9214,#9216);";
+    // The sample's own A is on face #208, and #201 is the face of its F2.
+    let twice = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#208);", tied]);
+    let elsewhere = sample_with_a_second_datum_a(&[feature, "#9215=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#9214,#211,#201);", tied]);
+    let two_of_one = sample_with_a_second_datum_a(&["#9217=SHAPE_ASPECT_RELATIONSHIP('','',#214,#9216);"]);
+    // One A, tied to its feature the other way round.
+    let sample = concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/formats/samples/pmi-block.step");
+    let text = std::fs::read_to_string(sample).unwrap();
+    let other_way = text.replace("'',#214,#216)", "'',#216,#214)");
+    assert_ne!(other_way, text);
+    let already = "datum A: component `Block` has a datum A already";
+    let missing = ["F2", "F3", "F4"].map(|name| format!("tolerance `{name}`: its datum A did not come in"));
+    for (text, listed_datum) in [(&twice, true), (&two_of_one, true), (&other_way, false)] {
+        let (mut s, pmi) = pmi_of(text, "datum-twice");
+        // As the sample itself: A and B, and F1, F2 and F4; F3 is on a size.
+        assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(3)), "{pmi}");
+        let not_read = pmi["not_read"].as_array().unwrap();
+        assert_eq!((not_read.len(), not_read.contains(&json!(already))), (1 + usize::from(listed_datum), listed_datum), "{pmi}");
+        let items = run(&mut s, "annotation.list", json!({}))["items"].as_array().unwrap().clone();
+        let of_kind = |kind: &str| items.iter().filter(|i| i["kind"] == kind).collect::<Vec<_>>();
+        let (datums, frames) = (of_kind("datum"), of_kind("frame"));
+        assert_eq!(datums[0]["frames"], json!([frames[1]["id"], frames[2]["id"]]), "{datums:?}");
+    }
+    let (_, pmi) = pmi_of(&elsewhere, "datum-elsewhere");
+    assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64()), (Some(2), Some(1)), "{pmi}");
+    let not_read = pmi["not_read"].as_array().unwrap();
+    assert!(not_read.len() == 4 && not_read.contains(&json!(already)) && missing.iter().all(|m| not_read.contains(&json!(m))), "{pmi}");
 }
 
 /// `text`, a STEP assembly of a part `Base` and a part `Lid`, with semantic PMI on both, which the

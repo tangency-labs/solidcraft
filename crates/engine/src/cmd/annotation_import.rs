@@ -221,6 +221,11 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     let mut came_in: BTreeSet<(u64, u64)> = BTreeSet::new();
     for (id, letters, on_body) in new_datums {
         let component = on_body.component;
+        // A datum the file writes twice on one face or edge is one datum: tolerances may name either.
+        let same = s.doc.annotations.datum_lettered(component, letters).is_some_and(|d| d.controls == on_body.controls);
+        if same {
+            came_in.extend(id.map(|id| (id, component)));
+        }
         let added = plane_for(s, &mut planes, component, on).and_then(|plane| add_datum(s, plane, component, letters, on_body));
         match added {
             Ok(()) => {
@@ -235,8 +240,8 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
         let datums: Vec<DatumReference> =
             t.datums.iter().map(|d| DatumReference { identifier: d.label.clone(), material: material(d.material) }).collect();
         // By the file's datum, not its letters: its own component may have another datum so lettered.
-        // A `DATUM` that no datum feature of the file is tied to has only its letters to go by; one
-        // whose feature did not come in is missing, whatever else has its letters.
+        // A `DATUM` the file ties to nothing has only its letters to go by; one whose feature did not
+        // come in is missing, whatever else has its letters.
         let here = |label: &str, id: u64| {
             if ids.established.contains(&id) {
                 came_in.contains(&(id, component))

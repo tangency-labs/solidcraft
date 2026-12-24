@@ -5,6 +5,8 @@
 //! pattern size counts ([`RoundFeature`]). The kernel writes the entities; which
 //! annotation becomes which record is decided above it.
 
+use std::collections::BTreeSet;
+
 /// A whole round hole or boss of a body, as a PMI size of several like features (`4X Ø6`) counts
 /// them: its faces (the body's face indices, ascending), its axis and its size.
 #[derive(Clone, Debug, PartialEq)]
@@ -275,9 +277,9 @@ pub struct PmiDatumIds {
     pub dimensions: Vec<Option<u64>>,
     /// The datums each of [`StepPmi::tolerances`] names, in their order and that of its `datums`.
     pub tolerances: Vec<Vec<u64>>,
-    /// Every datum a datum feature or a size of the file establishes, also one that was left out
-    /// of [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
-    pub established: Vec<u64>,
+    /// Every datum the file ties to a shape aspect of any kind, also one that was left out of
+    /// [`StepPmi`]; a tolerance may name a datum that is not here, by its letters alone.
+    pub established: BTreeSet<u64>,
 }
 
 /// The semantic PMI read from a STEP file, over the bodies it was imported with.

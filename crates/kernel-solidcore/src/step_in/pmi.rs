@@ -296,24 +296,41 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
             .collect()
     };
 
-    // The `DATUM` a datum feature establishes, and its letters.
-    let datum_of = |feature: u64| -> Option<(u64, String)> {
-        related.get(&feature)?.iter().find_map(|d| ex.get(*d).filter(|e| e.name() == "DATUM").map(|e| (*d, str_at(e, 4))))
-    };
-    // Before any is left out below: a tolerance that names one of those must not go by its letters.
-    ids.established = named("DATUM_FEATURE")
-        .chain(named("DIMENSIONAL_SIZE_WITH_DATUM_FEATURE"))
-        .filter_map(|(id, _)| datum_of(id).map(|(datum, _)| datum))
-        .collect();
-    for (id, f) in named("DATUM_FEATURE") {
-        let (datum, label) = datum_of(id).map_or_else(|| (None, str_at(f, 0)), |(datum, label)| (Some(datum), label));
-        match items(id) {
-            Ok(items) if !label.is_empty() => {
-                pmi.datums.push(PmiDatum { label, items });
-                ids.datums.push(datum);
+    // The `DATUM`s tied to each shape aspect, whichever way round the relationship is written.
+    let mut tied: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for r in ex.entities.values().filter_map(|e| e.record("SHAPE_ASPECT_RELATIONSHIP")) {
+        let end = |at: usize| r.get(at).and_then(Param::as_ref_id);
+        let (Some(a), Some(b)) = (end(2), end(3)) else { continue };
+        for (aspect, datum) in [(a, b), (b, a)] {
+            if ex.get(datum).is_some_and(|d| d.name() == "DATUM") {
+                tied.entry(aspect).or_default().insert(datum);
             }
-            Ok(_) => not_read.push(format!("datum feature #{id}: it has no datum letters")),
-            Err(why) => not_read.push(format!("datum {label}: {why}")),
+        }
+    }
+    // Before any is left out below: a tolerance that names one of those must not go by its letters.
+    ids.established = tied.values().flatten().copied().collect();
+    let letters = |datum: u64| ex.get(datum).map(|d| str_at(d, 4)).unwrap_or_default();
+    // The `DATUM`s read, or listed with why not.
+    let mut tried: BTreeSet<u64> = BTreeSet::new();
+    // Also as one record of a complex instance, whose name is in its `SHAPE_ASPECT`.
+    for (id, f) in ex.entities.iter().filter(|(_, e)| e.has("DATUM_FEATURE")) {
+        let datums: Vec<(Option<u64>, String)> = match tied.get(id) {
+            Some(datums) => datums.iter().map(|d| (Some(*d), letters(*d))).collect(),
+            None => {
+                let name = f.record("SHAPE_ASPECT").unwrap_or(f.params()).first().and_then(Param::as_str);
+                vec![(None, name.unwrap_or("").to_owned())]
+            }
+        };
+        for (datum, label) in datums {
+            tried.extend(datum);
+            match items(*id) {
+                Ok(items) if !label.is_empty() => {
+                    pmi.datums.push(PmiDatum { label, items });
+                    ids.datums.push(datum);
+                }
+                Ok(_) => not_read.push(format!("datum feature #{id}: it has no datum letters")),
+                Err(why) => not_read.push(format!("datum {label}: {why}")),
+            }
         }
     }
 
@@ -322,13 +339,24 @@ fn read_ids(ex: &Exchange) -> (StepPmi, PmiDatumIds, Vec<String>) {
         if !(matches!(e.name(), "DIMENSIONAL_SIZE" | "DIMENSIONAL_LOCATION" | "ANGULAR_LOCATION") || size_with_datum) {
             continue;
         }
-        let (datum, label) = size_with_datum.then(|| datum_of(*id)).flatten().unzip();
+        let datum = size_with_datum.then(|| tied.get(id)?.first().copied()).flatten();
+        tried.extend(datum);
+        let label = datum.map(letters);
         match dimension(ex, *id, e, &items, &related, label) {
             Ok(d) => {
                 pmi.dimensions.push(d);
                 ids.dimensions.push(datum);
             }
             Err(why) => not_read.push(format!("dimension #{id}: {why}")),
+        }
+    }
+    // A datum on anything else, a datum target say, is not read.
+    for (aspect, datums) in &tied {
+        for datum in datums {
+            if tried.insert(*datum) {
+                let kind = ex.get(*aspect).map_or("missing entity", Entity::name);
+                not_read.push(format!("datum {}: #{aspect}, a {kind}, is not read as its feature", letters(*datum)));
+            }
         }
     }
 

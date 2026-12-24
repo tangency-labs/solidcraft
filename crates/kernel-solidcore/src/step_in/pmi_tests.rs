@@ -237,7 +237,7 @@ fn a_file_without_pmi_reads_none_and_what_cannot_be_read_is_listed() {
     assert_eq!(read.not_read.len(), 4, "{:?}", read.not_read);
     assert!(read.not_read.iter().any(|w| w.starts_with("tolerance `F3`") && w.contains("did not come in")), "{:?}", read.not_read);
     // Datum C, on a pin's size, is left out, and `F4`, the third tolerance read, names it: the file
-    // still says a feature establishes it.
+    // still ties it to its feature.
     let c = read.datum_ids.tolerances[2][0];
     assert!(!read.datum_ids.dimensions.contains(&Some(c)) && read.datum_ids.established.contains(&c), "{:?}", read.datum_ids);
     assert_eq!(read.datum_ids.established.len(), 3, "A, B and C: {:?}", read.datum_ids);
