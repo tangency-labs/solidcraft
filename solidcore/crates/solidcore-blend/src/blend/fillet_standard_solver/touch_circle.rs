@@ -96,8 +96,9 @@ pub fn fillet_curve_corners(
 /// none ([`FilletLaw::joins_smoothly`]): the slopes at its knots differ by rounding, and a round
 /// split at such knots, hundred-thousandths of the edge apart, came out off its own edges. Such a
 /// round is split at them only under [`with_smooth_laws_split`]; each knot passed over is counted
-/// ([`smooth_laws_left_whole`]). Under [`with_law_corners_as_before`], only the curves are looked at for any round, as before; each
-/// corner found through the law alone is counted ([`law_only_corners_found`]).
+/// ([`smooth_laws_left_whole`]). Under [`with_law_corners_as_before`], only the curves are
+/// looked at for any round, as before; each corner found through the law alone is counted
+/// ([`law_only_corners_found`]).
 ///
 /// # Errors
 ///
