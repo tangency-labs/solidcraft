@@ -20,6 +20,8 @@ use crate::model::{Curve, CurveKind, Result, Sketch, SketchBatch, SketchError, i
 /// Points of one link closer than this are merged into one point.
 const MERGE_TOL: f64 = 1e-7;
 
+#[path = "link_kept.rs"]
+mod kept;
 #[path = "link_loops.rs"]
 mod loops;
 #[path = "link_rebuild.rs"]
@@ -1764,12 +1766,14 @@ impl Sketch {
     }
 
     /// The index of the first linked curve lying on `c` of `lay`: lines with either end first,
-    /// circles by centre and radius, arcs by centre and ends; other curves never match.
+    /// circles by centre and radius, arcs by centre and ends; other curves never match. What is only
+    /// kept for a dimension ([`Link::kept_from`]) shows nothing.
     fn linked_curve_on(&self, lay: &Layout, c: &LCurve) -> Option<usize> {
         let at = |i: usize| self.points.get(i).map(|p| p.pos);
         let near = |i: usize, q: Option<Vec2>| lay.pts.get(i).zip(q).is_some_and(|(p, q)| p.dist(q) <= MERGE_TOL);
+        let kept: Vec<&str> = self.links.iter().filter(|l| l.kept_from().is_some()).map(|l| l.id.as_str()).collect();
         self.curves.iter().position(|k| {
-            k.link.is_some()
+            k.link.as_deref().is_some_and(|link| !kept.contains(&link))
                 && match (c, &k.kind) {
                     (&LCurve::Line(a, b), CurveKind::Line { a: p, b: q }) => {
                         (near(a, at(*p)) && near(b, at(*q))) || (near(a, at(*q)) && near(b, at(*p)))

@@ -2509,6 +2509,76 @@ fn a_lost_diameter_stays_with_its_tolerance_when_something_else_on_its_plane_is_
     }
 }
 
+/// #36558: an edit of an annotation plane loses no dimension it doesn't name. With a diameter's hole
+/// suppressed, a new dimension, a tolerance for the other diameter and a line drawn beside them each
+/// leave it saved, lost, with its tolerance and its frame, and the new dimension has an id of its own,
+/// so the frame stays on the diameter. With the hole back it reads again, before and after the next
+/// edit.
+#[test]
+fn a_lost_diameter_stays_with_its_tolerance_when_its_plane_is_edited() {
+    use solidcraft_sketch::{ConstraintKind, DimensionTolerance};
+    for suppressed in [&["Left"][..], &["Left", "Right"]] {
+        let row = format!("{suppressed:?} suppressed");
+        let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
+        let toleranced = |size: &str, by: f64| json!({"sketch": plane, "dimension": size, "tolerance": {"plus": by, "minus": by}});
+        run(&mut s, "sketch.dimension_tolerance", toleranced("k1", 0.1));
+        let of_k1 = |s: &mut Session| {
+            let mut items = listed(s);
+            items.retain(|(id, ..)| *id == "k1" || *id == frames[0]);
+            items
+        };
+        let before = of_k1(&mut s);
+        assert!(before.len() == 2 && before.iter().all(|(.., status)| status == "ok"), "{row}: {before:?}");
+
+        run(&mut s, "timeline.suppress", json!({"features": suppressed, "suppressed": true}));
+        // The right side of the front face, 30 high.
+        let side = json!({"sketch": plane, "entities": [{"edge": [80, 0, 15], "body": "Box"}], "type": "length", "text_at": [90, 15]});
+        let line = json!({"sketch": plane, "points": [[-20, -20], [-20, 50]], "construction": true});
+        for (command, params) in [("sketch.dimension", side), ("sketch.dimension_tolerance", toleranced("k2", 0.2)), ("sketch.line", line)] {
+            run(&mut s, command, params);
+            let k1 = s.doc.annotations.planes[0].sketch.constraints.iter().find(|c| c.id == "k1");
+            let k1 = k1.unwrap_or_else(|| panic!("{row}: {command} took k1"));
+            assert!(matches!(k1.kind, ConstraintKind::Diameter { .. }), "{row}, {command}: {k1:?}");
+            assert_eq!(k1.tolerance, Some(DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.1 }), "{row}, {command}");
+            let lost = of_k1(&mut s);
+            assert!(lost.len() == 2 && lost.iter().all(|(.., status)| status != "ok"), "{row}, {command}: {lost:?}");
+        }
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        let ids: Vec<&str> = sketch.constraints.iter().filter(|c| c.kind.is_dimension()).map(|c| c.id.as_str()).collect();
+        assert!(matches!(ids[..], ["k1", "k2", new] if new != "k1" && new != "k2"), "{row}: {ids:?}");
+        let new = Value::from(ids[2]);
+
+        run(&mut s, "timeline.suppress", json!({"features": suppressed, "suppressed": false}));
+        assert_eq!(of_k1(&mut s), before, "{row}");
+        run(&mut s, "sketch.dimension_tolerance", toleranced("k2", 0.3));
+        assert_eq!(of_k1(&mut s), before, "{row}");
+        let all = listed(&mut s);
+        assert!(all.len() == 5 && all.iter().all(|(.., status)| status == "ok"), "{row}: {all:?}");
+        assert!(all.iter().any(|(id, text, _)| *id == new && text == "30"), "{row}: {all:?}");
+        // Back on the projection, nothing is kept beside it.
+        assert!(s.doc.annotations.planes[0].sketch.links.iter().all(|l| l.kept_from().is_none()), "{row}");
+    }
+}
+
+/// #36558: deleting one edge of the projected face breaks the rest of the projection off, and a
+/// diameter that was lost by then stays all the same, lost, with its frame, until it is deleted.
+#[test]
+fn a_lost_diameter_stays_when_an_edge_of_its_projection_is_deleted() {
+    let (mut s, plane, frames) = two_diameters_on_a_face_projected_whole();
+    run(&mut s, "timeline.suppress", json!({"features": ["Left"], "suppressed": true}));
+    run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[-20, -20], [-20, 50]], "construction": true}));
+    let curves = &s.doc.annotations.planes[0].sketch.curves;
+    let edge = curves.iter().find(|c| c.link.is_some() && matches!(c.kind, solidcraft_sketch::CurveKind::Line { .. })).unwrap().id.clone();
+    assert_eq!(run(&mut s, "sketch.delete", json!({"sketch": plane, "entities": [edge]}))["deleted"], 1);
+    let is_lost = |s: &mut Session, id: &Value| listed(s).iter().any(|(other, _, status)| other == id && status != "ok");
+    for id in [&json!("k1"), &frames[0]] {
+        assert!(is_lost(&mut s, id), "{id}");
+    }
+    run(&mut s, "annotation.frame.delete", json!({"frame": frames[0]}));
+    assert_eq!(run(&mut s, "sketch.delete", json!({"sketch": plane, "entities": ["k1"]}))["deleted"], 1);
+    assert!(!listed(&mut s).iter().any(|(id, ..)| *id == "k1"));
+}
+
 /// #36558: a standard a rule isn't listed for gets "unchecked" from it where it would have answered,
 /// for a frame that fits and one that doesn't, and no finding.
 #[test]
