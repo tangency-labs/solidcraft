@@ -1295,7 +1295,7 @@ enum Reading {
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, false)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1308,7 +1308,7 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, false) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1332,14 +1332,31 @@ pub fn convert_surfaces(
     outward: bool,
     to_world: &crate::Mat,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world)? {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, true)? {
+        Reading::Converted(c) => Ok(*c),
+        Reading::Measured(_) => err("the body was measured, not converted"),
+    }
+}
+
+/// [`convert_surfaces`] recognizing, each countersink on the sheet's surface left a hole as wide as
+/// it opens and named in the notes: for a sheet that can't be made with them (#38751).
+pub(crate) fn recognize_without_countersinks(
+    mb: &ModelBody,
+    rule: &dyn Fn(Option<f64>) -> Result<ConvertRule>,
+    bends: &[Vec3],
+    faces: SheetFaces,
+    to_world: &crate::Mat,
+) -> Result<SurfaceConversion> {
+    match read_surfaces(mb, Some(rule), bends, faces, &[], false, to_world, false)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
 }
 
 /// [`convert_surfaces`]; with no rule, the body measured (see [`measure_sheet_body`]) once its
-/// sheet's faces and modelled bends are read.
+/// sheet's faces and modelled bends are read. Recognizing, the panels keep the material behind the
+/// `countersinks` that open from the sheet's surface, or don't.
+#[allow(clippy::too_many_arguments)]
 fn read_surfaces(
     mb: &ModelBody,
     rule: Option<&dyn Fn(Option<f64>) -> Result<ConvertRule>>,
@@ -1348,6 +1365,7 @@ fn read_surfaces(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
+    countersinks: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
     let b = &mb.body;
@@ -2468,8 +2486,8 @@ fn read_surfaces(
     let mut places = Vec::with_capacity(order.len());
     let mut uses_of: BTreeMap<usize, Vec<UseChart>> = BTreeMap::new();
     let mut recesses: Vec<crate::Recess> = Vec::new();
-    // A point of each hole whose slanted or rounded walls the sheet does not keep.
-    let mut unkept: Vec<Vec3> = Vec::new();
+    // Each opening with slanted or rounded walls the sheet does not keep (see `CountersunkFace`).
+    let mut unkept: Vec<(Vec3, Vec3)> = Vec::new();
     for &f in &order {
         let Some(shape) = shaped.get(&f) else { continue };
         let point = face_point(&q, f).unwrap_or_default();
@@ -2536,21 +2554,23 @@ fn read_surfaces(
         // the hole is as wide as it is on the far side, and the cone is read once the sheet is
         // built, as a recess is (see `sheet_surface_cuts`).
         if let (Some(d), Shape::Plane { .. }, Some(frame)) = (sheet, *shape, shape.frame()) {
-            let (mut sunk, mut through, mut middles) = (BTreeSet::new(), Vec::new(), Vec::new());
-            for (edges, what) in openings.get(f).into_iter().flatten() {
+            let (mut sunk, mut through) = (BTreeSet::new(), Vec::new());
+            for (_, what) in openings.get(f).into_iter().flatten() {
                 match what {
                     Opening::Raised(_, faces) | Opening::Recess(faces) => sunk.extend(faces.iter().copied()),
-                    Opening::Through(walls) => {
-                        through.push(walls);
-                        middles.push(region.holes.iter().find(|h| on(h, edges)).map(|h| h.centroid()));
-                    }
+                    Opening::Through(walls) => through.push(walls),
                     Opening::Open => {}
                 }
             }
-            let read = crate::sheet_surface_cuts::countersunk_face(b, &q, f, &frame, d, (&region, &origins), &through, &sunk, &around, &side)
+            let own = (&region, &origins);
+            let read = crate::sheet_surface_cuts::countersunk_face(b, &q, f, &frame, d, own, &through, &sunk, &around, &side, countersinks)
                 .map_err(DocError::Invalid)?;
-            let lost = read.unkept.iter().filter_map(|k| middles.get(*k).copied().flatten()).chain(read.apart);
-            unkept.extend(lost.map(|c| frame.point(c.extend(0.0))));
+            // One that parts the sheet's surface opens from the faces on both its sides.
+            for (p, about) in read.unkept {
+                if !unkept.iter().any(|(_, c)| c.dist(about) <= tol * 10.0) {
+                    unkept.push((p, about));
+                }
+            }
             if let Some((grown, sources)) = read.grown {
                 (region, origins) = (grown, sources);
             }
@@ -2939,13 +2959,13 @@ fn read_surfaces(
             at(p)
         ));
     }
-    // Where a hole's walls are not kept as modelled, say so.
-    if let Some(first) = unkept.first() {
-        let (hole, are, their) = match unkept.len() {
-            1 => (format!("the hole at {}", at(*first)), "is", "its"),
-            n => (format!("{n} holes (one at {})", at(*first)), "are", "their"),
+    // Where an opening's walls are not kept as modelled, say so.
+    if let Some((p, _)) = unkept.first() {
+        let (openings, them) = match unkept.len() {
+            1 => (format!("the opening at {}", at(*p)), "it"),
+            n => (format!("{n} openings (one at {})", at(*p)), "them"),
         };
-        notes.push(format!("{hole} {are} cut straight through the sheet: {their} slanted or rounded walls are not kept"));
+        notes.push(format!("some slanted or rounded walls of {openings} are not kept: check {them}"));
     }
     // Where the rule's tooling changes the body, say so.
     if let Some(own) = own.filter(|own| (own - t).abs() > tol) {

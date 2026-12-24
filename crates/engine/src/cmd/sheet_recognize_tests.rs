@@ -1233,9 +1233,46 @@ fn a_countersink_read_on_a_bent_sheet_stays_unfolded_refolded_and_recognized_aga
     }
 }
 
-/// #38751: a hole whose slanted or rounded walls the sheet can't keep is cut straight through as
-/// wide as the face shows it, as before, and Recognize says so. A rounded rim: a bore of radius 5
-/// with its edge rounded 0.3 opens 5.3 wide, so the plate loses π 5.3² · 2.
+/// #38751: a countersink that merges with a slot on the face read. The slot 6 wide from the hole's
+/// middle takes half of the hole with it: 4800 - 12 · 6 · 2 less the other half. The one 3 wide
+/// from 2 mm off the middle cuts the countersink but not the bore: at depth z they share, for
+/// each y within 1.5 of the middle, √((3 - z)² - y²) - 2 where that is more than nothing.
+#[test]
+fn a_countersink_merged_with_a_slot_is_recognized_from_its_face() {
+    let hole = bored(1.7, 0.7) + frustum(1.7, 3.0, 1.3);
+    let n = 400;
+    let middle = |k: i32, len: f64| (f64::from(k) + 0.5) * len / f64::from(n);
+    let across = |z: f64, y: f64| (((3.0 - z) * (3.0 - z) - y * y).max(0.0).sqrt() - 2.0).max(0.0);
+    let sum: f64 = (0..n).flat_map(|i| (0..n).map(move |j| (i, j))).map(|(i, j)| across(middle(i, 1.0), middle(j, 1.5))).sum();
+    // Over 1 mm of depth, and over 1.5 mm to either side.
+    let shared = 2.0 * 1.5 * sum / f64::from(n * n);
+    let slots = [([30.0, 17.0], [12.0, 6.0], 144.0 + hole / 2.0), ([32.0, 18.5], [10.0, 3.0], 60.0 + hole - shared)];
+    for ([x, y], [l, w], lost) in slots {
+        let mut s = Session::default();
+        cut_plate(&mut s, &[([30.0, 20.0], 0.0, [1.7, 1.7], 2.0), ([30.0, 20.0], 0.7, [1.7, 3.0], 1.3)]);
+        run(&mut s, "solid.box", json!({"corner": [x, y, 0], "length": l, "width": w, "height": 2, "operation": "cut"}));
+        let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [55, 5, 2]}));
+        let (v, want) = (volume(&mut s), 4800.0 - lost);
+        assert!((v - want).abs() < 1e-6 * want, "slot at {x}: {v}, not {want}");
+        assert!(r["warning"].is_null(), "slot at {x}: {r}");
+    }
+}
+
+/// Checks that Recognize's warning in `r` names `openings` ("the opening", "2 openings (one") with
+/// walls not kept, at a point `radius` from the axis at `c` and at height `z`.
+fn names_opening(r: &Value, openings: &str, c: [f64; 2], radius: f64, z: f64) {
+    let note = r["warning"].as_str().unwrap_or_default();
+    let said = format!("some slanted or rounded walls of {openings} at (");
+    let point = note.split_once(&said).and_then(|(_, rest)| rest.split_once(')'));
+    let p: Vec<f64> = point.map(|(p, _)| p.split(", ").filter_map(|x| x.parse().ok()).collect()).unwrap_or_default();
+    assert!(p.len() == 3 && note.contains("not kept: check"), "{r}");
+    let off = (p[0] - c[0]).det_hypot(p[1] - c[1]);
+    assert!((off - radius).abs() < 2e-3 && (p[2] - z).abs() < 2e-3, "{off} from the axis: {note}");
+}
+
+/// #38751: an opening whose slanted or rounded walls the sheet can't keep is cut as wide as the
+/// face shows it, as before, and Recognize says so. A rounded rim: a bore of radius 5 with its
+/// edge rounded 0.3 opens 5.3 wide, so the plate loses π 5.3² · 2.
 #[test]
 fn a_hole_whose_rounded_rim_is_not_kept_is_said() {
     let mut s = Session::default();
@@ -1244,8 +1281,56 @@ fn a_hole_whose_rounded_rim_is_not_kept_is_said() {
     let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [5, 5, 2]}));
     let (v, want) = (volume(&mut s), 4800.0 - bored(5.3, 2.0));
     assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
-    let note = r["warning"].as_str().unwrap_or_default();
-    assert!(note.contains("the hole at (30.000, 20.000, 2.000) is cut straight through the sheet"), "{r}");
+    names_opening(&r, "the opening", [30.0, 20.0], 5.3, 2.0);
+}
+
+/// A bore of radius 1 that widens to 1.5 and then to 3 at the upper face, about `c`.
+fn two_cones(c: [f64; 2]) -> [([f64; 2], f64, [f64; 2], f64); 3] {
+    [(c, 0.0, [1.0, 1.0], 2.0), (c, 0.5, [1.0, 1.5], 1.0), (c, 1.5, [1.5, 3.0], 0.5)]
+}
+
+/// #38751: two cones one after the other, which a sheet does not keep. Read from the face they open
+/// on, each hole is cut 3 wide through the sheet, as before; read from the other face the outer
+/// cone is kept and the inner one is not. Each way the warning names the inner cone, at its edge
+/// nearest the face read.
+#[test]
+fn a_hole_of_two_cones_is_said_from_either_face() {
+    let (one, two) = ([20.0, 20.0], [40.0, 20.0]);
+    for (holes, openings) in [(vec![one], "the opening"), (vec![one, two], "2 openings (one")] {
+        let cuts: Vec<_> = holes.iter().flat_map(|c| two_cones(*c)).collect();
+        for z in [2.0, 0.0] {
+            let mut s = Session::default();
+            cut_plate(&mut s, &cuts);
+            let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [5, 5, z]}));
+            let radius = if z > 0.0 { 3.0 } else { 1.0 };
+            let got = hole_radii(&mut s);
+            assert!(same_radii(&got, &vec![radius; holes.len()]), "read at z = {z}: {got:?}");
+            if z > 0.0 {
+                let (v, want) = (volume(&mut s), 4800.0 - 2.0 * PI * 9.0 * holes.len() as f64);
+                assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
+            }
+            // Whichever of the holes the warning gives a point of.
+            let first = r["warning"].as_str().unwrap_or_default().split_once(" at (").map_or("", |x| x.1);
+            let x: f64 = first.split(',').next().and_then(|x| x.parse().ok()).unwrap_or(f64::NAN);
+            let c = if x > 30.0 { two } else { one };
+            let (off, height) = if z > 0.0 { (1.5, 1.5) } else { (1.0, 0.5) };
+            names_opening(&r, openings, c, off, height);
+        }
+    }
+}
+
+/// The same two cones 2.5 mm from the plate's edge: they open through the face's outline, not a
+/// hole in it. The plate loses the R 3 circle through its thickness as before, less its part past
+/// the edge, 9 acos(2.5 / 3) - 2.5 √(9 - 6.25), and the warning names the countersink, at its rim.
+#[test]
+fn a_countersink_off_the_sheets_edge_that_is_not_kept_is_said() {
+    let mut s = Session::default();
+    cut_plate(&mut s, &two_cones([2.5, 20.0]));
+    let r = run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "S2", "face": [30, 5, 2]}));
+    let past = 9.0 * (2.5_f64 / 3.0).det_acos() - 2.5 * 2.75_f64.sqrt();
+    let (v, want) = (volume(&mut s), 4800.0 - 2.0 * (9.0 * PI - past));
+    assert!((v - want).abs() < 1e-6 * want, "{v}, not {want}");
+    names_opening(&r, "the opening", [2.5, 20.0], 3.0, 2.0);
 }
 
 /// `sheet-recognize-countersink-0.70.0.sc` was saved by the released SolidCraft 0.70.0
