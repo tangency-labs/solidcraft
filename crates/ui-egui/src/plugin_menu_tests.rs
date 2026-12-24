@@ -4825,6 +4825,49 @@ mod native {
     /// #22032: a form a docked panel's action asks for with `forms.open` opens once the run has
     /// succeeded, as a Plugins-menu entry's does, against the design the action ran on. A reply
     /// that comes while another design is in front waits for its own design.
+    /// A quick run of a panel shows no row and no chip, waiting or running (#33497); one under way
+    /// for half a second does, and so does another client's command from the start.
+    #[test]
+    fn a_panel_run_shows_as_an_operation_after_half_a_second() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let folder = h.dir.join("sample");
+        write_panel_plugin(&folder);
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        h.frames(3);
+        let keys = |h: &crate::scenario::Harness| crate::operations::current(&h.app).into_iter().map(|r| r.key).collect::<Vec<_>>();
+        // The runs' times are set, not waited for: a slow machine changes nothing.
+        let asked = |h: &mut crate::scenario::Harness, at: web_time::Instant| {
+            for run in &mut h.app.plugin_menu.panel_runs {
+                run.asked = at;
+            }
+        };
+        let recent = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now() + std::time::Duration::from_secs(600));
+        let age = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now().checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap());
+        run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}})).unwrap();
+        recent(&mut h);
+        let (other, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"solid.box","params":{}}));
+        let others = format!("agent:held:{}", other.serial);
+        let panels = format!("agent:held:{}", h.app.plugin_menu.panel_runs[0].serial);
+        h.app.control_held.push_back(other);
+        assert_eq!(keys(&h), std::slice::from_ref(&others), "only the other client's command shows while both wait");
+        age(&mut h);
+        assert_eq!(keys(&h), [panels, others], "a panel's run that waited long shows");
+        h.app.control_held.pop_back();
+
+        recent(&mut h);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "the run is on its worker");
+        assert!(keys(&h).is_empty(), "a quick run shows no row");
+        assert!(crate::scenario::rect_of("agent:chip").is_none(), "nor the chip that stands in for one");
+        age(&mut h);
+        assert_eq!(keys(&h), ["agent"], "a long one does");
+        settle(&mut h);
+        assert!(h.app.plugin_menu.panel_runs.is_empty() && keys(&h).is_empty());
+    }
+
     #[test]
     fn a_form_a_panel_action_asks_for_opens_after_the_run() {
         let root = package("panel-form");
