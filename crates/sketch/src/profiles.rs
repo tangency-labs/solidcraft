@@ -5146,7 +5146,7 @@ mod tests {
     #[test]
     fn a_block_cut_across_by_two_nearly_equal_splines_keeps_its_whole_area() {
         let mut sk = Sketch::new();
-        let mut at = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let at = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
         let corners = [(0.0, 0.0), (6.1, 0.0), (6.1, 11.4), (0.0, 11.4)].map(|(x, y)| at(&mut sk, x, y));
         for k in 0..4 {
             sk.add_line_pts(corners[k], corners[(k + 1) % 4], None).unwrap();
