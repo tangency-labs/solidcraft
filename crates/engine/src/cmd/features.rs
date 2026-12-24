@@ -7635,7 +7635,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     if through_axis && direction_only {
         return Err(bad(cmd, "`through_axis` and `direction_only` exclude each other: pick one"));
     }
-    let along_line = line.as_deref().map_or(Ok(None), |line| runs_along_line(s, line)).map_err(|e| bad(cmd, format!("`axis`: {e}")))?;
+    let along_line = line.as_deref().map_or(Ok(None), |line| runs_along_line(s, line, cmd))?;
     let at_angle = |base: solidcraft_doc::PlaneRef, line| solidcraft_doc::PlaneRef::AtAngle {
         base: Box::new(base),
         axis_origin,
@@ -7705,7 +7705,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
 /// Which way round a Plane at Angle turns about the sketch line `line` (`along_line` of the plane,
 /// #38476): the way the plane being edited has while it keeps its line, else the way the component
 /// it is made in gives the line now. `None` for another axis.
-fn runs_along_line(s: &Session, line: &GeoRef) -> std::result::Result<Option<bool>, solidcraft_doc::DocError> {
+fn runs_along_line(s: &Session, line: &GeoRef, cmd: &str) -> Result<Option<bool>> {
     let kept = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
         FeatureKind::ConstructionPlane { plane } => plane.along_line(line),
         _ => None,
@@ -7715,7 +7715,7 @@ fn runs_along_line(s: &Session, line: &GeoRef) -> std::result::Result<Option<boo
     }
     // The plane is evaluated in its component's frame, whichever frame this command's picks are in.
     let into = if s.active_component == 0 { None } else { solidcraft_doc::mat_inverse(&s.active_component_frame()) };
-    solidcraft_doc::construct::runs_along_line(&*s.world_state()?, line, into.as_ref())
+    solidcraft_doc::construct::runs_along_line(&*s.world_state()?, line, into.as_ref()).map_err(|e| bad(cmd, format!("`axis`: {e}")))
 }
 
 /// Plane at Angle from one sketch line, with no `base` (#17274): through the line, square at 0
@@ -7735,7 +7735,7 @@ fn plane_angle_from_line(s: &mut Session, p: &Value, cmd: &str) -> Result<Value>
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     let reference = solidcraft_doc::construct::sketch_line_plane(&*s.world_state()?, &line).map_err(found)?;
     let axis_origin = solidcraft_doc::point_expr(axis_origin);
-    let along_line = runs_along_line(s, &line).map_err(found)?;
+    let along_line = runs_along_line(s, &line, cmd)?;
     let plane = solidcraft_doc::PlaneRef::from_one_line(reference, line, axis_origin, axis_dir, angle).turning_along(along_line);
     add_feature(s, p, FeatureKind::ConstructionPlane { plane })
 }
