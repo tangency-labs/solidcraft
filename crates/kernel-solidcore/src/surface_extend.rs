@@ -1958,11 +1958,12 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
             }
             Err(e) => return Err(e.into()),
         };
+        let cut = crate::record::after(cut, &long, &crate::record::counts(&[body]));
         // short of the longest, a cut that keeps part of the far edge may only be too short
         if (shortened || length < longest) && runs_past(body, &long, &grown, &cut, far_tolerance(body.size(), length))? {
             return Ok(None);
         }
-        Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
+        Ok(Some((cut, free)))
     };
     let out = match searched(first, longest, "target", attempt)? {
         Reach::Cut(cut) => cut,
@@ -2947,7 +2948,8 @@ fn law_up_to_tools(
         // picked edge's own included (across a slot in one flat face).
         let tol = far_tolerance(body.size(), length);
         let at_start = |_: &[usize], p: Vec3| -> Result<bool> { Ok(starts.iter().flatten().any(|q| q.dist(p) <= tol)) };
-        if keeps_far_edge(&long, &(0..long.face_count()).collect(), &cut, tol, at_start)? {
+        let held = |_: &[usize], p: Vec3| -> Result<bool> { Ok(cut.face_at(p, 2.0 * tol).is_some()) };
+        if keeps_far_edge(&long, &(0..long.face_count()).collect(), tol, at_start, held)? {
             return Ok(None);
         }
         Ok(Some(cut))
@@ -3089,7 +3091,9 @@ fn reached_body<T>(reach: Reach<T>, refused: Option<KernelError>) -> Result<T> {
 /// face its own face was is that face's own or a side of its extension; any other face of `body`,
 /// one grown with it included, says nothing, as the far edge may end on it (#38955). An edge sewn
 /// over a gap keeps one face's curve, which may lie off the other face by more than `tol`: the ends
-/// of the face's own edges, as they are, are starts too.
+/// of the face's own edges, as they are, are starts too. What is kept of an edge is likewise read
+/// on the pieces of its own face alone: the far edge of a long extension, cut away with it, may have
+/// lain on another face of `body`, which `cut` (its history over `[body]`) keeps.
 fn runs_past(body: &Body, long: &Body, grown: &[usize], cut: &Body, tol: f64) -> Result<bool> {
     let r = body.record();
     let origin = face_origins(long)?;
@@ -3098,14 +3102,26 @@ fn runs_past(body: &Body, long: &Body, grown: &[usize], cut: &Body, tol: f64) ->
         let own = edges_round(r, &BTreeSet::from([f]));
         corners.insert(f, own.keys().map(|e| edge_ends(r, *e)).collect::<Result<_>>()?);
     }
+    let own_faces = |faces: &[usize]| -> BTreeSet<usize> { faces.iter().filter_map(|f| origin.get(*f).copied()).collect() };
     let at_start = |faces: &[usize], p: Vec3| -> Result<bool> {
-        let was: BTreeSet<usize> = faces.iter().filter_map(|f| origin.get(*f).copied()).collect();
+        let was = own_faces(faces);
         if was.iter().filter_map(|f| corners.get(f)).flatten().flatten().any(|q| q.dist(p) <= tol) {
             return Ok(true);
         }
         Ok(body.faces_within(p, tol)?.iter().any(|(f, _)| was.contains(f)))
     };
-    keeps_far_edge(long, &grown_in(long, grown)?, cut, tol, at_start)
+    let held = |faces: &[usize], p: Vec3| -> Result<bool> {
+        let was = own_faces(faces);
+        Ok(cut.faces_within(p, 2.0 * tol)?.iter().any(|(piece, _)| made_from(cut, *piece, &was)))
+    };
+    keeps_far_edge(long, &grown_in(long, grown)?, tol, at_start, held)
+}
+
+/// Whether face `f` of `out` is made from one of the faces `was` of its operation's first body; any
+/// face may be where `out` has no history.
+fn made_from(out: &Body, f: usize, was: &BTreeSet<usize>) -> bool {
+    let Some(h) = out.history() else { return true };
+    h.faces.get(f).is_some_and(|p| p.origins.iter().any(|o| matches!(o, FaceOrigin::Face { operand: 0, face } if was.contains(face))))
 }
 
 /// The edges round the faces `faces` of `r`, each with those of the faces it bounds.
@@ -3123,15 +3139,21 @@ fn edges_round(r: &brep::Brep, faces: &BTreeSet<usize>) -> BTreeMap<usize, Vec<u
     out
 }
 
-/// Whether `cut`, the law strip or the extension `long` cut at a target, still holds part of its
-/// far edge (the target missed it there): a point of a far edge (an edge of `long`'s faces
-/// `faces` with neither end where the extension starts) within `tol` of `cut`. `at_start` tells
-/// whether an end of an edge is there, given those of `faces` the edge bounds. `faces` are the
-/// faces that grew (a strip's every face, an extension's [`grown_in`]): a face that did not grow
-/// lies on the surface as it was, edges and all, so it holds no far edge. Only their edges are
-/// asked where they end, which may be a query over the surface's faces: asked of every edge of
-/// `long`, a sheet of many faces cost their square.
-fn keeps_far_edge(long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64, at_start: impl Fn(&[usize], Vec3) -> Result<bool>) -> Result<bool> {
+/// Whether the law strip or the extension `long`, cut at a target, still holds part of its far
+/// edge (the target missed it there): a point of a far edge (an edge of `long`'s faces `faces`
+/// with neither end where the extension starts). `at_start` tells whether an end of an edge is
+/// there and `held` whether the cut holds a point of it, each given those of `faces` the edge
+/// bounds. `faces` are the faces that grew (a strip's every face, an extension's [`grown_in`]): a
+/// face that did not grow lies on the surface as it was, edges and all, so it holds no far edge.
+/// Only their edges are asked where they end, which may be a query over the surface's faces: asked
+/// of every edge of `long`, a sheet of many faces cost their square.
+fn keeps_far_edge(
+    long: &Body,
+    faces: &BTreeSet<usize>,
+    tol: f64,
+    at_start: impl Fn(&[usize], Vec3) -> Result<bool>,
+    held: impl Fn(&[usize], Vec3) -> Result<bool>,
+) -> Result<bool> {
     let edges = edges_round(long.record(), faces);
     for e in long.edges(tol)? {
         let Some(of) = edges.get(&e.index) else { continue };
@@ -3139,8 +3161,10 @@ fn keeps_far_edge(long: &Body, faces: &BTreeSet<usize>, cut: &Body, tol: f64, at
         if at_start(of, *a)? || at_start(of, *b)? {
             continue;
         }
-        if e.points.iter().chain([&e.mid]).any(|p| cut.face_at(*p, 2.0 * tol).is_some()) {
-            return Ok(true);
+        for p in e.points.iter().chain([&e.mid]) {
+            if held(of, *p)? {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -4967,7 +4991,9 @@ mod tests {
     /// (10² + 3.5²) / 7. The lip gains 12 × 20 and the arc's segment, r² asin(10 / r) − 10 √(r² − 10²).
     /// The first length tried is 1.25 times the 12 to the wall, to x = 25: both far corners are past
     /// the wall and only the middle is short of it. A panel in the plane y = 0 holds one of those
-    /// corners, and the lip came out cut off square at x = 25.
+    /// corners, and the lip came out cut off square at x = 25. Twice as long, a corner lies on the
+    /// panel at x = 40, past the wall: that is the panel's, not a part of the strip kept. The same holds
+    /// up to the slanted wall of the test above, 200 more.
     ///
     /// The panel stands on the channel's floor and passes the lip by: (60 + 44) / 2 × 10 + 44 × 30 on
     /// the outline below.
@@ -4982,10 +5008,13 @@ mod tests {
         let half = (10.0 / r).det_asin();
         let round = wall_on(Seg2::Arc { center: Vec2::new(25.5 - r, 10.0), radius: r, start: -half, sweep: 2.0 * half });
         let up_to = SplitTool::Face { body: &round, face: 0 };
-        let want = was + 240.0 + r * r * half - 10.0 * (r * r - 100.0).sqrt();
-        for opts in [with(ExtendMode::Natural, ExtendLimit::UpTo(&up_to), true), law(0.0, ExtendLimit::UpTo(&up_to))] {
-            let out = extend_surface(&sheet, &[Vec3::new(10.0, 10.0, 0.0)], &opts).unwrap();
-            assert!(rel(area(&out), want) < 1e-6, "{:?}: {} against {want}", opts.mode, area(&out));
+        let slant = wall_on(Seg2::Line { a: Vec2::new(12.0, 0.0), b: Vec2::new(28.0, 20.0) });
+        let to_slant = SplitTool::Face { body: &slant, face: 0 };
+        for (tool, more) in [(&up_to, 240.0 + r * r * half - 10.0 * (r * r - 100.0).sqrt()), (&to_slant, 200.0)] {
+            for opts in [with(ExtendMode::Natural, ExtendLimit::UpTo(tool), true), law(0.0, ExtendLimit::UpTo(tool))] {
+                let out = extend_surface(&sheet, &[Vec3::new(10.0, 10.0, 0.0)], &opts).unwrap();
+                assert!(rel(area(&out), was + more) < 1e-6, "{:?}: {} against {}", opts.mode, area(&out), was + more);
+            }
         }
     }
 
