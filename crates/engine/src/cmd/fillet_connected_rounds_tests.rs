@@ -2513,3 +2513,24 @@ fn a_round_on_an_inside_edge_builds_where_both_end_faces_change_slope() {
         run(&mut s, "edit.undo", json!({}));
     }
 }
+
+/// A part whose round was built before #39124 too, but with one end on one face continued: it added
+/// 6.697260 mm³. The end at z = 20 lies on the flat face up to the edge at x = 19.908 and on the one
+/// that rises at 45° beyond it. By hand, over the area between the two walls and the ball's circle:
+/// the height is 54.2368, less `x - 19.908` beyond the edge, which adds 6.700289.
+#[test]
+fn a_round_on_an_inside_edge_ends_on_both_faces_where_it_was_built_on_one() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY", "offset":0, "name":"Plan"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[19.908,0],[37.646,-34.112],[37.646,30],[0,30]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Plan", "profiles":"all", "distance":104.2368, "operation":"new"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ", "offset":0, "name":"Side"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,-74.2368],[37.646,-74.2368],[37.646,-37.738],[19.908,-20],[0,-20]], "closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Side", "profiles":"all", "distance":248.224, "direction":"symmetric", "operation":"intersect"}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.fillet", json!({"edges":[[19.908,0,47.1184]], "radius":1.418}));
+    let added = volume(&mut s) - before;
+    assert!((added - 6.700_289).abs() < 1e-5, "{added}");
+}

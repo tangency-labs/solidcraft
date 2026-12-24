@@ -1,0 +1,1 @@
+blend: an inside round whose end crosses two end faces is split between them, so its volume is exact (#39124)

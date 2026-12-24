@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/inside-round-two-end-faces-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: two extruded sketches crossed, with a fillet on the inside edge between two of the flat walls, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

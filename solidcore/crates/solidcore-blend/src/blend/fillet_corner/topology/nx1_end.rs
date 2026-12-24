@@ -1314,7 +1314,8 @@ fn split_rolled_cap(
 /// caller's picks then decide, as before). A concave round's End is split too (#39124): it adds
 /// its material up to F0 and F1, each continued to N's line, where one face continued over both
 /// sides leaves the other wall and is refused. Where one face takes the cap, the first
-/// construction builds it so (solidcore#3330) and is not asked again.
+/// construction builds it so (solidcore#3330) and is not asked again unless its body fails the
+/// pointer check: then the End is split here too, and lies on F0 and F1 instead of on one of them.
 ///
 /// # Errors
 /// Those of the topology walks, the evaluations and the section solves.
