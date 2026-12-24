@@ -2455,12 +2455,14 @@ mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
 mod component_frames;
+mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;
 mod copied_hole_wall_piece_saved;
 mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod cut_round_press_pull_saved;
 mod cylinder_parts_saved;
 mod delete_face_cone_saved;
 mod dogbone_corner_off_square_saved;
@@ -2558,6 +2560,7 @@ mod seam_point_follows_height_saved;
 mod shell_a_duct_whose_quick_try_gaps;
 mod shell_beside_a_slight_turn;
 mod shell_blind_beside_through_hole_saved;
+mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
 mod shelled_ball_saved;
@@ -2565,6 +2568,7 @@ mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
+mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
@@ -2581,6 +2585,7 @@ mod thickened_loft_steps_saved;
 mod thickened_slot_cover_saved;
 mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
+mod thin_slab_kept_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod torus_seam_touched_saved;
@@ -2654,6 +2659,8 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     let (v, expect) = (volume(&mut s), (profile + round_gap(c1, r1, c2, r2, q, 13.0)) * 10.0);
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
+
+mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
 /// circle round to it again, with an opening of radius 11 about the same centre, which touches the
@@ -11714,6 +11721,30 @@ fn shell_faces_picked_on_two_bodies_name_both_bodies() {
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
+/// #38184: a loft through two closed splines, a connector putting its seam at their start, shells
+/// with its top open, as the same loft does with its seam elsewhere. The volume is integrated apart
+/// from the kernel: the ruled wall P - t n over t <= z <= h bounds the cavity (2521.401571), taken
+/// from the loft's 4900.211660 (see solidcore's
+/// `a_loft_of_closed_splines_shells_wherever_its_seam_starts`).
+#[test]
+fn shell_loft_of_closed_splines_with_a_connector_at_their_start() {
+    let mut s = Session::default();
+    let sections = [
+        ("S0", 0.0, json!([[21.77, 10.46], [0, 18.81], [-21.3, 10.23], [-20.78, -8.72], [0, -17.28], [20.3, -8.52]])),
+        ("S1", 7.4, json!([[14.08, 6.49], [0, 13.74], [-15.34, 7.07], [-14.05, -3.7], [0, -7.86], [15.31, -4.03]])),
+    ];
+    for (name, z, points) in sections {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let start = json!({"curve": "s1", "at": 0.0});
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "connectors": [[start, start]]}));
+    run(&mut s, "solid.shell", json!({"faces": [[0.23, 1.95, 7.4]], "thickness": 1.56}));
+    let (got, want) = (volume(&mut s), 2_378.810_089);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
 /// polygon on the bottom edge of the offset loft faces.
 #[test]
@@ -11761,6 +11792,111 @@ fn shell_loft_slot_to_circle_builds_across_thicknesses() {
         let v = body["volume_mm3"].as_f64().unwrap();
         assert!(v > 0.0 && v < bottom_2mm, "both caps t={thickness}: v={v}");
     }
+}
+
+/// solidcraft#35746, the issue's commands: a 20 × 12.5 rectangle (x 5..25) on XZ revolved about
+/// Z, its open end face's top edge (z = 0; XZ's sketch y is −Z, so the ring spans z −12.5..0)
+/// rounded, shelled open at that end face. The round is tangent to the open face, so the walls'
+/// offsets end on the step wall's plane in arcs, which the shell used to refuse to bridge.
+///
+/// Each row builds one closed solid (its record as the export validates it: a body comes back
+/// from the kernel only through that export) of the closed-form volume. The two thin walls,
+/// round 3 and round 2 with a wall of 0.5, were refused (#35926): the cavity kept a vertex its
+/// offset's merge made only to split an edge, which the difference took for a crossing (a face
+/// of no area on the outer round; a merged vertex wider than the vertices around it allow).
+/// Volumes for a ring turned `α`, round `r`, wall `t`: with
+/// `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y` from the open end
+/// face's plane and `C(y0, ρ) = ∫₀^{π/2} (ρ − ρ sin s) w(y0 + ρ (1 − cos s)) ρ sin s ds` (a round
+/// of radius `ρ` whose tangent line is at `y0`: the height cut at `y = y0 + ρ (1 − cos s)` is
+/// `ρ − ρ sin s`), the solid is `α / 2 (25² − 5²) 12.5 − C(0, r)`. The cavity (ri `5 + t`, ro
+/// `25 − t`, height `12.5 − 2t`) is its section times its height, less, where the round's offset
+/// `ρ = r − t` is positive, the step under it (y 0..t, the full height `ρ`) and the corner beside
+/// it, `ρ ∫₀^t w + C(t, ρ)`; where `ρ ≤ 0` the offset corner is sharp and nothing is taken. The
+/// section: a point at radius `p` and angle `β` short of the far end is `p sin β` from that end's
+/// plane, so the cavity keeps the angles `β ≥ asin(t / p)`:
+/// `α / 2 (ro² − ri²) − [p² / 2 asin(t / p) + t / 2 √(p² − t²)]` from ri to ro (also past a half
+/// turn: the far end's offset plane is then on the other side of the axis, the same strip).
+#[test]
+fn a_ring_with_a_rounded_open_end_shells_to_its_closed_form_volume() {
+    let simpson = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        let n = 2000;
+        let h = (b - a) / f64::from(n);
+        let mut sum = f(a) + f(b);
+        for i in 1..n {
+            sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+        }
+        sum * h / 3.0
+    };
+    let w = |y: f64, ri: f64, ro: f64| (ro * ro - y * y).sqrt() - (ri * ri - y * y).sqrt();
+    let corner = |y0: f64, r: f64, ri: f64, ro: f64| {
+        simpson(&|s: f64| (r - r * s.det_sin()) * w(y0 + r * (1.0 - s.det_cos()), ri, ro) * r * s.det_sin(), 0.0, PI / 2.0)
+    };
+    let volumes = |angle: f64, r: f64, t: f64| {
+        let solid = angle / 2.0 * (25.0 * 25.0 - 5.0 * 5.0) * 12.5 - corner(0.0, r, 5.0, 25.0);
+        let (ri, ro, h) = (5.0 + t, 25.0 - t, 12.5 - 2.0 * t);
+        let kept = |p: f64| p * p / 2.0 * (t / p).det_asin() + t / 2.0 * (p * p - t * t).sqrt();
+        let section = angle / 2.0 * (ro * ro - ri * ri) - (kept(ro) - kept(ri));
+        let rho = r - t;
+        let step = if rho > 0.0 { rho * simpson(&|y| w(y, ri, ro), 0.0, t) + corner(t, rho, ri, ro) } else { 0.0 };
+        (solid, solid - (h * section - step))
+    };
+    // (degrees, rounded edge's z, round, wall, the refusal's words where it is refused)
+    let rows: [(f64, f64, f64, f64, Option<&str>); 14] = [
+        (90.0, 0.0, 3.0, 1.5, None),
+        (90.0, 0.0, 2.0, 2.5, None),
+        (90.0, 0.0, 0.0, 1.5, None),
+        (90.0, 0.0, 1.0, 1.5, None),
+        (90.0, 0.0, 2.0, 1.0, None),
+        (90.0, 0.0, 3.0, 0.5, None),
+        (90.0, 0.0, 3.0, 2.5, None),
+        (90.0, -12.5, 3.0, 1.5, None),
+        (45.0, 0.0, 3.0, 1.5, None),
+        (180.0, 0.0, 3.0, 1.5, None),
+        (270.0, 0.0, 3.0, 1.5, None),
+        (90.0, 0.0, 2.0, 0.5, None),
+        (90.0, 0.0, 2.0, 1.5, None),
+        (90.0, 0.0, 3.0, 1.0, None),
+    ];
+    let mut misses = Vec::new();
+    for (degrees, edge_z, r, t, refusal) in rows {
+        let label = format!("{degrees} deg, round {r} at z {edge_z}, wall {t}");
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 0], "p1": [25, 12.5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"angle": format!("{degrees} deg"), "axis": "Z"}));
+        if r > 0.0 {
+            run(&mut s, "solid.fillet", json!({"edges": [[15, 0, edge_z]], "radius": r}));
+        }
+        let (solid, want) = volumes(degrees.to_radians(), r, t);
+        let before = volume(&mut s);
+        assert!(rel(before, solid) < 1e-6, "{label}: the solid is {before}, not {solid}");
+        match s.execute("solid.shell", &json!({"faces": [[13.4, 0, -7.75]], "thickness": t})) {
+            Ok(_) => {
+                let bodies = &s.model.state().bodies;
+                let bad: Vec<String> = bodies.iter().flat_map(|b| b.body.validity()).collect();
+                let m = run(&mut s, "inspect.measure", json!({}));
+                let got = m["total"]["volume_mm3"].as_f64().unwrap();
+                eprintln!("{label}: built {got} for {want}");
+                if let Some(words) = refusal {
+                    misses.push(format!("{label}: built {got} for {want}, not refused ({words})"));
+                } else if s.model.state().bodies.len() != 1 || !bad.is_empty() || m["bodies"][0]["closed"] != json!(true) || rel(got, want) >= 1e-6 {
+                    misses.push(format!("{label}: {got} for {want}, faults {bad:?}: {m}"));
+                }
+            }
+            Err(e) => {
+                eprintln!("{label}: refused: {e}");
+                let after = volume(&mut s);
+                if after != before {
+                    misses.push(format!("{label}: refused ({e}), the part changed"));
+                }
+                if !refusal.is_some_and(|words| e.to_string().contains(words)) {
+                    misses.push(format!("{label}: refused: {e}"));
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
 }
 
 /// Hole To Object (a face it meets, or a point) and holes at every point of a sketch.
@@ -15684,6 +15820,35 @@ fn spline_fillet_takes_over_a_taper() {
     let mut bad = spline;
     bad["knots"] = json!([0, 1]);
     assert!(s.execute("solid.fillet", &bad).is_err());
+}
+
+/// #38536: six control radii and nine knots make a spline radius of degree 2, which needs each
+/// end knot three times. Given four times, the first and the last control radius have no effect,
+/// and the round is the shorter law's. On a square step a radius r fills (1 - pi/4) r^2 of each
+/// section, which along the 24.486 mm edge comes to 13.1016 mm3 for this law (summed over
+/// 20000 stations). The round is the envelope of its balls, a little less where the radius
+/// changes, so 13.05 within 0.1: read with the outermost radii instead (2.35, 2.417, 0.9, 2.351)
+/// the same sum is 19.38.
+#[test]
+fn a_spline_radius_with_an_end_knot_too_many_gives_the_round_it_describes() {
+    let added = |radii: &[f64], knots: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-12.243, -60, 0], "length": 24.486, "width": 120, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [-12.243, 0, 10], "length": 24.486, "width": 60, "height": 30, "operation": "join"}));
+        let step = volume(&mut s);
+        let (first, rest) = radii.split_first().unwrap();
+        let round = json!({"edges": [[0, 0, 10]], "body": "P", "radius": first, "tangent_chain": false, "type": "spline", "start": [-12.243, 0, 10], "radii": rest, "knots": knots});
+        run(&mut s, "solid.fillet", round);
+        volume(&mut s) - step
+    };
+    let short = added(&[0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    assert!((short - 13.05).abs() < 0.1, "the ordinary law: {short}");
+    let both = added(&[2.35, 0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    let start = added(&[2.35, 0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    let end = added(&[0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    for (which, v) in [("both ends", both), ("the start", start), ("the end", end)] {
+        assert!((v - short).abs() < 1e-6, "a knot too many at {which}: {v} vs {short}");
+    }
 }
 
 #[test]
