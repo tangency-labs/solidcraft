@@ -422,20 +422,18 @@ fn nurb_segments(
 /// includes subdivision rounding. A form without positive weights has no bound here.
 fn nurb_boxes(
     c: &crate::nurbs::crv_basic::Curve,
-    for_depth: bool,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Option<Vec<[f64; 4]>>> {
     let Some(segments) = nurb_segments(c, &poll)? else {
         return Ok(None);
     };
-    segment_boxes(segments, for_depth, &poll).map(Some)
+    segment_boxes(segments, &poll).map(Some)
 }
 
 /// The boxes, `[u0, u1, v0, v1]`, of Bézier segments' homogeneous points ([`nurb_boxes`]),
 /// polling once per box.
 fn segment_boxes(
     segments: Vec<Vec<[f64; 3]>>,
-    for_depth: bool,
     poll: impl Fn() -> Result<()>,
 ) -> Result<Vec<[f64; 4]>> {
     let mut out = Vec::new();
@@ -466,7 +464,7 @@ fn segment_boxes(
         };
         let degree = pts.len().saturating_sub(1);
         let parts = match pts.as_slice() {
-            [[ax, ay, aw], [bx, by, bw]] if for_depth && aw == bw && (ax == bx || ay == by) => 1,
+            [[ax, ay, aw], [bx, by, bw]] if aw == bw && (ax == bx || ay == by) => 1,
             _ => TRIM_PARTS,
         };
         // At most `parts` levels of convex combinations: their rounding, of the size.
@@ -526,7 +524,7 @@ fn trim_boxes_impl(
                 return Ok(None);
             };
             if let Some(n) = trim_nurb(c) {
-                if let Some(boxes) = nurb_boxes(n, for_depth, &poll)? {
+                if let Some(boxes) = nurb_boxes(n, &poll)? {
                     out.extend(boxes);
                     continue;
                 }
@@ -566,6 +564,7 @@ fn planar_trim_box(
     f: FaceId,
     surface: &Surface,
     origin: Point3,
+    poll: impl Fn() -> Result<()>,
 ) -> Result<Option<([f64; 3], [f64; 3])>> {
     let SurfaceKind::Plane(plane) = surface.kind() else {
         return Ok(None);
@@ -580,6 +579,7 @@ fn planar_trim_box(
     let mut any = false;
     for lu in eu1::faceuse_loopuses(b, fu, false, None)? {
         for eu in loopuse::edgeuses(b, lu, None, None)? {
+            poll()?;
             let Some(c) = eu1::uv_trim_curve(b, eu)?.0 else {
                 return Ok(None);
             };
@@ -588,7 +588,10 @@ fn planar_trim_box(
             // enclose the curve; divide each coordinate outward before mapping.
             let points = if let Some(net) = c.b_spline_base().and_then(|base| base.gw_nurb()) {
                 let mut points = Vec::new();
-                for q in net.cpts() {
+                for (i, q) in net.cpts().iter().enumerate() {
+                    if i % 64 == 0 {
+                        poll()?;
+                    }
                     let w = if q.w == crate::nurbs::math::NOW {
                         1.0
                     } else {
@@ -622,7 +625,10 @@ fn planar_trim_box(
             if points.is_empty() {
                 return Ok(None);
             }
-            for (u, v) in points {
+            for (i, (u, v)) in points.into_iter().enumerate() {
+                if i % 64 == 0 {
+                    poll()?;
+                }
                 let u = u.mul_ulp(Ivl::from(scale.x));
                 let v = v.mul_ulp(Ivl::from(scale.y));
                 for (((((l, h), o), p), x), y) in lo
@@ -694,7 +700,7 @@ impl Prepared {
             let planar_box = if keep_patches {
                 None
             } else {
-                planar_trim_box(b, f, &surface, origin)?
+                planar_trim_box(b, f, &surface, origin, poll)?
             };
             faces.push(FacePieces {
                 planar_box,
@@ -3848,7 +3854,7 @@ mod tests {
         // After extraction each axis-aligned span takes two polls: one for
         // the span and one for its single box. Extraction needs fuel too.
         k.set_cancel_token(crate::kernel::CancelToken::with_fuel(u64::from(2 * SPANS)));
-        let error = nurb_boxes(&trim, true, || k.check_cancelled("trim test")).unwrap_err();
+        let error = nurb_boxes(&trim, || k.check_cancelled("trim test")).unwrap_err();
         assert!(error.is_out_of_fuel(), "{error}");
     }
 

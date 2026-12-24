@@ -27,6 +27,8 @@ const MAX_WORK: usize = 50_000_000;
 /// Give each pair at a placement a short solid search. Keep this allowance
 /// separate from the triangle work so it cannot use up main's sweep budget.
 const SOLID_GAP_POLLS: usize = 512;
+/// Bound the sum of those searches across the sweep, independently of mesh work.
+const SWEEP_SOLID_GAP_POLLS: usize = 256 * 1024;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 pub(super) const MAX_INTERSECTIONS: usize = 2048;
@@ -1417,11 +1419,12 @@ pub(super) struct GapWork {
     pub(super) accuracy: GapAccuracy,
     budget: usize,
     solid_polls: usize,
+    solid_remaining: usize,
 }
 
 impl GapWork {
     pub(super) fn new(budget: usize) -> Self {
-        Self { spent: 0, accuracy: GapAccuracy::default(), budget, solid_polls: SOLID_GAP_POLLS }
+        Self { spent: 0, accuracy: GapAccuracy::default(), budget, solid_polls: SOLID_GAP_POLLS, solid_remaining: SWEEP_SOLID_GAP_POLLS }
     }
 }
 
@@ -1457,8 +1460,14 @@ impl ContactGeometry {
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
-            let mut remaining = if work.spent < work.budget { work.solid_polls } else { 0 };
-            let measured = match solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining)? {
+            let allowance = if work.spent < work.budget { work.solid_polls.min(work.solid_remaining) } else { 0 };
+            let mut remaining = allowance;
+            let solid_gap = solidcraft_kernel::solid_gap_at((&ba.body, fa), (&bb.body, fb), precision, reach, &mut remaining)?;
+            // Count at least one poll for setting up a pair that had an allowance.
+            if allowance > 0 {
+                work.solid_remaining = work.solid_remaining.saturating_sub(allowance.saturating_sub(remaining).max(1));
+            }
+            let measured = match solid_gap {
                 BodyGap::Within { distance, error, at: [pa, pb] } => {
                     work.accuracy.error = work.accuracy.error.max(error);
                     Some((distance, pa, pb))
