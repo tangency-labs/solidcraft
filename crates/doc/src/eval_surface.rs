@@ -3063,7 +3063,7 @@ fn space_connected_failure(e: kernel::KernelError) -> DocError {
     DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
         e
     } else {
-        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: move or remove a connector, or redraw the sections so that their curves meet exactly")
     })
 }
 
@@ -3378,7 +3378,7 @@ fn space_connector_points(
             } else {
                 let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
                 let at = on_plane(&ss)?;
-                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs })?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs }, connector.nearest)?;
                 kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
             };
             points.push(placed);

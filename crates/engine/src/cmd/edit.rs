@@ -3126,6 +3126,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    keep_connectors_nearest_for_the_same_points(&f.kind, &mut nf.kind);
     let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
@@ -5283,6 +5284,23 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A loft's saved connectors taken at the nearest place of a section (`nearest`) stay so through an
+/// edit or a redefine that leaves them and the sections as they were, so the loft keeps its shape;
+/// one given anew, or on other sections, is on the curve it names.
+pub(super) fn keep_connectors_nearest_for_the_same_points(before: &FeatureKind, after: &mut FeatureKind) {
+    let (same, was, now) = match (before, after) {
+        (FeatureKind::Loft { sections: s0, connectors: c0, .. }, FeatureKind::Loft { sections, connectors, .. }) => (s0 == sections, c0, connectors),
+        (FeatureKind::SurfaceLoft { sections: s0, connectors: c0, .. }, FeatureKind::SurfaceLoft { sections, connectors, .. }) => {
+            (s0 == sections, c0, connectors)
+        }
+        _ => return,
+    };
+    // `timeline.edit` carries the old connectors over with their marks, so other sections clear them.
+    for c in now {
+        c.nearest = same && was.iter().any(|w| w.nearest && w.points == c.points);
+    }
+}
+
 /// A reduced fillet that keeps the radii another version saved it with (`saved_radii`) keeps them
 /// through an edit or a redefine that leaves its radius, its fit and how many edges are picked as
 /// they were. Which edges the picks take is not compared here, since a window sends another point
@@ -6406,6 +6424,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    keep_connectors_nearest_for_the_same_points(&old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
