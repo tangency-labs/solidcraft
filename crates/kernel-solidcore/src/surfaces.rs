@@ -7507,6 +7507,32 @@ mod tests {
         assert!(err.contains("farther from the seam"), "{err}");
     }
 
+    /// The top, the front and the right face of a box, and a square apart from them, sewn with a
+    /// rank each (#39192): the faces come in the order of the ranks, except that the three faces
+    /// that meet stay together. The history says which body each face and edge came from, and
+    /// each edge's faces, as the renumbered body has them.
+    #[test]
+    fn stitch_ranked_numbers_the_faces_by_their_bodies_ranks() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut bodies: Vec<Body> = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(5.0, 0.0, 5.0), Vec3::new(10.0, 5.0, 5.0)]
+            .map(|at| sewn_box_faces(&b, &[at]).without_history())
+            .into();
+        let far = box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap();
+        bodies.push(sewn_box_faces(&far, &[Vec3::new(55.0, 5.0, 10.0)]).without_history());
+        let refs: Vec<&Body> = bodies.iter().collect();
+        for (rank, want) in [([0, 1, 2, 3], [0, 1, 2, 3]), ([3, 2, 1, 0], [3, 2, 1, 0]), ([2, 0, 3, 1], [1, 0, 2, 3]), ([1, 3, 2, 0], [3, 0, 2, 1])] {
+            let sewn = stitch_ranked(&refs, 0.0, &rank).unwrap();
+            crate::history::BodyHistory::check(sewn.history().unwrap(), &sewn, &refs).unwrap();
+            for (f, k) in want.into_iter().enumerate() {
+                assert_eq!(sewn.history().unwrap().faces[f].origins, [FaceOrigin::Face { operand: k, face: 0 }], "{rank:?}: face {f}");
+                let (_, at) = sewn.face_centroid(f).unwrap().unwrap();
+                let (_, was) = bodies[k].face_centroid(0).unwrap().unwrap();
+                assert!(at.dist(was) < 1e-9, "{rank:?}: face {f} at {at:?}, body {k} at {was:?}");
+            }
+            assert_eq!((sewn.face_count(), sewn.edge_count()), (4, 9 + 4), "three seams, six edges round them, the square's four");
+        }
+    }
+
     #[test]
     fn stitch_six_faces_into_a_box_and_patch_a_hole() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();

@@ -1168,6 +1168,41 @@ fn a_plate_saved_by_0_69_0_with_a_slit_under_its_rib_rebuilds_whole() {
     assert_eq!(check(&opened), Ok(solidcraft_kernel::Checked::Passed));
 }
 
+/// #39192: designs the SolidCraft 0.70.0 release CLI saved, each a plate 110 x 60 x 4 (halfway
+/// plane z = 2) with a rib 2 thick, 20 high and 40 long from its edge at x = 30, its midsurface,
+/// and an Offset by 5 of every sheet, `Off0` on. 0.70.0's plate has a slit under the rib, and the
+/// Offsets pick a sheet by its number. Rebuilt whole, the sheets keep those numbers, so each
+/// Offset is of the sheet it was drawn on, when opened and after an edit: the plate 5 up at
+/// z = 7, a rib's sheet (22 high, z = 2 to 24) 5 to the side. The second design has another rib
+/// right across at x = 70, which parts the plate at x = 71.
+#[test]
+fn offsets_saved_by_0_70_0_stay_on_their_sheets_when_the_slit_under_a_rib_goes() {
+    type Sheet = (f64, [f64; 3]);
+    let one: &[Sheet] = &[(110.0 * 60.0, [55.0, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    let two: &[Sheet] =
+        &[(60.0 * 22.0, [76.0, 30.0, 13.0]), (39.0 * 60.0, [90.5, 30.0, 7.0]), (71.0 * 60.0, [35.5, 30.0, 7.0]), (40.0 * 22.0, [26.0, 20.0, 13.0])];
+    for (fixture, sheets) in [("midsurface-one-rib-offsets-0.70.0.sc", one), ("midsurface-two-ribs-offsets-0.70.0.sc", two)] {
+        let mut opened = open_saved(fixture);
+        let shown = |s: &Session, when: &str| {
+            for (i, (area, [x, y, z])) in sheets.iter().enumerate() {
+                let state = s.model.state();
+                let off = state.body(&format!("Off{i}")).unwrap_or_else(|| panic!("{fixture}, {when}: no body Off{i}"));
+                let m = solidcraft_kernel::measure(&off.body).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(off.body.face_count(), 1, "{fixture}, {when}: Off{i}");
+                let (_, at) = off.body.face_centroid(0).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("no face"));
+                assert!((m.area - area).abs() < 1e-6, "{fixture}, {when}: Off{i} is {} mm², not {area}", m.area);
+                assert!(at.dist(Vec3::new(*x, *y, *z)) < 1e-6, "{fixture}, {when}: Off{i} is at {at:?}");
+            }
+        };
+        shown(&opened, "opened");
+        opened.settle_recheck(true);
+        shown(&opened, "after the recheck");
+        opened.execute("timeline.compute_all", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+        shown(&opened, "rebuilt");
+        assert!(saved_mid(&opened).1.contains("stops inside it"), "{fixture}: the plate is whole");
+    }
+}
+
 /// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
 /// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
 /// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
