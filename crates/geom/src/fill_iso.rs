@@ -153,6 +153,10 @@ const ROUNDED: f64 = 1e-2;
 /// weighed or solved another way stands in for the plain one: a hundredth of what the app's edge
 /// continuity tool takes for G2, as the jump between the stations can be larger.
 const CURVATURE_KEPT: f64 = 1e-4;
+/// How far (radians) such a fill may turn across the knot lines it is only C0 on in its parameter
+/// ([`knot_line_turn`]) to stand in for the plain one. Thicken takes a sharper joint for a crease:
+/// walls a hundredth of the hole's size thick were refused at 1.5e-4 and built at 4e-6.
+const JOINT_KEPT: f64 = 1e-5;
 
 /// What the fairing of a fill is weighed by, and how exactly its points are solved for.
 #[derive(Clone, Copy, PartialEq)]
@@ -170,11 +174,11 @@ enum Weigh {
 
 impl Weigh {
     /// What to try in turn where rounding decides the plain fill of `order` or that is refused
-    /// (#38491). Measured on 1,404 holes in curved sheets: the exact solution of the plain sum comes
-    /// nearest to a G1 hole's sheet, and the middle point's weight fills the G2 holes the sum refuses.
+    /// (#38491). Measured on holes in curved sheets: by the middle point's weight a G1 fill's joints
+    /// are closer to tangent than solved exactly, and G2 holes fill that the sum refuses.
     fn others(order: usize) -> &'static [Self] {
         match order {
-            0 | 1 => &[Self::Refined, Self::Typical(100.0)],
+            0 | 1 => &[Self::Typical(100.0), Self::Refined],
             2 => &[Self::Typical(10.0), Self::Refined],
             // (these hold the neighbours' curvature change and its rate less closely)
             _ => &[],
@@ -1683,6 +1687,8 @@ pub fn iso_fill(
     let rounding = std::cell::Cell::new(0.0);
     // The largest jump in curvature across the edge of the last fill made.
     let curvature = std::cell::Cell::new(0.0);
+    // How far the last fill made another way turns across its own knot lines.
+    let turn = std::cell::Cell::new(0.0);
     let mut attempt = |smooth: bool, align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         only_folds.set(false);
         let degree = least.max(if smooth { 3 } else { 1 }).min(MAX_SPLINE_DEGREE);
@@ -1721,6 +1727,9 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
+                if weigh != Weigh::Sum {
+                    turn.set(knot_line_turn(&quilt, spec.angle_tol)?);
+                }
                 curvature.set(along.jumps.iter().filter_map(|j| j.get(2)).copied().fold(0.0, f64::max));
                 let quilt = crowned(quilt, &stations, spec.crown, size, spec.angle_tol)?;
                 let refine = refinable(&spans, [true; 2], shared, quilt.unknowns);
@@ -1774,7 +1783,7 @@ pub fn iso_fill(
         // rounding, and the fill wrinkles without being refused (#38491).
         for weigh in Weigh::others(order) {
             if let Ok(made) = attempt(smooth, false, 1.0, *weigh)
-                && (refused || curvature.get() <= CURVATURE_KEPT)
+                && (refused || (curvature.get() <= CURVATURE_KEPT && turn.get() <= JOINT_KEPT))
             {
                 return (Ok(made), false);
             }
@@ -2157,6 +2166,40 @@ fn knot_line_rows(quilt: &Quilt, angle_tol: f64) -> SplineResult<Vec<Row>> {
         }
     }
     Ok(rows)
+}
+
+/// The largest angle (radians) by which a patch turns across its own C0 knot lines that
+/// [`knot_line_rows`] keeps tangent continuous, between the stations of those rows.
+fn knot_line_turn(quilt: &Quilt, angle_tol: f64) -> SplineResult<f64> {
+    let mut most = 0.0_f64;
+    for patch in &quilt.patches {
+        for d in 0..2 {
+            let (Some(space), Some(other)) = (patch.spaces.get(d), patch.spaces.get(1 - d)) else { continue };
+            for (x, m) in interior_knots(space) {
+                if m < space.degree() {
+                    continue;
+                }
+                let normal = |t: f64, left: bool| -> SplineResult<Option<Vec3>> {
+                    let [u, v] = if d == 0 { [x, t] } else { [t, x] };
+                    let side = if d == 0 { [left, false] } else { [false, left] };
+                    let by = |du: usize, dv: usize| -> SplineResult<Vec3> {
+                        let row = patch.row_sided(u, v, du, dv, side)?;
+                        Ok(row.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c))
+                    };
+                    Ok(by(1, 0)?.cross(by(0, 1)?).normalized())
+                };
+                let turn = |t: f64| -> SplineResult<Option<f64>> { Ok(normal(t, true)?.zip(normal(t, false)?).map(|(a, b)| a.cross(b).len())) };
+                let kept = [turn(0.0)?, turn(1.0)?].into_iter().flatten().all(|a| a <= angle_tol);
+                let count = 2 * station_count(other);
+                for i in 1..count {
+                    if let Some(a) = turn(i as f64 / count as f64)?.filter(|_| kept) {
+                        most = most.max(a);
+                    }
+                }
+            }
+        }
+    }
+    Ok(most)
 }
 
 /// A station's rows (module docs), linearised about the patch as it stands:
