@@ -30,7 +30,7 @@ use solidcore::curve::arc::{self, ArcDefinition};
 use solidcore::curve::curve::{compute_crvs_normal, Curve as KCurve, CurveKind};
 use solidcore::curve::from_parameters::record_of;
 use solidcore::curve::line::Line;
-use solidcore::curve::path::{self, PathDoubt, PathPiece, PathShape, PathTolerances};
+use solidcore::curve::path::{self, LinePath, PathDoubt, PathPiece, PathShape, PathTolerances};
 use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType, USE_DEFAULT, ZONE_TOL_3D};
@@ -1315,9 +1315,147 @@ fn round_closed_segments(
     }
 }
 
+/// A path's exact sweep, when it has one ([`exact_open_sweep`]).
+enum ExactOpen {
+    /// The swept B-rep with the proof its result test made, the motions that placed the
+    /// profile at the start, half way and the end, and the route.
+    Swept((Brep, Option<Outward>), [Affine; 3], SweepRoute),
+    /// None of the exact open shapes, with the first comparison left undecided, if any.
+    Not(Option<PathDoubt>),
+}
+
+/// The path read as one line: lines proved end to end along one line ([`path::path_as_line`]),
+/// or lines proved to meet that lie on one line to `ZONE_TOL_3D`, as the curve sweep joins them
+/// ([`join_collinear_path_lines`]): then the line from the path's start to its end, so the
+/// sweep ends where the path does with one wall a curve.
+fn one_line(k: &Kernel, path: &[KCurve]) -> solidcore::Result<PathShape<LinePath>> {
+    let lines: Vec<&KCurve> = path.iter().collect();
+    let shape = path::path_as_line(k, &lines, &PATH)?;
+    if shape != PathShape::Not {
+        return Ok(shape);
+    }
+    let mut parts = Vec::new();
+    for c in path {
+        let CurveKind::Line(l) = c.kind() else {
+            return Ok(PathShape::Not);
+        };
+        parts.push(l.base_with_nurb()?.into_owned());
+    }
+    for (a, b) in path.iter().zip(path.iter().skip(1)) {
+        if !arc::curves_meet(k, a, b, PATH.gap)?.is_yes() {
+            return Ok(PathShape::Not);
+        }
+    }
+    let joined = join_collinear_path_lines(&parts, ZONE_TOL_3D)?;
+    let (Some(first), Some(last), [_]) = (path.first(), path.last(), joined.as_slice()) else {
+        return Ok(PathShape::Not);
+    };
+    let (start, end) = (first.ends(k)?.start, last.ends(k)?.end);
+    let whole = KCurve::from(directed::segment_apart(start, end, PATH.length)?);
+    path::path_as_line(k, &[&whole], &PATH)
+}
+
+/// The exact sweep of a profile along an open path: the linear sweep along a path that is one
+/// line ([`one_line`]), and with [`SweepFrame::Follow`] the rotational sweep along arcs proved
+/// about one axis and the sweep piece by piece along lines and arcs proved end to end; the
+/// result under `contract`.
+fn exact_open_sweep(
+    k: &mut Kernel,
+    made: &Made,
+    along: &Made,
+    frame: SweepFrame,
+    cap: bool,
+    contract: Contract,
+) -> solidcore::Result<Out<ExactOpen>> {
+    let expect = if cap { Expect::SOLID } else { Expect::FACES };
+    let refs = made.refs();
+    let mut doubt: Option<PathDoubt> = None;
+    let (swept, placed, route) = 'swept: {
+        match one_line(k, &along.curves)? {
+            PathShape::Is(l) => {
+                let r = CheckedLinearSweepProfile::check(k, &refs)
+                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap));
+                break 'swept (r, line_placements(l.direction, l.length), SweepRoute::Line);
+            }
+            PathShape::Undecided(d) => doubt = Some(d),
+            PathShape::Not => {}
+        }
+        if frame != SweepFrame::Follow {
+            return Ok(Ok(ExactOpen::Not(doubt)));
+        }
+        match path::path_as_arc(k, &along.pieces, &PATH)? {
+            PathShape::Is(a) => {
+                // a whole turn at most
+                let degrees = degrees(a.angle).min(360.0);
+                let r = create_rotational_sweep(k, &refs, a.centre, a.axis, degrees, cap);
+                let Ok(placed) = turn_placements(a.centre, a.axis, degrees) else {
+                    return Ok(Err(Error::Argument));
+                };
+                break 'swept (r, placed, SweepRoute::Arc);
+            }
+            PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
+            PathShape::Not => {}
+        }
+        match path::path_as_segments(k, &along.pieces, &PATH)? {
+            PathShape::Is(segs) => {
+                if let Some(e) = past_corner(k, &made.pieces, &segs)? {
+                    return Ok(Err(e));
+                }
+                match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
+                    Ok((b, placed)) => break 'swept (Ok(b), placed, SweepRoute::Segments),
+                    Err(e) => return Ok(Err(status(e))),
+                }
+            }
+            PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
+            PathShape::Not => {}
+        }
+        return Ok(Ok(ExactOpen::Not(doubt)));
+    };
+    let swept = match swept {
+        Ok(b) => finish_under(k, b, expect, contract)?,
+        Err(e) => Err(status(e)),
+    };
+    Ok(swept.map(|b| ExactOpen::Swept(b, placed.map(|t| Affine::of(&t)), route)))
+}
+
+/// `profile` swept along `path` when [`sweep_placed`] sweeps it exactly along an open path: a
+/// path that is one line, and with [`SweepFrame::Follow`] arcs about one axis or lines and arcs
+/// end to end, each leaving in the direction the one before arrives in. Then the solid (with
+/// `cap`; else the sheet) under `contract`, with the motions that placed the profile at the
+/// start, half way and the end. `None` for any other path, and for one the kernel leaves
+/// undecided. For a caller with a sweep of its own along the other paths, as
+/// [`sweep_round_closed_path`] is round a closed one.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve list refused; the kernel's status; [`Error::Empty`];
+/// [`Error::NotSolid`] for walls that are no solid with `cap`;
+/// [`Error::SectionPastCorner`] for a section, square to a path of lines and arcs where it
+/// starts, reaching past the centre of one of the arcs; [`Error::Refused`] for a sweep that
+/// runs into itself at its ends ([`RUNS_INTO_ITSELF`]).
+pub fn sweep_along_open_path(
+    profile: &[Curve],
+    path: &[Curve],
+    frame: SweepFrame,
+    cap: bool,
+    contract: Contract,
+) -> Result<Option<(Body, [Affine; 3])>> {
+    let swept = run("sweep_along_open_path", |k| {
+        let (made, along) = (parsed!(parse(k, profile)), parsed!(parse(k, path)));
+        exact_open_sweep(k, &made, &along, frame, cap, contract)
+    })??;
+    let ExactOpen::Swept((b, proof), placed, _) = swept else {
+        return Ok(None);
+    };
+    let body = Body::held(b, proof);
+    if cap {
+        ends_clear(&body, profile, path, &placed)?;
+    }
+    Ok(Some((body, placed)))
+}
+
 /// `profile` swept along `path`, with the rigid motions that placed it at the start, half way
-/// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight the sweep
-/// is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
+/// and the end, and the route taken ([`SweepRoute`]). Along a path proved straight, or of lines
+/// that meet and lie on one line to the zone tolerance, the sweep is the linear sweep; with [`SweepFrame::Follow`], along arcs proved about one axis the
 /// rotational sweep, and along lines and arcs proved end to end the exact sweep piece by
 /// piece, open or round one closed loop ([`sweep_round_closed_path`]; where that refuses round
 /// a closed loop, the curve sweep is tried). Any other path takes the kernel's curve sweep,
@@ -1376,63 +1514,16 @@ pub fn sweep_placed(
             (Ok(c), Ok(p)) => (c, p),
             (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
         };
-        let refs = made.refs();
-        let lines: Vec<&KCurve> = along.curves.iter().collect();
-        // The first comparison an exact shape was left undecided on.
-        let mut doubt: Option<PathDoubt> = None;
-        match path::path_as_line(k, &lines, &PATH)? {
-            PathShape::Is(l) => {
-                let r = match CheckedLinearSweepProfile::check(k, &refs)
-                    .and_then(|checked| checked.sweep(k, &refs, l.direction, l.length, cap))
-                {
-                    Ok(r) => r,
-                    Err(e) => return Ok(Err(status(e))),
-                };
-                placed = line_placements(l.direction, l.length).map(|t| Affine::of(&t));
-                route = SweepRoute::Line;
-                return finish_proved(k, r, expect);
+        let doubt = match exact_open_sweep(k, &made, &along, frame, cap, Contract::Proved)? {
+            Ok(ExactOpen::Swept(swept, motions, taken)) => {
+                (placed, route) = (motions, taken);
+                return Ok(Ok(swept));
             }
-            PathShape::Undecided(d) => doubt = Some(d),
-            PathShape::Not => {}
-        }
+            Ok(ExactOpen::Not(doubt)) => doubt,
+            Err(e) => return Ok(Err(e)),
+        };
         let pieces = &along.pieces;
         if frame == SweepFrame::Follow {
-            match path::path_as_arc(k, pieces, &PATH)? {
-                PathShape::Is(a) => {
-                    // a whole turn at most
-                    let degrees = degrees(a.angle).min(360.0);
-                    let r = match create_rotational_sweep(k, &refs, a.centre, a.axis, degrees, cap)
-                    {
-                        Ok(r) => r,
-                        Err(e) => return Ok(Err(status(e))),
-                    };
-                    placed = match turn_placements(a.centre, a.axis, degrees) {
-                        Ok(t) => t.map(|t| Affine::of(&t)),
-                        Err(_) => return Ok(Err(Error::Argument)),
-                    };
-                    route = SweepRoute::Arc;
-                    return finish_proved(k, r, expect);
-                }
-                PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
-                PathShape::Not => {}
-            }
-            match path::path_as_segments(k, pieces, &PATH)? {
-                PathShape::Is(segs) => {
-                    if let Some(e) = past_corner(k, &made.pieces, &segs)? {
-                        return Ok(Err(e));
-                    }
-                    return match sweep_along_segments(k, &made.curves, &segs, cap, &PATH) {
-                        Ok((b, motions)) => {
-                            placed = motions.map(|t| Affine::of(&t));
-                            route = SweepRoute::Segments;
-                            finish_proved(k, b, expect)
-                        }
-                        Err(e) => Ok(Err(status(e))),
-                    };
-                }
-                PathShape::Undecided(d) => doubt = doubt.or(Some(d)),
-                PathShape::Not => {}
-            }
             if let Some(PathDoubt { piece, check }) = doubt {
                 return Ok(Err(Error::PathUndecided { piece, check }));
             }
