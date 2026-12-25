@@ -373,14 +373,11 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
     if has_edge_picks {
         match &f.kind {
             FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } | FeatureKind::Dogbone { edges, body, .. } => {
-                if need_edge_refs {
-                    let refs = solidcraft_doc::edge_refs(&st, body, &solidcraft_doc::plain(edges));
-                    if !refs.is_empty() {
+                if need_edge_names {
+                    let (refs, names) = s.doc.blend_references(&st, body, &solidcraft_doc::plain(edges));
+                    if need_edge_refs {
                         f.edge_refs = refs;
                     }
-                }
-                if need_edge_names {
-                    let names = solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges));
                     if names.iter().any(|n| !n.is_empty()) {
                         f.edge_names = names;
                     }

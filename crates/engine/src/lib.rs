@@ -3760,12 +3760,17 @@ impl Session {
 
     /// Mutable document (copy-on-write).
     pub fn doc_mut(&mut self) -> &mut Document {
+        self.doc_mut_with_model().0
+    }
+
+    /// Edit the document using the model as it was before the edit.
+    pub(crate) fn doc_mut_with_model(&mut self) -> (&mut Document, &Model) {
         self.forget_document_caches();
         #[cfg(test)]
         if Arc::strong_count(&self.doc) > 1 {
             tests::doc_copies::record();
         }
-        Arc::make_mut(&mut self.doc)
+        (Arc::make_mut(&mut self.doc), &self.model)
     }
 
     /// Make `doc` the design, as `*doc_mut() = doc` does, without first copying a shared
