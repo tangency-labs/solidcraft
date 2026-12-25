@@ -7149,11 +7149,7 @@ fn chain_fingerprint_unsalted(
         fp.hash(&mut h);
         serde_json::to_string(&doc.sheet).unwrap_or_default().hash(&mut h);
         for r in &doc.sheet.rules {
-            for (_, e, _) in r.fields() {
-                for n in expr::references(e) {
-                    vals.get(&n).map(|v| v.v.to_bits()).hash(&mut h);
-                }
-            }
+            r.fields().iter().for_each(|(_, e, _)| hash_rule_params(e, vals, &mut h));
         }
         fp = h.finish();
     }
@@ -7163,11 +7159,7 @@ fn chain_fingerprint_unsalted(
         fp.hash(&mut h);
         serde_json::to_string(&doc.plastic).unwrap_or_default().hash(&mut h);
         for r in &doc.plastic.rules {
-            for (_, e, _) in r.fields() {
-                for n in expr::references(e) {
-                    vals.get(&n).map(|v| v.v.to_bits()).hash(&mut h);
-                }
-            }
+            r.fields().iter().for_each(|(_, e, _)| hash_rule_params(e, vals, &mut h));
         }
         fp = h.finish();
     }
@@ -7394,19 +7386,21 @@ fn digest_context(doc: &Document, vals: &BTreeMap<String, Value>, body_component
     if body_components {
         serde_json::to_string(&doc.body_components).unwrap_or_default().hash(&mut h);
     }
-    for e in doc.sheet.rules.iter().flat_map(|r| r.fields().map(|(_, e, _)| e)) {
-        for n in expr::references(e) {
-            vals.get(&n).map(|v| v.v.to_bits()).hash(&mut h);
-        }
+    for r in &doc.sheet.rules {
+        r.fields().iter().for_each(|(_, e, _)| hash_rule_params(e, vals, &mut h));
     }
     for r in &doc.plastic.rules {
-        for (_, e, _) in r.fields() {
-            for n in expr::references(e) {
-                vals.get(&n).map(|v| v.v.to_bits()).hash(&mut h);
-            }
-        }
+        r.fields().iter().for_each(|(_, e, _)| hash_rule_params(e, vals, &mut h));
     }
     h.finish()
+}
+
+/// Hashes the values of the parameters a sheet metal or plastic rule's expression `e` reads, with
+/// their units: `0.1` and `0.1 mm` are the same number, but not the same thickness in an inch design.
+fn hash_rule_params(e: &str, vals: &BTreeMap<String, Value>, h: &mut impl Hasher) {
+    for n in expr::references(e) {
+        vals.get(&n).map(|v| (v.v.to_bits(), v.len, v.ang, v.mass)).hash(h);
+    }
 }
 
 /// The fields of a component that feature evaluation may read: its identity, name (for world
@@ -18372,7 +18366,8 @@ pub fn through_all_distance(st: &ModelState, plane: &Plane, start: f64, targets:
 pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &[Vec3]) -> Result<usize> {
     if let Some(n) = body {
         let named = st.bodies.iter().position(|b| &b.name == n);
-        let on = |b: &ModelBody| points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_))));
+        // Every point asked in one pass: a pass copies the body and boxes each of its faces.
+        let on = |b: &ModelBody| b.body.points_within_faces(points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
         // A saved face pick may now belong to a piece separated from its named body.
         // The named body keeps a pick that lies on its own faces (pieces touching along a face);
         // otherwise follow only exact hits on that body's descendants, never unrelated bodies.
@@ -19923,8 +19918,42 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
         FeatureKind::Fillet { edges, body, .. } | FeatureKind::Chamfer { edges, body, .. } => (edges, body),
         _ => return Ok(Vec::new()),
     };
+    Ok(resolve_saved_picks(doc, st, f, edges, body)?.0)
+}
+
+/// Where each corner setback of the fillet `f` is on the bodies in `st`, the model as it was
+/// before `f`, as its evaluation finds it: the vertex where the picked edges that met there meet
+/// now. `None` where they do not say, and the saved point stands. The Fillet editor shows and
+/// sends these, not the points saved before the part changed.
+pub fn followed_setbacks(doc: &Document, st: &ModelState, f: &Feature) -> Result<Vec<Option<Vec3>>> {
+    let FeatureKind::Fillet { edges, body, setbacks, .. } = &f.kind else { return Ok(Vec::new()) };
+    let mut out = vec![None; setbacks.len()];
+    if setbacks.is_empty() {
+        return Ok(out);
+    }
+    for (ti, points) in resolve_saved_picks(doc, st, f, edges, body)?.1 {
+        let Some(mb) = st.bodies.get(ti) else { continue };
+        for (slot, at) in out.iter_mut().zip(setback_corners(&mb.body, f, &points)) {
+            *slot = slot.or(at);
+        }
+    }
+    Ok(out)
+}
+
+/// The saved picks of blend `f` on the bodies in `st`: those lost, and per body those found, each
+/// (index into `edges`, the point on its edge now).
+type SavedPicks = (Vec<usize>, Vec<(usize, Vec<(usize, Vec3)>)>);
+
+fn resolve_saved_picks(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    edges: &[crate::Position],
+    body: &Option<crate::BodyName>,
+) -> Result<SavedPicks> {
     let (targets, _, _) = blend_bodies(doc, st, f, body, &crate::plain(edges))?;
     let mut lost = Vec::new();
+    let mut found = Vec::new();
     let mut groups: Vec<(usize, Vec<usize>)> = Vec::new();
     for (i, target) in targets.into_iter().enumerate() {
         match target {
@@ -19940,11 +19969,13 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     for (ti, idx) in &groups {
         let Some(mb) = st.bodies.get(*ti) else { continue };
         let placed = bodies_placed_before(doc, f, mb);
-        lost.extend(blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?.lost);
+        let res = blend_edges_on(doc, mb, f, edges, idx, placed, single_solid && !mb.body.is_mesh(), true)?;
+        lost.extend(res.lost);
+        found.push((*ti, res.points));
     }
     lost.sort_unstable();
     lost.dedup();
-    Ok(lost)
+    Ok((lost, found))
 }
 
 fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
@@ -31473,6 +31504,70 @@ fn copy_instances(
     Ok(all)
 }
 
+/// Where each corner setback of the fillet `f` belongs on `body`, the model before it: the vertex
+/// where the picked edges that met at the saved point now meet. `picks` are (index into the saved
+/// `edges`, a point on that edge now). Those that met there are the straight ones whose saved line
+/// ([`Feature::edge_refs`]) runs through the point; the point only decides between vertices that as
+/// many of them reach. `None` where fewer than two say: the kernel then takes the point as saved.
+fn setback_corners(body: &Body, f: &Feature, picks: &[(usize, Vec3)]) -> Vec<Option<Vec3>> {
+    let FeatureKind::Fillet { edges, setbacks, .. } = &f.kind else { return Vec::new() };
+    if setbacks.is_empty() {
+        return Vec::new();
+    }
+    let tight = (body.size() * 2e-3).max(1e-3);
+    let Ok(ends) = body.edge_ends(tight) else { return vec![None; setbacks.len()] };
+    // Each pick's edge now, by its two ends.
+    let now: Vec<(usize, [Vec3; 2])> = picks
+        .iter()
+        .filter_map(|&(i, q)| {
+            let e = *kernel::blend_edges(body, &[q]).ok()?.first()?;
+            Some((i, *ends.get(e)?))
+        })
+        .collect();
+    setbacks
+        .iter()
+        .map(|c| {
+            let v = c.vertex.0;
+            let met: Vec<&(usize, [Vec3; 2])> = now
+                .iter()
+                .filter(|(i, _)| {
+                    let (Some(p), Some(r)) = (edges.get(*i), f.edge_refs.get(*i)) else { return false };
+                    r.dir.len() > 0.5 && cad_geom::vec_geom::line_point_distance(p.0, r.dir, v) <= (r.min.dist(r.max) * 2e-3).max(1e-3)
+                })
+                .collect();
+            // How many of the saved picks reach `at`. One pick can be several pieces of an edge
+            // now, and where two of those meet is no corner.
+            let reaching = |at: Vec3| {
+                let on: std::collections::BTreeSet<usize> =
+                    met.iter().filter(|(_, ends)| ends.iter().any(|x| x.dist(at) <= tight)).map(|(i, _)| *i).collect();
+                on.len()
+            };
+            met.iter()
+                .flat_map(|(_, ends)| ends)
+                .map(|&at| (reaching(at), at))
+                .filter(|(n, _)| *n >= 2)
+                .min_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.dist(v).total_cmp(&b.1.dist(v))))
+                .map(|(_, at)| at)
+        })
+        .collect()
+}
+
+/// `f` with each corner setback's vertex moved to where [`setback_corners`] found its corner.
+fn with_setbacks_at<'a>(f: &'a Feature, corners: &[Option<Vec3>]) -> std::borrow::Cow<'a, Feature> {
+    if corners.iter().all(Option::is_none) {
+        return std::borrow::Cow::Borrowed(f);
+    }
+    let mut moved = f.clone();
+    if let FeatureKind::Fillet { setbacks, .. } = &mut moved.kind {
+        for (c, at) in setbacks.iter_mut().zip(corners) {
+            if let Some(at) = at {
+                c.vertex.0 = *at;
+            }
+        }
+    }
+    std::borrow::Cow::Owned(moved)
+}
+
 /// Blend `src` (a fillet or chamfer) as its copy placed by `m` reads it: the points its radius
 /// law starts from and its corner setbacks' vertices moved with its edges.
 fn moved_blend(src: &Feature, m: &Mat) -> Feature {
@@ -34030,8 +34125,16 @@ fn replay_planned(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
+                            let copy = moved_blend(src, m);
+                            // The blended edges begin with the picks, in order, unless one is lost.
+                            let on_copy: Vec<(usize, Vec3)> = if found.len() >= edges.len() {
+                                idx.iter().filter(|i| **i < edges.len()).filter_map(|&i| Some((i, *moved_all.get(i)?))).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let at_corners = with_setbacks_at(&copy, &setback_corners(&mb.body, src, &on_copy));
                             let (nb, from, _, _) =
-                                blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
+                                blend_raw(vals, &at_corners, &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -39614,6 +39717,8 @@ fn eval_feature_kind(
             // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
             // point on the edge it went to).
             let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
+            // Every pick found: (body, its index, the point on its edge), for the corner setbacks.
+            let mut found_picks: Vec<(usize, usize, Vec3)> = Vec::new();
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -39652,6 +39757,7 @@ fn eval_feature_kind(
                 }
                 let carried = res.points.iter().filter(|(i, _)| res.by_proximity.contains(i));
                 resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
+                found_picks.extend(res.points.iter().map(|&(i, q)| (*ti, i, q)));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -39762,7 +39868,10 @@ fn eval_feature_kind(
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
                 let mut own = saved.map(|(saved, count)| SavedForBody { saved, count, shapes: None });
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
+                // Each corner setback stays on its corner as the edge picks do.
+                let on_body: Vec<(usize, Vec3)> = found_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, i, q)| (i, q)).collect();
+                let at_corners = with_setbacks_at(f, &setback_corners(&mb.body, f, &on_body));
+                let (nb, used, tapered) = blend_body(vals, &at_corners, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -44268,6 +44377,23 @@ mod named_face_lookup_tests {
                 assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
             }
         }
+    }
+
+    /// Picks that name a body stay on it while they all lie on its own faces, follow a piece
+    /// separated from it when they all lie on that piece, and stay on the named body when only
+    /// some do, when one is not finite, or when the other body is no piece of it.
+    #[test]
+    fn many_picks_follow_a_separated_piece_only_when_all_lie_on_it() {
+        let mut st = parts(3);
+        st.bodies[1].split_from = Some("Part0".to_string());
+        let named = Some(crate::BodyName("Part0".into()));
+        let on = |x: f64| [Vec3::new(x, 5.0, 10.0), Vec3::new(x + 1.0, 5.0, 0.0), Vec3::new(x, 0.0, 5.0)];
+        assert_eq!(body_at(&st, &named, &on(5.0)).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &on(25.0)).unwrap(), 1);
+        assert_eq!(body_at(&st, &named, &on(45.0)).unwrap(), 0);
+        let [a, b, _] = on(25.0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(25.0, 5.0, 5.0)]).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(f64::NAN, 5.0, 5.0)]).unwrap(), 0);
     }
 
     /// A pattern reads its source's pick on the model after the source ran, when a rounded edge
