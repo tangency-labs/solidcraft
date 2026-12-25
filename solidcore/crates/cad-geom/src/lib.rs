@@ -92,6 +92,7 @@ pub mod ring;
 pub mod rolling_circle;
 pub mod round_step;
 pub mod run;
+pub mod section;
 pub mod sheet_crossing;
 pub mod simple_region;
 pub mod simple_shape;

@@ -101,7 +101,7 @@ pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate:
                 .enumerate()
                 .filter_map(|(i, entry)| {
                     let name = entry.name.as_ref()?;
-                    let (depth, Some(face)) = entry.index.as_ref()?.face_hit(&entry.mesh, origin, direction)? else { return None };
+                    let (depth, Some(face)) = surface::visible_hit(app, &entry.mesh, entry.index.as_ref()?, origin, direction)? else { return None };
                     let face = face as usize;
                     entry.exact.as_ref()?.planar_face(face)?;
                     Some((depth, i, name.clone(), face, origin + direction * depth))

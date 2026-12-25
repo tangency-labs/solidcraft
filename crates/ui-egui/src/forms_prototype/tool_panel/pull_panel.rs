@@ -194,7 +194,7 @@ pub(super) fn pointer(app: &SolveApp, ui: &egui::Ui, proj: &Proj, input: &crate:
                 .filter_map(|(i, entry)| {
                     let name = entry.name.as_ref()?;
                     let source = supports.iter().position(|(body, _)| body == name)?;
-                    let (depth, Some(face)) = entry.index.as_ref()?.face_hit(&entry.mesh, origin, direction)? else { return None };
+                    let (depth, Some(face)) = surface::visible_hit(app, &entry.mesh, entry.index.as_ref()?, origin, direction)? else { return None };
                     Some((depth, i, source, face as usize))
                 })
                 .min_by(|a, b| a.0.total_cmp(&b.0))
