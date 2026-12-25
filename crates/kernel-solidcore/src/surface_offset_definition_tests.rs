@@ -443,7 +443,8 @@ fn fair_leaves_an_untouched_offset_unchecked() {
         let two = two(built);
         assert_eq!(two.unchecked_faces(), marks, "{what}");
         let opts = crate::FairOptions::new(1.0, 1, true, 1.0).unwrap();
-        let faired = with_rigor(faired_under, || crate::fair_faces(&two, &[0], &opts).unwrap().0);
+        let faired = with_rigor(faired_under, || crate::fair_faces(&two, &[0], &opts));
+        let faired = faired.unwrap_or_else(|e| panic!("{what}: Fair refused for the face it leaves alone: {e}")).0;
         assert_ne!(net(&faired), net(&two), "{what}: the first is faired");
         assert!(face_debug(&faired, 1).unwrap().offset.is_some(), "{what}: the second is still the offset");
         let still: Vec<usize> = marks.iter().copied().filter(|&f| f == 1).collect();
