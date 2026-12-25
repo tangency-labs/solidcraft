@@ -6609,7 +6609,7 @@ fn view_edge_follows_the_model_and_keeps_its_line_when_lost() {
     let top = {
         let d = open_one(&s);
         let sk = &d.sheet_sketch(sketch).unwrap().sketch;
-        sk.link_points(&link).into_iter().map(|p| &sk.points[p]).find(|p| (p.pos.x - 80.0).hypot(p.pos.y - 30.0) < 1e-6).unwrap().id.clone()
+        sk.link_points(&link).into_iter().map(|p| &sk.points[p]).find(|p| (p.pos.x - 80.0).det_hypot(p.pos.y - 30.0) < 1e-6).unwrap().id.clone()
     };
     run(&mut s, "sketch.line", json!({"points": [[100, 30], [120, 30]]}));
     run(&mut s, "sketch.point", json!({"point": [100, 30], "id": "pin", "connect": false}));
@@ -6619,7 +6619,7 @@ fn view_edge_follows_the_model_and_keeps_its_line_when_lost() {
         let sk = &d.sheet_sketch(sketch).unwrap().sketch;
         sk.points[sk.resolve_point("pin").unwrap()].pos
     };
-    assert!((pin(&s).x - 80.0).hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
+    assert!((pin(&s).x - 80.0).det_hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
 
     with_the_model(&mut s, |s| {
         let steps = s.undo.len();
@@ -6629,7 +6629,7 @@ fn view_edge_follows_the_model_and_keeps_its_line_when_lost() {
         assert_ne!(before, s.doc.drawing(d).unwrap().sheet_sketch(sketch).unwrap().sketch, "undoing the step takes the link back too");
     });
     assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false));
-    assert!((pin(&s).x - 90.0).hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
+    assert!((pin(&s).x - 90.0).det_hypot(pin(&s).y - 30.0) < 1e-6, "{:?}", pin(&s));
     assert_eq!(first_link(&mut s, sketch)["status"], "ok");
 
     with_the_model(&mut s, |s| {

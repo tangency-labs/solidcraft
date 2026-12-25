@@ -8847,7 +8847,7 @@ fn sheet_sketches_and_fills_are_listed_where_drawn_and_a_click_reaches_the_view_
     let line = object(on_view, ObjectKind::Sketch).bounds_mm;
     let (lo, hi, _) = reach(cached_sketch_group(&shown.scene, on_view));
     assert!(near(line, lo, hi) && line.min.dist(origin).min(line.max.dist(origin)) < 1e-9, "{line:?} from {origin:?}");
-    assert!((line.size().x.hypot(line.size().y) - 25.0).abs() < 1e-9, "{line:?}");
+    assert!((line.size().x.det_hypot(line.size().y) - 25.0).abs() < 1e-9, "{line:?}");
     let hit_at = |p: Vec2| hit(&shown.objects, p, 0.5).map(|h| (h.object, h.kind));
     assert_eq!(hit_at(line.center()), Some((front, ObjectKind::View)), "a click on the view's sketch finds the view");
     assert!(hit_at(Vec2::new(35.0, 20.0)).is_none_or(|h| h.1 != ObjectKind::Fill), "no fill by its box");

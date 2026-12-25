@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::{FeatureKind, ids};
 
@@ -64,7 +65,7 @@ fn sizes(h: &Harness) -> Vec<(String, String, f64)> {
 }
 
 fn close(got: [f64; 2], want: [f64; 2], within: f64) -> bool {
-    (got[0] - want[0]).hypot(got[1] - want[1]) <= within
+    (got[0] - want[0]).det_hypot(got[1] - want[1]) <= within
 }
 
 fn at(point: [f64; 2]) -> Value {
@@ -293,7 +294,7 @@ fn a_line_is_drawn_where_it_prints_at_every_zoom() {
 /// A view's sketch is seen where it prints: half size and turned with its view.
 #[test]
 fn a_views_sketch_is_seen_at_its_views_scale_and_turn() {
-    let (sin, cos) = 17.5_f64.to_radians().sin_cos();
+    let (sin, cos) = 17.5_f64.to_radians().det_sin_cos();
     let mut h = sketching(Place::View("1:2", 17.5));
     let mut paper = |point: [f64; 2]| {
         let [x, y] = h.at(&at(point)).unwrap();

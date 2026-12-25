@@ -1164,7 +1164,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
             crate::viewport::end_lost_sketch_drag(app, ui);
         }
         if sketching && !working {
-            hint(&painter, free_area(app, canvas), &tr!(app, "sketch_sheet.view_not_drawn"));
+            hint(&painter, free_area(app, canvas), tr!(app, "sketch_sheet.view_not_drawn"));
         }
     }
     let first_lines = waiting_views(&painter, &at, &drawing, &view);
