@@ -152,7 +152,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::get_or_create_uv_trim_curve;
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, Vertexuse};
 use crate::EntityRef;
 
@@ -270,6 +270,21 @@ pub struct RolloverSideEdge {
     pub rollover_corner_eu: Option<EdgeuseId>,
     /// `rpRolloverCornerV`.
     pub rollover_corner_v: Option<VertexId>,
+    /// Not upstream (#38009), read only: on a sheet, the use of the rail's original face on the
+    /// side where the fillet's own convexity is judged, so the side edges are judged there too.
+    /// `None` on a solid.
+    pub sheet_side: Option<FaceuseId>,
+}
+
+impl RolloverSideEdge {
+    /// Whether `side_edge` is convex, judged on [`Self::sheet_side`] where there is one.
+    fn is_side_edge_convex(&self, k: &Kernel, b: &mut Brep, side_edge: EdgeId) -> Result<bool> {
+        let tangential = self.is_tangential_side_edge;
+        match self.sheet_side {
+            Some(side) => super::p1::sheet_side_edge_convexity(k, b, side_edge, side, tangential),
+            None => test_side_edge_convexity(k, b, side_edge, tangential),
+        }
+    }
 }
 
 // ---- function-object adapters ---------------------------------------------------------
@@ -2345,12 +2360,17 @@ impl FilletSolver {
         }
 
         // create surface of revolution
-        let mut torus = SurfOfRevolution::create_canonical(
+        // Not upstream (#31451): with the tolerance a rail point was put on the axis within
+        // above. Such a point is on the axis only to rounding (1e-11 at 5e4 from the origin),
+        // and a frame facing it took its direction from that rounding: its axis leaned by up to
+        // 4e-6, and the pole of a corner between equal rounds became a circle 2e-5 across.
+        let mut torus = SurfOfRevolution::create_canonical_off_axis(
             k,
             Curve::from(arc),
             origin,
             axis_of_revolution,
             false,
+            center_tol,
         )?;
 
         // extend the torus uvDomain as needed
@@ -4069,8 +4089,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
             )?;
             io.is_tangential_side_edge = tangent;
             io.opposite_normals = opposite;
-            let convex_side_edge =
-                test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+            let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
             // Same convexity: the fillet crashes into the adjoining face (trim it);
             // otherwise it hangs over a cliff.
@@ -4227,8 +4246,7 @@ pub fn find_rollover_side_edge<O: ClassObject>(
         )?;
         io.is_tangential_side_edge = tangent;
         io.opposite_normals = opposite;
-        let convex_side_edge =
-            test_side_edge_convexity(k, b, side_edge, io.is_tangential_side_edge)?;
+        let convex_side_edge = io.is_side_edge_convex(k, b, side_edge)?;
 
         // Cliff or crash (comment above).
         if convex_fillet == convex_side_edge && !rolls_over_tangent_edge(io) {

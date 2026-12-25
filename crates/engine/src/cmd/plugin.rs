@@ -286,12 +286,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if let Some(guard) = &p.form_guard {
-        let entry = package
-            .manifest
-            .runtime
-            .as_ref()
-            .and_then(|rt| rt.entries.iter().find(|e| e.name == p.entry))
-            .ok_or_else(|| bad("plugin.run", "unknown entry"))?;
+        let entry = match package.manifest.runtime.as_ref() {
+            // A bad entry name is a bad parameter here, as it was before the entry's name was told.
+            Some(rt) => plugin::declared_entry(rt, &p.entry).map_err(|e| bad("plugin.run", e.to_string()))?,
+            None => return Err(bad("plugin.run", "the plugin has no runtime, so no entries to run")),
+        };
         let revision = s.design_revision();
         let errors = plugin::form_errors(s, &entry.input_schema, &p.params);
         let changed = guard.document_id != s.document_id || guard.revision != revision;
