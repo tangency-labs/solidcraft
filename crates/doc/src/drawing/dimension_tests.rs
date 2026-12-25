@@ -1979,6 +1979,20 @@ fn a_second_unit_rounds_a_tolerance_inward() {
     // A long length at many decimals: on a step still, and never a step further out.
     assert_eq!(limits(1000.0, 1000.1, "mm", &unit("cm", 8)).as_deref(), Some("100.01000000/100.00000000"));
     assert_eq!(limits(1000.0 + 1e-7, 1000.1 - 1e-7, "mm", &unit("cm", 7)).as_deref(), Some("100.0099999/100.0000001"));
+    // The limits are the printed length's: 25.44 mm ±0.1 at one decimal prints 25.4 ±0.1, so 25.5 mm is the most,
+    // 1.0039 in, not the 25.54 mm of the length measured.
+    let (drawing, added) = measured();
+    let mut d = drawing.dimension(added[0]).unwrap().clone();
+    let mut printed = |mm, units, decimals, by, format, other: &AlternateUnit| {
+        d.decimals = decimals;
+        d.tolerance = Some(DimensionTolerance::PlusMinus { plus: by, minus: by });
+        let (lower, upper) = limits_shown_mm(&d, mm, units, format, &point).unwrap();
+        limits(lower, upper, units, other)
+    };
+    assert_eq!(printed(25.44, "mm", 1, 0.1, LengthFormat::Decimal, &unit("in", 3)).as_deref(), Some("1.003/0.997"));
+    // A fraction of an inch as it prints too: 25.9 mm is 1 in to the sixteenth, so 1 1/16 in, 26.9875 mm, is the most.
+    let sixteenths = LengthFormat::FractionalInch { denominator: 16 };
+    assert_eq!(printed(25.9, "in", 3, 25.4 / 16.0, sixteenths, &unit("mm", 1)).as_deref(), Some("26.9/23.9"));
     let shown = second_limits(24.9, 25.1, "mm", &unit("in", 3), &point).unwrap();
     let mut text = "25 ±0.1".to_owned();
     shown.push_to(&mut text);

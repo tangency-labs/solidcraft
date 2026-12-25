@@ -36,7 +36,7 @@ use std::collections::BTreeMap;
 use solidcraft_geom::cell::{Content, MISSING, Part, Source};
 use solidcraft_geom::date;
 use solidcraft_geom::revision::{Field, RevisionRow};
-use solidcraft_geom::title_block::{CellKind, TitleBlock};
+use solidcraft_geom::title_block::{CellKind, TitleBlock, compact_block, default_block, iso_7200_block};
 
 use super::Drawing;
 use crate::display_units::{DecimalMarker, format_length};
@@ -232,6 +232,13 @@ pub fn unknown_field(content: &Content) -> Option<String> {
 /// Whether `block` has a text cell `name`: what a sheet's override may name.
 pub fn overridable(block: Option<&TitleBlock>, name: &str) -> bool {
     block.is_some_and(|block| block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_))))
+}
+
+/// The standard block with a text cell `name`, by the name a script asks for it with (`title_block`): the
+/// built-in one before the older ones. None for a cell none of them has.
+pub fn standard_block_with(name: &str) -> Option<&'static str> {
+    let blocks: [(&str, fn() -> TitleBlock); 3] = [("built-in", default_block), ("iso-7200", iso_7200_block), ("compact", compact_block)];
+    blocks.into_iter().find(|(_, block)| overridable(Some(&block()), name)).map(|(called, _)| called)
 }
 
 /// Each field of `block` names a key its source has: what a sheet holds its block to.

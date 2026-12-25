@@ -1368,7 +1368,11 @@ impl Drawing {
         }
         // Each override names a text cell of its block, and its text is a cell's.
         for name in sheet.title_block_overrides.keys() {
-            let named = || format!("its title block has no text cell `{name}` to override");
+            let named = || {
+                let other =
+                    fields::standard_block_with(name).map(|block| format!("; the standard block \"{block}\" has one (\"title_block\": \"{block}\")"));
+                format!("its title block has no text cell `{name}` to override{}", other.unwrap_or_default())
+            };
             require(fields::overridable(sheet.title_block.as_ref(), name), named)?;
         }
         // Typed text by a cell's rule, a message by its id's; both count toward a cell's bytes.

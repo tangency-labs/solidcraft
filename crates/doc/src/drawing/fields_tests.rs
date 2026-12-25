@@ -515,6 +515,48 @@ fn unknown_fields_and_overrides_are_refused() {
     }
 }
 
+/// Text for a cell this sheet's block doesn't have and another standard block does is refused with that block's
+/// name, whichever cell it is; the block it names takes the text (#22084).
+#[test]
+fn a_cell_another_standard_block_has_is_refused_with_that_blocks_name() {
+    let d = drawing();
+    let with = |block: solidcraft_geom::title_block::TitleBlock, cell: &str| {
+        let mut d = d.clone();
+        let sheet = Arc::make_mut(&mut d.sheets[0]);
+        sheet.set_title_block(Some(block));
+        sheet.title_block_overrides.insert(cell.into(), PaperText::typed("x"));
+        d.validate().map_err(|why| why.to_string())
+    };
+    let cells = |block: &solidcraft_geom::title_block::TitleBlock| -> BTreeSet<String> {
+        block.cells.iter().filter(|cell| matches!(cell.kind, CellKind::Text(_))).map(|cell| cell.name.clone()).collect()
+    };
+    let (new, older) = (cells(&default_block()), cells(&iso_7200_block()));
+    let gone: Vec<_> = older.difference(&new).map(String::as_str).collect();
+    assert_eq!(gone, ["department", "document_status", "identification_number", "revision"]);
+    for cell in gone {
+        let why =
+            format!("its title block has no text cell `{cell}` to override; the standard block \"iso-7200\" has one (\"title_block\": \"iso-7200\")");
+        let refusal = with(default_block(), cell).unwrap_err();
+        assert!(refusal.ends_with(&why), "{refusal}");
+        assert_eq!(with(iso_7200_block(), cell), Ok(()), "{cell}");
+    }
+    let refusal = with(iso_7200_block(), "reference").unwrap_err();
+    assert!(refusal.ends_with("; the standard block \"built-in\" has one (\"title_block\": \"built-in\")"), "{refusal}");
+    assert_eq!(with(default_block(), "reference"), Ok(()));
+}
+
+/// Text for a cell no standard block has, or that shows no text in any, is refused in the words it always was
+/// (#22084).
+#[test]
+fn a_cell_no_standard_block_has_is_refused_in_the_words_it_always_was() {
+    let mut d = drawing();
+    for cell in ["weight", "projection", "Revision", ""] {
+        Arc::make_mut(&mut d.sheets[0]).title_block_overrides = BTreeMap::from([(cell.to_string(), PaperText::typed("x"))]);
+        let refusal = d.validate().unwrap_err().to_string();
+        assert!(refusal.ends_with(&format!("its title block has no text cell `{cell}` to override")), "{refusal}");
+    }
+}
+
 /// Each field reads shown, empty or lost: lost only for a component's field when the sheet
 /// documents a component the design no longer has. The paper prints an empty and a lost field
 /// alike, as nothing, as it always has.
