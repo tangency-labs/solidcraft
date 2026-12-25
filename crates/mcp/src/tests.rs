@@ -11441,6 +11441,11 @@ fn run_script_builds_with_checked_steps_and_keeps_the_design() {
     assert!(steps[1..].iter().all(|s| s["line"] == 4 && s["command"] == "solid.hole" && s["delta"]["valid"] == true), "{r}");
     assert_eq!((r["commands"].as_u64(), r["reads"].as_u64()), (Some(5), Some(2)), "{r}");
     assert!(r.get("rolled_back").is_none(), "{r}");
+    // #40563: `steps: false` leaves out the steps that went well and nothing else.
+    let short = tool(&mut Server::new(Box::new(plain_headless())), "run_script", json!({"source": source, "steps": false}));
+    let mut same = r.clone();
+    same["steps"] = json!([]);
+    assert_eq!(short, same);
     let m = tool(&mut s, "measure", json!({}));
     assert!(rel(m["total"]["volume_mm3"].as_f64().unwrap(), 100.0 * 60.0 * 8.0 - 4.0 * PI * 9.0 * 8.0) < 1e-9, "{m}");
 }
@@ -11495,6 +11500,12 @@ fn run_script_stops_at_the_first_wrong_step_and_rolls_back() {
     assert_eq!(r["error"]["kind"], "invalid_step", "{r}");
     assert_eq!(r["failed_step"]["line"], 4, "{r}");
     assert_eq!(r["failed_step"]["why"], "invalid", "{r}");
+    // #40563: `steps: false` lists only that step, and stops there all the same when not allowed.
+    let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "dry_run": true, "steps": false}));
+    assert_eq!((r["steps"].as_array().map(Vec::len), r["commands"].as_u64()), (Some(1), Some(4)), "{r}");
+    assert!(r["steps"][0]["step"] == 4 && r["steps"][0]["delta"]["valid"] == false, "{r}");
+    let r = failed_script(&mut s, json!({"source": breaking, "steps": false}));
+    assert_eq!(r["failed_step"]["line"], 4, "{r}");
     let r = tool(&mut s, "run_script", json!({"source": breaking, "allow_invalid": true, "rollback": false}));
     assert_eq!(r["value"], "not reached", "{r}");
     assert_eq!(r["steps"][3]["delta"]["valid"], false, "{r}");

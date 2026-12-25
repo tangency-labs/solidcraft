@@ -19,7 +19,7 @@ Write down what the design must measure, and let SolidCraft check it as it build
 - **`expect({...})`** checks the design as it is, anywhere in the script, with the same keys. It returns what it measured.
 - **`check(ok, "what")`** fails the script with `check failed: what` when `ok` is false. Use it for your own numbers: hole positions, counts, walls.
 
-Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`.
+Each step that can change geometry is listed in the reply's `steps`, with its script `line`, its `command` and its `delta`: the bodies `added`, `removed` and `changed`, the design's `total` (bodies, volume and its change) and `valid`. For a long script pass `steps: false`: every step is still checked, but only the ones with a problem or a warning are listed.
 
 **The run stops at the first wrong step:**
 - a command error that the script does not catch;
