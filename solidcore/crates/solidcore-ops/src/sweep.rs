@@ -2638,6 +2638,38 @@ fn matched(homogeneous_spacing: bool) -> SkinStarts {
     }
 }
 
+/// Where the walls of a loft pass through each other so slightly that it was made all the same
+/// (wider, the loft is refused).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LoftSliver {
+    /// A place where they cross.
+    pub at: [f64; 3],
+    /// The width of the loop they cut off the loft's outline there.
+    pub width: f64,
+}
+
+/// The widest sliver of the lofts this thread has made since it was last asked, forgetting it
+/// (the kernel's `sweep::skin_walls_cross::take_loft_sliver`).
+#[must_use]
+pub fn take_loft_sliver() -> Option<LoftSliver> {
+    solidcore::sweep::skin_walls_cross::take_loft_sliver().map(|s| LoftSliver {
+        at: [s.at.x, s.at.y, s.at.z],
+        width: s.width,
+    })
+}
+
+/// Note `sliver` again for [`take_loft_sliver`], where a caller made more than one loft and keeps
+/// this one.
+pub fn note_loft_sliver(sliver: LoftSliver) {
+    let [x, y, z] = sliver.at;
+    solidcore::sweep::skin_walls_cross::note_loft_sliver(
+        solidcore::sweep::skin_walls_cross::Sliver {
+            at: Vec3::new(x, y, z),
+            width: sliver.width,
+        },
+    );
+}
+
 /// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
 /// says.
 fn skinned_loft(

@@ -192,6 +192,36 @@ fn a_loft_through_three_sections_whose_walls_cross_is_refused() {
     assert!((volume - 33_786.11).abs() < 0.01, "{volume}");
 }
 
+/// A dovetail outline lofted through a circle to itself: beside the slot's mouth two walls pass
+/// through each other by 0.14 mm on a body 94 mm across (the loop the 0.72.0 body's surfaces cut
+/// off at heights about 16 mm from either end, measured apart from the kernel), less than 0.2 % of
+/// its size. It is made, and its warning says so, with the place and what helps; the warning is kept
+/// when the design is saved and opened. Through a square there is none.
+#[test]
+fn a_loft_whose_walls_cross_slightly_is_made_and_says_so() {
+    let dovetail = json!({"points": [[-20, -10], [20, -10], [20, 8], [5.3, 8], [11.2, -7.2], [-11.2, -7.2], [-5.3, 8], [-20, 8]], "infer": false, "closed": true});
+    let loft = |command: &str, middle: Value| {
+        let mut s = crate::session();
+        for (z, command, curve) in [(0, "sketch.line", &dovetail), (40, command, &middle), (80, "sketch.line", &dovetail)] {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z}));
+            run(&mut s, command, curve.clone());
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let made = run(&mut s, "solid.loft", json!({"sections": [{"sketch": "Sketch1"}, {"sketch": "Sketch2"}, {"sketch": "Sketch3"}], "operation": "new"}));
+        (s, made)
+    };
+    let (s, made) = loft("sketch.circle.center", json!({"center": [3.5, 0], "radius": 12}));
+    let said = made["warning"].as_str().unwrap_or_default();
+    assert!(said.contains("walls cross each other slightly, by about 0.1") && said.contains("a simpler section between"), "{made}");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let model = solidcraft_doc::Model::adopt(&doc, &cache.expect("saved model cache")).unwrap();
+    assert!(model.results.iter().any(|r| r.warning.as_deref() == Some(said)), "{:?}", model.results);
+    let (_, made) = loft("sketch.line", json!({"points": [[-8.5, -12], [15.5, -12], [15.5, 12], [-8.5, 12]], "infer": false, "closed": true}));
+    assert!(made["warning"].is_null(), "{made}");
+}
+
 /// `loft-comb-circle-comb-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: the comb,
 /// circle and comb above, whose walls cross, 25,929.89 mm³. Opened now, the saved body is shown and
 /// kept and the user is told why it is no longer built.
