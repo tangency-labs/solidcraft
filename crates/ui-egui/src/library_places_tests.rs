@@ -45,6 +45,16 @@ fn refused(h: &mut Harness, id: &str, params: Value) -> String {
     out["error"].as_str().unwrap_or_default().to_string()
 }
 
+/// Opens a new tab in front of the design shown: that design's id, now in a background tab.
+fn send_behind(h: &mut Harness) -> String {
+    let background = h.app.session.document_id.clone();
+    // Over the Start page an empty design's own tab would be reused.
+    h.app.home.open = false;
+    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    assert_ne!(h.app.session.document_id, background, "a tab of its own");
+    background
+}
+
 /// The built-in library's entries of `kind`, by id.
 fn built_in(h: &mut Harness, kind: &str) -> Vec<String> {
     let listed = run(h, "library.entry.list", json!({"library": "solidcraft.builtin"}));
@@ -265,10 +275,8 @@ fn picks_made_on_a_background_tab_are_kept_and_every_tab_reads_the_same_ones() {
     let mut h = Harness::new();
     run(&mut h, "solid.box", json!({"body_name": "Specimen", "length": 10, "width": 10, "height": 10}));
     let (materials, looks) = (built_in(&mut h, "material"), built_in(&mut h, "appearance"));
-    let background = h.app.session.document_id.clone();
-    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    let background = send_behind(&mut h);
     let shown = h.app.session.document_id.clone();
-    assert_ne!(shown, background);
     let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
         let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
         assert_eq!(out["ok"], json!(true), "{id}: {out}");
@@ -333,8 +341,7 @@ fn a_look_star_past_the_render_librarys_limit_is_refused() {
     run(&mut h, "library.entry.favorite", json!({"entry": looks[0], "favorite": true}));
     run(&mut h, "appearance.favorite", json!({"look": kept["look"], "favorite": true}));
 
-    let background = h.app.session.document_id.clone();
-    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    let background = send_behind(&mut h);
     let look = json!({"look": {"name": "Shop blue", "color": [20, 40, 200]}, "favorite": true});
     for (id, params) in [("library.entry.favorite", star), ("appearance.favorite", look)] {
         let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
@@ -382,8 +389,7 @@ fn a_look_star_of_an_offline_library_is_refused_not_reported_gone() {
 fn a_background_tab_stars_from_the_libraries_as_they_are_now() {
     let shop = Shop::new("behind");
     let mut h = Harness::new();
-    let background = h.app.session.document_id.clone();
-    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    let background = send_behind(&mut h);
     let behind = |h: &mut Harness, id: &str, params: Value| -> Value {
         let out = h.call_queued("engine.execute", json!({"document": background, "command": id, "params": params})).0;
         assert_eq!(out["ok"], json!(true), "{id}: {out}");
@@ -427,8 +433,7 @@ fn a_dry_run_leaves_the_picks_as_they_were() {
     assert_eq!(picks(&h), before, "in the shown tab");
 
     let mut behind = dry;
-    behind["document"] = json!(h.app.session.document_id);
-    assert_eq!(h.call("ui.documents", json!({"action": "new"}))["ok"], true);
+    behind["document"] = json!(send_behind(&mut h));
     let out = h.call_queued("engine.batch", behind).0;
     assert_eq!(out["result"]["completed"], json!(4), "{out}");
     assert_eq!(picks(&h), before, "in a background tab");
