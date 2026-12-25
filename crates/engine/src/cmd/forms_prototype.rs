@@ -9289,4 +9289,57 @@ mod tests {
         let Some(crate::doc::FeatureKind::Form { definition, .. }) = s.doc.feature(form).map(|f| &f.kind) else { panic!("Form") };
         assert!((definition.cage.points[0] - moved).len() < 1e-9, "the Form keeps the edited cage");
     }
+
+    /// A saved and reopened Form can still be edited under later features: a hole through its own
+    /// faces and a fillet on the hole's rim follow the changed cage. Where the hole misses the
+    /// changed Form, the fillet's error names the lost edge; with the cage back, both build again.
+    #[test]
+    fn a_reopened_form_edited_under_a_hole_and_a_fillet_keeps_both_or_names_the_lost_edge() {
+        let volume = |s: &Session| {
+            assert_eq!(s.model.state().bodies.len(), 1);
+            crate::kernel::measure(&s.model.state().bodies[0].body).unwrap().volume
+        };
+        // A box Form 40 x 40 mm and this high, centred on the origin, with a hole along Z clear of
+        // its seams and the hole's upper rim filleted.
+        let build = |height: f64| {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[40,40,height],"segments":[2,2,2]})).unwrap();
+            let form = s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+            s.execute("solid.hole", &json!({"position":[6,4,60],"direction":[0,0,-1],"depth":200,"diameter":6})).unwrap();
+            let edges = s.execute("model.edges", &json!({"body":s.model.state().bodies[0].name})).unwrap()["edges"].as_array().unwrap().clone();
+            let rims: Vec<_> =
+                edges.iter().filter(|e| e["name"].as_str().unwrap().contains(":bore:") && e["mid"][2].as_f64().unwrap() > 0.0).collect();
+            assert_eq!(rims.len(), 1, "the bore's upper rim: {edges:?}");
+            let drilled = volume(&s);
+            s.execute("solid.fillet", &json!({"edges":[rims[0]["mid"]],"radius":1})).unwrap();
+            assert!(volume(&s) < drilled, "the fillet rounds the rim");
+            (s, form, rims[0]["name"].as_str().unwrap().to_owned())
+        };
+        let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+        let (first, form, rim) = build(20.0);
+        let before = volume(&first);
+        let mut s = Session::new(solidcraft_io::read_design(&solidcraft_io::write_design(first.doc.as_ref()).unwrap()).unwrap());
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        let edit = |s: &mut Session, change: &dyn Fn([f64; 3]) -> [f64; 3]| {
+            s.execute("form.edit", &json!({"feature":form})).unwrap();
+            let moved: Vec<_> = s.forms_prototype.as_ref().unwrap().control_positions().iter().map(|p| change([p.x, p.y, p.z])).collect();
+            s.execute("form.prototype.set_vertices", &json!({"vertices":(0..moved.len()).collect::<Vec<_>>(),"positions":moved})).unwrap();
+            s.execute("form.prototype.commit", &json!({"tolerance":0.02})).unwrap();
+        };
+        // Half as high again: the same part as one drawn 30 mm high from the start.
+        edit(&mut s, &|[x, y, z]| [x, y, 1.5 * z]);
+        assert!(errors(&s).is_empty(), "the hole and the fillet build on the edited Form: {:?}", errors(&s));
+        let (after, drawn) = (volume(&s), volume(&build(30.0).0));
+        assert!((after - drawn).abs() < 1e-6 * drawn, "{after} {drawn}");
+        // Back to 20 mm high and out from under the hole: it cuts nothing, and the fillet's edge is gone.
+        edit(&mut s, &|[x, y, z]| [x + 100.0, y, z / 1.5]);
+        let lost = errors(&s);
+        assert_eq!(lost.iter().map(|e| crate::doc::reselect_parts(e)).collect::<Vec<_>>(), [Some(("Fillet1", rim.as_str()))]);
+        let warnings: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("the hole removes no material")), "{warnings:?}");
+        // And back.
+        edit(&mut s, &|[x, y, z]| [x - 100.0, y, z]);
+        assert!(errors(&s).is_empty(), "{:?}", errors(&s));
+        assert!((volume(&s) - before).abs() < 1e-6 * before, "{} {before}", volume(&s));
+    }
 }
