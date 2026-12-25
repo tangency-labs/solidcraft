@@ -4400,16 +4400,25 @@ pub enum RimChamfers {
     Only,
     /// None is.
     Never,
+    /// Nothing is built: the rim only says how far the sizes can grow ([`rim_chamfer_scale`]).
+    Asked,
 }
 
 thread_local! {
     /// The [`with_rim_chamfers`] running on this thread.
     static RIM_CHAMFERS: std::cell::Cell<RimChamfers> = const { std::cell::Cell::new(RimChamfers::Last) };
+    /// What the rim said last ([`RimChamfers::Asked`]).
+    static RIM_SCALE: std::cell::Cell<Option<f64>> = const { std::cell::Cell::new(None) };
+}
+
+/// The [`with_rim_chamfers`] running on this thread.
+fn rim_chamfers() -> RimChamfers {
+    RIM_CHAMFERS.with(std::cell::Cell::get)
 }
 
 /// `f`, with the chamfers it makes on this thread taken round a whole rim as `when` says: for a
 /// search for the largest size that fits. The largest one round a rim is known from the rim
-/// ([`rim_chamfer_size`]) and is tried once; at every other size of the search it would take
+/// ([`rim_chamfer_scale`]) and is tried once; at every other size of the search it would take
 /// seconds more, for the same answer (solidcraft#38749).
 pub fn with_rim_chamfers<T>(when: RimChamfers, f: impl FnOnce() -> T) -> T {
     struct Restore(RimChamfers);
@@ -4423,14 +4432,14 @@ pub fn with_rim_chamfers<T>(when: RimChamfers, f: impl FnOnce() -> T) -> T {
     f()
 }
 
-/// The largest equal distance `body`'s edges `edges` (through `order`) are chamfered at round their
-/// whole rim ([`with_rim_chamfers`]), where they are pieces of a slanted flat face's rim on a boss.
-/// `None` for any other edges, a hole's rim among them, whose wall bounds no such chamfer.
-///
-/// # Errors
-/// The kernel's errors from the copy and the plan of the rim.
-pub fn rim_chamfer_size(body: &Body, order: &crate::Order, edges: &[usize]) -> Result<Option<f64>> {
-    rim_round::widest_equal(body, order, edges)
+/// What the distances of the chamfer `f` makes on this thread are multiplied by for the largest
+/// chamfer round the whole rim ([`with_rim_chamfers`]), where its edges are pieces of a slanted
+/// flat face's rim on a boss. Nothing is built, and `f` is refused. `None` for any other edges, a
+/// hole's rim among them, whose wall bounds no such chamfer.
+pub fn rim_chamfer_scale<T>(f: impl FnOnce() -> T) -> Option<f64> {
+    RIM_SCALE.with(|c| c.set(None));
+    with_rim_chamfers(RimChamfers::Asked, f);
+    RIM_SCALE.with(std::cell::Cell::take)
 }
 
 thread_local! {
@@ -11878,8 +11887,8 @@ fn held_or_one_offset<T>(
             crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt))
         })
     };
-    let rim_chamfers = RIM_CHAMFERS.with(std::cell::Cell::get);
-    if rim_chamfers == RimChamfers::Only {
+    let rim_chamfers = rim_chamfers();
+    if matches!(rim_chamfers, RimChamfers::Only | RimChamfers::Asked) {
         return round_the_rim()?.ok_or(Error::Unsupported("no chamfer round the whole rim"));
     }
     let refused = match attempt() {

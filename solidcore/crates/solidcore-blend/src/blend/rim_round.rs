@@ -309,12 +309,13 @@ impl RimRound {
         self.hole || on_plane + on_wall * sharpest < Self::ROOM * self.radius * up
     }
 
-    /// The equal distance a boss's room ends at ([`RimRound::has_room`]); `None` for a hole's rim.
+    /// What the distances `on_plane` and `on_wall` are both multiplied by where a boss's room ends
+    /// ([`RimRound::has_room`]); `None` for a hole's rim.
     #[must_use]
-    pub fn widest_equal(&self) -> Option<f64> {
+    pub fn widest_scale(&self, [on_plane, on_wall]: [f64; 2]) -> Option<f64> {
         let up = self.axis.dot(self.normal);
         let sharpest = det::sqrt((1.0 - up * up).max(0.0));
-        (!self.hole).then(|| Self::ROOM * self.radius * up / (1.0 + sharpest))
+        (!self.hole).then(|| Self::ROOM * self.radius * up / (on_plane + on_wall * sharpest))
     }
 
     /// The ring to chamfer the whole rim on by `on_plane` along the plane and `on_wall` along the

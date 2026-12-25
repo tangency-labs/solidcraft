@@ -1326,18 +1326,23 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
     };
     // Round a post's whole rim the largest size is known from the rim: it is built once, and the
     // search tries no other size so (#38749). It is run only where a refusal named a larger one.
-    let round = rim_chamfer_size(body, edges).and_then(|size| solidcore_ops::candidate_under(size, distance, 0.0));
-    let Some(size) = round else { return search() };
-    let round = attempts::run("app.fit.rim_chamfer", || only_size(size, blend))?;
-    if round.found.is_none() {
-        return search();
-    }
+    let Some((size, round)) = largest_round_the_rim(distance, blend)? else { return search() };
     if hint.is_none_or(|hint| hint <= size) {
         return Ok(round);
     }
     let search = search()?;
     let larger = search.found.as_ref().is_some_and(|(found, _)| *found > size);
     Ok(if larger { search } else { round })
+}
+
+/// The largest size below `size` of `blend`, a chamfer of pieces of a post's rim, that goes round
+/// the whole rim ([`solidcore_ops::rim_chamfer_scale`]), and what trying it alone found. `None`
+/// where the edges are no such pieces, or that size is refused.
+fn largest_round_the_rim(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<Option<(f64, FitSearch)>> {
+    let widest = solidcore_ops::rim_chamfer_scale(|| blend(size)).map(|scale| scale * size);
+    let Some(widest) = widest.and_then(|widest| solidcore_ops::candidate_under(widest, size, 0.0)) else { return Ok(None) };
+    let round = attempts::run("app.fit.rim_chamfer", || only_size(widest, blend))?;
+    Ok(round.found.is_some().then_some((widest, round)))
 }
 
 /// `size` alone tried, as the search's candidates are, by the chamfer round the whole rim.
@@ -1355,27 +1360,14 @@ fn only_size(size: f64, blend: impl Fn(f64) -> Result<Body>) -> Result<FitSearch
     })
 }
 
-/// The edges `edges` pick, each once, and the body in solidcore's form.
-fn picked_once(body: &Body, edges: &[Vec3]) -> Option<(Vec<usize>, crate::body::OpsForm)> {
+/// About where the largest equal chamfer of these edges lies, where solidcore works it out from
+/// their faces ([`solidcore_ops::chamfer_size_estimate`]).
+fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
     let (mut picked, _) = crate::blend_smlib::picked_edges(body, edges).ok()?;
     // several picks along one edge are that edge once
     picked.sort_unstable();
     picked.dedup();
-    Some((picked, body.ops_body()?))
-}
-
-/// The largest equal chamfer of these edges round their whole rim, where they are pieces of one on
-/// a post ([`solidcore_ops::rim_chamfer_size`]).
-fn rim_chamfer_size(body: &Body, edges: &[Vec3]) -> Option<f64> {
-    let (picked, form) = picked_once(body, edges)?;
-    let (ops, order) = &*form;
-    solidcore_ops::rim_chamfer_size(ops, order, &picked).ok().flatten()
-}
-
-/// About where the largest equal chamfer of these edges lies, where solidcore works it out from
-/// their faces ([`solidcore_ops::chamfer_size_estimate`]).
-fn chamfer_estimate(body: &Body, edges: &[Vec3]) -> Option<f64> {
-    let (picked, form) = picked_once(body, edges)?;
+    let form = body.ops_body()?;
     let (ops, order) = &*form;
     solidcore_ops::chamfer_size_estimate(ops, order, &picked).ok().flatten()
 }
@@ -1390,13 +1382,19 @@ pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: Chamfer
     let first = first.into();
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
     let a = attempts::begin("app.fit.chamfer_sides_max");
-    let out = largest_that_fits(1.0, None, |scale| {
+    let blend = |scale: f64| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
         chamfer_sides_carrying_face(body, edges, d1 * scale, side, first)
-    });
+    };
+    // As the equal chamfer round a post's whole rim: its largest size is built once (#38749).
+    let out = match largest_round_the_rim(1.0, blend) {
+        Ok(Some((_, round))) => Ok(round),
+        Ok(None) => largest_that_fits(1.0, None, |scale| solidcore_ops::with_rim_chamfers(solidcore_ops::RimChamfers::Never, || blend(scale))),
+        Err(e) => Err(e),
+    };
     a.end(&out);
     out
 }
@@ -5078,11 +5076,22 @@ mod tests {
         let (x, y) = (2.876477, 24.83922);
         let rim = [Vec3::new(x, y, slant + x)];
         let bound = 2.06 * (2.0_f64.sqrt() - 1.0);
-        let estimate = rim_chamfer_size(&body, &rim).expect("a slanted rim on a post");
-        assert!((estimate - 0.95 * bound).abs() < 1e-6, "{estimate}");
+        let scale = solidcore_ops::rim_chamfer_scale(|| super::chamfer(&body, &rim, 0.882)).expect("a slanted rim on a post");
+        assert!((scale * 0.882 - 0.95 * bound).abs() < 1e-6, "{scale}");
         let search = chamfer_max_why(&body, &rim, 0.882, None).unwrap();
         let (size, made) = search.found.unwrap();
         assert!((size - 0.8106).abs() < 1e-9, "{size}");
+        assert_eq!(search.tried, 1);
+        crate::validation::check_kept(&made).unwrap();
+        // two distances, 1 along the slant and 0.8 down the wall: they reach the axis at the scale
+        // `2.06 cos 45 / (1 + 0.8 sin 45)` = 0.93035, and 0.95 of that, 0.88384, is 0.883 in the
+        // search's steps of 0.001 below 1
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        let bound = 2.06 * half / (1.0 + 0.8 * half);
+        let slanted = FirstFace { along: Some(Vec3::new(-half, 0.0, half)), flip: false };
+        let search = chamfer_sides_max_why(&body, &rim, 1.0, ChamferSide::Distance(0.8), slanted).unwrap();
+        let (scale, made) = search.found.unwrap();
+        assert!((0.95 * bound - 0.88384).abs() < 1e-5 && (scale - 0.883).abs() < 1e-9, "{scale}");
         assert_eq!(search.tried, 1);
         crate::validation::check_kept(&made).unwrap();
     }
