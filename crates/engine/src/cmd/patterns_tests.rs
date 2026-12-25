@@ -7857,6 +7857,101 @@ fn pattern_and_mirror_of_a_combine_combine_the_copied_tools() {
     }
 }
 
+/// The face names of every body of the model, body by body.
+fn body_face_names(s: &Session) -> Vec<Vec<String>> {
+    s.model.state().bodies.iter().map(|b| (*solidcraft_doc::naming::face_names(b)).clone()).collect()
+}
+
+/// #38275: a design saved and opened again keeps what was made after a Combine in every copy of a
+/// pattern, under the face names it was saved with. A 40 x 40 x 5 plate has a radius 5 peg cut
+/// out of it (8000 - 125 pi), then a radius 2 through hole (20 pi), or a 6 x 6 boss standing 1
+/// above it (36), and three copies 100 apart. At height 4 the plate with the hole is
+/// 6400 - 116 pi. At spacing 90 the steps before the pattern are not built again.
+#[test]
+fn pattern_of_a_combine_keeps_the_later_features_after_reopening() {
+    let hole = json!({"radius": 2, "height": 20, "base": [6, 30, -5], "operation": "cut", "targets": ["Plate"], "name": "Later"});
+    let boss = json!({"corner": [3, 27, 0], "length": 6, "width": 6, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Later"});
+    let low = json!({"feature": "PlateBox", "set": {"height": "4"}});
+    let closer = json!({"feature": "Row", "set": {"pattern.spacing1": "90"}});
+    let cases = [
+        ("hole, height", "solid.cylinder", &hole, &low, 6400.0 - 116.0 * PI),
+        ("hole, spacing", "solid.cylinder", &hole, &closer, 8000.0 - 145.0 * PI),
+        ("boss, spacing", "solid.box", &boss, &closer, 8036.0 - 125.0 * PI),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("row.sc");
+    for (what, command, later, edit, want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [25, 25, -5], "operation": "new_body", "body_name": "Peg"}));
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "name": "C1"}));
+        run(&mut s, command, later.clone());
+        let row = json!({"features": ["PlateBox", "C1", "Later"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false, "name": "Row"});
+        run(&mut s, "solid.pattern.rectangular", row);
+        let saved = body_face_names(&s);
+        run(&mut s, "file.save", json!({"path": path.to_str().unwrap()}));
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap()}));
+        run(&mut opened, "timeline.edit", edit.clone());
+        let m = run(&mut opened, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 3, "{what}: {m}");
+        for body in m["bodies"].as_array().unwrap() {
+            let volume = body["volume_mm3"].as_f64().unwrap();
+            assert!(rel(volume, want) < 1e-6, "{what}: {volume} vs {want} in {body}");
+        }
+        assert_eq!(body_face_names(&opened), saved, "{what}");
+    }
+}
+
+/// #38275: a round on an edge of a copy's pocket finds its edge again when the design is edited
+/// after it was saved and opened. A 40 x 40 plate of height h has a 10 x 10 pocket cut through it
+/// by a Combine, then a radius 2 hole: h (1600 - 100 - 4 pi). Of three copies 100 apart, the second
+/// has a radius 2 round in the pocket's corner at (20, 20), which adds h (4 - pi). With a plane made
+/// between the peg and the Combine, the step before the Combine did not make its tool: the copies
+/// (no round here) keep the hole all the same.
+#[test]
+fn a_round_on_a_copys_combine_pocket_finds_its_edge_after_reopening() {
+    let low = json!({"feature": "PlateBox", "set": {"height": "4"}});
+    let closer = json!({"feature": "Row", "set": {"pattern.spacing1": "90"}});
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("rounded.sc");
+    for (what, edit, h, plane_between) in
+        [("spacing", &closer, 5.0, false), ("height", &low, 4.0, false), ("spacing, plane between", &closer, 5.0, true)]
+    {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "body_name": "Plate", "name": "PlateBox"}));
+        run(&mut s, "solid.box", json!({"corner": [20, 20, -5], "length": 10, "width": 10, "height": 20, "body_name": "Peg"}));
+        if plane_between {
+            run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 30, "name": "Between"}));
+        }
+        run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "name": "C1"}));
+        let hole = json!({"radius": 2, "height": 20, "base": [6, 30, -5], "operation": "cut", "targets": ["Plate"], "name": "Later"});
+        run(&mut s, "solid.cylinder", hole);
+        let row = json!({"features": ["PlateBox", "C1", "Later"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 100, "join": false, "name": "Row"});
+        run(&mut s, "solid.pattern.rectangular", row);
+        if !plane_between {
+            run(&mut s, "solid.fillet", json!({"edges": [[120, 20, 2.5]], "radius": 2, "name": "Round"}));
+        }
+        let saved = body_face_names(&s);
+        run(&mut s, "file.save", json!({"path": path.to_str().unwrap()}));
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_str().unwrap()}));
+        run(&mut opened, "timeline.edit", edit.clone());
+        let m = run(&mut opened, "inspect.measure", json!({}));
+        let mut volumes: Vec<f64> = m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        volumes.sort_by(f64::total_cmp);
+        let plain = h * (1500.0 - 4.0 * PI);
+        let round = if plane_between { 0.0 } else { h * (4.0 - PI) };
+        let want = [plain, plain, plain + round];
+        assert!(volumes.len() == 3 && volumes.iter().zip(want).all(|(v, w)| rel(*v, w) < 1e-6), "{what}: {volumes:?} vs {want:?}");
+        if !plane_between {
+            assert_eq!(body_face_names(&opened), saved, "{what}");
+        }
+    }
+}
+
 /// A circular pattern of a Combine cuts a groove for each copy of its tool round the axis: a
 /// stringer slot repeated round a fuselage. A 4 x 7 x 60 bar at |y| <= 2, z = 18..25, x = 20..80
 /// cuts a slot into a cylinder of radius 20 along X and stays (Keep tools). The slot's section is

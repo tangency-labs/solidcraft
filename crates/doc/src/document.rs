@@ -5859,12 +5859,15 @@ impl PhysicalOverride {
     pub const MAX_MASS: f64 = 1e9;
 
     /// Whether these are numbers a command accepts, unlike what a hand-edited file could hold.
+    /// Every number is at most [`crate::format::MAX_REAL`] either way: a design file refuses
+    /// a larger one, so it would save but not open again.
     pub fn is_sane(&self) -> bool {
+        let held = |x: &f64| x.is_finite() && x.abs() <= crate::format::MAX_REAL;
         self.mass.is_finite()
             && self.mass > 0.0
             && self.mass <= Self::MAX_MASS
-            && self.com.is_none_or(|c| c.iter().all(|x| x.is_finite()))
-            && self.inertia.is_none_or(|i| i.iter().all(|x| x.is_finite()) && i[..3].iter().all(|x| *x > 0.0))
+            && self.com.is_none_or(|c| c.iter().all(held))
+            && self.inertia.is_none_or(|i| i.iter().all(held) && i[..3].iter().all(|x| *x > 0.0))
     }
 }
 
@@ -8618,6 +8621,9 @@ pub struct Visibility {
     /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Saved cable routes by id: their centrelines are not drawn (their Cable bodies still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -8695,6 +8701,7 @@ impl Visibility {
             && self.hidden_joints.is_empty()
             && self.hidden_weld_symbols.is_empty()
             && self.hidden_joint_origins.is_empty()
+            && self.hidden_routes.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()
