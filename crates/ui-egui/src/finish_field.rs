@@ -35,7 +35,7 @@ pub fn common_values() -> Vec<String> {
 }
 
 /// [`common_values`] in `locale`. Read through `Locale::reading`, not the catalog's JSON, which a
-/// release build leaves out for every language but English and the right-to-left ones.
+/// release build leaves out for every language but English.
 fn common_values_in(locale: solidcraft_ui_text::Locale) -> Vec<String> {
     let english = solidcraft_ui_text::Locale::for_language("en");
     COMMON.iter().map(|id| locale.reading(id).or_else(|| english.reading(id)).unwrap_or(id).to_string()).collect()
