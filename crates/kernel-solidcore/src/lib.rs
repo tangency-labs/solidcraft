@@ -61,6 +61,7 @@ pub use offset_backend::transform_face;
 /// solidcore's boolean, made by solidcore: the router's (`crates/kernel`) asks a registered kernel
 /// first.
 pub use ops::boolean;
+pub use ops::cut_in_turn;
 pub use point_path::sweep_point_path_with;
 pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;

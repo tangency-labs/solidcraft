@@ -7633,6 +7633,143 @@ fn open_arc_and_circle_extrude_walls_follow_tangent_cross_sweep_direction() {
     }
 }
 
+#[test]
+fn issue_36175_curve_sweep_along_offset_corner_and_gently_curved_rounded_rect() {
+    solidcore_ops::session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let r = 3.8_f64;
+    let k = r * 4.0 * (2.0_f64.sqrt() - 1.0) / 3.0;
+    let bez = |p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2]| Curve::Nurbs {
+        degree: 3,
+        points: vec![
+            [p0[0], p0[1], 29.0, 1.0],
+            [p1[0], p1[1], 29.0, 1.0],
+            [p2[0], p2[1], 29.0, 1.0],
+            [p3[0], p3[1], 29.0, 1.0],
+        ],
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+    };
+    let profile = polygon(&[
+        [0.0, -20.0, 29.0],
+        [0.0, -18.8, 29.0],
+        [0.0, -18.8, 33.0],
+        [0.0, -20.0, 33.0],
+    ]);
+    // Exact ring volume for 52x40 outer (r=5) minus 49.6x37.6 inner (r=3.8), height 4:
+    // 823.90 mm³ (cubic Bezier quarter-circle approximation adds +0.016 mm³).
+    let expected = 823.9168_f64;
+
+    // 1. Sub-micron endpoint offsets on 3 corners (as produced by shelling a two-step block).
+    let eps0 = 3.0e-7_f64;
+    let eps1 = 1.6e-7_f64;
+    let path_offset = vec![
+        line([0.0, -18.8, 29.0], [21.0, -18.8, 29.0]),
+        bez(
+            [21.0, -18.8 + eps0],
+            [21.0 + k, -18.8],
+            [24.8, -15.0 - k],
+            [24.8 - eps1, -15.0],
+        ),
+        line([24.8, -15.0, 29.0], [24.8, 15.0, 29.0]),
+        bez(
+            [24.8 - eps0, 15.0],
+            [24.8, 15.0 + k],
+            [21.0 + k, 18.8],
+            [21.0, 18.8 - eps1],
+        ),
+        line([21.0, 18.8, 29.0], [-21.0, 18.8, 29.0]),
+        bez(
+            [-21.0, 18.8],
+            [-21.0 - k, 18.8],
+            [-24.8, 15.0 + k],
+            [-24.8, 15.0],
+        ),
+        line([-24.8, 15.0, 29.0], [-24.8, -15.0, 29.0]),
+        bez(
+            [-24.8 + eps0, -15.0],
+            [-24.8, -15.0 - k],
+            [-21.0 - k, -18.8],
+            [-21.0, -18.8 + eps1],
+        ),
+        line([-21.0, -18.8, 29.0], [0.0, -18.8, 29.0]),
+    ];
+    let (body, _) = curve_sweep(
+        &profile,
+        &path_offset,
+        SweepFrame::Follow,
+        true,
+        Contract::Proved,
+    )
+    .unwrap();
+    let vol = body.volume(1e-6).unwrap();
+    let (rec, _) = body.to_record().unwrap();
+    assert!(
+        (vol - expected).abs() < 0.05,
+        "offset-corner sweep volume {vol} vs expected {expected}"
+    );
+    assert_eq!(rec.faces.len(), 36);
+
+    // 2. Gently curved (2e-6 mm sagitta) straight sides kept inside a single curved piece.
+    let path_gently_curved = vec![
+        line([0.0, -18.8, 29.0], [21.0, -18.8, 29.0]),
+        bez(
+            [21.0, -18.8],
+            [21.0 + k, -18.8],
+            [24.8, -15.0 - k],
+            [24.8, -15.0],
+        ),
+        bez(
+            [24.8, -15.0],
+            [24.8 - 2e-6, -5.0],
+            [24.8 - 2e-6, 5.0],
+            [24.8, 15.0],
+        ),
+        bez(
+            [24.8, 15.0],
+            [24.8, 15.0 + k],
+            [21.0 + k, 18.8],
+            [21.0, 18.8],
+        ),
+        bez(
+            [21.0, 18.8],
+            [7.0, 18.8 - 2e-6],
+            [-7.0, 18.8 - 2e-6],
+            [-21.0, 18.8],
+        ),
+        bez(
+            [-21.0, 18.8],
+            [-21.0 - k, 18.8],
+            [-24.8, 15.0 + k],
+            [-24.8, 15.0],
+        ),
+        line([-24.8, 15.0, 29.0], [-24.8, -15.0, 29.0]),
+        bez(
+            [-24.8, -15.0],
+            [-24.8, -15.0 - k],
+            [-21.0 - k, -18.8],
+            [-21.0, -18.8],
+        ),
+        bez(
+            [-21.0, -18.8],
+            [-14.0, -18.8 + 2e-6],
+            [-7.0, -18.8 + 2e-6],
+            [0.0, -18.8],
+        ),
+    ];
+    let (body2, _) = curve_sweep(
+        &profile,
+        &path_gently_curved,
+        SweepFrame::Follow,
+        true,
+        Contract::Proved,
+    )
+    .unwrap();
+    let vol2 = body2.volume(1e-6).unwrap();
+    assert!(
+        (vol2 - expected).abs() < 0.05,
+        "gently-curved-side sweep volume {vol2} vs expected {expected}"
+    );
+}
+
 /// #31048. The tangents at the join point in different directions for both a right
 /// angle and a turn of atan(1/10). The same corner can be inside one degree-one spline.
 #[test]
