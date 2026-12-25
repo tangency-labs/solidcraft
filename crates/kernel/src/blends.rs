@@ -225,6 +225,36 @@ pub fn fillet_radii(body: &Body, edges: &[(Vec3, f64)]) -> Result<Body> {
     }
 }
 
+pub use solidcraft_kernel_solidcore::VariableChamferOptions;
+
+/// Chamfer one edge with the same setback on both faces at every profile station.
+///
+/// # Errors
+/// The kernel's refusal (an invalid profile or a cut outside the supported extent).
+pub fn chamfer_variable_points(body: &Body, edge_at: Vec3, start: Vec3, points: &[(f64, f64)], smooth: bool) -> Result<Body> {
+    let op = OpKind::Chamfer;
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::chamfer_variable_points(body, edge_at, start, points, smooth)),
+    }
+}
+
+/// Chamfer one edge with independent setbacks on its two faces at every profile station.
+///
+/// # Errors
+/// The kernel's refusal (an invalid profile or a cut outside the supported extent).
+pub fn chamfer_variable_two_distances(
+    body: &Body,
+    edge: Vec3,
+    start: Vec3,
+    points: &[(f64, f64, f64)],
+    options: &VariableChamferOptions,
+) -> Result<Body> {
+    let op = OpKind::Chamfer;
+    match which(op) {
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || adapter::chamfer_variable_two_distances(body, edge, start, points, options)),
+    }
+}
+
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges ([`adapter::chamfer_vertices`]).
 ///
@@ -245,6 +275,14 @@ pub fn chamfer_vertices(body: &Body, vertices: &[Vec3], distances: [f64; 3]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn variable_chamfer_marks_the_blend_family() {
+        let body = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+        let _ = crate::result_versions::take_used();
+        chamfer_variable_points(&body, Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0), &[(0.0, 1.0), (1.0, 1.0)], false).unwrap();
+        assert!(crate::result_versions::take_used().has(crate::result_versions::Family::Blend));
+    }
 
     /// An operation routed to a kernel on a body that kernel does not hold (solidcore made it)
     /// runs on solidcore counted, never silently; a run that takes no fallback refuses it, and

@@ -540,6 +540,22 @@ mod tests {
     }
 
     #[test]
+    fn variable_chamfer_refuses_a_curved_face_crossed_by_the_extended_plane() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 30.0)).unwrap();
+        let dome = crate::sphere(Vec3::new(12.0, 10.0, 30.0), 5.0).unwrap();
+        let body = crate::boolean(&block, &dome, crate::BoolOp::Union).unwrap().unwrap();
+        let error = chamfer_variable_two_distances(
+            &body,
+            Vec3::new(20.0, 10.0, 30.0),
+            Vec3::new(20.0, 0.0, 30.0),
+            &[(0.0, 2.0, 2.0), (1.0, 2.0, 2.0)],
+            &VariableChamferOptions::default(),
+        )
+        .unwrap_err();
+        assert!(matches!(error, KernelError::Invalid(ref reason) if reason.contains("curved face intersects the extended chamfer cut")), "{error}");
+    }
+
+    #[test]
     fn variable_chamfer_keeps_peak_and_valley_stations() {
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let at = Vec3::new(10.0, 10.0, 30.0);

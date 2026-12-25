@@ -689,6 +689,45 @@ fn chamfer_plane_bounds(
     }
     let controls = [Vec3::new(0.0, a, b0), Vec3::new(1.0, c, d)];
     let bbox = chamfer_polyhedral_bounds(k, b, p, q, t, u, &controls, false)?;
+    for &f in b.face_list() {
+        if matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            continue;
+        }
+        let (loose, tight) = chamfer_curved_face_bounds(k, b, f)?;
+        let crosses = |bounds: &Extent3d| {
+            extent_corners(bounds)
+                .iter()
+                .any(|point| signed(*point).hi() >= -tol)
+        };
+        if crosses(&loose) && crosses(&tight) {
+            return Err(unsupported(
+                "curved face intersects the extended chamfer cut",
+            ));
+        }
+    }
+    for &e in b.edge_list() {
+        if matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            continue;
+        }
+        let loose = edge_bounding_box(k, b, e, false)?;
+        let tight = edge_bounding_box(k, b, e, true)?;
+        let crosses = |bounds: &Extent3d| {
+            extent_corners(bounds)
+                .iter()
+                .any(|point| signed(*point).hi() >= -tol)
+        };
+        if crosses(&loose) && crosses(&tight) {
+            return Err(unsupported(
+                "curved edge intersects the extended chamfer cut",
+            ));
+        }
+    }
     let run = q - p;
     let mut limit = 1.0;
     let mut limiting = None;
@@ -739,6 +778,27 @@ fn chamfer_cut_bounds(p: Point3, q: Point3, t: Vec3, u: Vec3, controls: &[Vec3])
         bounds.add_point(edge + control.z * u);
     }
     bounds
+}
+
+fn extent_corners(bounds: &Extent3d) -> [Point3; 8] {
+    [
+        Vec3::new(bounds.min.x, bounds.min.y, bounds.min.z),
+        Vec3::new(bounds.min.x, bounds.min.y, bounds.max.z),
+        Vec3::new(bounds.min.x, bounds.max.y, bounds.min.z),
+        Vec3::new(bounds.min.x, bounds.max.y, bounds.max.z),
+        Vec3::new(bounds.max.x, bounds.min.y, bounds.min.z),
+        Vec3::new(bounds.max.x, bounds.min.y, bounds.max.z),
+        Vec3::new(bounds.max.x, bounds.max.y, bounds.min.z),
+        Vec3::new(bounds.max.x, bounds.max.y, bounds.max.z),
+    ]
+}
+
+fn chamfer_curved_face_bounds(k: &Kernel, b: &Brep, f: FaceId) -> Result<(Extent3d, Extent3d)> {
+    let mut loose = face_bounding_box(k, b, f, false)?;
+    if let Some(surface_bounds) = crate::query::face::p1::linear_face_surface_box(k, b, f)? {
+        loose = loose.union(&surface_bounds);
+    }
+    Ok((loose, face_bounding_box(k, b, f, true)?))
 }
 
 fn chamfer_span_overlaps_box(
@@ -831,13 +891,8 @@ fn chamfer_polyhedral_bounds(
             b.face(f)?.surface.as_ref().map(Surface::kind),
             Some(SurfaceKind::Plane(_))
         ) {
-            let mut bounds = face_bounding_box(k, b, f, false)?;
-            if let Some(surface_bounds) = crate::query::face::p1::linear_face_surface_box(k, b, f)?
-            {
-                bounds = bounds.union(&surface_bounds);
-            }
+            let (bounds, tight_bounds) = chamfer_curved_face_bounds(k, b, f)?;
             if chamfer_region_overlaps_box(p, q, t, u, controls, cubic, &bounds, tolerance, 8) {
-                let tight_bounds = face_bounding_box(k, b, f, true)?;
                 if chamfer_region_overlaps_box(
                     p,
                     q,
@@ -942,6 +997,40 @@ fn chamfer_sheet_bounds(
     } else {
         controls.windows(2).step_by(1)
     };
+    let spans: Vec<_> = spans.collect();
+    for &f in b.face_list() {
+        if matches!(
+            b.face(f)?.surface.as_ref().map(Surface::kind),
+            Some(SurfaceKind::Plane(_))
+        ) {
+            continue;
+        }
+        let (loose, tight) = chamfer_curved_face_bounds(k, b, f)?;
+        if !chamfer_box_clear(p, q, t, u, &spans, &loose, b.tolerance())
+            && !chamfer_box_clear(p, q, t, u, &spans, &tight, b.tolerance())
+        {
+            return Err(unsupported(
+                "curved face intersects the extended chamfer cut",
+            ));
+        }
+    }
+    for &e in b.edge_list() {
+        if matches!(
+            b.edge(e)?.curve.as_ref().map(Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            continue;
+        }
+        let loose = edge_bounding_box(k, b, e, false)?;
+        let tight = edge_bounding_box(k, b, e, true)?;
+        if !chamfer_box_clear(p, q, t, u, &spans, &loose, b.tolerance())
+            && !chamfer_box_clear(p, q, t, u, &spans, &tight, b.tolerance())
+        {
+            return Err(unsupported(
+                "curved edge intersects the extended chamfer cut",
+            ));
+        }
+    }
     for &e in b.edge_list() {
         if !matches!(
             b.edge(e)?.curve.as_ref().map(Curve::kind),
@@ -968,13 +1057,64 @@ fn chamfer_sheet_bounds(
             + gamma(24) * (max_abs(p) + max_abs(va.point) + max_abs(vz.point)))
             / gram;
         if spans
-            .clone()
+            .iter()
             .any(|span| !chamfer_span_clear(span, from, to, tol, 8))
         {
             return Err(chamfer_clearance(band, crate::EntityRef::Edge(e), 0.0));
         }
     }
     Ok(bounds)
+}
+
+fn chamfer_box_clear(
+    p: Point3,
+    q: Point3,
+    t: Vec3,
+    u: Vec3,
+    spans: &[&[Vec3]],
+    bounds: &Extent3d,
+    tolerance: f64,
+) -> bool {
+    let run = q - p;
+    let angle = t.dot(u);
+    let gram = 1.0 - angle * angle;
+    if gram <= 1e-12 {
+        return false;
+    }
+    let coords = |point: Point3| {
+        let d = point - p;
+        let (x, y) = (d.dot(t), d.dot(u));
+        Vec3::new(
+            d.dot(run) / run.dot(run),
+            (x - angle * y) / gram,
+            (y - angle * x) / gram,
+        )
+    };
+    let corners = extent_corners(bounds);
+    let tolerance = tolerance / gram;
+    const EDGES: &[[usize; 2]; 12] = &[
+        [0, 1],
+        [0, 2],
+        [0, 4],
+        [1, 3],
+        [1, 5],
+        [2, 3],
+        [2, 6],
+        [3, 7],
+        [4, 5],
+        [4, 6],
+        [5, 7],
+        [6, 7],
+    ];
+    EDGES.iter().all(|[a, b]| {
+        let (mut from, mut to) = (coords(corners[*a]), coords(corners[*b]));
+        if from.x > to.x {
+            std::mem::swap(&mut from, &mut to);
+        }
+        spans
+            .iter()
+            .all(|span| chamfer_span_clear(span, from, to, tolerance, 8))
+    })
 }
 
 fn chamfer_span_clear(span: &[Vec3], from: Vec3, to: Vec3, tol: f64, depth: u8) -> bool {
