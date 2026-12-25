@@ -332,7 +332,7 @@ fn a_tolerance_with_a_condition_solidcraft_cannot_keep_is_listed_and_not_read_wi
     let with = |records: &str| format!("#225=(FLATNESS_TOLERANCE()GEOMETRIC_TOLERANCE('F1','',#224,#222){records});");
     let after = |records: &str| format!("{records}\n{END}");
     let (one, two) = ("SolidCraft can't keep this condition yet: ", "SolidCraft can't keep these conditions yet: ");
-    let cases: [(&str, String, &str, &str); 20] = [
+    let cases: [(&str, String, &str, &str); 21] = [
         (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS((.FREE_STATE.))"), "F1", &format!("{one}free state")),
         (FLATNESS, with("GEOMETRIC_TOLERANCE_WITH_MODIFIERS(.TANGENT_PLANE.)"), "F1", &format!("{one}tangent plane")),
         (
@@ -506,6 +506,7 @@ fn what_the_reader_has_no_kind_for_is_listed() {
         "#306=(DIMENSIONAL_LOCATION()DIMENSIONAL_LOCATION_WITH_PATH(#222)SHAPE_ASPECT_RELATIONSHIP('','',#222,#226));",
         "#307=DIMENSIONAL_SIZE_WITH_DATUM_FEATURE('','',#17,.T.,#307,'thickness');",
         "#308=SHAPE_ASPECT_RELATIONSHIP('','',#307,#220);",
+        "#309=DIMENSIONAL_LOCATION_WITH_NORMAL_CONSTRAINT('linear distance','',#222,#226,#17);",
         // A note in a callout, one with no callout, and the frame of F1 with its own callout.
         "#310=PROPERTY_DEFINITION('semantic text','',#222);",
         "#311=PROPERTY_DEFINITION('','',#226);",
@@ -558,6 +559,7 @@ fn what_the_reader_has_no_kind_for_is_listed() {
             "dimension #305: a dimension along a path is not read yet",
             "dimension #306: a dimension of this kind is not read yet",
             "dimension #307 (datum B): a size named `thickness` (diameter and radius are read)",
+            "dimension #309: a dimension of this kind is not read yet",
             "2 text notes: notes are not brought in from STEP yet",
             "1 callout: only drawn, with no datum, tolerance or dimension to read",
         ]
@@ -645,7 +647,8 @@ fn a_file_with_only_drawn_callouts_gives_one_line_with_their_number() {
     );
     let alone =
         read("#90001=ANNOTATION_OCCURRENCE('Flatness.1',(),$);\n#90002=(ANNOTATION_CURVE_OCCURRENCE()ANNOTATION_OCCURRENCE()STYLED_ITEM('',(),$));");
-    for drawn in [callouts, alone] {
+    let draughting = read("#90001=DRAUGHTING_ANNOTATION_OCCURRENCE('Flatness.1',(),$);\n#90002=ANNOTATION_SUBFIGURE_OCCURRENCE('Note.1',(),$);");
+    for drawn in [callouts, alone, draughting] {
         assert_eq!(drawn.pmi, StepPmi::default());
         assert_eq!(drawn.not_read, ["2 callouts: only drawn, with no datum, tolerance or dimension to read"]);
     }

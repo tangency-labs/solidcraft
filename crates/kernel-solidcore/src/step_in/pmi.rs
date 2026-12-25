@@ -393,21 +393,13 @@ fn is_datum_target(e: &Entity) -> bool {
     e.has("DATUM_TARGET") || e.has("PLACED_DATUM_TARGET_FEATURE")
 }
 
-/// Whether `e` is a dimension of any kind, read or not.
+/// Whether `e` is a dimension of any kind, read or not. The kinds of a size and of a location are
+/// named after them (`DIMENSIONAL_LOCATION_WITH_PATH`).
 fn is_dimension(e: &Entity) -> bool {
     e.records.iter().any(|r| {
-        matches!(
-            r.name.as_str(),
-            "DIMENSIONAL_SIZE"
-                | "DIMENSIONAL_SIZE_WITH_DATUM_FEATURE"
-                | "DIMENSIONAL_SIZE_WITH_PATH"
-                | "ANGULAR_SIZE"
-                | "DIMENSIONAL_LOCATION"
-                | "DIMENSIONAL_LOCATION_WITH_DATUM_FEATURE"
-                | "DIMENSIONAL_LOCATION_WITH_PATH"
-                | "DIRECTED_DIMENSIONAL_LOCATION"
-                | "ANGULAR_LOCATION"
-        )
+        r.name.starts_with("DIMENSIONAL_SIZE")
+            || r.name.starts_with("DIMENSIONAL_LOCATION")
+            || matches!(r.name.as_str(), "ANGULAR_SIZE" | "ANGULAR_LOCATION" | "DIRECTED_DIMENSIONAL_LOCATION")
     })
 }
 
@@ -460,10 +452,13 @@ fn notes_and_drawings(ex: &Exchange) -> Vec<String> {
                 "ANNOTATION_OCCURRENCE"
                 | "ANNOTATION_CURVE_OCCURRENCE"
                 | "ANNOTATION_FILL_AREA_OCCURRENCE"
+                | "ANNOTATION_POINT_OCCURRENCE"
+                | "ANNOTATION_SUBFIGURE_OCCURRENCE"
                 | "ANNOTATION_SYMBOL_OCCURRENCE"
                 | "ANNOTATION_TEXT_OCCURRENCE"
                 | "ANNOTATION_PLACEHOLDER_OCCURRENCE"
                 | "ANNOTATION_PLACEHOLDER_OCCURRENCE_WITH_LEADER_LINE"
+                | "DRAUGHTING_ANNOTATION_OCCURRENCE"
                 | "TESSELLATED_ANNOTATION_OCCURRENCE" => drawings.push(*id),
                 _ => {}
             }
