@@ -75,17 +75,22 @@ pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec
     crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
 }
 
-/// A profile swept along a helix that a path traces: about `axis` through `axis_origin`, rising
-/// `pitch` per turn, over `turns` read back from the path's own points. [`sweep_helix`] once the
-/// profile is known not to sweep over itself ([`require_unfolded_screw_section`], which the
-/// kernel's check finds only later), its turns a whole number where they are one but for the
-/// reading ([`whole_turns`]).
+/// The turns to sweep a profile over ([`sweep_helix`]) along a helix that a path traces: about
+/// `axis` through `axis_origin`, rising `pitch` per turn, over `turns` read back from the path's
+/// own points. A whole number where they are one but for the reading ([`whole_turns`]).
 ///
 /// # Errors
-/// Those of the two.
-pub fn sweep_along_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+/// A profile that would sweep over itself ([`require_unfolded_screw_section`]): the kernel's check
+/// refuses its body only later.
+pub fn path_helix_turns(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<f64> {
     require_unfolded_screw_section(plane, region, axis_origin, axis, pitch)?;
-    sweep_helix(plane, region, axis_origin, axis, pitch, whole_turns(plane, region, axis_origin, axis, pitch, turns)?)
+    whole_turns(plane, region, axis_origin, axis, pitch, turns)
+}
+
+/// [`sweep_helix`] along a helix that a path traces, over its [`path_helix_turns`].
+fn sweep_along_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64) -> Result<Body> {
+    let turns = path_helix_turns(plane, region, axis_origin, axis, pitch, turns)?;
+    sweep_helix(plane, region, axis_origin, axis, pitch, turns)
 }
 
 /// How far from a whole turn's end a sweep's last section still counts as there, in the model's

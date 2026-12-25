@@ -898,6 +898,16 @@ pub fn require_unfolded_screw_section(_plane: &Plane, _region: &Region2, _axis_o
     refused("require unfolded screw section")
 }
 
+/// The turns to sweep a profile over ([`sweep_helix`]) along a helix that a path traces: about
+/// `axis` through `axis_origin`, rising `pitch` per turn, over `turns` read back from the path's
+/// own points. A whole number where they are one but for the reading.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_helix_turns(_plane: &Plane, _region: &Region2, _axis_origin: Vec3, _axis: Vec3, _pitch: f64, _turns: f64) -> Result<f64> {
+    refused("path helix turns")
+}
+
 /// The isoparametric curve of face `face` of `body` through the point `at` on it, the pieces of
 /// it inside the face, each as its exact record curve on its interval: along the surface's first
 /// parameter (`along_u`; around a cylinder, cone, sphere or torus) or its second (along them).
