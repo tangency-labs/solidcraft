@@ -9941,6 +9941,11 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Boundary { curves: fresh, .. }),
         ) => curves.clone_from(fresh),
+        // The Distance comes back; the distances of single edges were kept on that dialog's picks.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extend { own, saved, .. }), _) => {
+            own.clear();
+            *saved = None;
+        }
         (
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction, face_normal, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Trim { direction: fresh, face_normal: fresh_normal, .. }),

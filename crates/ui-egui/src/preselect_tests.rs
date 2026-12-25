@@ -5616,6 +5616,246 @@ fn extend_dialog_keeps_neighbours_turned_off_by_a_script() {
     assert_eq!(extend_sent(&h)["neighbours"], false);
 }
 
+/// The Extend window opened on the edges of `Sheet` through `edges`, at `distance`.
+fn open_extend_at(h: &mut crate::scenario::Harness, edges: &[[f64; 3]], distance: &str) {
+    h.app.session.selection = edges.iter().map(|&[x, y, z]| crate::dialogs::edge_sel(&h.app.session, Vec3::new(x, y, z)).expect("an edge")).collect();
+    h.app.start("surface.extend");
+    h.frames(2);
+    type_extend(h, distance, "0 deg");
+}
+
+/// What Distance per Edge holds in the open Extend window: a card for each edge that doesn't
+/// follow the Distance.
+fn extend_cards(h: &mut crate::scenario::Harness) -> &mut Vec<crate::pick_values::PickValue> {
+    match &mut h.app.dialog {
+        Some(Dialog { kind: Kind::Surface(crate::dialogs_surface::Surf::Extend { own, .. }), .. }) => own,
+        _ => panic!("the Extend window is open"),
+    }
+}
+
+/// Types `value` in the card of the picked edge `n` (from 0), as its box does; "" empties it.
+fn type_card(h: &mut crate::scenario::Harness, n: usize, value: &str) {
+    let Some(Sel::Edge { body, point, .. }) = h.app.dialog.as_ref().unwrap().inputs[0].items.get(n).cloned() else { panic!("edge {n}") };
+    let own = extend_cards(h);
+    own.retain(|card| card.point != point);
+    own.push(crate::pick_values::PickValue { body, point, value: value.into(), ends: None, end: String::new() });
+    h.frames(2);
+}
+
+fn section_shown() -> bool {
+    crate::scenario::rect_of("dialog:section:ui.distance_per_edge").is_some()
+}
+
+/// OK on an extension opened for editing and left alone keeps it exactly as it was saved.
+fn ok_changes_nothing(h: &mut crate::scenario::Harness) {
+    let saved = last_extend(h);
+    edit_last(h);
+    press_ok(h);
+    assert_eq!(last_extend(h), saved, "OK without a change keeps the feature");
+}
+
+const X20: [f64; 3] = [20.0, 10.0, 0.0];
+const Y20: [f64; 3] = [10.0, 20.0, 0.0];
+const X0: [f64; 3] = [0.0, 10.0, 0.0];
+
+/// An edge follows the Distance until its card has a distance of its own. The 20 × 20 sheet, its
+/// edges x = 20 and y = 20 picked: at 5 both, 25 × 25; with 10 typed for y = 20, 25 × 30 = 750 mm².
+/// Edited, the Distance made 7 moves the first edge alone (27 × 30 = 810); the card emptied, both
+/// follow it (27 × 27 = 729) and the feature has one distance again, also when it is opened anew.
+#[test]
+fn extend_dialog_gives_an_edge_a_distance_of_its_own() {
+    let mut h = sheet_and_wall();
+    open_extend_at(&mut h, &[X20, Y20], "5 mm");
+    assert!(section_shown());
+    assert_picks_placed();
+    assert_eq!(extend_sent(&h)["distance"], "5 mm", "one distance while both follow it");
+    type_card(&mut h, 1, "10 mm");
+    assert_eq!(extend_sent(&h)["distance"], json!(["5 mm", "10 mm"]));
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 750.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+    assert!((area_of(&h, "Sheet") - 750.0).abs() < 1e-6);
+
+    edit_last(&mut h);
+    assert_eq!(extend_values(&h).0, "5 mm");
+    assert_eq!(extend_cards(&mut h).iter().map(|c| c.value.clone()).collect::<Vec<_>>(), ["10 mm"]);
+    type_extend(&mut h, "7 mm", "0 deg");
+    assert_eq!(extend_sent(&h)["distance"], json!(["7 mm", "10 mm"]), "only the edge that follows moves");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 810.0).abs() < 1e-6);
+
+    edit_last(&mut h);
+    type_card(&mut h, 1, "");
+    assert_eq!(extend_sent(&h)["distance"], json!(["7 mm", "7 mm"]), "said for each, or the saved 10 would come back");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 729.0).abs() < 1e-6);
+    assert!(last_extend(&h).get("edge_distances").is_none());
+    edit_last(&mut h);
+    assert!(extend_cards(&mut h).is_empty(), "turned off, it stays off");
+    assert_eq!(extend_sent(&h)["distance"], "7 mm");
+}
+
+/// The Distance shows what most edges have, so the first edge's card is still its own when the
+/// feature is opened: x = 20 by 10, y = 20 and x = 0 by 5, 35 × 25 = 875 mm². The distances stay
+/// with their edges whichever pick is taken away or added, in any order.
+#[test]
+fn extend_dialog_keeps_each_distance_on_its_edge() {
+    let mut h = sheet_and_wall();
+    open_extend_at(&mut h, &[X20, Y20, X0], "5 mm");
+    type_card(&mut h, 0, "10 mm");
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 875.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+
+    edit_last(&mut h);
+    assert_eq!(extend_values(&h).0, "5 mm", "the distance two of the three have");
+    assert_eq!(extend_cards(&mut h).len(), 1);
+    let picks = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+    let mut pick = |order: &[usize], sent: serde_json::Value| {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = order.iter().map(|&i| picks[i].clone()).collect();
+        h.frames(2);
+        assert_eq!(extend_sent(&h)["distance"], sent, "{order:?}");
+    };
+    pick(&[2, 1, 0], json!(["5 mm", "5 mm", "10 mm"]));
+    pick(&[0, 2], json!(["10 mm", "5 mm"]));
+    pick(&[0, 2, 1], json!(["10 mm", "5 mm", "5 mm"]));
+    // The edge taken away takes its card with it: picked again, it follows the Distance.
+    pick(&[1, 2], json!(["5 mm", "5 mm"]));
+    pick(&[0, 1, 2], json!(["5 mm", "5 mm", "5 mm"]));
+}
+
+/// Distance per Edge shows with a Distance and two edges, or one whose distance can vary along it:
+/// a flat sheet's, extended as it is. Not one edge of a curved sheet, nor with another extent.
+#[test]
+fn extend_dialog_shows_distance_per_edge_where_it_applies() {
+    let mut h = sheet_and_wall();
+    open_extend_at(&mut h, &[X20], "5 mm");
+    assert!(section_shown(), "a flat sheet's edge can vary");
+    choose_in(&mut h, "Continuity", "Tangent (G1)");
+    assert!(!section_shown(), "a tangent extension takes no varying distance");
+    h.app.dialog = None;
+
+    open_extend_at(&mut h, &[X20, Y20], "5 mm");
+    choose_in(&mut h, "Continuity", "Tangent (G1)");
+    assert!(section_shown(), "two edges can each have one");
+    for extent in ["ui.to_object", "ui.extend_each_other", "ui.extend_bounds"] {
+        choose_in(&mut h, "Extent Type", extent);
+        assert!(!section_shown(), "{extent}");
+        assert_picks_placed();
+    }
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    assert!(section_shown());
+
+    let mut curved = half_cylinder_cut();
+    open_extend_on(&mut curved, Vec3::new(0.0, 10.0, 10.0));
+    assert!(!section_shown(), "one edge of a curved sheet");
+}
+
+/// The switch in an edge's card: from 0 at one end of x = 20 to 10 at the other, the 20 × 20 sheet
+/// gains half of 20 × 10: 500 mm². OK keeps it as saved. Turned off, the edge goes by the Distance
+/// (6: 20 × 26 = 520) and opens so again.
+#[test]
+fn extend_dialog_varies_a_distance_along_an_edge() {
+    let mut h = sheet_and_wall();
+    open_extend_at(&mut h, &[X20], "6 mm");
+    h.step(&json!({"click": {"handle": "dialog:section:ui.distance_per_edge"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Edge 1 size").is_some(), "one card is open");
+    assert!(crate::scenario::handle_at("dialog:Edge 1 end").is_none());
+    h.step(&json!({"click": {"handle": "dialog:Edge 1 varies"}})).unwrap();
+    h.frames(2);
+    assert!(crate::scenario::handle_at("dialog:Edge 1 end").is_some(), "the switch adds the end");
+    assert!(crate::scenario::rect_of("viewport:edge_1:start").is_some() && crate::scenario::rect_of("viewport:edge_1:end").is_some());
+    let sizes = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sent = extend_sent(h);
+        sent["distance"][0]["sizes"].as_array().expect("two places").iter().map(|p| p["size"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(sizes(&h), ["6 mm", "6 mm"], "both ends follow the Distance");
+    {
+        let card = &mut extend_cards(&mut h)[0];
+        card.value = "0 mm".into();
+        card.end = "10 mm".into();
+    }
+    h.frames(2);
+    assert_eq!(sizes(&h), ["0 mm", "10 mm"]);
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 500.0).abs() < 1e-6);
+    ok_changes_nothing(&mut h);
+    assert!((area_of(&h, "Sheet") - 500.0).abs() < 1e-6);
+
+    edit_last(&mut h);
+    type_extend(&mut h, "6 mm", "0 deg");
+    assert_eq!(sizes(&h), ["0 mm", "10 mm"], "a saved end does not follow the Distance");
+    {
+        let card = &mut extend_cards(&mut h)[0];
+        card.value.clear();
+        card.ends = None;
+    }
+    h.frames(2);
+    assert_eq!(extend_sent(&h)["distance"], json!(["6 mm"]));
+    press_ok(&mut h);
+    assert!((area_of(&h, "Sheet") - 520.0).abs() < 1e-6);
+    assert!(last_extend(&h).get("varying").is_none());
+    edit_last(&mut h);
+    assert!(extend_cards(&mut h).is_empty(), "turned off, it stays off");
+}
+
+/// Twelve edges, the seventh with a distance of its own: a list of twelve goes out, in the order
+/// picked, and an edit that changes nothing keeps it.
+#[test]
+fn extend_dialog_holds_a_card_for_each_of_twelve_edges() {
+    let corners: [[i32; 2]; 12] = [[0, 10], [4, 4], [10, 0], [20, 0], [26, 4], [30, 10], [30, 20], [26, 26], [20, 30], [10, 30], [4, 26], [0, 20]];
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    for (command, params) in [
+        ("sketch.create", json!({"plane":"XY","name":"F"})),
+        ("sketch.line", json!({"points": corners, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("surface.patch", json!({"sketch":"F","body_name":"Sheet"})),
+    ] {
+        h.app.run(command, params).unwrap();
+    }
+    h.frames(4);
+    let middles: Vec<[f64; 3]> =
+        corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| [f64::from(a[0] + b[0]) / 2.0, f64::from(a[1] + b[1]) / 2.0, 0.0]).collect();
+    open_extend_at(&mut h, &middles, "1 mm");
+    h.step(&json!({"click": {"handle": "dialog:section:ui.distance_per_edge"}})).unwrap();
+    type_card(&mut h, 6, "2 mm");
+    let want: Vec<&str> = (0..12).map(|i| if i == 6 { "2 mm" } else { "1 mm" }).collect();
+    assert_eq!(extend_sent(&h)["distance"], json!(want));
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h)["edge_distances"].as_array().map(Vec::len), Some(11));
+    ok_changes_nothing(&mut h);
+}
+
+/// Every distance the window holds is read and written in the design's unit, the saved copies it
+/// compares with too; an empty box is no length.
+#[test]
+fn extend_dialog_cards_are_lengths_and_empty_ones_are_not() {
+    let mut h = sheet_and_wall();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[X20, Y20],"distance":[5, 10]})).unwrap();
+    h.frames(4);
+    edit_last(&mut h);
+    let mut kind = h.app.dialog.as_ref().unwrap().kind.clone();
+    // The Distance and one card, each with its saved copy, and the first edge's saved distance.
+    assert_eq!(crate::length_input::fields(&h.app.session.doc, &mut kind).len(), 5);
+    press_ok(&mut h);
+    ok_changes_nothing(&mut h);
+}
+
+/// Another Extend with remembered values has the last one's Distance, and none of its cards.
+#[test]
+fn extend_dialog_does_not_remember_distances_of_single_edges() {
+    let mut h = sheet_and_wall();
+    h.app.preferences.remember_dialog_values = true;
+    open_extend_at(&mut h, &[X20, Y20], "5 mm");
+    type_card(&mut h, 1, "10 mm");
+    press_ok(&mut h);
+    open_extend_on(&mut h, Vec3::new(0.0, 10.0, 0.0));
+    assert_eq!(extend_values(&h).0, "5 mm");
+    assert!(extend_cards(&mut h).is_empty());
+}
+
 /// A trim whose curves are projected along the surface's normal, made by a script. Edit
 /// Feature keeps the choice: the dialog sends
 /// `direction: "face_normal"` again, so OK does not turn the trim into a sweep along the
