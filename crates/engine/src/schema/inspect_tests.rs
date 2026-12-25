@@ -2032,23 +2032,43 @@ fn check_body_tells_an_edge_of_three_faces_from_an_open_one() {
     assert!(close3(triple(&f["at"]), [0.0, 0.0, 5.0]) && f["severity"] == "note", "{f}");
 }
 
-/// A body the kernel's check refuses (one edge's tolerance is 2 mm) has an error with the kernel's
-/// reason. Whether its faces cross could not be asked either, so the check is not complete.
+/// A body the kernel's check refuses, one corner of a cube half a millimetre from its edges' ends,
+/// has an error with the kernel's reason.
 #[cfg(feature = "solidcore")]
 #[test]
 fn check_body_gives_the_kernels_reason_for_a_body_it_refuses() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
-    put(&mut s, "Refused", crate::cmd::view_pick::tests::body_without_solidcore_form());
+    let mut record = s.model.state().bodies[0].body.record().clone();
+    record.vertices[0].point[2] += 0.5;
+    let refused = solidcraft_kernel::Body::from_record(record).unwrap();
+    let why = solidcraft_kernel::validity(&refused).record.unwrap_err();
+    assert!(why.starts_with("geometry: "), "{why}");
+    put(&mut s, "Refused", refused);
     let r = check_body(&mut s, json!({}));
-    assert_eq!((&r["verdict"], &r["complete"]), (&json!("errors"), &json!(false)), "{r}");
+    assert_eq!(r["verdict"], "errors", "{r}");
     assert_eq!(r["bodies"][0], json!({"body": "Good", "closed": true, "errors": 0, "notes": 0, "findings": []}));
-    let f = &r["bodies"][1]["findings"][0];
-    assert_eq!((&r["bodies"][1]["errors"], &f["kind"], &f["severity"]), (&json!(1), &json!("invalid"), &json!("error")), "{r}");
-    assert!(f["why"].as_str().unwrap().contains("edge tolerance over the kernel's limit"), "{f}");
-    let missing = r["not_checked"].as_array().unwrap();
-    assert!(missing.iter().all(|m| m["body"] == "Refused") && missing.len() == 1, "{r}");
-    assert!(missing[0]["why"].as_str().unwrap().starts_with("whether two of its faces cross could not be checked: "), "{r}");
+    assert_eq!(r["bodies"][1]["findings"][0], json!({"kind": "invalid", "severity": "error", "why": why}), "{r}");
+}
+
+/// A body the kernel cannot check (one edge's tolerance is 2 mm, over the kernel's 1 mm) is not
+/// called sound: what could not be asked is listed with the kernel's reason.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_never_calls_a_body_sound_that_the_kernel_cannot_check() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
+    let mut record = s.model.state().bodies[0].body.record().clone();
+    record.edges[0].tolerance = 2.0;
+    put(&mut s, "Loose", solidcraft_kernel::Body::from_record(record).unwrap());
+    let r = check_body(&mut s, json!({}));
+    assert_eq!((&r["verdict"], &r["complete"]), (&Value::Null, &json!(false)), "{r}");
+    let missing: Vec<(&Value, &str)> =
+        r["not_checked"].as_array().unwrap().iter().map(|m| (&m["body"], m["why"].as_str().unwrap().split(": ").next().unwrap())).collect();
+    let loose = json!("Loose");
+    let whys = ["the kernel's own check could not run", "whether two of its faces cross could not be checked"];
+    assert_eq!(missing, whys.map(|why| (&loose, why)), "{r}");
+    assert_eq!(check_body(&mut s, json!({"bodies": ["Good"]}))["verdict"], "sound");
 }
 
 /// A mesh body is named as not checked, and a design that holds one has no verdict, though the box
@@ -2114,17 +2134,14 @@ impl solidcraft_kernel::watch::Watch for CancelledFrom {
 }
 
 /// Cancelled at any point, the check never says `sound` or `usable`, and says that it was cancelled.
-/// The session answers a cancelled call as it does every command: with an error and no result.
 #[test]
 fn check_body_cancelled_anywhere_is_not_complete() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
-    let check = crate::cmd::find_command("inspect.check_body").unwrap();
-    let mut cancelled = 0;
-    let mut n = 0;
+    let (mut cancelled, mut n) = (0, 0);
     loop {
         let watch = std::sync::Arc::new(CancelledFrom { n, asked: Default::default() });
-        let r = solidcraft_kernel::watch::watching(watch.clone(), || (check.run)(&mut s, &json!({}))).unwrap();
+        let r = solidcraft_kernel::watch::watching(watch.clone(), || check_body(&mut s, json!({})));
         if watch.asked.load(std::sync::atomic::Ordering::Relaxed) <= n {
             assert_eq!((&r["verdict"], &r["complete"]), (&json!("sound"), &json!(true)), "{r}");
             break;
@@ -2136,9 +2153,6 @@ fn check_body_cancelled_anywhere_is_not_complete() {
         n += 1 + n / 20;
     }
     assert!(cancelled > 12, "cancelled at each edge at least: {cancelled}");
-    let watch = std::sync::Arc::new(CancelledFrom { n: 0, asked: Default::default() });
-    let r = solidcraft_kernel::watch::watching(watch, || s.execute("inspect.check_body", &json!({})));
-    assert!(matches!(r, Err(crate::EngineError::Cancelled(_))), "{r:?}");
 }
 
 #[test]
