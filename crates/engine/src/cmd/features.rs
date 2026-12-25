@@ -361,7 +361,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "path: [curve ids in order]; ",
             "path_body?: body name; path_edges?: [points on its edges] (the path is a chain of that body's edges, instead of a sketch's curves, starting at the chain's end nearest the first point, or a closed chain at its point nearest the first point); ",
             "count; ",
-            "spacing (between instances) | distance (first to last); ",
+            "spacing (between instances) | distance (first to last) | even_spacing: true (fill the remaining path or one closed lap); ",
             "start?: expr (start point: how far along the path the original sits, the copies measured on from there; default 0, the path's start) | start_fraction?: expr (the start point as 0…1 of the path's length, kept as the path changes); ",
             "orientation?: identical (copies keep the original's orientation, the default)|path (copies turn with the path, keeping the original's relation to it); ",
             "spacing_measured?: along_path (the default)|straight (the straight distance between neighbours' starts on the path, as a chain's links on their pins; with orientation path each copy lies along the line to the next); ",
@@ -1628,6 +1628,8 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
                 solidcraft_doc::edge_names_for(&st, body, &solidcraft_doc::plain(edges)),
             )
         }
+        // A path along a body's edges follows each edge by name, as a blend does (#35212).
+        kind if kind.edge_path().is_some() => (Vec::new(), solidcraft_doc::edge_path_names(&s.doc, &s.model.state(), s.active_component, kind)),
         // Sheet metal edges are named by the sheet model.
         FeatureKind::SheetFlange { edges, body, .. } => {
             let points: Vec<_> = edges.iter().map(|e| e.point).collect();
@@ -4582,7 +4584,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let list = list.as_array().ok_or_else(|| bad(cmd, "`setbacks` is a list of {vertex: [x,y,z], distance: expr}"))?;
         for item in list {
             let vertex = item.get("vertex").and_then(vec3).ok_or_else(|| bad(cmd, "each setback needs `vertex`: [x,y,z] at the corner"))?;
-            let distance = expr(item, "distance").ok_or_else(|| bad(cmd, "each setback needs `distance`: a length"))?;
+            let distance = expr(item, "distance").ok_or_else(|| match item.get("distance") {
+                None | Some(Value::Null) => bad(cmd, "each setback needs `distance`: a length"),
+                given => bad(cmd, format!("a setback's `distance` {}", expr_problem(given))),
+            })?;
             check_expr(s, &distance, Kind::Length, cmd, "setback distance")?;
             setbacks.push(solidcraft_doc::CornerSetback { vertex: Position(vertex), distance });
         }
@@ -6290,6 +6295,31 @@ fn pattern_occurrences(p: &Value, cmd: &str) -> Result<Vec<Vec<u64>>> {
     Ok(paths)
 }
 
+/// The objects the pattern or mirror being edited already lists that are left out for now: an
+/// earlier pattern skips that instance, or the feature that makes it is suppressed.
+fn listed_and_left_out(s: &Session, st: &solidcraft_doc::ModelState) -> std::collections::BTreeSet<String> {
+    let Some(f) = s.redefining.and_then(|id| s.doc.feature(id)) else { return std::collections::BTreeSet::default() };
+    let (FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. }) = &f.kind else { return std::collections::BTreeSet::default() };
+    let missing = solidcraft_doc::missing_copied_bodies(&s.doc, st, f);
+    let left_out = missing.iter().filter(|(_, why)| !matches!(why, solidcraft_doc::MissingBody::Gone));
+    left_out.filter_map(|(k, _)| Some(bodies.get(*k)?.0.clone())).collect()
+}
+
+/// The objects of the pattern or mirror being edited, each with the placement saved for it, when
+/// `names` lists one that is left out for now. Empty otherwise.
+fn saved_picks_beside_left_out(s: &Session, names: &[String]) -> Vec<(String, Vec<u64>)> {
+    let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+    else {
+        return Vec::new();
+    };
+    let left_out = listed_and_left_out(s, &s.model.state());
+    if !names.iter().any(|n| left_out.contains(n)) {
+        return Vec::new();
+    }
+    bodies.iter().zip(placements).map(|(b, path)| (b.0.clone(), path.clone())).collect()
+}
+
 /// The bodies a mirror or pattern copies, the placement each was picked at, and any warning about
 /// bare names that resolved to the first of several placements.
 struct ResolvedBodies {
@@ -6328,8 +6358,14 @@ fn pattern_sources(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<solidcraft_
     }
     let resolved = placed_bodies(s, bodies, cmd)?;
     let st = s.model.state();
-    if let Some(b) = resolved.bodies.iter().find(|b| st.body(b).is_none()) {
-        return Err(bad(cmd, format!("no body `{b}`")));
+    let mut missing = resolved.bodies.iter().filter(|b| st.body(b).is_none()).peekable();
+    if missing.peek().is_some() {
+        // An edit sends the pattern's objects back as they are: one that is only left out for now
+        // stays listed, and the pattern leaves it out until it is back (#37850).
+        let listed = listed_and_left_out(s, &st);
+        if let Some(b) = missing.find(|b| !listed.contains(b.as_str())) {
+            return Err(bad(cmd, format!("no body `{b}`")));
+        }
     }
     Ok((Vec::new(), resolved))
 }
@@ -6686,6 +6722,15 @@ impl Session {
 
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
+        // The preview of an edit takes a listed body that is left out for now as the edit itself
+        // does (#37850).
+        if editing.is_some() && self.redefining.is_none() {
+            let mut trial = self.scratch();
+            trial.redefining = editing;
+            if !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
+                return trial.pattern_marker_info_for_edit(command, p, editing);
+            }
+        }
         let (features, mut pattern, ResolvedBodies { bodies, placements, .. }) = match command {
             RECTANGULAR_PATTERN => rectangular_pattern_input(self, p)?,
             CIRCULAR_PATTERN => circular_pattern_input(self, p)?,
@@ -7001,13 +7046,23 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
     };
     let count = req_expr(cmd, p, "count")?;
     check_count(s, &count, cmd, "count")?;
+    let even_spacing = match p.get("even_spacing") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`even_spacing` must be true or false")),
+    };
     let (spacing, extent) = match (optional_expr(p, "spacing", cmd)?, optional_expr(p, "distance", cmd)?) {
+        (None, None) if even_spacing => ("0".into(), false),
+        _ if even_spacing => return Err(bad(cmd, "even_spacing replaces spacing and distance")),
         (Some(x), _) => (x, false),
         (None, Some(x)) => (x, true),
         (None, None) => return Err(bad(cmd, "give `spacing` (between instances) or `distance` (first to last)")),
     };
-    check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
-    refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+    // Even spacing computes the step from the path. Its stored zero is a placeholder.
+    if !even_spacing {
+        check_expr(s, &spacing, Kind::Length, cmd, "spacing")?;
+        refuse_zero_spacing(s, cmd, &count, &spacing, if extent { "distance" } else { "spacing" })?;
+    }
     let orient = match str_(p, "orientation") {
         None | Some("identical") => false,
         Some("path" | "path_direction" | "along_path") => true,
@@ -7056,6 +7111,7 @@ fn path_pattern_input(s: &Session, p: &Value) -> Result<PatternInput> {
         start,
         start_fraction,
         follow_frame: true,
+        even_spacing,
         from_seed: true,
         skip,
         skip_members,
@@ -7496,10 +7552,12 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     // skipped copies are keyed by placement.
     if let Some(FeatureKind::Pattern { bodies, placements, .. } | FeatureKind::Mirror { bodies, placements, .. }) =
         s.redefining.and_then(|id| s.doc.feature(id)).map(|feature| &feature.kind)
-        && placements.is_empty()
         && bodies.iter().map(AsRef::<str>::as_ref).eq(names.iter().map(String::as_str))
+        // One left out for now is nowhere to be found: the stored placements stay.
+        && (placements.is_empty() || !listed_and_left_out(s, &s.model.state()).is_empty())
     {
-        return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
+        let placements = placements.clone();
+        return Ok(ResolvedBodies { bodies: names, placements, warning: None });
     }
     if s.doc.occurrences.is_empty() {
         let mut seen: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
@@ -7513,7 +7571,25 @@ fn placed_bodies(s: &Session, names: Vec<String>, cmd: &str) -> Result<ResolvedB
     let frames = s.doc.body_frames_with_source(&s.model.state());
     let occ_names = occurrence_names(&s.doc);
     let mut picked: Vec<(String, u64, Vec<u64>, bool)> = Vec::with_capacity(names.len());
+    // An edit that changes the list with an object left out for now in it: each object it keeps
+    // stays where it was picked (the one left out is nowhere to be found now).
+    let mut saved = saved_picks_beside_left_out(s, &names);
+    // A placement the list names in full is that name's: a bare name beside it is another pick.
+    saved.retain(|(own, path)| {
+        !names.iter().filter(|n| *n != own).any(|n| {
+            frames.iter().any(|(world, o, _, at, _)| {
+                o == own && at == path && (world == n || qualified_body_name(&occ_names, o, at).as_deref() == Some(n.as_str()))
+            })
+        })
+    });
     for name in &names {
+        let kept = saved.iter().position(|(own, _)| own == name).map(|at| saved.swap_remove(at));
+        if let Some((own, path)) = kept
+            && let Some((component, _)) = s.doc.path_placement(&path)
+        {
+            picked.push((own, component, path, false));
+            continue;
+        }
         let Some(((_, own, component, path, _), bare)) = find_placed_frame(&occ_names, &frames, name, cmd)? else {
             return Ok(ResolvedBodies { bodies: names, placements: Vec::new(), warning: None });
         };
