@@ -106,7 +106,7 @@ use super::folded_corner::{folded_corner, FoldedCorner};
 use super::p1::{flush_crv, IntersectionPointType, SrfIndex, SurfaceIntersector, TsectPnt};
 use super::p4::IntersectorVirtuals;
 use super::sphere_span;
-use super::tangent_tracer::{branches_pass_beside, TcSrfEval};
+use super::tangent_tracer::{branches_pass_beside, gap_is_thin, TcSrfEval};
 
 const OP_CPV: &str = "intersect::surface_intersector::p2::SurfaceIntersector::compute_point_values";
 const OP_SING: &str =
@@ -839,9 +839,12 @@ impl SurfaceIntersector<'_> {
                     self.compute_point_values(k, uvs_found, point, None, None)?;
                     // Not upstream (#38848): not one two curves pass on either side
                     let beside = self.boundary_starts.as_ref().is_some_and(|starts| {
-                        curves_pass_beside(point, self.this_approx_tol_3d, starts)
+                        let tol = self.this_approx_tol_3d;
+                        let [p, q] = [SrfIndex::First, SrfIndex::Second].map(|s| point.srf_pos(s));
+                        curves_pass_beside(point, tol, starts)
+                            && k.contact_readings().passes_beside(gap_is_thin(p, q, tol))
                     });
-                    if k.contact_readings().passes_beside(beside) {
+                    if beside {
                         *point = traced;
                     } else {
                         parallel = true;

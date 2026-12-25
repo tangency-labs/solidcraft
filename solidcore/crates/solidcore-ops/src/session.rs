@@ -50,7 +50,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
     AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    NearMisses, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -274,59 +274,15 @@ const HELD_WITHOUT: f64 = 1000.0;
 /// other. A piece of a side that dips through a face and then runs flush with it can be taken for
 /// flush all along: the answer lost the dip, and was a valid body. Such an answer does not stand, and
 /// the one made without the crossings is refused too where it is wrong there.
-///
-/// Where the curves of two surfaces were found to pass a place on either side where the surfaces
-/// only come near each other ([`ContactReadings::passed_beside`], tangency-labs/solidcraft#38848)
-/// and no answer stands, all of that is done once more with such places read as touches, as they
-/// were before. That answer is returned where it stands, the first otherwise.
 pub fn settling_contacts_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
-    let beside = Cell::new(false);
-    let (first, stood) = settled_held(
-        || {
-            let answer = attempt();
-            if CONTACTS.with(|c| c.borrow().passed_beside()) {
-                beside.set(true);
-            }
-            answer
-        },
-        &stands,
-        &refuted,
-    );
-    if !beside.get() || stood.unwrap_or_else(|| stands(&first)) {
-        return first;
-    }
-    let (words, code) = (take_failure_detail(), take_failure_code());
-    let (touching, stood) = settled_held(
-        || {
-            let readings = CONTACTS.with(|c| c.borrow().touching_misses());
-            reading_contacts(readings, &mut attempt)
-        },
-        &stands,
-        &refuted,
-    );
-    if stood.unwrap_or_else(|| stands(&touching)) {
-        return touching;
-    }
-    DETAIL.with(|d| d.replace(words));
-    CODE.with(|c| c.set(code));
-    first
-}
-
-/// [`settling_contacts_held`] with near misses read one way: the answer, and whether it stands
-/// where that is known.
-fn settled_held<T>(
-    mut attempt: impl FnMut() -> T,
-    stands: &impl Fn(&T) -> bool,
-    refuted: &impl Fn(&T, &[[f64; 3]]) -> Option<T>,
-) -> (T, Option<bool>) {
     let crossings = AddedCrossings::default();
-    let (first, stood) = settled(&crossings, &mut attempt, stands);
+    let (first, stood) = settled(&crossings, &mut attempt, &stands);
     if !crossings.any() {
-        return (first, stood);
+        return first;
     }
     let dips = crossings.dips();
     let deeper = |than: f64| -> Vec<[f64; 3]> {
@@ -334,15 +290,12 @@ fn settled_held<T>(
         dips.iter().filter(deep).map(|d| d.at).collect()
     };
     if stood.unwrap_or_else(|| stands(&first)) && refuted(&first, &deeper(HELD)).is_none() {
-        return (first, Some(true));
+        return first;
     }
     // (its failure's words and code are not the next answer's)
     let _ = (take_failure_detail(), take_failure_code());
-    let (without, stood) = settled(&AddedCrossings::left_out(), &mut attempt, stands);
-    match refuted(&without, &deeper(HELD_WITHOUT)) {
-        Some(refusal) => (refusal, None),
-        None => (without, stood),
-    }
+    let without = settled(&AddedCrossings::left_out(), &mut attempt, &stands).0;
+    refuted(&without, &deeper(HELD_WITHOUT)).unwrap_or(without)
 }
 
 /// [`settling_contacts`] with the crossings a curve's solve left out taken as `crossings` says: the
@@ -524,7 +477,8 @@ pub(crate) fn ball_reading() -> BallReading {
 /// parts the body either way, with its failure's words and code for [`take_failure_detail`] and
 /// [`take_failure_code`].
 ///
-/// `stands` and `whole` are asked only where a contact was in doubt or an edge was split so.
+/// `stands` and `whole` are asked only where a contact was in doubt, an edge was split so or two
+/// surfaces only came near each other.
 /// Both are to be `true` for stopped work, which is then passed on and not tried again.
 pub fn settling_splits<T>(
     attempt: impl FnMut() -> T,
@@ -537,11 +491,79 @@ pub fn settling_splits<T>(
 /// [`settling_splits`] of an operation whose answers can also be held against the dips beside its
 /// added crossings: `refuted` is as for [`settling_contacts_held`], and the refusal it gives does
 /// not stand, so the operation is done again without the splits there too.
+///
+/// Where two surfaces only come near each other somewhere ([`NearMisses`],
+/// tangency-labs/solidcraft#38848) and the answer does not stand, all of that is done again with
+/// two curves beside each such place, where one was read as a touch, and then with each read as a
+/// touch. An answer that stands but is not whole is held against the first of these alone: a
+/// touch cuts a neck thinner than the tolerance through. The answer that stands, and is whole if
+/// the first stood, is taken, and the first of all where none is.
 pub fn settling_splits_held<T>(
     mut attempt: impl FnMut() -> T,
     stands: impl Fn(&T) -> bool,
     whole: impl Fn(&T) -> bool,
     refuted: impl Fn(&T, &[[f64; 3]]) -> Option<T>,
+) -> T {
+    let [touched, passed] = [Cell::new(false), Cell::new(false)];
+    let first = splits_held(
+        || {
+            let answer = attempt();
+            CONTACTS.with(|c| {
+                for other in c.borrow().other_near_misses() {
+                    match other {
+                        NearMisses::Beside => touched.set(true),
+                        NearMisses::Touching => passed.set(true),
+                        NearMisses::ByGap => {}
+                    }
+                }
+            });
+            answer
+        },
+        &stands,
+        &whole,
+        &refuted,
+    );
+    if !touched.get() && !passed.get() {
+        return first;
+    }
+    let stood = stands(&first);
+    if stood && (!touched.get() || whole(&first)) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for (other, tried) in [
+        (NearMisses::Beside, touched.get()),
+        (NearMisses::Touching, passed.get() && !stood),
+    ] {
+        if !tried {
+            continue;
+        }
+        let answer = splits_held(
+            || {
+                let readings = CONTACTS.with(|c| c.borrow().reading_near_misses(other));
+                reading_contacts(readings, &mut attempt)
+            },
+            &stands,
+            &whole,
+            &refuted,
+        );
+        if stands(&answer) && (!stood || whole(&answer)) {
+            return answer;
+        }
+        // (its failure's words and code are not the next answer's)
+        let _ = (take_failure_detail(), take_failure_code());
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// [`settling_splits_held`] with near misses read one way.
+fn splits_held<T>(
+    mut attempt: impl FnMut() -> T,
+    stands: &impl Fn(&T) -> bool,
+    whole: &impl Fn(&T) -> bool,
+    refuted: &impl Fn(&T, &[[f64; 3]]) -> Option<T>,
 ) -> T {
     let split = Cell::new(false);
     // whether the last attempt's answer stands, where that was asked

@@ -247,6 +247,18 @@ pub(super) fn branches_pass_beside(e: &[TcSrfEval; 2], tol: f64, starts: &[Vec3]
             .all(|&s| (s - first.p).dot(s - first.p) * across > 2.0 * tol)
 }
 
+/// The gap below which [`crate::kernel::NearMisses::ByGap`] reads a near miss as a touch, over the
+/// tolerance: 1e-6 at the tolerance 5e-6. Crossing cylinders with a film of up to 6e-7 left between
+/// them were refused with the two curves apart, or could not be cut again through it, and built
+/// with a touch; those that lost a piece with a touch had a gap of 1.6e-6 or more on one side.
+const THIN_GAP: f64 = 0.2;
+
+/// Not the fork's (#38848): whether the gap between the points `p` and `q` of two surfaces is
+/// thin beside `tol` ([`THIN_GAP`]).
+pub(super) fn gap_is_thin(p: Vec3, q: Vec3, tol: f64) -> bool {
+    len(p - q) < THIN_GAP * tol
+}
+
 /// The constraints of [`TangentTracer::solve`] besides the contact rows
 /// (`TC_FREE`, `TC_PLANE`, `TC_FIX`, `TC_PLANEFIX`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -544,14 +556,16 @@ impl<'a> TangentTracer<'a> {
     /// [`SolidError::Unported`] from the evaluations.
     pub(crate) fn branches_meet(&self, k: &Kernel, x: &[f64; 4]) -> Result<bool> {
         if self.meets(k, x)? == Some(false) {
-            return Ok(!k.contact_readings().passes_beside(true));
+            return Ok(false);
         }
         let [u1, v1, u2, v2] = *x;
         let (Some(e1), Some(e2)) = (self.eval(k, 0, u1, v1)?, self.eval(k, 1, u2, v2)?) else {
             return Ok(true);
         };
-        let beside = branches_pass_beside(&[e1, e2], self.tol, &self.starts);
-        Ok(!k.contact_readings().passes_beside(beside))
+        let thin = gap_is_thin(e1.p, e2.p, self.tol);
+        let beside = branches_pass_beside(&[e1, e2], self.tol, &self.starts)
+            && k.contact_readings().passes_beside(thin);
+        Ok(!beside)
     }
 
     /// `Clamp`: both parameter pairs clamped to their domains.
