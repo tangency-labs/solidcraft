@@ -37263,6 +37263,52 @@ mod round_into_wall {
         }
     }
 
+    /// A round hub beside one picked edge is not planned because a wall leans over the face of
+    /// another: with the edge of [`block_with_an_overhang`] refused for no room in the same pick,
+    /// the arm's chamfer takes what it takes alone, `20 c^2 / 2`, and the block's its own,
+    /// `t^2 40^3 / 6 + 20 c^2 / 2`.
+    #[test]
+    fn a_chamfer_beside_a_round_hub_is_the_same_picked_with_one_under_an_overhang() {
+        all_fixes();
+        let t = 0.005;
+        for (step, c) in [(0.4, 0.5), (1.0, 1.2), (1.0, 2.0)] {
+            let at = format!("step {step} c {c}");
+            let arm = arm_over_a_hub(step);
+            arm.transform(&[
+                [1.0, 0.0, 0.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 60.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let link = make_box([-10.0, 25.0, 0.0], [10.0, 20.0, 1.0]).unwrap();
+            let on = boolean(block_with_an_overhang(t), link, BooleanOp::Union);
+            let b = boolean(on.unwrap().unwrap(), arm, BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let before = volume(&b);
+            let edges = [
+                edge_at(&b, [12.0, 66.3, 8.5 + step]),
+                edge_at(&b, [30.0, 0.0, 0.0]),
+            ];
+            let one = 10.0 * c * c;
+            let under = t * t * 40.0_f64.powi(3) / 6.0;
+            for (pick, expect) in [(&edges[..1], one), (&edges[..], 2.0 * one + under)] {
+                let b = b.copy().unwrap();
+                let sizes = vec![c; pick.len()];
+                blend(&b, Blend::Chamfer, pick, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{at}");
+                let got = before - volume(&b);
+                assert!(
+                    rel(got, expect) < 1e-9,
+                    "{at}: {} picked took {got}, expected {expect}",
+                    pick.len()
+                );
+            }
+        }
+    }
+
     /// The arm of [`arm_over_a_hub`] under a top turned about the hub's axis: flat at the hub's
     /// top out to the radius `flat`, then a hollow of radius 2 turning up through 32.6 degrees,
     /// then a cone, out to x = 17. So the step over the hub tapers: 0 where the hollow begins and
