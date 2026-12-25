@@ -16,7 +16,7 @@
     "prefs.wheel_on_hover": "Al pasar el puntero",
     "ui.draft.angle_tip": "Se suma a la inclinación propia de la pared.",
     "ui.drop_missing_objects": "Descartar objetos inexistentes y aplicar",
-    "ui.loft_rail_tip": "Opcional: una guía, con sus curvas seleccionadas en orden desde el primer perfil hasta el último. Debe tocar todos los perfiles, y sus curvas pueden estar en varios bocetos. Cuando el Tipo de guía es Línea de eje, esta es la única trayectoria que sigue la solevación, y no necesita tocar los perfiles.",
+    "ui.loft_rail_tip": "Opcional: una guía, con sus curvas seleccionadas en orden desde el primer perfil hasta el último. Debe tocar todos los perfiles, y sus curvas pueden estar en varios bocetos. Cuando el Tipo de guía es Línea de centro, esta es la única trayectoria que sigue la solevación, y no necesita tocar los perfiles.",
     "ui.missing_objects": "Objetos que ya no existen: {count}. Están en rojo al principio de Objetos. Quítalos allí, o descártalos todos y aplica.",
     "ui.object_gone": "ya no existe",
     "ui.object_skipped": "omitido en {pattern}",
@@ -26,8 +26,8 @@
     "ui.save_mesh.flat_faces_compact": "Compacto",
     "ui.save_mesh.flat_faces_shaped": "Regular",
     "ui.save_mesh.flat_faces_tip": "Regular malla cada cara plana en triángulos de forma uniforme. Compacto la malla solo a partir de su contorno: la misma forma con muchos menos triángulos, de modo que un sólido convertido desde una malla conserva aproximadamente el tamaño del archivo original.",
-    "ui.surface_loft_continuity_tip": "Cuando todas las secciones proceden de un boceto plano y ninguna es una sola línea recta, G1 a G3 dejan el extremo perpendicular al plano de su boceto. En las aristas de un cuerpo, continúan la cara del cuerpo en ese punto. Cualquier otro extremo sale hacia la sección contigua. Con guías o una línea de eje, ambos extremos deben quedar en Posición (G0).",
-    "ui.surface_loft_rail_tip": "Opcional: una guía, con sus curvas seleccionadas en orden desde la primera sección hasta la última. Debe tocar todas las secciones, y sus curvas pueden estar en varios bocetos. Con guías, todas las secciones deben proceder de un boceto y ambos extremos deben quedar en Posición (G0). Cuando el Tipo de guía es Línea de eje, esta es la única trayectoria que sigue la superficie: no necesita tocar las secciones, que deben ser cerradas y de bocetos planos.",
+    "ui.surface_loft_continuity_tip": "Cuando todas las secciones proceden de un boceto plano y ninguna es una sola línea recta, G1 a G3 dejan el extremo perpendicular al plano de su boceto. En las aristas de un cuerpo, continúan la cara del cuerpo en ese punto. Cualquier otro extremo sale hacia la sección contigua. Con guías o una línea de centro, ambos extremos deben quedar en Posición (G0).",
+    "ui.surface_loft_rail_tip": "Opcional: una guía, con sus curvas seleccionadas en orden desde la primera sección hasta la última. Debe tocar todas las secciones, y sus curvas pueden estar en varios bocetos. Con guías, todas las secciones deben proceder de un boceto y ambos extremos deben quedar en Posición (G0). Cuando el Tipo de guía es Línea de centro, esta es la única trayectoria que sigue la superficie: no necesita tocar las secciones, que deben ser cerradas y de bocetos planos.",
     "ui.surface_loft_sections_tip": "Dos o más secciones, en el orden en que la superficie pasa por ellas: perfiles de boceto, cadenas de curvas de boceto o cadenas de aristas de un cuerpo. Todas deben ser abiertas o todas cerradas.",
     "ui.sweep_rail_tip": "Opcional: una guía junto a la trayectoria, con sus curvas seleccionadas en orden. El perfil gira y cambia de tamaño para seguirla. Con guía, Torsión y Escala final no tienen efecto."
   }
