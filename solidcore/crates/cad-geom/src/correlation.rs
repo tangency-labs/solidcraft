@@ -124,18 +124,21 @@ impl Correlation {
         if spreads.len() != self.size || !spreads.iter().all(|s| s.is_finite()) {
             return Err(CorrelationRefused::Numbers);
         }
-        // Scaled by the largest, so no sum overflows; what is left of large spreads that cancel may
-        // still be too small to square.
+        // Only spreads near the largest number are scaled, so that no sum of MAX_CORRELATED of them
+        // overflows, and by a power of two: any other number would round them, and large ones that
+        // cancel would no longer do so.
         let largest = spreads.iter().fold(0.0_f64, |m, s| m.max(s.abs()));
-        if largest == 0.0 {
-            return Ok(0.0);
-        }
+        let room = if largest > f64::MAX / 1024.0 {
+            1024.0
+        } else {
+            1.0
+        };
         let mut sigma = 0.0;
         for column in &self.columns {
-            let terms = column.iter().zip(spreads).map(|(l, s)| l * (s / largest));
+            let terms = column.iter().zip(spreads).map(|(l, s)| l * (s / room));
             sigma = det::hypot(sigma, exact_sum(terms));
         }
-        let sigma = largest * sigma;
+        let sigma = room * sigma;
         if sigma.is_finite() {
             Ok(sigma)
         } else {
@@ -360,19 +363,25 @@ mod tests {
         assert!((sigma / 8e-14_f64.sqrt() - 1.0).abs() < 1e-2, "{sigma:e}");
     }
 
-    /// Of five values that are the same but for their size, the large ones cancel: 1 is left, in
-    /// whatever order they come.
+    /// Of values that are the same but for their size, the large ones cancel: the last number of
+    /// each case is left, in whatever order they come. `3e200 - 1e200 - 2e200` is 0 in doubles too,
+    /// and a sum that passes the largest number on its way does not overflow.
     #[test]
     fn large_spreads_that_cancel_leave_the_small_one() {
-        let pairs: Vec<_> = (0..5)
-            .flat_map(|i| (0..i).map(move |j| (i, j, 1.0)))
-            .collect();
-        let same = Correlation::new(5, &pairs).unwrap();
-        let mut spreads = [1e200, 1e100, 1.0, -1e200, -1e100];
-        for _ in 0..5 {
-            let sigma = same.sum_sigma(&spreads).unwrap();
-            assert!((sigma - 1.0).abs() < 1e-15, "{spreads:?}: {sigma}");
-            spreads.rotate_left(1);
+        for (mut spreads, left) in [
+            (vec![1e200, 1e100, 1.0, -1e200, -1e100], 1.0),
+            (vec![3e200, -1e200, -2e200, 1.0], 1.0),
+            (vec![f64::MAX, f64::MAX, -f64::MAX], f64::MAX),
+        ] {
+            let pairs: Vec<_> = (0..spreads.len())
+                .flat_map(|i| (0..i).map(move |j| (i, j, 1.0)))
+                .collect();
+            let same = Correlation::new(spreads.len(), &pairs).unwrap();
+            for _ in 0..spreads.len() {
+                let sigma = same.sum_sigma(&spreads).unwrap();
+                assert!((sigma / left - 1.0).abs() < 1e-15, "{spreads:?}: {sigma}");
+                spreads.rotate_left(1);
+            }
         }
     }
 
