@@ -1235,6 +1235,7 @@ struct ViewMotion {
     button_nav: Option<crate::viewport::ButtonNav>,
     chord_latched: bool,
     chord_press: bool,
+    chord_origin: Option<egui::Pos2>,
     centred_pivot: Option<solidcraft_kernel::api::Vec3>,
     right_drag: bool,
     orbit_pivot: Option<cad_values::Vec3>,
@@ -1277,6 +1278,7 @@ impl ViewMotion {
         std::mem::swap(&mut self.button_nav, &mut app.viewport.button_nav);
         std::mem::swap(&mut self.chord_latched, &mut app.viewport.chord_latched);
         std::mem::swap(&mut self.chord_press, &mut app.viewport.chord_press);
+        std::mem::swap(&mut self.chord_origin, &mut app.viewport.chord_origin);
         std::mem::swap(&mut self.centred_pivot, &mut app.viewport.centred_pivot);
         std::mem::swap(&mut self.right_drag, &mut app.viewport.right_drag);
         std::mem::swap(&mut self.orbit_pivot, &mut app.viewport.orbit_pivot);
@@ -2912,6 +2914,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     slot.session.replace_design(session);
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
+    release_panels(app);
     true
 }
 
@@ -2931,6 +2934,7 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
     crate::design_properties::close_object(app);
     crate::sketch_attachment_ui::clear(app);
     app.session.replace_design(session);
+    release_panels(app);
     forget_sketch_views(app);
     give_up_renames_of_other_designs(app);
     if fresh {
@@ -3584,11 +3588,6 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
                 && app.agent_chat.target_tab().is_none()
                 && (app.agent_chat.state() == crate::agent_chat::State::Busy || app.agent_chat.has_active_turn())));
     let closing_uid = if i == app.docs.active { Some(app.session.uid) } else { app.docs.slots[i].as_ref().map(|slot| slot.session.uid) };
-    let closing_id = if i == app.docs.active {
-        Some(app.session.document_id.clone())
-    } else {
-        app.docs.slots[i].as_ref().map(|slot| slot.session.document_id.clone())
-    };
     remember_views(app, i);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
@@ -3611,7 +3610,9 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         if let Some(a) = app.autosave.as_mut().and_then(|a| a.active.take()) {
             a.discard();
         }
-        // What it had computing goes with it: the blank design waits for none of it.
+        // What it had computing goes with it: the blank design waits for none of it, nor is told
+        // which of the closed one's links were broken.
+        app.breaking_links.clear();
         app.cancel_computing();
         app.big_operation = false;
         crate::sketch_text_move::cancel_drag(app);
@@ -3645,7 +3646,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         app.edit_in_place = Default::default();
         app.home.open = app.preferences.show_home_on_startup;
         crate::plugin_events::observe(app);
-        release_panels(app, closing_id.as_deref());
+        release_panels(app);
         free_off_window(old);
         return;
     }
@@ -3674,7 +3675,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     if app.docs.active > i {
         app.docs.active -= 1;
     }
-    release_panels(app, closing_id.as_deref());
+    release_panels(app);
     // The rest of the tab is gone; only the design is left, as memory.
     if let Some(session) = closed {
         free_off_window(session);
@@ -3713,12 +3714,14 @@ fn free_off_window(session: Session) {
     });
 }
 
-/// The closed design's Browser, History and other panel content are let go, so the panels keep
-/// room for the designs opened after it (#25366).
-fn release_panels(app: &mut SolveApp, closed: Option<&str>) {
-    let (Some(closed), Some(runtime)) = (closed, app.panel_runtime.as_mut()) else { return };
-    if let Err(e) = runtime.release_document(closed) {
-        log::warn!("panels: the closed design's content was not released: {e}");
+/// The Browser, History and other panel content of designs no tab holds any more, closed or
+/// replaced in their tab, are let go, so the panels keep room for the designs opened after them
+/// (#25366).
+pub(crate) fn release_panels(app: &mut SolveApp) {
+    let open: Vec<String> = open_sessions(app).into_iter().map(|session| session.document_id.clone()).collect();
+    let Some(runtime) = app.panel_runtime.as_mut() else { return };
+    if let Err(e) = runtime.release_closed_documents(&open) {
+        log::warn!("panels: a closed design's content was not released: {e}");
     }
 }
 
@@ -7850,6 +7853,17 @@ mod tests {
         assert_eq!(press(&mut h, false), (1, 1));
         assert_eq!(press(&mut h, true), (0, 0));
         assert_eq!(press(&mut h, true), (2, 2), "before the first tab, the last");
+        // On a Mac, Cmd+Tab switches applications, so the key shown is Control+Tab, which arrives
+        // without the command modifier.
+        assert_eq!(crate::keymap::display_for(&h.app, "view.next_tab").as_deref(), Some("Ctrl+Tab"));
+        assert_eq!(crate::keymap::display_for(&h.app, "view.previous_tab").as_deref(), Some("Ctrl+Shift+Tab"));
+        let modifiers = egui::Modifiers { ctrl: true, ..Default::default() };
+        h.frame_with(
+            [true, false].map(|pressed| egui::Event::Key { key: egui::Key::Tab, physical_key: None, pressed, repeat: false, modifiers }).into(),
+        );
+        h.frames(2);
+        assert_eq!(h.app.docs.active, 0, "Control+Tab shows the next tab");
+        press(&mut h, true);
         assert_eq!(crate::keymap::effective(&h.app, "view.next_tab").as_deref(), Some("Ctrl+Tab"));
         assert_eq!(crate::keymap::effective(&h.app, "view.previous_tab").as_deref(), Some("Ctrl+Shift+Tab"));
         assert_eq!(h.call("engine.execute", json!({"command": "view.next_tab"}))["ok"], true);
