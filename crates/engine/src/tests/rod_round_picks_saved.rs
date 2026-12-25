@@ -50,8 +50,9 @@ fn rod_and_round() -> (f64, f64) {
 
 /// `rod-round-picks-kept-0.70.0.sc`: `Skin` copies the round's long face and `Fin` is a strip 1
 /// wide on the long edge on top. Both picks land right: the design opens as it was saved, the note
-/// says all three bodies came out differently, and Undo shows `Skin` over the whole round and
-/// `Fin` on the whole circle of radius 4.5.
+/// says that `Skin` and `Fin` came out differently, and Undo shows `Skin` over the whole round and
+/// `Fin` on the whole circle of radius 4.5. The rod is the same solid in fewer faces, so it opens as
+/// rebuilt and nothing is said of it.
 #[test]
 fn steps_on_the_long_part_of_a_round_saved_by_0_70_0_take_the_whole_round() {
     let (rod, round) = rod_and_round();
@@ -59,10 +60,11 @@ fn steps_on_the_long_part_of_a_round_saved_by_0_70_0_take_the_whole_round() {
     let saved = [("Rod", rod, 6), ("Skin", 20.127682683387352, 1), ("Fin", 25.51538044095942, 1)];
     holds(&mut s, "shown as saved", &saved);
     let said = s.settle_recheck(true).join(" ");
-    for body in ["Rod", "Skin", "Fin"] {
+    for body in ["Skin", "Fin"] {
         assert!(said.contains(&format!("{body} came out differently")), "{body}: {said}");
     }
-    holds(&mut s, "kept as saved", &saved);
+    assert!(!said.contains("Rod came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("Rod", rod, 5), saved[1], saved[2]]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Rod", rod, 5), ("Skin", round, 1), ("Fin", 9.0 * PI, 1)]);
@@ -96,10 +98,8 @@ fn a_strip_on_the_short_edge_of_a_round_saved_by_0_70_0_takes_the_whole_circle()
     let saved = [("Rod", rod, 6), ("Fin", 2.7589466842313533, 1)];
     holds(&mut s, "shown as saved", &saved);
     let said = s.settle_recheck(true).join(" ");
-    for body in ["Rod", "Fin"] {
-        assert!(said.contains(&format!("{body} came out differently")), "{body}: {said}");
-    }
-    holds(&mut s, "kept as saved", &saved);
+    assert!(said.contains("Fin came out differently") && !said.contains("Rod came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("Rod", rod, 5), saved[1]]);
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     holds(&mut s, "rebuilt", &[("Rod", rod, 5), ("Fin", 9.0 * PI, 1)]);
