@@ -877,7 +877,11 @@ fn build_to(
     if origin.other_design && s.doc.marker.is_some_and(|m| m < s.doc.features.len()) {
         return Err(bad(CMD, "move the timeline marker to the end in this design before pasting"));
     }
-    let owned_feats: Vec<Feature> = source.features.iter().filter(|f| selected.contains(&f.component)).cloned().collect();
+    // Break Link leaves the design's configurations behind, and a placement the active one
+    // suppresses would show without them.
+    let left_out = if into.is_some() { LeftOut::of(source) } else { LeftOut::default() };
+    let owned_feats: Vec<Feature> =
+        source.features.iter().filter(|f| selected.contains(&f.component) && !left_out.patterns.contains(&f.id)).cloned().collect();
     if owned_feats.len() + source.features.len() > MAX_WORK {
         return Err(bad(CMD, "too many features to copy"));
     }
@@ -985,10 +989,8 @@ fn build_to(
     if component == 0 && into.is_some() {
         occurrences.insert(0, root_occurrence);
     }
-    // Break Link leaves the design's configurations behind, and a placement the active one
-    // suppresses would show without them.
-    let left_out = if into.is_some() { suppressed_placements(source) } else { BTreeSet::new() };
-    for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !left_out.contains(&o.id)) {
+    let comes = |o: &&Occurrence| selected.contains(&o.parent) && !left_out.placements.contains(&o.id) && !left_out.unseen.contains(&o.id);
+    for old in source.occurrences.iter().filter(comes) {
         let child = *components.get(&old.component).ok_or_else(|| bad(CMD, "missing child definition"))?;
         let owner = *components.get(&old.parent).ok_or_else(|| bad(CMD, "missing parent definition"))?;
         let pose = origin.pending_moves.get(&old.id).copied().unwrap_or(old.transform);
@@ -1810,8 +1812,14 @@ fn build_to(
             link.offset_expr = None;
         }
     }
-    notices.extend(source.occurrences.iter().filter(|o| left_out.contains(&o.id)).map(|o| {
+    notices.extend(source.occurrences.iter().filter(|o| left_out.placements.contains(&o.id)).map(|o| {
         format!("placement {} was left out: the linked design's configuration suppresses it, and its configurations don't come in", o.name)
+    }));
+    notices.extend(source.features.iter().filter(|f| left_out.patterns.contains(&f.id)).map(|f| {
+        format!(
+            "pattern {} was left out: it can't place its copies without a placement that was left out, so those shown are placed on their own",
+            f.name
+        )
     }));
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
@@ -2394,34 +2402,77 @@ fn seed_cloned_capture_bases(
     Ok(())
 }
 
-/// The placements the active configuration of `doc` suppresses, of the components it places
-/// elsewhere too. Not the copies of a pattern: its list has one for each place, so the pattern
-/// would place one that is left out again.
-fn suppressed_placements(doc: &Document) -> BTreeSet<u64> {
-    let suppressed = &doc.configs.suppressed_occurrences;
-    if suppressed.is_empty() {
-        return BTreeSet::new();
+/// What Break Link leaves out of a linked design's history.
+#[derive(Default)]
+struct LeftOut {
+    /// The placements the active configuration suppresses, of components placed elsewhere too.
+    placements: BTreeSet<u64>,
+    /// The patterns of components that copy or made one of those, and the patterns of these. A
+    /// pattern places all its copies again, from the placement it copies: it would show the one
+    /// left out, or move the others. Without it the copies stay where they are.
+    patterns: BTreeSet<u64>,
+    /// The copies of those patterns that are suppressed as features, which show none.
+    unseen: BTreeSet<u64>,
+}
+
+impl LeftOut {
+    fn of(doc: &Document) -> LeftOut {
+        let suppressed = &doc.configs.suppressed_occurrences;
+        if suppressed.is_empty() {
+            return LeftOut::default();
+        }
+        let placed: BTreeSet<u64> = doc.active_occurrences().map(|o| o.component).collect();
+        // A value the table has no column for suppresses nothing.
+        let columns: BTreeSet<u64> = doc
+            .configs
+            .columns
+            .iter()
+            .filter_map(|c| match c {
+                solidcraft_doc::config::Column::SuppressOccurrence(id) => Some(*id),
+                _ => None,
+            })
+            .collect();
+        // Each pattern of components with its copies, and with the placements it copies.
+        let mut patterns: Vec<(&Feature, &[u64], Vec<u64>)> = Vec::new();
+        for f in &doc.features {
+            if let FeatureKind::Pattern { components, occurrences, seeds, .. } = &f.kind
+                && doc.is_component_pattern(f.id)
+            {
+                let copied = (0..components.len()).filter_map(|i| doc.pattern_seed_at(components, seeds, i)).map(|o| o.id).collect();
+                patterns.push((f, occurrences.as_slice(), copied));
+            }
+        }
+        // The copies of a suppressed pattern don't show whatever the configuration says.
+        let idle: BTreeSet<u64> = patterns.iter().filter(|(f, ..)| f.suppressed).flat_map(|(_, copies, _)| copies.iter().copied()).collect();
+        let out = |id: &u64| suppressed.contains(id) && columns.contains(id) && !idle.contains(id);
+        let mut left = LeftOut {
+            placements: doc.occurrences.iter().filter(|o| out(&o.id) && placed.contains(&o.component)).map(|o| o.id).collect(),
+            ..LeftOut::default()
+        };
+        let mut inputs: BTreeSet<&str> = BTreeSet::new();
+        for (f, copies, copied) in &patterns {
+            let of_one = matches!(&f.kind, FeatureKind::Pattern { features, .. } if features.iter().any(|id| left.patterns.contains(&id.0)));
+            if of_one || copies.iter().chain(copied).any(|id| left.placements.contains(id)) {
+                left.patterns.insert(f.id);
+                inputs.extend(f.param_names.iter().map(String::as_str));
+                if f.suppressed {
+                    left.unseen.extend(copies.iter().copied());
+                }
+            }
+        }
+        // One whose count or spacing something else reads has to come, with every placement it needs.
+        let reads = |e: &str| solidcraft_doc::expr::references(e).iter().any(|name| inputs.contains(name.as_str()));
+        let read = !inputs.is_empty()
+            && (doc.params.iter().any(|p| reads(&p.expr))
+                || doc.features.iter().any(|f| !left.patterns.contains(&f.id) && f.kind.expressions().into_iter().any(reads)));
+        if read {
+            let needed: BTreeSet<u64> = patterns.iter().flat_map(|(_, copies, copied)| copies.iter().chain(copied)).copied().collect();
+            left.placements.retain(|id| !needed.contains(id));
+            left.patterns.clear();
+            left.unseen.clear();
+        }
+        left
     }
-    let placed: BTreeSet<u64> = doc.active_occurrences().map(|o| o.component).collect();
-    // A value the table has no column for suppresses nothing.
-    let columns: BTreeSet<u64> = doc
-        .configs
-        .columns
-        .iter()
-        .filter_map(|c| match c {
-            solidcraft_doc::config::Column::SuppressOccurrence(id) => Some(*id),
-            _ => None,
-        })
-        .collect();
-    let copies: BTreeSet<u64> = doc
-        .features
-        .iter()
-        .filter_map(|f| if let FeatureKind::Pattern { occurrences, .. } = &f.kind { Some(occurrences) } else { None })
-        .flatten()
-        .copied()
-        .collect();
-    let out = |id: &u64| suppressed.contains(id) && columns.contains(id) && !copies.contains(id);
-    doc.occurrences.iter().filter(|o| out(&o.id) && placed.contains(&o.component)).map(|o| o.id).collect()
 }
 
 /// A copied body transfer moves its bodies between the copies of its components; one from

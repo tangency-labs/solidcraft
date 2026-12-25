@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
-use crate::{DocError, Document, FeatureKind, Mat, Result};
+use crate::{DocError, Document, FeatureKind, Mat, ModelBody, Result};
 
 /// What [`Document::remove_component_tree`] removed.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -25,23 +25,37 @@ pub struct RemovedTree {
     pub joints: Vec<u64>,
 }
 
-/// How one body's geometry lies on another's, to compare what is recorded at a place on them.
-struct Onto<'a> {
+/// Two bodies of `doc` of the same shape, to compare what is recorded for them: `moved` lays `b` on
+/// `a`, and points within `near` are the same place.
+struct Pair<'a> {
+    doc: &'a Document,
+    a: &'a ModelBody,
+    b: &'a ModelBody,
     moved: &'a Mat,
     near: f64,
 }
 
-impl Onto<'_> {
-    /// Whether `other`, a point of the one body, is where `own` is on the other.
+impl Pair<'_> {
+    /// Whether `other`, a point of `b`, is where `own` is on `a`.
     fn same_place(&self, own: Vec3, other: Vec3) -> bool {
         own.dist(crate::apply_point(self.moved, other)) <= self.near
+    }
+
+    /// The faces of `a` that are face `face` of `b`: the one with its name, else those at its place.
+    fn faces_on_a(&self, face: usize) -> Vec<usize> {
+        let (own, other) = (crate::naming::face_names(self.a), crate::naming::face_names(self.b));
+        if let Some(named) = other.get(face).filter(|name| !name.is_empty()).and_then(|name| own.iter().position(|n| n == name)) {
+            return vec![named];
+        }
+        let Ok(inside) = self.b.body.point_inside_face(face) else { return Vec::new() };
+        crate::appearance::faces_within(self.a, crate::apply_point(self.moved, inside), self.near)
     }
 }
 
 /// A record the design keeps for a body.
 trait Kept: PartialEq {
     /// Whether `other`, kept for another body, says the same of it.
-    fn alike(&self, other: &Self, _onto: &Onto<'_>) -> bool {
+    fn alike(&self, other: &Self, _pair: &Pair<'_>) -> bool {
         self == other
     }
 }
@@ -50,25 +64,25 @@ impl Kept for String {}
 impl Kept for crate::appearance::Look {}
 impl Kept for crate::CollisionShape {}
 impl Kept for crate::config::ConfigFaceTarget {
-    fn alike(&self, other: &Self, onto: &Onto<'_>) -> bool {
-        self.name == other.name || onto.same_place(self.point, other.point)
+    fn alike(&self, other: &Self, pair: &Pair<'_>) -> bool {
+        self.name == other.name || pair.same_place(self.point, other.point)
     }
 }
 
 /// Records the design keeps by body name.
 trait ByBody {
     fn forget(&mut self, gone: &BTreeSet<String>);
-    /// Whether bodies `a` and `b` have the same records, `onto` laying `b` on `a`.
-    fn alike(&self, a: &str, b: &str, onto: &Onto<'_>) -> bool;
+    /// Whether the two bodies of `pair` have the same records.
+    fn alike(&self, pair: &Pair<'_>) -> bool;
 }
 
 impl<V: Kept> ByBody for BTreeMap<String, V> {
     fn forget(&mut self, gone: &BTreeSet<String>) {
         self.retain(|name, _| !gone.contains(name));
     }
-    fn alike(&self, a: &str, b: &str, onto: &Onto<'_>) -> bool {
-        match (self.get(a), self.get(b)) {
-            (Some(a), Some(b)) => a.alike(b, onto),
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        match (self.get(&pair.a.name), self.get(&pair.b.name)) {
+            (Some(a), Some(b)) => a.alike(b, pair),
             (a, b) => a.is_none() && b.is_none(),
         }
     }
@@ -78,8 +92,8 @@ impl ByBody for BTreeSet<String> {
     fn forget(&mut self, gone: &BTreeSet<String>) {
         self.retain(|name| !gone.contains(name));
     }
-    fn alike(&self, a: &str, b: &str, _onto: &Onto<'_>) -> bool {
-        self.contains(a) == self.contains(b)
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        self.contains(&pair.a.name) == self.contains(&pair.b.name)
     }
 }
 
@@ -87,10 +101,14 @@ impl ByBody for Vec<crate::appearance::FaceLook> {
     fn forget(&mut self, gone: &BTreeSet<String>) {
         self.retain(|face| !gone.contains(&face.body));
     }
-    fn alike(&self, a: &str, b: &str, onto: &Onto<'_>) -> bool {
-        let of = |body: &str| self.iter().filter(|f| f.body == body).collect::<Vec<_>>();
-        let (own, other) = (of(a), of(b));
-        own.len() == other.len() && other.iter().all(|f| own.iter().any(|o| o.look == f.look && onto.same_place(o.point, f.point)))
+    /// Compared by what each face shows: the last look given to it, wherever on it that was picked.
+    fn alike(&self, pair: &Pair<'_>) -> bool {
+        if !self.iter().any(|f| f.body == pair.a.name || f.body == pair.b.name) {
+            return true;
+        }
+        let (own, other) = (pair.doc.authored_face_colors(pair.a), pair.doc.authored_face_colors(pair.b));
+        let on_a = |face: usize, look: &crate::appearance::Look| pair.faces_on_a(face).iter().any(|at| own.iter().any(|(i, l)| i == at && l == look));
+        own.len() == other.len() && other.iter().all(|(face, look)| on_a(*face, look))
     }
 }
 
@@ -190,10 +208,10 @@ impl Document {
     /// What [`Self::forget_bodies`] drops for a body that the design records otherwise for `a` than
     /// for `b`, a body of the same shape: `moved` takes `b`'s geometry onto `a`'s, and points on
     /// them within `near` are the same place.
-    pub fn body_records_unlike(&self, a: &str, b: &str, moved: &Mat, near: f64) -> Vec<&'static str> {
-        let onto = Onto { moved, near };
-        let mut unlike: Vec<&'static str> = BODY_RECORDS.iter().filter(|r| !(r.get)(self).alike(a, b, &onto)).map(|r| r.what).collect();
-        if self.configuration_cells(a) != self.configuration_cells(b) {
+    pub fn body_records_unlike(&self, a: &ModelBody, b: &ModelBody, moved: &Mat, near: f64) -> Vec<&'static str> {
+        let pair = Pair { doc: self, a, b, moved, near };
+        let mut unlike: Vec<&'static str> = BODY_RECORDS.iter().filter(|r| !(r.get)(self).alike(&pair)).map(|r| r.what).collect();
+        if self.configuration_cells(&a.name) != self.configuration_cells(&b.name) {
             unlike.push("configuration columns");
         }
         unlike

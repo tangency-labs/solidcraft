@@ -2272,7 +2272,7 @@ fn bring_history(
         // From the further placement's geometry to the body's, and out to the first one's.
         let moved = onto(old, p).zip(onto(first, at).and_then(|m| solidcraft_doc::mat_inverse(&m))).map(|(m, out)| solidcraft_doc::mat_mul(&out, &m));
         let unlike = match moved {
-            Some(m) => s.doc.body_records_unlike(&first.name, &old.name, &m, at_point_tolerance(first)),
+            Some(m) => s.doc.body_records_unlike(first, old, &m, at_point_tolerance(first)),
             None => vec!["what is set on it"],
         };
         if !unlike.is_empty() {
@@ -5197,6 +5197,112 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A pattern places all its copies again, from the placement it copies. When the linked design's
+    /// configuration suppresses that one, or a copy, the history comes in without the pattern, and
+    /// the plates shown stay where they are.
+    #[test]
+    fn break_link_keeps_the_copies_of_a_pattern_a_configuration_suppresses_a_placement_of() {
+        let dir = folder("break-link-suppressed-seed");
+        // By hand from the plate about (20, 10): three in all, 30 apart along Y; those again 60
+        // along X; or the plate 50 along Y copied twice, 60 apart along X.
+        let along_y = [("Plate:1", (20, 10)), ("Plate:2", (20, 40)), ("Plate:3", (20, 70))];
+        let along_x = [("Plate:1", (20, 10)), ("Plate:2", (20, 60)), ("Plate:3", (80, 60)), ("Plate:4", (140, 60))];
+        let both = [along_y[0], along_y[1], along_y[2], ("Plate:4", (80, 10)), ("Plate:5", (80, 40)), ("Plate:6", (80, 70))];
+        let again = ("solid.pattern.rectangular", json!({"features": ["Pat"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 60, "name": "Again"}));
+        let off = ("timeline.suppress", json!({"feature": "Pat", "suppressed": true}));
+        let cases = [
+            ("the first", false, None, "Plate:1", &along_y[..]),
+            ("a copy", false, None, "Plate:2", &along_y[..]),
+            ("the one picked", true, None, "Plate:2", &along_x[..]),
+            ("a copy of the one picked", true, None, "Plate:3", &along_x[..]),
+            ("a pattern of the pattern", false, Some(again), "Plate:2", &both[..]),
+            ("a suppressed pattern", true, Some(off), "Plate:2", &along_x[..2]),
+        ];
+        for (case, picked, more_steps, gone, all) in cases {
+            let more = if picked { vec![second_plate()] } else { Vec::new() };
+            save_rig(&dir.join("rig.sc"), &more);
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": dir.join("rig.sc")}));
+            let placement = |s: &Session, name: &str| s.doc.occurrences.iter().find(|o| o.name == name).unwrap().id;
+            if picked {
+                let path = [placement(&part, "Rig:1"), placement(&part, "Plate:2")];
+                run(
+                    &mut part,
+                    "solid.pattern.rectangular",
+                    json!({"occurrences": [path], "dir1": [1, 0, 0], "count1": 3, "spacing1": 60, "name": "Pat"}),
+                );
+            } else {
+                run(
+                    &mut part,
+                    "solid.pattern.rectangular",
+                    json!({"components": ["Plate"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30, "name": "Pat"}),
+                );
+            }
+            if let Some((command, params)) = more_steps {
+                run(&mut part, command, params);
+            }
+            let id = placement(&part, gone);
+            let everywhere: Vec<(i64, i64)> = all.iter().map(|(_, at)| *at).collect();
+            assert_eq!(shapes(&part), plates(&everywhere), "{case}: in the part");
+            run(&mut part, "config.configure", json!({"occurrences": [id]}));
+            run(&mut part, "config.row", json!({"name": "Default", "values": {format!("suppress_occurrence:{id}"): true}}));
+            run(&mut part, "config.activate", json!({"row": "Default"}));
+            run(&mut part, "file.save", json!({"path": dir.join("rig.sc")}));
+
+            let left: Vec<(i64, i64)> = all.iter().filter(|(name, _)| *name != gone).map(|(_, at)| *at).collect();
+            let want = plates(&left);
+            let mut s = Session::default();
+            let comp = run(&mut s, "component.insert_design", json!({"path": dir.join("rig.sc")}))["component"].as_u64().unwrap();
+            assert_eq!(shapes(&s), want, "{case}: linked");
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!((&out["history"], &out["warnings"]), (&json!(true), &json!([])), "{case}: {out}");
+            let said = out["notices"].to_string();
+            assert!(said.contains(&format!("placement {gone} was left out")) && said.contains("pattern Pat was left out"), "{case}: {out}");
+            assert_eq!(shapes(&s), want, "{case}");
+            assert_eq!(s.model.state().bodies.len(), 1, "{case}: one plate, however often it is placed");
+            // Built again from the file, they are still there.
+            run(&mut s, "file.save", json!({"path": dir.join("after.sc")}));
+            let mut reopened = Session::default();
+            run(&mut reopened, "doc.open", json!({"path": dir.join("after.sc")}));
+            assert_eq!(shapes(&reopened), want, "{case}: reopened");
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!((s.doc.links.len(), shapes(&s)), (1, want), "{case}: undone");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A pattern whose spacing another part of the linked design reads can't be left out: its
+    /// history is refused, and the link and its bodies stay.
+    #[test]
+    fn break_link_leaves_no_pattern_out_that_a_parameter_reads() {
+        let dir = folder("break-link-read-pattern");
+        save_rig(
+            &dir.join("rig.sc"),
+            &[("solid.pattern.rectangular", json!({"components": ["Plate"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 30, "name": "Pat"}))],
+        );
+        let mut part = Session::default();
+        run(&mut part, "doc.open", json!({"path": dir.join("rig.sc")}));
+        let spacing = part.doc.features.iter().find(|f| f.name == "Pat").unwrap().param_names[1].clone();
+        run(&mut part, "parameters.add", json!({"name": "gap", "expression": spacing}));
+        run(&mut part, "solid.box", json!({"length": "gap", "width": 4, "height": 4, "corner": [300, 0, 0], "body_name": "Pin"}));
+        let id = part.doc.occurrences.iter().find(|o| o.name == "Plate:2").unwrap().id;
+        run(&mut part, "config.configure", json!({"occurrences": [id]}));
+        run(&mut part, "config.row", json!({"name": "Default", "values": {format!("suppress_occurrence:{id}"): true}}));
+        run(&mut part, "config.activate", json!({"row": "Default"}));
+        run(&mut part, "file.save", json!({"path": dir.join("rig.sc")}));
+        // The first and third plate, and the pin of 30 x 4 x 4 mm, 300 along X.
+        let mut want = plates(&[(20, 10), (20, 70)]);
+        want.insert(0, [480, 31_500, 200, 200]);
+        let mut s = Session::default();
+        let comp = run(&mut s, "component.insert_design", json!({"path": dir.join("rig.sc")}))["component"].as_u64().unwrap();
+        assert_eq!(shapes(&s), want, "linked");
+        let out = run(&mut s, "component.break_link", json!({"component": comp}));
+        assert_eq!(out["history"], false, "{out}");
+        assert!(out["warnings"].to_string().contains("couldn't be brought in"), "{out}");
+        assert_eq!(shapes(&s), want);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// All that a further placement had set on it goes with its name, so Break Link says what: here
     /// each thing that is set by body name, on the second plate alone, then on the first alone.
     #[test]
@@ -5216,6 +5322,37 @@ mod tests {
                 assert!(said.contains(what), "second {on_second}, {what}: {out}");
             }
             assert!(!said.contains("appearance") && !said.contains("plastic rule"), "{out}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two placements painted alike have nothing to say, wherever on the face each was picked; and
+    /// the last look given to a face is the one it shows, so the same two in the other order differ.
+    #[test]
+    fn break_link_compares_the_looks_the_faces_of_two_placements_show() {
+        let dir = folder("break-link-placement-paint");
+        let (red, blue) = (json!([255, 0, 0]), json!([0, 0, 255]));
+        let second = "PB (Rig:1/Plate:2)";
+        // All on the top faces, 5 mm up: the first plate's about (20, 10), the second's about (20, 60).
+        let cases = [
+            ("other spots", vec![("PB", 10, 10, &red), (second, 30, 60, &red)], true),
+            ("painted over", vec![("PB", 10, 10, &red), ("PB", 30, 10, &blue), (second, 30, 60, &blue)], true),
+            ("other order", vec![("PB", 10, 10, &red), ("PB", 30, 10, &blue), (second, 30, 60, &blue), (second, 10, 60, &red)], false),
+            ("other look", vec![("PB", 10, 10, &red), (second, 10, 60, &blue)], false),
+            ("one alone", vec![(second, 10, 60, &red)], false),
+        ];
+        for (case, paints, alike) in cases {
+            let (mut s, comp) = insert_rig(&dir, &[second_plate()]);
+            for (body, x, y, color) in paints {
+                run(&mut s, "appearance.assign", json!({"faces": [{"body": body, "point": [x, y, 5]}], "color": color}));
+            }
+            let out = run(&mut s, "component.break_link", json!({"component": comp}));
+            assert_eq!(out["history"], true, "{case}: {out}");
+            if alike {
+                assert_eq!(out["warnings"], json!([]), "{case}: {out}");
+            } else {
+                assert!(out["warnings"].to_string().contains("PB (Rig:1/Plate:2) (as PB: face appearances)"), "{case}: {out}");
+            }
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
