@@ -871,6 +871,10 @@ pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Optio
     Some(q0 + (q1 - q0) * 0.5)
 }
 
+/// Not in the fork (solidcraft#39425): the sine two directions meant to be one can be read apart by,
+/// a few units in the last place of their components.
+const SAME_DIRECTION: f64 = 8.0 * f64::EPSILON;
+
 /// Not in the fork (solidcraft#39425): the reach [`coaxial`] decides the axis of a round between
 /// `a` and `b` over, a ball of radius `ball` rolling at `at`: how far `at` lies from the quadrics'
 /// points (at least the ball's radius), over which a lean of `tol / reach` moves a point by `tol`.
@@ -882,7 +886,9 @@ pub fn lines_meet(p0: Point3, d0: Vec3, p1: Point3, d1: Vec3, tol: f64) -> Optio
 /// the cone's apex is has no part in it: that of a wall leaning 1e-9 is 2.5e10 mm away, `tol` over
 /// that is less than the rounding of two directions, and the plane that closes the wall was read
 /// as slanted by chance. A wider cone is judged from its apex, as before: there a plane off square
-/// gives a conic that is exact.
+/// gives a conic that is exact. But never over so far that `tol` leaves less lean than the rounding
+/// of two directions (`SAME_DIRECTION`): the apex of a disc 1 m in radius leaning 1.2e-8 is 8e10
+/// mm away, and its square end was read as slanted by chance as well.
 #[must_use]
 pub fn coaxial_reach(a: &BlendQuadric, b: &BlendQuadric, at: Point3, ball: f64, tol: f64) -> f64 {
     use QuadricKind as Q;
@@ -901,7 +907,7 @@ pub fn coaxial_reach(a: &BlendQuadric, b: &BlendQuadric, at: Point3, ball: f64, 
     if circle * det::sin(cone.angle) <= tol {
         reach.min(circle.max(tol))
     } else {
-        reach
+        reach.min(circle.max(tol / SAME_DIRECTION))
     }
 }
 
