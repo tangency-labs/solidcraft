@@ -399,6 +399,7 @@ pub const COMMAND_GROUPS: &[&str] = &["app", "doc", "file", "plugin"];
 
 /// Commands outside the `file.` family that read or write files.
 const FILE_COMMANDS: &[&str] = &[
+    "annotation.compare",
     "assembly.propagate",
     "canvas.insert",
     "component.insert_design",
@@ -464,7 +465,8 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
-        "component.insert_design"
+        "annotation.compare"
+            | "component.insert_design"
             | "component.links"
             | "component.relink"
             | "component.replace_with_link"

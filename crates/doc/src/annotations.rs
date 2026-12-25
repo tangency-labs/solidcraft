@@ -181,10 +181,16 @@ pub struct ModelDatum {
 /// The face of `b` that a model annotation's face `name` finds, as [`Document::finds_one`] reads it:
 /// none when the name finds no face or several.
 pub fn annotated_face(b: &crate::ModelBody, name: &str) -> Option<usize> {
-    match crate::drawing::dimension::faces_named(b, name).0.as_slice() {
+    match annotated_faces(b, name).as_slice() {
         [face] => Some(*face),
         _ => None,
     }
+}
+
+/// Every face of `b` that a model annotation's face `name` finds: the one it names, or the pieces a
+/// later change cut that face into.
+pub fn annotated_faces(b: &crate::ModelBody, name: &str) -> Vec<usize> {
+    crate::drawing::dimension::faces_named(b, name).0
 }
 
 fn is_zero(v: &f64) -> bool {

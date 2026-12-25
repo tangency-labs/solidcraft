@@ -1378,6 +1378,7 @@ fn file_scopes_require_separate_read_and_write_approvals() {
     assert!(approved_file_folders(&[], &more_manifest, false).is_empty(), "a missing user grant confers no access");
 
     for command in [
+        "annotation.compare",
         "component.insert_design",
         "component.links",
         "component.relink",
