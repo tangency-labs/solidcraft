@@ -43,7 +43,7 @@ pub struct FaceAnchor {
     /// On a sheet metal panel past a bend, where that bend lay in the flat pattern when `coordinates` and
     /// `x_axis` were taken: the sketch keeps its place from the bend (#39066). An anchor of a
     /// design saved without it keeps its place from the flat pattern's origin until the design is
-    /// next edited ([`Document::hold_sheet_sketches`]).
+    /// next edited ([`Document::with_sheet_holds`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub held: Option<crate::BendHold>,
 }
@@ -57,6 +57,25 @@ pub struct KeptFace {
     /// from it, so what is on the face follows it to where an edit has put it since.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame: Option<Plane>,
+}
+
+/// What holds each sketch an older design keeps on a sheet metal panel to the panel's bend, by the
+/// sketch's feature, with the attachment it was worked out for ([`Document::find_sheet_holds`]).
+/// Kept with the open design and never saved: a sketch that is rolled back or suppressed when the
+/// design is first edited is not in the model any more, and is held all the same.
+#[derive(Clone, Debug, Default)]
+pub struct SheetHolds(std::collections::BTreeMap<u64, (FaceAnchor, crate::BendHold)>);
+
+impl SheetHolds {
+    fn knows(&self, feature: u64, anchor: &FaceAnchor) -> bool {
+        self.0.get(&feature).is_some_and(|(known, _)| known == anchor)
+    }
+}
+
+/// The plane and attachment of a sketch on a face that saves nothing of a bend.
+fn unheld(feature: &Feature) -> Option<(&PlaneRef, &FaceAnchor)> {
+    let FeatureKind::Sketch { plane, .. } = &feature.kind else { return None };
+    plane_face_anchor(plane).filter(|anchor| anchor.held.is_none()).map(|anchor| (plane, anchor))
 }
 
 impl FaceAnchor {
@@ -1351,35 +1370,50 @@ impl Document {
         anchor.held = crate::sheet_bend_hold::hold_of(state, body, index).filter(|held| !held.is_flat_origin());
     }
 
-    /// The design with each sketch an older design keeps on a sheet metal panel held to the panel's
-    /// bend, where `model`, as evaluated before an edit, has it: no sketch moves, and from this edit
-    /// on each stays with its bend (#39066). A sketch `model` has elsewhere than its attachment
-    /// puts it (an undo brought the attachment back) is left as it is. `None` when none is held.
-    pub fn hold_sheet_sketches(&self, model: &Model) -> Option<Document> {
+    /// Work out for each sketch an older design keeps on a sheet metal panel what holds it to the
+    /// panel's bend, as `model` was last evaluated, and add it to `holds` (#39066). A sketch `model`
+    /// has elsewhere than its attachment puts it (an undo brought the attachment back) is left out.
+    pub fn find_sheet_holds(&self, model: &Model, holds: &mut SheetHolds) {
         if model.state().surface_sheets.is_empty() {
-            return None;
+            return;
         }
-        let mut found = Vec::new();
+        // The sketches as they were evaluated: the marker or a suppression may have been set since.
+        let mut active: Option<Document> = None;
         for feature in &self.features {
-            let FeatureKind::Sketch { plane, .. } = &feature.kind else { continue };
-            let Some(anchor) = plane_face_anchor(plane).filter(|anchor| anchor.held.is_none()) else { continue };
+            let Some((plane, anchor)) = unheld(feature).filter(|(_, anchor)| !holds.knows(feature.id, anchor)) else { continue };
             let Some(was) = model.result(feature.id).and_then(|result| result.state.sketch(feature.id)).map(|sketch| sketch.plane) else { continue };
             let state = model.state_before(feature.id);
             if !state.surface_sheets.iter().any(|sheet| sheet.body == anchor.target.body) {
                 continue;
             }
-            let Some(held) = self.anchor_hold(anchor, &state).filter(|held| !held.is_flat_origin()) else { continue };
-            let Ok(now) = crate::state_in_face_anchor_frame(self, &state, anchor, feature.component)
-                .and_then(|framed| self.resolve_attached_plane(&self.evaluation_values(), plane, feature.component, &state, &framed))
+            let doc = active.get_or_insert_with(|| {
+                let mut doc = self.clone();
+                doc.marker = None;
+                doc.features.iter_mut().for_each(|f| f.suppressed = false);
+                doc
+            });
+            let Some(held) = doc.anchor_hold(anchor, &state) else { continue };
+            let Ok(now) = crate::state_in_face_anchor_frame(doc, &state, anchor, feature.component)
+                .and_then(|framed| doc.resolve_attached_plane(&doc.evaluation_values(), plane, feature.component, &state, &framed))
             else {
                 continue;
             };
             // Along the plane only: the edit may be the one that sets its offset from the face.
             let slid = cad_geom::vec_geom::line_point_distance(was.origin, was.normal(), now.origin);
             if slid <= 1e-6 && now.x.dist(was.x) <= 1e-9 && now.y.dist(was.y) <= 1e-9 {
-                found.push((feature.id, held));
+                holds.0.insert(feature.id, (anchor.clone(), held));
             }
         }
+    }
+
+    /// The design with each sketch of `holds` still attached as it was then held to its bend: from
+    /// this edit on it stays there. `None` when there is none.
+    pub fn with_sheet_holds(&self, holds: &SheetHolds) -> Option<Document> {
+        let held = |f: &Feature| {
+            let (known, held) = holds.0.get(&f.id)?;
+            unheld(f).filter(|(_, anchor)| *anchor == known && !held.is_flat_origin()).map(|_| *held)
+        };
+        let found: Vec<_> = self.features.iter().filter_map(|f| Some((f.id, held(f)?))).collect();
         if found.is_empty() {
             return None;
         }

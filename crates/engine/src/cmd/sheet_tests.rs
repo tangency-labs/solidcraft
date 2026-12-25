@@ -3587,12 +3587,39 @@ fn a_flange_sketch_saved_by_0_71_0_is_saved_as_it_was_until_the_design_is_edited
     set_length(&mut s, 120.0);
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
     unheld(&mut s, "back at a checkpoint");
+    let mut s = open();
+    run(&mut s, "timeline.rollback", json!({"feature": "P"}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    unheld(&mut s, "rolled back and forward");
 
     let mut s = open();
     set_length(&mut s, 120.0);
     assert_hole_in_end_flange(&s, 120.0);
     let design = saved(&mut s);
     assert!(saved_hold(&design, "K").is_some() && saved_hold(&design, "Q").is_none(), "{design}");
+
+    // The first edit made while `K` is out of the model: in the plate's sketch, with the timeline
+    // rolled back to before `K`, and with `K` suppressed.
+    let length = |to: f64| ("parameters.change", json!({"name": "length", "expression": to.to_string()}));
+    let edit = ("sketch.edit", json!({"sketch": "P"}));
+    let finish = ("sketch.finish", json!({}));
+    let suppress = |on: bool| ("timeline.suppress", json!({"feature": "K", "suppressed": on}));
+    let ways = [
+        ("a dimension in the plate's sketch", vec![edit.clone(), ("sketch.dimension", json!({"entities": ["l1"], "value": 120})), finish.clone()]),
+        ("the length in the plate's sketch", vec![edit, length(120.0), finish]),
+        ("rolled back", vec![("timeline.rollback", json!({"feature": "P"})), length(120.0), ("timeline.roll_to_end", json!({}))]),
+        ("suppressed", vec![suppress(true), length(120.0), suppress(false)]),
+    ];
+    for (what, steps) in ways {
+        let mut s = open();
+        for (command, params) in &steps {
+            run(&mut s, command, params.clone());
+        }
+        assert!((sketch_plane(&s, "K").origin.x - 120.0).abs() < 1e-6, "{what}: {:?}", sketch_plane(&s, "K"));
+        run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new"}));
+        assert_hole_in_end_flange(&s, 120.0);
+        assert!(saved_hold(&saved(&mut s), "K").is_some(), "{what}");
+    }
 }
 
 /// A sketch on a flange that stands on another flange keeps its place when the plate or the flange
