@@ -54,10 +54,12 @@ mod smlib {
     /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
     /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]), and so
+    /// is a cut or an intersection of one that holds more than it can ([`gained_material`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
-        let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
-        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let guarded = [a, b].into_iter().any(has_ball_face);
+        let wrong = |made: &Body| if op == BoolOp::Union { lost_a_piece(made, &[a, b]) } else { gained_material(made, a, b, op) };
+        let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(wrong));
         let contacts = || {
             solidcore_ops::session::settling_splits_held(
                 || boolean_as_read(a, b, op),
@@ -67,7 +69,10 @@ mod smlib {
             )
         };
         let made = settled(&[a, b], contacts, |r| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r));
-        if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
+        if lost(&made) {
+            return Err(if op == BoolOp::Union { lost_material() } else { added_material(op) });
+        }
+        made.map_err(|e| naming_a_fold(e, &[a, b]))
     }
 
     /// Whether `body` is a B-rep with a spherical face.
@@ -94,6 +99,31 @@ mod smlib {
         KernelError::Failed(
             "SMLib boolean: the joined body would hold less than its largest piece, so material was lost. Move or turn one of the pieces a little and join again".into(),
         )
+    }
+
+    /// Whether `body`, `a` cut by `b` or their intersection, holds more than `a`, or than the
+    /// smaller of the two, which neither can: a ball that touched a ring all round its hole within
+    /// the tolerance came back joined to it from an intersection (#31836). Measured as in
+    /// [`lost_a_piece`]; a sheet among them, which has no volume, says nothing.
+    fn gained_material(body: &Body, a: &Body, b: &Body, op: BoolOp) -> bool {
+        let holds = |b: &Body| b.measured_volume().ok().filter(|v| *v > 0.0);
+        let most = match op {
+            BoolOp::Intersect => holds(a).zip(holds(b)).map(|(a, b)| a.min(b)),
+            _ => holds(a),
+        };
+        holds(body).zip(most).is_some_and(|(volume, most)| volume > most * (1.0 + LOST))
+    }
+
+    /// The refusal of a cut or an intersection that [`gained_material`].
+    fn added_material(op: BoolOp) -> KernelError {
+        let than = if op == BoolOp::Intersect {
+            "the common part would hold more than the smaller body"
+        } else {
+            "the cut body would hold more than it did before"
+        };
+        KernelError::Failed(format!(
+            "SMLib boolean: {than}, so the two were put together wrongly. Move or turn one of the bodies a little and try again"
+        ))
     }
 
     /// `e`, with what to change where the kernel refused a union for lost material

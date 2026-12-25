@@ -7191,3 +7191,73 @@ fn issue_35263_parallel_cylinders_overlapping_by_2e_5() {
     }
     assert!(failed.is_empty(), "#35263 failures ({}):\n{}", failed.len(), failed.join("\n"));
 }
+
+/// A ring split by a coaxial cylinder's wall that stops 0.00002 or 0.00003 mm short of its outer
+/// equator, by the wall alone and by the whole cylinder: the thin ring outside comes off (#31836).
+/// Its section is the circle's segment of depth d, 4/3 d sqrt(2 r d) to a part in a million.
+#[test]
+fn a_ring_splits_at_a_coaxial_wall_a_hair_inside_its_equator() {
+    let (major, minor) = (30.0, 8.0);
+    let whole = 2.0 * PI * PI * major * minor * minor;
+    for d in [2e-5, 3e-5] {
+        let ring = torus(Vec3::ZERO, major, minor).unwrap();
+        let tool = cylinder(Vec3::new(0.0, 0.0, -16.0), Vec3::Z, major + minor - d, 32.0).unwrap();
+        let wall = tool.faces(0.01).unwrap().iter().position(|f| f.plane_normal.is_none()).unwrap();
+        let thin = 2.0 * PI * (major + minor) * 4.0 / 3.0 * d * (2.0 * minor * d).sqrt();
+        for (by, parts) in [
+            ("the wall", split_body(&ring, &SplitTool::Face { body: &tool, face: wall }).unwrap()),
+            ("the cylinder", split_body_by_faces(&ring, &tool, wall, &[wall]).unwrap()),
+        ] {
+            let mut volumes: Vec<f64> = parts.iter().map(|p| measure(p).unwrap().volume).collect();
+            volumes.sort_by(f64::total_cmp);
+            assert!(parts.iter().all(|p| p.validity().is_empty()), "{d} by {by}");
+            let [small, large] = volumes[..] else { panic!("{d} by {by}: {volumes:?}") };
+            assert!(rel(small, thin) < 1e-2 && (small + large - whole).abs() < 1e-7 * whole, "{d} by {by}: {volumes:?}, not {thin}");
+        }
+    }
+}
+
+/// A ball in a ring's hole that touches it all round within the tolerance has nothing in common
+/// with it, and a ball inside a ring that comes a hair out of its top takes away its own volume at
+/// most: the first came back as ring and ball joined, or the whole ring, the second as the ring
+/// with the ball added to it (#31836). Refused, or right.
+#[test]
+fn a_ball_that_barely_touches_a_ring_adds_nothing_to_a_cut_or_an_intersection() {
+    let turned = (Vec3::new(-0.6313696762399654, -0.6224841973312984, 0.13010688176145155), 134.148_f64.to_radians());
+    for (major, minor, radius, x, turn) in [
+        (84.065, 44.169, 39.89600118147891, 0.0000023539121783706815, None),
+        (178.569, 86.735, 91.8340272332382, 0.00008715952607967293, Some(turned)),
+    ] {
+        let put = |b: Body| match turn {
+            None => b,
+            Some((axis, angle)) => transform(&b, Vec3::ZERO, Vec3::ZERO, axis, angle).unwrap(),
+        };
+        let (ring, ball) = (put(torus(Vec3::ZERO, major, minor).unwrap()), put(sphere(Vec3::new(x, 0.0, 0.0), radius).unwrap()));
+        for (a, b) in [(&ring, &ball), (&ball, &ring)] {
+            match boolean(a, b, BoolOp::Intersect) {
+                Ok(Some(common)) => {
+                    let v = measure(&common).unwrap().volume;
+                    assert!(v < 1.0, "ring {major}: {v} mm3 in common");
+                }
+                Ok(None) => {}
+                Err(e) => println!("ring {major}: refused: {e}"),
+            }
+        }
+    }
+    // the ball comes out of the ring's top by 0.0000028 and by 0.00000011 mm
+    for (major, minor, radius, centre) in [
+        (40.94822558495079, 26.94395671384723, 5.702205865014795, Vec3::new(35.070048570693295, -21.138800150558016, 21.2417536260801)),
+        (4.211913192828581, 0.6380377728321607, 0.5231258681422802, Vec3::new(-1.6648977361336126, 3.8688923831169846, 0.11491201592245659)),
+    ] {
+        let (ring, ball) = (torus(Vec3::ZERO, major, minor).unwrap(), sphere(centre, radius).unwrap());
+        let want = measure(&ring).unwrap().volume - 4.0 / 3.0 * PI * radius * radius * radius;
+        match boolean(&ring, &ball, BoolOp::Cut) {
+            Ok(Some(left)) => {
+                let v = measure(&left).unwrap().volume;
+                assert!(rel(v, want) < 1e-6, "ring {major}: {v}, not {want}");
+            }
+            Ok(None) => panic!("ring {major}: nothing left"),
+            Err(e) => println!("ring {major}: refused: {e}"),
+        }
+    }
+}
