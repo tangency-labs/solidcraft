@@ -124,6 +124,8 @@
 //! along the wall of the slice taken off, and the two are within tolerance of each other over
 //! a wide strip. The edge then does not say which wall is inside the other; the curve does.
 //! With it dropped, no region of the result was left bounded (#39489).
+//! Some such parts build only without it, though, so an operation whose result does not stand is
+//! done once more with it dropped ([`crate::kernel::ContactReadings::dropping_shared_runs`]).
 //!
 //! F and G may be fitted nets here. The shared edge says where the boundary is, which is what
 //! the rule above needs an exact face for. The screw groove of #23570 shares no edge with its
@@ -607,9 +609,11 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
     let mut raises: Vec<(O, f64)> = Vec::new();
     for runs in near {
         k.check_cancelled(OP_SHARED)?;
-        if walls_cross(k, brep, &runs)? {
+        if walls_cross(k, brep, &runs)? || k.contact_readings().drops_shared_runs() {
             dropped.extend(runs.runs);
             raises.extend(runs.edges.into_iter().zip(runs.gaps));
+        } else {
+            k.contact_readings().note_shared_run_kept();
         }
     }
     for (e, gap) in raises {

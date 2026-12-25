@@ -179,6 +179,9 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether a curve beside an edge both operands have, along which their faces are tangent,
+    /// is that edge ([`Self::dropping_shared_runs`]).
+    drops_shared_runs: bool,
     crossings: AddedCrossings,
 }
 
@@ -397,6 +400,40 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// Whether a curve that leaves an edge both operands have and returns to it, where their two
+/// faces are tangent along that edge, is a second reading of the edge (not upstream,
+/// tangency-labs/solidcraft#39489), and whether one was kept.
+impl ContactReadings {
+    const SHARED_RUN_KEPT: u8 = 1 << 4;
+
+    /// These readings with every such curve taken for the edge and dropped. They note into the
+    /// same record.
+    #[must_use]
+    pub fn dropping_shared_runs(&self) -> Self {
+        Self {
+            drops_shared_runs: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether such a curve is dropped ([`Self::dropping_shared_runs`]).
+    pub(crate) const fn drops_shared_runs(&self) -> bool {
+        self.drops_shared_runs
+    }
+
+    /// Notes that such a curve was kept.
+    pub(crate) fn note_shared_run_kept(&self) {
+        self.given
+            .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
+    }
+
+    /// Whether such a curve was kept, so an operation that failed may succeed without it.
+    #[must_use]
+    pub fn kept_a_shared_run(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SHARED_RUN_KEPT != 0
     }
 }
 
