@@ -1,5 +1,7 @@
-//! How measured numbers scatter: a seeded random generator, the three distributions a tolerance
-//! band is read as, the normal distribution's probability, and quantiles and spread of samples.
+//! Samples that follow one another from a seed, the normal distribution's probability, and quantiles
+//! and spread of samples. How wide a tolerance spreads is [`ProcessKind::sigma`]'s. Its `Draws` give
+//! each trial its own numbers; here each sample takes the next ones of a single sequence, an order
+//! that published results depend on.
 //!
 //! Plain numbers in and out, and the same bits on every platform: `ln`, `cos` and `exp` are
 //! [`crate::det`]'s, everything else is `+ - * /` and `sqrt`, which IEEE 754 rounds one way only.
@@ -13,8 +15,11 @@
 //! rational approximation).
 
 use crate::det::DetMath;
+use crate::process_spread::{GOLDEN, ProcessKind, mix};
 
-/// Deterministic 64-bit `SplitMix64` generator, bit-identical on every platform.
+/// One `SplitMix64` sequence, its numbers taken one after another, bit-identical on every platform.
+/// The step and the mixing are [`process_spread`](crate::process_spread)'s; only the order of the
+/// draws is its own.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SplitMix64 {
     state: u64,
@@ -29,11 +34,8 @@ impl SplitMix64 {
 
     /// The next 64 random bits.
     pub fn next_u64(&mut self) -> u64 {
-        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
-        let mut z = self.state;
-        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        z ^ (z >> 31)
+        self.state = self.state.wrapping_add(GOLDEN);
+        mix(self.state)
     }
 
     /// Uniform sample strictly inside `(0, 1)`, so its logarithm is always finite.
@@ -49,48 +51,21 @@ impl SplitMix64 {
         let u2 = self.next_open_unit();
         (-2.0 * u1.det_ln()).sqrt() * (std::f64::consts::TAU * u2).det_cos()
     }
-}
 
-/// How a number scatters over a symmetric band `[-half, half]` about its middle.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Distribution {
-    /// Gaussian, with a chosen number of standard deviations from the middle to the band's edge.
-    #[default]
-    Normal,
-    /// Every value in the band equally likely.
-    Uniform,
-    /// Symmetric triangle, likeliest in the middle.
-    Triangular,
-}
-
-impl Distribution {
-    /// The standard deviation of a band `half` wide on each side. `sigma_level` is how many
-    /// standard deviations `half` spans; only [`Distribution::Normal`] reads it.
-    #[must_use]
-    pub fn std_dev(self, half: f64, sigma_level: f64) -> f64 {
+    /// One sample's distance from the middle of a tolerance that reaches `half` to each side.
+    /// `sigma` is the kind's standard deviation ([`ProcessKind::sigma`]); only
+    /// [`ProcessKind::Normal`] reads it. A tolerance without width draws nothing.
+    pub fn sample(&mut self, kind: ProcessKind, half: f64, sigma: f64) -> f64 {
         if half == 0.0 {
             return 0.0;
         }
-        match self {
-            Self::Normal => half / sigma_level,
-            Self::Uniform => half / 3.0_f64.sqrt(),
-            Self::Triangular => half / 6.0_f64.sqrt(),
-        }
-    }
-
-    /// One sample's distance from the band's middle. `sigma` is [`Distribution::std_dev`]'s; only
-    /// [`Distribution::Normal`] reads it. A band without width draws nothing from `rng`.
-    pub fn sample(self, rng: &mut SplitMix64, half: f64, sigma: f64) -> f64 {
-        if half == 0.0 {
-            return 0.0;
-        }
-        match self {
-            Self::Normal => rng.next_normal() * sigma,
-            Self::Uniform => (2.0 * rng.next_open_unit() - 1.0) * half,
-            Self::Triangular => {
+        match kind {
+            ProcessKind::Normal => self.next_normal() * sigma,
+            ProcessKind::Uniform => (2.0 * self.next_open_unit() - 1.0) * half,
+            ProcessKind::Triangular => {
                 // The sum of two independent U(0, 1) minus 1 has the symmetric triangular density
                 // on [-1, 1], with variance 1/6.
-                let t = rng.next_open_unit() + rng.next_open_unit() - 1.0;
+                let t = self.next_open_unit() + self.next_open_unit() - 1.0;
                 t * half
             }
         }
@@ -198,15 +173,12 @@ mod tests {
         assert_eq!(normal_cdf(f64::NAN), 0.0);
     }
 
-    /// Variances T^2/k^2, T^2/3 and T^2/6, and samples that stay in a bounded band.
+    /// A bounded tolerance's samples stay in it.
     #[test]
-    fn distributions_have_their_closed_form_spread() {
-        assert_eq!(Distribution::Normal.std_dev(0.5, 4.0), 0.125);
-        assert!((Distribution::Uniform.std_dev(3.0, 1.0).powi(2) - 3.0).abs() < 1e-15);
-        assert!((Distribution::Triangular.std_dev(6.0, 1.0).powi(2) - 6.0).abs() < 1e-14);
-        for d in [Distribution::Uniform, Distribution::Triangular] {
+    fn bounded_samples_stay_in_the_band() {
+        for kind in [ProcessKind::Uniform, ProcessKind::Triangular] {
             let mut rng = SplitMix64::new(3);
-            assert!((0..1000).all(|_| d.sample(&mut rng, 0.25, 0.0).abs() <= 0.25));
+            assert!((0..1000).all(|_| rng.sample(kind, 0.25, 0.0).abs() <= 0.25));
         }
     }
 
@@ -214,13 +186,12 @@ mod tests {
     #[test]
     fn an_empty_band_draws_nothing() {
         let mut rng = SplitMix64::new(9);
-        for d in [
-            Distribution::Normal,
-            Distribution::Uniform,
-            Distribution::Triangular,
+        for kind in [
+            ProcessKind::Normal,
+            ProcessKind::Uniform,
+            ProcessKind::Triangular,
         ] {
-            assert_eq!(d.sample(&mut rng, 0.0, 0.0), 0.0);
-            assert_eq!(d.std_dev(0.0, 3.0), 0.0);
+            assert_eq!(rng.sample(kind, 0.0, 0.0), 0.0);
         }
         assert_eq!(rng, SplitMix64::new(9));
     }
