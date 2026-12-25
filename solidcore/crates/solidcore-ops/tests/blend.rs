@@ -41823,9 +41823,9 @@ fn a_chamfer_by_two_distances_on_a_steep_rim_takes_off_its_own_volume() {
     use solidcore_ops::BooleanOp;
 
     all_fixes();
-    // the integral at sizes and a slope that one offset never crosses 0 at
+    // the integral at a slope where both offsets stay positive, worked out apart
     let shallow = slanted_rim_chamfer_volume(2.0, 45.0, true, [0.3, 0.4]);
-    assert!((shallow - 0.856_74).abs() < 1e-5, "{shallow}");
+    assert!((shallow - 0.856_744).abs() < 1e-6, "{shallow}");
     for slope in [45.0, 50.0, 63.0] {
         for hole in [true, false] {
             for sizes in [[0.3, 0.4], [0.4, 0.3]] {
