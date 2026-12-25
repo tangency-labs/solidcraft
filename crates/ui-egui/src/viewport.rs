@@ -5431,7 +5431,8 @@ pub(crate) fn sketch_scene_held(app: &SolveApp) -> bool {
 /// The camera changes only silhouette classification, never the body's mesh or GPU blocks.
 fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
     let mut outlines = std::mem::take(&mut app.viewport.wireframe);
-    if app.ui.visual_style != 2 {
+    // A body of which the section shows only the cut faces has no silhouette either.
+    if app.ui.visual_style != 2 || section_show::faces_only(app) {
         if outlines.model().is_some() {
             outlines.set_model(None, 0);
         }

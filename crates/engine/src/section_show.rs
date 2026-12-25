@@ -17,7 +17,7 @@ fn walls(planes: &[SectionPlane], slices: &BTreeMap<u64, f64>, show: SectionShow
     if show == SectionShow::Face
         && let [c] = walls[..]
     {
-        walls.push(SectionPlane { id: c.id, origin: c.origin - c.normal * SLICE_MIN_MM, normal: -c.normal });
+        walls.push(SectionPlane { id: c.id, origin: solidcraft_kernel::form_maths::translate(c.origin, c.normal, -SLICE_MIN_MM), normal: -c.normal });
     }
     walls
 }

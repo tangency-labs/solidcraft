@@ -447,6 +447,22 @@ fn settle_wireframe(app: &mut SolveApp) {
     panic!("wireframe work did not finish");
 }
 
+/// Two planes past the cylinder cut nothing of it: cut open it keeps its silhouette, as cut faces
+/// alone nothing of it is drawn, and its silhouette is back with the model.
+#[test]
+fn wireframe_draws_no_silhouette_of_a_model_shown_as_its_cut_faces() {
+    let mut app = wireframe_cylinder();
+    app.session.execute("inspect.section", &json!({"plane": {"origin": [0, 50, 0], "normal": [0, 1, 0]}})).unwrap();
+    app.session.execute("inspect.section", &json!({"plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}, "add": true})).unwrap();
+    for (show, silhouette) in [("model", true), ("face", false), ("outline", true)] {
+        app.session.execute("inspect.section", &json!({"show_as": show})).unwrap();
+        settle_wireframe(&mut app);
+        let drawn = app.viewport.sketch_slot.lock().unwrap().as_ref().unwrap().clone().merged();
+        assert_eq!(!drawn.lines.is_empty(), silhouette, "{show}");
+        assert_eq!(!build_scene(&app).merged().lines.is_empty(), silhouette, "the rims, {show}");
+    }
+}
+
 #[test]
 fn wireframe_silhouettes_follow_orbit_without_changing_rims_or_model_buffers() {
     let mut app = wireframe_cylinder();

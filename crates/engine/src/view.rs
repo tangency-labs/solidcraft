@@ -1561,7 +1561,7 @@ fn build_scene(
         .collect();
     let mut thread_markings = cosmetic_threads.then(|| crate::cosmetic_threads::Markings::new(&st.threads));
     // Where the section cuts each closed solid body, by its mesh in `sc.meshes`: their hatches.
-    let mut cuts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
+    let mut cut_parts: Vec<(usize, u64, Vec<(Vec3, Vec3)>)> = Vec::new();
     // A body at 0% display opacity (`browser.opacity`) is not drawn, so it is not meshed for it.
     let body_paths = track_motions.then(|| solidcraft_doc::world_body_paths(&s.doc, &s.model.state()));
     let mut tracked_ok = track_motions
@@ -1714,14 +1714,14 @@ fn build_scene(
             }
         }
         if cut_solid && !segments.is_empty() {
-            cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
+            cut_parts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
     // Parts are told apart on the first plane: a cut by another plane is seen along it there.
     if let Some(n) = section.first().map(|c| c.normal) {
         let parts: Vec<solidcraft_viewport::hatch::CutPart> =
-            cuts.iter().map(|(_, seed, segments)| solidcraft_viewport::hatch::CutPart { seed: *seed, segments }).collect();
-        for ((at, _, _), hatch) in cuts.iter().zip(solidcraft_viewport::hatch::hatches(&parts, n)) {
+            cut_parts.iter().map(|(_, seed, segments)| solidcraft_viewport::hatch::CutPart { seed: *seed, segments }).collect();
+        for ((at, _, _), hatch) in cut_parts.iter().zip(solidcraft_viewport::hatch::hatches(&parts, n)) {
             if let Some(m) = sc.meshes.get_mut(*at) {
                 m.hatch = hatch;
             }
@@ -1813,7 +1813,7 @@ pub fn outline_part(a: Vec3, b: Vec3, planes: &[SectionPlane], own: usize) -> Op
         }
         beyond = beyond.max(depth(a, c.origin) - room / 2.0);
     }
-    let (a, b) = (a + c.normal * beyond, b + c.normal * beyond);
+    let [a, b] = [a, b].map(|p| if beyond > 0.0 { solidcraft_kernel::form_maths::translate(p, c.normal, beyond) } else { p });
     (lo < hi).then(|| (a + (b - a) * lo, a + (b - a) * hi))
 }
 
@@ -2606,6 +2606,27 @@ mod tests {
             assert!((round - 5000.0).abs() < 0.01, "{cut}: {round}");
             assert!(lines.iter().flat_map(|l| &l.points).all(|p| walls.iter().all(|w| w.keeps(*p, 0.0))), "{cut}");
         }
+    }
+
+    /// Two parts that touch, cut open or as their cut faces alone: each has its own hatch in a
+    /// picture, in the colours its scene carries. With only the outlines nothing is hatched.
+    #[test]
+    fn the_show_choice_keeps_touching_parts_apart_by_their_hatch() {
+        let mut s = Session::default();
+        for x in [0, 20] {
+            s.execute("solid.box", &json!({"length": 20, "width": 30, "height": 20, "corner": [x, 0, 0], "operation": "new"})).unwrap();
+        }
+        let plane = json!({"origin": [0, 15, 0], "normal": [0, -1, 0]});
+        let cam = home_camera(&s).unwrap();
+        let mut hatches = |show: &str| {
+            s.execute("inspect.section", &json!({"plane": plane, "show_as": show})).unwrap();
+            scene(&s, &cam).unwrap().meshes.iter().map(|m| m.hatch).collect::<Vec<_>>()
+        };
+        let [cut_open, faces, outlines] = ["model", "face", "outline"].map(|show| hatches(show));
+        assert_eq!(cut_open.len(), 2);
+        assert_ne!(cut_open[0], cut_open[1]);
+        assert_eq!(faces, cut_open);
+        assert_eq!(outlines, vec![Default::default(); 2]);
     }
 
     /// Two planes, each with its own cut: a 40 × 30 × 20 box cut at Y 15 and X 20. As cut faces,
