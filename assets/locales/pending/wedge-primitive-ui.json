@@ -20,7 +20,7 @@
   "de": {
     "help.solid.wedge": "Erzeugt einen Keil aus Quadermaßen sowie den X- und Z-Bereichen seiner Fläche entlang Y, ausgehend von einem Eckpunkt. Für Rampen, verjüngte Blöcke und Dreiecksprismen ohne vorherige Skizze.",
     "ui.wedge_title": "KEIL",
-    "ui.wedge_top_face": "Oberfläche",
+    "ui.wedge_top_face": "Obere Fläche",
     "ui.wedge_top_x_min": "Oben X min",
     "ui.wedge_top_x_max": "Oben X max",
     "ui.wedge_top_z_min": "Oben Z min",

@@ -17,7 +17,7 @@
   "prefs.extra_navigation": "Ctrl+arrastar com o botão esquerdo no espaço vazio orbita; mantenha Espaço premido para fazer panorâmica.",
   "prefs.font": "Tipo de letra",
   "prefs.font_fallback": "Os glifos que faltam no tipo de letra escolhido recorrem ao tipo de letra incorporado, para que nenhuma etiqueta mostre uma caixa vazia.",
-  "prefs.font_sample": "Luís arguia à Júlia que «brações, fé, chá, óxido, pôr, zângão» · Ø12.50 mm · 45.0° · 0123456789",
+  "prefs.font_sample": "Luís arguia à Júlia que «brações, fé, chá, óxido, pôr, zângão» · ⌀12.50 mm · 45.0° · 0123456789",
   "prefs.font_unreadable": "Não foi possível ler o tipo de letra selecionado.",
   "prefs.gesture_orbit": "Orbitar",
   "prefs.gesture_pan": "Panorâmica",
