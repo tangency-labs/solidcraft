@@ -2199,16 +2199,16 @@ fn knot_line_turn(quilt: &Quilt, angle_tol: f64) -> SplineResult<f64> {
                 if m < space.degree() {
                     continue;
                 }
-                let normal = |t: f64, left: bool| -> SplineResult<Option<Vec3>> {
+                let tangents = |t: f64, left: bool| -> SplineResult<[Vec3; 2]> {
                     let [u, v] = if d == 0 { [x, t] } else { [t, x] };
                     let side = if d == 0 { [left, false] } else { [false, left] };
                     let by = |du: usize, dv: usize| -> SplineResult<Vec3> {
                         let row = patch.row_sided(u, v, du, dv, side)?;
                         Ok(row.iter().fold(Vec3::ZERO, |s, (i, j, c)| s + patch.at(*i, *j) * *c))
                     };
-                    Ok(by(1, 0)?.cross(by(0, 1)?).normalized())
+                    Ok([by(1, 0)?, by(0, 1)?])
                 };
-                let turn = |t: f64| -> SplineResult<Option<f64>> { Ok(normal(t, true)?.zip(normal(t, false)?).map(|(a, b)| a.cross(b).len())) };
+                let turn = |t: f64| -> SplineResult<Option<f64>> { Ok(solidcore_nurbs::spline::joint_turn(tangents(t, true)?, tangents(t, false)?)) };
                 let kept = [turn(0.0)?, turn(1.0)?].into_iter().flatten().all(|a| a <= angle_tol);
                 let count = 2 * station_count(other);
                 for i in 1..count {

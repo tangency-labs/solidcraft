@@ -569,6 +569,14 @@ pub fn bezier_segment(ctrl: &[HPoint], a: f64, b: f64) -> SplineResult<Vec<HPoin
     Ok(subdivide(&left, a / b).1)
 }
 
+/// The sine of the angle between the tangent planes two sides have where they meet, each given by
+/// its derivatives in u and v there; `None` where one has no normal.
+pub fn joint_turn(before: [Vec3; 2], after: [Vec3; 2]) -> Option<f64> {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let normal = |[du, dv]: [Vec3; 2]| du.cross(dv).normalized();
+    Some(normal(before)?.cross(normal(after)?).len())
+}
+
 /// Most times [`NurbsSurface::with_a_gentle_net`] halves the spans.
 const GENTLER_ROUNDS: usize = 3;
 
@@ -952,6 +960,18 @@ fn restrict_row(p: usize, knots: &[f64], ctrl: &[HPoint], range: [f64; 2]) -> Sp
 pub(crate) mod tests {
     use super::*;
     use cad_geom::vec_geom::Vec3Geom as _;
+
+    /// Two planes through the x axis, one of them leaning by 3 in 5 (sine 0.6), at any speed; in
+    /// one plane there is no turn, and a side whose derivatives run along one line has no normal.
+    #[test]
+    fn a_joint_turns_by_the_sine_between_its_tangent_planes() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let flat = [x, Vec3::new(0.0, 1.0, 0.0)];
+        let lean = [x * 7.0, Vec3::new(0.0, 8.0, 6.0)];
+        assert!((joint_turn(flat, lean).unwrap() - 0.6).abs() < 1e-15);
+        assert_eq!(joint_turn(flat, [x * 3.0, Vec3::new(2.0, 5.0, 0.0)]), Some(0.0));
+        assert_eq!(joint_turn(flat, [x, x * 2.0]), None);
+    }
 
     /// A quarter of a cylinder of radius 4 bends by 1/4 about its axis and not along it; the
     /// paraboloid `z = x^2 + y^2 / 4` most at its lowest point, the middle of its one span: by 2.
