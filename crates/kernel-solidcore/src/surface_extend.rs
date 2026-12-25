@@ -5093,7 +5093,7 @@ mod tests {
     }
 
     /// The upright sheet on the plane through `at` along x (`Vec3::X`) or y, `len` long, over z.
-    fn upright(at: Vec3, along: Vec3, len: f64, [z0, z1]: [f64; 2]) -> Body {
+    fn upright_from(at: Vec3, along: Vec3, len: f64, [z0, z1]: [f64; 2]) -> Body {
         let r = Region2 { outer: Loop2::polygon(&[Vec2::new(0.0, z0), Vec2::new(len, z0), Vec2::new(len, z1), Vec2::new(0.0, z1)]), holes: vec![] };
         patch_region(&Plane { origin: at, x: along, y: Vec3::Z }, &r).unwrap()
     }
@@ -5130,7 +5130,7 @@ mod tests {
             assert!(p.dist(at) < 1e-6 && (farthest - far).abs() < 1e-6 && edges == 1, "{p:?} {farthest} {edges}: {at:?} {far}");
         };
         for x in [45.0, 40.01, 400.0, 40.0, 30.0] {
-            let s = upright(Vec3::new(x, 10.0, 0.0), Vec3::Y, 15.0, [4.0, 20.0]);
+            let s = upright_from(Vec3::new(x, 10.0, 0.0), Vec3::Y, 15.0, [4.0, 20.0]);
             let (a, past) = up_to_whole(&s, Vec3::new(x, 17.5, 4.0), &base);
             assert!(rel(a, 300.0) < 1e-9, "x = {x}: {a}");
             if x > 40.0 {
@@ -5139,19 +5139,19 @@ mod tests {
                 assert!(past.is_none(), "x = {x}: {past:?}");
             }
         }
-        let s = upright(Vec3::new(20.0, 10.0, 0.0), Vec3::X, 30.0, [4.0, 20.0]);
+        let s = upright_from(Vec3::new(20.0, 10.0, 0.0), Vec3::X, 30.0, [4.0, 20.0]);
         let (a, past) = up_to_whole(&s, Vec3::new(35.0, 10.0, 4.0), &base);
         assert!(rel(a, 600.0) < 1e-9, "{a}");
         near(past, Vec3::new(46.25, 10.0, 0.0), 10.0);
         let hole = rect(10.0, 10.0, 20.0, 20.0);
         let holed = patch_region(&Plane::XY, &Region2 { outer: rect(0.0, 0.0, 40.0, 30.0), holes: vec![hole] }).unwrap();
         assert!(rel(area(&holed), 1100.0) < 1e-9);
-        let s = upright(Vec3::new(15.0, 12.0, 0.0), Vec3::Y, 6.0, [4.0, 20.0]);
+        let s = upright_from(Vec3::new(15.0, 12.0, 0.0), Vec3::Y, 6.0, [4.0, 20.0]);
         let (a, past) = up_to_whole(&s, Vec3::new(15.0, 15.0, 4.0), &holed);
         assert!(rel(a, 120.0) < 1e-9, "{a}");
         near(past, Vec3::new(15.0, 15.0, 0.0), 5.0);
         // An upright sheet under the flat one, its lower side down: it points away, and nothing stops it.
-        let below = upright(Vec3::new(45.0, 10.0, -30.0), Vec3::Y, 15.0, [4.0, 20.0]);
+        let below = upright_from(Vec3::new(45.0, 10.0, -30.0), Vec3::Y, 15.0, [4.0, 20.0]);
         let e = extend_surface(&below, &[Vec3::new(45.0, 17.5, -26.0)], &with(ExtendMode::Natural, ExtendLimit::UpToBody(&base), true)).unwrap_err();
         assert!(e.to_string().contains("never meets the body"), "{e}");
     }
@@ -5170,12 +5170,12 @@ mod tests {
     fn a_side_past_a_sheet_of_several_faces_goes_to_the_nearest_ones() {
         let bent = over_y(&[(0.0, 0.0), (20.0, 0.0), (40.0, 10.0)], 0.0, 30.0);
         assert_eq!(bent.face_count(), 2);
-        let end = upright(Vec3::new(45.0, 10.0, 0.0), Vec3::Y, 15.0, [20.0, 30.0]);
+        let end = upright_from(Vec3::new(45.0, 10.0, 0.0), Vec3::Y, 15.0, [20.0, 30.0]);
         let (a, past) = up_to_whole(&end, Vec3::new(45.0, 17.5, 20.0), &bent);
         assert!(rel(a, 262.5) < 1e-9, "{a}");
         let (at, far, edges) = past.unwrap();
         assert!(at.dist(Vec3::new(45.0, 17.5, 12.5)) < 1e-6 && (far - 31.25_f64.sqrt()).abs() < 1e-6 && edges == 1, "{at:?} {far} {edges}");
-        let side = upright(Vec3::new(0.0, 40.0, 0.0), Vec3::X, 40.0, [20.0, 30.0]);
+        let side = upright_from(Vec3::new(0.0, 40.0, 0.0), Vec3::X, 40.0, [20.0, 30.0]);
         let (a, past) = up_to_whole(&side, Vec3::new(20.0, 40.0, 20.0), &bent);
         assert!(rel(a, 1100.0) < 1e-9, "{a}");
         let (_, far, edges) = past.unwrap();
@@ -5187,10 +5187,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(two.face_count(), 2);
-        let across = upright(Vec3::new(45.0, 20.0, 0.0), Vec3::Y, 20.0, [20.0, 30.0]);
+        let across = upright_from(Vec3::new(45.0, 20.0, 0.0), Vec3::Y, 20.0, [20.0, 30.0]);
         let (a, past) = up_to_whole(&across, Vec3::new(45.0, 30.0, 20.0), &two);
         assert!(rel(a, 600.0) < 1e-9 && past.is_some_and(|(_, far, _)| (far - 5.0).abs() < 1e-6), "{a} {past:?}");
-        let joint = upright(Vec3::new(20.0, 30.0, 0.0), Vec3::X, 30.0, [20.0, 30.0]);
+        let joint = upright_from(Vec3::new(20.0, 30.0, 0.0), Vec3::X, 30.0, [20.0, 30.0]);
         let (a, past) = up_to_whole(&joint, Vec3::new(35.0, 30.0, 20.0), &two);
         assert!(rel(a, 900.0) < 1e-9 && past.is_some_and(|(_, far, _)| (far - 10.0).abs() < 1e-6), "{a} {past:?}");
 
@@ -5218,11 +5218,11 @@ mod tests {
     #[test]
     fn a_side_past_a_sheets_corner_does_not_depend_on_the_order_of_its_faces() {
         let short = floor(&[[0.0, 0.0], [10.0, 0.0], [10.0, 20.0], [0.0, 20.0]]);
-        let faces = |a: f64, b: f64| [a, b].map(|d| upright(Vec3::new(30.0, 25.0, 0.0), toward(d), 10.0, [-2.0, 2.0]));
+        let faces = |a: f64, b: f64| [a, b].map(|d| upright_from(Vec3::new(30.0, 25.0, 0.0), toward(d), 10.0, [-2.0, 2.0]));
         let turned =
             |b: &Body| crate::transform(b, Vec3::new(400.0, -300.0, 250.0), Vec3::ZERO, Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0), 0.7).unwrap();
         // A sheet on the extended side's middle, turned along with the rest to find the pick.
-        let marker = upright(Vec3::new(10.0, 10.0, 0.0), Vec3::X, 1.0, [0.0, 1.0]);
+        let marker = upright_from(Vec3::new(10.0, 10.0, 0.0), Vec3::X, 1.0, [0.0, 1.0]);
         let turned_short = turned(&short);
         let pick = turned(&marker)
             .record()
@@ -5266,7 +5266,7 @@ mod tests {
     ///   refused, not built to the sharp corner at (20, 0), 0.137 off the bend (1100).
     #[test]
     fn a_side_past_a_sheet_ends_on_its_narrow_faces_too_or_is_refused() {
-        let side = upright(Vec3::new(0.0, 40.0, 0.0), Vec3::X, 40.0, [25.0, 30.0]);
+        let side = upright_from(Vec3::new(0.0, 40.0, 0.0), Vec3::X, 40.0, [25.0, 30.0]);
         let at = Vec3::new(20.0, 40.0, 25.0);
         for (chain, want, count) in
             [(vec![(0.0, 20.0), (20.0, 0.0), (40.0, 20.0)], 800.0, 2), (vec![(0.0, 0.0), (20.0, 0.0), (21.0, 0.25), (40.0, 9.75)], 1104.875, 3)]
@@ -5312,7 +5312,7 @@ mod tests {
         assert!(up_to_whole(&s, at, &wall(vec![])).1.is_none());
 
         let along = Vec3::new(1.0, 2.0, 0.0) * (1.0 / 5f64.sqrt());
-        let part = upright(Vec3::new(20.0, 0.0, 0.0) + along * 8.0, along, 6.0, [-2.0, 2.0]);
+        let part = upright_from(Vec3::new(20.0, 0.0, 0.0) + along * 8.0, along, 6.0, [-2.0, 2.0]);
         let (a, past) = up_to_whole(&s, at, &part);
         assert!(rel(a, 500.0) < 1e-9, "{a}");
         let (p, far, edges) = past.unwrap();
@@ -5327,7 +5327,7 @@ mod tests {
     fn a_side_past_the_end_of_a_round_sheet_goes_to_its_cylinder() {
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: FRAC_PI_4, sweep: FRAC_PI_2 }];
         let round = crate::extrude_sheet(&Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z }, &[arc], -30.0, 0.0).unwrap();
-        let s = upright(Vec3::new(8.0, 10.0, 0.0), Vec3::Y, 10.0, [12.0, 20.0]);
+        let s = upright_from(Vec3::new(8.0, 10.0, 0.0), Vec3::Y, 10.0, [12.0, 20.0]);
         let (a, past) = up_to_whole(&s, Vec3::new(8.0, 15.0, 12.0), &round);
         assert!(rel(a, 140.0) < 1e-6, "{a}");
         let (at, far, edges) = past.unwrap();
@@ -5343,7 +5343,7 @@ mod tests {
     fn a_strip_past_a_sheets_border_and_the_sheet_grown_to_it() {
         let s = square20();
         let at = [Vec3::new(20.0, 10.0, 0.0)];
-        let beside = upright(Vec3::new(30.0, 25.0, 0.0), Vec3::Y, 6.0, [-2.0, 2.0]);
+        let beside = upright_from(Vec3::new(30.0, 25.0, 0.0), Vec3::Y, 6.0, [-2.0, 2.0]);
         for opts in [with(ExtendMode::Natural, ExtendLimit::UpToBody(&beside), true), law(0.0, ExtendLimit::UpToBody(&beside))] {
             let (out, notes) = extend_surface_noted(&s, &at, &opts).unwrap();
             assert!(rel(area(&out), 600.0) < 1e-9, "{}", area(&out));
@@ -5364,7 +5364,7 @@ mod tests {
     #[test]
     fn a_mutual_trim_does_not_reach_beside_a_sheet() {
         let bent = over_y(&[(0.0, 0.0), (20.0, 0.0), (40.0, 10.0)], 0.0, 30.0);
-        let side = upright(Vec3::new(5.0, 40.0, 0.0), Vec3::X, 30.0, [20.0, 30.0]);
+        let side = upright_from(Vec3::new(5.0, 40.0, 0.0), Vec3::X, 30.0, [20.0, 30.0]);
         let (a, _) = up_to_whole(&side, Vec3::new(20.0, 40.0, 20.0), &bent);
         // 30 · 30 less the triangle under the raised face from x = 20 to 35: 15 · 7.5 / 2.
         assert!(rel(a, 900.0 - 56.25) < 1e-9, "{a}");
