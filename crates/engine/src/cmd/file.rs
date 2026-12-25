@@ -3553,7 +3553,7 @@ fn write(
     }
     // Nor is a drawing file kept beside the design, which the save writes too.
     if !host_saving(s) {
-        super::drawing_file::check_writable(s)?;
+        super::drawing_file::check_writable(s, path)?;
     }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.

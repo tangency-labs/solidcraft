@@ -5899,6 +5899,41 @@ fn a_drawing_file_read_only_on_disk_is_not_replaced() {
     lock(false);
 }
 
+/// A save that would not change a read-only drawing file goes through: only the part changed, the
+/// drawing file asked for again as it is, or a copy saved to another file, which holds its drawings
+/// itself.
+#[test]
+fn a_save_that_changes_no_read_only_drawing_file_goes_through() {
+    let folder = Folder::new("drawing-file-read-only-unchanged");
+    let (part, file, copy) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("copy.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let lock = |read_only: bool| {
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(read_only);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    };
+    let (before, part_before) = (std::fs::read(&file).unwrap(), std::fs::read(&part).unwrap());
+    lock(true);
+
+    run(&mut s, "parameters.add", json!({"name": "only_the_part", "expression": "5 mm"}));
+    run(&mut s, "file.save", json!({}));
+    assert_ne!(std::fs::read(&part).unwrap(), part_before, "the part's change is saved");
+    assert!(!s.is_dirty());
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    run(&mut s, "file.save_as", json!({"path": copy}));
+    assert!(std::path::Path::new(&copy).is_file());
+    assert_eq!(std::fs::read(&file).unwrap(), before, "the copy holds the drawing; the drawing file is as it was");
+    // So the folder can be removed on Windows.
+    lock(false);
+}
+
 /// A drawing file opens only on the design it draws, and only a saved design keeps one.
 #[test]
 fn a_drawing_file_opens_only_on_the_design_it_draws() {
