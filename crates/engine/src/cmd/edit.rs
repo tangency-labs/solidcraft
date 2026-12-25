@@ -2600,6 +2600,27 @@ fn saved_face_names(st: &solidcraft_doc::ModelState, f: &Feature, kind: &Feature
         .collect()
 }
 
+/// `kind` as its new names are worked out. Offset Faces on every piece of a split face names the face
+/// itself (#29170), so a saved point that keeps its face is read where that face is now: from where it
+/// lay before, it could count as another piece and take in one that is not picked.
+fn at_saved_faces(st: &solidcraft_doc::ModelState, kind: &FeatureKind, kept: &[Option<String>]) -> FeatureKind {
+    let mut kind = kind.clone();
+    if let FeatureKind::OffsetFace { body, .. } = &kind {
+        let body = body.clone();
+        for (point, name) in kind.face_points_mut().into_iter().zip(kept) {
+            let Some(name) = name else { continue };
+            let on = match &body {
+                Some(b) => Some(b.0.clone()),
+                None => solidcraft_doc::naming::locate_face(st, name, *point).and_then(|hit| st.bodies.get(hit.body).map(|b| b.name.clone())),
+            };
+            if let Some((_, there)) = on.and_then(|b| solidcraft_doc::naming::face_pick_on_body(st, &b, name, *point)) {
+                *point = there;
+            }
+        }
+    }
+    kind
+}
+
 fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.edit";
     let id = feature_id(s, p.get("feature"), cmd)?;
@@ -3144,7 +3165,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
                 // Every point is a saved one whose face is there: the names stay as they were saved.
                 nf.face_names = kept.into_iter().flatten().collect();
             } else {
-                nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &nf.kind, nf.component)?;
+                let asked = at_saved_faces(&before, &nf.kind, &kept);
+                nf.face_names = solidcraft_doc::face_point_names(&s.doc, &before, &asked, nf.component)?;
                 // Names saved in an older form are not mixed with ones made now.
                 if !f.plain_face_names && !f.piece_face_names {
                     for (name, saved) in nf.face_names.iter_mut().zip(kept) {
