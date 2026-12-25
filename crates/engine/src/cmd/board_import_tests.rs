@@ -755,6 +755,33 @@ M02*
     assert_eq!((r3.slots, r3.skipped), (1, 1), "{r3:?}");
     assert!(r3.warnings.iter().any(|w| w.contains("1 holes or slots drilled twice")), "{:?}", r3.warnings);
 
+    // Explicit `NonPlated` metadata on a duplicate 0.4 mm hit wins over an earlier unknown hit
+    // (order-independent), cutting a hole instead of keeping it as a via.
+    let mut s4 = Session::default();
+    let unknown_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: None, via: None };
+    let nonplated_hit = DrillHit { at: v(5.0, 5.0), diameter: 0.4, plated: Some(false), via: None };
+    let r4 = build(
+        &mut s4,
+        &rectangle(Vec2::ZERO, 20.0, 10.0),
+        &Drills { hits: vec![unknown_hit, nonplated_hit], ..Drills::default() },
+        1.6,
+        Origin::File,
+    );
+    assert_eq!((r4.holes, r4.vias, r4.skipped), (1, 0, 1), "{r4:?}");
+
+    // Job-file `NonPlated` plating propagates to a 0.4 mm drill file with no in-file attribute.
+    let npth_dir = std::env::temp_dir().join(format!("solidcraft-board-x2-npth-{}", std::process::id())).join("JobNp");
+    let _ = std::fs::create_dir_all(&npth_dir);
+    let small_plain = "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.4*%\nD10*\nX5000000Y5000000D03*\nM02*\n";
+    let npth_job = r#"{"FilesAttributes": [{"Path": "plain-npth.gbr", "FileFunction": "NonPlated,1,2,NPTH,Drill"}]}"#;
+    for (name, text) in [("board-Edge_Cuts.gbr", outline), ("plain-npth.gbr", small_plain), ("board.gbrjob", npth_job)] {
+        std::fs::write(npth_dir.join(name), text).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let mut s5 = Session::default();
+    let r5 = s5.execute("file.insert_gerber", &json!({"set": npth_dir.to_string_lossy()})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((r5["holes"].as_u64(), r5["vias"].as_u64()), (Some(1), Some(0)), "{r5}");
+    let _ = std::fs::remove_dir_all(npth_dir.parent().unwrap_or(&npth_dir));
+
     let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
 }
 

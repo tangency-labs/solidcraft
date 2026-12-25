@@ -195,11 +195,18 @@ fn gerber_x2_drill_files_classify_and_read_as_drills() {
     assert_eq!(d_npth.hits, [crate::DrillHit { at: cad_values::Vec2::new(10.0, 5.0), diameter: 2.0, plated: Some(false), via: None }]);
     let d_plain = read_drill_file(plain).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(d_plain.hits, [crate::DrillHit { at: cad_values::Vec2::new(2.0, 3.0), diameter: 1.5, plated: None, via: None }]);
-    // KiCad Excellon with a `TF.FileFunction,Plated` comment still reads as Excellon.
-    let kicad = format!("M48\n; #@! TF.FileFunction,Plated,1,2,PTH\n{}", &DRILL[4..]);
-    let d_exc = read_drill_file(&kicad).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(d_exc.hits.len(), 1);
-    assert_eq!(d_exc.hits[0].diameter, 0.8);
+    // KiCad Excellon with a `TF.FileFunction,Plated` comment still reads as Excellon,
+    // including BOM-prefixed, lowercase, and commented `M48` headers.
+    for header in ["M48", "\u{feff}M48", "m48", "M48 ; Excellon header"] {
+        let kicad = format!("{header}\n; #@! TF.FileFunction,Plated,1,2,PTH\n{}", &DRILL[4..]);
+        let d_exc = read_drill_file(&kicad).unwrap_or_else(|e| panic!("{header:?}: {e}"));
+        assert_eq!(d_exc.hits.len(), 1, "{header:?}");
+        assert_eq!(d_exc.hits[0].diameter, 0.8, "{header:?}");
+    }
+    // Job file plating is retained on `SetFile` for drill layers without an in-file attribute.
+    let npth_job = r#"{"FilesAttributes": [{"Path": "plain.gbr", "FileFunction": "NonPlated,1,2,NPTH,Drill"}]}"#;
+    let s_npth = set(&[("board.gbrjob", npth_job), ("plain.gbr", plain)]);
+    assert_eq!(s_npth.file("plain.gbr").and_then(|f| f.plated), Some(false));
 }
 
 /// Bytes that are not a zip, a bad job file or binary files are refused or left out, never a panic.

@@ -682,6 +682,9 @@ impl Reader {
         let unit = self.unit();
         let mut out = Drills::default();
         for item in std::mem::take(&mut self.items) {
+            if item.clear {
+                continue;
+            }
             let (code, hit, line, arc) = match item.shape {
                 Shape::Flash(at, code) => (code, Some(at), None, None),
                 Shape::Stroke(Seg::Line(a, b), code) if dist(a, b) <= 1e-9 => (code, Some(a), None, None),
@@ -851,7 +854,7 @@ impl Reader {
             ExtendedCode::LoadPolarity(p) => {
                 self.clear = *p == Polarity::Clear;
                 if self.drill && self.clear {
-                    self.warn("Clear polarity (%LPC%) in a drill file is not supported; holes were read as drilled.".into());
+                    self.warn("Clear polarity (%LPC%) in a drill file is not supported; clear objects were skipped.".into());
                 }
             }
             ExtendedCode::ImagePolarity(ImagePolarity::Negative) if self.image || self.drill => {

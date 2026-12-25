@@ -790,6 +790,7 @@ X0Y0D02*
 X1000000Y0D01*
 G37*
 %LPC*%
+X1000000Y1000000D03*
 M02*
 ";
     let d = read_gerber_drills(text).unwrap_or_else(|e| panic!("{e}"));
@@ -808,6 +809,7 @@ M02*
     assert!(d.warnings.iter().any(|w| w.contains("non-round aperture D13")), "{:?}", d.warnings);
     assert!(d.warnings.iter().any(|w| w.contains("Regions")), "{:?}", d.warnings);
     assert!(d.warnings.iter().any(|w| w.contains("Clear polarity")), "{:?}", d.warnings);
+    assert!(d.hits.iter().all(|h| h.at != p(1.0, 1.0)), "clear-polarity flash must be skipped: {:?}", d.hits);
 }
 
 #[test]
