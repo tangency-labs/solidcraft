@@ -639,6 +639,40 @@ fn a_closed_spline_hole_in_a_roll_is_kept_when_it_converts() {
     }
 }
 
+/// #40578: a round hole of radius 3 drilled square through the half pipe of
+/// [`a_closed_spline_hole_in_a_roll_is_kept_when_it_converts`] is kept when it converts; 0.72.0 filled
+/// it in without a word. By hand as there, with `y = 3 cos a`, `z = 24 + 3 sin a`: it takes
+/// `(22² − 19.5²)/2 ∮ asin(y/22) dz`, 66.826 mm³. Its wall is two faces, as any closed edge's is, so
+/// the sheet has the pipe's six and those.
+#[test]
+fn a_round_hole_in_a_roll_is_kept_when_it_converts() {
+    let ring = 22.0 * 22.0 - 19.5 * 19.5;
+    let n = 20000;
+    let step = 2.0 * std::f64::consts::PI / f64::from(n);
+    let hole: f64 = (0..n).map(|k| f64::from(k) * step).map(|a| (3.0 * a.det_cos() / 22.0).det_asin() * 3.0 * a.det_cos() * step).sum();
+    let want = 30.0 * std::f64::consts::PI * ring - 0.5 * ring * hole;
+
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for r in [22, 20] {
+        run(&mut s, "sketch.arc.three_point", json!({"start": [0, -r], "through": [r, 0], "end": [0, r]}));
+    }
+    for e in [-1, 1] {
+        run(&mut s, "sketch.line", json!({"points": [[0, 22 * e], [0, 20 * e]]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "R", "distance": 60, "body_name": "Pipe"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 24], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "operation": "cut"}));
+    run(&mut s, "sheet.convert", json!({"body": "Pipe", "face": [22, 0, 5]}));
+    let body = &s.model.state().bodies[0].body;
+    let volume = solidcraft_kernel::measure(body).unwrap().volume;
+    assert!((volume - want).abs() < 0.1, "volume {volume}, by hand {want}");
+    assert_eq!(body.face_count(), 8);
+}
+
 /// #34064: a plate whose outline is one closed spline with a corner where it closes converts to
 /// sheet metal, weighted or plain. The conversion folds each smooth run of an outline as one edge,
 /// and here that run is the whole outline: one wall and two caps, one face fewer than a sewn solid

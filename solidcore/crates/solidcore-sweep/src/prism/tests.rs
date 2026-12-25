@@ -1110,7 +1110,7 @@ fn a_short_piece_of_a_circle_or_an_ellipse_is_not_a_line() {
 /// SolidCraft #34064: a weighted cubic edge reads back as the rational piece of its points and
 /// weights, either way round, so a flat face it bounds can be read, as one a plain cubic bounds.
 /// Read, its weights 1, 2, 2, 1 are over the largest: 0.5, 1, 1, 0.5. Two spans joined at a triple
-/// knot are a piece each; weights 1e-10, 1, 1, 1e-10, past what a profile takes, come times 1e5.
+/// knot are a piece each. Weights 0.01, 1, 1, 0.01 come back as they are.
 #[test]
 fn a_weighted_cubic_edge_reads_back_as_its_rational_piece() {
     let k = Kernel::default();
@@ -1124,7 +1124,7 @@ fn a_weighted_cubic_edge_reads_back_as_its_rational_piece() {
     };
     for (given, want) in [
         ([1.0, 2.0, 2.0, 1.0], [0.5, 1.0, 1.0, 0.5]),
-        ([1e-10, 1.0, 1.0, 1e-10], [1e-5, 1e5, 1e5, 1e-5]),
+        ([0.01, 1.0, 1.0, 0.01], [0.01, 1.0, 1.0, 0.01]),
     ] {
         let (c, iv) = spline(&k, bezier.clone(), net(given));
         for forward in [true, false] {

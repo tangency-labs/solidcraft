@@ -58,7 +58,8 @@ type Run = Vec<Seg2>;
 const ONE_FACE: f64 = 1.001e-5;
 
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
-/// one smooth curve is two.
+/// one smooth curve is two, and so is one with a single corner (a closed spline with a corner where
+/// it closes): a sewn edge does not end where it starts.
 fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
@@ -93,6 +94,14 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
                 tags.push(vec![source.get(i).cloned().flatten()]);
             }
         }
+    }
+    if let ([run], [row]) = (out.as_mut_slice(), tags.as_mut_slice())
+        && run.len() > 1
+    {
+        let half = run.len() / 2;
+        let (rest, rest_tags) = (run.split_off(half), row.split_off(half));
+        out.push(rest);
+        tags.push(rest_tags);
     }
     out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
 }
@@ -498,21 +507,8 @@ fn solid_of(
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         // Each run at both depths, once.
-        let mut runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
+        let runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
             c.loops().enumerate().map(|(li, l)| runs(l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect();
-        // A sheet that is one plate with nothing in it, its outline one run (a closed spline with a
-        // corner where it closes), would be two caps and one wall, and a sewn solid needs four
-        // faces: its wall is two.
-        if cells.len() == 1
-            && forms.is_empty()
-            && c.perforations.is_empty()
-            && let [outline] = runs.as_mut_slice()
-            && let [(run, source)] = outline.as_mut_slice()
-            && run.len() > 1
-        {
-            let rest = (run.split_off(run.len() / 2), source.clone());
-            outline.push(rest);
-        }
         let edges: Vec<Vec<[EdgeSpec; 2]>> =
             runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
