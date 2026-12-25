@@ -3275,11 +3275,12 @@ fn a_blend_that_fails_beside_a_loose_imported_edge_names_that_edge() {
 
 /// #39712: the fillet of an edge 300 times the file's accuracy off its face is built, and the
 /// check of the feature's result refuses it for the edges' tolerances: that refusal names the edge
-/// too, whether the check runs at the feature's end or with the step.
+/// too, whether the check runs at the feature's end or with the step. The part is as an import first
+/// shows it: once its own check has healed it, the fillet fails before there is a result to check.
 #[test]
 fn a_blend_refused_for_a_loose_edges_tolerance_names_the_edge() {
     use crate::validation::{Validation, check_kept, validating};
-    let part = accepted_part(&block_with_an_edge_bowed_off_its_top(3e-4));
+    let part = step_import_unchecked(&block_with_an_edge_bowed_off_its_top(3e-4)).unwrap().bodies.remove(0).body;
     let edge = [Vec3::new(10.0, 0.0, 10.0)];
     let (kept, deferred) = validating(Validation::EachFeature, || fillet(&part, &edge, 1.0));
     assert!(deferred);
