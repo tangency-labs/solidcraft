@@ -162,17 +162,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 super::check_same_body_frame(doc, st, &resolved_bodies, "aligned")?;
             }
-            for n in &resolved_bodies {
-                let i = st.bodies.iter().position(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-                if let Some(mb) = st.bodies.get_mut(i) {
-                    let nb = kernel::transform_matrix(&mb.body, m)?;
-                    // A rigid alignment keeps each face's identity. Carry the transform's
-                    // exact history, as Move does, instead of naming the result by overlap
-                    // with the body still at its old position (#20288).
-                    *mb = mb.remade(Traced::step(nb, &[&mb.traced()]));
-                    crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, mb, &m)?;
-                }
+            let mut moved = Vec::with_capacity(resolved_bodies.len());
+            for n in resolved_bodies {
+                let mb = st.bodies.iter_mut().find(|b| n == b.name).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
+                let nb = kernel::transform_matrix(&mb.body, m)?;
+                // A rigid alignment keeps each face's identity. Carry the transform's
+                // exact history, as Move does, instead of naming the result by overlap
+                // with the body still at its old position (#20288).
+                *mb = mb.remade(Traced::step(nb, &[&mb.traced()]));
+                crate::body_transfer_sheet::move_surface_sheet(&mut st.surface_sheets, mb, &m)?;
+                moved.push(n.0);
             }
+            // Copies of earlier features follow the same motion as the bodies (#40529).
+            st.moved.insert(f.id, MoveRecord { bodies: moved, motion: m });
             Ok(())
         }
         FeatureKind::Remove { bodies, body_features } => {

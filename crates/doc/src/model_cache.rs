@@ -531,8 +531,8 @@ struct Writer {
     /// map includes earlier features too; writing those points per state grows quadratically.
     named_faces: Vec<Json>,
     named_face_index: HashMap<(u64, Vec<[u64; 3]>), usize>,
-    /// Whether a feature Mirror or Pattern reads an in-place Move's record: only then do the
-    /// states keep `moved`, which grows with the Moves times the states after them (#32379).
+    /// Only keep `moved` if a feature Mirror or Pattern reads it. Its size grows with the
+    /// number of in-place motions times the states after them (#32379).
     keep_moved: bool,
 }
 
@@ -1026,7 +1026,8 @@ impl Model {
             return None;
         }
         kernel::guard("save the model", || {
-            let mut w = Writer { keep_moved: has_move_read_by_copier(doc), ..Writer::default() };
+            let move_records = move_record_version(doc);
+            let mut w = Writer { keep_moved: move_records.is_some(), ..Writer::default() };
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
@@ -1132,8 +1133,8 @@ impl Model {
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
-            if has_move_read_by_copier(doc) {
-                records["move_records"] = json!(1);
+            if let Some(version) = move_records {
+                records["move_records"] = json!(version);
             }
             if !doc.has_driven_params()
                 && !doc.has_capture_position_timeline()
@@ -1602,9 +1603,8 @@ impl SavedModel {
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
-                // Older saved models have none. A design whose feature copies read them is not
-                // adopted without the `move_records` mark; any other reads none, and a copier
-                // added later changes its Moves' fingerprints, so they are evaluated again.
+                // A copier added later changes earlier Moves' and Aligns' fingerprints, so
+                // they are evaluated again even when the saved states omitted their records.
                 moved: match s.get("moved") {
                     Some(v) => decode(v).map_err(invalid)?,
                     None => BTreeMap::new(),
@@ -2193,13 +2193,12 @@ impl Model {
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
             return Err(bad("saved model: tapped thread records need reevaluation"));
         }
-        // A model saved without the Moves' records (#32379), by an older build or another one,
-        // has nothing to place later copies of earlier features by: it is evaluated again. Only
-        // a design with a Mirror or Pattern of features after an in-place Move reads them; every
-        // other design is adopted as before. A model of another build is still shown as saved:
-        // the rebuild beside it evaluates the Moves again and says which bodies came out
-        // differently.
-        if fingerprints_match && has_move_read_by_copier(doc) && saved.records.get("move_records").and_then(Json::as_u64) != Some(1) {
+        // A model from another build can still be shown as saved while a fresh evaluation
+        // checks for differences. Only current results must have all the records copies read.
+        if fingerprints_match
+            && let Some(version) = move_record_version(doc)
+            && saved.records.get("move_records").and_then(Json::as_u64) != Some(version)
+        {
             return Err(bad("saved model: Move records need reevaluation"));
         }
         let mut states = saved.states()?;
@@ -2928,10 +2927,19 @@ fn cache_adopted_result(
     key.reached
 }
 
-/// Whether `doc` has an in-place Move whose record a later Mirror or Pattern of features reads
-/// (#32379): only such a design needs the Moves' records in its saved model.
-fn has_move_read_by_copier(doc: &Document) -> bool {
-    doc.features.iter().enumerate().any(|(at, f)| matches!(f.kind, FeatureKind::Move { copy: false, .. }) && crate::eval::copier_after(doc, at))
+/// Version 1 recorded in-place Moves (#32379). A copier after an Align needs version 2
+/// even if the design also has a Move, so its old cache already bears the mark (#40529).
+fn move_record_version(doc: &Document) -> Option<u64> {
+    let last = doc.features.iter().rposition(copies_features)?;
+    let mut version = None;
+    for f in doc.features.iter().take(last) {
+        match f.kind {
+            FeatureKind::Align { .. } => return Some(2),
+            FeatureKind::Move { copy: false, .. } => version = Some(1),
+            _ => {}
+        }
+    }
+    version
 }
 
 /// Whether `doc` has a tapped hole whose thread is cut into its wall.

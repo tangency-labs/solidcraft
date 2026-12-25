@@ -12952,6 +12952,68 @@ fn circular_pattern_sheet_fold_folds_every_petal_and_keeps_distinct_panel_names(
     assert_eq!(flat["bends"].as_array().unwrap().len(), 4, "four bends in flat pattern: {flat}");
 }
 
+/// Two 90° centreline bends in default steel. Each consumes B = (r + Kt)π/2 of the blank,
+/// but contributes a quarter circle at the mid-thickness radius to the volume. The upright
+/// spans the distance between bend lines less B, plus the two outer radii (5 mm each).
+fn check_aligned_fold(s: &Session, dx: f64, dz: f64, spacing: f64) {
+    let state = s.model.state();
+    let body = state.body("P").unwrap();
+    assert!(body.is_closed());
+    let m = body.measure().unwrap();
+    let allowance = (2.5 + 0.44 * 2.5) * PI / 2.0;
+    let volume = 60.0 * 2.5 * (100.0 - 2.0 * allowance + 3.75 * PI);
+    assert!((m.volume - volume).abs() < 1e-6, "volume {}", m.volume);
+    let x_min = dx + 35.0 + spacing + allowance / 2.0 - 5.0;
+    let z_max = dz + spacing - allowance + 10.0;
+    let (lo, hi) = (m.bbox.min, m.bbox.max);
+    for (got, want) in [(lo.x, x_min), (lo.y, 0.0), (lo.z, dz), (hi.x, dx + 100.0), (hi.y, 60.0), (hi.z, z_max)] {
+        assert!((got - want).abs() < 1e-6, "{got} vs {want} in {:?}", m.bbox);
+    }
+}
+
+/// #40529. The sheet moves once and its recorded bend line follows once, through the
+/// pattern's copy transform.
+fn pattern_aligned_fold(dx: f64, dz: f64) {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "S", "body_name": "P"}));
+    run(&mut s, "sheet.fold", json!({"points": [[35, 0, 0], [35, 60, 0]], "angle": 90, "position": "centerline", "fixed": [70, 30, 0], "name": "F"}));
+    run(&mut s, "solid.align", json!({"bodies": ["P"], "from": [0, 0, 0], "to": [dx, 0, dz]}));
+    let pat = run(&mut s, "solid.pattern.rectangular", json!({"features": ["F"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
+    assert!(pat["warning"].is_null(), "{pat}");
+    check_aligned_fold(&s, dx, dz, 20.0);
+    assert_eq!(s.model.state().surface_sheets[0].sheet.panels.len(), 3);
+    let flat = run(&mut s, "sheet.flat_pattern", json!({}));
+    assert_eq!(flat["bends"].as_array().unwrap().len(), 2, "{flat}");
+}
+
+#[test]
+fn align_before_a_fold_pattern_in_x_keeps_the_full_height() {
+    pattern_aligned_fold(10.0, 0.0);
+}
+
+#[test]
+fn align_before_a_fold_pattern_in_z_keeps_the_copy_on_the_sheet() {
+    pattern_aligned_fold(0.0, 50.0);
+}
+
+/// The 0.72.0 CLI left the copy at x=55 while the seed moved to x=45. Both parts have
+/// the same volume, so the opening comparison must notice their different shapes.
+#[test]
+fn align_before_a_fold_pattern_saved_by_0_72_0_keeps_the_short_fold_until_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fold-pattern-after-align-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path, "reuse_import": false}));
+    check_aligned_fold(&s, 10.0, 0.0, 10.0);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    check_aligned_fold(&s, 10.0, 0.0, 10.0);
+    run(&mut s, "edit.undo", json!({}));
+    check_aligned_fold(&s, 10.0, 0.0, 20.0);
+}
+
 /// Rectangularly patterning a sheet-metal Fold replays copies in pattern order against the sheet
 /// left by earlier folds, and a copy whose bend line lands off the sheet reports a clean geometric
 /// error rather than refusing the feature type (#25429).
