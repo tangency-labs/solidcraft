@@ -1765,6 +1765,49 @@ fn insert_step(s: &mut Session, p: &Value) -> Result<Value> {
 /// waiting for SMLib's check of the imported parts while the check itself keeps running.
 const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of the imported parts; the check is still running";
 
+/// Maximum time `file.insert_step` waits for SMLib's check of the imported parts before returning
+/// the import with a warning while the check continues in the background (#35921).
+const IMPORT_CHECK_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+#[cfg(test)]
+thread_local! {
+    static IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> = const { std::cell::Cell::new(None) };
+}
+
+/// Tests: override [`IMPORT_CHECK_WAIT_TIMEOUT`] on the current thread for the duration of `f`.
+#[cfg(test)]
+#[cfg_attr(not(feature = "solidcore"), allow(dead_code))]
+pub(super) fn with_import_check_wait_timeout_for_tests<R>(timeout: std::time::Duration, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<std::time::Duration>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(|slot| slot.set(self.0));
+        }
+    }
+    let previous = IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(|slot| slot.replace(Some(timeout)));
+    let _reset = Reset(previous);
+    f()
+}
+
+fn import_check_wait_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(timeout) = IMPORT_CHECK_WAIT_TIMEOUT_OVERRIDE.with(std::cell::Cell::get) {
+        return timeout;
+    }
+    IMPORT_CHECK_WAIT_TIMEOUT
+}
+
+pub(super) fn import_check_timeout_warning(timeout: std::time::Duration) -> String {
+    let wait = if timeout.as_secs() >= 1 && timeout.subsec_nanos() == 0 {
+        format!("{} s", timeout.as_secs())
+    } else if timeout.as_secs() >= 1 {
+        format!("{:.1} s", timeout.as_secs_f64())
+    } else {
+        format!("{} ms", timeout.as_millis())
+    };
+    format!("SMLib's check of the imported parts did not finish within {wait}; returning the import while the check continues in the background")
+}
+
 /// Wait for SMLib's check of the parts the import that answered `out` read into `s`, which runs on
 /// after the read (#17697), take the parts it healed, and add each part it finds needs repair to
 /// the reply's warnings. Without this, such a part came in with only the reader's notes said: the
@@ -1772,18 +1815,39 @@ const IMPORT_CHECK_WAIT_STOPPED: &str = "stopped waiting for SMLib's check of th
 /// check ([`Session::answers_import_checks`]).
 ///
 /// The wait polls the caller's stop (`stop`, this thread's kernel stop token and
-/// evaluation progress watch): on a stop it returns the import without the check's warnings, with
-/// [`IMPORT_CHECK_WAIT_STOPPED`], and leaves any shared check running.
+/// evaluation progress watch) and is bounded by [`IMPORT_CHECK_WAIT_TIMEOUT`]: on a stop it returns
+/// the import without the check's warnings, with [`IMPORT_CHECK_WAIT_STOPPED`]; on a timeout it
+/// returns with a warning naming the limit while leaving any shared check running (#35921).
 fn add_import_check_warnings(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value) {
+    add_import_check_warnings_with_timeout(s, stop, out, import_check_wait_timeout());
+}
+
+fn add_import_check_warnings_with_timeout(s: &mut Session, stop: &solidcraft_kernel::Stop, out: &mut Value, timeout: std::time::Duration) {
     let Some(feature) = out["feature"].as_u64() else { return };
     let Some(report) = s.model.result(feature).and_then(|r| r.import_report.clone()) else { return };
-    match report.checks.wait_until(|| stop.is_stopped() || solidcraft_doc::progress::cancelled()) {
+    let started = web_time::Instant::now();
+    let timed_out = std::cell::Cell::new(false);
+    let wait = report.checks.wait_until(|| {
+        if stop.is_stopped() || solidcraft_doc::progress::cancelled() {
+            return true;
+        }
+        if started.elapsed() >= timeout {
+            timed_out.set(true);
+            return true;
+        }
+        false
+    });
+    match wait {
         solidcraft_kernel::ImportCheckWait::Finished(_) => {}
         // A check a token stopped (Cancel) keeps nothing it found: the import stays as read.
         solidcraft_kernel::ImportCheckWait::Cancelled => return,
         solidcraft_kernel::ImportCheckWait::Stopped => {
             if let Some(warnings) = out.get_mut("warnings").and_then(Value::as_array_mut) {
-                warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+                if timed_out.get() && !stop.is_stopped() && !solidcraft_doc::progress::cancelled() && !solidcraft_kernel::watch::cancelled() {
+                    warnings.push(Value::from(import_check_timeout_warning(timeout)));
+                } else {
+                    warnings.push(Value::from(IMPORT_CHECK_WAIT_STOPPED));
+                }
             }
             return;
         }

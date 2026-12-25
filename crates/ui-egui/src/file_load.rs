@@ -396,6 +396,8 @@ struct Running {
     ready: Option<Job>,
     /// The sketch open when it started (an insert into it): still open, it doesn't keep it waiting.
     sketch: Option<u64>,
+    /// When this finished result entered [`FileLoad::waiting`] (`Land::Wait`), to bound control-channel waits.
+    waiting_since: Option<web_time::Instant>,
 }
 
 /// A design opened from a file whose model cache another build of SolidCraft computed (an earlier
@@ -581,6 +583,9 @@ pub struct FileLoad {
     /// Tests: report the worker thread, then wait for the window's explicit release.
     #[cfg(test)]
     pub worker_gate: Option<(Sender<std::thread::ThreadId>, Receiver<()>)>,
+    /// Tests: override how long a control-channel waiting result waits before timing out.
+    #[cfg(test)]
+    pub(crate) waiting_timeout: std::time::Duration,
 }
 
 impl Default for FileLoad {
@@ -601,6 +606,21 @@ impl Default for FileLoad {
             hold_at: None,
             #[cfg(test)]
             worker_gate: None,
+            #[cfg(test)]
+            waiting_timeout: WAITING_TIMEOUT,
+        }
+    }
+}
+
+impl FileLoad {
+    fn waiting_timeout(&self) -> std::time::Duration {
+        #[cfg(test)]
+        {
+            self.waiting_timeout
+        }
+        #[cfg(not(test))]
+        {
+            WAITING_TIMEOUT
         }
     }
 }
@@ -1792,6 +1812,7 @@ fn start(app: &mut SolveApp) {
                 staged: None,
                 ready: None,
                 sketch: app.session.active_sketch,
+                waiting_since: None,
             })
         }
         Err(e) => {
@@ -1891,6 +1912,7 @@ fn start_staged(app: &mut SolveApp) {
         }),
         ready: None,
         sketch: app.session.active_sketch,
+        waiting_since: None,
         request,
     });
 }
@@ -2451,7 +2473,8 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         app.file_load.cancel_import_question();
         match land {
             Land::Wait => {
-                if let Some(running) = app.file_load.running.take() {
+                if let Some(mut running) = app.file_load.running.take() {
+                    running.waiting_since = Some(web_time::Instant::now());
                     app.file_load.waiting.push(running);
                 }
             }
@@ -2477,11 +2500,20 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     }
+    let waiting_timeout = app.file_load.waiting_timeout();
     // Land each waiting result that can go now, oldest first.
     let mut at = 0;
     while at < app.file_load.waiting.len() {
         let land = landing(app, &app.file_load.waiting[at]);
         if land == Land::Wait {
+            let timed_out = app.file_load.waiting[at].request.reply.is_some()
+                && app.file_load.waiting[at].waiting_since.get_or_insert_with(web_time::Instant::now).elapsed() >= waiting_timeout;
+            if timed_out {
+                let running = app.file_load.waiting.remove(at);
+                let reason = wait_reason(app, &running);
+                timed_out_waiting(app, running, reason);
+                continue;
+            }
             at += 1;
             continue;
         }
@@ -2725,6 +2757,74 @@ enum Land {
 /// How many times an insert runs again for a design that keeps changing before it gives up.
 const MAX_TRIES: u8 = 3;
 
+/// How long a control-channel file operation waits in `waiting` to land before timing out with
+/// the blocking cause. User-initiated operations (`reply.is_none()`) keep waiting indefinitely.
+const WAITING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn agent_background_open(app: &SolveApp, r: &Running) -> bool {
+    r.request.kind == Kind::Open
+        && r.request.chat_turn.is_some()
+        && !app.preferences.agent_follow_opened_tabs
+        && !app.edit_in_place.pending_matches(&r.request.path)
+}
+
+/// Explain why [`landing`] returned [`Land::Wait`] for `r`.
+fn wait_reason(app: &SolveApp, r: &Running) -> String {
+    let mut reasons = Vec::new();
+    if r.ready.is_none() {
+        reasons.push("worker result is not ready yet");
+    }
+    if app.docs.save_prompt_busy() {
+        reasons.push("save/close prompt is open");
+    }
+    if !agent_background_open(app, r) {
+        let checks_tab = provisional_tab(app, r).is_none() && !matches!(r.request.kind, Kind::Open | Kind::Recover { .. });
+        if checks_tab && r.request.tab.is_some_and(|tab| tab != app.docs.current_tab()) {
+            reasons.push("target design tab is not active");
+        }
+        if app.dialog.is_some() {
+            reasons.push("modal dialog open");
+        }
+        if app.tool.is_some() {
+            reasons.push("active tool");
+        }
+        if app.session.active_sketch.is_some_and(|sketch| r.sketch != Some(sketch)) {
+            reasons.push("sketch open");
+        }
+        if app.applying.is_some() {
+            reasons.push("command applying");
+        }
+        if app.deferred.is_some() || !app.deferred_queue.is_empty() {
+            reasons.push("deferred rebuild running");
+        }
+        if app.delete_check.is_some() {
+            reasons.push("delete check running");
+        }
+        if app.pending_feature_edit.is_some() {
+            reasons.push("feature edit pending");
+        }
+        if app.saving.is_some() {
+            reasons.push("save in progress");
+        }
+        if app.file_picker.is_some() {
+            reasons.push("file picker open");
+        }
+        if app.control_job.is_some() {
+            reasons.push("another control job running");
+        }
+        if app.chat_jobs.job.is_some() {
+            reasons.push("background chat job running");
+        }
+        if app.agent.busy() {
+            reasons.push("agent busy");
+        }
+        if app.insert_design_options.is_some() {
+            reasons.push("insert design options dialog open");
+        }
+    }
+    if reasons.is_empty() { "waiting for the active design to become idle".to_string() } else { reasons.join(", ") }
+}
+
 /// The person isn't in the middle of something a design arriving would cut short: no dialog,
 /// tool or sketch open, nothing of theirs computing or being saved, no "save changes?" asked.
 fn quiet(app: &SolveApp, r: &Running) -> bool {
@@ -2749,19 +2849,10 @@ fn landing(app: &SolveApp, r: &Running) -> Land {
     let Some(job) = r.ready.as_ref() else { return Land::Wait };
     // An in-memory sheet reply is for the snapshot the worker started with. A written file is said
     // at once, whatever was done meanwhile: it is the design as it was asked for.
-    if r.cancelled()
-        || job.is_err()
-        || matches!(r.request.kind, Kind::ExportDxf | Kind::ExportMesh | Kind::Export { .. })
-        || r.request.sheet_in_reply()
-        || r.request.sheet_batch.is_some()
-    {
+    if r.cancelled() || job.is_err() || r.request.kind.exports() {
         return Land::Now;
     }
-    let agent_background_open = r.request.kind == Kind::Open
-        && r.request.chat_turn.is_some()
-        && !app.preferences.agent_follow_opened_tabs
-        && !app.edit_in_place.pending_matches(&r.request.path);
-    if agent_background_open {
+    if agent_background_open(app, r) {
         return if app.docs.save_prompt_busy() { Land::Wait } else { Land::Behind };
     }
     if app.preferences.file_operations_wait {
@@ -2898,6 +2989,17 @@ fn gone(app: &mut SolveApp, running: Running) {
     crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(e.into()));
     app.set_status(e, false);
     running.request.answer(Err(e.into()));
+}
+
+/// Answer a control-channel waiting result that stayed blocked past [`WAITING_TIMEOUT`].
+fn timed_out_waiting(app: &mut SolveApp, running: Running, reason: String) {
+    app.file_load.drop_warm(running.request.serial);
+    close_provisional(app, running.provisional.tab);
+    let command = running.request.command().0;
+    let msg = format!("timed out waiting to apply {command}: {reason}");
+    crate::operations::ended(app, &format!("file:{}", running.request.serial), Outcome::Failed(msg.clone()));
+    app.set_status(msg.clone(), true);
+    running.request.answer(Err(msg));
 }
 
 /// Answer a queued request whose design's tab was closed: it would wait for a number that never
@@ -3826,6 +3928,7 @@ mod tests {
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
     }
 
@@ -4968,6 +5071,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             h.app.file_load.operations().remove(0)
         };
@@ -5096,6 +5200,7 @@ M30
             staged: None,
             ready: Some(job),
             sketch: None,
+            waiting_since: None,
         };
         land_now(&mut h.app, running);
         assert!(Arc::ptr_eq(&before, &h.app.session.doc));
@@ -5211,6 +5316,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             // No worker result is available: drawing a frame must not wait for one.
             h.frames(4);
@@ -5253,6 +5359,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             tx.send(Ok(Made { session: other, result: json!({"visible":12}), thumbnail: false, configurations: None })).unwrap();
             h.frames(2);
@@ -5279,6 +5386,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             assert!(progress.is_cancelled());
         }
@@ -5398,6 +5506,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             if change_document {
                 app.session.execute("file.new", &serde_json::json!({"name":"Newer design"})).unwrap();
@@ -5451,6 +5560,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let mut saved = part();
             saved.provisional = true;
@@ -5546,6 +5656,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let mut saved = part();
             saved.provisional = true;
@@ -5627,6 +5738,7 @@ M30
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
         tick(&mut app, &crate::fonts::test_context());
         assert!(Arc::ptr_eq(&app.session.doc, &old));
@@ -5659,6 +5771,7 @@ M30
                 staged: None,
                 ready: None,
                 sketch: None,
+                waiting_since: None,
             });
             let (queued_tx, queued_rx) = std::sync::mpsc::channel();
             let mut queued = Request::new("queued.step", Kind::Open);
@@ -6202,6 +6315,7 @@ M30
             staged: None,
             ready: None,
             sketch: None,
+            waiting_since: None,
         });
         let (reply, answer) = std::sync::mpsc::channel();
         app.file_load.import_question =
@@ -6273,6 +6387,7 @@ M30
             staged: None,
             ready: Some(Ok(Made { session: solidcraft_engine_app::session(), result: json!({"ok": true}), thumbnail: false, configurations: None })),
             sketch: None,
+            waiting_since: None,
             request,
         };
 
@@ -6342,6 +6457,7 @@ M30
                 configurations: None,
             })),
             sketch: None,
+            waiting_since: None,
         };
         assert!(matches!(landing(&app, &r), Land::Wait));
         app.file_load.waiting.push(r);
