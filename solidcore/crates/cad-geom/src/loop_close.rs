@@ -24,6 +24,10 @@ use crate::vec_geom::Vec2Geom as _;
 /// one is no piece: rounding only.
 const FLUSH: f64 = 1e-12;
 
+/// How far (mm) apart two lines of a closed loop may run to be one line run out and back: a
+/// spike this narrow holds nothing.
+const SPIKE: f64 = 1e-9;
+
 /// An open chain of segments to close along a region's boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OpenChain {
@@ -205,6 +209,54 @@ fn boundary_arc(loop_segs: &[Seg2], (si, t0): (usize, f64), (ei, t1): (usize, f6
     out
 }
 
+/// The closed loop `segs` without the lines it runs out along and straight back over. A chain that
+/// runs on along the boundary (the wall of a cut that ends on the line of the material's own edge
+/// is one face with that edge's) meets the boundary walked the other way there: the stretch both
+/// run over bounds nothing, and a loop with it is no outline a region boolean can read.
+fn without_spikes(mut segs: Vec<Seg2>) -> Vec<Seg2> {
+    // Each pass that finds a spike leaves at least one segment fewer.
+    'again: loop {
+        let n = segs.len();
+        if n < 3 {
+            return segs;
+        }
+        for i in 0..n {
+            let k = (i + 1) % n;
+            let (Some(Seg2::Line { a, b }), Some(Seg2::Line { a: c, b: d })) =
+                (segs.get(i).copied(), segs.get(k).copied())
+            else {
+                continue;
+            };
+            let (out, back) = (b - a, d - c);
+            if b.dist(c) > SPIKE || out.dot(back) >= 0.0 {
+                continue;
+            }
+            // How far the shorter one's far end lies off the longer one.
+            let long = out.len().max(back.len());
+            if out.cross(back).abs() > SPIKE * long {
+                continue;
+            }
+            // What is left of the two runs from where the first starts to where the second ends.
+            if a.dist(d) <= SPIKE {
+                // Nothing: the one before ends where the one after starts.
+                let before = (i + n - 1) % n;
+                if let Some(Seg2::Line { b, .. }) = segs.get_mut(before) {
+                    *b = d;
+                }
+                segs.remove(i.max(k));
+                segs.remove(i.min(k));
+            } else {
+                if let Some(s) = segs.get_mut(i) {
+                    *s = Seg2::Line { a, b: d };
+                }
+                segs.remove(k);
+            }
+            continue 'again;
+        }
+        return segs;
+    }
+}
+
 /// Close `chains` along the boundary loops of `outline` (a region's outer loops and their holes).
 ///
 /// Each chain's start and end is put onto the nearest boundary loop, no further than `max_snap`
@@ -212,7 +264,8 @@ fn boundary_arc(loop_segs: &[Seg2], (si, t0): (usize, f64), (ei, t1): (usize, f6
 /// gets a line on). Each loop's chain ends, in the order the loop runs, must alternate an end and
 /// the start of the next chain: from each end the boundary is followed forward (an outer loop
 /// anticlockwise, a hole clockwise) to that start, and the chains and the stretches of boundary
-/// between them make the closed loops. Each loop must hold the probe point ([`OpenChain::probe`])
+/// between them make the closed loops, less any line that a loop runs out along and straight back
+/// over (where a chain runs on along the boundary). Each loop must hold the probe point ([`OpenChain::probe`])
 /// of each of its chains, else it was closed round the material instead of the hole.
 ///
 /// # Errors
@@ -308,7 +361,9 @@ pub fn close_chains(
                 break;
             }
         }
-        let closed = Loop2 { segs };
+        let closed = Loop2 {
+            segs: without_spikes(segs),
+        };
         let holds_probes = members
             .iter()
             .all(|&m| chains.get(m).is_some_and(|c| closed.contains(c.probe)));
@@ -516,6 +571,36 @@ mod tests {
             close_chains(&[near], &sheet(false), 0.0015),
             Err(ChainsRefused::EndTooFar)
         );
+    }
+
+    /// A notch whose chain runs on along the boundary, past the notch's own corner: the stretch the
+    /// chain and the boundary both run over is no part of the outline, whichever end runs on, and
+    /// round a corner of the sheet too. What is left is the notch, 2 x 3, and nothing more.
+    #[test]
+    fn a_chain_that_runs_on_along_the_boundary_closes_without_a_spike() {
+        let past_the_end = [(6.0, 0.0), (6.0, 3.0), (4.0, 3.0), (4.0, 0.0), (1.0, 0.0)];
+        let past_the_start = [(9.0, 0.0), (6.0, 0.0), (6.0, 3.0), (4.0, 3.0), (4.0, 0.0)];
+        let round_a_corner = [
+            (6.0, 0.0),
+            (6.0, 3.0),
+            (4.0, 3.0),
+            (4.0, 0.0),
+            (0.0, 0.0),
+            (0.0, 5.0),
+        ];
+        for points in [&past_the_end[..], &past_the_start, &round_a_corner] {
+            let closed = close_chains(&[chain(points, (5.0, 1.5))], &sheet(false), 1e-3).unwrap();
+            assert_eq!(closed.loops.len(), 1);
+            let l = &closed.loops[0];
+            assert!((area(l) - 6.0).abs() < 1e-9, "{}", area(l));
+            assert_eq!(l.segs.len(), 4, "{l:?}");
+            for s in &l.segs {
+                assert!(
+                    (s.length() - 2.0).abs() < 1e-9 || (s.length() - 3.0).abs() < 1e-9,
+                    "{l:?}"
+                );
+            }
+        }
     }
 
     /// A strip 4 wide cut across the whole sheet is two chains on the one loop: from the end of
