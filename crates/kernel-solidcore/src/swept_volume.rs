@@ -125,6 +125,24 @@ mod tests {
         assert!(matches!(&r, Err(KernelError::Invalid(why)) if why.contains("corner on the axis")), "{r:?}");
     }
 
+    /// A box turned a hair less than half a turn: refused with a crossing the kernel adds, built
+    /// without it, and built by the other ways round as well. The way 0.71.0 took comes first: 16
+    /// faces, where the motion taken back or halved divides the same solid into 22. A design saved
+    /// with those 16 finds them again.
+    #[test]
+    fn a_turn_keeps_its_faces_where_it_builds_without_the_added_crossing() {
+        let v = solidcore_record::Vec3::new;
+        let [x, y, z] = [-12.092880237089158, -3.699951763203579, 6.071192542056156];
+        let [l, w, h] = [3.5891469340385926, 5.580142940768555, 4.723224702999758];
+        let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
+        let axis = v(0.05365046517286898, -1.3239887305355837, -0.05223460090771384);
+        let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis, angle: 179.999_f64.to_radians() };
+        let swept = crate::swept_volume(&b, &motion).unwrap();
+        assert_eq!(swept.face_count(), 16);
+        let volume = crate::measure(&swept).unwrap().volume;
+        assert!((volume - 1447.72721).abs() < 1e-3, "{volume}");
+    }
+
     /// Two boxes turned half a turn about an axis a degree or so off their edges (#39214). The union
     /// of the parts is refused with a crossing the kernel adds and builds without it, so the sweep
     /// is tried again as every other operation is. The volumes are what 0.71.0 gave before crossings
@@ -156,23 +174,5 @@ mod tests {
             let measured = crate::measure(&swept).unwrap().volume;
             assert!((measured - volume).abs() < 1e-5 * volume, "{measured}, before {volume}");
         }
-    }
-
-    /// A box turned a hair less than half a turn: refused with a crossing the kernel adds, built
-    /// without it, and built by the other ways round as well. The way 0.71.0 took comes first: 16
-    /// faces, where the motion taken back or halved divides the same solid into 22. A design saved
-    /// with those 16 finds them again.
-    #[test]
-    fn a_turn_keeps_its_faces_where_it_builds_without_the_added_crossing() {
-        let v = solidcore_record::Vec3::new;
-        let [x, y, z] = [-12.092880237089158, -3.699951763203579, 6.071192542056156];
-        let [l, w, h] = [3.5891469340385926, 5.580142940768555, 4.723224702999758];
-        let b = crate::box_solid(v(x, y, z), v(x + l, y + w, z + h)).unwrap();
-        let axis = v(0.05365046517286898, -1.3239887305355837, -0.05223460090771384);
-        let motion = SolidMotion::Turn { point: v(0.0, 0.0, 0.0), axis, angle: 179.999_f64.to_radians() };
-        let swept = crate::swept_volume(&b, &motion).unwrap();
-        assert_eq!(swept.face_count(), 16);
-        let volume = crate::measure(&swept).unwrap().volume;
-        assert!((volume - 1447.72721).abs() < 1e-3, "{volume}");
     }
 }
