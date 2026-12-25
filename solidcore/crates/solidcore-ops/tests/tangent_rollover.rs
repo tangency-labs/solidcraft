@@ -39,7 +39,7 @@ use solidcore_ops::{
     EdgeOverflow, Error, FitKind, Raised, RoomReason,
 };
 use solidcore_record::brep::Surface as RecordSurface;
-use solidcore_record::{Plane, Region2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
 const LENGTH: f64 = 10.0;
 
@@ -551,6 +551,167 @@ fn a_blend_past_the_flat_is_not_built_over_a_slot_in_a_strip_longer_than_the_wal
             !matches!(made, Ok(Some(_))),
             "{kind:?}: built over the slot"
         );
+    }
+}
+
+/// A cylinder of `radius` along x, its axis at `(y, z)`, from x = -20 to 20.
+fn along_x(y: f64, z: f64, radius: f64) -> Body {
+    let plane = Plane {
+        origin: Vec3::new(0.0, y, z),
+        x: Vec3::new(0.0, 1.0, 0.0),
+        y: Vec3::new(0.0, 0.0, 1.0),
+    };
+    let circle = Region2 {
+        outer: Loop2::circle(Vec2::new(0.0, 0.0), radius),
+        holes: vec![],
+    };
+    extrude_planar_regions(&plane, &[circle], -20.0, 20.0).unwrap()
+}
+
+/// #38792: a hole of radius 0.02 along the wall's normal, 0.03 under the strip's flat, comes out on the
+/// rim's round where a blend of 10 rolls on over it (its contact lies 5 + 3 / 13 * 5 = 6.15 off the wall,
+/// the hole's mouth 5 + sqrt(9 - 2.97^2) = 5.42). The strip gives way, where its blend was cut off at the
+/// end of its flat with a ledge if the edge ran the way that gives the strip first. So it goes whichever
+/// body is made first and whichever face is tried first, and with the strip alone, also as long as the
+/// wall.
+#[test]
+fn a_blend_past_the_flat_that_a_hole_stops_gives_way_whichever_face_comes_first() {
+    fixes();
+    let (w, r1, r) = (8.0, 3.0, 10.0);
+    let foot = [0.0, 0.0, LENGTH / 2.0];
+    for ends in [[3.0, 3.0], [0.0, 0.0]] {
+        for wall_first in [false, true] {
+            let [low, high] = ends;
+            let strip = make_box([0.0, -5.0, -low], [w, 5.0, LENGTH + low + high]).unwrap();
+            let wall = make_box([-10.0, -5.0, 0.0], [10.0, 15.0, LENGTH]).unwrap();
+            let [one, two] = if wall_first {
+                [wall, strip]
+            } else {
+                [strip, wall]
+            };
+            let b = boolean(one, two, BooleanOp::Union).unwrap().unwrap();
+            let e = edge_at(&b, [w, 0.0, LENGTH / 2.0]);
+            blend(&b, Blend::Round, &[e], &[r1], &[], Corners::Filled).unwrap();
+            let hole = along_x(-0.03, 6.0, 0.02);
+            let b = boolean(b, hole, BooleanOp::Subtract).unwrap().unwrap();
+            for kind in [Blend::Round, Blend::Chamfer, Blend::Curvature] {
+                let build = |b: &Body| {
+                    let b = b.copy()?;
+                    let e = edge_at(&b, foot);
+                    blend(&b, kind, &[e], &[r], &[], Corners::Filled)?;
+                    Ok(b)
+                };
+                let mut found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
+                assert_eq!(found.iter().filter(|c| c.turn.is_some()).count(), 1);
+                for strip_first in [true, false] {
+                    found.sort_by_key(|c| c.turn.is_some() != strip_first);
+                    // the wall alone is carried on beside a strip as long as it, which `Steps` can't
+                    let tried = if low > 0.0 { &found[..] } else { &found[..1] };
+                    if tried.iter().all(|c| c.turn.is_none()) {
+                        continue;
+                    }
+                    let made = carry_on(&Steps, &b, tried, 30.0, build);
+                    assert!(
+                        matches!(made, Ok(None)),
+                        "{kind:?}, the strip {ends:?} longer, the wall made first: {wall_first}, \
+                         the strip tried first: {strip_first}: {}",
+                        made.map_or_else(|e| format!("{e:?}"), |_| "built".to_owned())
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// #38792: a pin or a block stands on the wall, in the way of a blend of 5.75 along its foot that rolls
+/// on over the rim of a strip longer than the wall. A chamfer takes away what stands out of it, so it
+/// isn't built between the wall's ends (a pin 20 high was gone, with no message), and neither is a
+/// round. A pin 1 high lies wholly under the blend and goes under it: the blend adds its section less
+/// the pin.
+#[test]
+fn a_blend_past_the_flat_takes_no_tall_pin_away() {
+    fixes();
+    let (w, r1, r) = (8.0, 3.0, 5.75);
+    let foot = [0.0, 0.0, LENGTH / 2.0];
+    let pin = |radius: f64, height: f64| {
+        let plane = Plane {
+            origin: Vec3::new(0.0, 3.0, 5.0),
+            x: Vec3::new(0.0, 1.0, 0.0),
+            y: Vec3::new(0.0, 0.0, 1.0),
+        };
+        let circle = Region2 {
+            outer: Loop2::circle(Vec2::new(0.0, 0.0), radius),
+            holes: vec![],
+        };
+        extrude_planar_regions(&plane, &[circle], -1.0, height).unwrap()
+    };
+    let block = || make_box([-1.0, 2.0, 4.0], [21.0, 2.0, 2.0]).unwrap();
+    for (what, stands, buried) in [
+        ("a pin", pin(1.0, 20.0), None),
+        ("a thin pin", pin(0.3, 20.0), None),
+        ("a block", block(), None),
+        ("a low pin", pin(1.0, 1.0), Some(PI)),
+    ] {
+        let b = longer_strip(w, r1, [3.0, 3.0]);
+        let b = boolean(b, stands, BooleanOp::Union).unwrap().unwrap();
+        let before = b.volume(1e-9).unwrap();
+        for kind in [Blend::Chamfer, Blend::Round] {
+            let build = |b: &Body| {
+                let b = b.copy()?;
+                let e = edge_at(&b, foot);
+                blend(&b, kind, &[e], &[r], &[], Corners::Filled)?;
+                Ok(b)
+            };
+            let found = carried_faces(&b, edge_at(&b, foot), r).unwrap();
+            match (carry_on(&Steps, &b, &found, 30.0, build), buried) {
+                (Ok(Some(made)), Some(buried)) => {
+                    let added = made.body.volume(1e-9).unwrap() - before;
+                    let expected = LENGTH * blend_added_area(kind, 5.0, r1, r) - buried;
+                    assert!(
+                        (added - expected).abs() < 1e-4,
+                        "{kind:?} over {what}: adds {added}, expected {expected}"
+                    );
+                }
+                (Ok(Some(made)), None) => {
+                    let added = made.body.volume(1e-9).unwrap() - before;
+                    panic!("{kind:?}: built over {what}, adding {added}");
+                }
+                (_, None) => {}
+                (_, Some(_)) => assert_eq!(kind, Blend::Round, "refused over {what}"),
+            }
+        }
+    }
+}
+
+/// #38792: a strip 5 wide with a sharp rim, and further along it a part 8 wide whose rim is rounded 3,
+/// so that its flat ends 5 off the wall's plane too. Where that part lies beside the wall (5 of its 10),
+/// the strip ends in a smooth turn for the wall's foot. Where it lies past the wall's end, or only
+/// touches it, it doesn't: that round is not in the blend's way, and the blend is kept as far as the rim.
+#[test]
+fn a_smooth_end_further_along_is_not_the_blend_s() {
+    fixes();
+    for (from, beside) in [(5.0, Some(5.0)), (10.0, None), (15.0, None)] {
+        let strip = make_box([0.0, -5.0, -3.0], [5.0, 5.0, 33.0]).unwrap();
+        let wider = make_box([4.0, -5.0, from], [4.0, 5.0, 30.0 - from]).unwrap();
+        let wall = make_box([-10.0, -5.0, 0.0], [10.0, 15.0, LENGTH]).unwrap();
+        let b = boolean(strip, wider, BooleanOp::Union).unwrap().unwrap();
+        let b = boolean(b, wall, BooleanOp::Union).unwrap().unwrap();
+        let e = edge_at(&b, [8.0, 0.0, 20.0]);
+        blend(&b, Blend::Round, &[e], &[3.0], &[], Corners::Filled).unwrap();
+        let foot = edge_at(&b, [0.0, 0.0, LENGTH / 2.0]);
+        let found = carried_faces(&b, foot, 5.75).unwrap();
+        let strip = found
+            .iter()
+            .find(|c| (c.along[0] * c.across[2] - c.along[2] * c.across[0]).abs() > 0.5)
+            .expect("the strip is carried on");
+        match (strip.turn, beside) {
+            (Some([off, start, end]), Some(beside)) => assert!(
+                (off - 5.0).abs() < 1e-6 && (end - start - beside).abs() < 1e-6,
+                "from {from}: {:?}",
+                strip.turn
+            ),
+            (turn, beside) => assert!(turn.is_none() && beside.is_none(), "from {from}: {turn:?}"),
+        }
     }
 }
 

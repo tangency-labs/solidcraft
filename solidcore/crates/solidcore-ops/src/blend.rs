@@ -9962,8 +9962,9 @@ pub struct CarriedFace {
     /// edge's line, and how far back.
     pub other_turns: Option<[f64; 2]>,
     /// Where the face itself ends in a straight edge along this one, on which it runs on smoothly
-    /// into a face that turns back behind its plane: how far from the edge's line.
-    pub turn: Option<f64>,
+    /// into a face that turns back behind its plane: how far from the edge's line, and from where
+    /// to where along the edge, as far as the slab lies beside it.
+    pub turn: Option<[f64; 3]>,
 }
 
 impl CarriedFace {
@@ -10020,17 +10021,48 @@ impl CarriedFace {
         })
     }
 
+    /// The space in front of both faces, as far as `room` from the edge's line (the kernel's
+    /// [`solidcore::blend::carried_face::before_both`]): a blend of the edge takes nothing away there.
+    #[must_use]
+    pub fn before_both(&self, room: f64) -> solidcore::blend::carried_face::BehindOther {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        solidcore::blend::carried_face::before_both(
+            v(self.along),
+            v(self.across),
+            self.length,
+            self.other_side,
+            self.other,
+            room,
+        )
+    }
+
     /// The space over the slab past the face's own end, where that is a smooth turn back (the
     /// kernel's [`solidcore::blend::carried_face::past_turn`]): a blend that adds material there
     /// touches the slab where the body turns away from it.
     #[must_use]
     pub fn past_turn(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
         let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
-        self.turn.map(|turn| {
+        self.turn.map(|[turn, ..]| {
             solidcore::blend::carried_face::past_turn(
                 v(self.along),
                 v(self.across),
                 self.length,
+                self.other_side,
+                turn,
+                room,
+            )
+        })
+    }
+
+    /// The part of [`CarriedFace::past_turn`] where a blend cut off at the face's end leaves a
+    /// ledge ([`solidcore::blend::carried_face::ledge_at_turn`]).
+    #[must_use]
+    pub fn ledge_at_turn(&self, room: f64) -> Option<solidcore::blend::carried_face::BehindOther> {
+        let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+        self.turn.map(|turn| {
+            solidcore::blend::carried_face::ledge_at_turn(
+                v(self.along),
+                v(self.across),
                 self.other_side,
                 turn,
                 room,

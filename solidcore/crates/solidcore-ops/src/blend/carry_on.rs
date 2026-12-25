@@ -272,12 +272,19 @@ fn fills_behind_other<O: CarryOnOps>(ops: &O, c: &CarriedFace, added: &O::Body, 
         .any(|s| matches!(ops.boolean(added, s, CarryOnBool::Intersect), Ok(Some(_))))
 }
 
-/// Whether the material `fill` that a blend adds to the body with `c` carried on reaches past the
-/// face's own end, where it turns back smoothly ([`CarriedFace::past_turn`]): the blend touches the
-/// slab there, but on the body it rolls on over the face that turns back, and what is kept over
-/// the face's outline stops short of it. `true` too where a step fails, as in [`lacks_blend_of`].
-fn runs_past_turn<O: CarryOnOps>(ops: &O, c: &CarriedFace, fill: &O::Body, room: f64) -> bool {
-    let Some(past) = c.past_turn(room) else {
+/// Whether the material `fill` that a blend adds to the body with `c` carried on reaches into
+/// `past`, a space past the face's own end, where it turns back smoothly
+/// ([`CarriedFace::past_turn`], [`CarriedFace::ledge_at_turn`]): the blend touches the slab there, but
+/// on the body it rolls on over the face that turns back, and what is kept over the face's outline
+/// stops short of it. `false` without such an end, `true` where a step fails, as in
+/// [`lacks_blend_of`].
+fn runs_past_turn<O: CarryOnOps>(
+    ops: &O,
+    c: &CarriedFace,
+    fill: &O::Body,
+    past: Option<BehindOther>,
+) -> bool {
+    let Some(past) = past else {
         return false;
     };
     let Ok(space) = beside_other(ops, c, &past) else {
@@ -297,12 +304,14 @@ fn runs_past_turn<O: CarryOnOps>(ops: &O, c: &CarriedFace, fill: &O::Body, room:
 /// Where the blend takes material away too (a curvature round just past the turn dips into the wall by
 /// microns), or that material can't be joined to `body`, the whole blended part is joined to the parts
 /// past the ends, with no composed history. `None` where the blend doesn't end at the planes, where
-/// `body` does, and where a step fails or the result is not closed or has no more material than `body`.
+/// `body` does, where the blend takes away what stands in front of both faces (a chamfer deletes a pin
+/// or a block taller than it on the floor; `room` as in [`CarriedFace::before_both`]), and where a step
+/// fails or the result is not closed or has no more material than `body`.
 fn between_ends<O: CarryOnOps>(
     ops: &O,
     body: &O::Body,
     c: &CarriedFace,
-    fill: &O::Body,
+    (fill, room): (&O::Body, f64),
     blend: impl Fn(&O::Body) -> Result<O::Body, O::Error>,
 ) -> Option<Carried<O::Body>> {
     let plane = Plane {
@@ -315,7 +324,7 @@ fn between_ends<O: CarryOnOps>(
         holes: vec![],
     };
     let space = ops
-        .extrude(&plane, &[region], -c.reach, c.reach)
+        .extrude(&plane, &[region], c.depth[0], c.reach)
         .ok()?
         .into_iter()
         .next()?;
@@ -344,11 +353,17 @@ fn between_ends<O: CarryOnOps>(
             history: false,
         })
     };
-    if matches!(ops.boolean(&within, &rounded, CarryOnBool::Cut), Ok(None)) {
-        onto_body().or_else(in_parts)
-    } else {
-        in_parts().or_else(onto_body)
-    }
+    let lost = match ops.boolean(&within, &rounded, CarryOnBool::Cut) {
+        Ok(Some(lost)) => lost,
+        Ok(None) => return onto_body().or_else(in_parts),
+        // what the blend takes away isn't known: nothing is taken away then
+        Err(_) => return onto_body(),
+    };
+    let front = beside_other(ops, c, &c.before_both(room)).ok()?;
+    let whole = front
+        .iter()
+        .all(|s| matches!(ops.boolean(&lost, s, CarryOnBool::Intersect), Ok(None)));
+    whole.then(|| in_parts().or_else(onto_body)).flatten()
 }
 
 /// The solids of `space`, which lies beside `c`'s other face, or past `c`'s own end.
@@ -441,9 +456,10 @@ fn lacks_blend_of<O: CarryOnOps>(
 /// smooth turn back and its blend runs past that ([`runs_past_turn`]), the body's own blend rolls on
 /// over what the face turns into, and the one kept over the face stops short (solidcraft#38792). So
 /// where the body runs on past the edge's ends, the blend is built between them ([`between_ends`]).
-/// Where that doesn't build, something else stops the blend, a hole for one, and the face gives way.
-/// Only the first face tried is still carried on then. `Ok(None)` where no face builds and none
-/// failed at a later step.
+/// Where that doesn't build, something else is in the blend's way, a hole or a tall pin for one, and
+/// the face gives way, unless the blend is thinner past the end than a hair, so that the cut leaves no
+/// ledge ([`CarriedFace::ledge_at_turn`]). `Ok(None)` where no face builds and none failed at a later
+/// step.
 ///
 /// # Errors
 /// The first face's failed step, where every face failed and one did so at a later step.
@@ -456,7 +472,7 @@ pub fn carry_on<O: CarryOnOps>(
 ) -> Result<Option<Carried<O::Body>>, StepFailure<O::Error>> {
     let filled = RefCell::new(None::<FilledBehind<O::Body>>);
     // `Err(None)`: the face does not apply.
-    let carry = |c: &CarriedFace, first: bool| -> Result<_, Option<StepFailure<O::Error>>> {
+    let carry = |c: &CarriedFace| -> Result<_, Option<StepFailure<O::Error>>> {
         let plane = Plane {
             origin: v(c.origin),
             x: v(c.along),
@@ -502,11 +518,11 @@ pub fn carry_on<O: CarryOnOps>(
             [bounds.max.x, bounds.max.y, bounds.max.z],
             size,
         );
-        if runs_past_turn(ops, c, &fill, room.room) {
-            if let Some(made) = between_ends(ops, body, c, &fill, &blend) {
+        if runs_past_turn(ops, c, &fill, c.past_turn(room.room)) {
+            if let Some(made) = between_ends(ops, body, c, (&fill, room.room), &blend) {
                 return Ok(made);
             }
-            if !first {
+            if runs_past_turn(ops, c, &fill, c.ledge_at_turn(room.room)) {
                 return Err(None);
             }
         }
@@ -621,8 +637,8 @@ pub fn carry_on<O: CarryOnOps>(
         }
     };
     let mut first = None;
-    for (i, c) in found.iter().enumerate() {
-        match carry(c, i == 0) {
+    for c in found {
+        match carry(c) {
             Ok(b) => return Ok(Some(b)),
             Err(None) => {}
             Err(Some(f)) => {

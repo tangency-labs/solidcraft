@@ -516,6 +516,150 @@ fn blends_at_the_foot_of_a_low_step_roll_on_over_its_top_round() {
     }
 }
 
+/// The part above, its step longer than the plate and its top round reached by a hole of radius 0.02
+/// with its axis 0.03 behind the wall: it comes out 5 + 3 - sqrt(9 - 2.97^2) = 5.42 up, on the way of a
+/// round or chamfer of 10 that rolls on up to 5 + 3 / 13 * 5 = 6.15. Whichever of the two bodies is
+/// made first, and mirrored too, that is refused and the part stays as it was: the direction the
+/// foot's edge is kept in decided whether it was, or was cut off at the end of the flat wall instead,
+/// with a ledge and no message.
+#[test]
+fn a_foot_s_blend_a_hole_stops_is_refused_however_the_part_was_made() {
+    for mirrored in [false, true] {
+        for step_first in [false, true] {
+            let y = |from: f64, to: f64| if mirrored { [-to, -from] } else { [from, to] };
+            // each body from x to x, its section [y, y], [z, z]: extruded, for a box's edges run the same way in both
+            let plate = ([0.0, 30.0], y(-14.0, 16.0), [-10.0, 0.0]);
+            let step = ([-3.0, 33.0], y(0.0, 16.0), [0.0, 8.0]);
+            let mut s = Session::default();
+            for (i, ([start, end], [y0, y1], [z0, z1])) in (if step_first { [step, plate] } else { [plate, step] }).into_iter().enumerate() {
+                run(
+                    &mut s,
+                    "sketch.create",
+                    json!({"name": format!("S{i}"), "plane": {"origin": [start, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}}),
+                );
+                let corners = [[y0, z0], [y1, z0], [y1, z1], [y0, z1]];
+                for (from, to) in corners.into_iter().zip(corners.into_iter().cycle().skip(1)) {
+                    run(&mut s, "sketch.line", json!({"points": [from, to]}));
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                let mut extrude = json!({"sketch": format!("S{i}"), "profiles": "all", "distance": end - start});
+                if i == 0 {
+                    extrude["operation"] = json!("new_body");
+                    extrude["body_name"] = json!("A");
+                } else {
+                    extrude["operation"] = json!("join");
+                    extrude["targets"] = json!(["A"]);
+                }
+                run(&mut s, "solid.extrude", extrude);
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 8]], "radius": 3}));
+            let base = [17.0, if mirrored { -0.03 } else { 0.03 }, -20.0];
+            run(
+                &mut s,
+                "solid.cylinder",
+                json!({"radius": 0.02, "height": 60, "base": base, "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+            );
+            let before = volume(&mut s);
+            for (command, params) in [
+                ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 10})),
+                ("solid.fillet", json!({"edges": [[5, 0, 0]], "radius": 10, "type": "curvature"})),
+                ("solid.chamfer", json!({"edges": [[5, 0, 0]], "distance": 10})),
+            ] {
+                let what = format!("{command} {params}, mirrored {mirrored}, the step first {step_first}");
+                assert!(s.execute(command, &params).is_err(), "{what}: adds {}", volume(&mut s) - before);
+                assert!((volume(&mut s) - before).abs() < 1e-9, "{what}: the part is as it was");
+            }
+        }
+    }
+}
+
+/// The same step longer than the plate, and a pin or a block 20 high on the floor beside it. A chamfer
+/// that rolls on over the top round takes away what stands out of it: the pin was gone from the part,
+/// with no message, where the chamfer cut off at the end of the flat wall had kept it. It is refused, as
+/// the rounds beside such a pin are, and the part stays as it was, 20 high.
+#[test]
+fn a_chamfer_at_the_foot_of_a_low_step_takes_no_pin_away() {
+    for stands in [json!({"radius": 1}), json!({"radius": 0.3}), json!({"length": 4, "width": 2})] {
+        for ends in [[-3.0, 33.0], [0.0, 33.0]] {
+            let mut s = step_with_a_round_top(ends);
+            let round = stands.get("radius").is_some();
+            let mut params = stands.clone();
+            params["height"] = json!(20);
+            params["operation"] = json!("join");
+            if round {
+                params["base"] = json!([15, 11, 0]);
+                params["axis"] = json!([0, 0, 1]);
+            } else {
+                params["corner"] = json!([13, 10, 0]);
+            }
+            run(&mut s, if round { "solid.cylinder" } else { "solid.box" }, params);
+            let before = volume(&mut s);
+            for distance in [5.1, 5.75, 6.75] {
+                let what = format!("{distance} beside {stands}, the step from {ends:?}");
+                let chamfer = json!({"edges": [[5, 14, 0]], "distance": distance});
+                assert!(s.execute("solid.chamfer", &chamfer).is_err(), "{what}: adds {}", volume(&mut s) - before);
+                assert!((volume(&mut s) - before).abs() < 1e-9, "{what}: the part is as it was");
+            }
+        }
+    }
+}
+
+/// A step 5 high with a sharp top beside a plate 30 long, running on past it to x = 60, where a tower
+/// from x = 35 on stands 3 higher and has its top edge rounded 3: the wall ends 5 up in the tower's round
+/// too, but not beside the plate. So a fillet of 5.75 at the plate's foot is kept up to the step's top, as
+/// without the tower. By hand, the chord fillet of the ball of radius r = 5.75 (r * sqrt 2 wide) adds the
+/// integral over the 5 up of `r - sqrt(r^2 - (r - z)^2)`; the curvature one as much as without the tower.
+#[test]
+fn a_tower_further_along_a_step_changes_no_fillet_at_its_foot() {
+    let r = 5.75_f64;
+    // the ball's segment between the heights 0 and 5, from its centre r up and r out
+    let arc = |z: f64| (z * (r * r - z * z).sqrt() + r * r * (z / r).det_asin()) / 2.0;
+    let chord = 30.0 * (5.0 * r - (arc(r) - arc(r - 5.0)));
+    let mut curvature = Vec::new();
+    for tower in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, -14, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [-3, 0, 0], "length": 63, "width": 16, "height": 5, "operation": "join", "targets": ["A"]}));
+        if tower {
+            run(&mut s, "solid.box", json!({"corner": [35, 0, 5], "length": 25, "width": 16, "height": 3, "operation": "join", "targets": ["A"]}));
+            run(&mut s, "solid.fillet", json!({"edges": [[50, 0, 8]], "radius": 3}));
+        }
+        let before = volume(&mut s);
+        run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": r * 2.0_f64.sqrt(), "type": "chord"}));
+        let added = volume(&mut s) - before;
+        assert!((added - chord).abs() < 1e-3, "tower {tower}: the chord fillet adds {added} against {chord}");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": r, "type": "curvature"}));
+        curvature.push(volume(&mut s) - before);
+    }
+    assert!((curvature[0] - curvature[1]).abs() < 1e-5, "{curvature:?}");
+}
+
+/// A curvature fillet at the foot of a step longer than the plate, and a later Press Pull of 1 on the
+/// step's flat wall past the plate, 3 wide and 5 high there: 15 mm³. At 5.1, just past the flat, the
+/// fillet's body is put together from parts and carries no history of its faces, at 5.75 it does. The
+/// later feature finds its face as the radius goes from the one to the other and back.
+#[test]
+fn a_later_feature_keeps_its_face_as_a_low_step_s_fillet_grows() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "R", "expression": "5.1"}));
+    run(&mut s, "solid.box", json!({"corner": [0, -14, -10], "length": 30, "width": 30, "height": 10, "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [-3, 0, 0], "length": 36, "width": 16, "height": 8, "operation": "join", "targets": ["A"]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 8]], "radius": 3}));
+    run(&mut s, "solid.fillet", json!({"edges": [[15, 0, 0]], "radius": "R", "type": "curvature"}));
+    let mut filleted = Vec::new();
+    for r in ["5.1", "5.75", "5.1"] {
+        run(&mut s, "parameters.change", json!({"name": "R", "expression": r}));
+        filleted.push(volume(&mut s));
+    }
+    run(&mut s, "solid.press_pull", json!({"face": [31.5, 0, 2], "distance": 1, "body": "A"}));
+    for (r, filleted) in ["5.1", "5.75", "5.1"].into_iter().zip(filleted) {
+        run(&mut s, "parameters.change", json!({"name": "R", "expression": r}));
+        let added = volume(&mut s) - filleted;
+        assert!((added - 15.0).abs() < 1e-3, "at {r}: {added}");
+    }
+}
+
 /// `fillet-low-step-bore-filled-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --save`): the part of the test above, whose fillet filled the hole from the floor's height up,
 /// so that only its 10 below the floor are open. Opened, it is shown as saved. The rebuild says it

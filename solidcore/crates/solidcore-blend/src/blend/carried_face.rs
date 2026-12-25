@@ -90,9 +90,10 @@ pub struct CarriedFace {
     /// starts, and how far behind the plane the furthest of them reaches.
     pub other_turns: Option<[f64; 2]>,
     /// Where the carried face itself ends in a straight edge along this one, on which it runs on
-    /// smoothly into a face that turns back behind its plane: how far from the edge's line. A
-    /// blend that touches further off rolls on over that face, not over the slab.
-    pub turn: Option<f64>,
+    /// smoothly into a face that turns back behind its plane: how far from the edge's line, and from
+    /// where to where along the picked edge, from `origin`, as far as the slab lies beside it. A blend
+    /// that touches further off rolls on over that face, not over the slab.
+    pub turn: Option<[f64; 3]>,
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
@@ -334,9 +335,9 @@ pub fn before_other(
     behind_other(along, across, length, other.map(|n| -n), None, room)
 }
 
-/// The space over the slab past the carried face's own end, `turn` from the edge's line
-/// ([`CarriedFace::turn`]), as [`behind_other`] gives the one behind the other face, and as far
-/// as `room` to either side of the face's plane. `other_side`: [`CarriedFace::other_side`]. A
+/// The space over the slab past the carried face's own end, `turn` from the edge's line (the
+/// first of [`CarriedFace::turn`]), as [`behind_other`] gives the one behind the other face, and as
+/// far as `room` to either side of the face's plane. `other_side`: [`CarriedFace::other_side`]. A
 /// blend adds material here only where it touches the slab past the face's end.
 #[must_use]
 pub fn past_turn(
@@ -357,6 +358,59 @@ pub fn past_turn(
         x: across,
         y: along.cross(across),
         outline: vec![[low, -room], [high, -room], [high, room], [low, room]],
+        along: [-room, length + room],
+    }
+}
+
+/// The part of [`past_turn`] where a blend cut off at the carried face's end leaves a ledge there:
+/// along the smooth end itself (`turn`, [`CarriedFace::turn`]), not where the face ends in a sharp
+/// edge beside it, and as far off the face's plane as past its end. What a blend adds nearer to the
+/// plane is thinner than that, and no ledge.
+#[must_use]
+pub fn ledge_at_turn(
+    along: Vec3,
+    across: Vec3,
+    other_side: f64,
+    [turn, from, to]: [f64; 3],
+    room: f64,
+) -> BehindOther {
+    let mut space = past_turn(along, across, 0.0, other_side, turn, room);
+    for p in &mut space.outline {
+        p[1] = p[1].max(BEHIND * room);
+    }
+    space.along = [from, to];
+    space
+}
+
+/// The space in front of both faces of a carried-on edge, a hair off each, as far as `room` from the
+/// edge's line: where a blend adds its material, and takes none away. `other_side`:
+/// [`CarriedFace::other_side`]; `other`: [`CarriedFace::other`], or `None` for a face that is no
+/// plane, which is then taken as square to the carried one.
+#[must_use]
+pub fn before_both(
+    along: Vec3,
+    across: Vec3,
+    length: f64,
+    other_side: f64,
+    other: Option<[f64; 2]>,
+    room: f64,
+) -> BehindOther {
+    let off = if other_side > 0.0 { -1.0 } else { 1.0 };
+    let [u, w] = other.unwrap_or([off, 0.0]);
+    // away from the edge along the carried face, and along the other one to the outward side
+    let (a, b) = ([off, 0.0], if u < 0.0 { [w, -u] } else { [-w, u] });
+    // the sine of the angle between the two, so that the corner lies a hair off both
+    let near = BEHIND * room / u.abs().max(BEHIND);
+    let at = |i: f64, j: f64| [i * a[0] + j * b[0], i * a[1] + j * b[1]];
+    let far = near + room;
+    let mut outline = vec![at(near, near), at(far, near), at(far, far), at(near, far)];
+    if off < 0.0 {
+        outline.reverse();
+    }
+    BehindOther {
+        x: across,
+        y: along.cross(across),
+        outline,
         along: [-room, length + room],
     }
 }
@@ -494,18 +548,20 @@ fn turns_back(neighbours: &[(Vec<Vec3>, f64)], off: Vec3, tol: f64) -> Option<[f
 
 /// Where the flat face `face` ends in a straight edge along the picked one, on which it runs on
 /// smoothly into a face that turns back ([`CarriedFace::turn`]), of its `neighbours`
-/// ([`smooth_neighbours`]): `off` is the unit direction in it away from the edge's line, through
-/// `origin`. No part of the face lies further off than that edge, within `tol`, so the mouth of a
-/// hole in the face is never taken for its end.
+/// ([`smooth_neighbours`]): `along` is the picked edge's direction from `origin`, `off` the unit
+/// direction in the face away from its line. No part of the face lies further off than that edge,
+/// within `tol`, so the mouth of a hole in the face is never taken for its end. `beside`: from where
+/// to where along the edge the slab reaches, that far off (given to it): a smooth end wholly outside
+/// it, such as that of a tower on the wall further along, is none of this blend's.
 fn ends_in_turn(
     k: &Kernel,
     b: &mut Brep,
     face: FaceId,
     neighbours: &[(Vec<Vec3>, f64)],
     origin: Point3,
-    off: Vec3,
+    ([along, off], beside): ([Vec3; 2], impl Fn(f64) -> [f64; 2]),
     tol: f64,
-) -> Result<Option<f64>> {
+) -> Result<Option<[f64; 3]>> {
     if neighbours.is_empty() {
         return Ok(None);
     }
@@ -515,11 +571,26 @@ fn ends_in_turn(
             far = far.max(p.dot(off));
         }
     }
-    let ends = far > tol
-        && neighbours.iter().any(|(starts, back)| {
-            *back > tol && starts.iter().all(|p| (far - p.dot(off)).abs() <= tol)
-        });
-    Ok(ends.then_some(far))
+    if far <= tol {
+        return Ok(None);
+    }
+    let at_end = neighbours.iter().filter(|(starts, back)| {
+        *back > tol && starts.iter().all(|p| (far - p.dot(off)).abs() <= tol)
+    });
+    let [low, high] = beside(far);
+    let mut turn: Option<[f64; 3]> = None;
+    for (starts, _) in at_end {
+        let (mut start, mut end) = (high, low);
+        for at in starts.iter().map(|p| p.dot(along)) {
+            (start, end) = (start.min(at.max(low)), end.max(at.min(high)));
+        }
+        if end - start > tol {
+            turn = Some(turn.map_or([far, start, end], |[_, from, to]| {
+                [far, from.min(start), to.max(end)]
+            }));
+        }
+    }
+    Ok(turn)
 }
 
 /// The flat faces of the straight concave edge `e` that a round of radius `radius` can be
@@ -621,7 +692,12 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
         let neighbours = smooth_neighbours(k, b, (face, e), origin, normal)?;
         // the face lies on the side of the edge the other face's material does not
         let off = across * -other_side;
-        let turn = ends_in_turn(k, b, face, &neighbours, origin, off, size * TURN)?;
+        let beside = |far: f64| {
+            let to = -other_side * far;
+            [at_start * to, length + at_end * to]
+        };
+        let dirs = ([along, off], beside);
+        let turn = ends_in_turn(k, b, face, &neighbours, origin, dirs, size * TURN)?;
         out.push(CarriedFace {
             face,
             origin,
@@ -1332,6 +1408,37 @@ mod tests {
         assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
+    /// The space in front of both faces, 10 from the edge's line: a parallelogram with its sides along
+    /// the two faces and its corner 1e-4 off each, so of area 10 * 10 * the sine of the angle between
+    /// them, whichever way the faces lie. Its outline runs counter-clockwise.
+    #[test]
+    fn the_space_before_both_faces_lies_a_hair_off_each() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        for (other_side, other, sine) in [
+            (1.0, Some([-0.8, 0.6]), 0.8),
+            (1.0, Some([-0.8, -0.6]), 0.8),
+            (-1.0, Some([0.8, 0.6]), 0.8),
+            (-1.0, Some([1.0, 0.0]), 1.0),
+            (1.0, None, 1.0),
+        ] {
+            let s = before_both(x, y, 7.0, other_side, other, 10.0);
+            assert_eq!((s.x, s.y), (y, Vec3::new(0.0, 0.0, 1.0)));
+            assert_eq!(s.along, [-10.0, 17.0]);
+            let [u, w] = other.unwrap_or([-other_side, 0.0]);
+            let hair =
+                |off: &dyn Fn(&[f64; 2]) -> f64| s.outline.iter().map(off).fold(f64::MAX, f64::min);
+            assert!((hair(&|p| p[1]) - 1e-4).abs() < 1e-12);
+            assert!((hair(&|p| p[0] * u + p[1] * w) - 1e-4).abs() < 1e-12);
+            let area: f64 = (0..4)
+                .map(|i| {
+                    let (p, q) = (s.outline[i], s.outline[(i + 1) % 4]);
+                    (p[0] * q[1] - q[0] * p[1]) / 2.0
+                })
+                .sum();
+            assert!((area - 100.0 * sine).abs() < 1e-9, "{area}");
+        }
+    }
+
     /// The same wall, rounded from 3 off the edge's line on so that it stands up to 2 behind its
     /// plane there: the space keeps a hair behind the plane below 3, and past it starts 2 deeper,
     /// so it is smaller by 2 times what is left of the 10 past 3 (and the hair, 1e-4, below it).
@@ -1401,18 +1508,16 @@ mod tests {
             } else {
                 // the wall carried on: it is the one that ends in the round
                 assert_eq!(c.other_turns, None);
-                assert!((c.turn.unwrap() - 16.0).abs() < 1e-9, "{:?}", c.turn);
+                let turn = c.turn.unwrap();
+                let whole = [16.0, 0.0, 10.0];
+                assert!(
+                    turn.iter().zip(whole).all(|(a, b)| (a - b).abs() < 1e-9),
+                    "{turn:?}"
+                );
                 // past its end the space runs up the wall, x across it: from a hair above y = 36,
                 // 10 to either side of the wall's plane and past each end of the edge
                 let room = 10.0;
-                let s = past_turn(
-                    c.along,
-                    c.across,
-                    c.length,
-                    c.other_side,
-                    c.turn.unwrap(),
-                    room,
-                );
+                let s = past_turn(c.along, c.across, c.length, c.other_side, turn[0], room);
                 let [from, to] = s.along;
                 assert!((from + 10.0).abs() < 1e-9 && (to - 20.0).abs() < 1e-9);
                 let area: f64 = (0..4)
@@ -1427,6 +1532,15 @@ mod tests {
                     let up = (at.y - 36.0001).abs() < 1e-9 || (at.y - 46.0).abs() < 1e-9;
                     let side = ((at.x - 20.0).abs() - 10.0).abs() < 1e-9;
                     assert!(up && side, "{at:?}");
+                }
+                // a ledge there stands in front of the wall by more than a hair, along the round
+                let s = ledge_at_turn(c.along, c.across, c.other_side, [16.0, 2.0, 7.0], room);
+                assert_eq!(s.along, [2.0, 7.0]);
+                for p in &s.outline {
+                    let at = Vec3::new(20.0, 20.0, 0.0) + s.x * p[0] + s.y * p[1];
+                    let up = (at.y - 36.0001).abs() < 1e-9 || (at.y - 46.0).abs() < 1e-9;
+                    let front = (at.x - 20.0001).abs() < 1e-9 || (at.x - 30.0).abs() < 1e-9;
+                    assert!(up && front, "{at:?}");
                 }
             }
         }
