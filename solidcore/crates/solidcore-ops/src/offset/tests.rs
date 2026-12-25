@@ -8266,6 +8266,7 @@ fn a_domed_pins_dome_moves_up_past_its_own_centre() {
 /// of its ends below its centre. The groove's seam, carried on far enough to reach the sides,
 /// meets each of them twice, and the crossing nearer the old corner is the other one. By
 /// Pappus, V = 2 pi 25 (16 z - (48 + 100 asin 0.8)) with the groove's centre at height `z`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
 fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
     all_fixes();
