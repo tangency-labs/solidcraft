@@ -38,7 +38,7 @@ fn zebra_shows_isophotes_only_when_asked() {
     for (light, direction) in [
         (json!(null), z),
         (json!({"direction": "Z"}), z),
-        (json!({"direction": [0, 0, 1e300]}), z),
+        (json!({"direction": [0, 0, 1e100]}), z),
         (json!({"direction": [0, -3, 4]}), cad_values::Vec3::new(0.0, -0.6, 0.8)),
     ] {
         let params = json!({"pattern": "isophote", "light": light, "stripes": 20});
@@ -70,6 +70,7 @@ fn zebra_refuses_a_pattern_or_light_it_does_not_have() {
         (json!({"pattern": "isophote", "light": [0, 0, 1]}), "`light` must be an object"),
         (json!({"pattern": "isophote", "light": "Z"}), "`light` must be an object"),
         (json!({"pattern": "isophote", "light": {"direction": [0, 0, 0]}}), "`light.direction` must be"),
+        (json!({"pattern": "isophote", "light": {"direction": [0, 0, 1e300]}}), "`light.direction` must be"),
         (json!({"pattern": "isophote", "light": {"direction": [0, 1]}}), "`light.direction` must be"),
         (json!({"pattern": "isophote", "light": {"direction": [0, null, 1]}}), "`light.direction` must be"),
         (json!({"pattern": "isophote", "light": {"direction": "W"}}), "`light.direction` must be"),
