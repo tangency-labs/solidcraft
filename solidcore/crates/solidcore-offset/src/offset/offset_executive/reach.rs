@@ -3300,6 +3300,7 @@ fn touching_before(
 /// the nearer), so the larger bound is taken, with the larger middle value and a crossing
 /// only where every plane's is one; a plane apart adds nothing; apart where every plane is,
 /// and not decided where any plane is not.
+#[cfg(test)]
 fn radical_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -4581,6 +4582,7 @@ fn corner_with_quadric(
 /// A skewed plane ([`quadric::Radical::is_skewed`]) is widened as [`radical_plane_piece`]
 /// widens it, its meeting kept only within that reach, and nowhere is not decided for it
 /// ([`corner_missed_near`] proves it within a ball).
+#[cfg(test)]
 fn corner_with_cylinders(
     p: Vec3,
     a: Tangent,
@@ -5567,6 +5569,8 @@ pub fn local_extension_reach_across(
                 (Exact::Plane(_), Exact::Plane(_)) | (Exact::Net(_), _) | (_, Exact::Net(_)) => {
                     None
                 }
+                // (across a band the move leaves out, the two do not meet at the edge)
+                _ if !bands.is_empty() => None,
                 _ => standing(b, own_face)?
                     .zip(standing(b, other_face)?)
                     .map(|(first, second)| {
