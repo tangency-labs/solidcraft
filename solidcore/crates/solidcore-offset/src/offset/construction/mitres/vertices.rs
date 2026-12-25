@@ -1351,17 +1351,18 @@ pub(super) fn solve_vertex_mitre_with_convexity(
         None
     };
 
-    let (first_x, seeded_from_curves) = if let Some(pt) = plane_triple_pt {
-        (pt, false)
+    let (first_x, seeded_from_curves, force_split) = if let Some(pt) = plane_triple_pt {
+        (pt, false, false)
+    } else if let Some(seeded) =
+        seed_corner_from_incident_curves(k, orig_point, incident_sheets, incident_curves, tol)?
+    {
+        (seeded, true, false)
+    } else if planes.len() >= 4 {
+        (orig_point, true, true)
     } else {
-        let Some(seeded) =
-            seed_corner_from_incident_curves(k, orig_point, incident_sheets, incident_curves, tol)?
-        else {
-            return Err(failed(OffsetFailure::FacesApart {
-                face: first_sheet.source_face,
-            }));
-        };
-        (seeded, true)
+        return Err(failed(OffsetFailure::FacesApart {
+            face: first_sheet.source_face,
+        }));
     };
 
     // k == 3 (generic corner).
@@ -1379,7 +1380,9 @@ pub(super) fn solve_vertex_mitre_with_convexity(
 
     // k >= 4: check whether all incident planes (or surfaces when seeded from curves) concur
     // at `first_x` before enumerating triples.
-    let all_agree = if seeded_from_curves {
+    let all_agree = if force_split {
+        false
+    } else if seeded_from_curves {
         let (max_d, max_surf_tol) = max_residual_on_sheets(k, incident_sheets, first_x, tol)?;
         max_d <= max_surf_tol + tol * 20.0
     } else {
@@ -1405,6 +1408,34 @@ pub(super) fn solve_vertex_mitre_with_convexity(
     let find_sheet = |id: SheetId| -> Option<&PreparedSheet> {
         incident_sheets.iter().copied().find(|s| s.id == id)
     };
+    let solve_triple_point =
+        |pa: LocalPlane, pb: LocalPlane, pc: LocalPlane| -> Result<Option<(Point3, bool)>> {
+            if let Some(pt) = solve_three_planes(
+                k, pa.point, pa.normal, pb.point, pb.normal, pc.point, pc.normal, tol,
+            )? {
+                return Ok(Some((pt, false)));
+            }
+            let ids = [pa.sheet, pb.sheet, pc.sheet];
+            let mut best: Option<(f64, Point3)> = None;
+            for &(sa, sb, curve, ivl) in incident_curves {
+                if sa == sb || !ids.contains(&sa) || !ids.contains(&sb) {
+                    continue;
+                }
+                let Some(&third_id) = ids.iter().find(|&&id| id != sa && id != sb) else {
+                    continue;
+                };
+                let Some(sc) = find_sheet(third_id) else {
+                    continue;
+                };
+                if let Some(p) = intersect_curve_with_sheet(k, curve, ivl, sc, orig_point, tol)? {
+                    let d = p.distance(orig_point);
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, p));
+                    }
+                }
+            }
+            Ok(best.map(|(_, p)| (p, true)))
+        };
     let mut candidates_neg: Vec<LocalCornerVertex> = Vec::new();
     let mut candidates_pos: Vec<LocalCornerVertex> = Vec::new();
     let p_count = planes.len();
@@ -1430,16 +1461,49 @@ pub(super) fn solve_vertex_mitre_with_convexity(
                 let Some(pm) = planes.get(m) else {
                     continue;
                 };
-                let Some(x) = solve_three_planes(
-                    k, pi.point, pi.normal, pj.point, pj.normal, pm.point, pm.normal, tol,
-                )?
-                else {
+                let Some((x, from_curves)) = solve_triple_point(*pi, *pj, *pm)? else {
                     continue;
                 };
+
+                let mut on_sheets = BTreeSet::new();
+                let mut max_surf_tol = 0.0_f64;
+                if from_curves {
+                    for sh_id in [pi.sheet, pj.sheet, pm.sheet] {
+                        on_sheets.insert(sh_id);
+                        if let Some(sh) = find_sheet(sh_id) {
+                            max_surf_tol = max_surf_tol.max(sh.tolerance);
+                        }
+                    }
+                    for &sh in incident_sheets {
+                        if on_sheets.contains(&sh.id) {
+                            continue;
+                        }
+                        if let Ok((d, _)) = max_residual_on_sheets(k, &[sh], x, tol) {
+                            if d <= sh.tolerance + tol * 20.0 {
+                                on_sheets.insert(sh.id);
+                                max_surf_tol = max_surf_tol.max(sh.tolerance);
+                            }
+                        }
+                    }
+                } else {
+                    for lp in &planes {
+                        let budget = lp.sheet_tol + tol * 20.0;
+                        if lp.normal.dot(x - lp.point).abs() <= budget {
+                            on_sheets.insert(lp.sheet);
+                            max_surf_tol = max_surf_tol.max(lp.sheet_tol);
+                        }
+                    }
+                }
+                if on_sheets.len() < 3 {
+                    continue;
+                }
 
                 let mut feasible_neg = true;
                 let mut feasible_pos = true;
                 for lp in &planes {
+                    if from_curves && on_sheets.contains(&lp.sheet) {
+                        continue;
+                    }
                     let signed_dist = lp.normal.dot(x - lp.point);
                     let budget = lp.sheet_tol + tol * 20.0;
                     if signed_dist > budget {
@@ -1453,19 +1517,6 @@ pub(super) fn solve_vertex_mitre_with_convexity(
                     }
                 }
                 if !feasible_neg && !feasible_pos {
-                    continue;
-                }
-
-                let mut on_sheets = BTreeSet::new();
-                let mut max_surf_tol = 0.0_f64;
-                for lp in &planes {
-                    let budget = lp.sheet_tol + tol * 20.0;
-                    if lp.normal.dot(x - lp.point).abs() <= budget {
-                        on_sheets.insert(lp.sheet);
-                        max_surf_tol = max_surf_tol.max(lp.sheet_tol);
-                    }
-                }
-                if on_sheets.len() < 3 {
                     continue;
                 }
                 let merge_tol = max_surf_tol + tol * 20.0;
@@ -1535,16 +1586,10 @@ pub(super) fn solve_vertex_mitre_with_convexity(
                 let (Some(&po0), Some(&po1)) = (others.first(), others.get(1)) else {
                     continue;
                 };
-                let Some(x0) = solve_three_planes(
-                    k, pa.point, pa.normal, pb.point, pb.normal, po0.point, po0.normal, tol,
-                )?
-                else {
+                let Some((x0, _)) = solve_triple_point(*pa, *pb, po0)? else {
                     continue;
                 };
-                let Some(x1) = solve_three_planes(
-                    k, pa.point, pa.normal, pb.point, pb.normal, po1.point, po1.normal, tol,
-                )?
-                else {
+                let Some((x1, _)) = solve_triple_point(*pa, *pb, po1)? else {
                     continue;
                 };
                 if x0.distance(x1) <= tol {
