@@ -1142,32 +1142,43 @@ fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
 
 /// The points at the center of mass `wanted` names, each with the names of the bodies its step
 /// keeps and where it is, in the design and once it is opened again. One with no place has to
-/// fail, since its body is not there.
+/// fail, since its body is not there. The principal axis named after each
+/// ([`weigh_near_and_far`]) weighs the same bodies, goes through the point and fails with it.
 fn assert_weighed(s: &Session, what: &str, wanted: &[(&str, &[&str], Option<Vec3>)]) {
     for (s, what) in [(s, what.to_string()), (&reopened(s), format!("{what}, reopened"))] {
         for (name, bodies, at) in wanted {
-            let step = s.doc.features.iter().find(|f| f.name == *name).unwrap();
-            let kept: Vec<&str> = step.kind.weighed_bodies().iter().map(|b| b.0.as_str()).collect();
-            assert_eq!(kept, *bodies, "{what}: {name}");
-            match at {
-                Some(at) => {
-                    assert_eq!(step_notes(s, name), (None, None), "{what}: {name}");
-                    assert!(exactly(point(s, name), *at), "{what}: {name} {:?}", point(s, name));
+            let through = format!("{name} axis");
+            for step in [*name, &through] {
+                let kind = &s.doc.features.iter().find(|f| f.name == step).unwrap().kind;
+                let kept: Vec<&str> = kind.weighed_bodies().iter().map(|b| b.0.as_str()).collect();
+                assert_eq!(kept, *bodies, "{what}: {step}");
+                let error = step_notes(s, step).0;
+                match at {
+                    Some(_) => assert_eq!(error, None, "{what}: {step}"),
+                    None => {
+                        let error = error.unwrap_or_else(|| panic!("{what}: {step} has to fail"));
+                        assert!(error.contains("is not among the bodies at this step"), "{what}: {step}: {error}");
+                    }
                 }
-                None => {
-                    let error = step_notes(s, name).0.unwrap_or_else(|| panic!("{what}: {name} has to fail"));
-                    assert!(error.contains("is not among the bodies at this step"), "{what}: {name}: {error}");
-                }
+            }
+            if let Some(at) = at {
+                assert_eq!(step_notes(s, name).1, None, "{what}: {name}");
+                assert!(exactly(point(s, name), *at), "{what}: {name} {:?}", point(s, name));
+                let (o, d) = axis(s, &through);
+                assert!(on_line(o, d, *at), "{what}: {through} {o:?} {d:?}");
             }
         }
     }
 }
 
-/// `Near` at the center of mass of `near`, and `Far` at that of `far`.
+/// `Near` at the center of mass of `near` and `Far` at that of `far`, each with a principal axis of
+/// the same body.
 fn weigh_near_and_far(s: &mut Session, near: &str, far: &str) {
     run(s, "component.activate", json!({"component": "root"}));
-    run(s, "construct.point.mass_center", json!({"bodies": [near], "name": "Near"}));
-    run(s, "construct.point.mass_center", json!({"bodies": [far], "name": "Far"}));
+    for (name, body) in [("Near", near), ("Far", far)] {
+        run(s, "construct.point.mass_center", json!({"bodies": [body], "name": name}));
+        run(s, "construct.axis.principal", json!({"bodies": [body], "which": 1, "name": format!("{name} axis")}));
+    }
 }
 
 /// The center of the 20 mm cube `Block`, 200 mm along Y for each placement before it.
