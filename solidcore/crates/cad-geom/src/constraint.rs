@@ -8,6 +8,8 @@
 //! The plane-frame helpers that take solidcore's `Frame` stay in the kernel.
 
 use crate::det;
+use crate::vec_geom::Vec2Geom;
+use cad_values::Vec2;
 use std::ops::{Add, Div, Mul, Neg, Sub};
 
 /// Most unknowns one constraint reads: three coordinates of each of its points.
@@ -476,6 +478,64 @@ pub fn arc_end_tangent_to_plane<T: Num>(
     ]
 }
 
+/// Signed sine of the angle from the directed line `a` to `b`, scaled by `weight`.
+/// Each direction is normalized separately, so a collapsed or non-finite direction gives
+/// infinity rather than satisfying tangency by shortening a line to nothing.
+#[must_use]
+pub fn line_direction_residual([a0, a1]: [Vec2; 2], [b0, b1]: [Vec2; 2], weight: f64) -> f64 {
+    (a1 - a0)
+        .normalized()
+        .zip((b1 - b0).normalized())
+        .map_or(f64::INFINITY, |(u, v)| u.cross(v) * weight)
+}
+
+/// A residual's central finite difference, using its finite one-sided sample when
+/// `one_sided` admits a trial at the boundary of the residual's domain. A boundary
+/// trial with neither side available contributes zero rather than a non-finite derivative.
+#[must_use]
+pub fn finite_difference(at: f64, plus: f64, minus: f64, step: f64, one_sided: bool) -> f64 {
+    if !one_sided {
+        return (plus - minus) / (2.0 * step);
+    }
+    match (plus.is_finite(), minus.is_finite()) {
+        (true, true) => (plus - minus) / (2.0 * step),
+        (true, false) if at.is_finite() => (plus - at) / step,
+        (false, true) if at.is_finite() => (at - minus) / step,
+        _ => 0.0,
+    }
+}
+
+/// Whether every null-space motion of a reduced constraint matrix leaves the linear
+/// combination `axes` unchanged. `None` is a held coordinate; `pivots` gives each
+/// reduced row's pivot column, and `entry` reads that row's coefficient in a column.
+#[must_use]
+pub fn linear_combination_is_determined(
+    columns: usize,
+    pivots: &[usize],
+    tolerance: f64,
+    axes: [(Option<usize>, f64); 2],
+    entry: impl Fn(usize, usize) -> f64,
+) -> bool {
+    let axes = axes.map(|(column, coefficient)| {
+        (
+            column,
+            column.and_then(|c| pivots.iter().position(|p| *p == c)),
+            coefficient,
+        )
+    });
+    (0..columns).filter(|c| !pivots.contains(c)).all(|f| {
+        let change: f64 = axes
+            .iter()
+            .filter_map(|&(column, pivot, coefficient)| {
+                let column = column?;
+                // In the null vector for f, x_f = 1 and x_pivot(r) = -a[r, f].
+                Some(coefficient * pivot.map_or_else(|| f64::from(column == f), |r| -entry(r, f)))
+            })
+            .sum();
+        change.abs() <= tolerance
+    })
+}
+
 /// Why two segments that share an end have no corner an arc can round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoCorner {
@@ -815,6 +875,91 @@ pub fn rigid_anchors(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The residual 3x + 2 has slope 3, both centrally and at either end of its
+    /// domain. A missing perturbation must not turn that finite slope into NaN.
+    #[test]
+    fn a_finite_residual_slope_survives_one_invalid_perturbation() {
+        assert_eq!(finite_difference(8.0, 11.0, 5.0, 1.0, false), 3.0);
+        assert_eq!(finite_difference(8.0, 11.0, 5.0, 1.0, true), 3.0);
+        assert_eq!(finite_difference(8.0, 11.0, f64::INFINITY, 1.0, true), 3.0);
+        assert_eq!(finite_difference(8.0, f64::NAN, 5.0, 1.0, true), 3.0);
+        assert_eq!(
+            finite_difference(8.0, f64::NAN, f64::INFINITY, 1.0, true),
+            0.0
+        );
+        assert_eq!(
+            finite_difference(f64::NAN, 11.0, f64::INFINITY, 1.0, true),
+            0.0
+        );
+        assert!(finite_difference(8.0, 11.0, f64::INFINITY, 1.0, false).is_infinite());
+    }
+
+    /// x0 - x2 = 0 and x1 + 2x2 = 0 leave motion (1, -2, 1): 2x0 + x1
+    /// stays fixed although x0 alone moves. A held coordinate contributes no motion.
+    #[test]
+    fn a_determined_combination_can_have_two_free_coordinates() {
+        let rows = [[1.0, 0.0, -1.0], [0.0, 1.0, 2.0]];
+        let entry = |row: usize, column: usize| rows[row][column];
+        assert!(linear_combination_is_determined(
+            3,
+            &[0, 1],
+            1e-12,
+            [(Some(0), 2.0), (Some(1), 1.0)],
+            entry,
+        ));
+        assert!(!linear_combination_is_determined(
+            3,
+            &[0, 1],
+            1e-12,
+            [(Some(0), 1.0), (None, 0.0)],
+            entry,
+        ));
+        assert!(linear_combination_is_determined(
+            3,
+            &[0, 1],
+            1e-12,
+            [(None, 1.0), (Some(2), 0.0)],
+            entry,
+        ));
+    }
+
+    /// A 3-4-5 direction has sine 3/5 against +Y, so weight 10 gives 6. Reversing the order
+    /// reverses the sign, parallel lines give zero, and the coordinate axes give ±10.
+    #[test]
+    fn line_direction_residual_keeps_sine_sign_and_undefined_directions() {
+        let a = [Vec2::ZERO, Vec2::new(3.0, 4.0)];
+        let b = [Vec2::new(7.0, 8.0), Vec2::new(7.0, 10.0)];
+        assert_eq!(line_direction_residual(a, b, 10.0), 6.0);
+        assert_eq!(line_direction_residual(b, a, 10.0), -6.0);
+        assert_eq!(
+            line_direction_residual(a, [Vec2::new(1.0, 2.0), Vec2::new(7.0, 10.0)], 10.0),
+            0.0
+        );
+        assert_eq!(
+            line_direction_residual([Vec2::ZERO, Vec2::X], [Vec2::ZERO, Vec2::Y], 10.0),
+            10.0
+        );
+        assert_eq!(
+            line_direction_residual([Vec2::ZERO, Vec2::Y], [Vec2::ZERO, Vec2::X], 10.0),
+            -10.0
+        );
+        for end in [
+            Vec2::ZERO,
+            Vec2::new(crate::vec_geom::EPS, 0.0),
+            Vec2::new(f64::NAN, 0.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ] {
+            assert_eq!(
+                line_direction_residual([Vec2::ZERO, end], b, 10.0),
+                f64::INFINITY
+            );
+            assert_eq!(
+                line_direction_residual(b, [Vec2::ZERO, end], 10.0),
+                f64::INFINITY
+            );
+        }
+    }
 
     #[test]
     fn rigid_anchors_take_as_many_points_as_the_shape_spans() {

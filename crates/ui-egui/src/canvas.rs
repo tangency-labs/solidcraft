@@ -671,6 +671,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
+        || crate::sketch_biarc_edit::owns_pointer(app, proj, p)
         // Edit Canvas's image and grips: a press there drags the image, also where a preset's
         // left drag on empty space orbits (OpenSCAD).
         || crate::browser_canvas::owns_pointer(app, proj, p)

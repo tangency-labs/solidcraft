@@ -3098,6 +3098,140 @@ fn constraints_take_the_selection_from_their_own_specs() {
     assert!(fits(&s).is_empty(), "{:?}", fits(&s));
 }
 
+#[test]
+fn biarc_fit_and_guide_points_keep_their_ids_when_other_geometry_connects() {
+    for guide in [false, true] {
+        for (line_first, automatic) in [(true, false), (false, false), (false, true)] {
+            let mut s = new_sketch();
+            // The first fit point is (40, 10); its [1, 1] tangent puts the tip at (41, 11).
+            let at = if guide { [41, 11] } else { [40, 10] };
+            let line = json!({"points": [[10, 10], at], "ids": ["joining"], "connect": automatic, "infer": false});
+            if line_first {
+                run(&mut s, "sketch.line", line.clone());
+            }
+            run(&mut s, "sketch.spline.biarc", json!({"nodes": [{"point": [40, 10], "tangent": [1, 1]}, {"point": [70, 10], "tangent": [1, -1]}]}));
+            let spline = sketch(&s).biarc_splines[0].clone();
+            let node = &spline.nodes[0];
+            let input = if guide { &node.handle.as_ref().unwrap().point } else { &node.point };
+            if !line_first {
+                run(&mut s, "sketch.line", line);
+            }
+            if !automatic {
+                run(&mut s, "sketch.constraint.coincident", json!({"a": "joining.end", "b": input}));
+            }
+            let sk = sketch(&s);
+            let input_point = sk.point_index(input).unwrap();
+            let line_point = sk.resolve_point("joining.end").unwrap();
+            assert_ne!(input_point, line_point, "Biarc inputs keep their own identity");
+            assert!(sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::Coincident { p, q }
+                if (p, q) == (line_point, input_point) || (q, p) == (line_point, input_point))));
+            assert_eq!(sk.biarc_spline(&spline.id), Some(&spline));
+            sk.validate_biarc_splines().unwrap();
+            let report = solidcraft_sketch::solve(&mut sk.clone());
+            assert!(report.ok(), "{report:?}");
+            // Four free Biarc inputs have 8 DOF; the free line adds 4 and Coincident removes 2.
+            assert_eq!(report.dof, 10);
+            assert!(!sk.points[input_point].fixed && !report.point_determined[input_point]);
+        }
+    }
+}
+
+#[test]
+fn biarc_fit_points_offer_tangent_from_the_shared_selection_rules() {
+    use crate::Sel;
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30, "id": "c"}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [50, 0]]}));
+    run(&mut s, "sketch.spline.biarc", json!({"nodes": [{"point": [-20, 0], "tangent": [1, 1]}, {"point": [20, 0], "tangent": [1, -1]}]}));
+    let sk = sketch(&s);
+    let spline = &sk.biarc_splines[0];
+    let node = &spline.nodes[0].point;
+    let curve = |id: &str| Sel::SketchCurve { id: id.into(), sketch: None };
+    let point = |id: &str| Sel::SketchPoint { id: id.into() };
+    let command = "sketch.constraint.tangent";
+    let spec = crate::find_command(command).unwrap();
+    for (selection, expected) in
+        [(vec![point(node), curve("c")], json!({"a": node, "b": "c"})), (vec![curve("c"), point(node)], json!({"a": "c", "b": node}))]
+    {
+        s.selection = selection;
+        assert_eq!(super::super::sketch_selection::constraint_params(command, &s.selection, Some(&sk)), Some(expected.clone()));
+        assert!(super::super::sketch_selection::kinds_fit(command, &s.selection, &sk));
+        assert_eq!(spec.for_selection(&s), Some(expected), "the menu and ribbon use the same operands");
+    }
+    for selection in [vec![point("c.center"), curve("c")], vec![point(node), curve("l1")], vec![point(node), curve(&spline.spans[0].curves[0])]] {
+        s.selection = selection;
+        assert!(spec.for_selection(&s).is_none(), "unrelated points and spline members do not fit: {:?}", s.selection);
+    }
+}
+
+#[test]
+fn constraint_preselection_keeps_foreign_sketch_identity_when_curve_ids_collide() {
+    use crate::Sel;
+    let mut s = new_sketch();
+    let foreign = s.active_sketch.unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center": [100, 100], "radius": 8, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let active = s.active_sketch.unwrap();
+    assert_ne!(active, foreign);
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30, "id": "c"}));
+    run(&mut s, "sketch.spline.biarc", json!({"nodes": [{"point": [-20, 0], "tangent": [1, 1]}, {"point": [20, 0], "tangent": [1, -1]}]}));
+    let node = sketch(&s).biarc_splines[0].nodes[0].point.clone();
+    let command = "sketch.constraint.tangent";
+    let spec = crate::find_command(command).unwrap();
+    let before = s.doc.to_json();
+    let history = (s.undo.len(), s.redo.len());
+    for reverse in [false, true] {
+        s.selection = vec![Sel::SketchPoint { id: node.clone() }, Sel::SketchCurve { id: "c".into(), sketch: Some(foreign) }];
+        if reverse {
+            s.selection.reverse();
+        }
+        let sk = sketch(&s);
+        assert!(super::super::sketch_selection::constraint_params(command, &s.selection, Some(&sk)).is_none());
+        assert!(!super::super::sketch_selection::kinds_fit(command, &s.selection, &sk));
+        assert!(spec.for_selection(&s).is_none(), "a foreign c must not select the active sketch's c: {:?}", s.selection);
+        let expected = if reverse { json!({"a": "c", "b": node}) } else { json!({"a": node, "b": "c"}) };
+        for owner in [None, Some(active)] {
+            for sel in &mut s.selection {
+                if let Sel::SketchCurve { sketch, .. } = sel {
+                    *sketch = owner;
+                }
+            }
+            assert_eq!(spec.for_selection(&s), Some(expected.clone()));
+        }
+    }
+    // Fix cannot take another sketch's curve. Constraints that support external geometry
+    // (#25898) keep its sketch identity instead of resolving its id in the active sketch.
+    let member = sketch(&s).biarc_splines[0].spans[0].curves[0].clone();
+    let foreign_curve = json!({"sketch": foreign, "curve": "c"});
+    for (command, other, external, local) in [
+        ("sketch.constraint.fix", None, None, json!({"entities": ["c"]})),
+        (
+            "sketch.constraint.concentric",
+            Some(Sel::SketchPoint { id: "origin".into() }),
+            Some(json!({"a": foreign_curve, "b": "origin"})),
+            json!({"a": "c", "b": "origin"}),
+        ),
+        (
+            "sketch.constraint.equal",
+            Some(Sel::SketchCurve { id: member.clone(), sketch: None }),
+            Some(json!({"a": foreign_curve, "b": member})),
+            json!({"a": "c", "b": member}),
+        ),
+    ] {
+        let spec = crate::find_command(command).unwrap();
+        s.selection = vec![Sel::SketchCurve { id: "c".into(), sketch: Some(foreign) }];
+        s.selection.extend(other);
+        assert_eq!(spec.for_selection(&s), external, "{command} must retain the foreign c's sketch identity");
+        if let Sel::SketchCurve { sketch, .. } = &mut s.selection[0] {
+            *sketch = Some(active);
+        }
+        assert_eq!(spec.for_selection(&s), Some(local), "{command} must accept c with its current sketch identity");
+    }
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+}
+
 /// #25717: selecting a fit-point spline together with one of its own tangent handle lines (or the
 /// handle line alone) lets Horizontal/Vertical, Horizontal and Vertical constrain that handle.
 #[test]

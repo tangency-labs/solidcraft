@@ -1309,8 +1309,10 @@ fn finish_decode(
             d.load_warnings.push(format!("{}: {note}", feature.name));
         }
     }
-    for feature in &d.features {
-        if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
+    for feature in &mut d.features {
+        if let crate::FeatureKind::Sketch { sketch, .. } = &mut feature.kind {
+            sketch.upgrade_legacy_biarc_splines().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
+            sketch.validate_biarc_splines().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_freeform_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_freeform_chain_offsets().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
             sketch.validate_wires().map_err(|e| DocError::Invalid(format!("damaged design: {e}")))?;
@@ -2848,6 +2850,90 @@ mod tests {
         json["features"][0]["component"] = Value::from(0);
         json["features"][0]["transform"][0][0] = Value::from(2);
         assert!(read(&json.to_string()).unwrap_err().to_string().contains("rigid placement"));
+    }
+
+    #[test]
+    fn a_fixed_biarc_from_a_preview_reopens_with_movable_points_and_guides() {
+        use cad_values::Vec2;
+        use solidcraft_sketch::{MAX_POINTS, Sketch, solve};
+
+        let mut sketch = Sketch::new();
+        let points = [(Vec2::new(-10.0, 0.0), Vec2::Y), (Vec2::new(10.0, 0.0), -Vec2::Y), (Vec2::new(10.0, -10.0), -Vec2::Y)];
+        let spline = sketch.add_biarc_spline(&points, None, false).unwrap();
+        let mut legacy = sketch.biarc_splines.pop().unwrap();
+        let guides = legacy.handle_curves().map(|id| sketch.curve_index(id).unwrap()).collect::<Vec<_>>();
+        sketch.remove_curves(&guides);
+        let reserved = legacy.spans[1].centers.iter().flatten().map(|id| sketch.point_index(id).unwrap()).collect::<Vec<_>>();
+        sketch.remove_points(&reserved);
+        for node in &mut legacy.nodes {
+            node.handle = None;
+            let i = sketch.point_index(&node.point).unwrap();
+            sketch.points[i].fixed = true;
+        }
+        for span in &mut legacy.spans {
+            span.centers = [None, None];
+        }
+        for id in legacy.curves() {
+            let i = sketch.curve_index(id).unwrap();
+            sketch.curves[i].fixed = true;
+        }
+        sketch.biarc_splines.push(legacy);
+        let mut draft = Document::new("Fixed biarc preview");
+        let feature = draft.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+        let upgraded = read(&draft.to_json()).unwrap();
+        let after = upgraded.sketch(feature).unwrap();
+        let migrated = after.biarc_spline(&spline.id).unwrap();
+        assert_eq!(spline.curves().collect::<Vec<_>>(), migrated.curves().collect::<Vec<_>>());
+        assert_eq!(spline.spans[0].centers, migrated.spans[0].centers);
+        assert!(migrated.spans[1].centers.iter().all(Option::is_some));
+        for node in &migrated.nodes {
+            assert!(!after.point_locked(after.point_index(&node.point).unwrap()));
+            let guide = after.curve_index(&node.handle.as_ref().unwrap().curve).unwrap();
+            assert!(after.curves[guide].construction);
+            assert!(!after.curve_locked(guide));
+        }
+        let report = solve(&mut after.clone());
+        assert!(report.ok(), "{report:?}");
+        assert_eq!(report.dof, 12);
+        assert_eq!(read(&upgraded.to_json()).unwrap(), upgraded);
+
+        let dense = edited(&draft, |v| {
+            let points = v["features"][0]["sketch"]["points"].as_array_mut().unwrap();
+            points.extend((points.len()..MAX_POINTS).map(|i| serde_json::json!({"id": format!("free-{i}"), "pos": [i as f64, 0.0]})));
+        });
+        let reopened = read(&dense).unwrap();
+        let sketch = reopened.sketch(feature).unwrap();
+        assert_eq!(sketch.points.len(), MAX_POINTS + 5, "three guide points and two dormant centers");
+        sketch.validate_biarc_splines().unwrap();
+    }
+
+    #[test]
+    fn biarc_streaming_bounds_keep_two_curves_per_span_before_typed_allocation() {
+        use solidcraft_sketch::MAX_BIARC_NODES;
+
+        // Two nodes need one span and two curves. Each additional node needs one span and two more curves.
+        for (nodes, spans, curves, splines, accepted) in [
+            (2, 1, 2, 1, true),
+            (1, 0, 2, 1, false),
+            (2, 0, 2, 1, false),
+            (3, 2, 3, 1, false),
+            (3, 2, 6, 2, false),
+            (MAX_BIARC_NODES, MAX_BIARC_NODES - 1, 2 * (MAX_BIARC_NODES - 1), 1, true),
+            (MAX_BIARC_NODES + 1, MAX_BIARC_NODES, 2 * MAX_BIARC_NODES, 1, false),
+        ] {
+            let spline = serde_json::json!({ "nodes": vec![Value::Null; nodes], "spans": vec![Value::Null; spans] });
+            let value = serde_json::json!({
+                "features": [{ "type": "sketch", "sketch": {
+                    "biarc_splines": vec![spline; splines],
+                    "curves": vec![serde_json::json!({}); curves],
+                } }],
+            });
+            let result = super::stream::validate_raw_streaming(&value.to_string());
+            assert_eq!(result.is_ok(), accepted, "{nodes} nodes, {spans} spans, {curves} curves, {splines} splines: {result:?}");
+            if let Err(error) = result {
+                assert!(error.to_string().contains("sketch too large"), "{error}");
+            }
+        }
     }
 
     #[test]

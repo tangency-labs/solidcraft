@@ -559,40 +559,7 @@ impl Seg2Geom for Seg2 {
         )
     }
     fn derivative(&self, t: f64) -> Vec2 {
-        match *self {
-            Seg2::Line { a, b } => b - a,
-            Seg2::Arc {
-                radius,
-                start,
-                sweep,
-                ..
-            } => Vec2::from_angle(start + sweep * t).perp() * (radius * sweep),
-            Seg2::Cubic { p0, p1, p2, p3 } => {
-                let u = 1.0 - t;
-                (p1 - p0) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (p3 - p2) * (3.0 * t * t)
-            }
-            Seg2::Conic { a, apex, b, w } => {
-                let u = 1.0 - t;
-                let (n, d) = (
-                    a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t),
-                    u * u + 2.0 * w * u * t + t * t,
-                );
-                let (dn, dd) = (
-                    a * (-2.0 * u) + apex * (2.0 * w * (1.0 - 2.0 * t)) + b * (2.0 * t),
-                    -2.0 * u + 2.0 * w * (1.0 - 2.0 * t) + 2.0 * t,
-                );
-                (dn * d - n * dd) / (d * d).max(1e-300)
-            }
-            Seg2::Bezier { n, ref p } => {
-                let c = bez(n, p);
-                let diffs: Vec<Vec2> = c
-                    .iter()
-                    .zip(c.iter().skip(1))
-                    .map(|(a, b)| (*b - *a) * (c.len() - 1) as f64)
-                    .collect();
-                casteljau(&diffs, t).0
-            }
-        }
+        crate::sketch::seg_derivative(self, t)
     }
     fn derivatives(&self, t: f64, order: usize) -> Option<Vec<Vec2>> {
         if !t.is_finite() || order > MAX_DERIVATIVE_ORDER {

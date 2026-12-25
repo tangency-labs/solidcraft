@@ -205,6 +205,57 @@ pub fn seg_point_at(s: &Seg2, t: f64) -> Vec2 {
     }
 }
 
+/// The first derivative at parameter `t` (0…1), preserving each segment's evaluation order.
+pub fn seg_derivative(s: &Seg2, t: f64) -> Vec2 {
+    match *s {
+        Seg2::Line { a, b } => b - a,
+        Seg2::Arc {
+            radius,
+            start,
+            sweep,
+            ..
+        } => {
+            crate::vec_geom::Vec2Geom::perp(<Vec2 as crate::vec_geom::Vec2Geom>::from_angle(
+                start + sweep * t,
+            )) * (radius * sweep)
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            let u = 1.0 - t;
+            (p1 - p0) * (3.0 * u * u) + (p2 - p1) * (6.0 * u * t) + (p3 - p2) * (3.0 * t * t)
+        }
+        Seg2::Conic { a, apex, b, w } => {
+            let u = 1.0 - t;
+            let (n, d) = (
+                a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t),
+                u * u + 2.0 * w * u * t + t * t,
+            );
+            let (dn, dd) = (
+                a * (-2.0 * u) + apex * (2.0 * w * (1.0 - 2.0 * t)) + b * (2.0 * t),
+                -2.0 * u + 2.0 * w * (1.0 - 2.0 * t) + 2.0 * t,
+            );
+            (dn * d - n * dd) / (d * d).max(1e-300)
+        }
+        Seg2::Bezier { n, ref p } => {
+            let c = bezier_controls(n, p);
+            // bezier_controls keeps at least two controls, so the degree is unchanged.
+            let diffs: Vec<Vec2> = c
+                .windows(2)
+                .filter_map(|pair| {
+                    let [a, b] = pair else { return None };
+                    Some((*b - *a) * c.len().saturating_sub(1) as f64)
+                })
+                .collect();
+            casteljau(&diffs, t).0
+        }
+    }
+}
+
+/// The unit direction of the derivative at `t`; `None` unless its length is finite and above
+/// [`crate::vec_geom::EPS`]. Unlike an end direction, a collapsed derivative has no fallback.
+pub fn seg_unit_tangent(s: &Seg2, t: f64) -> Option<Vec2> {
+    crate::vec_geom::Vec2Geom::normalized(seg_derivative(s, t))
+}
+
 /// The unit direction the segment leaves its start in (x for a segment with none).
 pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
     match *s {
@@ -610,6 +661,20 @@ pub fn width_across(first: Vec2, edge: Vec2, p: Vec2) -> f64 {
 /// runs; `None` where they coincide.
 pub fn line_direction(a: Vec2, b: Vec2) -> Option<Vec2> {
     crate::vec_geom::Vec2Geom::normalized(b - a)
+}
+
+/// A fraction of the shortest chord from `at` to `points`, measuring the chords before
+/// scaling the minimum. An empty iterator gives `fraction * INFINITY`.
+pub fn scaled_minimum_chord_length(
+    at: Vec2,
+    points: impl IntoIterator<Item = Vec2>,
+    fraction: f64,
+) -> f64 {
+    let length = points
+        .into_iter()
+        .map(|point| len2d(point - at))
+        .fold(f64::INFINITY, f64::min);
+    fraction * length
 }
 
 /// How far `v` reaches along the unit direction `d` (`v · d`): what moving a point along `d`
@@ -1225,6 +1290,85 @@ pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The chords have lengths 5 and 10, so a fifth of the nearer span is 1.
+    /// A representable translation keeps those differences and the resulting length.
+    #[test]
+    fn a_fraction_of_the_shortest_chord_uses_its_length_before_scaling() {
+        for at in [Vec2::new(2.0, 3.0), Vec2::new(1e12, -1e12)] {
+            let points = [at + Vec2::new(3.0, 4.0), at + Vec2::new(-6.0, -8.0)];
+            assert_eq!(scaled_minimum_chord_length(at, points, 0.2), 1.0);
+        }
+    }
+
+    /// A 3-4-5 line has direction (3/5, 4/5). At the rightmost point of a circle, a positive
+    /// sweep points up and a negative one down. Polynomial straight runs keep their degree's speed.
+    #[test]
+    fn segment_derivatives_and_tangents_keep_their_closed_form_directions() {
+        let line = Seg2::Line {
+            a: Vec2::ZERO,
+            b: Vec2::new(3.0, 4.0),
+        };
+        assert_eq!(seg_derivative(&line, 0.5), Vec2::new(3.0, 4.0));
+        assert_eq!(seg_unit_tangent(&line, 0.5), Some(Vec2::new(0.6, 0.8)));
+        for sweep in [std::f64::consts::FRAC_PI_2, -std::f64::consts::FRAC_PI_2] {
+            let arc = Seg2::Arc {
+                center: Vec2::ZERO,
+                radius: 2.0,
+                start: 0.0,
+                sweep,
+            };
+            assert_eq!(seg_derivative(&arc, 0.0), Vec2::new(0.0, 2.0 * sweep));
+            assert_eq!(
+                seg_unit_tangent(&arc, 0.0),
+                Some(Vec2::new(0.0, sweep.signum()))
+            );
+        }
+        let cubic = Seg2::Cubic {
+            p0: Vec2::ZERO,
+            p1: Vec2::new(1.0, 2.0),
+            p2: Vec2::new(3.0, 2.0),
+            p3: Vec2::new(4.0, 0.0),
+        };
+        assert_eq!(seg_derivative(&cubic, 0.5), Vec2::new(4.5, 0.0));
+        let conic = Seg2::Conic {
+            a: Vec2::ZERO,
+            apex: Vec2::new(1.0, 2.0),
+            b: Vec2::new(2.0, 0.0),
+            w: 1.0,
+        };
+        assert_eq!(seg_derivative(&conic, 0.5), Vec2::new(2.0, 0.0));
+        let mut points = [Vec2::ZERO; MAX_BEZIER_CTRL];
+        for (i, point) in points.iter_mut().take(5).enumerate() {
+            *point = Vec2::new(i as f64, 0.0);
+        }
+        assert_eq!(
+            seg_derivative(&Seg2::Bezier { n: 4, p: points }, 0.5),
+            Vec2::new(4.0, 0.0)
+        );
+    }
+
+    /// Normalization admits a length strictly above EPS, with no invented direction at zero,
+    /// the boundary, or a non-finite derivative. An arc's derivative includes radius and sweep.
+    #[test]
+    fn a_segment_unit_tangent_keeps_the_shared_direction_threshold() {
+        let direction = |b| seg_unit_tangent(&Seg2::Line { a: Vec2::ZERO, b }, 0.0);
+        assert_eq!(direction(Vec2::ZERO), None);
+        assert_eq!(direction(Vec2::new(crate::vec_geom::EPS, 0.0)), None);
+        assert_eq!(
+            direction(Vec2::new(2.0 * crate::vec_geom::EPS, 0.0)),
+            Some(Vec2::X)
+        );
+        assert_eq!(direction(Vec2::new(f64::NAN, 0.0)), None);
+        assert_eq!(direction(Vec2::new(f64::INFINITY, 0.0)), None);
+        let tiny = Seg2::Arc {
+            center: Vec2::ZERO,
+            radius: 1e-10,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        assert_eq!(seg_unit_tangent(&tiny, 0.0), None);
+    }
 
     /// A line 5 from a circle's centre touches a circle of radius 5 at the centre's foot, also
     /// with the radius a rounding error off, and misses or cuts one of radius 4.9 or 5.1.

@@ -1760,11 +1760,18 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
     if let Some(t) = app.tool.as_mut()
-        && matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && matches!(
+            t.cmd,
+            crate::sketch_biarc_ui::COMMAND | "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5"
+        )
         && !t.pts.is_empty()
     {
         t.pts.pop();
         crate::sketch_dims::reset(t);
+        if t.cmd == crate::sketch_biarc_ui::COMMAND {
+            let hint = crate::sketch_biarc_ui::hint(t);
+            app.set_tool_hint(solidcraft_ui_text::tr_by_id(hint).to_string());
+        }
         return true;
     }
     // A spline placed in a 3D sketch keeps its points in the 3D sketch's own chain.
@@ -1825,10 +1832,16 @@ pub(crate) fn paint_preview_curve(
         curve.construction |= mode != 0 && !curve.centerline;
     }
     let mut budget = solidcraft_engine::render::SamplingBudget::new(4096, 65_536);
-    for index in 0..sketch.curves.len() {
-        paint_curve(&sketch, index, plane, painter, proj, stroke, &mut budget);
+    // The Biarc drawing tool already draws the guide arrows.
+    let guides: std::collections::HashSet<_> = sketch.biarc_splines.iter().flat_map(|spline| spline.handle_curves()).collect();
+    let mut drawn = 0;
+    for (index, curve) in sketch.curves.iter().enumerate() {
+        if !guides.contains(curve.id.as_str()) {
+            paint_curve(&sketch, index, plane, painter, proj, stroke, &mut budget);
+            drawn += 1;
+        }
     }
-    crate::scenario::publish_count("tool_preview_curves", sketch.curves.len() as f64);
+    crate::scenario::publish_count("tool_preview_curves", f64::from(drawn));
 }
 
 /// `phase` is where a dashed path's pattern stands at its first point (see

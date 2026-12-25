@@ -367,6 +367,12 @@ impl Reduced {
         determined_from(&self.a, self.pivots.clone(), self.tol)
     }
 
+    /// Does every remaining motion leave this linear combination of the columns unchanged?
+    /// `None` is a held coordinate that contributes no motion.
+    pub(crate) fn determines(&self, axes: [(Option<usize>, f64); 2]) -> bool {
+        cad_geom::constraint::linear_combination_is_determined(self.a.cols, &self.pivots, self.tol, axes, |row, column| self.a.get(row, column))
+    }
+
     /// The null space read on the columns `cols`: per free column, the entries on `cols` of the
     /// null vector that is 1 there (as [`Reduced::determined`] reads them), leaving out those
     /// that are zero on all of `cols`.

@@ -695,6 +695,8 @@ pub struct ViewportState {
     /// A sketch point or curve being dragged (its id, the undo history when the drag began: the
     /// whole drag is one undo step, and for a curve where it was last under the cursor).
     pub point_drag: Option<(String, crate::undo_merge::GestureStart, Option<Vec2>, Vec2, bool)>,
+    /// The selected Biarc span's ratio gesture, kept off the document until release.
+    pub(crate) biarc_edit: crate::sketch_biarc_edit::State,
     /// Checkpoint and source for a cancellable whole-text drag.
     pub(crate) text_drag: Option<(u64, String)>,
     /// A part that joints place, being dragged.
@@ -1735,6 +1737,7 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
+    crate::sketch_view::active_sketch(app).and_then(|id| crate::sketch_biarc_edit::replaced_members(app, id)).hash(&mut h);
     let sketch_plane = crate::sketch_view::active_sketch(app).and_then(|id| st.sketch(id)).map(|ss| ss.plane).or(preview_plane);
     let has_failed = app.session.model.results.iter().any(|r| r.lost_projections.is_some() && !r.skipped && !r.stale);
     let lost_guide = crate::sketch_attachment_ui::lost_guide(app).is_some();
@@ -5639,6 +5642,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // Sampled here, past the display cache: the open sketch as a typed value leaves it, or a
         // failed sketch no world state holds.
         let here = failed || (active && typed.is_some());
+        let preview_members = if failed { None } else { crate::sketch_biarc_edit::replaced_members(app, sid) };
         // A sketch of another component than the active one is drawn faded, as that component's
         // bodies are, so the active component's own sketches stand out.
         let faded = outside_work(app, WorkItem::Sketch(sid));
@@ -5659,6 +5663,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         let profiles = if hidden { &[][..] } else { &ss.profiles[..] };
         let profile_fill = sc.color(if faded { faded_colour(c4(tk.profile_fill)) } else { c4(tk.profile_fill) });
         for (index, profile) in profiles.iter().enumerate() {
+            if crate::sketch_biarc_edit::replaced_profile(preview_members, profile) {
+                continue;
+            }
             let (sampled, cached);
             let display = if here {
                 sampled = uncached.profile(&profile.region, &ss.plane, proj, ppp);
@@ -5695,8 +5702,17 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A text's own colour likewise.
         let edited = app.session.active_sketch == Some(sid);
         let text_colors = if edited { Vec::new() } else { solidcraft_engine::view::sketch_text_colors(&app.session.doc, sid, &ss.sketch) };
-        let lines =
-            sketch_lines_in_own_color_and_text(&ss.sketch, &ss.plane, active, &ss.report.curve_determined, own, &text_colors, |_, index, plane| {
+        let lines = sketch_lines_in_own_color_and_text(
+            &ss.sketch,
+            &ss.plane,
+            active,
+            &ss.report.curve_determined,
+            own,
+            &text_colors,
+            |sketch, index, plane| {
+                if preview_members.is_some_and(|members| sketch.curves.get(index).is_some_and(|curve| members.contains(&curve.id))) {
+                    return Vec::new();
+                }
                 let parts = if here {
                     typed_curves.remove(&index).unwrap_or_default()
                 } else {
@@ -5704,7 +5720,8 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
                 };
                 owners.extend(std::iter::repeat_n(index, parts.len()));
                 parts
-            });
+            },
+        );
         for (k, (pts, col, cons)) in lines.into_iter().enumerate() {
             let conflicting = owners.get(k).is_some_and(|&curve| conflict.curve(curve));
             let (mode, phase) = owners
@@ -9800,7 +9817,8 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
     let active = crate::sketch_view::active_sketch(app);
     let point = |sketch: u64, id: &str| {
         let sk = &st.sketch(sketch)?.sketch;
-        sk.resolve_point(id).and_then(|i| sk.point(i))
+        let i = sk.resolve_point(id)?;
+        (shown_hover_point(app, sk, sketch, i)).then(|| sk.point(i)).flatten()
     };
     let curve = |sketch: u64, id: &str| {
         let ss = st.sketch(sketch)?;
@@ -10734,6 +10752,9 @@ fn profile_fill_through(sc: &mut GpuScene, app: &SolveApp, sketch: u64, index: u
     let st = crate::open_meshing::shown_world(app);
     let Some(ss) = st.sketch(sketch) else { return };
     let Some(p) = ss.profiles.get(index) else { return };
+    if crate::sketch_biarc_edit::replaced_profile(crate::sketch_biarc_edit::replaced_members(app, sketch), p) {
+        return;
+    }
     let plane = match crate::dialogs::emboss_profile_plane(app, sketch) {
         Ok(Some(plane)) => plane,
         Ok(None) => ss.plane,
@@ -11237,6 +11258,7 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for (a, b) in preview_axis_segments(app) {
         [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
     }
+    crate::sketch_view::active_sketch(app).and_then(|id| crate::sketch_biarc_edit::replaced_members(app, id)).hash(&mut h);
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
@@ -12391,7 +12413,8 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             // A curve picked into a dialog from another sketch than the active one names it.
             // Not the curves of the sketch drawn at a typed value: the design has them elsewhere.
             Sel::ExternalSketchCurve { sketch, id } | Sel::SketchCurve { id, sketch: Some(sketch) }
-                if crate::dim_view::previewed_sketch(app) != Some(*sketch) =>
+                if crate::dim_view::previewed_sketch(app) != Some(*sketch)
+                    && !crate::sketch_biarc_edit::replaced_members(app, *sketch).is_some_and(|members| members.contains(id)) =>
             {
                 let sel_edge = feedback.color(c4(t.sel_edge));
                 if let Some(ss) = st.sketch(*sketch)
@@ -12413,6 +12436,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
             Sel::SketchCurve { id, .. } if crate::dim_view::previewed_sketch(app).is_none() => {
                 if let Some(ss) = crate::sketch_view::active_sketch(app).and_then(|sid| st.sketch(sid))
+                    && !crate::sketch_biarc_edit::replaced_members(app, ss.feature).is_some_and(|members| members.contains(id))
                     && let Some(ci) = ss.sketch.curve_index(id)
                 {
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
@@ -13446,6 +13470,21 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // Calibration, straighten, and trace markers keep their own click path. Only Edit Canvas grips block a click here.
     let canvas_grip_pointer = (canvas_handle_pointer || app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_some()))
         && !app.tree.canvas_panel.as_ref().is_some_and(|panel| panel.picks_points() || panel.trace);
+    let biarc_pointer = crate::sketch_biarc_edit::interact(
+        app,
+        ui,
+        &proj,
+        &resp,
+        hover.filter(|_| inside),
+        middle
+            || secondary_down
+            || mode.is_some()
+            || primary_nav.is_some()
+            || joint_handle_pointer
+            || canvas_handle_pointer
+            || canvas_grip_pointer
+            || resp.secondary_clicked(),
+    );
     // Nor while a component's triad drags it as a layer, unless the preference asks for the
     // highlight (`drag_layer::holds_pointer`). A part dragged along its joint owns the pointer
     // too: nothing under it lights up (#5137).
@@ -13474,6 +13513,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !joint_motions::playing_preview(app)
             && !joint_handle_pointer
             && !canvas_handle_pointer
+            && !biarc_pointer
             && !navigating
             && !dragging_layer
             // A part dragged in from the parts library lands in the design, not on a face.
@@ -13531,14 +13571,14 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.viewport.hover = cand.as_ref().map(|c| c.0.clone());
         app.viewport.hover_profile_behind = profile_behind && matches!(app.viewport.hover, Some(Hit::Profile { .. } | Hit::Face { .. }));
     }
-    wake_centre(app, &hits, hover, &proj);
+    wake_centre(app, &hits, hover.filter(|_| !biarc_pointer), &proj);
 
     if !picking_pivot {
         let keep = crate::tool_modifiers::keep_snap_points(crate::tool_modifiers::Held::new(
             ui.input(|i| i.modifiers),
             crate::tool_modifiers::Platform::of(ui.ctx()),
         ));
-        crate::snap_wake::update(app, &hits, keep, hover.filter(|_| inside).map(|p| (&proj, p)));
+        crate::snap_wake::update(app, &hits, keep, hover.filter(|_| inside && !biarc_pointer).map(|p| (&proj, p)));
     }
     // Select Other: a press held still opens the list of everything under it; while the list is
     // open its row under the pointer is what lights up. A mode lit in the navigation bar or a
@@ -13546,7 +13586,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
     let navigating_from_press =
-        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
+        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer || biarc_pointer;
     let (held, hold_box) =
         crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
     if crate::select_other::is_open(app) {
@@ -14183,6 +14223,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && app.applying.is_none()
         && !held
         && !brush_pointer
+        && !biarc_pointer
         && !navigating
         && app.viewport.boxsel.is_none()
         && !sketch_dragging(app)
@@ -14229,7 +14270,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     {
         crate::sketch_line_arc::start_drag(app, &proj, a);
     }
-    if let Some(p) = hover.filter(|_| inside && !finger_double_tap) {
+    if let Some(p) = hover.filter(|_| inside && !finger_double_tap && !biarc_pointer) {
         let pen_select = resp.clicked_by(egui::PointerButton::Primary) && crate::pencil::is_pen_release(app.pen_release, p);
         if app.tool.is_some() && !freehand {
             crate::tools::on_hover(app, &proj, p, mods.shift);
@@ -14778,6 +14819,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && crate::sketch_view::active_sketch(app).is_some()
         && !held
         && !canvas_dragging
+        && !biarc_pointer
     {
         let on_plane = |app: &SolveApp, p: Pos2| active_sketch_point(app, &proj, p);
         // What a drag starts on: a drawn 3D point, then a dimension's text, then sketch geometry
@@ -15344,6 +15386,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::joint_handles::active(app)
         && !joint_handle_pointer
         && !canvas_dragging
+        && !biarc_pointer
         && !crate::occurrence_drag::active(app)
         && !crate::occurrence_rotate::holds(app)
         && !refused_press
@@ -15423,7 +15466,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
-    let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
+    crate::sketch_biarc_edit::show(app, ui, &painter, &proj, hover.filter(|_| inside && !navigating));
+    let tracking_cursor =
+        hover.filter(|_| inside && !navigating && !biarc_pointer && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
     crate::inference::track_and_show(app, &painter, &proj, tracking_cursor);
     crate::inference::show(app, &painter, &proj);
     if let Some(at) = drop_at {
@@ -16832,9 +16877,18 @@ fn grid_centre(tf: Vec3, back: Vec3, n: Vec3, ext: f64) -> Vec3 {
     if len > ext && len > 0.0 { under + along * (ext / len) } else { under + along }
 }
 
-/// Whether any interactive sketch drag is active (geometry, dimension label, text handle, or 3D sketch).
+fn shown_hover_point(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, sketch: u64, i: usize) -> bool {
+    solidcraft_engine::view::sketch_point_visible(sk, i)
+        || (Some(sketch) == app.session.active_sketch && selected_spline_handles(sk, &app.session.selection).1.contains(&i))
+}
+
+/// Whether any interactive sketch drag is active (geometry, dimension label, text handle, 3D sketch, or Biarc ratio).
 pub(crate) fn sketch_dragging(app: &SolveApp) -> bool {
-    app.viewport.point_drag.is_some() || crate::dim_view::dragging() || crate::sketch_text_handles::dragging(app) || crate::sketch3d::dragging()
+    app.viewport.point_drag.is_some()
+        || crate::dim_view::dragging()
+        || crate::sketch_text_handles::dragging(app)
+        || crate::sketch3d::dragging()
+        || crate::sketch_biarc_edit::dragging(app)
 }
 
 /// Hover feedback for the active sketch's points and curves (drawn on top of everything).
@@ -16894,8 +16948,9 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 midpoint_marker(painter, p, col, Some((app, proj.rect)));
             }
         }
-        Some(Hit::SketchPoint { sketch, at, .. }) => {
+        Some(Hit::SketchPoint { sketch, id, at }) => {
             if let Some(ss) = st.sketch(*sketch)
+                && (ss.sketch.biarc_splines.is_empty() || ss.sketch.resolve_point(id).is_some_and(|i| shown_hover_point(app, &ss.sketch, *sketch, i)))
                 && let Some(p) = proj.to_screen(ss.plane.to_world(*at))
             {
                 painter.circle_stroke(p, 6.0, Stroke::new(2.0, col));
@@ -16908,7 +16963,9 @@ fn hover_highlight(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         && previewed != Some(*sketch)
         && !matches!(&app.viewport.hover, Some(Hit::SketchPoint { sketch: owner, id: h, .. }) if owner == sketch && h == id)
         && let Some(ss) = st.sketch(*sketch)
-        && let Some(at) = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))
+        && let Some(i) = ss.sketch.resolve_point(id)
+        && solidcraft_engine::view::sketch_point_visible(&ss.sketch, i)
+        && let Some(at) = ss.sketch.point(i)
         && let Some(p) = proj.to_screen(ss.plane.to_world(at))
     {
         let stroke = Stroke::new(1.5, t.hover_profile_edge);
@@ -17072,6 +17129,9 @@ fn wake_centre(app: &mut SolveApp, hits: &[Hit], pointer: Option<Pos2>, proj: &P
                     CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } => c,
                     _ => return None,
                 };
+                if !solidcraft_engine::view::sketch_point_visible(sk, c) {
+                    return None;
+                }
                 Some(sk.points.get(c)?.id.clone())
             });
             app.viewport.woken_centre = centre.map(|id| (active, id));
@@ -17295,7 +17355,9 @@ fn overlays(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         }
         if let Sel::ExternalSketchPoint { sketch, id } = item
             && let Some(ss) = st.sketch(*sketch)
-            && let Some(point) = ss.sketch.resolve_point(id).and_then(|i| ss.sketch.point(i))
+            && let Some(i) = ss.sketch.resolve_point(id)
+            && solidcraft_engine::view::sketch_point_visible(&ss.sketch, i)
+            && let Some(point) = ss.sketch.point(i)
             && let Some(pos) = proj.to_screen(ss.plane.to_world(point))
         {
             painter.circle_stroke(pos, 6.0, Stroke::new(2.0, t.sel_edge));

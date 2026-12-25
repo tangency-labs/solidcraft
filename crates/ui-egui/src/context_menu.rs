@@ -3006,6 +3006,9 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     if let Some(link) = crate::dialogs_offset_curve::selected(app) {
         v.push(act("ui.editOffsetCurve", "Edit Offset Curve", "surface_offset_curve").with(json!({ "link": link })));
     }
+    if crate::sketch_modify_ui::selected_biarc(app).is_some() {
+        v.push(cmd(app, crate::sketch_biarc_ui::EDIT, "cmd.sketch.spline.biarc.edit"));
+    }
     // A helix is a link of the sketch too: its dialog reopens with the link's values.
     if let Some(link) = crate::dialogs_helix::selected(app) {
         v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));
@@ -3016,7 +3019,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // The origin is the sketch's own and is not offered.
     let construction_points: Vec<&str> =
         app.session.selection.iter().filter_map(|sel| crate::sketch_modify_ui::point_id(&app.session, sel)).filter(|id| *id != "origin").collect();
-    if !curves.is_empty() || !construction_points.is_empty() {
+    if (!curves.is_empty() || !construction_points.is_empty()) && !curves.iter().any(|id| ss.sketch.biarc_guide_spline(id).is_some()) {
         let mut params = json!({});
         if !curves.is_empty() {
             params["curves"] = json!(curves);
@@ -3038,9 +3041,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         })
         .cloned()
         .collect();
-    if !lines.is_empty() {
-        v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": lines })));
-        v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": lines })));
+    let line_types: Vec<_> = lines.iter().filter(|id| ss.sketch.biarc_spline(id).is_none() && ss.sketch.biarc_guide_spline(id).is_none()).collect();
+    if !line_types.is_empty() {
+        v.push(cmd(app, "sketch.centerline", "Centerline").with(json!({ "curves": line_types })));
+        v.push(cmd(app, "sketch.infinite", "Infinite Line").with(json!({ "curves": line_types })));
     }
     // Curves in no group (or any curve of a text) can make one: Make Group as the ribbon starts
     // it, with the selection.

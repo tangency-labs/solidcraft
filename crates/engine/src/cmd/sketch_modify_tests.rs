@@ -5503,6 +5503,57 @@ fn a_fillet_refusal_at_the_origin_says_to_give_the_two_lines() {
 }
 
 #[test]
+fn corner_edits_refuse_a_biarc_node_reached_through_coincident_points_atomically() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [40, 10]], "ids": ["a"], "connect": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 10], [40, 40]], "ids": ["b"], "connect": false}));
+    run(&mut s, "sketch.spline.biarc", json!({"nodes": [{"point": [40, 10], "tangent": [1, 1]}, {"point": [70, 10], "tangent": [1, -1]}]}));
+    let node = sketch(&s).biarc_splines[0].nodes[0].point.clone();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "a.end", "b": "b.start"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "b.start", "b": node}));
+    s.mark_saved();
+    let before = s.doc.to_json();
+    let history = (s.undo.len(), s.redo.len());
+    for (command, dims) in [
+        ("sketch.fillet", json!({"radius": 2})),
+        ("sketch.chamfer.equal_distance", json!({"distance": 2})),
+        ("sketch.chamfer.two_distance", json!({"distance": 2, "distance2": 3})),
+        ("sketch.chamfer.distance_angle", json!({"distance": 2, "angle": 45})),
+    ] {
+        for mut params in [json!({"point": "a.end"}), json!({"a": "a", "b": "b"}), json!({"a": "b", "b": "a"})] {
+            params.as_object_mut().unwrap().extend(dims.as_object().unwrap().clone());
+            let error = s.execute(command, &params).expect_err("welding a fit point must be refused").to_string();
+            assert!(error.contains("use Edit Biarc Spline to change its generated geometry"), "{command} {params}: {error}");
+            assert_eq!(s.doc.to_json(), before, "{command} {params}");
+            assert_eq!((s.undo.len(), s.redo.len()), history, "{command} {params}");
+            assert!(!s.is_dirty(), "{command} {params}");
+        }
+    }
+}
+
+#[test]
+fn corner_edits_do_not_follow_coincidences_through_an_unweldable_origin() {
+    for (command, dims) in [("sketch.fillet", json!({"radius": 2})), ("sketch.chamfer.equal_distance", json!({"distance": 2}))] {
+        for mut params in [json!({"point": "a.end"}), json!({"a": "a", "b": "b"}), json!({"a": "b", "b": "a"})] {
+            let mut s = new_sketch();
+            run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0]], "ids": ["a"], "connect": false}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 30]], "ids": ["b"], "connect": false}));
+            run(&mut s, "sketch.spline.biarc", json!({"nodes": [{"point": [0, 0], "tangent": [1, 1]}, {"point": [30, 0], "tangent": [1, -1]}]}));
+            let spline = sketch(&s).biarc_splines[0].clone();
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "a.end", "b": "b.start"}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "b.start", "b": "origin"}));
+            run(&mut s, "sketch.constraint.coincident", json!({"a": "origin", "b": spline.nodes[0].point}));
+            params.as_object_mut().unwrap().extend(dims.as_object().unwrap().clone());
+            let out = run(&mut s, command, params);
+            assert_eq!(out["sketch"]["solved"], true, "{command}: {out}");
+            let after = sketch(&s);
+            assert_eq!(after.biarc_splines, vec![spline], "the weld cannot pass through the origin");
+            after.validate_biarc_splines().unwrap();
+        }
+    }
+}
+
+#[test]
 fn fillet_circle_and_radial_line() {
     let mut s = new_sketch();
     let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}))["curves"])[0].clone();
@@ -10000,6 +10051,74 @@ fn deleting_a_source_of_an_offset_keeps_the_copies_as_ordinary_curves() {
         assert_eq!(s.doc.to_json(), before, "{name}: one undo restores the offset");
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(s.doc.to_json(), after, "{name}: redo");
+        check(&Session::new(solidcraft_doc::Document::from_json(&after).unwrap()), "reopened");
+    }
+}
+
+/// Deleting any owned point or guide removes the whole Biarc Spline. An offset of a different
+/// member is released too, keeping its geometry in place as an offset of any deleted source does.
+#[test]
+fn deleting_a_biarc_point_releases_offsets_from_all_of_its_members() {
+    for selector in ["fit point", "tangent guide", "reserved centre"] {
+        let mut s = new_sketch();
+        run(
+            &mut s,
+            "sketch.spline.biarc",
+            json!({"nodes": [
+                {"point": [0, 0], "tangent": [1, 0]},
+                {"point": [12, 4], "tangent": [0, 1]},
+                {"point": [12, 16], "tangent": [0, 1]}
+            ]}),
+        );
+        let spline = sketch(&s).biarc_splines[0].clone();
+        run(&mut s, "sketch.spline.biarc.edit", json!({"curve": spline.id, "span": 0, "mode": "straight_start", "ratio": 0.25}));
+        let spline = sketch(&s).biarc_splines[0].clone();
+        // The last piece is a vertical line, remote from the first node and its guide.
+        let source = spline.spans[1].curves[1].clone();
+        let sk = sketch(&s);
+        assert!(matches!(sk.curves[sk.curve_index(&source).unwrap()].kind, CurveKind::Line { .. }));
+        let target = match selector {
+            "fit point" => spline.nodes[0].point.clone(),
+            "tangent guide" => spline.nodes[0].handle.as_ref().unwrap().curve.clone(),
+            _ => {
+                let id = spline.spans[0].centers[0].clone().unwrap();
+                let point = sk.point_index(&id).unwrap();
+                assert!(!sk.curves.iter().any(|curve| curve.kind.uses(point)), "the straight piece does not use its reserved centre");
+                id
+            }
+        };
+        let made = ids(&run(&mut s, "sketch.offset", json!({"curves": [source], "distance": 2, "chain": false, "param": "gap"}))["curves"]);
+        assert_eq!(made.len(), 1);
+        let sid = s.active_sketch.unwrap();
+        let drawn = |s: &Session| s.world_state().unwrap().sketch(sid).unwrap().sketch.clone();
+        let sk = drawn(&s);
+        assert_eq!(sk.offsets.len(), 1);
+        assert!(sk.offsets[0].sources.iter().any(|(id, _)| id == &source));
+        let shape = |s: &Session| {
+            let sk = drawn(s);
+            made.iter()
+                .flat_map(|id| sk.curves[sk.curve_index(id).unwrap()].kind.point_ids().into_iter().map(|p| sk.point(p).unwrap()).collect::<Vec<_>>())
+                .collect::<Vec<_>>()
+        };
+        let (before, positions, undo) = (s.doc.to_json(), shape(&s), s.undo.len());
+        let deleted = s
+            .execute("sketch.delete", &json!({"entities": [target]}))
+            .unwrap_or_else(|e| panic!("{selector}: deleting {target} must release the offset of {source}: {e}"));
+        assert_eq!(deleted["sketch"]["solved"], true, "{selector}: {deleted}");
+        assert_eq!(s.undo.len(), undo + 1, "{selector}: one delete, one undo step");
+        let check = |s: &Session, stage: &str| {
+            let sk = drawn(s);
+            assert!(sk.biarc_splines.is_empty() && spline.all_curves().all(|id| sk.curve_index(id).is_none()), "{selector} {stage}");
+            assert!(sk.offsets.is_empty(), "{selector} {stage}: no relation names a removed source");
+            assert!(!sk.constraints.iter().any(|c| matches!(c.kind, ConstraintKind::OffsetDistance { .. })), "{selector} {stage}");
+            assert_eq!(shape(s), positions, "{selector} {stage}: the offset stays in place");
+        };
+        check(&s, "deleted");
+        let after = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), before, "{selector}: undo restores the Biarc Spline and its offset");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), after, "{selector}: redo");
         check(&Session::new(solidcraft_doc::Document::from_json(&after).unwrap()), "reopened");
     }
 }

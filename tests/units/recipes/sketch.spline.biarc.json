@@ -1,0 +1,59 @@
+[
+  {
+    "call": {
+      "command": "sketch.spline.biarc",
+      "params": {
+        "nodes": [
+          {
+            "point": [
+              "$V",
+              0
+            ],
+            "tangent": [
+              1,
+              0
+            ]
+          },
+          {
+            "point": [
+              10,
+              0
+            ],
+            "tangent": [
+              1,
+              0
+            ]
+          }
+        ]
+      }
+    },
+    "field": ".nodes[]<BiarcNodeParams>.point",
+    "note": "Read the first authored node coordinate. Expectations follow the numeric-only point parser, independently of fitted geometry.",
+    "read": {
+      "path": "points.[id=p1].at.0",
+      "query": {
+        "command": "sketch.inspect",
+        "params": {}
+      }
+    },
+    "recorded": {
+      "number": "taken",
+      "reads": {
+        "number": 0.25,
+        "text": "refused",
+        "unit": "refused"
+      },
+      "text": "refused",
+      "units": "takes no units"
+    },
+    "setup": [
+      {
+        "command": "sketch.create",
+        "params": {
+          "plane": "XY"
+        }
+      }
+    ],
+    "value": 0.25
+  }
+]

@@ -147,7 +147,7 @@ fn params_with_axes(
         return Some(params);
     }
     if command == "sketch.constraint.fix" {
-        return fix_preselection(selection).map(|ids| json!({"entities":ids}));
+        return fix_preselection(selection, active).map(|ids| json!({"entities":ids}));
     }
     // External references alone are fixed by their sources and cannot be constrained to each other
     // (#25898); at least one operand must belong to the active sketch.
@@ -222,6 +222,9 @@ fn params_with_axes(
             }
         }
         ("sketch.constraint.coincident", [_, _]) => coincident_operands_in(selection, active),
+        ("sketch.constraint.tangent", [Sel::SketchPoint { .. }, Sel::SketchCurve { .. }] | [Sel::SketchCurve { .. }, Sel::SketchPoint { .. }]) => {
+            biarc_tangent_operands(sketch?, selection, active)
+        }
         ("sketch.constraint.concentric", [a, b]) => curve_operand(a, active)
             .zip(point_operand(b, active))
             .or_else(|| point_operand(a, active).zip(curve_operand(b, active)))
@@ -261,16 +264,15 @@ fn params_with_axes(
 /// also takes its dimensions and constraint icons; those cannot be fixed and are passed over, so
 /// the geometry boxed with them is still fixed at once. Anything else selected (a body, a
 /// midpoint, a curve of another sketch) leaves the choice to the pick tool. As many entities as the command takes.
-fn fix_preselection(selection: &[Sel]) -> Option<Vec<&str>> {
+fn fix_preselection(selection: &[Sel], active: Option<u64>) -> Option<Vec<&str>> {
     use Sel::{SketchConstraint, SketchCurve, SketchPoint};
     const MAX_ENTITIES: usize = 10_000;
     let mut ids = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for s in selection {
         let id = match s {
-            SketchCurve { id, sketch: None } | SketchPoint { id } => id.as_str(),
-            // A curve of another sketch: its id alone would name a curve of this one (#3726).
-            SketchCurve { .. } => return None,
+            SketchCurve { id, .. } if own_curve(s, active).is_some() => id.as_str(),
+            SketchPoint { id } => id.as_str(),
             SketchConstraint { .. } => continue,
             _ => return None,
         };
@@ -297,6 +299,26 @@ fn curve_pair(command: &str, selection: &[Sel], active: Option<u64>) -> Option<V
     let [a, b] = selection else { return None };
     let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
     (a != b).then(|| json!({"a": a, "b": b}))
+}
+
+/// A Biarc fit point can meet a circle or arc outside its spline tangentially.
+fn biarc_tangent_operands(sketch: &Sketch, selection: &[Sel], active: Option<u64>) -> Option<Value> {
+    use crate::sketch::CurveKind;
+    let (point, target) = match selection {
+        [Sel::SketchPoint { id }, target @ Sel::SketchCurve { .. }] | [target @ Sel::SketchCurve { .. }, Sel::SketchPoint { id }] => {
+            (id, own_curve(target, active)?)
+        }
+        _ => return None,
+    };
+    let point = &sketch.points.get(sketch.resolve_point(point)?)?.id;
+    if !sketch.biarc_splines.iter().any(|spline| spline.nodes.iter().any(|node| &node.point == point)) || sketch.biarc_spline(target).is_some() {
+        return None;
+    }
+    let curve = sketch.curves.get(sketch.curve_index(target)?)?;
+    if !matches!(curve.kind, CurveKind::Circle { .. } | CurveKind::Arc { .. }) {
+        return None;
+    }
+    coincident_operands_in(selection, active)
 }
 
 /// What a selected sketch entity is, for [`kinds_fit`].
@@ -355,7 +377,7 @@ fn kinds_fit_in(command: &str, selection: &[Sel], curves: &CurveIds<'_>, active:
     match command.strip_prefix("sketch.constraint.").unwrap_or_default() {
         "parallel" | "perpendicular" | "collinear" => n == 2 && l + ec == 2,
         "equal" => n >= 2 && (l + ec == n || r + ec == n || e + ec == n),
-        "tangent" => n == 2 && p == 0 && l < 2,
+        "tangent" => (n == 2 && p == 0 && l < 2) || biarc_tangent_operands(curves.sketch, selection, active).is_some(),
         "concentric" => n == 2 && (r + ec == 2 || (r + ec == 1 && p == 1)),
         "curvature" => n == 2 && p == 0 && c + ec >= 1,
         "horizontal_vertical" | "horizontal" | "vertical" => n != 1 || l == 1,

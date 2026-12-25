@@ -1184,6 +1184,7 @@ struct PeriodicSplineInfo {
 struct SketchSummary<'de> {
     has_points: bool,
     points_len: usize,
+    curves_len: usize,
     curves_periodic: Vec<(String, bool)>,
     periodic_splines: Vec<PeriodicSplineInfo>,
     versioned_err: Option<DocError>,
@@ -1192,6 +1193,7 @@ struct SketchSummary<'de> {
     offsets: Option<&'de RawValue>,
     freeform_offsets: Option<&'de RawValue>,
     freeform_chain_offsets: Option<&'de RawValue>,
+    biarc_splines: Option<&'de RawValue>,
 }
 
 impl SketchSummary<'_> {
@@ -1222,6 +1224,9 @@ impl SketchSummary<'_> {
         }
         if let Some(err) = self.size_err {
             return Err(err);
+        }
+        if let Some(raw) = self.biarc_splines {
+            validate_biarc_sizes_str(raw.get(), self.curves_len)?;
         }
         // 5. Analytic offset topology
         if let Some(raw) = self.offsets {
@@ -1387,7 +1392,7 @@ impl<'de> Visitor<'de> for SketchSeed<'_> {
                 "wires" => {
                     map.next_value_seed(SketchWiresSeed { summary: &mut summary, error: self.error })?;
                 }
-                "offsets" | "freeform_offsets" | "freeform_chain_offsets" => {
+                "offsets" | "freeform_offsets" | "freeform_chain_offsets" | "biarc_splines" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 4) {
                         return Err(fail(self.error, err));
@@ -1396,6 +1401,7 @@ impl<'de> Visitor<'de> for SketchSeed<'_> {
                         "offsets" => summary.offsets = Some(raw),
                         "freeform_offsets" => summary.freeform_offsets = Some(raw),
                         "freeform_chain_offsets" => summary.freeform_chain_offsets = Some(raw),
+                        "biarc_splines" => summary.biarc_splines = Some(raw),
                         _ => {}
                     }
                 }
@@ -1406,6 +1412,54 @@ impl<'de> Visitor<'de> for SketchSeed<'_> {
         }
         Ok(summary)
     }
+}
+
+/// Bound Biarc metadata before typed allocation: every span owns two sketch curves.
+fn validate_biarc_sizes_str(s: &str, curves: usize) -> Result<()> {
+    struct Splines(usize);
+    impl<'de> Visitor<'de> for Splines {
+        type Value = ();
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("bounded biarc spline array")
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<(), A::Error> {
+            #[derive(serde::Deserialize)]
+            struct Arrays<'a> {
+                #[serde(borrow)]
+                nodes: &'a RawValue,
+                #[serde(borrow)]
+                spans: &'a RawValue,
+            }
+            let mut splines = 0usize;
+            let mut spans = 0usize;
+            while let Some(raw) = seq.next_element::<&'de RawValue>()? {
+                splines += 1;
+                if splines > self.0 / 2 {
+                    return Err(de::Error::custom("biarc splines exceed curve bound"));
+                }
+                let arrays: Arrays<'_> = serde_json::from_str(raw.get()).map_err(|_| de::Error::custom("invalid biarc arrays"))?;
+                let count = |raw: &RawValue| -> std::result::Result<usize, A::Error> {
+                    let mut error = None;
+                    let mut de = serde_json::Deserializer::from_str(raw.get());
+                    let (array, len) =
+                        CountArraySeed { depth: 6, error: &mut error }.deserialize(&mut de).map_err(|_| de::Error::custom("invalid biarc array"))?;
+                    if !array {
+                        return Err(de::Error::custom("invalid biarc array"));
+                    }
+                    Ok(len)
+                };
+                let nodes = count(arrays.nodes)?;
+                let intervals = count(arrays.spans)?;
+                spans = spans.saturating_add(intervals);
+                if !(2..=solidcraft_sketch::MAX_BIARC_NODES).contains(&nodes) || intervals != nodes - 1 || spans > self.0 / 2 {
+                    return Err(de::Error::custom("biarc spans exceed curve bound"));
+                }
+            }
+            Ok(())
+        }
+    }
+    let mut de = serde_json::Deserializer::from_str(s);
+    de.deserialize_seq(Splines(curves)).and_then(|()| de.end()).map_err(|_| DocError::Invalid("damaged design: sketch too large".into()))
 }
 
 /// Counts array length while streaming number/depth checks, allocating zero `Value`s.
@@ -1526,6 +1580,7 @@ impl<'de> Visitor<'de> for SketchCurvesSeed<'_, 'de> {
                 self.summary.size_err = Some(DocError::Invalid("damaged design: sketch too large".into()));
             }
         }
+        self.summary.curves_len = curve_count;
         Ok(())
     }
 }

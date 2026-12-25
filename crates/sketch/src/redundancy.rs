@@ -227,8 +227,7 @@ pub fn constraint_residual(sk: &Sketch, ci: usize) -> Option<f64> {
 /// the sketch holds it.
 pub fn kind_residual(sk: &Sketch, k: &crate::ConstraintKind) -> f64 {
     let ci = usize::MAX;
-    let fixed =
-        Layout { pvar: vec![None; sk.points.len()], rvar: vec![None; sk.curves.len()], n: 0, points: 0, slide: Vec::new(), heavy: Vec::new() };
+    let fixed = Layout::fixed(sk);
     let on_curve = points_on_curves(sk);
     let b = match super::touch_point(sk, k, &on_curve, &mut None) {
         Some(p) => Block::TangentAt(ci, k, p),
