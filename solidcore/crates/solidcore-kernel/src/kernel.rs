@@ -579,7 +579,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 97;
+const COUNTERS: usize = 98;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -712,6 +712,7 @@ pub struct WorkCounters {
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
     split_face_definitions: Cell<u64>,
+    strip_face_pairs: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -1205,6 +1206,15 @@ impl WorkCounters {
         self.split_face_definitions.get()
     }
 
+    /// Pairs of faces, one of each operand, a boolean compares to tell whether the one is a
+    /// hairline strip or band of the other (`boolean::wall_strips`): neither the pairs that the
+    /// kinds and directions of their surfaces rule out, nor two cylinders, which their axes and
+    /// radii alone tell apart (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn strip_face_pairs(&self) -> u64 {
+        self.strip_face_pairs.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -1609,6 +1619,7 @@ impl WorkCounters {
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
         self.split_face_definitions.set(0);
+        self.strip_face_pairs.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -1840,6 +1851,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_definition(&self) {
         self.split_face_definitions
             .set(self.split_face_definitions.get().saturating_add(1));
+    }
+
+    /// Counts one pair of faces compared by the hairline strip check.
+    pub(crate) fn add_strip_face_pair(&self) {
+        self.strip_face_pairs
+            .set(self.strip_face_pairs.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -2129,6 +2146,7 @@ impl WorkCounters {
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,
+            strip_face_pairs,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -2228,6 +2246,7 @@ impl WorkCounters {
             trim_deviation_bounds,
             split_face_classifications,
             split_face_definitions,
+            strip_face_pairs,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
