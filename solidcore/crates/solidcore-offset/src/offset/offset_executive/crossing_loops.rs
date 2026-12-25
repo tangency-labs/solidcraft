@@ -86,8 +86,16 @@
 //! Not in the fork (solidcraft#19551): two holes that run along one another the same way (two
 //! slots of one width in line, the bridge between them thinner than two walls) overlap, and
 //! the face is bounded by their union: the stretch they share bounds it once
-//! (`SharedRuns::join`), and the ends of the two holes inside one another go. Holes that run
-//! along one another in opposite directions, or along the outer loop, are still refused.
+//! (`SharedRuns::join`), and the ends of the two holes inside one another go.
+//!
+//! Not in the fork (solidcraft#37404): loops of a merged inset that run along one another in
+//! opposite directions have the face on neither side of the stretch they share: a slot exactly
+//! two walls from the side of a block, or from another slot. The gap between them is wall
+//! through and through, so no cavity ends there: both stretches go, and the two loops are joined
+//! where the stretch ends. The two walls over it lie on one another facing apart, and
+//! `cancel` takes them out where they do. A hole that runs along the outer loop in the
+//! same direction lies outside it there, and is still refused, as is any such stretch of an
+//! offset whose walls `cancel` does not see.
 
 use std::collections::BTreeMap;
 
@@ -349,15 +357,32 @@ struct CrossingInputs<'a> {
     /// (not upstream, solidcraft#19551) two holes that run along one another the same way are
     /// joined ([`SharedRun`]); otherwise loops that run along one another are refused.
     join_holes: bool,
+    /// (not upstream, solidcraft#37404) two loops that run along one another in opposite
+    /// directions are joined there and the stretch goes; otherwise they are refused.
+    cancel_opposites: bool,
+}
+
+/// What a stretch that two loops share is to the face ([`LoopCuts::shared_with`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shared {
+    /// It bounds the union of the two holes.
+    Bounds,
+    /// Its twin does.
+    Twin,
+    /// The face lies on neither side of it, nor of its twin.
+    Cancels,
 }
 
 /// (not upstream, solidcraft#19551) A stretch along which two holes of an offset face run
 /// together the same way, so that the holes lie on one side of it and overlap there: two
 /// slots of one width in line, each grown by the wall, once the bridge between them is
-/// thinner than two walls. The holes' union has the stretch in its boundary once.
+/// thinner than two walls. The holes' union has the stretch in its boundary once. Or
+/// (solidcraft#37404) one along which two loops run in opposite directions.
 struct SharedRun {
     /// The edge use whose stretch bounds the union, then the one whose stretch goes.
     edgeuses: [usize; 2],
+    /// Whether the loops run in opposite directions: neither stretch bounds the face.
+    cancels: bool,
     /// The stretch in each one's edge parameter.
     spans: [Extent1d; 2],
 }
@@ -392,14 +417,14 @@ impl LoopCuts {
     }
 
     /// Whether the stretch of edge use `edgeuse` about parameter `t` is shared with loop
-    /// `other`, and then whether it is the one that bounds the holes' union.
+    /// `other`, and then what it is to the face.
     fn shared_with(
         &self,
         loop_of: &[usize],
         edgeuse: usize,
         t: f64,
         other: usize,
-    ) -> Result<Option<bool>> {
+    ) -> Result<Option<Shared>> {
         for run in &self.shared {
             let ([kept, gone], [span_kept, span_gone]) = (run.edgeuses, &run.spans);
             for (own, span, with, bounds) in [
@@ -411,7 +436,13 @@ impl LoopCuts {
                     && span.min() < t
                     && t < span.max()
                 {
-                    return Ok(Some(bounds));
+                    return Ok(Some(if run.cancels {
+                        Shared::Cancels
+                    } else if bounds {
+                        Shared::Bounds
+                    } else {
+                        Shared::Twin
+                    }));
                 }
             }
         }
@@ -432,12 +463,14 @@ struct SharedRuns<'a> {
 impl SharedRuns<'_> {
     /// Joins the holes of edge uses `uses`, which run along one another from the parameters
     /// `from` to `to` (each's own), and cuts either where the stretch ends inside its edge
-    /// (`edge_cuts`). A stretch the holes run along in opposite directions has them on its two
-    /// sides: the walls meet over it and nothing is left between them, as at a touch.
+    /// (`edge_cuts`). A stretch the loops run along in opposite directions has them on its two
+    /// sides: the walls meet over it and nothing is left between them. It goes with its twin
+    /// where [`CrossingInputs::cancel_opposites`] says so, the outer loop's as well.
     ///
     /// # Errors
     ///
-    /// [`WallContact::RunAlong`] for such a stretch, for one that bounds the outer loop, and
+    /// [`WallContact::RunAlong`] for such a stretch elsewhere, for one a hole and the outer loop
+    /// run along the same way, and
     /// for one that ends at no vertex of either loop (two curves that part inside both edges);
     /// [`LoopCrossing::ThreeAtOnePoint`] where two stretches of different loops end at one point.
     fn join(
@@ -453,9 +486,6 @@ impl SharedRuns<'_> {
             *at(self.inp.loop_of, uses[0])?,
             *at(self.inp.loop_of, uses[1])?,
         ];
-        if !self.inp.join_holes || loops.contains(&0) {
-            return Err(refused());
-        }
         // whether each loop runs from `from` to `to`
         let mut along = [false; 2];
         for (slot, ((&gg, t0), t1)) in along.iter_mut().zip(uses.iter().zip(from).zip(to)) {
@@ -466,7 +496,13 @@ impl SharedRuns<'_> {
                 _ => return Err(refused()),
             }
         }
-        if along[0] != along[1] {
+        let cancels = along[0] != along[1];
+        let joined = if cancels {
+            self.inp.cancel_opposites && loops[0] != loops[1]
+        } else {
+            self.inp.join_holes && !loops.contains(&0)
+        };
+        if !joined {
             return Err(refused());
         }
         for ts in [from, to] {
@@ -495,6 +531,7 @@ impl SharedRuns<'_> {
         }
         self.cuts.shared.push(SharedRun {
             edgeuses: uses,
+            cancels,
             spans: [
                 Extent1d::from_min_max(from[0], to[0]),
                 Extent1d::from_min_max(from[1], to[1]),
@@ -2224,6 +2261,11 @@ impl OffsetExecutive {
                 only_clear_crossings: one_loop && !inverted_edge,
                 // (solidcraft#19551) only the merge joins the walls of two holes that overlap
                 join_holes: self.merge_results(),
+                // (solidcraft#37404) only a merged inset's walls are cancelled where they lie on
+                // one another (`cancel::coincident_opposites`)
+                cancel_opposites: self.inset()
+                    && self.merge_results()
+                    && self.operation() == OffsetOperation::SolidOffset,
                 uv_tol,
                 wall_context: Some((self, original)),
             },
@@ -2258,6 +2300,7 @@ impl OffsetExecutive {
                             zone_tol,
                             only_clear_crossings: false,
                             join_holes: false,
+                            cancel_opposites: false,
                             uv_tol: orig_uv_tol,
                             wall_context: None,
                         },
@@ -2478,6 +2521,7 @@ impl OffsetExecutive {
                 let mut keep = true;
                 let mut in_outer = own_loop == 0;
                 let mut in_inner = 0_usize;
+                let mut cancelled = false;
                 for (ll, &l) in loops.iter().enumerate() {
                     if ll == own_loop {
                         continue;
@@ -2485,8 +2529,12 @@ impl OffsetExecutive {
                     // (solidcraft#19551) a stretch two holes share bounds their union once: the
                     // one that bounds it lies outside the other hole, its twin inside
                     let mut found = match joined.shared_with(&loop_of, stretch.uv, middle, ll)? {
-                        Some(true) => PointContainment::Outside,
-                        Some(false) => PointContainment::Inside,
+                        Some(Shared::Cancels) => {
+                            cancelled = true;
+                            break;
+                        }
+                        Some(Shared::Bounds) => PointContainment::Outside,
+                        Some(Shared::Twin) => PointContainment::Inside,
                         None => contains_uv_point(kernel, b, l, None, uv, zone_tol)?.containment,
                     };
                     // (solidcraft#18301) a stretch within the face's tolerance of the other
@@ -2535,16 +2583,17 @@ impl OffsetExecutive {
                     }
                 }
                 let stretch = at_mut(&mut stretches, ss)?;
-                stretch.keep = keep;
+                stretch.keep = keep && !cancelled;
                 // Fork 1b016ca: the stretches round a region the loops wind round once the
                 // other way: a hole's stretch outside the outer loop and every other hole,
                 // and the outer loop's stretch inside one hole (the region of a hole that ran
                 // out past the moved outer loop).
-                stretch.floor = if own_loop != 0 {
-                    !in_outer && in_inner == 0
-                } else {
-                    in_inner == 1
-                };
+                stretch.floor = !cancelled
+                    && if own_loop != 0 {
+                        !in_outer && in_inner == 0
+                    } else {
+                        in_inner == 1
+                    };
             }
         }
 
