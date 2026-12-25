@@ -13,7 +13,8 @@
 //! replaces the move still waiting, so a drag computes where it ends rather than every slot it
 //! crossed. A parameter changed in the Parameters dialog and a configuration activated in the
 //! configurations table compute the same way (#6777), and so does a dimension's value typed in
-//! its box, which waits closed for the outcome (#29138).
+//! its box, which waits closed for the outcome (#29138), and a part drag's release, whose last
+//! frame stays shown until then ([`crate::joint_drag::Released`]).
 //!
 //! Break Link opens the linked file as a design of its own, which running it again here would
 //! open and evaluate again on the window thread (#37964). Its worker hands back the finished
@@ -216,6 +217,7 @@ pub struct DocJobs {
     delete_check: Option<DeleteCheck>,
     dim_waiting: Vec<crate::dim_view::Waiting>,
     breaking_links: Vec<crate::break_links::BreakLinks>,
+    released: Option<crate::joint_drag::Released>,
     pub(crate) chat_jobs: ChatJobs,
 }
 
@@ -352,6 +354,7 @@ impl SolveApp {
             delete_check: std::mem::replace(&mut self.delete_check, incoming.delete_check),
             dim_waiting: std::mem::replace(&mut self.dim_waiting, incoming.dim_waiting),
             breaking_links: std::mem::replace(&mut self.breaking_links, incoming.breaking_links),
+            released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
     }
@@ -459,6 +462,7 @@ impl SolveApp {
         evaluated: Option<&solidcraft_engine::Evaluated>,
         kept: Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>,
     ) -> Result<Value, String> {
+        crate::joint_drag::hide_released(self);
         if let Some(evaluated) = evaluated {
             self.session.prime(evaluated);
         }
@@ -606,7 +610,31 @@ impl SolveApp {
     fn heavy_finished(&mut self, serial: u64, result: &Result<Value, String>) {
         crate::dim_view::heavy_finished(self, serial, result);
         crate::break_links::finished(self, serial, result);
+        crate::joint_drag::heavy_finished(self, serial, result);
         self.finish_plane_change(serial, result);
+    }
+
+    /// Run the command computing as the operation `serial` now, waiting for the rest of its
+    /// evaluation: for what can't go on without it.
+    pub(crate) fn finish_heavy(&mut self, serial: u64) {
+        let Some(mut job) = self.deferred.take_if(|job| job.serial == serial) else { return };
+        // A design changed meanwhile was evaluated for nothing: the command computes here.
+        if job.revision == self.session.revision && !job.finished() {
+            // The browser's page can't wait for its worker.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                job.evaluated = Some(job.done.recv().ok().flatten());
+            }
+        }
+        let (id, params) = std::mem::take(&mut job.command);
+        let evaluated = job.evaluated.take().flatten().filter(|_| job.revision == self.session.revision);
+        let r = self.run_evaluated(&id, params, evaluated.as_ref(), job.kept.take());
+        self.heavy_finished(serial, &r);
+        let outcome = match r {
+            Ok(_) => crate::operations::Outcome::Done,
+            Err(e) => crate::operations::Outcome::Failed(crate::friendly_error(&id, &e)),
+        };
+        crate::operations::ended(self, &format!("history:{serial}"), outcome);
     }
 
     /// Each frame: a command whose evaluation is in runs, then the next one waiting starts.
@@ -614,6 +642,7 @@ impl SolveApp {
         crate::sketch_view::poll_refreshes(self, ctx);
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
+        crate::joint_drag::forget_dropped(self);
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -648,6 +677,7 @@ impl SolveApp {
                 let key = format!("history:{}", job.serial);
                 if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
+                    crate::joint_drag::hide_released(self);
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
                         self.heavy_finished(job.serial, &r);

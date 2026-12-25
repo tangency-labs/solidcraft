@@ -4008,7 +4008,8 @@ pub fn open_sessions(app: &SolveApp) -> Vec<&Session> {
 fn dirty(app: &SolveApp, i: usize) -> bool {
     let asks = |s: &Session| s.is_dirty() && !s.unchanged_import();
     if i == app.docs.active || app.docs.slots.is_empty() {
-        return asks(&app.session);
+        // A part drag's release still computing is a change too.
+        return app.released.is_some() || asks(&app.session);
     }
     app.docs.slots.get(i).and_then(Option::as_ref).is_some_and(|s| asks(&s.session))
 }

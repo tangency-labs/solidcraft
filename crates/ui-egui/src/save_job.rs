@@ -186,6 +186,7 @@ impl Saving {
 /// taken up by [`tick`]. A browser host acknowledges its own write through the same tick.
 /// Returns true while the save is under way.
 pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bool {
+    crate::joint_drag::land(app);
     // A plain-JSON save of a design holding images is refused before any save starts: the
     // refusal depends only on the design, so it never waits behind a save worker (#28675).
     if let Some(e) = json_refused(app, &params) {
@@ -322,6 +323,7 @@ type Written = (Receiver<(Session, solidcraft_engine::Result<Value>)>, std::sync
 /// and its progress. `None` when it does not start.
 fn start_worker(app: &mut SolveApp, command: &'static str, params: &Value, check: Option<solidcraft_engine::schema::ParamCheck>) -> Option<Written> {
     // What `control::dispatch` and `SolveApp::run` do before a save runs.
+    crate::joint_drag::land(app);
     crate::render_workspace::sync_backend(app);
     crate::sketch_view::sync(app).ok()?;
     crate::plugins::sync_policy(app);
@@ -915,6 +917,7 @@ pub fn start_all(app: &mut SolveApp) -> bool {
     if app.file_picker_busy() || app.file_load_holds() || app.docs.save_prompt_busy() {
         return false;
     }
+    crate::joint_drag::land(app);
     let mut params = crate::toolbar::provenance_params(app);
     crate::also_export::not_in_the_save(&mut params);
     // Each design takes its own level (#39412), so the defaults are added per target.
