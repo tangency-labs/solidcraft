@@ -164,7 +164,7 @@ mod tests {
     /// with the integral of `r` times the angle covered over the axis' half plane.
     #[test]
     fn a_turn_refused_with_an_added_end_is_done_again_without() {
-        use solidcraft_geom::prelude::*;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         let v = solidcore_record::Vec3::new;
         let corners = [
             [-2.0409360540014703, -11.17782872201477],
