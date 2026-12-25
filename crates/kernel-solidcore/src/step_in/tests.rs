@@ -14759,7 +14759,10 @@ fn marked(kind: MarkedKind, name: &str, revision: &str, placements: usize) -> Ma
 #[test]
 fn a_security_class_names_its_part_once_with_every_placement() {
     let class = security_class(9001, "confidential", "", "export controlled", "#53,#50");
-    let text = with_entities(&many_placement_assembly(0, 10), &class).replace("#53=PRODUCT_DEFINITION_FORMATION('',", "#53=PRODUCT_DEFINITION_FORMATION('C',");
+    let text = with_entities(&many_placement_assembly(0, 10), &class)
+        .replace("#53=PRODUCT_DEFINITION_FORMATION('',", "#53=PRODUCT_DEFINITION_FORMATION('C',")
+        // Without the mesh part the file places nowhere.
+        .replace("(#770,#765)", "(#765)");
     let imp = step_import(&text).unwrap();
     assert_eq!(imp.bodies.len(), 10);
     let expected = Handling {
