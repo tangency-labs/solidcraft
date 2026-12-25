@@ -14,10 +14,9 @@ fn bar_and_block(s: &mut Session, block: bool) {
     run(s, "solid.box", block);
 }
 
-/// A slot 1 mm wide along x through the block alone: 8 x 7 x 10 and 8 x 2 x 10 are left of it.
-fn slot(s: &mut Session) {
-    let slot =
-        json!({"length": 400, "width": 1, "height": 30, "corner": [-5, 12, -10], "operation": "cut", "targets": ["Body1 (1)"], "name": "Slot"});
+/// A slot 1 mm wide along x through `block` alone: 8 x 7 x 10 and 8 x 2 x 10 are left of it.
+fn slot(s: &mut Session, block: &str) {
+    let slot = json!({"length": 400, "width": 1, "height": 30, "corner": [-5, 12, -10], "operation": "cut", "targets": [block], "name": "Slot"});
     run(s, "solid.box", slot);
 }
 
@@ -51,8 +50,9 @@ fn check(s: &Session, want: &[f64], moves: &[[f64; 3]], what: &str) {
     }
 }
 
-/// The design with component `Part`, which joins the block, slotted, to a bar it made or was given.
-fn component(from_outside: bool) -> (Session, u64) {
+/// The design with component `Part`, which joins the block, called `block` and slotted, to a bar it
+/// made or was given.
+fn component(from_outside: bool, block: &str) -> (Session, u64) {
     let mut s = Session::default();
     if from_outside {
         bar_and_block(&mut s, false);
@@ -65,7 +65,10 @@ fn component(from_outside: bool) -> (Session, u64) {
         bar_and_block(&mut s, false);
     }
     bar_and_block(&mut s, true);
-    slot(&mut s);
+    if block != "Body1 (1)" {
+        run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": block}));
+    }
+    slot(&mut s, block);
     run(&mut s, "component.activate", json!({"component": 0}));
     (s, part)
 }
@@ -79,7 +82,7 @@ fn paste_new(s: &mut Session, part: u64, y: f64) -> u64 {
 fn a_component_is_copied_with_a_piece_its_join_left_apart() {
     for from_outside in [false, true] {
         let what = format!("from outside: {from_outside}");
-        let (mut s, part) = component(from_outside);
+        let (mut s, part) = component(from_outside, "Body1 (1)");
         let first = paste_new(&mut s, part, -90.0);
         paste_new(&mut s, part, -180.0);
         paste_new(&mut s, first, -180.0);
@@ -93,8 +96,7 @@ fn a_component_is_copied_with_a_piece_its_join_left_apart() {
 #[test]
 fn a_piece_a_join_left_apart_keeps_its_name_in_another_design() {
     for from_outside in [false, true] {
-        let (mut s, part) = component(from_outside);
-        run(&mut s, "body.rename", json!({"body": "Body1 (1)", "name": "Stopper"}));
+        let (s, part) = component(from_outside, "Stopper");
         let occurrence = s.doc.occurrence_of(part).unwrap().id;
         let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
         let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
@@ -116,7 +118,7 @@ fn a_feature_on_a_piece_a_join_left_apart_is_pasted_onto_the_copied_piece() {
         if lift {
             run(&mut s, "solid.move", json!({"bodies": ["Body1 (1)"], "translate": [0, 0, 50], "name": "Lift"}));
         } else {
-            slot(&mut s);
+            slot(&mut s, "Body1 (1)");
         }
         let before = shown(&s);
         let all: Vec<String> = s.doc.features.iter().map(|f| f.name.clone()).collect();
