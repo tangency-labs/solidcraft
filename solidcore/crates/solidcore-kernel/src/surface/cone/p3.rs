@@ -540,7 +540,7 @@ fn rejoined(
     parameter: impl Fn(Point3) -> f64,
     over: impl Fn(Extent1d) -> Curve,
 ) -> Result<Vec<Curve>> {
-    let mut out: Vec<Curve> = Vec::with_capacity(pieces.len());
+    let mut out: Vec<Curve> = Vec::new();
     // the last piece in `out`, where it is no point: its start's parameter and its end
     let mut last: Option<(f64, Point3)> = None;
     for piece in pieces {
