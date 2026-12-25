@@ -1,0 +1,1 @@
+blend: a rolling-ball corner whose sphere is made from three arcs is swept far enough to hold the side opposite its pole where the angle there is larger than that side (#39663)
