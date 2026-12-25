@@ -419,23 +419,22 @@ fn a_pad_beside_a_full_height_rib_is_hollowed() {
         let across = (size[1] - 2.0 * wall) * (high - low);
         let hollow = (x - 2.0 * wall) * (y - 2.0 * wall) * (z - 2.0 * wall) + across * size[0];
         let order = b.to_record().unwrap().1;
-        match shell(&b, &order, &[], -wall) {
-            Err(e) => failed.push(format!("{block:?}: {e:?}")),
-            Ok(()) => {
-                let got = b.volume(1e-10).unwrap();
-                let made = b.counts().unwrap()[0];
-                // the hollow: the block's six faces and the pad's five
-                if (got - (part - hollow)).abs() > 1e-6 || made != faces + 11 {
-                    failed.push(format!(
-                        "{block:?}: {got}, want {}, {made} faces of {faces}",
-                        part - hollow
-                    ));
-                }
-                let report = b.check(CheckLevel::All).unwrap();
-                if !report.is_valid() {
-                    failed.push(format!("{block:?}: {}", report.text));
-                }
-            }
+        if let Err(e) = shell(&b, &order, &[], -wall) {
+            failed.push(format!("{block:?}: {e:?}"));
+            continue;
+        }
+        let got = b.volume(1e-10).unwrap();
+        let made = b.counts().unwrap()[0];
+        // the hollow: the block's six faces and the pad's five
+        if (got - (part - hollow)).abs() > 1e-6 || made != faces + 11 {
+            failed.push(format!(
+                "{block:?}: {got}, want {}, {made} faces of {faces}",
+                part - hollow
+            ));
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failed.push(format!("{block:?}: {}", report.text));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
