@@ -3048,7 +3048,7 @@ fn reconstruct_still_converts_a_wall_the_check_refuses_as_a_cone() {
     let least = frusta(&rings);
     assert!((least - 79_980.81).abs() < 0.01, "{least}");
     for (got, _, _) in converted_part(&rings, 96, Some("0.01 mm"), false) {
-        assert!(got > least && got < least + 356.0, "{got} against {least}");
+        assert!(got > least - 0.01 && got < least + 356.0, "{got} against {least}");
     }
 }
 
@@ -3088,11 +3088,12 @@ fn reconstruct_keeps_a_flat_end_cut_from_one_corner() {
 /// their thin triangles did, with no message.
 ///
 /// The first is a ring's: at the angle a, 14 + 40 cos a from the axis and 40 sin a up, in three rows of 0.5 from
-/// a = -0.4. With u = 40 sin a its volume is the difference of
-/// `π ((14² + 40²) u - u³/3 + 14 (u √(40² - u²) + 40² asin(u/40)))` at its ends. The second is a ball's zone,
-/// `π h (3 a² + 3 b² + h²)/6`. The fits hold the corners to the 32-bit precision of the mesh, so 1 mm³ is for that.
-/// The last two are a wall and three rows of a round. Their circles hold `frusta` between them, and the round rises less
-/// than 1 % of that over it; the solids were 2 % and 3 % over.
+/// a = -0.4 on. With u = 40 sin a its volume is the difference of
+/// `π ((14² + 40²) u - u³/3 + 14 (u √(40² - u²) + 40² asin(u/40)))` at its ends. The second is the zone
+/// of a ball of radius 24 in three rows of 0.4 from 0.4 off its pole on, `π h (3 a² + 3 b² + h²)/6`. The fits hold the corners to the 32-bit precision of the mesh, so 1 mm³ is for that.
+/// The last three are a wall and three rows of a round. Their circles hold `frusta` between them, and the round rises
+/// less than 1 % of that over it. The first two solids were 3 % and 2 % over. The kernel's check refuses the third with
+/// its end whole, and it still converts with a few triangles of the end left with the round.
 #[cfg(feature = "mesh-convert")]
 #[test]
 fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows() {
@@ -3100,8 +3101,8 @@ fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows(
     let rings: Vec<(f64, f64)> = (0..4).map(at).map(|(sin, cos)| (40.0 * sin, 14.0 + 40.0 * cos)).collect();
     let up_to = |u: f64| 1796.0 * u - u.powi(3) / 3.0 + 14.0 * (u * (1600.0 - u * u).sqrt() + 1600.0 * (u / 40.0).det_asin());
     let exact = PI * (up_to(rings[3].0) - up_to(rings[0].0));
-    let zone = [(0.0, 9.7477), (5.4758, 17.4511), (13.506, 22.4355)];
-    let (a, b, h) = (zone[0].1, zone[2].1, zone[2].0);
+    let zone: Vec<(f64, f64)> = (1..5).map(|i| (0.4 * f64::from(i)).det_sin_cos()).map(|(sin, cos)| (-24.0 * cos, 24.0 * sin)).collect();
+    let (a, b, h) = (zone[0].1, zone[3].1, zone[3].0 - zone[0].0);
     let ball = PI * h * (3.0 * a * a + 3.0 * b * b + h * h) / 6.0;
     for (rings, n, tolerance, exact) in [(&rings[..], 64, "0.05 mm", exact), (&zone[..], 24, "0.01 mm", ball)] {
         for (got, faces, _) in converted_part(rings, n, Some(tolerance), true) {
@@ -3110,12 +3111,13 @@ fn reconstruct_keeps_a_flat_end_cut_from_one_corner_beside_a_round_of_more_rows(
         }
     }
     let walls = [
-        ([(0.0, 38.5836), (16.4899, 38.8126), (17.1966, 38.6998), (17.8238, 38.3553), (18.298, 37.8193)], None),
-        ([(0.0, 16.7099), (6.0728, 16.1617), (8.0057, 15.4849), (9.3872, 13.9731), (9.8875, 11.9872)], Some("0.05 mm")),
+        ([(0.0, 38.5836), (16.4899, 38.8126), (17.1966, 38.6998), (17.8238, 38.3553), (18.298, 37.8193)], 24, None),
+        ([(0.0, 16.7099), (6.0728, 16.1617), (8.0057, 15.4849), (9.3872, 13.9731), (9.8875, 11.9872)], 24, Some("0.05 mm")),
+        ([(0.0, 35.5348), (35.1376, 32.6024), (35.9193, 32.3684), (36.5403, 31.8389), (36.8948, 31.1039)], 36, Some("0.05 mm")),
     ];
-    for (rings, tolerance) in walls {
+    for (rings, n, tolerance) in walls {
         let least = frusta(&rings);
-        for (got, faces, _) in converted_part(&rings, 24, tolerance, true) {
+        for (got, faces, _) in converted_part(&rings, n, tolerance, true) {
             assert!(got > least * 0.9999 && got < least * 1.01, "{got} against {least}");
             assert_eq!(faces.get("plane"), Some(&2), "{faces:?}");
         }

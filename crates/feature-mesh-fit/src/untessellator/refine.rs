@@ -561,10 +561,10 @@ fn bent(g: &Group) -> Option<Surface> {
 
 /// The thin triangles at the rim of a flat end hardly stand off the round beside it, so the round can hold a few while
 /// the rest of the end is a plane already. Facets that go on flat from a plane beside them, on it and off their own
-/// group's surface, are given to it. Returns how many groups gave some. `owner` follows.
-fn end_slivers(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
+/// group's surface, are given to it. Returns the groups that gave some. `owner` follows.
+pub fn end_slivers(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> Vec<usize> {
     let tol = mesh.exact();
-    let mut gave = 0;
+    let mut gave = Vec::new();
     for gi in 0..groups.len() {
         let Some(s) = groups.get(gi).and_then(bent) else { continue };
         if middle_off(&groups[gi].tris, mesh, &s) <= tol {
@@ -599,7 +599,7 @@ fn end_slivers(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize
             }
             put_face(mesh, groups, owner, h, (tris, on), painted, typed_by);
         }
-        gave += 1;
+        gave.push(gi);
     }
     gave
 }
@@ -607,28 +607,27 @@ fn end_slivers(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize
 /// A FLAT END IS NO CONE'S. All corners of a flat end are on the circle where the row beside it ends, so the cone, ball
 /// or ring of that row holds them, however the end is cut into triangles; as one face the two would run on to a point.
 /// A flat face across the axis of such a group, or much further off its surface than its other facets (flats_on), or
-/// one that closes rows that are not on that surface either (flats_beside_rows), becomes a group of its own, and what
-/// such a group holds of a flat end beside it goes to that end (end_slivers). Groups in a supergroup keep its surface.
-/// Returns how many groups gave one. `owner` follows.
-pub fn flat_ends(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
-    let mut gave = end_slivers(mesh, groups, owner);
+/// one that closes rows that are not on that surface either (flats_beside_rows), becomes a group of its own. Groups in a
+/// supergroup keep its surface. Returns the groups that gave one, with those they came apart into. `owner` follows.
+pub fn flat_ends(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> Vec<usize> {
     let found = par_map(groups.len(), |i| {
         let g = &groups[i];
         let s = bent(g)?;
         let (flats, rest) = flats_on(&g.tris, mesh, &s).or_else(|| flats_beside_rows(&g.tris, mesh, &s))?;
         Some((s, flats, rest))
     });
+    let mut gave = Vec::new();
     for (gi, found) in found.into_iter().enumerate() {
         let Some((s, flats, rest)) = found else { continue };
         let (painted, typed_by) = (groups[gi].painted, groups[gi].typed_by);
         for (k, part) in mesh.parts(&rest).into_iter().enumerate() {
             let id = if k == 0 { gi } else { groups.len() };
             put_face(mesh, groups, owner, id, (part, s), painted, typed_by);
+            gave.push(id);
         }
         for flat in flats {
             put_face(mesh, groups, owner, groups.len(), flat, Some(Kind::Plane), "flat: far off the surface through its rim");
         }
-        gave += 1;
     }
     gave
 }
@@ -855,7 +854,7 @@ fn tube_radius(s: &Surface) -> Option<f64> {
 }
 
 /// A group whose surface can't be told: its facets are left as they are, each a flat face, which the conversion says.
-fn leave_as_facets(g: &mut Group) {
+pub fn leave_as_facets(g: &mut Group) {
     (g.kind, g.fit, g.max_deviation, g.freeform, g.typed_by) = (None, None, f64::NAN, None, UNDECIDED);
 }
 
