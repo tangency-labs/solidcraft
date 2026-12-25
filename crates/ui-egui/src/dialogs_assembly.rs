@@ -610,7 +610,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "joint.as_built" => (
             Asm::Joint(Box::new(JointForm::new(true, &app.session.doc))),
-            vec![SelInput::new("Components", BODIES, true), SelInput::joint_origin("Position")],
+            vec![SelInput::new("Components", BODIES, true), SelInput::new("Position", SNAPS, false)],
         ),
         "joint.origin" => {
             (Asm::JointOrigin { name: String::new(), frame: false, between_faces: false, hover: None }, vec![SelInput::joint_origin("Snap")])
@@ -1878,7 +1878,7 @@ pub(crate) fn woken_pick(app: &SolveApp, snaps: bool, sel: Sel) -> Sel {
 
 /// Whether a dialog's active input takes joint snaps (a joint's origin, a trace's point).
 pub(crate) fn takes_snaps(d: &Dialog) -> bool {
-    d.active_input().is_some_and(|i| i.is_joint_origin())
+    d.active_input().is_some_and(|i| i.accept == SNAPS)
 }
 
 /// The flat face or round edge of `body` whose centre is at `at`, if one is.
@@ -4592,7 +4592,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         _ => [false, false],
     };
     let planar_pair = center || between_origin || joint_between.iter().any(|b| *b);
-    let accepting = d.inputs.get(d.active).is_some_and(|i| i.is_joint_origin() || planar_pair && i.accept == PLANAR_FACES) || aligning;
+    let accepting = d.inputs.get(d.active).is_some_and(|i| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES) || aligning;
     let under = app.viewport.hover.as_ref().and_then(|h| d.candidate(&app.session, h)).filter(|_| accepting);
     let center_frame = under
         .as_ref()
@@ -4661,7 +4661,7 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         .inputs
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.is_joint_origin() || planar_pair && i.accept == PLANAR_FACES)
+        .filter(|(_, i)| i.accept == SNAPS || planar_pair && i.accept == PLANAR_FACES)
         .filter_map(|(n, i)| {
             let color = if between_origin || n < side_0_end { t.accent } else { t.warning };
             i.items.first().and_then(|x| snap_in(app, i, x).map(|snap| (placed_snap(app, x, snap), color)))

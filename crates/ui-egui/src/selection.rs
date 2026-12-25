@@ -301,8 +301,9 @@ impl SelInput {
         SelInput { purpose: Purpose::JointOrigin, ..SelInput::new(label, crate::dialogs_assembly::SNAPS, false) }
     }
 
-    /// Is this a field for a joint's origin ([`SelInput::joint_origin`])? The Joint dialog's
-    /// Component 1 and Component 2 are still built by hand, so their kinds tell for them.
+    /// Is this a field for a joint's origin ([`SelInput::joint_origin`])? The Joint dialog's own
+    /// fields (Component 1, Component 2, Position) are still built by hand, so their kinds tell for
+    /// them.
     pub(crate) fn is_joint_origin(&self) -> bool {
         self.purpose == Purpose::JointOrigin || self.accept == crate::dialogs_assembly::SNAPS
     }

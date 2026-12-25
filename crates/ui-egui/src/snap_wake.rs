@@ -249,7 +249,7 @@ fn offered(app: &SolveApp, item: &Sel) -> (Vec<SnapPoint>, Vec<(Vec3, Vec3)>) {
 
 /// Whether the active input takes joint origins (Joint, Joint Origin, Motion Trace).
 fn joint_input(app: &SolveApp) -> bool {
-    app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.is_joint_origin())
+    app.dialog.as_ref().and_then(|d| d.active_input()).is_some_and(|i| i.accept == crate::dialogs_assembly::SNAPS)
 }
 
 /// The face an edge or a body vertex under the pointer stands for in a joint origin input: of the
