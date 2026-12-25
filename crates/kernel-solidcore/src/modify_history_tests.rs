@@ -1580,7 +1580,7 @@ mod smlib {
     fn a_cube_whose_corner_patches_run_to_a_point_is_hollowed() {
         let text = include_str!("../../../solidcore/crates/solidcore-step/tests/fixtures/rounded-cube-conic-corners.step");
         let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
-        for wall in [0.05, 0.4, 1.05, 1.5] {
+        for wall in [0.05, 0.4, 1.05, 1.7] {
             let made = offset_backend::shell(&cube, &[], wall).unwrap_or_else(|e| panic!("{wall}: {e}"));
             assert!(made.validity().is_empty(), "{wall}: {:?}", made.validity());
             assert_eq!(made.shell_count(), 2, "{wall}: an outside and a cavity");
