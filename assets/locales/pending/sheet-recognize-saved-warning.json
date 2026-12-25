@@ -1,0 +1,30 @@
+{
+  "en": {
+    "diagnostic.sheet_recognize_saved_face": "Material is missing from the recognised sheet at face `{face}` at {point}. The face is not accounted for by a panel, bend, roll or sheet edge. This saved recognition keeps its previous result.",
+    "diagnostic.sheet_recognize_saved_fold": "Material is missing from the recognised sheet at face `{face}` at {point}. This torus face curves in two directions and cannot be unfolded. This saved recognition keeps its previous result."
+  },
+  "ar": {
+    "diagnostic.sheet_recognize_saved_face": "توجد مادة ناقصة في الصفيحة المتعرَّف عليها عند الوجه `{face}` في {point}. لا ينتمي الوجه إلى لوح أو ثنية أو لفّة أو حافة صفيحة. يحتفظ هذا التعرّف المحفوظ بنتيجته السابقة.",
+    "diagnostic.sheet_recognize_saved_fold": "توجد مادة ناقصة في الصفيحة المتعرَّف عليها عند الوجه `{face}` في {point}. هذا الوجه الحلقي منحنٍ في اتجاهين ولا يمكن فرده. يحتفظ هذا التعرّف المحفوظ بنتيجته السابقة."
+  },
+  "de": {
+    "diagnostic.sheet_recognize_saved_face": "Im erkannten Blech fehlt Material an Fläche `{face}` bei {point}. Die Fläche gehört zu keinem Blechabschnitt, keiner Biegung, keiner Rolle und keiner Blechkante. Diese gespeicherte Erkennung behält ihr bisheriges Ergebnis.",
+    "diagnostic.sheet_recognize_saved_fold": "Im erkannten Blech fehlt Material an Fläche `{face}` bei {point}. Diese Torusfläche ist in zwei Richtungen gekrümmt und kann nicht abgewickelt werden. Diese gespeicherte Erkennung behält ihr bisheriges Ergebnis."
+  },
+  "he": {
+    "diagnostic.sheet_recognize_saved_face": "חסר חומר בפח שזוהה בפאה `{face}` בנקודה {point}. הפאה אינה שייכת ללוח, לכיפוף, לגלגול או לשפת הפח. הזיהוי השמור הזה שומר על תוצאתו הקודמת.",
+    "diagnostic.sheet_recognize_saved_fold": "חסר חומר בפח שזוהה בפאה `{face}` בנקודה {point}. פאת הטורוס הזו מתעקלת בשני כיוונים ולא ניתן לפרוס אותה. הזיהוי השמור הזה שומר על תוצאתו הקודמת."
+  },
+  "ja": {
+    "diagnostic.sheet_recognize_saved_face": "認識された板金で、面 `{face}`({point})の材料が欠けています。この面は、パネル、曲げ、ロール、板の端面のいずれにも該当しません。保存済みのこの認識は以前の結果を保持します。",
+    "diagnostic.sheet_recognize_saved_fold": "認識された板金で、面 `{face}`({point})の材料が欠けています。このトーラス面は2方向に湾曲しているため展開できません。保存済みのこの認識は以前の結果を保持します。"
+  },
+  "vi": {
+    "diagnostic.sheet_recognize_saved_face": "Tấm kim loại được nhận dạng bị thiếu vật liệu tại mặt `{face}` ở {point}. Mặt này không thuộc tấm phẳng, chỗ uốn, đoạn cuộn hay cạnh tấm nào. Lần nhận dạng đã lưu này giữ kết quả trước đó.",
+    "diagnostic.sheet_recognize_saved_fold": "Tấm kim loại được nhận dạng bị thiếu vật liệu tại mặt `{face}` ở {point}. Mặt xuyến này cong theo hai hướng và không thể trải phẳng. Lần nhận dạng đã lưu này giữ kết quả trước đó."
+  },
+  "zh": {
+    "diagnostic.sheet_recognize_saved_face": "识别出的钣金在面 `{face}`({point})处缺少材料。该面不属于任何平板、折弯、卷曲或板材边缘。此已保存的识别保留其先前的结果。",
+    "diagnostic.sheet_recognize_saved_fold": "识别出的钣金在面 `{face}`({point})处缺少材料。该圆环面沿两个方向弯曲,无法展开。此已保存的识别保留其先前的结果。"
+  }
+}

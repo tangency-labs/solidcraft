@@ -1,0 +1,38 @@
+{
+  "en": {
+    "browser.trace_active_tolerance": "Tolerance — Region {number}",
+    "browser.trace_independent": "Set tolerance per region"
+  },
+  "ar": {
+    "browser.trace_active_tolerance": "التفاوت — المنطقة {number}",
+    "browser.trace_independent": "ضبط التفاوت لكل منطقة"
+  },
+  "de": {
+    "browser.trace_active_tolerance": "Toleranz — Bereich {number}",
+    "browser.trace_independent": "Toleranz pro Bereich einstellen"
+  },
+  "fr": {
+    "browser.trace_active_tolerance": "Tolérance — Région {number}",
+    "browser.trace_independent": "Régler la tolérance par région"
+  },
+  "he": {
+    "browser.trace_active_tolerance": "סבולת — אזור {number}",
+    "browser.trace_independent": "הגדרת סבולת לכל אזור"
+  },
+  "ja": {
+    "browser.trace_active_tolerance": "許容差 — 領域 {number}",
+    "browser.trace_independent": "領域ごとに許容差を設定"
+  },
+  "ko": {
+    "browser.trace_active_tolerance": "허용 오차 — 영역 {number}",
+    "browser.trace_independent": "영역별 허용 오차 설정"
+  },
+  "vi": {
+    "browser.trace_active_tolerance": "Dung sai — Vùng {number}",
+    "browser.trace_independent": "Đặt dung sai cho từng vùng"
+  },
+  "zh": {
+    "browser.trace_active_tolerance": "容差 — 区域 {number}",
+    "browser.trace_independent": "为每个区域设置容差"
+  }
+}

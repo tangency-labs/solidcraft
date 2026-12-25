@@ -6,21 +6,15 @@ use super::*;
 use crate::Services;
 use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 
+/// The corner window's two buttons make the three corner kinds: Rip, the one a new corner starts
+/// on, and Overlap, which is the whole thickness until a length is typed.
 #[test]
-fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
+fn corner_join_ui_starts_on_a_rip_and_overlaps_the_whole_thickness_until_a_length_is_typed() {
     assert_eq!(corner_kind(0, ""), CornerJoinKind::Butt);
     assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
     assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
-    assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
-    // A new corner card or Corner Join window starts on Miter, the cut a corner got before
-    // Butt and Miter were separate kinds.
-    assert_eq!(corner_kind(corner_kind_index(CornerJoinKind::default()), ""), CornerJoinKind::Miter);
-    assert_eq!(corner_kind(usize::MAX, ""), CornerJoinKind::Miter);
-    assert_eq!(corner_icons(false), &CORNER_ICONS);
-    assert_eq!(corner_icons(true), &FLIPPED_CORNER_ICONS);
-    assert_ne!(corner_icon(0, false), corner_icon(2, false));
-    assert_eq!(corner_icon(2, false), corner_icons(false)[2]);
-    assert_eq!(corner_icon(2, true), corner_icons(true)[2]);
+    assert_eq!(corner_kind(usize::MAX, ""), CornerJoinKind::Butt);
+    assert_eq!(CORNER_KINDS[0], CornerJoinKind::default());
 }
 
 #[test]
@@ -1526,8 +1520,10 @@ fn split_flange_keeps_its_bindings_when_the_panel_narrows() {
     assert_eq!(expected[0].1["params"]["edges"][0]["height"], "24 mm");
     let rect = |name| crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}"));
     let mut previous_focus = None;
-    let [(from, to), (narrow_from, narrow_to)] = [(1280, "regular"), (240, "compact")].map(|(width, name)| {
-        h.call("ui.resize", json!({"width":width,"height":720}));
+    // Narrow, the card lies along the view's bottom, from the view's middle down to History: 900
+    // points give its body room for the rim's edge down to the segment's end (267 for 247 points).
+    let [(from, to), (narrow_from, narrow_to)] = [(1280, 720, "regular"), (240, 900, "compact")].map(|(width, height, name)| {
+        h.call("ui.resize", json!({"width":width,"height":height}));
         h.frames(5);
         if previous_focus.is_some() {
             assert_eq!(h.ctx.memory(|m| m.focused()), previous_focus, "resizing keeps the active endpoint");

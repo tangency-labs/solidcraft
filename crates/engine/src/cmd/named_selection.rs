@@ -238,6 +238,17 @@ fn found(state: &solidcraft_doc::ModelState, mut it: Value) -> Option<Value> {
     }
 }
 
+/// Whether a saved item names a timeline feature (a feature, or a construction plane, point or
+/// axis picked with its feature id) that is no longer in the design.
+fn feature_is_gone(s: &Session, it: &Value) -> bool {
+    let id = match it.get("type").and_then(Value::as_str) {
+        Some("feature") => it.get("id"),
+        Some("plane" | "construction_point" | "axis") => it.get("feature"),
+        _ => None,
+    };
+    id.and_then(Value::as_u64).is_some_and(|id| s.doc.feature(id).is_none())
+}
+
 impl Session {
     /// Selections that can name STEP faces. A mixed selection is never exported in part.
     pub fn named_face_selections(&self) -> impl Iterator<Item = &solidcraft_doc::NamedSelection> {
@@ -362,13 +373,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "named_selection.apply";
     let name = p.get("selection").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`selection` must be a name"))?;
     let items = s.doc.named_selections.get(index_of(s, name, cmd)?).map(|x| x.items.clone()).unwrap_or_default();
-    s.selection.clear();
+    s.clear_selection();
     // One item at a time, so an item that is gone (a deleted body or placement, a face an edit
     // removed) is skipped and the rest are still selected.
     let state = s.world_state()?;
     let mut skipped = 0;
     for it in items {
-        let picked = found(&state, it).map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
+        let picked = (if feature_is_gone(s, &it) { None } else { found(&state, it) })
+            .map(|it| super::edit::select_set(s, &json!({"items": [it], "add": true})));
         if !matches!(picked, Some(Ok(_))) {
             skipped += 1;
         }

@@ -406,18 +406,17 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
 - **Installed agent:** your own entry for an installed agent, for example with other arguments.
 - **Custom command:** any other program that speaks ACP on stdin and stdout, such as
   `my-agent --acp`. SolidCraft starts it directly, not through a shell.
-- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1`, LM Studio
-  `http://localhost:1234/v1`, Rapid-MLX `http://localhost:8000/v1`, OpenClaw
-  `http://localhost:18789/v1`, OpenAI, Mistral AI
-  `https://api.mistral.ai/v1`, Google Gemini `https://generativelanguage.googleapis.com/v1beta/openai`,
-  Mammouth AI `https://api.mammouth.ai/v1`,
-  OpenCode Go `https://opencode.ai/zen/go/v1`, DeepSeek `https://api.deepseek.com`,
-  Qwen `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Cheaper Inference
-  `https://api.cheaperinference.com/v1`, AI/ML API `https://api.aimlapi.com/v1`, LLMTR
-  `https://llmtr.com/v1`, Morse `https://inference.trymorse.ai/v1`, Atlas Cloud
-  `https://api.atlascloud.ai/v1`, Atlara `https://api.atlara.ai/v1`, bf16.ai
-  `https://api.bf16.ai/v1`, Hopscotch `https://api.hopscotchlabs.ai/v1`, OpenRouter
-  `https://openrouter.ai/api/v1`) or a custom URL, the model name, and an optional key.
+- **OpenAI-compatible API:** a preset (Ollama `http://localhost:11434/v1` first, then A to Z:
+  AI/ML API `https://api.aimlapi.com/v1`, Atlara `https://api.atlara.ai/v1`, Atlas Cloud
+  `https://api.atlascloud.ai/v1`, bf16.ai `https://api.bf16.ai/v1`, Cheaper Inference
+  `https://api.cheaperinference.com/v1`, DeepSeek `https://api.deepseek.com`, Google Gemini
+  `https://generativelanguage.googleapis.com/v1beta/openai`, Hopscotch `https://api.hopscotchlabs.ai/v1`,
+  LLMTR `https://llmtr.com/v1`, LM Studio `http://localhost:1234/v1`, Mammouth AI
+  `https://api.mammouth.ai/v1`, Mistral AI `https://api.mistral.ai/v1`, Morse
+  `https://inference.trymorse.ai/v1`, OpenAI, OpenClaw `http://localhost:18789/v1`, OpenCode Go
+  `https://opencode.ai/zen/go/v1`, OpenRouter `https://openrouter.ai/api/v1`, Qwen
+  `https://dashscope-intl.aliyuncs.com/compatible-mode/v1`, Rapid-MLX `http://localhost:8000/v1`,
+  UnoRouter `https://api.unorouter.com/v1`, Verda `https://inference.verda.com/v1`) or a custom URL, the model name, and an optional key.
   For OpenAI models that need function tools with reasoning, turn on **Use OpenAI Responses API**
   in the agent's settings. This routes requests to `/responses` and lets the model continue
   reasoning after a tool call. Keep the base URL at `https://api.openai.com/v1` and choose a
@@ -449,7 +448,7 @@ Grok Build also supports `XAI_API_KEY` for users who choose API authentication.
   because not every such endpoint lists models (Qwen's has no model list). For these agents
   SolidCraft runs the conversation itself, with the same tools, limits and questions as for a
   coding agent, and no cap on model requests per message (Stop ends it). **Request timeout** is how long one model request may
-  take: 300 s by default, from 30 s to an hour. A slow local model (a large model on modest
+  take: 300 s by default, from 30 s to a day. A slow local model (a large model on modest
   hardware, or a long message with many tool results) may need more; raise it here or in the
   endpoint's entry under **Agents**, where a change applies from the next request. A request that
   runs out of time ends the message with the limit it hit and where to raise it. **Reasoning
@@ -599,6 +598,15 @@ load servers you configured for them:
   reading order, and under it each numbered group with the faces, edges, features and bodies in
   it; what **Attach selection** adds is listed apart, as not placed in the message.
   **Cancel**, or **OK** with nothing picked, adds nothing.
+- **Save notes:** off by default, and a choice of each design. Ticked, each message that changes
+  the design leaves a note in it: the time, the agent, your request (up to 500 characters) and the
+  features and parameters the agent changed. The notes are saved in the design file, so whoever
+  gets the file gets them too. Unticking stops new notes and keeps the old ones. To take them out,
+  open the menu (⋯) in the panel's header, choose **Delete saved notes** (there while the design
+  has some, with their number), and save the design. It undoes as one step. The version before a
+  save stays beside the design as its `.bak` file, which holds the notes until you save again. A
+  component saved to its own part file, and a package without history, take no notes along; a
+  package with history takes the design's own.
 
 ## Custom instructions
 
@@ -672,8 +680,11 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
 - **Files wait for you** unless you chose **Allow everything**. **Cancel** or **Stop** declines
   everything that's waiting, and a question nobody answers is declined after four minutes. The
   [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
-  recovery folder, the server's own scratch folder, and any extra folders you add under
-  **Preferences → Assistant → Allowed folders** (passed as `--allow-path` to the bridged server).
+  recovery folder, the server's own scratch folder, the Assistant's own working folder
+  (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
+  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
+  passed as `--allow-path` to the bridged server.
+  A file refused as outside these folders names that setting.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design
   doesn't count. At the limit, it's told to stop and report what's left; send another message to

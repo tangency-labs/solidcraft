@@ -25,7 +25,9 @@
     clippy::indexing_slicing
 )] // test helpers
 use solidcore::blend::blend_corner::BlendCornerEvent;
-use solidcore::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
+use solidcore::blend::blend_refusal::{
+    BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy, SetbackUncertifiedWhy,
+};
 use solidcore::blend::blend_setback::SpringCurve;
 use solidcore::blend::fillet_executive::session::FilletSession;
 use solidcore::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
@@ -875,6 +877,7 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
         pick(&k, &body, [case.v.x, case.v.y, 5.0]),
         pick(&k, &body, [-10.0, 0.0, 10.0]),
     ];
+    let v = vertex_at(&body, case.v);
     let rounded = round_asked(
         &mut k,
         &mut body,
@@ -887,12 +890,66 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
     assert_eq!(rounded.event, Some(BlendCornerEvent::Setback));
     assert!(!rounded.ok);
     assert_eq!(rounded.fit, 0.0);
+    assert_eq!(
+        rounded.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::SpringLeaves,
+        }),
+        "{}",
+        rounded.reason
+    );
     assert!(
         rounded
             .reason
             .contains("within the spring curve's trim limit"),
         "{}",
         rounded.reason
+    );
+}
+
+/// The D prism's corner asked a setback of 3.05, which grows to 3.05 x 1.06 = 3.233 before its
+/// fill is certified (`the_named_setback_builds`), with a bore of radius 0.15 through the top at
+/// 3.25 along the chord from V, midway across the chord round's strip (2 < x < 4). The corner's
+/// piece of the top ends across that strip on y = V.y - s: short of the bore at 3.05, across it
+/// from 3.1, before any fill is certified. The spring curve starts at x = 2 and turns away from
+/// the bore. Refused at V because the piece holds the bore's edge.
+#[test]
+fn unequal_rounds_are_refused_where_the_growing_piece_meets_a_bore() {
+    let (mut k, mut body, _, case) = d_prism_case();
+    let cyl = create_cylinder(
+        &mut k,
+        Point3::new(3.0, case.v.y - 3.25, -1.0),
+        0.15,
+        case.v.z + 2.0,
+    )
+    .unwrap();
+    body = boolean_difference(&mut k, body, cyl).unwrap();
+    let edges = [
+        pick(&k, &body, [4.0, 0.0, 10.0]),
+        pick(&k, &body, [case.v.x, case.v.y, 5.0]),
+        pick(&k, &body, [-10.0, 0.0, 10.0]),
+    ];
+    let v = vertex_at(&body, case.v);
+    let r = round_asked(
+        &mut k,
+        &mut body,
+        &edges,
+        &[2.0, 2.5, 3.0],
+        case.v,
+        Some(3.05),
+    );
+    assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
+    assert!(!r.ok, "built over the bore");
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::PieceHoldsEdge,
+        }),
+        "{}",
+        r.reason
     );
 }
 
@@ -2169,6 +2226,46 @@ fn a_bore_inside_the_corners_piece_of_the_top_is_refused_naming_the_setback_that
     assert_eq!(top_circle(&k, &b, outside), 1, "the bore's top circle");
 }
 
+/// The bore of the test above moved to (7.6, 5.4), 0.4 from the chord and 0.68 from the arc,
+/// so within both rounds' strips on the top: the corner's piece of the top holds it at every
+/// setback past where the rails cross, by the piece's closed form at the least such setback
+/// and at the 7.5 asked (between them its end sections only move away from V, and from the
+/// bore). No setback leaves it out: refused at V, naming none.
+#[test]
+fn a_bore_every_corner_piece_holds_is_refused_as_data() {
+    let (bore, radius, asked) = ((7.6, 5.4), 0.15, 7.5);
+    // the rails x = 7 and rho = 8 cross at (7, sqrt(15)): on the chord, 6 - sqrt(15) from V;
+    // the upright's rail on the flat crosses it at 1.5 and the arc's rail 2 down the upright
+    for s in [6.0 - 15.0f64.sqrt(), asked] {
+        let (inside, least) = placed(&top_piece(s), bore);
+        assert!(inside && least > radius, "{s}: {least}");
+    }
+    let name = "d prism, small bore beside the corner";
+    let (mut k, mut b, edges, case) =
+        d_prism_eight_bored(Some(([bore.0, bore.1], radius)), 14, name);
+    let v = vertex_at(&b, case.v);
+    let r = round_asked(
+        &mut k,
+        &mut b,
+        &edges,
+        &[1.0, 1.5, 2.0],
+        case.v,
+        Some(asked),
+    );
+    assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
+    assert!(!r.ok, "built over the bore");
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::PieceHoldsEdge,
+        }),
+        "{}",
+        r.reason
+    );
+}
+
 /// An arc of radius `r` about `c` in the plane of the unit vectors `xref` and `yref`, from
 /// angle `a0` to `a1` (radians, from `xref` toward `yref`).
 fn arc_in(k: &Kernel, c: Point3, xref: Vec3, yref: Vec3, r: f64, a0: f64, a1: f64) -> Curve {
@@ -2333,17 +2430,38 @@ fn hip_roof_apex_of_four_rounds_is_a_setback_beside_the_cylinder() {
 /// #13832: the hip roof's apex rounded 1, 1.25, 1.5 and 1.75. No fill up to degree 9 is
 /// certified at the rule's setbacks or at twice them (each degree from 6 up solves its
 /// programme, and the net fails the convexity certificate), so the corner is refused. A
-/// refusal is a typed [`SolidError::BlendRefused`] (as the corner asked too short is, below);
-/// main returns an untyped failure with status 1001 and names no setback (#16398).
+/// refusal is a typed [`SolidError::BlendRefused`] at the apex (as the corner asked too short
+/// is, below), and it names no setback (#16398).
 #[test]
-#[ignore = "fails on main: the curved Setback's refusal when nothing up to twice the rule's setbacks certifies is untyped (#16398)"]
 fn hip_roof_apex_of_unequal_rounds_is_refused_as_data() {
+    hip_roof_apex_is_refused(None);
+}
+
+/// The corner of [`hip_roof_apex_of_unequal_rounds_is_refused_as_data`] with a setback of 3
+/// asked, past the rule's largest (2.625) and, twice it, short of its edges' ends: refused the
+/// same way.
+#[test]
+fn hip_roof_apex_of_unequal_rounds_asked_a_setback_is_refused_as_data() {
+    hip_roof_apex_is_refused(Some(3.0));
+}
+
+fn hip_roof_apex_is_refused(asked: Option<f64>) {
     let radii = [1.0, 1.25, 1.5, 1.75];
     let (mut k, mut b, edges, case) = hip_roof_case(radii, true);
-    let r = round_each(&mut k, &mut b, &edges, &radii, case.v);
+    let v = vertex_at(&b, case.v);
+    let r = round_asked(&mut k, &mut b, &edges, &radii, case.v, asked);
     assert_eq!(r.event, Some(BlendCornerEvent::Setback), "{}", r.reason);
     assert!(!r.ok, "built");
-    assert!(r.refusal.is_some(), "untyped: {}", r.reason);
+    assert_eq!(r.fit, 0.0, "{}", r.reason);
+    assert_eq!(
+        r.refusal,
+        Some(BlendRefusal::SetbackUncertified {
+            vertex: v,
+            why: SetbackUncertifiedWhy::ConcaveFill,
+        }),
+        "{}",
+        r.reason
+    );
 }
 
 /// The setback asked at the cone frustum's corner in the tests below: 0.01 past its least
@@ -2989,6 +3107,93 @@ fn curved_setback_growth_uncertified_within_rail_reach_is_refused_as_data() {
     }
 }
 
+/// `R`, `d`, `x_back` and `H` of the prism, and the radii but the far round's, of the two tests
+/// below: two, so that they run side by side (together they were the longest test of the workspace).
+const ARC_RAIL_PRISM: (f64, f64, f64, f64) = (30.0, 2.5, 20.0, 15.0);
+const ARC_RAIL_RADII: (f64, f64, f64) = (1.0, 1.5, 2.0);
+
+/// Where the far round of radius `r_far` cuts the arc round's rail, along the arc from `V`.
+fn arc_rail_cut(r_far: f64) -> f64 {
+    let (rr, d, _, _) = ARC_RAIL_PRISM;
+    let (_, _, r_arc) = ARC_RAIL_RADII;
+    rr * (det::asin(d / rr) + det::asin((d - r_far) / (rr - r_arc)))
+}
+
+/// The prism with its far round's radius `r_far`, the four picked edges and what to check.
+fn arc_rail_case(r_far: f64) -> (Kernel, Brep, Vec<EdgeId>, Case) {
+    let (rr, d, x_back, hh) = ARC_RAIL_PRISM;
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
+    let x_end = (rr * rr - d * d).sqrt();
+    let x_pick = 0.5 * (x_back + x_end);
+    let y_up_c = d - r_up;
+    let x_up_c = ((rr - r_up) * (rr - r_up) - y_up_c * y_up_c).sqrt();
+    let mut k = all_fixes();
+    let b = double_d_prism(&mut k, [0.0, 0.0, 0.0], rr, d, x_back, hh);
+    let edges: Vec<EdgeId> = [
+        [x_pick, -d, hh],
+        [x_end, -d, 0.5 * hh],
+        [rr, 0.0, hh],
+        [x_pick, d, hh],
+    ]
+    .iter()
+    .map(|&p| pick(&k, &b, p))
+    .collect();
+    let phi_mid = -0.004f64;
+    let on_rounds = vec![
+        middle(
+            [x_back + 2.0, -(d - r_flat), hh - r_flat],
+            [0.0, -1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            r_flat,
+        ),
+        middle(
+            [x_up_c, -y_up_c, 3.0],
+            [0.0, -1.0, 0.0],
+            [x_up_c / (rr - r_up), -y_up_c / (rr - r_up), 0.0],
+            r_up,
+        ),
+        middle(
+            [
+                (rr - r_arc) * det::cos(phi_mid),
+                (rr - r_arc) * det::sin(phi_mid),
+                hh - r_arc,
+            ],
+            [0.0, 0.0, 1.0],
+            [det::cos(phi_mid), det::sin(phi_mid), 0.0],
+            r_arc,
+        ),
+        middle(
+            [x_back + 4.0, d - r_far, hh - r_far],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            r_far,
+        ),
+    ];
+    let case = Case {
+        name: "asked growth bounded by arc rail reach",
+        v: Point3::new(x_end, -d, hh),
+        reach: arc_rail_cut(r_far) + 2.0,
+        convex: true,
+        inside: Point3::new(x_pick, 0.0, 0.5 * hh),
+        faces: vec![
+            CurvedFace::plane([0.0, 0.0, hh], [0.0, 0.0, 1.0]),
+            CurvedFace::plane([0.0, -d, 0.0], [0.0, -1.0, 0.0]),
+            CurvedFace {
+                kind: Kind::Cylinder,
+                at: Point3::new(0.0, 0.0, 0.0),
+                axis: Vec3::Z,
+                radius: rr,
+                slope: 0.0,
+                side: 1.0,
+            },
+        ],
+        on_rounds,
+        k: 0.0,
+        faces_want: 16,
+    };
+    (k, b, edges, case)
+}
+
 /// #13647: an asked setback on a curved Setback corner whose growth is bounded below twice
 /// the asked setback by a far Mitre cutting the arc round's rail (`double_d_prism`, `R = 30`,
 /// `d = 2.5`, `x_back = 20`, `H = 15`, radii `[1.0, 1.5, 2.0, 2.5]`, asked `2.2`).
@@ -2998,90 +3203,14 @@ fn curved_setback_growth_uncertified_within_rail_reach_is_refused_as_data() {
 /// `want = L_cut - 1000 * tol_arc ~ 2.492903` (`2.2 < 2.2176 < want < 4.4 = 2 * asked`).
 /// Bounding growth at the rail reach finds the certifying setback (`<= want`) and returns
 /// `SetbackTooShort { why: ConcaveFill }` naming a setback that builds cleanly with exact
-/// topology, G1 seams, exact round definitions and re-certified Setback patches. With the far
-/// round at `2.758` the reach falls between grid steps, and the setback named is the reach.
+/// topology, G1 seams, exact round definitions and re-certified Setback patches.
 #[test]
 fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
-    let (rr, d, x_back, hh) = (30.0f64, 2.5f64, 20.0f64, 15.0f64);
-    let (r_flat, r_up, r_arc, r_far) = (1.0f64, 1.5f64, 2.0f64, 2.5f64);
-    let alpha = det::asin(d / rr);
-    let x_end = (rr * rr - d * d).sqrt();
-    let x_pick = 0.5 * (x_back + x_end);
-    let y_up_c = d - r_up;
-    let x_up_c = ((rr - r_up) * (rr - r_up) - y_up_c * y_up_c).sqrt();
-    // where the far round at `r_far` cuts the arc round's rail, along the arc from `V`
-    let cut_at = |r_far: f64| rr * (alpha + det::asin((d - r_far) / (rr - r_arc)));
-    let l_cut = cut_at(r_far);
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
+    let r_far = 2.5f64;
+    let l_cut = arc_rail_cut(r_far);
 
-    let build_case = |r_far: f64| {
-        let mut k = all_fixes();
-        let b = double_d_prism(&mut k, [0.0, 0.0, 0.0], rr, d, x_back, hh);
-        let edges: Vec<EdgeId> = [
-            [x_pick, -d, hh],
-            [x_end, -d, 0.5 * hh],
-            [rr, 0.0, hh],
-            [x_pick, d, hh],
-        ]
-        .iter()
-        .map(|&p| pick(&k, &b, p))
-        .collect();
-        let phi_mid = -0.004f64;
-        let on_rounds = vec![
-            middle(
-                [x_back + 2.0, -(d - r_flat), hh - r_flat],
-                [0.0, -1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                r_flat,
-            ),
-            middle(
-                [x_up_c, -y_up_c, 3.0],
-                [0.0, -1.0, 0.0],
-                [x_up_c / (rr - r_up), -y_up_c / (rr - r_up), 0.0],
-                r_up,
-            ),
-            middle(
-                [
-                    (rr - r_arc) * det::cos(phi_mid),
-                    (rr - r_arc) * det::sin(phi_mid),
-                    hh - r_arc,
-                ],
-                [0.0, 0.0, 1.0],
-                [det::cos(phi_mid), det::sin(phi_mid), 0.0],
-                r_arc,
-            ),
-            middle(
-                [x_back + 4.0, d - r_far, hh - r_far],
-                [0.0, 1.0, 0.0],
-                [0.0, 0.0, 1.0],
-                r_far,
-            ),
-        ];
-        let case = Case {
-            name: "asked growth bounded by arc rail reach",
-            v: Point3::new(x_end, -d, hh),
-            reach: cut_at(r_far) + 2.0,
-            convex: true,
-            inside: Point3::new(x_pick, 0.0, 0.5 * hh),
-            faces: vec![
-                CurvedFace::plane([0.0, 0.0, hh], [0.0, 0.0, 1.0]),
-                CurvedFace::plane([0.0, -d, 0.0], [0.0, -1.0, 0.0]),
-                CurvedFace {
-                    kind: Kind::Cylinder,
-                    at: Point3::new(0.0, 0.0, 0.0),
-                    axis: Vec3::Z,
-                    radius: rr,
-                    slope: 0.0,
-                    side: 1.0,
-                },
-            ],
-            on_rounds,
-            k: 0.0,
-            faces_want: 16,
-        };
-        (k, b, edges, case)
-    };
-
-    let (mut k, mut b, edges, case) = build_case(r_far);
+    let (mut k, mut b, edges, case) = arc_rail_case(r_far);
     let v = vertex_at(&b, case.v);
     let arc_tol = edge::tolerance(&b, edges[2]).unwrap();
     let want = l_cut - 1000.0 * arc_tol;
@@ -3110,7 +3239,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     assert!((r.fit - named).abs() <= 1e-12, "fit {}", r.fit);
 
     // the least on the grid of thousandths of 2.2: asking one step below is refused too short
-    let (mut k1, mut b1, edges1, case1) = build_case(r_far);
+    let (mut k1, mut b1, edges1, case1) = arc_rail_case(r_far);
     let below = named - 0.001 * 2.2;
     let r1 = round_asked(
         &mut k1,
@@ -3129,7 +3258,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     );
 
     // Asking the named setback builds cleanly with exact topology and re-certified fill.
-    let (mut k2, mut b2, edges2, case2) = build_case(r_far);
+    let (mut k2, mut b2, edges2, case2) = arc_rail_case(r_far);
     let r2 = round_asked(
         &mut k2,
         &mut b2,
@@ -3152,16 +3281,24 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
     graded(&mut k2, &mut b2, &case2, 3);
     kept_definitions(&k2, &b2, &case2, 3);
     springs_are_the_fills(&k2, &b2, &r2, case2.name, 3);
+}
+
+/// The same corner with the far round at `2.758`: the reach falls between grid steps, and the
+/// setback named is the reach.
+#[test]
+fn curved_setback_asked_growth_held_at_the_arc_rail_reach_names_the_reach_and_builds() {
+    let (r_flat, r_up, r_arc) = ARC_RAIL_RADII;
 
     // Held at the reach: with the far round at 2.758 the arc's certified reach,
-    // `cut_at(2.758) - 1000 * tol_arc ~ 2.216470`, lies between the least setback that
+    // `arc_rail_cut(2.758) - 1000 * tol_arc ~ 2.216470`, lies between the least setback that
     // certifies (about 2.215849, found by asking setbacks directly) and the next step of the
     // grid of thousandths of 2.18 above it (1.017 * 2.18 = 2.21706). The growth from 2.18 is
     // held at the reach, so it names the reach itself, not that grid step, and it builds.
     let r_held = 2.758f64;
-    let want_held = cut_at(r_held) - 1000.0 * arc_tol;
     let radii_held = [r_flat, r_up, r_arc, r_held];
-    let (mut k3, mut b3, edges3, case3) = build_case(r_held);
+    let (mut k3, mut b3, edges3, case3) = arc_rail_case(r_held);
+    let arc_tol = edge::tolerance(&b3, edges3[2]).unwrap();
+    let want_held = arc_rail_cut(r_held) - 1000.0 * arc_tol;
     let r3 = round_asked(&mut k3, &mut b3, &edges3, &radii_held, case3.v, Some(2.18));
     assert!(!r3.ok, "asked 2.18 built");
     let held = match r3.refusal {
@@ -3176,7 +3313,7 @@ fn curved_setback_asked_growth_bounded_by_arc_rail_reach_names_and_builds() {
         }
         other => panic!("expected SetbackTooShort, got {other:?}: {}", r3.reason),
     };
-    let (mut k4, mut b4, edges4, case4) = build_case(r_held);
+    let (mut k4, mut b4, edges4, case4) = arc_rail_case(r_held);
     let r4 = round_asked(&mut k4, &mut b4, &edges4, &radii_held, case4.v, Some(held));
     assert!(r4.ok, "asked the reach {held}: {}", r4.reason);
     assert_eq!(r4.setbacks, vec![held; 3]);

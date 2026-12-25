@@ -137,6 +137,11 @@ fn route_index(s: &Session, key: &Value, cmd: &str) -> Result<usize> {
     .ok_or_else(|| bad(cmd, format!("no route `{key}`")))
 }
 
+/// The id of the saved route `key` names (an id or a name), as `route_index` finds it.
+pub(crate) fn route_id(s: &Session, key: &Value, cmd: &str) -> Result<u64> {
+    route_index(s, key, cmd).map(|i| s.doc.cable_routes[i].id)
+}
+
 /// A saved anchor needs one exact placement. An occurrence reference selects that leaf
 /// under every placement of its parent. A component reference selects every placement of
 /// the component itself, not the first occurrence as in an ad-hoc check.
@@ -390,12 +395,17 @@ impl Session {
     /// The saved routes the view draws, at the pose the world shows: each healthy route's
     /// centreline — its marked corners' arcs where they construct and fit at that pose,
     /// else its anchors' own polyline — while a route with invalid bend inputs or a broken
-    /// anchor is left out until it is repaired. The anchors ride the placements the view
-    /// shows, as component origins do.
+    /// anchor is left out until it is repaired, and so is a route the browser hides (its own
+    /// eye, or the Cable routes folder's). The anchors ride the placements the view shows, as
+    /// component origins do.
     pub fn shown_routes(&self) -> Vec<(String, Vec<Vec3>)> {
         const STEPS: usize = 16;
         let mut out = Vec::with_capacity(self.doc.cable_routes.len());
-        for route in &self.doc.cable_routes {
+        // The routes folder's eye hides them all, a route's own eye that route (#3719).
+        if self.folder_hidden("c0/routes") {
+            return out;
+        }
+        for route in self.doc.cable_routes.iter().filter(|r| !self.visibility.hidden_routes.contains(&r.id)) {
             let Ok(bends) = Bends::saved(&route.anchors, None, &route.name, "route.show") else { continue };
             // Every anchor resolves, or the route draws nothing: a partial line would stand
             // for a part of the route the design no longer has.
@@ -582,13 +592,14 @@ pub(super) fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let index = route_index(s, &key, cmd)?;
     let id = s.doc.cable_routes[index].id;
     s.doc_mut().cable_routes.remove(index);
+    s.visibility.hidden_routes.retain(|h| *h != id);
     super::typed_reply(cmd, RouteDeleted { route: id, param_warnings: Vec::new() })
 }
 
 /// `route.body`: a Cable feature for a saved route, in the top assembly's timeline.
 pub(super) fn body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.body";
-    let params: RouteBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteBodyParams = crate::schema::read(cmd, p)?;
     let key = params.route.clone().ok_or_else(|| bad(cmd, "`route` must be an id or a name"))?;
     let index = route_index(s, &key, cmd)?;
     let route = &s.doc.cable_routes[index];

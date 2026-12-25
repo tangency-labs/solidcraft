@@ -324,7 +324,7 @@ pub(crate) fn run_option(app: &mut crate::SolveApp, id: &str, params: serde_json
                     };
                     app.set_status(message, false);
                 }
-                Err(reason) => app.set_status(reason, true),
+                Err(reason) => app.report_layout_error(id, &reason),
             }
         }
         _ => {}
@@ -2119,6 +2119,27 @@ mod tests {
         h.app.run("select.set", json!({"items":[{"type":"body","name":"Sheet"}]})).unwrap();
         sync_context(&mut h.app);
         assert_eq!(h.app.ui.tab, "SHEET METAL");
+    }
+
+    #[test]
+    fn sheet_metal_opens_fillet_and_chamfer_without_leaving_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sheet.flange", json!({"name":"Sheet", "body_name":"Sheet"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.ui.tab, "SHEET METAL");
+        for id in ["solid.fillet", "solid.chamfer"] {
+            assert_eq!(destination(solidcraft_engine_app::find_command(id).unwrap()), Some(("MODEL", "MODIFY")));
+            h.step(&json!({"click":{"handle":format!("button:{id}")}})).unwrap();
+            h.frames(2);
+            assert_eq!(h.app.dialog.as_ref().and_then(|d| d.command()), Some(id));
+            assert_eq!(h.app.ui.tab, "SHEET METAL");
+            h.step(&json!({"key":"Escape"})).unwrap();
+            h.frames(2);
+            assert!(h.app.dialog.is_none());
+        }
     }
 
     /// Rotate Member sits in Weldments' MODIFY panel, after CREATE, as a button of its own.

@@ -122,41 +122,93 @@ fn placed_world(s: &Session, path: &[u64]) -> Result<solidcraft_doc::Mat> {
 /// Only the moving graph connected to the trace/driver is followed. Grounded anchors stop
 /// traversal, so another mechanism attached to the same ground does not invalidate this one.
 pub(super) fn graph(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u64>) {
+    let (occurrences, ids, _) = gather(s, t);
+    (occurrences, ids)
+}
+
+/// [`graph`], and how many occurrences, joints and links it looked at on the way: each occurrence
+/// and joint reached is followed once, however long the chain.
+pub(super) fn gather(s: &Session, t: &MotionTrace) -> (BTreeSet<u64>, BTreeSet<u64>, usize) {
     let a = &s.doc.assembly;
     // With contact enabled another mechanism can be an obstacle. Its joint frames and
     // stationary placements are then dependencies too, even without a joint to this trace.
     if a.contact_enabled {
-        return (s.doc.occurrences.iter().map(|o| o.id).collect(), a.joints.iter().map(|j| j.id).collect());
+        return (s.doc.occurrences.iter().map(|o| o.id).collect(), a.joints.iter().map(|j| j.id).collect(), 0);
     }
-    // The grounded placements from one look through the design: the loop below asks for each
-    // joint's ends on every pass, and a chain of joints takes a pass per link.
+    // One look through the design says what each occurrence and joint leads to.
+    let mut looked = 0;
     let grounded: BTreeSet<u64> = s.doc.occurrences.iter().filter(|o| o.grounded).map(|o| o.id).collect();
     let anchor = |id: u64| id == 0 || grounded.contains(&id);
+    // The occurrence a component's contents sit in: its first placement, as `first_path` takes it.
+    let mut placement: BTreeMap<u64, u64> = BTreeMap::new();
+    for o in &s.doc.occurrences {
+        looked += 1;
+        placement.entry(o.component).or_insert(o.id);
+    }
+    let mut holders: BTreeMap<u64, u64> = BTreeMap::new();
+    for o in &s.doc.occurrences {
+        looked += 1;
+        if let Some(holder) = placement.get(&o.parent).filter(|_| o.parent != 0) {
+            holders.insert(o.id, *holder);
+        }
+    }
+    let mut ends: BTreeMap<u64, Vec<[u64; 2]>> = BTreeMap::new();
+    let mut held: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for j in a.joints.iter().take(joints::MAX_JOINTS) {
+        looked += 1;
+        ends.entry(j.id).or_default().push([j.a.occurrence, j.b.occurrence]);
+        if !j.suppressed {
+            for o in [j.a.occurrence, j.b.occurrence].into_iter().filter(|o| !anchor(*o)) {
+                held.entry(o).or_default().push(j.id);
+            }
+        }
+    }
+    let mut linked: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    for l in a.links.iter().take(joints::MAX_JOINTS) {
+        looked += 1;
+        linked.entry(l.a).or_default().push(l.b);
+        linked.entry(l.b).or_default().push(l.a);
+    }
     let mut occurrences: BTreeSet<u64> = t.occurrence.iter().copied().collect();
     let mut ids: BTreeSet<u64> = match &t.motion {
         TraceMotion::Joint { joint, .. } => BTreeSet::from([*joint]),
         TraceMotion::Study { study } => a.studies.iter().find(|m| m.id == *study).into_iter().flat_map(|m| m.keys.iter().map(|k| k.joint)).collect(),
     };
+    // What was reached and not yet followed.
+    let mut parts: Vec<u64> = occurrences.iter().copied().collect();
+    let mut drivers: Vec<u64> = ids.iter().copied().collect();
     loop {
-        let before = (occurrences.len(), ids.len());
-        for j in a.joints.iter().take(joints::MAX_JOINTS) {
-            if ids.contains(&j.id) || (!j.suppressed && [j.a.occurrence, j.b.occurrence].iter().any(|o| !anchor(*o) && occurrences.contains(o))) {
-                ids.insert(j.id);
-                occurrences.extend([j.a.occurrence, j.b.occurrence]);
+        if let Some(j) = drivers.pop() {
+            for o in ends.get(&j).into_iter().flatten().flatten() {
+                looked += 1;
+                if occurrences.insert(*o) {
+                    parts.push(*o);
+                }
             }
-        }
-        for l in a.links.iter().take(joints::MAX_JOINTS) {
-            if ids.contains(&l.a) || ids.contains(&l.b) {
-                ids.extend([l.a, l.b]);
+            for other in linked.get(&j).into_iter().flatten() {
+                looked += 1;
+                if ids.insert(*other) {
+                    drivers.push(*other);
+                }
             }
-        }
-        let parents: Vec<_> = s.doc.occurrences.iter().filter(|o| occurrences.contains(&o.id)).flat_map(|o| s.doc.first_path(o.parent)).collect();
-        occurrences.extend(parents);
-        if before == (occurrences.len(), ids.len()) {
+        } else if let Some(o) = parts.pop() {
+            for j in held.get(&o).into_iter().flatten() {
+                looked += 1;
+                if ids.insert(*j) {
+                    drivers.push(*j);
+                }
+            }
+            if let Some(holder) = holders.get(&o) {
+                looked += 1;
+                if occurrences.insert(*holder) {
+                    parts.push(*holder);
+                }
+            }
+        } else {
             break;
         }
     }
-    (occurrences, ids)
+    (occurrences, ids, looked)
 }
 
 fn inputs(s: &Session, t: &MotionTrace) -> Result<Value> {

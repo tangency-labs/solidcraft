@@ -356,12 +356,21 @@ pub enum SilhouetteSide {
     Far,
 }
 
+/// The way across the view that names near and far for a cylinder whose silhouettes run `across`
+/// (its [`silhouette_side`]) from its axis through `from`, beside another whose axis passes through
+/// `to`: toward the other's axis. When the axes are one line on the view, as a turned part's steps
+/// are, there is no way toward the other, so `across` itself names them: a near and a far
+/// silhouette then lie on one side of the axis, two near or two far on opposite sides.
+pub fn toward_axis(across: Vec3, from: Vec3, to: Vec3) -> Vec3 {
+    cad_geom::vec_geom::toward(across, from, to)
+}
+
 /// The distance between silhouette `a_side` of cylinder `a` and silhouette `b_side` of cylinder
 /// `b` as the view through `basis` shows them, along `direction` as [`linear`] takes it (aligned:
-/// square to the silhouettes). The silhouettes must be parallel on the view, and the axes apart
-/// there, or near and far would mean nothing. Also the ways from each axis to its silhouette, for
-/// where the dimension is drawn. Foreshortened when the axes aren't parallel in the model or the
-/// silhouettes lie at different depths.
+/// square to the silhouettes). The silhouettes must be parallel on the view; near and far are named
+/// by [`toward_axis`], so on one axis they read the step between the radii, or across it their sum.
+/// Also the ways from each axis to its silhouette, for where the dimension is drawn. Foreshortened
+/// when the axes aren't parallel in the model or the silhouettes lie at different depths.
 pub fn between_silhouettes(
     basis: &Plane,
     a: &Cylinder,
@@ -374,10 +383,7 @@ pub fn between_silhouettes(
     require(round(a) && round(b), "a cylinder has a point on its axis within 1e12 mm of the origin, and a radius over 0")?;
     let (wa, wb) = (silhouette_side(basis, a.axis)?, silhouette_side(basis, b.axis)?);
     require(wa.cross(wb).len() <= PARALLEL, "the cylinders' silhouettes aren't parallel in this view")?;
-    // How far b's axis is from a's on the view, square to them.
-    let gap = (b.origin - a.origin).dot(wa);
-    require(gap.abs() > EPS, "the cylinders' axes are one line in this view: give each one's diameter instead")?;
-    let toward = wa * gap.signum();
+    let toward = toward_axis(wa, a.origin, b.origin);
     let way = |side, toward: Vec3| if side == SilhouetteSide::Near { toward } else { -toward };
     let (a_way, b_way) = (way(a_side, toward), way(b_side, -toward));
     let (pa, pb) = (a.origin + a_way * a.radius, b.origin + b_way * b.radius);

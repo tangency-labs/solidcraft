@@ -382,21 +382,23 @@ fn candidates(k: &Kernel, b: &mut Brep, open: &[FaceId], t: f64) -> Result<Vec<C
     let mut found = Vec::new();
     for &seed in &faces {
         k.check_cancelled(OP)?;
-        if open.contains(&seed) {
-            continue;
-        }
+        let seed_open = open.contains(&seed);
         let Some(a) = plane(b, seed)? else { continue };
         for &persistent in &faces {
             if seed == persistent {
                 continue;
             }
-            // Not upstream (SCX catalogue 17, #34025): an open face can be the opposing wall.
-            // It does not move, so the seed's inset alone meets it: only where that inset
-            // lands on it, the gap the wall's thickness within the tolerance. There the
-            // offset leaves a cavity of no width, and the protrusion is consumed. A gap
+            // Not upstream (SCX catalogue 17, #34025, #34359): an open face can be either
+            // wall of the protrusion, the opposing wall or its own short wall (the seed).
+            // It does not move, so the other wall's inset alone meets it: only where that
+            // inset lands on it, the gap the wall's thickness within the tolerance. There
+            // the offset leaves a cavity of no width, and the protrusion is consumed. A gap
             // short of the wall (the inset passes the open plane) or past it is left to the
-            // ordinary offset, as before.
-            let opening = open.contains(&persistent);
+            // ordinary offset, as before. Two open faces never move, so never meet.
+            let opening = seed_open || open.contains(&persistent);
+            if seed_open && open.contains(&persistent) {
+                continue;
+            }
             let Some(p) = plane(b, persistent)? else {
                 continue;
             };
@@ -856,6 +858,7 @@ pub(super) fn regularize_with(
     t: f64,
     necks: bool,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    // one plane for each of `openings`, in its order
     let mut opening_planes = Vec::new();
     for &f in open {
         let Some(p) = plane(original, f)? else {
@@ -972,6 +975,16 @@ pub(super) fn regularize_with(
                 return Ok(None);
             }
         }
+        // An opening that was the protrusion's own short wall went with it (SCX catalogue
+        // 17, #34359): its plane holds no face of the source now, and the cavity has no
+        // opening there.
+        let mut kept = Vec::new();
+        for (&p, f) in opening_planes.iter().zip(&openings) {
+            if !consumed.contains(f) {
+                kept.push(p);
+            }
+        }
+        opening_planes = kept;
         openings.clear();
         for &p in &opening_planes {
             let Some(f) = match_plane(&source, p)? else {

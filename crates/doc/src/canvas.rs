@@ -90,7 +90,7 @@ pub struct CanvasAnchor {
 /// brings the image in finds it again on its own copy of the body
 /// ([`crate::Document::attach_linked_canvas`]). Points and planes are in the linked design's
 /// coordinates, the frame its bodies come in.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct LinkedCanvasFace {
     /// The face's name in the linked design.
     face: String,

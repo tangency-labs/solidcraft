@@ -34,7 +34,10 @@ original, with as many copies on each side; Copy at the end then adds a copy at
 either end. Quantity and List takes the gaps between neighbours as a
 list separated by semicolons and uses them in turn, then from the start again:
 `10 mm; 20 mm; 30 mm` with Quantity 5 puts copies at 10, 30, 60 and 70 mm.
-Centred, the list runs out from the original on both sides. Directions can meet at any angle. A missing second direction
+Centred, the list runs out from the original on both sides. Extents and total
+lengths must be greater than zero: use Flip to run a direction the other way.
+Patterns of bodies, components and faces have the same Flip and Center controls.
+Directions can meet at any angle. A missing second direction
 produces a single row. Direction vectors are saved with the
 feature; editing a picked guide later does not change these saved vectors.
 

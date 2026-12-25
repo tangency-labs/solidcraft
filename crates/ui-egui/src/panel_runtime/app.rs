@@ -1,5 +1,6 @@
 use solidcraft_engine::Session;
 use solidcraft_engine::panels::*;
+use solidcraft_ui_text::Locale;
 
 use super::*;
 
@@ -9,6 +10,52 @@ pub(crate) struct CatalogueLayoutStore<'a>(pub(crate) &'a mut dyn commands::Layo
 /// command that ends the wait (#32618).
 const RESTORE_PENDING: &str =
     "the saved panel layout could not be restored yet, so panels cannot be changed; run Reset Layout to go back to the default layout";
+
+/// What a refused layout change was about, as the status line names it.
+#[derive(Clone, Copy)]
+pub(crate) enum PanelSubject<'a> {
+    /// A panel the user asked to see or place, by its title. When its place is refused the
+    /// panel stays out of reach, so the message also offers Reset Layout (#31020).
+    Panel(&'a str),
+    /// A panel or layout command, by its label. A place it refuses is an answer to that one
+    /// request: the layout is as it was, and resetting it would not help.
+    Command(&'a str),
+}
+
+/// A refused layout change as the window says it: the panel or command, then what failed, in
+/// `language`. The structured error ([`commands::error_text`]) stays what commands answer, for
+/// scripts and MCP; only the status line reads this (#31020).
+pub(crate) fn panel_error_message(language: Locale, subject: PanelSubject<'_>, reason: &PanelError) -> String {
+    let (PanelSubject::Panel(name) | PanelSubject::Command(name)) = subject;
+    match (reason.rule, subject) {
+        (Rule::Availability, _) if reason.detail == RESTORE_PENDING => {
+            tr!(language, "ui.panel_host.restore_pending", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (Rule::Placement, PanelSubject::Panel(_)) => {
+            tr!(language, "ui.panel_host.placement_failed", subject = name, reset = tr!(language, "cmd.layout.reset"))
+        }
+        (rule, _) => tr!(language, "ui.panel_host.refusal", subject = name, reason = language.text(super::rule_key(rule))),
+    }
+}
+
+/// [`panel_error_message`] for the error text of the command `id`, in this thread's language.
+/// `None` when `id` is no command that answers with a layout error, or `text` is not one: the
+/// caller then shows the text as any command's error.
+pub(crate) fn panel_command_message(id: &str, text: &str) -> Option<String> {
+    // The size limit of `commands::structured_error`. Only the commands that answer with a
+    // layout error are read as one: another command's output or a user's text never is.
+    if text.len() > 4096 || !text.starts_with('{') {
+        return None;
+    }
+    let language = solidcraft_ui_text::locale();
+    let subject = match id {
+        "view.timeline" | "view.history_layout" => PanelSubject::Panel(tr!(language, "ui.history_title")),
+        _ if id == "view.render_dock" || commands::is_command(id) => PanelSubject::Command(language.command(id, crate::command_label(id))),
+        _ => return None,
+    };
+    let reason = serde_json::from_str::<PanelError>(text).ok()?;
+    Some(panel_error_message(language, subject, &reason))
+}
 
 impl PanelLayoutStore for CatalogueLayoutStore<'_> {
     fn remembered_key(&self, workspace: &WorkspaceId) -> Option<&[u8]> {
@@ -151,10 +198,11 @@ impl AppPanelRuntime {
             .map(|_| ())
     }
 
-    /// The design `document_id` closed: its panel content is released (#25366).
-    pub(crate) fn release_document(&mut self, document_id: &str) -> PanelResult<()> {
-        let document = DocumentId::new(document_id.to_string())?;
-        self.with_adapters(|runtime, _native, services| runtime.release_document(&document, services.local))
+    /// Only the designs `open` (by document id) are still open: the panel content of every other
+    /// one is released (#25366).
+    pub(crate) fn release_closed_documents(&mut self, open: &[String]) -> PanelResult<()> {
+        let open = open.iter().map(|id| DocumentId::new(id.clone())).collect::<PanelResult<std::collections::BTreeSet<_>>>()?;
+        self.with_adapters(|runtime, _native, services| runtime.release_closed_documents(&open, services.local))
     }
 
     pub fn last_error(&self) -> Option<&PanelError> {
@@ -1307,6 +1355,14 @@ impl ActionSink for CommandActionSink<'_> {
 }
 
 impl crate::SolveApp {
+    /// The status line for a panel or layout command that failed where `finish_command` does not
+    /// follow it: Preferences › Layout, the workspace menu, and one started by its key or from
+    /// the command search.
+    pub(crate) fn report_layout_error(&mut self, id: &str, text: &str) {
+        let _language = solidcraft_ui_text::scope(&self.preferences.language);
+        self.set_status(crate::friendly_error(id, text), true);
+    }
+
     /// Read-only command metadata uses the exact host eligibility used at execution.
     pub(crate) fn panel_contextual_disabled_reason(&self, action: ContextualPanelAction) -> Option<String> {
         let eligibility = self
@@ -1522,6 +1578,8 @@ pub(crate) fn tick_app(app: &mut crate::SolveApp, ctx: &egui::Context) {
             host.set_header_content(InstanceId("browser".into()), browser_header);
             // The open search box holds the magnifier.
             host.set_header_action_visible(InstanceId("browser".into()), ControlId("magnifier".into()), browser_header.is_none());
+            // Deleting the design's notes is a row of the Assistant's menu, not a button beside New chat.
+            host.set_header_action_visible(InstanceId("assistant".into()), ControlId(super::production::DELETE_NOTES.into()), false);
             host.set_live_drag(app.preferences.live_panel_drag_preview);
             host.set_float_on_empty_drop(true);
             // #19054 and #19115 shipped with this on; 5921596eae dropped its preference and its default.

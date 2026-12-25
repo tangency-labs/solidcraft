@@ -229,6 +229,9 @@ pub struct SkinnedSurfaceOptions<'a> {
     /// used where there are no rails (with rails, `intersections_with_rails` governs);
     /// `None` takes the chord-length parameters, as upstream.
     pub section_params: Option<&'a [f64]>,
+    /// Not upstream: chord-length parameters as before #33625
+    /// ([`SkinBoundaryOptions::homogeneous_spacing`]).
+    pub homogeneous_spacing: bool,
 }
 
 impl Default for SkinnedSurfaceOptions<'_> {
@@ -244,6 +247,7 @@ impl Default for SkinnedSurfaceOptions<'_> {
             deriv_surfs: None,
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -1065,6 +1069,7 @@ impl BSplineSurface {
             deriv_surfs,
             degree,
             section_params,
+            homogeneous_spacing,
         } = opts;
         let num_sections = cross_sections.len();
 
@@ -1364,6 +1369,7 @@ impl BSplineSurface {
                     int_params.or_else(|| section_params.map(<[f64]>::to_vec))
                 },
                 kns: nl_knots,
+                homogeneous_spacing,
             };
             match create_skin_srf_boundary_continuity_mapped(
                 &mut curves,
@@ -1671,6 +1677,58 @@ impl BSplineSurface {
         flags: EvaluateFlags,
     ) -> Result<Vec<Vec<Vec3>>> {
         self.evaluate_impl(uv, highest_u_deriv, highest_v_deriv, flags, true, None)
+    }
+
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), bit-for-bit identical to
+    /// [`BSplineSurface::evaluate`]. Falls back to [`BSplineSurface::evaluate_impl`] only
+    /// for power-basis (`Polynomial`) form or rare zero-tangent pole repairs.
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        cr_uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<()> {
+        const OP: &str = OP_EVAL;
+        if !flags.only_upper_half || order > 3 || self.form == BSplineSurfaceForm::Polynomial {
+            let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+            *out = [[Vec3::ZERO; 4]; 4];
+            for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+                for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                    *dst = src;
+                }
+            }
+            return Ok(());
+        }
+        let s_uv = self
+            .evaluation_domain()
+            .map_or(cr_uv, |domain| domain.clamp_point(cr_uv));
+        let sur = self
+            .nurb
+            .as_ref()
+            .ok_or_else(|| SolidError::b_spline(OP, BSplineFailure::NoNurbsForm))?;
+        sur.derivs_upper_into(s_uv.x, s_uv.y, flags.u_side, flags.v_side, order, out)
+            .map_err(SolidError::nurbs_routine(OP))?;
+        if !flags.non_zero_tangents || order == 0 {
+            return Ok(());
+        }
+        let orig_pnt = out[0][0];
+        let orig_du = out[1][0];
+        let orig_dv = out[0][1];
+        let deriv_lim = surface_derivative_limit(orig_pnt);
+        if orig_du.length() >= deriv_lim && orig_dv.length() >= deriv_lim {
+            return Ok(());
+        }
+        // Rare zero-tangent repair (pole / degenerate boundary): delegate to `evaluate_impl`.
+        let rows = self.evaluate_impl(cr_uv, order, order, flags, true, None)?;
+        *out = [[Vec3::ZERO; 4]; 4];
+        for (dst_row, src_row) in out.iter_mut().zip(&rows) {
+            for (dst, &src) in dst_row.iter_mut().zip(src_row) {
+                *dst = src;
+            }
+        }
+        Ok(())
     }
 
     /// Preserve the output written before zero-tangent correction reports failure.

@@ -22,7 +22,7 @@ advanced rendering. The result reports `analysis_solver_available: false` and
 | `material.list` | Retains the 14 built-in density rows and includes engineering details for design-owned materials that have a card. Read-only. |
 | `material.properties.validate` | Reviews a supplied candidate without saving or assigning it. |
 
-The `physical_card` value is the schema 1 or schema 2 card object described below. Its typed
+The `physical_card` value is the schema 1, 2, 3 or 4 card object described below. Its typed
 wrapper revalidates input during commands and deserialization. Invalid data refuses
 before changes to the material name, body/configuration references, assigned
 density, appearance or undo history. Renaming, optical edits and density-only
@@ -39,8 +39,8 @@ does not supply optical properties or mechanical axes for a body.
 
 New files declare the `physical-material-cards` pending format change. Older
 designs without a card need no data migration and retain unspecified engineering
-properties. The last released reader refuses the newer format; a pending build
-without this descriptor refuses the unknown change. No historical format number
+properties. The last release opens a newer design with a warning and keeps what
+it can't read (`crates/doc/src/newer_file.rs`). No historical format number
 or previous migration is repurposed.
 
 Engineering constants such as elastic moduli can exceed the geometry coordinate
@@ -92,7 +92,7 @@ Source IDs remain stable in the form; source titles, type, license and reference
 are editable. Sources still in use cannot be removed. Changing elasticity model
 clears its numeric draft fields and requires explicit values for the new model.
 
-The draft edits schema 1 cards only. A schema 2 card shows every value in the panel,
+The draft edits schema 1 cards only. A schema 2, 3 or 4 card shows every value in the panel,
 with a note that the card is kept as it is. Name and density stay editable, and
 Save and Duplicate keep the card unchanged.
 
@@ -118,7 +118,7 @@ that a numerical card is engineering certification.
 Local file import remains a separate operation. No dataset or rendering capability
 is supplied by reviewing or saving a card.
 
-A card has `schema_version` (1, or 2 as described below), `designation`, `family` (`wood`, `polymer`, `glass`,
+A card has `schema_version` (1, or 2 or 3 as described below), `designation`, `family` (`wood`, `polymer`, `glass`,
 `metal`, `other`), `sources` and `properties`. Source IDs are exact, case-sensitive
 local references. Each source has `id`, `title`, `kind` (`user_supplied`,
 `measurement`, `public_reference`, `illustrative`), optional `license` and
@@ -228,12 +228,104 @@ opens such a design with a warning, leaves its design-owned materials out (bodie
 use the default material) and keeps them. Saving puts them back unless a material
 was made in that release.
 
+## Card schema 3
+
+Schema 3 holds the design values of wrought metal, as handbooks of aerospace
+materials such as MIL-HDBK-5J give them (#27576). A card says `schema_version: 3`
+when it uses anything below, and only then, by the same rule as schema 2: a card
+that fits schema 2 says 2, and a card that needs 3 and says 1 or 2 is refused with
+the first thing that needs 3.
+
+Conditions may add:
+
+| Field | Meaning |
+|---|---|
+| `direction` | Two more grain directions: `long_transverse` (across the rolling direction, in the width) and `short_transverse` (through the thickness). `longitudinal` is the rolling or extrusion direction, as before. |
+| `product_form` | The form the value holds for: `sheet`, `plate`, `bar` (with rod and rolled shapes), `wire`, `tube`, `extrusion`, `forging`, `hand_forging` or `casting`. |
+| `thickness_min_m`, `thickness_max_m` | The thickness range the value holds for, in metres: above 0, at most 10 m, the least first. Either may be left out when the source gives only one end. |
+
+Schema 3 adds five property kinds:
+
+| `data.kind` | Explicit fields | Admission range |
+|---|---|---|
+| `compressive_yield_strength` | `pa` | above 0, at most 1e15 Pa |
+| `bearing_ultimate_strength`, `bearing_yield_strength` | `pa`, `edge_distance_ratio` | above 0, at most 1e15 Pa; ratio above 0, at most 100 |
+| `compression_modulus`, `shear_modulus` | `pa` | above 0, at most 1e15 Pa |
+
+`compressive_yield_strength` is the 0.2 % offset yield in compression;
+`compressive_strength` stays the ultimate. A bearing value is the strength of a
+hole's edge under a pin, at the ratio of the hole centre's distance from the edge
+to the hole's diameter (e/D). Its label names that ratio, such as
+`bearing_yield_strength:e_d_1.5:a_basis`, so the values at e/D = 1.5 and 2.0
+repeat without a clash. `compression_modulus` is Young's modulus in compression
+when a source gives it apart from the tensile one; `elasticity` stays the complete
+stiffness. `shear_modulus` is a shear modulus G that a source gives beside E and
+Poisson's ratio. It is kept as printed; an isotropic `elasticity` keeps its own G,
+E / (2 (1 + ν)), which can differ by a few percent. The five kinds take a direction and repeat like the other strengths.
+
+A schema 3 card holds up to 64 properties: thick plate has strengths in three grain
+directions, each with an A- and a B-basis value. Schemas 1 and 2 hold up to 32, so a
+card with more is schema 3.
+
+Schema 3 needs the `material-card-v3` pending format change, and the last release
+treats it as it treats schema 2.
+
+The built-in library's MIL-HDBK-5J cards use schema 3. Each value's `state` holds
+only its citation and the printed number: the handbook table, page, row and column,
+then the number before its exact conversion to SI. The product form, thickness range
+and basis it holds for are in their own fields, never repeated in `state`. A, B and S basis map to `a_basis`, `b_basis` and `minimum`; the handbook's
+elastic constants and densities are typical values. The handbook's thermal curves
+are left off. MIL-HDBK-5J is no longer current: MMPDS
+replaced it in 2004, so a design checks these values against the current
+specification.
+
+## Card schema 4
+
+Schema 4 holds what tables of metals print and schema 3 can't (#36274). A card says
+`schema_version: 4` when it uses anything below, and only then, by the same rule as
+schemas 2 and 3.
+
+Conditions may add:
+
+| Field | Meaning |
+|---|---|
+| `diameter_min_m`, `diameter_max_m` | The outside diameter of the round stock or tube, in metres: above 0, at most 10 m. A table that limits "thickness or diameter" gives both ranges. |
+| `area_min_m2`, `area_max_m2` | The cross-section area of the stock, in square metres: above 0, at most 100 m². |
+| `temperature_max_k` | The end of a temperature range that starts at `temperature_k`, which it needs. A mean thermal expansion from 20 to 100 °C is 293.15 to 373.15. |
+| `casting_class` | A casting's strength class as its specification names it, up to 64 bytes. |
+| `casting_location` | Where in a casting the value holds: `designated_area` (the areas a drawing marks as critical), `other_area` or `any_area`. |
+| `direction` | Two more directions: `transverse`, any direction across the grain, when the source doesn't tell the long and short ones apart; and `diagonal`, 45° to the rolling direction in the plane of the sheet. |
+
+The least end of a range comes first, and either end may be left out. A casting class
+or location is refused on a value whose `product_form` isn't `casting`.
+
+Schema 4 adds four property kinds:
+
+| `data.kind` | Explicit fields | Admission range |
+|---|---|---|
+| `reduction_of_area` | `ratio` (0.25 for 25 %) | above 0, at most 1 |
+| `poisson_ratio` | `ratio` | within ±1e6 |
+| `secondary_modulus`, `secondary_compression_modulus` | `pa` | above 0, at most 1e15 Pa |
+
+`poisson_ratio` is for a source that gives Young's modulus by direction; `elasticity`
+stays the complete stiffness. Clad sheet has a secondary, lower modulus once its
+cladding has yielded; `elasticity` and `compression_modulus` hold the primary one.
+
+A value may also repeat when no stock has both thicknesses, or when each repeat names
+another `method`, such as another gauge length. Two ranges may share an end, but one exact
+thickness can't repeat. The label of such a repeat ends with its thickness in metres and its
+method, such as `elongation_break:minimum:t_0.0002-0.0005` or
+`elongation_break:minimum:method_Gauge length 2 in.`. The kinds a card holds once stay single.
+
+Schema 4 needs the `material-card-v4` pending format change, and the last release
+treats it as it treats schema 2.
+
 ## Admission limits
 
-Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 32 array entries
-or object fields and a 256 KiB conservative accounting budget (32 bytes per node
-plus string/key bytes). The typed record allows 32 sources and 32 properties;
-duplicate source IDs, repeats that schema 2 does not allow and unknown fields are
+Before cloning/deserializing JSON: at most 2,048 nodes, depth 12, 64 array entries,
+32 object fields and a 256 KiB conservative accounting budget (32 bytes per node
+plus string/key bytes). The typed record allows 32 sources and 64 properties (32 in schemas 1 and 2);
+duplicate source IDs, repeats that the card's schema does not allow and unknown fields are
 rejected.
 
 Text limits in UTF-8 bytes: designation/title 256, source ID 128, license 512,
@@ -344,7 +436,7 @@ The single pending descriptor is `material-engineering-cards.rs`. The build
 assigns the pending format automatically; no released number, history or migration
 is edited. Older designs keep absent cards as unknown. The last release opens a
 newer design with a warning and keeps the engineering records it can't read.
-Schema 2 cards add `material-card-v2.rs`.
+Schema 2 cards add `material-card-v2.rs`, and schema 3 cards `material-card-v3.rs`.
 
 Only `user_materials[].physical_card` receives the typed SI admission needed for
 elastic moduli above coordinate limits. Other numeric/depth limits, including the

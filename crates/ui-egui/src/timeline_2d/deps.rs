@@ -103,6 +103,13 @@ impl DependencyGraph {
                 }
             }
 
+            // Upstream features referenced dynamically as body, tool, or target inputs.
+            for feat_id in f.kind.feature_body_ids() {
+                if feat_id.0 != f.id && id_to_index.contains_key(&feat_id.0) {
+                    prereqs.insert(feat_id.0);
+                }
+            }
+
             // 2. Persistent face and edge references (e.g. F<id>:face)
             for name in &f.face_names {
                 if let Some(creator) = solidcraft_engine::doc::persistent_name::made_by(name)
@@ -661,12 +668,16 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(c, prereqs, name_to_id, body_producers);
         }
-        PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
+            for r in [reference, point].into_iter().flatten() {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
+        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }
@@ -694,6 +705,9 @@ fn collect_geo_prereqs(geo: &GeoRef, prereqs: &mut BTreeSet<u64>, name_to_id: &H
         }
         GeoRef::Plane { plane } => {
             collect_plane_prereqs(plane, prereqs, name_to_id, body_producers);
+        }
+        GeoRef::Snap { of, .. } => {
+            collect_geo_prereqs(of, prereqs, name_to_id, body_producers);
         }
         _ => {}
     }
@@ -963,5 +977,91 @@ mod tests {
         let lip_corridor = graph.corridor_for(lip_id).expect("corridor for lip");
         assert_eq!(lip_corridor.min_slot, 2);
         assert_eq!(lip_corridor.max_slot, 6);
+    }
+
+    /// Construction features placed on a snap point depend on the sketch or body behind that snap
+    /// point, so the history view keeps them after their source in every movable corridor (#36369).
+    #[test]
+    fn snap_point_keeps_its_source_sketch_and_body_as_prerequisites() {
+        let mut s = solidcraft_engine_app::session();
+        let sk = s.execute("sketch.create", &serde_json::json!({"plane": "XY"})).expect("sketch.create");
+        let sketch_id = sk["sketch"].as_u64().expect("sketch id");
+        let line = s.execute("sketch.line", &serde_json::json!({"points": [[0, 0], [10, 0]]})).expect("sketch.line");
+        let curve = line["curves"][0].as_str().expect("curve id").to_string();
+        s.execute("sketch.finish", &serde_json::json!({})).expect("sketch.finish");
+
+        let sketch_snap = serde_json::json!({
+            "type": "snap",
+            "of": {"type": "sketch_curve", "sketch": sketch_id, "curve": curve},
+            "kind": "middle",
+            "at": [5.0, 0.0, 0.0],
+        });
+        s.execute("construct.point.vertex", &serde_json::json!({"point": sketch_snap, "name": "MidPt"})).expect("point on sketch snap");
+        s.execute(
+            "construct.plane.three_points",
+            &serde_json::json!({"a": sketch_snap, "b": {"point": [0, 10, 0]}, "c": {"point": [0, 0, 10]}, "name": "MidPlane"}),
+        )
+        .expect("plane on sketch snap");
+
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10})).expect("solid.box");
+        let edge_snap = serde_json::json!({
+            "type": "snap",
+            "of": {"type": "edge", "at": [5.0, 0.0, 10.0]},
+            "kind": "middle",
+            "at": [5.0, 0.0, 10.0],
+        });
+        s.execute("construct.point.vertex", &serde_json::json!({"point": edge_snap, "name": "EdgeMidPt"})).expect("point on edge snap");
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        let point_id = s.doc.find_feature("MidPt").expect("MidPt").id;
+        let plane_id = s.doc.find_feature("MidPlane").expect("MidPlane").id;
+        let box_id = s.doc.features[3].id;
+        let edge_point_id = s.doc.find_feature("EdgeMidPt").expect("EdgeMidPt").id;
+
+        let sketch_slot = graph.id_to_index[&sketch_id];
+        let point_slot = graph.id_to_index[&point_id];
+        let box_slot = graph.id_to_index[&box_id];
+
+        assert!(graph.is_prerequisite(point_id, sketch_id));
+        assert!(graph.is_dependent(sketch_id, point_id));
+        assert!(graph.corridor_for(point_id).expect("point corridor").min_slot > sketch_slot);
+        assert!(graph.corridor_for(sketch_id).expect("sketch corridor").max_slot < point_slot);
+
+        assert!(graph.is_prerequisite(plane_id, sketch_id));
+        assert!(graph.corridor_for(plane_id).expect("plane corridor").min_slot > sketch_slot);
+
+        assert!(graph.is_prerequisite(edge_point_id, box_id));
+        assert!(graph.corridor_for(edge_point_id).expect("edge point corridor").min_slot > box_slot);
+    }
+
+    /// Features referencing upstream features via `tool_features`, `body_features`, or
+    /// `target_features` record those upstream features as prerequisites in the 2D timeline graph.
+    #[test]
+    fn feature_body_selection_links_dependencies_and_corridors() {
+        let mut s = solidcraft_engine_app::session();
+        for (cmd, p) in [
+            ("solid.box", serde_json::json!({"length": 60, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base", "name": "BaseBox"})),
+            (
+                "solid.box",
+                serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 10], "operation": "new", "body_name": "Boss", "name": "BossBox"}),
+            ),
+            ("solid.pattern.rectangular", serde_json::json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20, "name": "BossPat"})),
+            ("solid.combine", serde_json::json!({"target": "Base", "tool_features": ["BossPat"], "operation": "join", "name": "JoinBosses"})),
+            ("solid.move", serde_json::json!({"body_features": ["JoinBosses"], "translate": [0, 5, 0], "name": "MoveJoined"})),
+        ] {
+            s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"));
+        }
+        let pat_id = s.doc.find_feature("BossPat").unwrap().id;
+        let combine_id = s.doc.find_feature("JoinBosses").unwrap().id;
+        let move_id = s.doc.find_feature("MoveJoined").unwrap().id;
+
+        let graph = DependencyGraph::from_doc(&s.doc);
+        assert!(graph.is_prerequisite(combine_id, pat_id), "Combine must depend on its tool_features");
+        assert!(graph.is_prerequisite(move_id, combine_id), "Move must depend on its body_features");
+        assert!(graph.is_dependent(pat_id, move_id), "Transitive dependency must flow through feature_body_ids");
+
+        let move_corridor = graph.corridor_for(move_id).expect("corridor for MoveJoined");
+        let combine_slot = graph.id_to_index[&combine_id];
+        assert!(move_corridor.min_slot > combine_slot, "MoveJoined cannot reorder before JoinBosses: {move_corridor:?}");
     }
 }

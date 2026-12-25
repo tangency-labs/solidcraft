@@ -121,6 +121,7 @@ impl Session {
         if !matches!(command, "sketch.finish" | "sketch.cancel") || (self.active_sketch.is_none() && self.active_sheet_sketch.is_none()) {
             return run(self);
         }
+        let finished = (command == "sketch.finish").then_some(self.active_sketch).flatten();
         let previous = (self.open_drawing, self.model_focus);
         let selection = (!self.edit_receiver_is_focused()).then(|| self.selection.clone());
         if let Some(entry) = &self.active_sheet_sketch {
@@ -133,6 +134,11 @@ impl Session {
         (self.open_drawing, self.model_focus) = previous;
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }
@@ -295,11 +301,17 @@ impl Session {
     }
 
     fn finish_open_edits(&mut self) -> Result<Option<SketchFinishEvent>> {
+        let finished = self.active_sketch;
         let selection = ((self.active_sketch.is_some() || self.active_sheet_sketch.is_some()) && !self.edit_receiver_is_focused())
             .then(|| self.selection.clone());
         let result = self.finish_edit_receivers();
         if let Some(selection) = selection {
             self.selection = selection;
+            if let Some(sketch) = finished
+                && self.active_sketch.is_none()
+            {
+                crate::cmd::qualify_selected_sketch_points(self, sketch);
+            }
         }
         result
     }
