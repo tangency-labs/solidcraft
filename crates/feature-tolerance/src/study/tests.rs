@@ -169,6 +169,8 @@ fn a_process_in_numbers() {
         assert_eq!(r.outside_limits, None);
     }
     near(made(Process::FromLimits { shape: Shape::Uniform, sigma_level: 3.0 }).sigma, 0.3 / 3.0_f64.sqrt());
+    // The default never refuses a size the worst case takes.
+    assert_eq!(Variable::new("Orbit", 1e308, Limits::symmetric(0.3)).spread().unwrap().unwrap().mean, 1e308);
     // A point on its limit keeps it: 10 + 0.3 rounds.
     let point = made(Process::Normal { mean_offset: 0.3, width: NormalWidth::StdDev(0.0) });
     assert_eq!(point.outside_limits, Some((0.0, 0.0)));
