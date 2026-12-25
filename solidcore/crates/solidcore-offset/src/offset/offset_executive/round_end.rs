@@ -116,11 +116,23 @@ fn before(b: &Brep, e: EdgeId, g: FaceId) -> Result<Option<(Option<FaceId>, Face
     Ok(None)
 }
 
+/// The copy of `b` the tangency tests and the evaluations run on, made at the first of them. They
+/// store the UV trim curves they make on the body they are asked about, and the offset of a part
+/// without any last piece came out another way for it (solidcraft#38694).
+fn copy_of<'a>(probe: &'a mut Option<Brep>, b: &Brep) -> Result<&'a mut Brep> {
+    let copy = match probe.take() {
+        Some(copy) => copy,
+        None => b.clone_standing_for_self()?,
+    };
+    Ok(probe.insert(copy))
+}
+
 /// Face `piece` read as the last piece of a round on a plane, none of the faces beside it in
 /// `open`; `None` for any other face.
 fn last_piece(
     k: &Kernel,
-    b: &mut Brep,
+    b: &Brep,
+    probe: &mut Option<Brep>,
     piece: FaceId,
     open: &[FaceId],
     tangency_degrees: f64,
@@ -169,7 +181,7 @@ fn last_piece(
             if open.contains(&wall)
                 || [piece, before, end].contains(&wall)
                 || Some(wall) == zone
-                || !eu2::is_tangent_sector(k, b, u, tangency_degrees, false, true)?
+                || !eu2::is_tangent_sector(k, copy_of(probe, b)?, u, tangency_degrees, false, true)?
             {
                 break;
             }
@@ -253,16 +265,17 @@ impl RoundEnds {
     /// Those of the topology queries, the tangency test and the evaluations.
     pub(super) fn find(
         k: &Kernel,
-        b: &mut Brep,
+        b: &Brep,
         wall: f64,
         open: &[FaceId],
         tangency_degrees: f64,
     ) -> Result<Self> {
         let mut found = Vec::new();
+        let mut probe = None;
         for f in crate::topology::brep::p1::faces(b, None)? {
             k.check_cancelled("offset::offset_executive::round_end")?;
-            if let Some((last, end)) = last_piece(k, b, f, open, tangency_degrees)? {
-                if passed(k, b, &last, end, wall)? {
+            if let Some((last, end)) = last_piece(k, b, &mut probe, f, open, tangency_degrees)? {
+                if passed(k, copy_of(&mut probe, b)?, &last, end, wall)? {
                     found.push(last);
                 }
             }
