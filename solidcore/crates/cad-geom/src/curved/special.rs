@@ -10,7 +10,7 @@ use crate::prelude::*;
 
 use super::GAP_EPS;
 use super::geom::{Frame, Kind, Surf};
-use super::normals::{common_normals, round_core};
+use super::normals::{common_normals, halved, round_core};
 
 /// How far (mm) a point or an axis may be from another axis to be taken as on it. Taking surfaces
 /// within this and within [`Near::turn`] of each other's axis or direction as exactly so moves one
@@ -596,7 +596,7 @@ fn from_centre(sphere: &Surf, s: &Surf) -> Vec<(Vec3, Vec3)> {
 /// bound on `|g'|` (such a piece holds no zero), down to pieces of 1e-12 rad, over which the length
 /// changes by nothing measurable. Every zero is found, however near the axes are to parallel (where
 /// the length is nearly the same all round and a search of the faces cannot finish); `None` where
-/// the pieces kept are too many to be few zeros, or none is kept (the faces are then searched).
+/// the pieces are too many to be few zeros, or none is kept (the faces are then searched).
 fn line_and_ring(
     cyl: &Surf,
     r: f64,
@@ -620,40 +620,13 @@ fn line_and_ring(
     // allowed at both ends: where a zero's slope is the bound itself, its pieces' ends are only
     // just under it.
     let slack = 4.0 * 1e-15 * bound;
-    let mut zeros: Vec<f64> = Vec::new();
-    if bound > 0.0 {
-        let mut stack: Vec<(f64, f64, f64, f64)> = Vec::new();
-        let n = 64;
-        let at = |k: usize| TAU * k as f64 / n as f64;
-        for k in 0..n {
-            let (lo, hi) = (at(k), at(k + 1));
-            stack.push((lo, hi, g(lo), g(hi)));
-        }
-        while let Some((lo, hi, glo, ghi)) = stack.pop() {
-            if glo.abs() + ghi.abs() > bound * (hi - lo) + slack {
-                continue;
-            }
-            if hi - lo <= 1e-12 {
-                zeros.push(0.5 * (lo + hi));
-                if zeros.len() > 256 {
-                    return None;
-                }
-                continue;
-            }
-            let mid = 0.5 * (lo + hi);
-            let gm = g(mid);
-            stack.push((lo, mid, glo, gm));
-            stack.push((mid, hi, gm, ghi));
-        }
-    }
-    if bound == 0.0 {
+    let zeros = if bound == 0.0 {
         // The same length all round: any point of the circle is one.
-        zeros.push(0.0);
-    }
-    if zeros.is_empty() {
+        vec![0.0]
+    } else {
         // A periodic length has a least and a most: none kept is rounding gone wrong.
-        return None;
-    }
+        halved(g, bound, slack, 64, 1e-12)?
+    };
     let mut out = Vec::new();
     for u in zeros {
         let core = t.o + t.radial(u) * big;

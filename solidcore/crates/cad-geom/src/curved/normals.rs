@@ -100,32 +100,39 @@ pub(crate) fn common_normals(sa: &Surf, sb: &Surf, near: Near) -> Option<Vec<(Ve
     Some(out)
 }
 
-/// Where a function round a circle is 0, for one whose derivative is never more than `bound` and which
-/// has a zero: `[0, 2π)` is halved, dropping every piece whose ends' values add to more than its width
-/// times `bound` (it holds none), down to pieces of 1e-11 rad. `None` where more pieces are left than
-/// a few zeros leave, or none is.
-fn zeros_round(g: impl Fn(f64) -> f64, bound: f64) -> Option<Vec<f64>> {
-    if !bound.is_finite() {
-        return None;
-    }
-    if bound <= 0.0 {
-        // The same all round: any point is one.
-        return Some(vec![0.0]);
-    }
-    // Rounding of `g`, whose terms are under `bound`, its angle off by an ulp of 2π.
-    let slack = 1e-14 * bound;
-    let n = 32;
+/// Most pieces of a circle [`halved`] looks at. Plain zeros take some hundreds. Where the function is
+/// all but flat to the third order about a zero, or comes within about 1e-8 of 0 and turns back, it can
+/// keep up to millions on the way: past these its zeros are not told, those elsewhere included.
+const MAX_PIECES: usize = 32_768;
+
+/// Where a function round a circle is 0, for one whose derivative is never more than `bound`: `[0, 2π)`
+/// is cut into `n` pieces and those are halved, dropping every piece whose ends' values add to more
+/// than its width times `bound`, and `slack` for their rounding (it holds none), down to pieces of
+/// `least`. `None` where more pieces are left than a few zeros leave, or none is, or they take more than
+/// [`MAX_PIECES`] to find.
+pub(crate) fn halved(
+    g: impl Fn(f64) -> f64,
+    bound: f64,
+    slack: f64,
+    n: usize,
+    least: f64,
+) -> Option<Vec<f64>> {
     let at = |k: usize| TAU * k as f64 / n as f64;
     let mut stack: Vec<(f64, f64, f64, f64)> = (0..n)
         .map(|k| (at(k), at(k + 1), g(at(k)), g(at(k + 1))))
         .collect();
     let mut zeros = Vec::new();
+    let mut looked = 0usize;
     while let Some((lo, hi, glo, ghi)) = stack.pop() {
+        looked += 1;
+        if looked > MAX_PIECES {
+            return None;
+        }
         if glo.abs() + ghi.abs() > bound * (hi - lo) + slack {
             continue;
         }
         let mid = 0.5 * (lo + hi);
-        if hi - lo <= 1e-11 {
+        if hi - lo <= least {
             zeros.push(mid);
             if zeros.len() > 256 {
                 return None;
@@ -137,6 +144,19 @@ fn zeros_round(g: impl Fn(f64) -> f64, bound: f64) -> Option<Vec<f64>> {
         stack.push((mid, hi, gm, ghi));
     }
     (!zeros.is_empty()).then_some(zeros)
+}
+
+/// [`halved`] for a function that has a zero, down to pieces of 1e-11 rad.
+fn zeros_round(g: impl Fn(f64) -> f64, bound: f64) -> Option<Vec<f64>> {
+    if !bound.is_finite() {
+        return None;
+    }
+    if bound <= 0.0 {
+        // The same all round: any point is one.
+        return Some(vec![0.0]);
+    }
+    // Rounding of `g`, whose terms are under `bound`, its angle off by an ulp of 2π.
+    halved(g, bound, 1e-14 * bound, 32, 1e-11)
 }
 
 /// The height along the other surface's axis and the squared distance from it, round a circle, with
@@ -327,6 +347,48 @@ mod tests {
 
     fn pairs_of(sa: &Surf, sb: &Surf) -> Option<Vec<(Vec3, Vec3)>> {
         common_normals(sa, sb, Near::new(20.0)).or_else(|| round_core(sa, sb))
+    }
+
+    /// A function flat to the third order about a zero is not halved for ever there: after so many
+    /// pieces its zeros are given up. One with plain zeros has all of them.
+    #[test]
+    fn zeros_round_a_circle_take_a_bounded_number_of_pieces() {
+        let calls = std::cell::Cell::new(0usize);
+        let zeros = |off: f64| {
+            calls.set(0);
+            let g = |u: f64| {
+                calls.set(calls.get() + 1);
+                u.det_sin() - 0.5 * (2.0 * u).det_sin() + off * u.det_cos()
+            };
+            zeros_round(g, 2.0 + off)
+        };
+        for off in [0.0, 1e-12, 1e-9, 1e-6] {
+            assert!(zeros(off).is_none(), "{off:e}");
+            assert!(calls.get() <= MAX_PIECES, "{off:e}: {}", calls.get());
+        }
+        let found = zeros(0.1).unwrap();
+        assert!(calls.get() < 1000, "{}", calls.get());
+        // One zero each side of pi, and nothing else.
+        let g = |u: f64| u.det_sin() - 0.5 * (2.0 * u).det_sin() + 0.1 * u.det_cos();
+        for (lo, hi) in [(3.0, 3.2), (5.6, 5.8)] {
+            assert!(g(lo) * g(hi) < 0.0);
+            assert!(found.iter().any(|u| (lo..hi).contains(u)), "{found:?}");
+        }
+        assert!(found.iter().all(|u| g(*u).abs() < 1e-10), "{found:?}");
+        // Zeros at 1 and past pi, and one all but there at 0.
+        let nearly = |off: f64| {
+            calls.set(0);
+            let g = |u: f64| {
+                calls.set(calls.get() + 1);
+                (1.0 - u.det_cos() + off) * (u - 1.0).det_sin()
+            };
+            zeros_round(g, 3.0 + off)
+        };
+        let found = nearly(1e-4).unwrap();
+        for at in [1.0, 1.0 + std::f64::consts::PI] {
+            assert!(found.iter().any(|u| (u - at).abs() < 1e-10), "{found:?}");
+        }
+        assert!(nearly(1e-12).is_none() && calls.get() <= MAX_PIECES);
     }
 
     /// Every pair found is stationary: on both surfaces, the line between its points square to both.

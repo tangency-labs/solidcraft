@@ -36,6 +36,54 @@ fn ball(radius: f64) -> Curved {
     whole(Analytic::Sphere { center, radius }, 2.0 * radius)
 }
 
+/// A solid turned about z: the side `surface` between its circles at `ends` (height and radius, the
+/// lower first), closed by a flat disc at each.
+fn turned(surface: Analytic, ends: [[f64; 2]; 2]) -> Curved {
+    let points = ends.map(|[z, r]| Vec3::new(r, 0.0, z));
+    let circle = |i: usize| GivenEdge {
+        curve: GivenCurve::Circle {
+            center: Vec3::Z * ends[i][0],
+            axis: Vec3::Z,
+            start: points[i],
+            radius: ends[i][1],
+            span: std::f64::consts::TAU,
+        },
+        faces: [0, i + 1],
+        ends: [i, i],
+    };
+    let seam = GivenEdge {
+        curve: GivenCurve::Line,
+        faces: [0, 0],
+        ends: [0, 1],
+    };
+    let disc = |i: usize, up: f64| GivenFace {
+        surface: Analytic::Plane {
+            origin: [0.0, 0.0, ends[i][0]],
+            normal: [0.0, 0.0, up],
+        },
+        loops: vec![vec![(i as u32, up > 0.0)]],
+    };
+    let side = GivenFace {
+        surface,
+        loops: vec![vec![(0, true), (2, true), (1, false), (2, false)]],
+    };
+    Curved::new(&Given {
+        size: 2.0 * ends[0][1].max(ends[1][1]).max(ends[1][0] - ends[0][0]),
+        points: &points,
+        edges: &[circle(0), circle(1), seam],
+        faces: &[side, disc(0, -1.0), disc(1, 1.0)],
+        outward: &|f, p| {
+            Some(match f {
+                0 => Vec3::from(surface.unit_normal(p.into())),
+                1 => -Vec3::Z,
+                _ => Vec3::Z,
+            })
+        },
+        on_face: &|_, _, _| None,
+    })
+    .unwrap()
+}
+
 /// The cube of half-size `h` about the origin.
 pub(super) fn cube(h: f64) -> Curved {
     cube_with(h, 0.0).unwrap()
@@ -191,5 +239,42 @@ fn a_large_part_is_read_no_more_loosely_than_the_touch_band_allows() {
             panic!("{got:?}, true gap {gap}")
         };
         assert!((found - gap).abs() < 1e-8, "{found}, true {gap}");
+    }
+}
+
+/// A pin and a ring round it, tilted by 45 degrees, whose core circle's distance from the pin's axis
+/// is flat to the third order where it is least: too many pieces of the circle may hold the nearest
+/// point for it to be worked out, and the faces are searched. The gap is still never above the true one.
+#[test]
+fn a_ring_nearly_as_near_along_a_stretch_is_searched() {
+    let pin = turned(
+        Analytic::Cylinder {
+            axis: [0.0, 0.0, 1.0],
+            point: [0.0; 3],
+            radius: 0.2,
+        },
+        [[-3.0, 0.2], [3.0, 0.2]],
+    );
+    let s = 0.5f64.sqrt();
+    for off in [0.0, 1e-9, 1e-6] {
+        let ring = whole(
+            Analytic::Torus {
+                axis: [0.0, -s, s],
+                center: [-0.5, off * s, 0.0],
+                major: 1.0,
+                minor: 0.1,
+            },
+            2.2,
+        );
+        let stay = shift(0.0, 0.0, 0.0);
+        let got = pin.contact(&stay, &ring, &stay, TOUCH);
+        // Moving the ring by `off * s` changes the gap by no more.
+        let CurvedContact::Clear { gap, .. } = got else {
+            panic!("{got:?}")
+        };
+        assert!(
+            gap <= 0.2 + off * s + 1e-14 && gap > 0.2 - 1e-6,
+            "{off:e}: {gap}"
+        );
     }
 }
