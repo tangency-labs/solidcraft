@@ -3556,11 +3556,11 @@ fn cylinder_section(
 /// of the piece, `√(|x0 − p|² + τ²)` from the edge point; the same at the middle is the value
 /// that steers the halving. `guess` carries Newton's last root from piece to piece.
 ///
-/// `followed`: proved by [`net::line_meets_piece`], which takes the root's motion along the edge
-/// out of the proof. A box about the still root ([`net::line_meets`]) is as wide as that motion,
-/// and on a doubly curved net certifies only pieces so short that an edge has more of them than
-/// [`MAX_INTERVALS`]. Not `followed` where the wall may not be built to the meeting found on its
-/// net ([`walls_not_followed`]).
+/// `followed`: proved by [`net::line_meets_piece`], which takes the root's
+/// motion along the edge out of the proof. A box about the still root ([`net::line_meets`]) is as
+/// wide as that motion, and on a doubly curved net certifies only pieces so short that an edge has
+/// more of them than [`MAX_INTERVALS`]. Not `followed` where the wall may not be built to the
+/// meeting found on its net ([`walls_not_followed`]).
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -7071,6 +7071,18 @@ mod tests {
     use crate::surface::surface::SurfaceKind;
     use crate::topology::brep::p1 as bp1;
     use crate::topology::EdgeId;
+
+    /// [`super::plane_net_piece`], the meeting followed along the edge.
+    fn plane_net_piece(
+        over: (Dv, Dv),
+        mid: (Dv, Dv),
+        dt: Ivl,
+        plane: Tangent,
+        net: &net::Net,
+        guess: &std::cell::Cell<Option<[f64; 3]>>,
+    ) -> PieceBound {
+        super::plane_net_piece(over, mid, dt, plane, net, guess, true)
+    }
 
     #[test]
     fn a_translated_rail_encloses_the_inserted_knot() {
@@ -11068,7 +11080,7 @@ mod tests {
                 let guess = std::cell::Cell::new(None);
                 let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                     pieces.set(pieces.get() + 1);
-                    Ok(plane_net_piece(over, mid, dt, end, &net, &guess, true))
+                    Ok(plane_net_piece(over, mid, dt, end, &net, &guess))
                 };
                 let whole = crate::geom::extent1d::Extent1d::from_raw(0.0, 1.0);
                 let found =
