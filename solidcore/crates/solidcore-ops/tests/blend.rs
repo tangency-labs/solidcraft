@@ -35743,10 +35743,10 @@ mod rim_touching_a_foot {
         let pin = make_cylinder([0.0; 3], post, 2.0 * HIGH).unwrap();
         let (s, c) = (det::sin(turn.to_radians()), det::cos(turn.to_radians()));
         pin.transform(&[
-            [c, -s, 0.0, 10.0],
-            [s, c, 0.0, HALF - post],
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
             [0.0, 0.0, 1.0, 0.0],
-            [0.0, 0.0, 0.0, 1.0],
+            [10.0, HALF - post, 0.0, 1.0],
         ])
         .unwrap();
         boolean(b, pin, BooleanOp::Union).unwrap().unwrap()
