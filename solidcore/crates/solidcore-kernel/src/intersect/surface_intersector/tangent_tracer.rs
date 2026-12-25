@@ -62,10 +62,6 @@ use crate::surface::surface::Surface;
 
 const OP: &str = "intersect::surface_intersector::tangent_tracer";
 
-/// The largest gap between the two surfaces at a contact ([`TangentTracer::solve`]), as a
-/// share of the approximation tolerance: farther apart, parallel surfaces do not meet there.
-pub(crate) const CONTACT_GAP: f64 = 0.1;
-
 /// The directions `Probe` tries on its circle.
 const PROBE_DIRS: i32 = 24;
 
@@ -715,7 +711,7 @@ impl<'a> TangentTracer<'a> {
         let [e0, e1] = cur.e;
         let gap = len(e0.p - e1.p);
         let dn = e0.n - e1.n * self.sign;
-        if gap > CONTACT_GAP * self.tol {
+        if gap > 0.1 * self.tol {
             return Ok(None);
         }
         if self.tangent && len(dn) > 1e-8 {
@@ -761,7 +757,7 @@ impl<'a> TangentTracer<'a> {
         i_fix: Option<usize>,
         d_fix: f64,
     ) -> Result<f64> {
-        let gap = CONTACT_GAP * self.tol;
+        let gap = 0.1 * self.tol;
         let mut c = gap * gap;
         if self.tangent {
             let dn = self.l * 1e-8;

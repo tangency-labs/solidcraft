@@ -5522,6 +5522,25 @@ mod tests {
         }
     }
 
+    /// With its floor 10, f and f wide, the groove's floor is 9 (10 - f) / 8 under 10 at its least:
+    /// f - (10 - f) / 8. At f = 1.107 that is -0.0046, so the sides, at 45 degrees, cross 0.0023
+    /// over the floor: a piece nobody sees, and the loft builds. At f = 1.05 it is -0.0688, the
+    /// piece 0.034 thick, and it is refused. The volume is 60 (1575 - 7.5 w) with w the floor's mean
+    /// (10 + 5 f) / 6 = 2.589: 93 334.9, within the rounding and the middle section's place.
+    #[test]
+    fn a_loft_of_a_groove_whose_sides_cross_by_a_hair_builds() {
+        for degrees in [17.0, 33.0] {
+            let body = loft(&typed_groove([10.0, 1.107, 1.107], degrees, 4), 2, true)
+                .expect("the sides cross by a hair only");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 93_334.9).abs() < 5.0, "{degrees}: {got}");
+            let message = loft(&typed_groove([10.0, 1.05, 1.05], degrees, 4), 2, true)
+                .expect_err("the sides cross")
+                .to_string();
+            assert!(message.contains("walls cross"), "{degrees}: {message}");
+        }
+    }
+
     /// The floor narrows through 10, 2.6 and 0.01: about 9.62 t² - 19.61 t + 10, which stays above
     /// 0 up to t = 1, so nothing turns round. The section's area is 1800 - 15 (30 + w)/2 =
     /// 1575 - 7.5 w, and with the mean of w 3.40 the volume is 60 (1575 - 25.5) = 92 969.

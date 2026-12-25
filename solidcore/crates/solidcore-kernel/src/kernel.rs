@@ -578,8 +578,11 @@ impl Caches {
     }
 }
 
-/// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 97;
+/// How many counters [`WorkCounters`] holds: its size over the 8 bytes of one, as it holds
+/// nothing but `Cell<u64>`s. A written count was raised to the same number by two changes that
+/// each added a counter, and the two merged without a conflict into code that did not compile.
+/// [`WorkCounters::cells`] lists every counter by name, so it compiles only where this is right.
+const COUNTERS: usize = size_of::<WorkCounters>() / 8;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer

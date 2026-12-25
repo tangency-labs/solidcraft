@@ -97,6 +97,7 @@ pub(crate) mod fastener_rationalize {
 }
 #[path = "."]
 pub(crate) mod features {
+    mod chamfered_notch_round_tests;
     mod finger_joint_tests;
     mod lineage_face_tests;
     mod loft_centerline_tests;
@@ -104,6 +105,7 @@ pub(crate) mod features {
     mod loft_shell_tests;
     mod loft_spacing_tests;
     mod model_axis_tests;
+    mod nicked_wall_round_tests;
     mod offset_chain_tangent_tests;
     mod offset_edit_guard_tests;
     mod offset_ends_tests;

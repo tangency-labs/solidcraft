@@ -503,6 +503,9 @@ are (`a_shell_whose_end_wall_holds_the_last_piece_of_a_round_builds`). A corner 
 itself leaves a sliver of the zone and is still refused
 (`a_shell_with_a_dip_on_the_hollows_end_wall_is_not_left_solid`), as is a piece whose corners
 touch a further face.
+The piece before must run smoothly into the same two walls (`smooth_at`). The rounded side of a tube
+that ends flat just outside another tube leaves a strip with all the other marks, and a frame of
+lofted tubes was refused for it (`a_frame_of_lofted_tubes_is_hollowed_open_at_its_head`).
 
 ### 5.2 Mitres and the reach, as they run today
 

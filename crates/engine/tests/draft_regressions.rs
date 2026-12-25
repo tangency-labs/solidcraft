@@ -187,3 +187,34 @@ fn tapered_extrudes_saved_wrong_by_0_71_0_open_as_saved_and_say_so() {
         assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
     }
 }
+
+/// Two plates with a keyhole slot, extruded with a deep inward taper, each saved by a SolidCraft
+/// release CLI as a wrong body it gave without a message (#39691). The slot's round is drawn as
+/// two arcs, and it is where they join that the round reaches the plate's far side:
+///
+/// - `taper-keyhole-0.72.0.sc`: 5,254.555 mm³ for 5,286.638.
+/// - `taper-keyhole-turned-0.71.0.sc`: 3,148.431 mm³ for 3,400.494.
+///
+/// Both right volumes were also worked out without the kernel, from the outline moved in step by
+/// step. Opened now, each is shown and kept as saved with a message that it came out differently;
+/// Undo shows the right body.
+#[test]
+fn tapered_keyhole_plates_saved_wrong_open_as_saved_and_say_so() {
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    for (file, was, right) in [("taper-keyhole-0.72.0.sc", 5_254.554523, 5_286.637_7), ("taper-keyhole-turned-0.71.0.sc", 3_148.431345, 3_400.493_6)]
+    {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = crate::session();
+        opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let shown = volume(&opened);
+        assert!(near(shown, was), "{file}: shown as saved at first: {shown}");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("B came out differently"), "{file}: {said}");
+        let kept = volume(&opened);
+        assert!(near(kept, was), "{file}: kept as saved: {kept}");
+        run(&mut opened, "edit.undo", json!({}));
+        let rebuilt = volume(&opened);
+        assert!(near(rebuilt, right), "{file}: rebuilt: {rebuilt}");
+    }
+}

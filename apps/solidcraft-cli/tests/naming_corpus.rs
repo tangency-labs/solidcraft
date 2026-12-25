@@ -772,14 +772,14 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// lists whole tests: there, one design that fails hid every design that failed after it.
 const KNOWN: [(&str, &str, &str); 2] = [
     (
-        "regressions/ball_pieces_join_3",
-        "does not load: step 28 (solid.combine): ",
-        "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
+        "regressions/fuzz_seed_158_shell",
+        "does not load: step 8 (solid.shell): ",
+        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
     ),
     (
-        "regressions/fuzz_seed_158_shell",
-        "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
-        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+        "fixtures/delete-face-ring-curved-wall-refused-0.70.0",
+        "stored names that find nothing, in features that build:\n  ref Delete (6) face 1 `F5:blend(F2:+z|F2:-y)` -> gone",
+        "the wall that round ends on was made a cylinder after the round was picked, so the round has another name now; Delete Face finds it by its point (#14206), and `the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt` checks the volume",
     ),
 ];
 
@@ -877,14 +877,53 @@ fn a_sample_of_the_corpus_names_alike_every_build_and_fails_where_a_reference_is
     check(designs, false);
 }
 
-/// The whole corpus. Nightly only (`.config/nextest.toml`); every merge checks [`SAMPLE`].
+/// The designs of `corpus` whose files `paths` lists (from the repository's root, separated by
+/// spaces). A listed file that is not there is passed over: the change deleted it. One that is
+/// there but that the corpus does not read is an error.
+fn only_listed(corpus: Vec<(String, Source)>, paths: &str) -> Vec<(String, Source)> {
+    let root = root();
+    let mut listed: Vec<PathBuf> = paths.split_whitespace().map(|p| root.join(p)).filter(|p| p.exists()).collect();
+    let found: Vec<(String, Source)> = corpus
+        .into_iter()
+        .filter(|(_, source)| match source {
+            Source::File(path) => listed.iter().position(|p| p == path).map(|i| listed.swap_remove(i)).is_some(),
+            Source::Sample(_) => false,
+        })
+        .collect();
+    assert!(listed.is_empty(), "NAMING_CORPUS_DESIGNS lists files the corpus does not read: {listed:?}");
+    found
+}
+
+/// A list of design files picks those designs and no others, and a deleted one is passed over.
+#[test]
+fn a_list_of_files_picks_their_designs() {
+    let names = |paths: &str| only_listed(designs(), paths).into_iter().map(|(name, _)| name).collect::<Vec<_>>();
+    assert_eq!(
+        names("tests/oracle/73-sm-hem/recipe.json examples/deleted.json examples/acceptance/sensor_enclosure.json "),
+        ["examples/sensor_enclosure", "oracle/73-sm-hem"]
+    );
+    assert!(names("examples/deleted.json").is_empty());
+    assert!(std::panic::catch_unwind(|| names("Cargo.toml")).is_err(), "a file the corpus does not read is an error");
+}
+
+/// The whole corpus. Nightly (`.config/nextest.toml`) and in a merge batch that changes an example
+/// design or this file (`naming_corpus_paths` in `.github/workflows/ci.yml`); every merge checks
+/// [`SAMPLE`]. A pull request that adds or changes designs checks those alone:
+/// `NAMING_CORPUS_DESIGNS` lists their files (`naming_design_paths` there).
 #[test]
 fn corpus_designs_name_alike_every_build_and_fail_where_a_reference_is_gone() {
     let designs = designs();
     for heavy in HEAVIEST {
         assert!(designs.iter().any(|(name, _)| name == heavy), "HEAVIEST lists `{heavy}`, which is not in the corpus any more");
     }
-    check(designs, true);
+    match std::env::var("NAMING_CORPUS_DESIGNS") {
+        Ok(paths) if !paths.trim().is_empty() => {
+            let designs = only_listed(designs, &paths);
+            eprintln!("NAMING_CORPUS_DESIGNS: {} design(s) checked", designs.len());
+            check(designs, false);
+        }
+        _ => check(designs, true),
+    }
 }
 
 /// Every design of `designs` loads, two builds name it alike and its stored names find what they

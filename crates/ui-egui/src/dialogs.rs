@@ -837,7 +837,7 @@ pub(crate) const HOLE_FACES: Accept = PLANAR_FACES | FACES | selection::POINTS;
 /// The Hole dialog's optional Target Bodies input (#25466): lets the user choose which bodies the
 /// hole cuts instead of leaving the choice to the command's automatic scope.
 fn hole_targets_input() -> SelInput {
-    SelInput::new(targets::TARGETS, BODIES, true).tip("ui.hole_targets_tip")
+    SelInput::new(targets::TARGETS, selection::BODY_OR_FEATURE, true).tip("ui.hole_targets_tip")
 }
 
 /// The Single hole placement's inputs: the face, up to two reference edges (#37), and the optional
@@ -13376,7 +13376,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if let Some(targets_input) = d.inputs.iter().find(|i| i.label == targets::TARGETS) {
                     if !targets_input.items.is_empty() {
-                        params["targets"] = json!(targets_input.items.body_names());
+                        put_bodies_and_features(&mut params, &targets_input.items, "targets", "target_features", None);
                     } else if d.editing.is_some() {
                         if let Some(wildcard) = d.extra.get("participants") {
                             params["participants"] = wildcard.clone();
@@ -14383,9 +14383,9 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
                 // Each loop with its own saved sides, which pick its region when a change made a
                 // twin bounded by the same curves (#23291).
                 let sides = if sides.len() == loops.len() { sides.get(k).cloned().into_iter().collect() } else { Vec::new() };
-                // A loop no region has exactly any more shows what the feature builds from it (#29098).
+                // A loop no region has exactly any more shows what the feature builds from it (#29098),
+                // and a saved pick split across a line-arc touch keeps every recovered piece (#40159).
                 match solidcraft_engine::doc::profile_selection_indices_lenient(ss, &ProfileSel::Curves { loops: vec![l.clone()], sides }) {
-                    Ok((found, notes)) if notes.is_empty() => found.into_iter().take(1).collect(),
                     Ok((found, _)) => found,
                     Err(_) => Vec::new(),
                 }
@@ -16246,12 +16246,18 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // Restore participating bodies into Target Bodies (#25466). A wildcard `["*"]`
             // (every body) is kept in `extra` so an unchanged edit preserves it while picking
             // explicit bodies overrides it.
-            if f.participants.iter().any(|b| b == "*") {
+            if f.participants.iter().any(|b| b == "*") && f.participant_features.is_empty() {
                 d.extra.insert("participants".into(), json!(f.participants));
-            } else if !f.participants.is_empty()
+            } else if (!f.participants.is_empty() || !f.participant_features.is_empty())
                 && let Some(input) = d.inputs.iter_mut().find(|i| i.label == targets::TARGETS)
             {
-                input.items = f.participants.iter().map(|name| Sel::Body { name: name.clone() }).collect();
+                input.items = f
+                    .participants
+                    .iter()
+                    .filter(|b| *b != "*")
+                    .map(|name| Sel::Body { name: name.clone() })
+                    .chain(f.participant_features.iter().map(|id| Sel::Feature { id: id.0 }))
+                    .collect();
             }
             d
         }
