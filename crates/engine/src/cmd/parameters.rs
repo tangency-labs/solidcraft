@@ -753,7 +753,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "parameters.list";
     let filter = match (bool_(p, "favorites"), str_(p, "filter")) {
         (Some(true), _) => "favorites".to_string(),
-        (_, Some(f)) => f.to_ascii_lowercase(),
+        (_, Some(f)) if !f.trim().is_empty() => f.to_ascii_lowercase(),
         _ => "all".to_string(),
     };
     if !LIST_FILTERS.contains(&filter.as_str()) {

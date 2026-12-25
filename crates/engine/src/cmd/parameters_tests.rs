@@ -3089,6 +3089,7 @@ fn list_finds_parameters_by_name_and_refuses_an_unknown_filter() {
     let all = run(&mut s, "parameters.list", json!({}));
     assert!(all["count"].as_u64().unwrap() >= 3, "{all}");
     assert_eq!(run(&mut s, "parameters.list", json!({"name": ""}))["count"], all["count"]);
+    assert_eq!(run(&mut s, "parameters.list", json!({"filter": ""}))["count"], all["count"]);
     assert_eq!(run(&mut s, "parameters.list", json!({"name": "nothing like it"}))["count"], 0);
     // A capital sigma at the end of the text finds the one inside a name.
     run(&mut s, "parameters.add", json!({"name": "ΟΔΟΣΑ", "expression": "1 mm"}));
