@@ -1927,6 +1927,39 @@ mod tests {
         assert!((v - 154.0).abs() <= 154e-9, "{v}");
     }
 
+    /// solidcraft#39018: two bowls set rim to rim close a hollow 4 wide round a unit cube that lies
+    /// apart from both. The bowls take a boolean, and so does the cube, whose place among the regions
+    /// a body put beside them would not get. 6^3 - 4^3 + 1.
+    #[test]
+    fn a_solid_in_a_hollow_that_two_bowls_close_is_united_by_a_boolean() {
+        all_fixes();
+        let bowl = |from: f64, open_from: f64| {
+            let block = make_box([0.0, 0.0, from], [6.0, 6.0, 3.0]).unwrap();
+            let room = make_box([1.0, 1.0, open_from], [4.0, 4.0, 2.5]).unwrap();
+            boolean(block, room, BooleanOp::Subtract).unwrap().unwrap()
+        };
+        let bodies = || vec![bowl(0.0, 1.0), bowl(3.0, 2.5), cube([2.5; 3])];
+        let v = same_as_paired_unions(bodies, 2, 0);
+        assert!((v - 153.0).abs() <= 153e-9, "{v}");
+    }
+
+    /// solidcraft#39018: a torus wholly inside a ball, 4 from its surface, and a cube far from both: the
+    /// boundaries are apart, the solids are not, so a boolean unites them and leaves the ball alone.
+    #[test]
+    fn a_curved_solid_inside_another_is_united_by_a_boolean() {
+        all_fixes();
+        let bodies = || {
+            vec![
+                crate::make_sphere([0.0; 3], 10.0).unwrap(),
+                crate::make_torus([0.0; 3], 5.0, 1.0).unwrap(),
+                cube([20.0, 0.0, 0.0]),
+            ]
+        };
+        let v = same_as_paired_unions(bodies, 1, 1);
+        let want = 4000.0 / 3.0 * std::f64::consts::PI + 1.0;
+        assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
+    }
+
     /// Four fins whose inner ends overlap each other inside a hub (#15913's shape): no pair is
     /// apart, so every union is a boolean, as before. The pairwise booleans are the reference.
     #[test]

@@ -2087,7 +2087,15 @@ impl ApartPairs {
         };
         let margin = brep_xsect_tol_3d(k, &a.brep, SmallTopoType::NormalSize)
             .max(brep_xsect_tol_3d(k, &b.brep, SmallTopoType::NormalSize));
-        let neither = !ba.is_contained_by(&bb, 0.0) && !bb.is_contained_by(&ba, 0.0);
+        // a vertex outside the other's box is a point outside the other. (Not one box against the
+        // other: a box may be larger than its body, and that of a body inside another can stick out.)
+        let outside = |it: &UnionItem, other: &crate::geom::extent3d::Extent3d| {
+            it.brep.vertex_list().iter().any(|&v| {
+                crate::topology::vertex::point(&it.brep, v)
+                    .is_ok_and(|p| !other.contains_point(p, 0.0))
+            })
+        };
+        let neither = outside(a, &bb) && outside(b, &ba);
         let proved = probe(proved_clear(
             k,
             &mut ra,
@@ -2326,6 +2334,17 @@ where
     combine_disjoint_union_items(k, disjoint, run_pairs).map(Some)
 }
 
+/// Whether `b` may have a cavity: a solid region that is not one shell, or one that cannot be read.
+fn may_hold_a_cavity(b: &Brep) -> bool {
+    let infinite = b.infinite_region();
+    b.regions().iter().any(|(id, region)| {
+        Some(id) != infinite
+            && !region
+                .get_shells(None, |_, _| Ok(false))
+                .is_ok_and(|shells| shells.len() == 1)
+    })
+}
+
 fn combine_disjoint_union_items<F>(
     k: &mut Kernel,
     items: Vec<UnionItem>,
@@ -2337,9 +2356,19 @@ where
     let mut by_tol: std::collections::BTreeMap<u64, Vec<UnionItem>> =
         std::collections::BTreeMap::new();
     let mut fallback = Vec::new();
+    // Bodies united can close a hollow round another body that lies apart from each of them: the
+    // boolean finds that body's place among the regions, which one put beside them would not get.
+    let hollow: Vec<_> = items
+        .iter()
+        .filter(|it| may_hold_a_cavity(&it.brep))
+        .filter_map(|it| it.bbox.map(|b| (it.index, b)))
+        .collect();
     for item in items {
         let tol = item.brep.tolerance();
-        if item.bbox.is_some() && tol.is_finite() && tol > 0.0 {
+        let in_a_hollow = hollow.iter().any(|(of, held)| {
+            *of != item.index && item.bbox.is_some_and(|b| !b.are_disjoint(held, 0.0))
+        });
+        if item.bbox.is_some() && tol.is_finite() && tol > 0.0 && !in_a_hollow {
             by_tol.entry(tol.to_bits()).or_default().push(item);
         } else {
             fallback.push(item);

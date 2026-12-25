@@ -162,8 +162,9 @@ impl Clearance {
 /// Whether solids `a` and `b`, made ready about one point, are proved to share nothing and to lie
 /// farther apart than `margin` and what their tolerances reach (module docs). `work` is how many
 /// pairs of pieces may still be looked at, taken down by those that are; `false` once it is used up.
-/// `neither_holds_the_other`: whether neither body's box holds the other's, so that of two bodies of
-/// one piece neither lies inside the other.
+/// `neither_holds_the_other`: whether each body is known to have a point outside the other, so that
+/// of two bodies of one piece neither lies inside the other. (Not whether their boxes hold each other:
+/// a box may be larger than its body.)
 ///
 /// # Errors
 ///
