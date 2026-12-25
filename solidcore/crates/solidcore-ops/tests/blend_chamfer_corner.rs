@@ -1224,11 +1224,14 @@ fn an_l_block_s_inner_corner_of_three_chamfers_is_mitred() {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
 }
 
-/// #35976's flat stair, and a stair with one more riser. With three 1 mm chamfers
+/// On stairs with one and two risers, select the edges at both ends of each riser.
+/// With three 1 mm chamfers
 /// at a foot (x, 0, z), their rail crossings are (x-1, 1, z), (x+1, 0, z-1)
 /// and (x, 1, z+1), one each on the shelf, the side wall and the riser.
+/// At a top (x, 0, z+5), the crossings set back 1 mm onto the same three
+/// faces are (x+1, 1, z+5), (x+1, 0, z+4) and (x, 1, z+4).
 #[test]
-fn planar_stair_step_feet_take_the_chamfer_facet() {
+fn planar_stair_step_feet_and_tops_take_chamfer_facets() {
     use solidcore_record::brep::{Loop, Surface};
 
     struct Staircase {
@@ -1282,11 +1285,22 @@ fn planar_stair_step_feet_take_the_chamfer_facet() {
             true,
         )
         .unwrap();
-        let edges: Vec<_> = feet
-            .iter()
-            .flat_map(|&[x, z]| [[x - 5.0, 0.0, z], [x, 0.0, z + 2.5], [x, 5.0, z]])
-            .map(|p| edge_at(&b, p))
-            .collect();
+        let mut edges = Vec::new();
+        for &[x, z] in feet {
+            for p in [
+                [x - 5.0, 0.0, z],
+                [x, 5.0, z],
+                [x, 0.0, z + 2.5],
+                [x, 5.0, z + 5.0],
+                [x + 5.0, 0.0, z + 5.0],
+            ] {
+                let edge = edge_at(&b, p);
+                // The side edge of a middle tread belongs to two corners.
+                if !edges.contains(&edge) {
+                    edges.push(edge);
+                }
+            }
+        }
         blend_with(
             &b,
             Blend::Chamfer,
@@ -1303,12 +1317,20 @@ fn planar_stair_step_feet_take_the_chamfer_facet() {
         let report = b.check(CheckLevel::All).unwrap();
         assert!(report.is_valid(), "{}", report.text);
         let (record, _) = b.to_record().unwrap();
-        for &[x, z] in feet {
-            let expected = [
-                [x - 1.0, 1.0, z],
-                [x + 1.0, 0.0, z - 1.0],
-                [x, 1.0, z + 1.0],
-            ];
+        for expected in feet.iter().flat_map(|&[x, z]| {
+            [
+                [
+                    [x - 1.0, 1.0, z],
+                    [x + 1.0, 0.0, z - 1.0],
+                    [x, 1.0, z + 1.0],
+                ],
+                [
+                    [x + 1.0, 1.0, z + 5.0],
+                    [x + 1.0, 0.0, z + 4.0],
+                    [x, 1.0, z + 4.0],
+                ],
+            ]
+        }) {
             assert!(
                 record.faces.iter().any(|face| {
                     let [Loop::Edges { edges }] = face.loops.as_slice() else {
@@ -2783,6 +2805,72 @@ fn cylindrical_step_top_three_convex_chamfers_build() {
     let edges = [top_arc, STEP_UPRIGHT, top_riser].map(|p| edge_at(&b, p));
     blend(&b, Blend::Chamfer, &edges, &[1.0], &[], Corners::Filled).unwrap();
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
+/// Three convex chamfers at a cylindrical step's upper corner close with a
+/// planar facet through their rail crossings. The inner wall has radius 20,
+/// and the upright rail is a 1 mm chord from the original upright.
+#[test]
+fn cylindrical_step_top_three_convex_chamfers_take_the_facet() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_record::brep::{Loop, Surface};
+    use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_3, FRAC_PI_6};
+
+    all_fixes();
+    let b = boolean(
+        annular_sector(0.0, FRAC_PI_3, 0.0, 10.0),
+        annular_sector(0.0, FRAC_PI_6, 5.0, 5.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let (sin, cos) = FRAC_PI_6.sin_cos();
+    let world = |x, t, z| [x * cos - t * sin, x * sin + t * cos, z];
+    let top_arc = [20.0 * FRAC_1_SQRT_2, 20.0 * FRAC_1_SQRT_2, 10.0];
+    let edges = [top_arc, STEP_UPRIGHT, world(25.0, 0.0, 10.0)].map(|p| edge_at(&b, p));
+    blend_with(
+        &b,
+        Blend::Chamfer,
+        &edges,
+        &[1.0],
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            chamfer_corner: ChamferCorner::Facet,
+            ..BlendOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+
+    let inset = 1.0_f64 / 40.0;
+    let expected = [
+        world(440.0_f64.sqrt(), 1.0, 10.0),
+        world(20.0 - inset, (1.0 - inset * inset).sqrt(), 9.0),
+        world(21.0, 0.0, 9.0),
+    ];
+    let (record, _) = b.to_record().unwrap();
+    assert!(
+        record.faces.iter().any(|face| {
+            let [Loop::Edges { edges }] = face.loops.as_slice() else {
+                return false;
+            };
+            matches!(face.surface, Surface::Plane { .. })
+                && edges.len() == 3
+                && expected.iter().all(|p| {
+                    edges.iter().any(|edge| {
+                        let [start, end] = record.edges[edge.edge as usize].vertices;
+                        let vertex = if edge.forward { start } else { end };
+                        record.vertices[vertex as usize]
+                            .point
+                            .iter()
+                            .zip(p)
+                            .all(|(q, p)| (q - p).abs() < 1e-6)
+                    })
+                })
+        }),
+        "no planar face through {expected:?}"
+    );
 }
 
 /// #35737's part: the quarter cylinder (radius 30, z from -27.5 to 0, x and y positive)
