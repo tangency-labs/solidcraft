@@ -204,6 +204,27 @@ pub fn edge_faces(brep: &Brep, edge: EdgeId) -> Result<Vec<FaceId>> {
 
 // ---- bounding boxes ---------------------------------------------------------------------
 
+/// Not upstream (solidcraft#37439): the edges of `brep` between two vertices nearer each other
+/// than a hundredth of the smallest of `sizes`, the sizes of the blends built on it. One the body
+/// did not have before the blends is a speck left where two of them only just cross, not a
+/// feature of theirs.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dead edge or vertex.
+pub fn speck_edges(brep: &Brep, sizes: &[f64]) -> Result<usize> {
+    let speck = sizes.iter().copied().fold(f64::INFINITY, f64::min) / 100.0;
+    let mut count = 0;
+    for &e in brep.edge_list() {
+        if let [v, w] = *edge_vertices(brep, e)?.as_slice() {
+            if v != w && (brep.vertex(v)?.point - brep.vertex(w)?.point).length() < speck {
+                count += 1;
+            }
+        }
+    }
+    Ok(count)
+}
+
 /// `SmEdge::CalculateBoundingBox`: the asked-for boxes of the edge's curve over the
 /// edge's interval. With `tight` the axis aligned box is
 /// [`calculate_tight_bounding_box`] and the other boxes come from the curve; otherwise

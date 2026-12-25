@@ -124,11 +124,26 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                 ),
             ] {
                 ui.horizontal_wrapped(|ui| {
-                    let response = setting(app, ui).backing_on_hover_text(app.tr_by_id(help));
+                    let response = setting(app, ui);
+                    let show_wheel = target == "step_values" && app.preferences.step_values;
+                    let help = if show_wheel && app.preferences.wheel_focused_only { "prefs.wheel_focused_only_tip" } else { help };
+                    let response = response.backing_on_hover_text(app.tr_by_id(help));
                     crate::scenario::publish_target(&format!("prefs:{target}"), response.rect);
                     crate::scenario::publish_target(&format!("dialog:{legacy}"), response.rect);
                     if !crate::ui_kit::settings_search::suppress_chrome(ui) {
                         ui_kit::help_icon(ui, app.tr_by_id(help));
+                    }
+                    if show_wheel {
+                        let mut choice = usize::from(app.preferences.wheel_focused_only);
+                        let options = [tr!(app, "prefs.wheel_on_hover"), tr!(app, "prefs.wheel_focused_only")];
+                        let segments = ui_kit::Segments {
+                            intrinsic: true,
+                            targets: &["prefs:wheel_focused_only:hover", "prefs:wheel_focused_only:focused"],
+                            ..Default::default()
+                        };
+                        if ui_kit::segmented(ui, &mut choice, &options, segments) {
+                            app.preferences.wheel_focused_only = choice == 1;
+                        }
                     }
                 });
             }
