@@ -116,7 +116,8 @@ make a crack on a shared edge. The imprint can split that face in two. When a co
 face pair takes an edge mate from another matched face, `fix_face_coincidence` checks the
 two copies again with the same whole-curve and distinct-face tests. If they can now share
 an edge, both pairs keep their match. Otherwise, at a rib tangent to a boss, the rib and
-the boss took the wedge's tip edge from each other on successive passes (#40229).
+the boss took the wedge's tip edge from each other on successive passes
+(`a_rib_extended_to_the_boss_it_touches_joins_both_wedges` in `solidcore-ops/tests/boolean.rs`).
 
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
