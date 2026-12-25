@@ -8129,7 +8129,7 @@ fn a_top_beside_a_rod_and_a_standing_chamfer_never_cuts_the_rod() {
 fn a_top_moved_in_past_a_rod_with_rounded_feet_never_cuts_it() {
     all_fixes();
     let b = block_with_a_rod_in_its_side(0.0, 20.0);
-    let half = 2.75f64.sqrt();
+    let half = det::sqrt(2.75);
     let feet = [6.0 + half, 6.0 - half].map(|z| edge_at(&b, [10.0, 0.0, z]));
     blend(&b, Blend::Round, &feet, &[0.3; 2], &[], Corners::Filled).unwrap();
     let before = volume(&b);
