@@ -228,6 +228,19 @@ fn translated_detail(locale: Locale, text: &str, id: &str) -> Option<String> {
     Some(format!("{before}{}{after}", locale.text(id)))
 }
 
+/// A drawing view with more lines than it may take is refused with its count and the limit (#39491).
+fn view_lines_refusal(locale: Locale, text: &str) -> Option<String> {
+    ["diagnostic.view_line_steps", "diagnostic.view_line_pieces"].into_iter().find_map(|id| {
+        let (start, rest) = Locale::new(&ENGLISH).text(id).split_once("{pieces}")?;
+        let (middle, end) = rest.split_once("{limit}")?;
+        let (before, detail) = text.split_once(start)?;
+        let (pieces, detail) = detail.split_once(middle)?;
+        let (limit, after) = detail.split_once(end)?;
+        let number = |s: &str| !s.is_empty() && s.bytes().all(|c| c.is_ascii_digit());
+        (number(pieces) && number(limit)).then(|| format!("{before}{}{after}", locale.format(id, &[("pieces", pieces), ("limit", limit)])))
+    })
+}
+
 /// An airfoil error ends in the hint. The filename may itself contain the same words.
 fn airfoil_binary_hint(locale: Locale, text: &str) -> Option<String> {
     let id = "diagnostic.airfoil_binary_file";
@@ -671,6 +684,9 @@ impl LocaleNames for Locale {
         if let Some(message) = curve_pick_error(self, text) {
             return message;
         }
+        if let Some(message) = view_lines_refusal(self, text) {
+            return message;
+        }
         for id in [
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
@@ -763,6 +779,7 @@ pub fn tr_engine_error(error: &str) -> String {
     }
     if let Some(message) = sheet_recognition_refusal(locale, text)
         .or_else(|| airfoil_binary_hint(locale, text))
+        .or_else(|| view_lines_refusal(locale, text))
         .or_else(|| revolve_axis_hint(locale, text))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.emboss_across_axis"))
@@ -986,6 +1003,42 @@ mod tests {
             let translated = format!("invalid input: {german}{after}");
             assert_eq!(super::tr_engine_error(&message), translated);
             assert_eq!(Locale::for_language("de").diagnostic(&format!("Fillet1: {message}")), format!("Fillet1: {translated}"));
+        }
+    }
+
+    /// A view refused for its lines says which limit it met, with both numbers, in the interface
+    /// language (#39491). The engine's sentences are those its own test spells out
+    /// (`a_views_refused_lines_say_what_to_do_on_a_drawing`).
+    #[test]
+    fn a_views_line_limits_are_translated_with_their_numbers() {
+        use super::LocaleNames;
+
+        install();
+        for (id, english, numbers) in [
+            (
+                "diagnostic.view_line_steps",
+                "comparing the view's 20000 line pieces with the parts in front of them takes more than the limit of 200000000 steps: leave out parts that can't be seen from this side, or show fewer parts in the view",
+                [("pieces", "20000"), ("limit", "200000000")],
+            ),
+            (
+                "diagnostic.view_line_pieces",
+                "the view has 6214330 line pieces, more than the limit of 4000000: leave out parts that can't be seen from this side, or show fewer parts in the view",
+                [("pieces", "6214330"), ("limit", "4000000")],
+            ),
+        ] {
+            assert_eq!(Locale::for_language("en").format(id, &numbers), english);
+            assert_eq!(Locale::for_language("en").diagnostic(english), english);
+            for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
+                let locale = Locale::for_language(language);
+                let translated = locale.format(id, &numbers);
+                assert_ne!(translated, english, "{language}");
+                assert!(numbers.iter().all(|(_, number)| translated.contains(number)), "{language}: {translated}");
+                assert_eq!(locale.diagnostic(english), translated, "{language}");
+                let _scope = scope(language);
+                assert_eq!(super::tr_engine_error(&format!("invalid parameters for `drawing.view.snapshot`: {english}")), translated);
+                let words = crate::drawing_sheet_page::words(&solidcraft_engine::drawing_scene::Status::Failed(english.into()), false);
+                assert_eq!(words, [tr!("ui.sheet_page.failed", reason = &translated)], "{language}");
+            }
         }
     }
 

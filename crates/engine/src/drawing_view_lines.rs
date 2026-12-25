@@ -771,6 +771,8 @@ fn chain(stretches: &[(Vec2, Vec2, bool)], join: f64) -> Vec<(bool, Vec<Vec2>)> 
 }
 
 const SIMPLIFY_VIEW: &str = "show fewer parts in the view or use a simpler model";
+/// What to do when a view has too many lines to look at, visible or not.
+const LEAVE_OUT_UNSEEN: &str = "leave out parts that can't be seen from this side, or show fewer parts in the view";
 /// What to do when a view's hidden lines are most of its pieces.
 const WITHOUT_HIDDEN: &str = "set the view's visual style to visible edges only, or show fewer parts in the view";
 
@@ -779,12 +781,8 @@ fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "drawing the view was cancelled".into(),
         Refused::Pieces { most, hidden } if hidden > most / 2 => format!("{e}: {WITHOUT_HIDDEN}"),
-        Refused::Work
-        | Refused::Pieces { .. }
-        | Refused::MeshBuffers(_)
-        | Refused::MeshTriangles(_)
-        | Refused::ViewNodes(_)
-        | Refused::SketchPoints(_) => {
+        Refused::Steps { .. } | Refused::Segments { .. } => format!("{e}: {LEAVE_OUT_UNSEEN}"),
+        Refused::Pieces { .. } | Refused::MeshBuffers(_) | Refused::MeshTriangles(_) | Refused::ViewNodes(_) | Refused::SketchPoints(_) => {
             format!("{e}: {SIMPLIFY_VIEW}")
         }
         Refused::EyePlane | Refused::Invalid(_) => e.to_string(),
@@ -800,13 +798,22 @@ mod tests {
     #[test]
     fn a_views_refused_lines_say_what_to_do_on_a_drawing() {
         for (error, reason) in [
-            (Refused::Work, "the lines take more work than the limit allows"),
             (Refused::MeshBuffers(512), "the mesh buffers exceed the 512 MiB limit"),
             (Refused::MeshTriangles(2_000_000), "the meshes contain more than 2000000 triangles before placement"),
             (Refused::ViewNodes(256), "the projected mesh index exceeds the 256 MiB limit"),
         ] {
             assert_eq!(refused(error), format!("{reason}: show fewer parts in the view or use a simpler model"));
         }
+        // The two limits on the hidden-line work are told apart, each with its count (#39491). The app
+        // translates these two sentences (`diagnostic.view_line_steps`, `diagnostic.view_line_pieces`).
+        assert_eq!(
+            refused(Refused::Steps { pieces: 20_000, limit: 200_000_000 }),
+            "comparing the view's 20000 line pieces with the parts in front of them takes more than the limit of 200000000 steps: leave out parts that can't be seen from this side, or show fewer parts in the view"
+        );
+        assert_eq!(
+            refused(Refused::Segments { pieces: 6_214_330, limit: 4_000_000 }),
+            "the view has 6214330 line pieces, more than the limit of 4000000: leave out parts that can't be seen from this side, or show fewer parts in the view"
+        );
         assert_eq!(refused(Refused::Cancelled), "drawing the view was cancelled");
         // Too many pieces, most of them hidden: drawing the view without them is what helps.
         assert_eq!(

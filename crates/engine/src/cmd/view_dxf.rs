@@ -290,7 +290,8 @@ fn sectioned(
 fn refused(e: Refused) -> String {
     match e {
         Refused::Cancelled => "DXF export cancelled".into(),
-        Refused::Work
+        Refused::Steps { .. }
+        | Refused::Segments { .. }
         | Refused::Pieces { .. }
         | Refused::MeshBuffers(_)
         | Refused::MeshTriangles(_)
