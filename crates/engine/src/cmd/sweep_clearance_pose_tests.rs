@@ -75,6 +75,31 @@ fn measurements_that_run_out_in_a_stretch_too_close_leave_it_open() {
     assert_eq!((&r["certain"], &r["pairs"][0]["too_close"]), (&json!(true), &json!([[12.0, 28.0]])), "with enough of them: {r}");
 }
 
+/// Two solids whose gap only their display triangles gave are not measured there, and never
+/// certain, though the positions beside it show that nothing was missed. A 10 mm cube slides along
+/// x past a post of radius 5 about (53, 18), 18 - 10 - 5 = 3 mm away. At 0 it is
+/// √(43² + 8²) - 5 = 38.7 mm away, the only gap measured past 38: at 15, halfway to the next
+/// position, it is √(28² + 8²) - 5 = 24.1, so it was no nearer than 24.1 - 15 = 9.1 before.
+#[test]
+fn a_gap_of_two_solids_on_their_display_triangles_is_not_measured() {
+    let mut s = Session::default();
+    block(&mut s, "Carriage", "Block", 0.0);
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "component.create", json!({"name": "Column"}));
+    run(&mut s, "solid.cylinder", json!({"base": [53, 18, 0], "radius": 5, "height": 10, "body_name": "Post"}));
+    let o = occurrence(&s, "Carriage");
+    let p = json!({"occurrence": o, "direction": [1, 0, 0], "from": 0, "to": 60, "step": 30, "clearance": 4, "gap_tolerance": 0.01});
+    let whole = run(&mut s, SWEEP, p.clone());
+    assert_eq!((&whole["certain"], &whole["unchecked"]), (&json!(true), &json!([])), "{whole}");
+    let _display = pose_counts::DisplayGapGuard::past(38.0);
+    let r = run(&mut s, SWEEP, p);
+    let (pair, all) = (&r["pairs"][0], &whole["pairs"][0]);
+    assert_eq!((&pair["unchecked_steps"], &pair["certain"], &r["certain"]), (&json!(1), &json!(false), &json!(false)), "{r}");
+    assert!(pair["uncertain"].as_str().unwrap().contains("could not be measured"), "{r}");
+    assert_eq!((&r["unchecked"][0]["a"], &r["unchecked"][0]["b"], pair.get("exact")), (&json!("Block"), &json!("Post"), None), "{r}");
+    assert_eq!((&pair["min_clearance"], &pair["too_close"]), (&all["min_clearance"], &all["too_close"]), "{r}");
+}
+
 /// How far triangles asked for 0.01 mm stand off the faces is what the mesher reports: that, or
 /// the 0.04 mm it reached on a face or an edge it could not bring nearer. Where the report does
 /// not say how far, it is not known, and the body is not measured.
@@ -259,6 +284,7 @@ fn seen_list(m: &HashMap<(String, String), Seen>) -> Vec<String> {
         .map(|((a, b), seen)| match seen {
             Seen::Overlap => format!("{a} {b} overlap"),
             Seen::MeshOverlap { off, sure } => format!("{a} {b} mesh overlap {:x} {sure}", off.to_bits()),
+            Seen::ThinOverlap { off } => format!("{a} {b} thin overlap {:x}", off.to_bits()),
             Seen::Gap(g) => format!("{a} {b} gap {:x}", g.distance.to_bits()),
             Seen::Unchecked => format!("{a} {b} unchecked"),
         })

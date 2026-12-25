@@ -7,7 +7,10 @@
 //! the least it can be there. Where that leaves more than the tolerance open, the stretch is
 //! halved and measured in the middle, until every pair is settled or the budget runs out. The
 //! gaps are `inspect.clearance`'s, on the exact faces; boxes only leave out what they show to be
-//! farther apart, and a pair with a mesh body is measured on the triangles and says so.
+//! farther apart, and a pair with a mesh body is measured on the triangles and says so. Two solids
+//! that `inspect.clearance` can only measure on their display triangles count as not measured, and
+//! those that share a small volume, which it takes for a contact, as overlapping where that is
+//! more than how exactly they are known accounts for ([`cad_geom::shared_part`]).
 //!
 //! The bound holds only for a motion that is known between the positions too. The parts' places
 //! are therefore checked at every position measured against the one motion the sweep asks for
@@ -20,11 +23,13 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
+use cad_geom::shared_part::{SharedPart, shared_part};
 use cad_geom::travel_bound::{
     box_over_slide, gap_ceiling, gap_error, gap_floor, gap_range, off_the_slide, slide_apart, slide_per_unit, travel_between,
 };
 use cad_geom::triangle_crossing::{TriangleCrossing, triangle_crossing};
 use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
+use serde_json::Value;
 use solidcraft_doc::joints::JointKind;
 use solidcraft_doc::{Mat, ModelBody, mat_inverse};
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
@@ -33,8 +38,8 @@ use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::{Body, CurvedFaces, DisplayShare, FaceModes, MeshSpec, PlanStats, PlanarFaces, PointClass, placed_mesh};
 
 use super::{
-    BoxKind, CMD, Gap, MAX_CLEARANCE, MAX_MEASUREMENTS, MAX_PAIRS, Motion, PairState, Seen, Sweep, Tried, declared_apart, key, measure, pose,
-    sweep_boxes,
+    BoxKind, CMD, Gap, MAX_CLEARANCE, MAX_MEASUREMENTS, MAX_PAIRS, Motion, PairState, Seen, Sweep, Tried, clearances, declared_apart, key, point,
+    pose, rows, seen_in, sweep_boxes, text,
 };
 use crate::params::bad;
 use crate::schema::sweep_clearance::UncheckedPair;
@@ -56,8 +61,8 @@ const NEAREST_TRIED: usize = 16;
 /// that is given as too close throughout. A shorter free stretch between them may not be listed.
 const SHORT_FREE: f64 = 10.0;
 /// Halvings of one pair's stretches longer than [`SHORT_FREE`] that lie between two positions
-/// where it is too close, to find where it comes free in between, and of those that triangles leave
-/// open at an end. No round of them is begun past it (a round begun is finished), and the pair is
+/// where it is too close, to find where it comes free in between, and of those left open at an
+/// end. No round of them is begun past it (a round begun is finished), and the pair is
 /// not certain while such a stretch is left.
 const MAX_WINDOWS: usize = 32;
 /// The places where the triangles of a pair cross, the longest crossings first, that are looked at
@@ -338,8 +343,9 @@ impl Point {
     fn of(x: f64, seen: Seen) -> Self {
         let [lo, hi] = match seen {
             Seen::Overlap => [0.0, 0.0],
-            // The faces may stand as far apart as the triangles stand off them.
-            Seen::MeshOverlap { off, .. } => gap_range(0.0, gap_error(off, SLACK)),
+            // The faces may stand as far apart as the triangles stand off them, or as their
+            // tolerances come to.
+            Seen::MeshOverlap { off, .. } | Seen::ThinOverlap { off } => gap_range(0.0, gap_error(off, SLACK)),
             Seen::Gap(g) => gap_range(g.distance, gap_error(g.off, SLACK)),
             Seen::Unchecked => [f64::NEG_INFINITY, f64::INFINITY],
         };
@@ -358,12 +364,13 @@ impl Point {
 
     fn distance(&self) -> Option<f64> {
         match self.seen? {
-            Seen::Overlap | Seen::MeshOverlap { .. } => Some(0.0),
+            Seen::Overlap | Seen::MeshOverlap { .. } | Seen::ThinOverlap { .. } => Some(0.0),
             Seen::Gap(g) => Some(g.distance),
             Seen::Unchecked => None,
         }
     }
 
+    /// How far the triangles it was measured on stand off the faces.
     fn off(&self) -> f64 {
         match self.seen {
             Some(Seen::Gap(g)) => g.off,
@@ -377,12 +384,14 @@ impl Point {
         matches!(self.seen, Some(Seen::Gap(Gap { exact: false, .. }) | Seen::MeshOverlap { .. }))
     }
 
-    /// Whether the triangles it was measured on stand off the faces by so much that the pair may
-    /// be too close or not. [`Point::close`] then says what the triangles do.
+    /// Whether the pair may be too close or not: the triangles it was measured on stand off the
+    /// faces by that much, or what the two share is that thin. [`Point::close`] then says what the
+    /// triangles do, and what the shared part does.
     fn undecided(&self, threshold: f64) -> bool {
         match self.seen {
             Some(Seen::Gap(g)) => g.off > 0.0 && self.lo < threshold && threshold <= self.hi,
             Some(Seen::MeshOverlap { sure, .. }) => !sure && threshold <= self.hi,
+            Some(Seen::ThinOverlap { .. }) => threshold <= self.hi,
             _ => false,
         }
     }
@@ -395,8 +404,8 @@ enum Halve {
     Gap,
     /// The least gap is first reached in it.
     First,
-    /// The pair is too close at both ends and may come free between them, or its triangles leave
-    /// it open at both.
+    /// The pair is too close at both ends and may come free between them, or it is left open at
+    /// both whether it is.
     Window,
 }
 
@@ -406,8 +415,8 @@ enum Stretch {
     Halve(Halve),
     /// Something may lie in it that halving it does not find.
     Open,
-    /// Too close at both ends, or left open there by the triangles, and too long to be given as
-    /// the same throughout.
+    /// Too close at both ends, or left open there, and too long to be given as the same
+    /// throughout.
     Long,
 }
 
@@ -519,8 +528,8 @@ impl Track {
         self.points.iter().position(|p| p.distance().is_some_and(|d| d <= least + SLACK))
     }
 
-    /// Whether the triangles leave it open for more than the tolerance, or wherever the pair was
-    /// measured, if it is too close. A pass through the clearance leaves it open for a short way.
+    /// Whether it is left open for more than the tolerance, or wherever the pair was measured, if
+    /// it is too close. A pass through the clearance leaves it open for a short way.
     fn undecided(&self, aim: Aim) -> bool {
         let open = |p: &Point| p.undecided(aim.threshold);
         self.points.chunk_by(|p, q| open(p) && open(q)).any(|run| {
@@ -559,12 +568,15 @@ impl Track {
         }
         too_close.extend(run);
         let off = self.points.iter().map(Point::off).fold(0.0, f64::max);
+        let exact = !self.points.iter().any(Point::on_triangles);
         let uncertain = if self.rate.is_none() {
             Some("how a body moves between the positions measured is not known")
-        } else if self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))) && open {
+        } else if self.points.iter().any(|p| matches!(p.seen, Some(Seen::Unchecked))) {
             Some("some positions could not be measured")
         } else if open {
             Some("the measurements or the time ran out before every stretch was settled")
+        } else if self.undecided(aim) && exact {
+            Some("the two share so thin a part for longer than the tolerance that they may only touch")
         } else if self.undecided(aim) {
             Some("measured on triangles, which leave open for longer than the tolerance whether the pair is too close")
         } else if long {
@@ -575,7 +587,6 @@ impl Track {
         } else {
             None
         };
-        let exact = !self.points.iter().any(Point::on_triangles);
         // Faces may stand farther apart than the triangles they were measured on.
         let most = self.points.iter().filter(|p| p.distance().is_some()).map(|p| p.hi).min_by(f64::total_cmp);
         Between {
@@ -620,12 +631,8 @@ impl Search<'_> {
         let world = t.world_state()?;
         let is_mesh = |name: &str| world.body(name).is_some_and(|b| b.body.is_mesh());
         let (on_meshes, solid): (Vec<_>, Vec<_>) = pairs.iter().cloned().partition(|(a, b)| is_mesh(a) || is_mesh(b));
-        let mut seen = if solid.is_empty() { HashMap::new() } else { measure(t, &solid)? };
-        // How far the display triangles that a solid pair falls back on stand off the faces is not
-        // known, so such a pair is measured on triangles that say it.
-        let inexact = |(a, b): &&(String, String)| matches!(seen.get(&key(a, b)), Some(Seen::Gap(Gap { exact: false, .. })));
-        let again: Vec<(String, String)> = solid.iter().filter(inexact).cloned().collect();
-        for (a, b) in on_meshes.into_iter().chain(again) {
+        let mut seen = if solid.is_empty() { HashMap::new() } else { measure_solids(t, &solid)? };
+        for (a, b) in on_meshes {
             stop_if_cancelled()?;
             let at = match (world.body(&a), world.body(&b)) {
                 (Some(x), Some(y)) if a <= b => self.meshes.measure(x, y),
@@ -667,6 +674,73 @@ impl Search<'_> {
         }
         Ok(())
     }
+}
+
+/// The listed pairs of solids at `t`'s positions, as `inspect.clearance` measures them on their
+/// exact faces, told from what they share whether they overlap.
+fn measure_solids(t: &mut Session, pairs: &[(String, String)]) -> Result<HashMap<(String, String), Seen>> {
+    let reply = clearances(t, pairs, None)?;
+    #[cfg(test)]
+    let reply = super::pose_counts::measured(reply);
+    let mut shared: HashMap<(String, String), Option<Shared>> = shared_in(&reply);
+    // It takes a small volume for a contact and does not say what surface it has. Asked for these
+    // pairs again with no volume too small, it does. Not asked so from the start: a small part that
+    // the kernel's check refuses would then be measured all the same.
+    let small: Vec<(String, String)> = rows(&reply, "near")
+        .filter(|n| n.get("overlap_mm3").and_then(Value::as_f64).is_some_and(|v| v != 0.0))
+        .map(|n| key(&text(n, "a"), &text(n, "b")))
+        .collect();
+    if !small.is_empty() {
+        let mut again = shared_in(&clearances(t, &small, Some(f64::MIN_POSITIVE))?);
+        shared.extend(small.into_iter().map(|pair| {
+            let part = again.remove(&pair).flatten();
+            (pair, part)
+        }));
+    }
+    let world = t.world_state()?;
+    let mut seen: HashMap<(String, String), Seen> = seen_in(&reply).into_iter().map(|(pair, seen)| (pair, on_faces(seen))).collect();
+    for ((a, b), part) in shared {
+        let error = world.body(&a).zip(world.body(&b)).map(|(a, b)| gap_error(known(&a.body), known(&b.body)));
+        let at = part.zip(error).map_or(Seen::Unchecked, |(part, error)| part.seen(error));
+        seen.insert((a, b), at);
+    }
+    Ok(seen)
+}
+
+/// What a pair of solids came to, where only its exact faces count: a distance that
+/// `inspect.clearance` could take from the display triangles alone is none.
+fn on_faces(seen: Seen) -> Seen {
+    match seen {
+        Seen::Gap(Gap { exact: false, .. }) => Seen::Unchecked,
+        seen => seen,
+    }
+}
+
+/// The part two solids share at one position.
+struct Shared {
+    /// Its volume (mm³) and the area of its surface (mm²).
+    volume: f64,
+    area: f64,
+    center: Option<Vec3>,
+}
+
+impl Shared {
+    /// What it says of two bodies whose faces are known to `error` together (mm).
+    fn seen(&self, error: f64) -> Seen {
+        match shared_part(self.volume, self.area, error) {
+            SharedPart::Overlap => Seen::Overlap,
+            SharedPart::Open => Seen::ThinOverlap { off: error },
+            SharedPart::Touch => Seen::Gap(Gap { distance: 0.0, near: self.center.map(|c| [c, c]), off: 0.0, exact: true }),
+        }
+    }
+}
+
+/// The parts shared by the pairs that a reply of `inspect.clearance` lists as overlapping. `None`:
+/// it does not say how large the part is.
+fn shared_in(reply: &Value) -> HashMap<(String, String), Option<Shared>> {
+    let number = |o: &Value, k: &str| o.get(k).and_then(Value::as_f64);
+    let part = |o: &Value| Some(Shared { volume: number(o, "volume_mm3")?, area: number(o, "area_mm2")?, center: point(o.get("center")) });
+    rows(reply, "overlaps").map(|o| (key(&text(o, "a"), &text(o, "b")), part(o))).collect()
 }
 
 /// Every pair of `sweep`, followed to `tolerance` over the whole of it.

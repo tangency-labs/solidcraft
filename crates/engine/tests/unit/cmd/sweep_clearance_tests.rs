@@ -485,6 +485,45 @@ fn parts_that_slide_on_each_other_are_not_too_close_without_a_clearance() {
     assert!(r["measurements"].as_u64().unwrap() < 100, "{r}");
 }
 
+/// A cube of 0.1 mm goes 1 mm through `Block` (0 to 10 each way): they share its 0.001 mm³ all
+/// the way, which `inspect.clearance` calls a contact, and so does the sweep without
+/// `gap_tolerance`. Followed, it is too close from end to end. Slid along the top of `Block`
+/// (z = 10) it only touches it.
+#[test]
+fn a_small_part_inside_another_is_too_close_and_one_that_slides_on_it_is_not() {
+    for (z, close) in [(5, vec![[0.0, 1.0]]), (10, vec![])] {
+        let mut s = crate::session();
+        block(&mut s, "Blocks", "Block", 0.0);
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.create", json!({"name": "Grains"}));
+        run(&mut s, "solid.box", json!({"length": 0.1, "width": 0.1, "height": 0.1, "corner": [4, 5, z], "body_name": "Grain"}));
+        let mut call = json!({"occurrence": occurrence(&s, "Grains"), "direction": [1, 0, 0], "from": 0, "to": 1, "step": 1});
+        let r = run(&mut s, SWEEP, call.clone());
+        let p = pair(&r, "Grain", "Block");
+        assert_eq!((f(&p["min_clearance"]), intervals(p).len()), (0.0, 0), "z {z}, as it was: {r}");
+        call["gap_tolerance"] = json!(0.1);
+        let r = run(&mut s, SWEEP, call);
+        let p = pair(&r, "Grain", "Block");
+        assert_eq!((f(&p["min_clearance"]), stretches(p), intervals(p)), (0.0, close.clone(), close), "z {z}: {r}");
+        assert_eq!((&p["certain"], &r["certain"], &r["unchecked"]), (&json!(true), &json!(true), &json!([])), "z {z}: {r}");
+    }
+}
+
+/// `BB` is pressed 0.00006 mm into `BA` and slides along it for 1 mm. The faces of each are known
+/// to 0.00002 mm and placed to 0.000001, together 0.000042: a layer as thin as that is a touch, one
+/// from about twice that on an overlap. This one, 0.006 mm³ with a surface of 200 mm², may be either.
+#[test]
+fn a_layer_about_as_thin_as_the_faces_are_known_is_not_certain() {
+    let mut s = crate::session();
+    block(&mut s, "A", "BA", 0.0);
+    block(&mut s, "B", "BB", 10.0 - 0.00006);
+    let b = occurrence(&s, "B");
+    let r = run(&mut s, SWEEP, json!({"occurrence": b, "direction": [0, 1, 0], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1}));
+    let p = pair(&r, "BB", "BA");
+    assert_eq!((f(&p["min_clearance"]), &p["certain"], &r["certain"]), (0.0, &json!(false), &json!(false)), "{r}");
+    assert!(p["uncertain"].as_str().unwrap_or_default().contains("only touch"), "{p}");
+}
+
 /// A joint that slides is followed as a slide is: `BB` on its rail is as far from `BA` as the
 /// joint's value, touches it at 0 and overlaps it from there to -10.
 #[test]

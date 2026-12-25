@@ -290,7 +290,9 @@ pub struct SweepPair {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_clearance_at_most: Option<f64>,
     /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
-    /// `clearance`, `[first, last]` in sweep order. Each end is the clear position next to it, at
+    /// `clearance`, `[first, last]` in sweep order. They overlap by however small a volume they
+    /// share, unless the shared part is no thicker than how exactly the two bodies are known (some
+    /// 0.00004 mm for two bodies made here): that is a touch. Each end is the clear position next to it, at
     /// most `gap_tolerance` of travel outside the true one. Two that are less than ten times
     /// `gap_tolerance` of travel apart may be given as one; where a longer free stretch between
     /// them is not ruled out, `certain` is false. One no longer than `gap_tolerance`, in which the
@@ -305,19 +307,21 @@ pub struct SweepPair {
     /// `too_close`: a long one is looked at in a limited number of places. False as well where a gap
     /// measured on triangles stays so near `clearance`, for more than `gap_tolerance` of travel,
     /// that the faces may be closer than it or not. Without a `clearance` that is a touch, which
-    /// triangles do not tell from a slight overlap.
+    /// triangles do not tell from a slight overlap. The same goes for two solids that share, for as
+    /// long, so thin a part that they may only touch. A pair in `unchecked` is never certain.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub certain: Option<bool>,
     /// Why `certain` is false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertain: Option<String>,
-    /// False when a gap or an overlap was measured on triangles: a mesh body's own, a solid's
-    /// display mesh.
+    /// False for a pair with a mesh body: its gaps and overlaps were measured on triangles, the
+    /// mesh body's own and, for a solid, ones made for this.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exact: Option<bool>,
 }
 
-/// A pair that could not be measured everywhere.
+/// A pair that could not be measured everywhere. Two solids are measured on their exact faces:
+/// a position where only their display triangles gave a distance counts as not measured.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct UncheckedPair {
     /// The body of the moving occurrence.
