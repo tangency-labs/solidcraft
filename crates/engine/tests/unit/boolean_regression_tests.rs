@@ -9028,10 +9028,18 @@ fn arch_heights() -> Vec<f64> {
 /// allows). Its height at (10 u, y) is `2 u (1 - u) h(y)`, `h` straight between [`arch_heights`]: its
 /// four edges lie at z = 0 and it bulges to z = 1.
 fn creased_lens() -> Session {
+    creased_lens_weighing(None)
+}
+
+/// [`creased_lens`], its top a rational net with every weight `weight`, which leaves its shape as it is.
+fn creased_lens_weighing(weight: Option<f64>) -> Session {
     let heights = arch_heights();
     let row = |x: f64, share: f64| -> Vec<[f64; 3]> { heights.iter().zip(0u32..).map(|(h, j)| [x, f64::from(j) / 10.0, h * share]).collect() };
     let mut s = crate::session();
-    let top = json!({"control_points": [row(0.0, 0.0), row(5.0, 1.0), row(10.0, 0.0)], "degree": {"u": 2, "v": 1}});
+    let mut top = json!({"control_points": [row(0.0, 0.0), row(5.0, 1.0), row(10.0, 0.0)], "degree": {"u": 2, "v": 1}});
+    if let Some(weight) = weight {
+        top["weights"] = json!(vec![vec![weight; heights.len()]; 3]);
+    }
     let base = json!({"control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]], "degree": {"u": 1, "v": 1}});
     for (command, params) in [
         ("surface.from_net", json!({"net": top, "body_name": "Top"})),
@@ -9084,6 +9092,13 @@ fn a_tool_that_meets_only_a_faces_bulge_is_not_passed_over() {
         assert!(near(&volumes(&s), want), "{operation}, {want}: {:?}", volumes(&s));
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{operation}");
     }
+
+    // The common scale of a net's weights does not move it: 1e-10 throughout, as a STEP file may
+    // give them, cuts the same.
+    let mut s = creased_lens_weighing(Some(1e-10));
+    s.execute("solid.box", &tool).unwrap();
+    s.execute("solid.combine", &json!({"target": "Lens", "tools": ["Tool"], "operation": "cut"})).unwrap();
+    assert!(near(&volumes(&s), whole - common), "weights of 1e-10, {}: {:?}", whole - common, volumes(&s));
 
     let mut s = creased_lens();
     s.execute("solid.box", &tool).unwrap();

@@ -879,9 +879,11 @@ fn crease_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
 
 /// Whether `surface`, linear in `param`, has a crease in that direction inside `range`: a knot
 /// there that cannot be taken out, the control points at it off the straight lines between their
-/// neighbours' (a knot inserted in a straight stretch leaves them on those lines). A surface with
-/// no control net to read, or whose knots do not pair with its control points, is creased at
-/// every knot.
+/// neighbours' (a knot inserted in a straight stretch leaves them on those lines). A row that runs
+/// on straight but at another pace past the knot counts as creased too: its box is only looser. A
+/// rational net is held to its own weights, whose common scale does not move the surface: a STEP
+/// file may give them all as 1e-10. A surface with no control net to read, or whose knots do not
+/// pair with its control points, is creased at every knot.
 ///
 /// # Errors
 ///
@@ -931,6 +933,8 @@ fn creased_inside(
             else {
                 return Ok(true);
             };
+            let weight = |w: f64| if w == NOW { 1.0 } else { w.abs() };
+            let weight = weight(p.w).max(weight(r.w));
             let straight = [
                 (p.x, q.x, r.x),
                 (p.y, q.y, r.y),
@@ -939,7 +943,7 @@ fn creased_inside(
             ]
             .into_iter()
             .all(|(p, q, r)| {
-                let size = 1.0 + p.abs().max(r.abs());
+                let size = weight + p.abs().max(r.abs());
                 (q - (p + (r - p) * share)).abs() <= EFF_ZERO * size
             });
             if !straight {
@@ -2381,6 +2385,44 @@ mod tests {
                 loose.min() == want.min() && loose.max() == want.max(),
                 "face {i}: {loose:?} for {want:?}"
             );
+        }
+    }
+
+    /// #40383 review: whether a rational net has a crease inside does not turn on the common scale of
+    /// its weights, down to the least the kernel takes in. The net quadratic in u and creased in v at
+    /// 0.5 has one, and the ruled one with a knot put in at 0.25 has none. Held to a fixed 1e-12, the
+    /// first counted as straight from weights of 1e-12 on, and its box lost the bulge.
+    #[test]
+    fn a_crease_is_found_whatever_the_scale_of_the_weights() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let bulging = |i: u32, j: u32| {
+            let z = if i == 1 && j == 1 { 0.5 } else { 0.0 };
+            [f64::from(i) / 2.0, f64::from(j) / 2.0, z]
+        };
+        let straight = |i: u32, j: u32| {
+            let (x, share) = (f64::from(i), [0.0, 0.25, 1.0][j as usize]);
+            [x, 4.0 * share, x + (3.0 - 2.0 * x) * share]
+        };
+        let k = Kernel::default();
+        let creased = |at: &dyn Fn(u32, u32) -> [f64; 3], knots: [f64; 5], w: f64| {
+            let row = |i: u32| {
+                let point = |j: u32| {
+                    let [x, y, z] = at(i, j);
+                    CPoint::new(x * w, y * w, z * w, w)
+                };
+                (0..3).map(point).collect()
+            };
+            let rows = (0..3).map(row).collect();
+            let net = NlSurface::new(rows, 2, 1, BEZIER_2.to_vec(), knots.to_vec()).unwrap();
+            let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+            let whole = Extent1d::from_raw(0.0, 1.0);
+            creased_inside(&k, &surface, SurfParamType::V, &whole).unwrap()
+        };
+        for w in [1e6, 1.0, 1e-6, 1e-10, 1e-12] {
+            assert!(creased(&bulging, CREASED_1, w), "bulging, weights {w}");
+            let split = [0.0, 0.0, 0.25, 1.0, 1.0];
+            assert!(!creased(&straight, split, w), "straight, weights {w}");
         }
     }
 
