@@ -339,6 +339,89 @@ fn profiles_that_meet_join_and_a_closed_hole_is_noted() {
     run(&mut zero, "timeline.redefine", json!({"feature": "Pads1", "command": "solid.extrude", "params": with(json!("0 mm"))}));
     let sizes = |s: &Session| s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect::<Vec<_>>();
     assert_eq!(sizes(&zero), sizes(&plain));
+    assert!(!zero.doc.to_json().contains("profile_offset"), "a plain 0 saves none either");
+    // A formula that comes to 0 is kept: its parameter can change.
+    run(&mut zero, "parameters.add", json!({"name": "play", "expression": "0 mm"}));
+    run(&mut zero, "timeline.redefine", json!({"feature": "Pads1", "command": "solid.extrude", "params": with(json!("play / 2"))}));
+    assert_eq!(sizes(&zero), sizes(&plain));
+    run(&mut zero, "parameters.change", json!({"name": "play", "expression": "2 mm"}));
+    assert_eq!(sizes(&zero), sizes(&s));
+}
+
+/// A cut through folded sheet metal with a Profile Offset: the slot's four walls are named by the
+/// lines they were drawn as, so what is built on them stays, and the letters are still text in the
+/// flat pattern, whether the offset is a number or a formula that comes to 0, cut through all or to
+/// a depth. The names are compared without the letters, whose walls have none of their own.
+#[test]
+fn a_cut_through_sheet_keeps_its_names_and_its_letters() {
+    let cut = |offset: Option<&Value>, reach: &Value, text: bool| {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "none", "expression": "0 mm"}));
+        sketch(&mut s, "Base", |s| {
+            run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+        });
+        run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+        let top = s.model.state().bodies[0].mesh().bounds().max.z;
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, top]], "height": 20}));
+        sketch(&mut s, "Marks", |s| {
+            run(s, "sketch.rectangle.two_point", json!({"p0": [70, 40], "p1": [90, 45]}));
+            if text {
+                run(s, "sketch.text", json!({"text": "AB", "at": [20, 28], "height": 10}));
+            }
+        });
+        let mut p = json!({"sketch": "Marks", "operation": "cut", "name": "Marked"});
+        p.as_object_mut().unwrap().extend(reach.as_object().unwrap().clone());
+        if let Some(offset) = offset {
+            p["profile_offset"] = offset.clone();
+        }
+        run(&mut s, "solid.extrude", p);
+        no_trouble(&s);
+        let flat = run(&mut s, "sheet.export_dxf", json!({}))["dxf"].as_str().unwrap().to_string();
+        let file = solidcraft_io::read_dxf_file(&flat).unwrap();
+        let on = |layer: &str| file.entities().iter().filter(|e| file.layer(e.layer()).unwrap().name() == layer).count();
+        let body = s.model.state().bodies[0].name.clone();
+        ((on("TEXT"), on("CUT")), faces(&s, &body), volume(&s, &body))
+    };
+    for reach in [json!({"through_all": true, "direction": "symmetric"}), json!({"distance": 30, "direction": "symmetric"})] {
+        let ((_, slot), names, drawn) = cut(None, &reach, false);
+        assert_eq!(slot, 4, "the slot is on CUT");
+        for (offset, less) in [(json!("none"), 0.0), (json!(0.1), 1.0), (json!(-0.1), -1.0)] {
+            let what = format!("{reach} {offset}");
+            let (_, named, volume) = cut(Some(&offset), &reach, false);
+            assert_eq!(named, names, "{what}");
+            assert!(if less == 0.0 { (volume - drawn).abs() < 1e-6 } else { (drawn - volume) * less > 1.0 }, "{what}: {volume} for {drawn}");
+            let ((letters, slot), ..) = cut(Some(&offset), &reach, true);
+            assert!(letters > 10 && slot == 4, "{what}: {letters} on TEXT, {slot} on CUT");
+        }
+    }
+}
+
+/// `operation: "auto"` looks from the moved profile. A pad with a thin tail has its middle over the
+/// tail; moved in by 0.6 the tail is gone and the middle is over the block, as it is for a pad drawn
+/// that size. A point picked in the pad stays the point, one picked in the tail that is gone does not.
+#[test]
+fn auto_looks_from_the_moved_profile() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 8, "width": 10, "height": 5, "corner": [0, 0, -5]}));
+    sketch(&mut s, "Pad", |s| {
+        run(s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 4.5], [40, 4.5], [40, 5.5], [10, 5.5], [10, 10], [0, 10]], "closed": true}));
+    });
+    sketch(&mut s, "Small", |s| {
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0.6, 0.6], "p1": [9.4, 9.4]}));
+    });
+    let auto = |p: Value| {
+        let mut all = json!({"sketch": "Pad", "distance": -3});
+        all.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        crate::auto_operation(&s, &all).unwrap()
+    };
+    assert_eq!(auto(json!({"sketch": "Small"})), Some("cut"));
+    assert_eq!(auto(json!({})), Some("join"), "the middle of the drawn pad is beside the block");
+    assert_eq!(auto(json!({"profile_offset": -0.6})), Some("cut"));
+    assert_eq!(auto(json!({"profile_offset": 0.1})), Some("join"));
+    for (at, drawn, moved) in [([2.0, 2.0], "cut", "cut"), ([9.0, 9.0], "join", "join"), ([30.0, 5.0], "join", "cut")] {
+        assert_eq!(auto(json!({"profiles": [{"point": at}]})), Some(drawn), "{at:?}");
+        assert_eq!(auto(json!({"profiles": [{"point": at}], "profile_offset": -0.6})), Some(moved), "{at:?}");
+    }
 }
 
 /// What cannot be built is refused in words that say what to do, and leaves the design alone:

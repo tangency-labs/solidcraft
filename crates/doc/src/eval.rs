@@ -13824,7 +13824,7 @@ impl Model {
                 // `absorb_sheet_cuts`); a cached result already holds them.
                 if cached.is_none() {
                     r = r.and_then(|()| {
-                        absorb_sheet_cuts(eval_doc, &state, &mut next, f, validation, &mut warning)
+                        absorb_sheet_cuts(eval_doc, vals, &state, &mut next, f, validation, &mut warning)
                             .map_err(|e| kernel::KernelError::Failed(e.to_string()))
                     });
                     // Only once the cut is kept: a refused sheet cut leaves the bodies in the model.
@@ -15846,6 +15846,7 @@ fn copy_body_name(state: &ModelState, f: &Feature, k: usize, source: &str) -> St
 /// step, the body built again is weighed against the body cut.
 fn absorb_sheet_cuts(
     doc: &Document,
+    vals: &BTreeMap<String, Value>,
     before: &ModelState,
     after: &mut ModelState,
     f: &Feature,
@@ -15854,7 +15855,7 @@ fn absorb_sheet_cuts(
 ) -> Result<()> {
     let weigh = validation == kernel::Validation::EachStep;
     // Only a sheet that takes the cut reads its letters: without one they would be worked out and dropped.
-    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, f) };
+    let letters = if after.surface_sheets.is_empty() { None } else { more::cut_letters(after, vals, f) };
     // What takes material away that the sheet can't hold (a cut, a hole, a chamfer or fillet on
     // a face's edge) is refused; any other change (a join, a mirror into it, a modelled thread)
     // stays on the body, and marks the sheet (see `SurfaceSheet::altered_by`).
@@ -23239,8 +23240,8 @@ pub fn revolve_extent_for_handle(
 struct ExtrudeConstructor {
     plane: Plane,
     interval: (f64, f64),
-    /// The profile's regions, where a Profile Offset moved them off the drawn ones.
-    moved: Option<Vec<Region2>>,
+    /// The profile as a Profile Offset moved it off the drawn one, with where each side came from.
+    moved: Option<solidcraft_sketch::OffsetRegions>,
 }
 
 /// How far from its sketch plane an extrude may reach, in mm. It mirrors the limit the kernel's
@@ -23407,15 +23408,15 @@ fn named_extrude(plane: &Plane, region: &Region2, start: f64, end: f64, roles: c
         .collect()
 }
 
-/// The profile `regions` of an extrude as its Profile Offset moves them, with what names their
-/// sides; `None` with no offset, or one of 0. A hole the offset closes is noted in `warning`.
+/// The profile `regions` of an extrude as its Profile Offset moves them; `None` with no offset, or
+/// one of 0. A hole the offset closes is noted in `warning`.
 fn offset_profile(
     vals: &BTreeMap<String, Value>,
     extent: &crate::Extent,
     regions: &[Region2],
     thin: bool,
     warning: &mut Option<String>,
-) -> Result<Option<(Vec<Region2>, crate::lineage::ThinWallRoles)>> {
+) -> Result<Option<solidcraft_sketch::OffsetRegions>> {
     let distance = extent.profile_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
     if distance == 0.0 {
         return Ok(None);
@@ -23435,7 +23436,7 @@ fn offset_profile(
         let holes = if moved.filled_holes == 1 { "a hole".to_string() } else { format!("{} holes", moved.filled_holes) };
         append_warning(warning, format!("the profile offset of {} mm closes {holes} of the profile", show_mm(distance)));
     }
-    Ok(Some((moved.regions, crate::lineage::ThinWallRoles { moved: Some(moved.drawn), ..Default::default() })))
+    Ok(Some(moved))
 }
 
 /// How far a thin extrude's wall reaches either side of its curves: (inside, outside).
@@ -23829,11 +23830,9 @@ fn feature_tools_with_constructor(
                 None => solidcraft_sketch::merge_regions(&select_profiles(&ss, profiles)?),
             };
             // Profile Offset: every side moved before anything is measured from the profile.
-            let (regions, moved_roles) = match offset_profile(vals, extent, &regions, thin.is_some(), warning)? {
-                Some((moved, roles)) => (moved, Some(roles)),
-                None => (regions, None),
-            };
-            let moved = moved_roles.is_some().then(|| regions.clone());
+            let moved = offset_profile(vals, extent, &regions, thin.is_some(), warning)?;
+            let moved_roles = moved.as_ref().map(|m| crate::lineage::ThinWallRoles { moved: Some(m.drawn.clone()), ..Default::default() });
+            let regions = moved.as_ref().map_or(regions, |m| m.regions.clone());
             // A thin wall's sides are named by the curves they run beside.
             let thin_roles = match thin {
                 Some(thin) => {
@@ -36971,7 +36970,7 @@ fn revolve_retry_succeeds(doc: &Document, vals: &BTreeMap<String, Value>, f: &Fe
         }
         // The normal evaluator runs these checks outside its feature validation scope.
         let (passed, _) = kernel::validating(kernel::Validation::EachStep, || {
-            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, st, &mut trial, f, validation, &mut None).is_ok()
+            (!deferred || check_kept(st, &trial).is_ok()) && absorb_sheet_cuts(doc, vals, st, &mut trial, f, validation, &mut None).is_ok()
         });
         Ok(passed)
     });

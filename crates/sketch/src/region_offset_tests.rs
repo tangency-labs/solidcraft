@@ -263,3 +263,18 @@ fn no_distance_moves_nothing() {
         assert!(offset_regions(&drawn, by).is_err(), "{by}");
     }
 }
+
+/// A parabola whose tightest radius is 0.5 mm: 0.4 mm into the bend builds, and 0.48, still less
+/// than the radius but too near it for the fit, is refused in words that say so.
+#[test]
+fn an_offset_near_the_radius_of_a_bend_is_refused_for_what_it_is() {
+    let at = |x: f64, y: f64| Vec2::new(x, y);
+    let bend = Seg2::Cubic { p0: at(-1.0, 1.0), p1: at(-1.0 / 3.0, -1.0 / 3.0), p2: at(1.0 / 3.0, -1.0 / 3.0), p3: at(1.0, 1.0) };
+    let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+    let segs = vec![bend, line(at(1.0, 1.0), at(1.0, 3.0)), line(at(1.0, 3.0), at(-1.0, 3.0)), line(at(-1.0, 3.0), at(-1.0, 1.0))];
+    let region = [Region2 { outer: Loop2 { segs }, holes: Vec::new() }];
+    let new = offset_regions(&region, -0.4).unwrap();
+    assert!(new.regions.len() == 1 && new.regions[0].area() < region[0].area());
+    let why = offset_regions(&region, -0.48).unwrap_err().to_string();
+    assert!(why.contains("95 % of the tightest radius"), "{why}");
+}

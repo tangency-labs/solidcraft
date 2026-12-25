@@ -572,13 +572,19 @@ pub(crate) struct ThinWallRoles {
     pub moved: Option<Vec<(cad_values::Seg2, cad_values::Seg2)>>,
 }
 
+/// The drawn pieces `segment`, a piece of a moved profile run either way, was moved from: `moved`
+/// lists them in pairs ([`solidcraft_sketch::OffsetRegions::drawn`]).
+pub(crate) fn drawn_pieces(moved: &[(cad_values::Seg2, cad_values::Seg2)], segment: &cad_values::Seg2) -> impl Iterator<Item = cad_values::Seg2> {
+    let (one, back) = (*segment, segment.reversed());
+    moved.iter().filter(move |(s, _)| *s == one || *s == back).map(|(_, drawn)| *drawn)
+}
+
 impl ThinWallRoles {
     /// The drawn pieces whose curves name the side of `segment`, a piece of the profile extruded:
     /// itself, or the pieces it was moved from.
     pub fn drawn(&self, segment: &cad_values::Seg2) -> Vec<cad_values::Seg2> {
         let Some(moved) = &self.moved else { return vec![*segment] };
-        let back = segment.reversed();
-        moved.iter().filter(|(s, _)| s == segment || *s == back).map(|(_, drawn)| *drawn).collect()
+        drawn_pieces(moved, segment).collect()
     }
 
     /// [`Self::drawn`] for a profile that may have no such roles.

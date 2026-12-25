@@ -62,16 +62,21 @@ pub struct DrawnPieces<'a> {
     pieces: &'a [Seg2],
     /// Where the middle of what each piece became can lie.
     reach: Vec<Aabb2>,
+    /// The lines that cut off a corner the move opens: from where one side was moved to, to where
+    /// the next was.
+    bevels: Vec<Seg2>,
     distance: f64,
 }
 
 impl<'a> DrawnPieces<'a> {
+    /// `pieces` run loop after loop, each loop's in their order, with the material on their left.
     pub fn new(pieces: &'a [Seg2], distance: f64) -> DrawnPieces<'a> {
         let by = PAST_END * distance.abs() + FREE_FORM;
         let reach = pieces.iter().map(|s| s.bounds().inflated(by)).collect();
         DrawnPieces {
             pieces,
             reach,
+            bevels: bevels(pieces, distance),
             distance,
         }
     }
@@ -79,7 +84,8 @@ impl<'a> DrawnPieces<'a> {
     /// The pieces `moved` was moved from: those it is parallel to at the distance, on its side,
     /// and lies beside. That is one, or several drawn in one line that became one side; the
     /// nearest where it lies beside none, run on past its piece's end. Empty for a piece the move
-    /// added, such as a line that cuts off a long corner.
+    /// added: a line that cuts off a long corner has no source, also where it happens to lie in
+    /// line with another side.
     pub fn sources(&self, moved: &Seg2) -> Vec<Seg2> {
         let away = self.distance.abs();
         let within = match moved {
@@ -104,12 +110,47 @@ impl<'a> DrawnPieces<'a> {
             })
             .map(|(piece, _)| **piece)
             .collect();
-        if !beside.is_empty() {
+        if !beside.is_empty() || self.bevels.iter().any(|cut| lies_along(cut, moved)) {
             return beside;
         }
         let nearest = parallel.iter().min_by(|x, y| x.1.total_cmp(&y.1));
         nearest.map(|(piece, _)| **piece).into_iter().collect()
     }
+}
+
+/// Where a corner of the drawn loops opens as its two sides move `distance` to their right, the
+/// line from the end of the one to the start of the next: what a corner too sharp for a mitre is
+/// cut off by.
+fn bevels(pieces: &[Seg2], distance: f64) -> Vec<Seg2> {
+    let met = |a: &Seg2, b: &Seg2| a.end().dist(b.start()) <= 1e-9;
+    let moved = |at: Vec2, along: Vec2| at - along.perp() * distance;
+    let mut cuts = Vec::new();
+    let mut first = pieces.first();
+    for (i, piece) in pieces.iter().enumerate() {
+        let next = pieces.get(i + 1).filter(|next| met(piece, next));
+        let after = next.or(first.filter(|first| met(piece, first)));
+        if next.is_none() {
+            first = pieces.get(i + 1);
+        }
+        let Some(after) = after else { continue };
+        let ways = (
+            piece.derivative(1.0).normalized(),
+            after.derivative(0.0).normalized(),
+        );
+        let (Some(u), Some(v)) = ways else { continue };
+        if u.cross(v) * distance > 0.0 {
+            let (a, b) = (moved(piece.end(), u), moved(after.start(), v));
+            cuts.push(Seg2::Line { a, b });
+        }
+    }
+    cuts
+}
+
+/// Whether the line `part` is `whole`, a line too, or a piece of it.
+fn lies_along(whole: &Seg2, part: &Seg2) -> bool {
+    let line = |s: &Seg2| matches!(s, Seg2::Line { .. });
+    let on = |p: Vec2| whole.distance_to(p) <= 1e-7;
+    line(part) && whole.start().dist(whole.end()) > 1e-6 && on(part.start()) && on(part.end())
 }
 
 /// Whether the loops `holes` all lie inside `outer`, more than `gap` from it and from each other,
@@ -188,6 +229,29 @@ mod tests {
         assert_eq!(of(arc(5.5, 1.2), 0.5), [3]);
         assert_eq!(of(arc(4.5, 1.2), 0.5), [4]);
         assert!(of(arc(5.0, 1.2), 0.5).is_empty());
+    }
+
+    /// A needle 20 mm long and 2 mm wide at its foot, moved 2 mm out, has its point cut off by a line
+    /// from (20.1, -2) to (20.1, 2). A side of another profile that moves onto the same line, 4 mm
+    /// further up, does not lend it its curve; what that side itself runs on to keeps it.
+    #[test]
+    fn a_line_that_cuts_off_a_point_is_no_sides_even_in_line_with_one() {
+        let (length, tilt) = (401.0_f64.sqrt(), 2.0 / 401.0_f64.sqrt());
+        let (x, y) = (20.0 + tilt, 40.0 / length);
+        let drawn = [
+            line([0.0, -1.0], [20.0, 0.0]),
+            line([20.0, 0.0], [0.0, 1.0]),
+            line([0.0, 1.0], [0.0, -1.0]),
+            line([x - 2.0, 6.0], [x - 2.0, 9.0]),
+        ];
+        let pieces = DrawnPieces::new(&drawn, 2.0);
+        assert!(pieces.sources(&line([x, -y], [x, y])).is_empty());
+        assert!(
+            pieces.sources(&line([x, 0.5], [x, y])).is_empty(),
+            "a piece of it"
+        );
+        assert_eq!(pieces.sources(&line([x, 4.0], [x, 5.0])), [drawn[3]]);
+        assert_eq!(pieces.sources(&line([x, 6.0], [x, 9.0])), [drawn[3]]);
     }
 
     /// A free-form piece is told the same way, at its middle: a cubic whose controls all moved

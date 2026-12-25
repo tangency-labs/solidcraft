@@ -4,6 +4,7 @@
 //!
 //! Each loop is moved by the wall [`wall_regions_run_on`] builds along it on the side it moves to:
 //! what the loop encloses with that wall, or without it. So lines stay lines and arcs stay arcs,
+//! exactly, a free-form side becomes cubics fitted to its offset as a thin wall's side does,
 //! corners are mitred (cut off where a mitre would run far out), and a line or an arc the move
 //! swallows is gone. The moved loops are the new regions as they are where they lie clear of each
 //! other; loops that meet (a hole grown into the outline, two regions grown together) are laid out
@@ -88,7 +89,8 @@ fn solid(l: &Loop2) -> Region2 {
 fn moved_loop(l: &Loop2, out: f64) -> Result<Area> {
     let walls = wall_regions_run_on(std::slice::from_ref(&l.segs), (-out).max(0.0), out.max(0.0)).map_err(|e| match e {
         SketchError::Invalid(why) if why.contains("thicker than the radius") => {
-            SketchError::Invalid("the profile offset is larger than the radius of a curve of the profile".into())
+            // The wall stops short of the radius, where the offset curve would bend without end.
+            SketchError::Invalid("the profile offset is more than 95 % of the tightest radius of a curve of the profile, or larger: use a smaller offset, or a gentler curve".into())
         }
         SketchError::Invalid(why) => SketchError::Invalid(format!("the profile offset: {why}")),
         e => e,
