@@ -623,7 +623,7 @@ fn a_hole_diameter_is_shown_as_a_linear_dimension_and_back() {
     run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
     let hole = json!({"body": "Box", "index": round_index(&s, [40.0, 0.0, 15.0], 6.0)});
     let upright = add(&mut s, view, json!({"radial": {"edge": hole, "linear": "vertical"}}));
-    reads(&upright, 12.0, "\u{d8}12.00");
+    reads(&upright, 12.0, "⌀12.00");
     let kind = &upright["record"]["kind"]["radial"];
     assert_eq!((&kind["diameter"], &kind["linear"]), (&json!(true), &json!("vertical")), "{upright}");
 
@@ -631,7 +631,7 @@ fn a_hole_diameter_is_shown_as_a_linear_dimension_and_back() {
     let steps = s.undo.len();
     assert_eq!(edit(&mut s, &id, json!({"linear": "horizontal"}))["changed"], json!(["offset_mm", "linear"]));
     let inspected = run(&mut s, INSPECT, json!({"dimension": id}));
-    reads(&inspected, 12.0, "\u{d8}12.00");
+    reads(&inspected, 12.0, "⌀12.00");
     assert_eq!(inspected["record"]["kind"]["radial"]["linear"], json!("horizontal"), "{inspected}");
     assert_eq!(edit(&mut s, &id, json!({"linear": null}))["changed"], json!(["offset_mm", "linear"]));
     assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["record"]["kind"]["radial"].get("linear"), None);
