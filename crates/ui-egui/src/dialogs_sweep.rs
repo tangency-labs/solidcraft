@@ -13,7 +13,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::kernel::MAX_LOFT_RAILS;
 
 use crate::SolveApp;
-use crate::selection::{CURVES, EDGES, SelInput};
+use crate::selection::{CURVES, SelInput};
 
 /// The orientation choices, in combo order: perpendicular, parallel, a direction.
 const ORIENTATIONS: [&str; 3] = ["Turn with Path", "Keep as Drawn", "Follow Direction"];
