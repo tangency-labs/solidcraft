@@ -1154,6 +1154,27 @@ fn trim_and_extend_hovers_follow_the_cursor_and_a_changed_sketch() {
     assert!(near([piece[0].x, piece[1].x], [8.0, 13.0]), "the new line stops it: {piece:?}");
 }
 
+/// #39342: clicking a line made by Offset with Extend lengthens it, and the status line says that
+/// the offset was released, with Undo.
+#[test]
+fn extending_an_offset_line_says_that_the_offset_was_released() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0,0],[30,0]], "ids": ["l1"]})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[40,-10],[40,20]], "connect": false, "infer": false})).unwrap();
+    h.app.run("sketch.offset", json!({"curves": ["l1"], "distance": "5 mm", "side": [10,10]})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.extend"})).unwrap();
+    h.step(&json!({"click":{"world":[26,5,0]}})).unwrap();
+    h.frames(2);
+    let sid = h.app.session.active_sketch.unwrap();
+    let state = h.app.session.world_state().unwrap();
+    assert!(state.sketch(sid).unwrap().sketch.offsets.is_empty(), "{:?}", h.app.status);
+    let status = h.app.status.as_ref().map(|s| format!("{s:?}")).unwrap_or_default();
+    assert!(status.contains("The offset was released"), "{status}");
+    assert!(h.app.status_undo, "the message offers Undo");
+}
+
 /// #3141: the 2-tangent circle tool, clicked on two sides of a rectangle drawn away from the
 /// origin, offers its default radius before it puts the circle in the corner between the clicks.
 /// A typed radius reaches the command, neither path moves the rectangle, and fixed sides work.
