@@ -812,6 +812,9 @@ pub struct FaceRead {
     /// The face's edges whose splines were carried on to their vertices, each its EDGE_CURVE and
     /// the gap closed (mm), for [`carried_note`].
     pub carried: Vec<(u64, f64)>,
+    /// The face's edges the file writes as an arc's chord, read as the arc, each its EDGE_CURVE,
+    /// for [`chords_note`].
+    pub chords: Vec<u64>,
 }
 
 /// Each face of a solid item read on its own, as a one-face surface body: what can still be
@@ -836,12 +839,12 @@ pub fn read_faces_with(ex: &Exchange, item: u64, context: units::Context, trims:
             let mut b = Builder::new(ex, &mut reader, tolerance(&context), &mut budget, Some(trims), &edge_partners);
             b.chords = std::sync::Arc::clone(&arcs);
             let made = b.face(f, 0);
-            let carried = b.asm.carried.clone();
+            let (carried, chords) = (b.asm.carried.clone(), b.asm.chords_rounded.clone());
             let read = made.and_then(|(face, forward)| b.finish(item, String::new(), vec![vec![(face, forward != flip)]], Kind::Model));
             let named = |m: String| if m.starts_with(&format!("face #{f}")) { m } else { format!("face #{f}: {m}") };
             out.push(match read {
-                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried },
-                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new() },
+                Ok(s) => FaceRead { face: s.face_origin.first().copied().unwrap_or(f), record: Ok(s.brep), carried, chords },
+                Err(m) => FaceRead { face: f, record: Err(named(m)), carried: Vec::new(), chords: Vec::new() },
             });
         }
     }
@@ -978,6 +981,9 @@ struct Builder<'b, 'a> {
     /// How many faces [`Builder::chord_arcs`] has looked through.
     #[cfg(test)]
     chord_faces: usize,
+    /// How many control points it has gone through for the heights a spline lies between.
+    #[cfg(test)]
+    chord_points: usize,
     /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
     /// ([`Builder::faces_using`]).
     curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
@@ -1011,6 +1017,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             edge_partner_probes: 0,
             #[cfg(test)]
             chord_faces: 0,
+            #[cfg(test)]
+            chord_points: 0,
             curveless_edge_faces: None,
             chords: std::sync::Arc::default(),
         }
@@ -1066,7 +1074,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             }
             (self.curve_from_faces(id, vs, ve)?, false)
         } else if let Some(arc) = self.chords.get(&id).filter(|_| !full) {
-            self.asm.chords_rounded += 1;
+            self.asm.chords_rounded.push(id);
             (arc.mapped(), false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
@@ -2988,6 +2996,13 @@ pub fn carried_note(carried: &[(u64, f64)]) -> Option<String> {
     let widest = carried.iter().fold(0.0f64, |w, c| w.max(c.1));
     (!edges.is_empty())
         .then(|| format!("{} B-spline edges that stop short of a vertex carried on straight to it (up to {widest:.3e} mm)", edges.len()))
+}
+
+/// The note that edges written as an arc's chord were read as the arc: `chords` holds the
+/// EDGE_CURVE of each, one read for several faces counted once. `None` where there is none.
+pub fn chords_note(chords: &[u64]) -> Option<String> {
+    let edges: HashSet<u64> = chords.iter().copied().collect();
+    (!edges.is_empty()).then(|| format!("{} straight edges across a cylinder read as the arcs they are the chords of", edges.len()))
 }
 
 /// The STEP placement of a record frame: its axis x × y.

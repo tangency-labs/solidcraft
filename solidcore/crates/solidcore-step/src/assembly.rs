@@ -447,8 +447,9 @@ pub struct Assembly<'t> {
     pub(crate) carried: Vec<(u64, f64)>,
     /// Edges the file gives no curve, their curve traced where their two faces' surfaces meet.
     pub(crate) curves_rebuilt: usize,
-    /// Edges the file writes as the chord of the arc their two faces meet in, read as that arc.
-    pub(crate) chords_rounded: usize,
+    /// Edges (each its EDGE_CURVE) the file writes as the chord of the arc their two faces meet in,
+    /// read as that arc.
+    pub(crate) chords_rounded: Vec<u64>,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
@@ -510,7 +511,7 @@ impl<'t> Assembly<'t> {
             straight_splines_between_vertices: 0,
             carried: Vec::new(),
             curves_rebuilt: 0,
-            chords_rounded: 0,
+            chords_rounded: Vec::new(),
             inner_loops_turned: 0,
             loops_joined: 0,
             loops_left_touching: Vec::new(),
@@ -1431,9 +1432,7 @@ impl<'t> Assembly<'t> {
         if self.curves_rebuilt > 0 {
             notes.push(format!("{} edges with no curve rebuilt from their faces' intersection", self.curves_rebuilt));
         }
-        if self.chords_rounded > 0 {
-            notes.push(format!("{} straight edges across a cylinder read as the arcs they are the chords of", self.chords_rounded));
-        }
+        notes.extend(crate::topology::chords_note(&self.chords_rounded));
         if self.lines_between_vertices > 0 {
             notes.push(format!("{} line edges whose vertices lie off their LINE read as the segment between them", self.lines_between_vertices));
         }

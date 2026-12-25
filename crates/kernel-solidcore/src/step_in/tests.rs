@@ -5140,6 +5140,32 @@ fn a_refused_part_keeps_the_wall_whose_arcs_are_written_as_chords() {
     assert!(chords == arcs && arcs.0 == 1, "{chords:?} with chords, {arcs:?} with arcs");
 }
 
+/// A body stitched from faces read one by one says which of its edges were read as arcs, as one read
+/// whole does (#14207): of a quarter of a rod whose four arcs are written as chords, all its faces
+/// together say four, though each arc bounds two of them; one round face alone says its own; and
+/// the faces without an arc say nothing.
+#[test]
+fn a_body_stitched_from_its_faces_says_which_chords_were_read_as_arcs() {
+    use super::parallel::{Note, repaired_alone};
+
+    let block = box_solid(Vec3::new(0.0, 0.0, -1.0), Vec3::new(11.0, 11.0, 13.0)).unwrap();
+    let rod = boolean(&cylinder(Vec3::ZERO, Vec3::Z, 10.0, 12.0).unwrap(), &block, BoolOp::Intersect).unwrap().unwrap();
+    let ex = p21::parse(&arcs_as_chords(&step_export(&[&rod], "rod").unwrap())).unwrap();
+    let item = *ex.entities.iter().find(|(_, e)| e.name() == "MANIFOLD_SOLID_BREP").unwrap().0;
+    let units = solidcore_step::units::Context::default();
+    let faces = solidcore_step::topology::read_faces_with(&ex, item, units, &solidcraft_smlib::pcurves::SmlibImportTrims).unwrap();
+    let said = |returned: Vec<u64>| -> Vec<String> {
+        let notes = repaired_alone(&faces, &returned).into_iter();
+        notes.map(|(Note::Repaired(m) | Note::LeftOut(m))| m).collect()
+    };
+    let arcs = |n: usize| vec![format!("{n} straight edges across a cylinder read as the arcs they are the chords of")];
+    assert_eq!(said(faces.iter().map(|f| f.face).collect()), arcs(4));
+    let round = faces.iter().find(|f| !f.chords.is_empty()).unwrap();
+    assert_eq!(said(vec![round.face]), arcs(round.chords.len()));
+    assert!(faces.iter().any(|f| f.chords.is_empty()));
+    assert_eq!(said(faces.iter().filter(|f| f.chords.is_empty()).map(|f| f.face).collect()), Vec::<String>::new());
+}
+
 /// Two quarter rods in one file with their arcs written as chords (#14207), the second one turned
 /// about a slanted axis and away from the origin, go on as any solid does. A slot 3 mm high through
 /// the round wall takes off the quarter disc's strip from y = 2 to 5 mm, whose area is the integral of

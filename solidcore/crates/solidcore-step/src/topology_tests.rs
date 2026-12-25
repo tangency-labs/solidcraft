@@ -12238,6 +12238,58 @@ fn faces_that_share_a_long_loop_are_not_all_looked_through_for_chords() {
     assert_eq!(looked(&ring.faces).0, 4);
 }
 
+/// An edge names a spline in a few bytes, so a wall's edges can come to far more control points than
+/// the file has entities. A curve that several edges of a wall share is gone through once: 60 edges
+/// on one spline of 1000 points cost 1000, not 60 000, and all four chords are read as arcs. With a
+/// spline each, their points end at four for each entity, and the last one started: that wall's two
+/// chords, beside curves that may then lie anywhere, stay as written, and the other wall's are arcs.
+#[test]
+fn splines_that_many_edges_share_are_not_gone_through_for_each() {
+    let ring = ring_cells(&[0.0, 90.0], &[0.0, 12.0], &ring_rows(&["#."]), TOL_Q, None);
+    let looked = |splines: usize| {
+        let mut file = ring.file.clone();
+        let of = |file: &p21::Exchange, id: u64, at: usize| file.get(id).unwrap().params()[at].as_ref_id().unwrap();
+        let bound = file.get(ring.faces[0]).unwrap().params()[1].as_list().unwrap()[0].as_ref_id().unwrap();
+        let wire = of(&file, bound, 1);
+        let mut uses = file.get(wire).unwrap().params()[1].as_list().unwrap().to_vec();
+        let used = uses[0].as_ref_id().unwrap();
+        let edge = of(&file, used, 3);
+        let vertex = of(&file, edge, 1);
+        let corner = of(&file, vertex, 1);
+        // Closed edges at a corner of the wall, on splines that stay there.
+        let splines: Vec<u64> = (0..splines)
+            .map(|_| {
+                let id = add_copy(&mut file, edge, 0, Param::Str(String::new()));
+                let spline = &mut file.entities.get_mut(&id).unwrap().records[0];
+                spline.name = "QUASI_UNIFORM_CURVE".into();
+                let no = || Param::Enum("F".into());
+                spline.params = vec![
+                    Param::Str(String::new()),
+                    Param::Int(1),
+                    Param::List(vec![Param::Ref(corner); 1000]),
+                    Param::Enum("UNSPECIFIED".into()),
+                    no(),
+                    no(),
+                ];
+                id
+            })
+            .collect();
+        for spline in splines.iter().cycle().take(60) {
+            let closed = add_copy(&mut file, edge, 2, Param::Ref(vertex));
+            file.entities.get_mut(&closed).unwrap().records[0].params[3] = Param::Ref(*spline);
+            uses.push(Param::Ref(add_copy(&mut file, used, 3, Param::Ref(closed))));
+        }
+        file.entities.get_mut(&wire).unwrap().records[0].params[1] = Param::List(uses);
+        let (arcs, points) = with_builder(&file, |b| (b.chord_arcs(&ring.faces).len(), b.chord_points));
+        (arcs, points, file.entities.len())
+    };
+    let (arcs, points, _) = looked(1);
+    assert_eq!((arcs, points), (4, 1000), "one spline for all");
+    let (arcs, points, entities) = looked(60);
+    assert_eq!(arcs, 2, "a spline each: {points} points");
+    assert!(points < 4 * entities + 1000 && points < 30_000, "{points} points for {entities} entities");
+}
+
 /// Stairs of five steps, one 90 degrees wide and four 29. The chords of the narrow ones lie 0.19 and
 /// 0.32 mm off their cylinders in the middle, which an edge's tolerance covers, and those of the
 /// wide one 1.8 and 2.9 mm, which none does. All are arcs written the same way, so all are read as
@@ -12273,6 +12325,10 @@ fn a_face_read_alone_has_the_arcs_of_its_item() {
     assert_eq!(faces.iter().map(|f| f.face).collect::<Vec<_>>(), ring.faces);
     let round: usize = faces.iter().map(|f| circle_edges(f.record.as_ref().unwrap())).sum();
     assert_eq!(round, 2 * ring.chords.len());
+    // Each says which of its edges they are, as one body of them all counts an edge of two once.
+    let said: Vec<u64> = faces.iter().flat_map(|f| f.chords.iter().copied()).collect();
+    assert_eq!(said.len(), 2 * ring.chords.len());
+    assert_eq!(said.into_iter().collect::<std::collections::BTreeSet<_>>(), ring.chords.keys().copied().collect());
 }
 
 /// A surface model lists the walls in one open shell and the flat faces in another, so each arc has

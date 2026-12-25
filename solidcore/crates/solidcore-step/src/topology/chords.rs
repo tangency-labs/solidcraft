@@ -45,6 +45,10 @@ const MOST_SLACK: f64 = 0.01;
 /// How many times nearer the arc its vertices and plane must lie than the line lay to the cylinder.
 const NEARER: f64 = 10.0;
 
+/// The heights of a curve that may lie anywhere: one of a kind that is not looked at, or a line that
+/// leans across the cylinder, which stands for a curve the file does not give.
+const UNBOUNDED: [f64; 2] = [f64::NEG_INFINITY, f64::INFINITY];
+
 /// The arc an edge written as a chord is: from its frame's x axis through `angle` counterclockwise
 /// about the cylinder's axis.
 #[derive(Clone, Debug)]
@@ -310,6 +314,9 @@ impl Builder<'_, '_> {
     /// a loop of any length again, so only faces that share loops come to that, and the work grows
     /// no faster than the file. Pinned by
     /// `faces_that_share_a_long_loop_are_not_all_looked_through_for_chords`.
+    ///
+    /// The splines beside the chords have at most four control points gone through for each entity
+    /// ([`Builder::span`]): an edge takes a few bytes to name a long spline again too.
     pub(super) fn chord_arcs(&mut self, faces: &[u64]) -> HashMap<u64, ChordArc> {
         let mut seen = HashSet::new();
         let faces: Vec<u64> = faces.iter().filter_map(|&f| self.face_entity(f, 0).ok()).filter(|f| seen.insert(*f)).collect();
@@ -356,6 +363,7 @@ impl Builder<'_, '_> {
             }
         }
         circles.retain(|edge, c| uses.get(edge).is_some_and(|&[all, flat]| flat > 0 && flat + c.walls == all));
+        let mut points = 4 * self.ex.entities.len();
         // The arc of each, and how many of its walls say that one.
         let mut arcs: HashMap<u64, (ChordArc, usize)> = HashMap::new();
         for &face in &faces {
@@ -363,7 +371,7 @@ impl Builder<'_, '_> {
                 return HashMap::new();
             }
             let Some(wall) = self.wall(face) else { continue };
-            for (edge, arc) in self.wall_arcs(&wall, &circles) {
+            for (edge, arc) in self.wall_arcs(&wall, &circles, &mut points) {
                 let Some(circle) = circles.get(&edge) else { continue };
                 let middle = arc.middle();
                 let (first, walls) = arcs.entry(edge).or_insert((arc, 0));
@@ -409,12 +417,15 @@ impl Builder<'_, '_> {
     }
 
     /// The arcs of `wall`'s chords whose `circles` a plane holds, where its outline settles them.
-    fn wall_arcs(&mut self, wall: &Wall, circles: &HashMap<u64, Circle>) -> Vec<(u64, ChordArc)> {
+    /// `points` is how many control points of splines may still be gone through ([`Builder::span`]).
+    fn wall_arcs(&mut self, wall: &Wall, circles: &HashMap<u64, Circle>, points: &mut usize) -> Vec<(u64, ChordArc)> {
         let Wall { origin, axis, radius, outward, .. } = *wall;
         let y = axis.cross(wall.x);
         let angle = |p: Vec3| angle_of(p.dot(wall.x), p.dot(y));
         let (mut chords, mut rulings, mut stops) = (Vec::new(), Vec::new(), Vec::new());
         let (mut low, mut high) = (f64::INFINITY, f64::NEG_INFINITY);
+        // The heights each curve lies between: edges may share one.
+        let mut spans: HashMap<u64, [f64; 2]> = HashMap::new();
         for side in &wall.sides {
             let ([a, b], [start, end]) = (side.across, side.heights);
             (low, high) = (low.min(start).min(end), high.max(start).max(end));
@@ -426,7 +437,10 @@ impl Builder<'_, '_> {
                 let (foot, low, high) = if up { (a, start, end) } else { (b, end, start) };
                 rulings.push(Ruling { key: (angle(foot).to_bits(), side.edge), low, high, slack: a.dist(b), face_ccw: up != outward });
             } else {
-                stops.push(self.span(side, origin, axis));
+                let curve = side.geometry.filter(|_| !side.line);
+                let span = curve.map(|id| *spans.entry(id).or_insert_with(|| self.span(id, origin, axis, points)));
+                let [from, to] = span.unwrap_or(UNBOUNDED);
+                stops.push([from.min(start).min(end), to.max(start).max(end)]);
             }
         }
         ways_round(&mut chords, &rulings, stops, [low, high], radius, outward);
@@ -458,13 +472,26 @@ impl Builder<'_, '_> {
         Some(Side { edge, along, geometry: p.get(3).and_then(Param::as_ref_id), line: self.is_line(p.get(3)), heights, across })
     }
 
-    /// Heights along `axis` from `origin` between which all of `side` lies: those of its whole
-    /// circle or ellipse, or of its spline's control points. No bound for a curve of another kind,
-    /// or for a line that leans across the cylinder, which stands for a curve the file does not
-    /// give.
-    fn span(&mut self, side: &Side, origin: Vec3, axis: Vec3) -> [f64; 2] {
-        let unbounded = [f64::NEG_INFINITY, f64::INFINITY];
-        let Some(curve) = side.geometry.filter(|_| !side.line).and_then(|id| self.edge_geometry(id, 0).ok()) else { return unbounded };
+    /// Heights along `axis` from `origin` between which all of the curve `id` lies: those of its
+    /// whole circle or ellipse, or of its spline's control points. No bound for a curve of another
+    /// kind, and none once the control points gone through come to `points`, so a chord beside
+    /// the curve stays as written. Pinned by
+    /// `splines_that_many_edges_share_are_not_gone_through_for_each`.
+    fn span(&mut self, id: u64, origin: Vec3, axis: Vec3, points: &mut usize) -> [f64; 2] {
+        if *points == 0 {
+            return UNBOUNDED;
+        }
+        let Ok(curve) = self.edge_geometry(id, 0) else { return UNBOUNDED };
+        let controls = match &curve {
+            Curve::BSpline(b) => b.points.len(),
+            Curve::Polyline(p) => p.len(),
+            _ => 0,
+        };
+        *points = points.saturating_sub(controls);
+        #[cfg(test)]
+        {
+            self.chord_points += controls;
+        }
         let height = |p: P3| (v3(p) - origin).dot(axis);
         let conic = |p: &Placement, [a, b]: [f64; 2]| {
             let (h, x, y) = (height(p.origin), a * v3(p.ref_direction).dot(axis), b * v3(p.y()).dot(axis));
@@ -475,9 +502,9 @@ impl Builder<'_, '_> {
             Curve::Circle { position, radius } => conic(position, [*radius; 2]),
             Curve::Ellipse { position, semi_axis_1, semi_axis_2 } => conic(position, [*semi_axis_1, *semi_axis_2]),
             Curve::BSpline(b) if b.weights.iter().flatten().all(|w| *w > 0.0) => {
-                b.points.iter().fold(side.heights, |[low, high], p| [low.min(high).min(height(*p)), high.max(low).max(height(*p))])
+                b.points.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], p| [low.min(height(*p)), high.max(height(*p))])
             }
-            _ => unbounded,
+            _ => UNBOUNDED,
         }
     }
 
