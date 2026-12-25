@@ -4316,7 +4316,7 @@
   "prefs.browser_hover_shows_origin": "Rādīt struktūras kokā zem kursora esošo sākumpunkta elementu",
   "prefs.browser_hover_shows_origin_help": "Uzvirzot kursoru uz sākumpunkta plaknes, ass vai punkta struktūras kokā, tas tiek parādīts skatā, arī ja tas ir paslēpts. Izslēgts: izceļas tikai jau redzama sākumpunkta plakne.",
   "prefs.browser_reveal_on_hover": "Parādīt, uzvirzot kursoru",
-  "prefs.browser_scroll_wheel": "Ritenītis struktūras kokā",
+  "prefs.browser_scroll_wheel": "Peles ritenītis",
   "prefs.browser_scroll_wheel.always_pan": "Vienmēr panoramēt",
   "prefs.browser_scroll_wheel.always_zoom": "Vienmēr tuvināt",
   "prefs.browser_scroll_wheel.automatic": "Automātiski",

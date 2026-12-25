@@ -4267,7 +4267,7 @@
   "prefs.browser_hover_shows_origin": "Ursprungselement unter dem Zeiger im Browser anzeigen",
   "prefs.browser_hover_shows_origin_help": "Zeigt eine Ursprungsebene, -achse oder einen Ursprungspunkt in der Ansicht, wenn der Zeiger im Browser darauf steht, auch wenn das Element ausgeblendet ist. Aus: Nur eine bereits sichtbare Ursprungsebene wird hervorgehoben.",
   "prefs.browser_reveal_on_hover": "Beim Überfahren einblenden",
-  "prefs.browser_scroll_wheel": "Mausrad im Browser",
+  "prefs.browser_scroll_wheel": "Mausrad",
   "prefs.browser_scroll_wheel.always_pan": "Immer verschieben",
   "prefs.browser_scroll_wheel.always_zoom": "Immer zoomen",
   "prefs.browser_scroll_wheel.automatic": "Automatisch",

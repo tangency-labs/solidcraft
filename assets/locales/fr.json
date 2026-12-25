@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "Afficher l’élément d’origine survolé dans l’arborescence",
   "prefs.browser_hover_shows_origin_help": "Lorsque vous survolez un plan, un axe ou un point d’origine dans l’arborescence, l’élément correspondant apparaît dans la vue, même s’il est masqué. Si cette option est désactivée, seul un plan d’origine déjà visible est mis en évidence.",
   "prefs.browser_reveal_on_hover": "Révéler au survol",
-  "prefs.browser_scroll_wheel": "Molette de défilement dans l’explorateur",
+  "prefs.browser_scroll_wheel": "Molette de défilement",
   "prefs.browser_scroll_wheel.always_pan": "Toujours déplacer la vue",
   "prefs.browser_scroll_wheel.always_zoom": "Toujours zoomer",
   "prefs.browser_scroll_wheel.automatic": "Automatique",

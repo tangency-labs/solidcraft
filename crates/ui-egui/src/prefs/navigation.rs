@@ -387,19 +387,29 @@ fn wheel(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
                     BrowserScrollWheel::AlwaysZoom => "prefs.browser_scroll_wheel.always_zoom",
                     BrowserScrollWheel::AlwaysPan => "prefs.browser_scroll_wheel.always_pan",
                 };
+                let options: &[(&str, BrowserScrollWheel)] = if cfg!(target_arch = "wasm32") {
+                    &[
+                        ("automatic", BrowserScrollWheel::Automatic),
+                        ("always_zoom", BrowserScrollWheel::AlwaysZoom),
+                        ("always_pan", BrowserScrollWheel::AlwaysPan),
+                    ]
+                } else {
+                    &[("automatic", BrowserScrollWheel::Automatic), ("always_zoom", BrowserScrollWheel::AlwaysZoom)]
+                };
+                let help = if cfg!(target_arch = "wasm32") {
+                    tr!("prefs.browser_scroll_wheel.help")
+                } else {
+                    tr!("prefs.browser_scroll_wheel.help_desktop")
+                };
                 ui_kit::settings_control_width(ui, t.space_24 * 7.0 + t.space_12, |ui| {
                     let response = ui_kit::dropdown_menu(ui, "pref_browser_scroll_wheel", solidcraft_ui_text::tr_by_id(label_id(*choice)), |ui| {
-                        for (id, value) in [
-                            ("automatic", BrowserScrollWheel::Automatic),
-                            ("always_zoom", BrowserScrollWheel::AlwaysZoom),
-                            ("always_pan", BrowserScrollWheel::AlwaysPan),
-                        ] {
+                        for &(id, value) in options {
                             if ui_kit::list_picker(ui, id, solidcraft_ui_text::tr_by_id(label_id(value)), *choice == value).clicked() {
                                 *choice = value;
                             }
                         }
                     })
-                    .backing_on_hover_text(tr!("prefs.browser_scroll_wheel.help"));
+                    .backing_on_hover_text(help);
                     crate::scenario::publish_target("prefs:browser_scroll_wheel", response.rect);
                 });
             });

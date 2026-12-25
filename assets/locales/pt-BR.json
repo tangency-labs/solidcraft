@@ -4320,7 +4320,7 @@
   "prefs.browser_hover_shows_origin": "Mostrar item de Origem sob o ponteiro no Navegador",
   "prefs.browser_hover_shows_origin_help": "Passar sobre um plano, eixo ou ponto de Origem no Navegador mostra-o na vista, mesmo quando oculto. Desligado: apenas um plano de Origem já visível acende.",
   "prefs.browser_reveal_on_hover": "Revelar ao passar o mouse",
-  "prefs.browser_scroll_wheel": "Roda de rolagem no Navegador",
+  "prefs.browser_scroll_wheel": "Roda de rolagem",
   "prefs.browser_scroll_wheel.always_pan": "Sempre panoramizar",
   "prefs.browser_scroll_wheel.always_zoom": "Sempre ampliar",
   "prefs.browser_scroll_wheel.automatic": "Automático",

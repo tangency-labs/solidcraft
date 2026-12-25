@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "הצג את רכיב הראשית שמתחת לסמן בעץ התכן",
   "prefs.browser_hover_shows_origin_help": "ריחוף מעל מישור, ציר או נקודה של הראשית בעץ התכן מציג אותם בתצוגה, גם כשהם מוסתרים. כבוי: רק מישור ראשית שכבר מוצג מודגש.",
   "prefs.browser_reveal_on_hover": "הצגה בריחוף",
-  "prefs.browser_scroll_wheel": "גלגל הגלילה בדפדפן",
+  "prefs.browser_scroll_wheel": "גלגל הגלילה",
   "prefs.browser_scroll_wheel.always_pan": "תמיד להזיז",
   "prefs.browser_scroll_wheel.always_zoom": "תמיד לשנות מרחק",
   "prefs.browser_scroll_wheel.automatic": "אוטומטי",

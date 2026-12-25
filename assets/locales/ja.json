@@ -4317,7 +4317,7 @@
   "prefs.browser_hover_shows_origin": "ブラウザでポインター下の原点要素を表示",
   "prefs.browser_hover_shows_origin_help": "ブラウザで原点の平面、軸、点にポインターを合わせると、非表示でもビューに表示します。オフ: すでに表示されている原点平面だけが強調表示されます。",
   "prefs.browser_reveal_on_hover": "ホバーで表示",
-  "prefs.browser_scroll_wheel": "ブラウザーのスクロールホイール",
+  "prefs.browser_scroll_wheel": "スクロールホイール",
   "prefs.browser_scroll_wheel.always_pan": "常に平行移動",
   "prefs.browser_scroll_wheel.always_zoom": "常に拡大縮小",
   "prefs.browser_scroll_wheel.automatic": "自動",
