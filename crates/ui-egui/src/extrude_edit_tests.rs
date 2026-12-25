@@ -1392,7 +1392,7 @@ fn with_extent_all_the_value_box_names_the_extent_until_a_distance_is_typed() {
 #[test]
 fn with_extent_all_a_negative_kept_distance_keeps_its_side() {
     let mut h = open_cut(json!({"distance":"-10 mm"}));
-    assert_eq!(value_box_texts(&h), ["Distance", "-10 mm"]);
+    assert_eq!(value_box_texts(&h), ["Distance", "−10 mm"]);
     set_all(&mut h, true);
     assert_eq!(value_box_texts(&h), ["Distance", "All"]);
     h.step(&json!({"widget":"OK"})).unwrap();
@@ -3311,7 +3311,7 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     let dragged = taper(&h).unwrap();
     assert_ne!(dragged, "0 deg", "the drag tilts the walls");
     let texts = view_box_texts(&h);
-    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged), "the box shows the taper: {texts:?}");
+    assert!(texts.iter().any(|t| t == "Taper Angle") && texts.contains(&dragged.replace('-', "−")), "the box shows the taper: {texts:?}");
     // Typed into the box, the angle goes to the window's Taper Angle.
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("sc_canvas_value")), "the box has the keyboard");
     h.step(&json!({"key": "A", "cmd": true})).unwrap();
