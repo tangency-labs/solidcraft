@@ -42,6 +42,8 @@ pub struct Names {
     pub(crate) info: Vec<FaceInfo>,
     /// The features whose names the faces answer to ([`Names::answers_to`]), in order.
     makers: OnceLock<Vec<u64>>,
+    /// The mesh conversions the faces' names are made from ([`Names::with_same_meshes`]).
+    conversions: OnceLock<BTreeMap<String, String>>,
 }
 
 /// What a face answers to besides its name, and how sure its name is.
@@ -69,7 +71,7 @@ pub(crate) struct FaceInfo {
 impl Names {
     /// The faces' names, and what each answers to besides.
     pub(crate) fn new(faces: Vec<String>, info: Vec<FaceInfo>) -> Names {
-        Names { faces: Arc::new(faces), info, makers: OnceLock::new() }
+        Names { faces: Arc::new(faces), info, makers: OnceLock::new(), conversions: OnceLock::new() }
     }
 
     /// Whether some face may answer to a name feature `maker` made (`F<maker>:…`), at any level
@@ -87,6 +89,33 @@ impl Names {
         makers.binary_search(&maker).is_ok()
     }
 
+    /// The stored name `name` with each converted mesh in it written as these faces' names write
+    /// it, `None` when that changes nothing. The digest of the mesh alone says which faces a
+    /// conversion makes. The digest of its inputs after it (`:from:<inputs>`) also changes with an
+    /// edit that leaves the mesh as it was, such as Repair switched off on a clean mesh, and the
+    /// faces are the same ones then (#37134).
+    pub(crate) fn with_same_meshes(&self, name: &str) -> Option<String> {
+        if !name.contains(MESH_ROLE) {
+            return None;
+        }
+        let conversions = self.conversions.get_or_init(|| {
+            let meshes = self.faces.iter().flat_map(|face| converted_meshes(face));
+            meshes.map(|(mesh, inputs)| (mesh.to_string(), format!("{mesh}{inputs}"))).collect()
+        });
+        let (mut now, mut rest) = (String::with_capacity(name.len()), name);
+        for (mesh, inputs) in converted_meshes(name) {
+            let (before, after) = rest.split_once(mesh)?;
+            now.push_str(before);
+            match conversions.get(mesh) {
+                Some(today) => now.push_str(today),
+                None => now.extend([mesh, inputs]),
+            }
+            rest = after.strip_prefix(inputs)?;
+        }
+        now.push_str(rest);
+        (now != name).then_some(now)
+    }
+
     /// Names worked out from geometry: the same names, none of them verified, pieces told apart
     /// by the faces around them (`adjacent`: pairs of faces sharing an edge), then numbered by
     /// place (`centres`, see [`qualify_at`]).
@@ -101,13 +130,30 @@ impl Names {
     /// Names given as they are (a moved copy keeps its source's), taken as exact.
     pub(crate) fn given(names: Arc<Vec<String>>) -> Names {
         let info = vec![FaceInfo { verified: true, ..FaceInfo::default() }; names.len()];
-        Names { faces: names, info, makers: OnceLock::new() }
+        Names { faces: names, info, makers: OnceLock::new(), conversions: OnceLock::new() }
     }
 
     /// Whether face `index`'s name follows exact history.
     pub fn verified(&self, index: usize) -> bool {
         self.info.get(index).is_some_and(|i| i.verified)
     }
+}
+
+/// What comes between the feature that converted a mesh and the mesh's digest in a face's name.
+const MESH_ROLE: &str = ":mesh:";
+
+/// Each converted mesh in a face, edge or vertex name, in order: the feature and the digest of
+/// the mesh (`F7:mesh:<digest>`), and the digest of the inputs after it (`:from:<inputs>`, empty
+/// where the name has none).
+fn converted_meshes(name: &str) -> impl Iterator<Item = (&str, &str)> {
+    name.match_indices(MESH_ROLE).filter_map(|(at, role)| {
+        let (before, after) = (name.get(..at)?, name.get(at + role.len()..)?);
+        let feature = before.rfind(['|', '(', '[', ',']).map_or(0, |i| i + 1);
+        let (told, _) = after.split_once(":face:")?;
+        let digest = told.split_once(":from:").map_or(told, |(digest, _)| digest);
+        let end = at + role.len() + digest.len();
+        Some((name.get(feature..end)?, told.get(digest.len()..)?))
+    })
 }
 
 /// A face's name before pieces are told apart.
@@ -1373,6 +1419,11 @@ pub(crate) fn matches_read(names: &Names, index: usize, name: &str, wanted: Opti
     let info = names.info.get(index);
     if face == name || wanted.is_some_and(|w| crate::persistent_name::same_face_read(face, w)) {
         return Some(Match::Exact);
+    }
+    // Lookups of many faces write the name this way once, before they compare it.
+    if let Some(name) = names.with_same_meshes(name) {
+        let wanted = crate::persistent_name::FaceName::parse(&name).ok();
+        return matches_read(names, index, &name, wanted.as_ref());
     }
     // A name in the older form reads as the name it was, and is compared in today's form: the
     // checks below compare names as they are written now. The face's own name is written in

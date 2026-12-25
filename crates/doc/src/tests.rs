@@ -6277,6 +6277,91 @@ fn a_converted_mesh_loses_its_picks_when_its_reduction_or_tolerance_is_edited() 
     }
 }
 
+/// Checks that `edit` leaves the converted cube of `doc` the same mesh under other names, and that
+/// the sketches on its faces and its picked edges and points stay where they were.
+#[cfg(feature = "mesh-convert")]
+fn assert_keeps_its_picks_on_the_same_mesh(mut doc: Document, convert: u64, edit: impl Fn(&mut Document)) {
+    let (_, body) = converted_cube(&doc, convert);
+    let names = crate::naming::face_names(&body);
+    let (edges, vertices) = (crate::naming::edge_name_index(&body), crate::naming::vertex_name_index(&body));
+    let mut sketches = Vec::new();
+    for (face, name) in names.iter().enumerate() {
+        let plane = body.body.planar_face(face).unwrap();
+        let anchor = doc.capture_face_anchor(&body, face, &plane, &[], 0, &[]).unwrap();
+        let at = crate::face_anchor::face_centroid(&body, &[face]).unwrap();
+        for anchor in [Some(anchor), None] {
+            let plane = PlaneRef::Face { plane, at, name: Some(name.clone()), anchor: anchor.map(Box::new), centred: false };
+            sketches.push((doc.add_feature(FeatureKind::Sketch { plane, sketch: Default::default() }, None).unwrap(), face));
+        }
+    }
+    edit(&mut doc);
+    let (model, edited) = converted_cube(&doc, convert);
+    let now = crate::naming::face_names(&edited);
+    // Without the digest of the inputs: the feature, the mesh and the face's number.
+    let bare = |name: &str| match name.split_once(":from:") {
+        Some((mesh, rest)) => format!("{mesh}:face:{}", rest.split_once(":face:").unwrap().1),
+        None => name.to_string(),
+    };
+    assert!(names.iter().zip(now.iter()).all(|(old, new)| old != new && bare(old) == bare(new)), "{names:?} {now:?}");
+    let st = model.state();
+    for (sketch, face) in sketches {
+        let (was, is) = (body.body.planar_face(face).unwrap(), st.sketch(sketch).unwrap().plane);
+        assert!(is.origin.dist(was.origin) + is.x.dist(was.x) + is.y.dist(was.y) < 1e-9, "{was:?} {is:?}");
+    }
+    // A pick that is on no face finds the face, edge or point by its name alone.
+    let away = Vec3::new(9., 8., 7.);
+    for (face, name) in names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_face(&st, name, away).unwrap().face, face);
+        assert_eq!(crate::naming::faces_with_stem(&edited, name), [face]);
+        assert!(crate::naming::face_has_name(&edited, face, name));
+        assert_eq!(crate::name_lookup::FaceNameLookup::new(&crate::naming::names(&edited)).matching_faces(name, now.len()), [face]);
+    }
+    for (edge, name) in edges.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_edge(&edited, name, away).unwrap().edge, edge);
+    }
+    for (vertex, name) in vertices.names.iter().enumerate() {
+        assert_eq!(crate::naming::locate_vertex(&edited, name, away).unwrap().vertex, vertex);
+    }
+    // The names of later features' faces are made from these.
+    let round = |names: &[String]| format!("F9:blend({}|{})#[{}]", names[0], names[1], names[2]);
+    let later = crate::history_names::Names::given(std::sync::Arc::new(vec![round(&now)]));
+    assert_eq!(crate::history_names::matches(&later, 0, &round(&names)), Some(crate::history_names::Match::Exact));
+    let other_mesh = round(&names).replacen(":mesh:", ":mesh:ab", 1);
+    assert_ne!(crate::history_names::matches(&later, 0, &other_mesh), Some(crate::history_names::Match::Exact));
+}
+
+/// Repair finds nothing to do on a clean mesh, so switching it off or on is an edit that leaves
+/// the converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_repair_is_switched_on_a_clean_mesh() {
+    for repaired in [true, false] {
+        let (mut doc, _, convert) = reduced_and_converted_cube(12, "0.01 mm");
+        let set_repair = |doc: &mut Document, on: bool| {
+            let FeatureKind::MeshConvert { body, repair, .. } = &mut doc.feature_mut(convert).unwrap().kind else { panic!("conversion") };
+            // The imported mesh itself: a reduced one's names always have the digest of its inputs.
+            *body = "Mesh".into();
+            *repair = on;
+        };
+        set_repair(&mut doc, repaired);
+        assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| set_repair(doc, !repaired));
+    }
+}
+
+/// A reduction changed so little that it leaves the same triangles is an edit that leaves the
+/// converted solid as it was (#37134).
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn a_converted_mesh_keeps_its_picks_when_its_reduction_percentage_changes_by_a_hair() {
+    let (mut doc, reduce, convert) = reduced_and_converted_cube(12, "0.01 mm");
+    let reduce_to = |doc: &mut Document, percent: f64| {
+        let FeatureKind::MeshReduce { triangle_count, percentage, .. } = &mut doc.feature_mut(reduce).unwrap().kind else { panic!("reduction") };
+        (*triangle_count, *percentage) = (None, Some(percent));
+    };
+    reduce_to(&mut doc, 40.);
+    assert_keeps_its_picks_on_the_same_mesh(doc, convert, |doc| reduce_to(doc, 40.01));
+}
+
 /// A reduction by a percentage of a mesh that is itself reduced: another build can leave that mesh
 /// another number of triangles, which is no edit, but another percentage is.
 #[test]
