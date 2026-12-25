@@ -25693,3 +25693,45 @@ fn a_shell_with_a_spherical_crossing_and_a_touch_still_refuses_the_touch() {
     shell_with(&b, &o, &[], -1.218, Contract::Closed).unwrap();
     assert!(b.check(crate::CheckLevel::All).unwrap().is_valid());
 }
+
+/// On small spheres clipped away from the equator, two inset planar walls can
+/// have a supporting line whose sphere discriminant falls below 1e-12 outside
+/// the bounded spherical patch. That unrelated short chord must not abort a
+/// valid shell.
+#[test]
+fn a_small_clipped_sphere_ignores_an_unrelated_short_chord_outside_its_trims() {
+    all_fixes();
+    let cases = [
+        (
+            0.11_f64,
+            [0.02_f64, 0.02, 0.04],
+            [0.060_710_678_117_240_545, 0.060_710_678_117_240_545, 0.08],
+            0.01_f64,
+        ),
+        (
+            0.31_f64,
+            [-0.21_f64, -0.233_606_797_747_966_5, 0.04],
+            [0.42_f64, 0.467_213_595_495_933, 0.12],
+            0.01_f64,
+        ),
+    ];
+    for (radius, corner, size, wall) in cases {
+        let block = make_box(corner, size).unwrap();
+        let ball = make_sphere([0.0; 3], radius).unwrap();
+        let body = crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap();
+        let record = body.to_record().unwrap().0;
+        let (b, o) = Body::from_record(&record, true).unwrap();
+        let outer = b.volume(1e-10).unwrap();
+        shell_with(&b, &o, &[], -wall, Contract::Closed).unwrap();
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "R={radius}: {report}");
+        b.check_solid().unwrap();
+        let vol = b.volume(1e-10).unwrap();
+        assert!(
+            vol > 0.0 && vol < outer,
+            "R={radius}: expected hollowed solid, got {vol} vs outer {outer}"
+        );
+    }
+}

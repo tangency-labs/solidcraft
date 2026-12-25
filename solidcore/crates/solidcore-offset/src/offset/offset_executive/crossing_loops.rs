@@ -3145,11 +3145,34 @@ impl OffsetExecutive {
                 // Half the chord over the radius is the sine of the angle
                 // between the line and the tangent plane. A grazing line
                 // can have a long chord even within the radial tolerance.
+                // On small spheres `line_intersect_sphere` can return
+                // `ShortChord` when the squared half-chord is below 1e-12;
+                // recover the exact secant parameters so bounded-edge checks
+                // still discard unrelated hits and refuse real touches.
                 let (lo, hi) =
-                    match line_intersect_sphere(point, direction, centre, sphere.radius(), tol)? {
-                        LineSphere::Through(lo, hi) | LineSphere::Grazing(lo, _, hi) => (lo, hi),
-                        LineSphere::Touch(t) => (t, t),
-                        LineSphere::Miss => continue,
+                    match line_intersect_sphere(point, direction, centre, sphere.radius(), tol) {
+                        Ok(LineSphere::Through(lo, hi) | LineSphere::Grazing(lo, _, hi)) => {
+                            (lo, hi)
+                        }
+                        Ok(LineSphere::Touch(t)) => (t, t),
+                        Ok(LineSphere::Miss) => continue,
+                        Err(SolidError::Failed(failure)) => {
+                            if let crate::error::Reason::Geom(
+                                crate::error::geom::GeomFailure::ShortChord { discriminant },
+                            ) = failure.reason
+                            {
+                                let len2 = direction.length_squared();
+                                if len2 <= 0.0 {
+                                    continue;
+                                }
+                                let t = (centre - point).dot(direction) / len2;
+                                let half = crate::math::det::sqrt(discriminant.max(0.0) / len2);
+                                (t - half, t + half)
+                            } else {
+                                return Err(SolidError::Failed(failure));
+                            }
+                        }
+                        Err(e) => return Err(e),
                     };
                 if hi - lo > 2.0 * sphere.radius() * sine {
                     continue;
