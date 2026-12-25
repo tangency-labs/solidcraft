@@ -1047,8 +1047,9 @@ it is read off the outline of the face on the surfaces beside it, whose sections
 circles: a surface ends, two of them no longer meet, a side has no length left, two sides cross or a
 loop of the face is no longer inside the other. Not where a surface beside it is of another kind or
 askew to the plane, is a round the face runs into tangentially (a blend on its edge or the inside of
-a bend, which the local operation carries), or where two surfaces only touch at a corner or at the
-new plane. With an event the move is built by Booleans with the layer between the two planes
+a bend, which the local operation carries), where two surfaces only touch at a corner or at the
+new plane, or where the face ends at an inside corner with another face between the two beside it
+(a top creased at the corner: the crease stays, and the local operation keeps it). With an event the move is built by Booleans with the layer between the two planes
 (`offset_flat_past_neighbours`): inward the body's own part of it is taken away, outward its cells
 on the whole surfaces beside the face are added, each piece of a part or a cell on its own (a region
 of it: two that touch only along an edge, a hole's top on the new plane, are two). Without one the

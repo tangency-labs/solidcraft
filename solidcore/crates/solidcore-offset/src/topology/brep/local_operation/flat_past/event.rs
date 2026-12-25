@@ -39,8 +39,10 @@
 //! stays), or something stands out of the walls in the layer (a rod on a side, [`stands_out`]),
 //! or a round at the foot of what stands on one reaches into it ([`round_in_layer`]).
 //! Outward: a wall of another kind, or one askew to the plane, two walls that touch at a corner,
-//! sides that only touch at the new plane, though one closes there, or a side that closes there
-//! between two that run on as one line or circle (a groove's axis under the side of a boss).
+//! sides that only touch at the new plane, though one closes there, a side that closes there
+//! between two that run on as one line or circle (a groove's axis under the side of a boss), or
+//! an inside corner with another face between the two beside the moved ones (a top creased at the
+//! corner: the crease stays where it is, [`another_beyond`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -60,6 +62,7 @@ use crate::topology::edgeuse::p2::is_convex_radial_sector;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
+use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, FaceId, LoopuseId};
 use std::f64::consts::TAU;
 
@@ -123,7 +126,12 @@ pub fn flat_event(
         return Ok((!out).then_some(FlatEvent::NoRoom));
     }
     if m.adds {
-        passed(k, b, &m, depth)
+        let event = passed(k, b, &m, depth)?;
+        Ok(if event.is_some() && another_beyond(k, b, &m)? {
+            None
+        } else {
+            event
+        })
     } else {
         behind(k, b, &m, depth)
     }
@@ -140,6 +148,35 @@ fn runs_into_round(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
                 && edge::is_tangent_edge(k, b, e, ANG_TOL_DEG, false)?
             {
                 return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Whether an edge at which a face rises from the moved ones ends at a corner where another face
+/// lies between the two beside them there (the top of an inside corner of two walls, creased at
+/// the corner). The layer lies against the rising face, and past the corner that other face
+/// bounds it, not the one the layer would run on.
+fn another_beyond(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
+    let moved = |g: &FaceId| m.picked.contains(g);
+    for &f in m.picked {
+        for e in face4::edges(b, f, None, false, None)? {
+            if edge::faces(b, e, None)?.iter().all(moved) || convex(k, b, e)? {
+                continue;
+            }
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            for v in [start, end].into_iter().flatten() {
+                let mut beside = Vec::new();
+                for at in vertex::edges(b, v, None)? {
+                    let faces = edge::faces(b, at, None)?;
+                    if faces.iter().any(moved) {
+                        beside.extend(faces);
+                    }
+                }
+                if vertex::faces(b, v)?.iter().any(|g| !beside.contains(g)) {
+                    return Ok(true);
+                }
             }
         }
     }
