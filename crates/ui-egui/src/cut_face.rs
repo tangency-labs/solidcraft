@@ -216,6 +216,12 @@ fn offer_borders(app: &mut SolveApp) {
     app.viewport.last_pick = None;
 }
 
+/// Whether a cut face among `items` is still being looked for ([`poll`]): measured now, it would
+/// be cut on the window thread.
+pub(crate) fn awaited(app: &SolveApp, items: &[Sel]) -> bool {
+    app.cut_faces.gave_up.is_none() && items.iter().any(|x| app.session.cut_face_ready(x).is_none())
+}
+
 fn drop_gone(app: &mut SolveApp) {
     let mut why = None;
     let gone: Vec<Sel> = picked(app)

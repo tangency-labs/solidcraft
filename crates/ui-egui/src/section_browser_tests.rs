@@ -1412,6 +1412,12 @@ fn wait(h: &mut Harness, what: &str, done: impl Fn(&Harness) -> bool) {
     panic!("{what}: {:?}", h.app.session.selection);
 }
 
+/// Whether the Measure window shows the distance of a pair.
+fn measured(h: &Harness) -> bool {
+    let kind = h.app.dialog.as_ref().map(|d| &d.kind);
+    matches!(kind, Some(crate::dialogs::Kind::Measure { result: Some(r), .. }) if r["distance_mm"].is_number())
+}
+
 fn cut_faces(h: &Harness) -> Vec<cad_values::Vec3> {
     let point = |s: &solidcraft_engine::Sel| match s {
         solidcraft_engine::Sel::CutFace { body, plane: 1, point } if body == "Block" => Some(*point),
@@ -1461,7 +1467,7 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.frames(2);
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
     h.step(&json!({"click": {"world": [55, 20, 5]}})).unwrap();
-    h.frames(2);
+    wait(&mut h, "both cut faces are found, then measured", measured);
     let d = h.app.dialog.as_ref().expect("Measure");
     assert!(
         matches!(d.inputs[0].items[..], [solidcraft_engine::Sel::CutFace { .. }, solidcraft_engine::Sel::CutFace { .. }]),
@@ -1524,7 +1530,7 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
     h.frames(2);
     h.step(&json!({"click": {"world": [22, 20, 8]}})).unwrap();
     h.step(&json!({"click": {"world": [38, 20, 0]}})).unwrap();
-    h.frames(2);
+    wait(&mut h, "an edge and a corner of the cut are measured", measured);
     let d = h.app.dialog.as_ref().expect("Measure");
     assert!(matches!(d.inputs[0].items[..], [Sel::CutEdge { .. }, Sel::CutVertex { .. }]), "{:?}", d.inputs[0].items);
     let crate::dialogs::Kind::Measure { result: Some(result), .. } = &d.kind else { panic!("a measurement: {:?}", d.kind) };
