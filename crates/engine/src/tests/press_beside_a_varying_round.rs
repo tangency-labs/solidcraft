@@ -61,21 +61,42 @@ fn faces_beside_rounds_that_hardly_leave_the_slice_are_pushed_in() {
         ([46.15, 40.428, 40.19], [1.193, 2.009], 0.0, -0.437, 55649.384672),
         ([45.296, 42.078, 47.019], [1.689, 1.003], 47.019, -0.099, 67089.565344),
     ];
-    for ([a, b, h], [r0, r1], z, d, volume) in parts {
-        let mut s = Session::default();
-        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": h, "body_name": "P"}));
-        let quarter = json!({"corner": [a / 2.0, b / 2.0, -1], "length": a, "width": b, "height": h + 2.0, "operation": "cut", "targets": ["P"]});
-        run(&mut s, "solid.box", quarter);
-        let round = json!({"edges": [[a / 2.0, b / 2.0, h / 2.0]], "type": "variable", "start": [a / 2.0, b / 2.0, 0], "radius": r0, "radius2": r1, "tangent_chain": false});
-        run(&mut s, "solid.fillet", round);
-        let (whole, _) = measured(&mut s, "rounded");
-        run(&mut s, "solid.press_pull", json!({"face": [0.3 * a, 0.35 * b, z], "distance": d}));
-        let (got, _) = measured(&mut s, "pushed in");
-        assert!(rel(got, volume) < 1e-8, "{a} x {b} x {h}: {got} against {volume}");
-        let r = if z == 0.0 { r0 } else { r1 };
-        let slice = -d * (0.75 * a * b + (1.0 - std::f64::consts::FRAC_PI_4) * r * r);
-        assert!(rel(whole - got, slice) < 1e-3, "{a} x {b} x {h}: {} against {slice}", whole - got);
+    for (size, radii, z, d, volume) in parts {
+        push_in(size, true, radii, z, d, volume);
     }
+}
+
+/// Such parts whose first answer does not stand: 0.71.0 and 0.72.0 build the first, by a crossing
+/// that is dropped at every angle; neither the second, which builds with it kept;
+/// 0.72.0 the last, a block with a rounded outer corner, by taking a crossing beside the shared edge
+/// for the edge. The slice is as above; the volumes are those versions'.
+#[test]
+fn faces_beside_rounds_are_pushed_in_by_another_reading_of_the_crossing() {
+    push_in([51.987, 58.961, 45.694], true, [1.884, 1.966], 0.0, -1.758, 101039.655638);
+    push_in([52.609, 58.209, 29.369], true, [3.544, 3.081], 29.369, -0.811, 65657.85434);
+    push_in([58.689, 20.484, 43.397], false, [3.909, 5.713], 0.0, -0.628, 51200.383187);
+}
+
+/// A block of `size`, with a quarter cut out of it (`inner`) or not, rounded from `radii` in the
+/// corner that leaves or at the origin; its face at height `z` is moved by `d`.
+fn push_in([a, b, h]: [f64; 3], inner: bool, [r0, r1]: [f64; 2], z: f64, d: f64, volume: f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": a, "width": b, "height": h, "body_name": "P"}));
+    let [x, y] = if inner { [a / 2.0, b / 2.0] } else { [0.0; 2] };
+    if inner {
+        let quarter = json!({"corner": [x, y, -1], "length": a, "width": b, "height": h + 2.0, "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.box", quarter);
+    }
+    let round = json!({"edges": [[x, y, h / 2.0]], "type": "variable", "start": [x, y, 0], "radius": r0, "radius2": r1, "tangent_chain": false});
+    run(&mut s, "solid.fillet", round);
+    let (whole, _) = measured(&mut s, "rounded");
+    run(&mut s, "solid.press_pull", json!({"face": [0.3 * a, 0.35 * b, z], "distance": d}));
+    let (got, _) = measured(&mut s, "pushed in");
+    assert!(rel(got, volume) < 1e-8, "{a} x {b} x {h}: {got} against {volume}");
+    let r = if z == 0.0 { r0 } else { r1 };
+    let corner = (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+    let face = if inner { 0.75 * a * b + corner } else { a * b - corner };
+    assert!(rel(whole - got, -d * face) < 1e-3, "{a} x {b} x {h}: {} against {}", whole - got, -d * face);
 }
 
 /// The same part saved by SolidCraft 0.71.0 opens and rebuilds as saved, with nothing said, and
