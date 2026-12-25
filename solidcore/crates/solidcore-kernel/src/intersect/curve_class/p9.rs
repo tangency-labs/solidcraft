@@ -887,6 +887,24 @@ impl<O: ClassObject> CurveClassification<O> {
                         }
                     }
                 }
+                // not upstream: a point of a face/face curve on an edge that touches the other
+                // face, beside the curve's end at that touch, is the contact at that end
+                if self.native_foreign_support().is_some() {
+                    for solution in &mut solutions {
+                        if let Some(point) = super::curve_end_contact::contact_at_curve_end(
+                            k,
+                            &*geometry,
+                            self,
+                            working,
+                            source_handle,
+                            edge,
+                            solution,
+                            tolerance,
+                        )? {
+                            *solution = point;
+                        }
+                    }
+                }
                 // not upstream (#32350): a blend's rail along an edge whose vertex it was
                 // too far off to meet either meets that vertex or does not run along it
                 super::refused_vertex_run::settle_runs(

@@ -13,6 +13,7 @@
 //! | [`Cone::is_nurb_surface_cylinder`]           | `SmCylinder::IsNurbSurfaceCylinder` (`SmCylinder.cpp`) |
 //! | [`Cone::rebuild_step_from_nurb_parameters`]  | `SmCone::RebuildSTEPFromNURBParameters`          |
 //! | [`ellipse_trim_intervals`]                   | `sm_GetEllipseTrimIntervals` (file static)       |
+//! | `cap_past_trim_circle` (private)             | not upstream                                     |
 //! | `is_cone_point_in_trim_domain` (private)     | `sm_IsConePointInTrimDomain` (file static)       |
 //! | [`Cone::reparameterize`]                     | `SmSurfOfRevolution::Reparameterize` (inherited; its polar converter rebuild calls the cone's iso curves) |
 //! | [`Cone::trim_with_domain`]                  | `SmSurfOfRevolution::TrimWithDomain` (inherited; its conversions and NURB rebuilds call the cone's virtuals) |
@@ -115,7 +116,7 @@ use crate::geom::geom_utility::p1::{
     line_plane_intersect, line_point_distance, shell_sort_double_array,
 };
 use crate::geom::geom_utility::p2::{circle_plane_intersect, CurveIntersection};
-use crate::geom::tol::{approx_tol3d, is_zero};
+use crate::geom::tol::{approx_tol3d, contact_reach, is_zero, within_contact_tol};
 use crate::geom::vector2d::Point2;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
@@ -2491,6 +2492,37 @@ enum Inside {
     Unsure,
 }
 
+/// Not upstream: how far the section of `cone` by the plane `(point, normal)` runs past the
+/// trim circle `(centre, radius, outward)`, `outward` the side of the circle along the axis
+/// that lies outside the domain (1 or -1), where the plane cuts the circle in a chord with
+/// the middle `chord_mid`. `None` where the section leaves the circle towards the inside,
+/// or the plane holds the axis or runs along the generator below.
+///
+/// The cone and the plane are symmetric about the plane through the axis and `chord_mid`.
+/// So the section's vertex past the circle lies on the generator through the end of the
+/// circle's radius over `chord_mid`, and its tangent there is parallel to the chord. The
+/// section is convex, so that vertex is the point of the cap farthest from the chord, and
+/// its distance from `chord_mid` bounds how far any point of the cap lies from it. On a
+/// cylinder this is `δ / |cos|` for the overlap δ and the angle of the plane's normal to
+/// the axis.
+fn cap_past_trim_circle(
+    cone: &Cone,
+    (center, radius, outward): (Point3, f64, f64),
+    chord_mid: Point3,
+    (plane_point, plane_normal): (Point3, Vec3),
+) -> Option<f64> {
+    let to_chord = chord_mid - center;
+    let dir = to_chord.unitize().ok()?;
+    if radius <= to_chord.length() {
+        return None;
+    }
+    let generator = cone.rev.position.z_axis() + cone.tan_semi_angle() * dir;
+    let rim = center + radius * dir;
+    let along = line_plane_intersect(rim, generator, plane_point, plane_normal).ok()?;
+    let cap = (rim + along * generator).distance(chord_mid);
+    (along * outward > 0.0 && cap.is_finite()).then_some(cap)
+}
+
 /// The intervals (in degrees of the ellipse's STEP domain) of the ellipse
 /// `origin + x_radius cos(t) x_axis + y_radius sin(t) y_axis`, known to lie on the
 /// cone, that are inside the cone trimmed to its NURB domain `uv_domain`
@@ -2521,6 +2553,54 @@ pub fn ellipse_trim_intervals(
     cone: &Cone,
     uv_domain: &Extent2d,
     tol: f64,
+) -> Result<Vec<Extent1d>> {
+    ellipse_trim_intervals_in_contact(
+        k,
+        ellipse_origin,
+        ellipse_x_axis,
+        ellipse_y_axis,
+        ellipse_x_radius,
+        ellipse_y_radius,
+        ellipse_start_ang_deg,
+        ellipse_end_ang_deg,
+        cone,
+        uv_domain,
+        tol,
+        0.0,
+    )
+}
+
+/// [`ellipse_trim_intervals`] where an ellipse that runs past a trim circle by up to
+/// `contact_tol` (not proved past it, `within_contact_tol`), with an end of the sweep
+/// between its two crossings of that circle, touches the circle at that end and is not cut
+/// at a crossing; zero is upstream's.
+///
+/// Not upstream: the ellipse's plane, a hair inside the trim circle, crosses it at two
+/// points `2√(2rδ)` apart for the circle's radius `r` and the overlap δ. The edges on that
+/// circle and on the plane's side touch at one point by the contact rule
+/// (docs/booleans.md §6), and where the sweep ends between the crossings that point is its
+/// end, so an ellipse cut at a crossing ended `√(2rδ)` from the only vertex there (4.5e-4 mm
+/// at r = 50 and δ = 2e-9). The part of the ellipse past the circle is the cap
+/// [`cap_past_trim_circle`] measures. Where the sweep runs on past both crossings they stay:
+/// both lie on the circle's edge, which is split at them.
+///
+/// # Errors
+///
+/// As [`ellipse_trim_intervals`].
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream function
+pub(super) fn ellipse_trim_intervals_in_contact(
+    k: &Kernel,
+    ellipse_origin: Point3,
+    ellipse_x_axis: Vec3,
+    ellipse_y_axis: Vec3,
+    ellipse_x_radius: f64,
+    ellipse_y_radius: f64,
+    ellipse_start_ang_deg: f64,
+    ellipse_end_ang_deg: f64,
+    cone: &Cone,
+    uv_domain: &Extent2d,
+    tol: f64,
+    contact_tol: f64,
 ) -> Result<Vec<Extent1d>> {
     // init output
     let mut ivls = Vec::new();
@@ -2625,6 +2705,65 @@ pub fn ellipse_trim_intervals(
             }
         }
     }
+    // Not upstream: a trim circle that the ellipse passes by no more than the contact
+    // tolerance touches it at the end of the sweep that lies between the crossings, and
+    // `reach` is how far past that end of the domain the ellipse runs.
+    let mut reach = [0.0, 0.0]; // [bottom, top]
+    if contact_tol > 0.0 {
+        let [bot_reach, top_reach] = &mut reach;
+        for (tsect, center, radius, outward, sweep_ends, reach) in [
+            (
+                &mut tsect2,
+                center_bot,
+                bot_radius,
+                -1.0,
+                [corner0, corner2],
+                bot_reach,
+            ),
+            (
+                &mut tsect1,
+                center_top,
+                top_radius,
+                1.0,
+                [corner1, corner3],
+                top_reach,
+            ),
+        ] {
+            let CurveIntersection::Points(points) = tsect else {
+                continue;
+            };
+            let [a, b] = points[..] else {
+                continue;
+            };
+            let half = (b - a) / 2.0;
+            let chord_mid = a + half;
+            let size = center.max_dimension() + radius.abs();
+            // (as `Ellipse::touch_at_an_end` takes an end: on the stretch between the
+            // crossings, to the contact tolerance past either of them)
+            let outside = (chord_mid - center).unitize_or_z();
+            let on_stretch = |end: Point3| {
+                let from_mid = end - chord_mid;
+                from_mid.dot(half).abs() <= half.length() * (half.length() + contact_tol)
+                    && from_mid.dot(outside) >= -contact_tol
+            };
+            if !sweep_ends.into_iter().any(on_stretch) {
+                continue;
+            }
+            let cap = cap_past_trim_circle(
+                cone,
+                (center, radius, outward),
+                chord_mid,
+                (ellipse_origin, ellipse_z),
+            );
+            if cap.is_some_and(|cap| within_contact_tol(cap, contact_tol, size))
+                && !within_contact_tol(radius + chord_mid.distance(center), contact_tol, size)
+            {
+                points.clear();
+                *reach = contact_reach(contact_tol, size);
+            }
+        }
+    }
+    let [bot_reach, top_reach] = reach;
     let coincident = matches!(tsect1, CurveIntersection::Coincident)
         || matches!(tsect2, CurveIntersection::Coincident);
 
@@ -2672,7 +2811,16 @@ pub fn ellipse_trim_intervals(
         (corner0, start_line_vec, param0, start_param_tol),
         (corner2, end_line_vec, param1, end_param_tol),
     ] {
-        if coincident || (param >= 0.0 - param_tol && param <= 1.0 + param_tol) {
+        // (past an end the ellipse touches, only the cap lies, so a seam that crosses the
+        // ellipse there crosses it at the touch)
+        let past = |reach: f64| {
+            if reach > 0.0 {
+                max2(param_tol, reach / line_vec.length())
+            } else {
+                param_tol
+            }
+        };
+        if coincident || (param >= 0.0 - past(bot_reach) && param <= 1.0 + past(top_reach)) {
             let point = line_start + param * line_vec;
             xsect_angle.push(full_ellipse.step_inversion(k, point, false, 0.0).0);
         }
@@ -2706,6 +2854,17 @@ pub fn ellipse_trim_intervals(
         Ok((start, next_ang))
     };
 
+    // (a midpoint on the cap past a touched end is inside)
+    let mut class_domain = anal_uv_domain;
+    if bot_reach > 0.0 || top_reach > 0.0 {
+        class_domain = Extent2d::from_bounds(
+            anal_uv_domain.min().x,
+            bot_height - bot_reach,
+            anal_uv_domain.max().x,
+            top_height + top_reach,
+        );
+    }
+
     // now classify the segment midPoints as in/out
     let scaled_ang_zero = EFF_ZERO * 100.0 * 360.0;
     let mut inside = Vec::with_capacity(cnt);
@@ -2724,7 +2883,7 @@ pub fn ellipse_trim_intervals(
 
         // Remember if segment MidPointUV is within cone trim boundaries
         inside.push(
-            if is_cone_point_in_trim_domain(k, cone, &anal_uv_domain, mid_point, tol)? {
+            if is_cone_point_in_trim_domain(k, cone, &class_domain, mid_point, tol)? {
                 Inside::Yes
             } else {
                 Inside::No
@@ -4380,6 +4539,90 @@ mod tests {
         // the circle lies in no seam-line plane crossing: the result is whatever the
         // classification gives, but it must not fail
         assert!(ivls.is_ok());
+    }
+
+    /// The intervals in which the plane through `(r - lens, 0, 0)`, leaning in from there by
+    /// 1 in 10, cuts a cylinder of radius 50 and height 16 standing on z = 0, of the given
+    /// sweep (degrees from +x), and the angle at which it crosses the lower rim.
+    fn leaning_plane_past_the_rim(
+        lens: f64,
+        sweep: (f64, f64),
+        contact: f64,
+    ) -> (Vec<Extent1d>, f64) {
+        let k = kernel();
+        let r = 50.0;
+        let mut cyl = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            r,
+            r,
+            sweep.0,
+            sweep.1,
+            16.0,
+            false,
+            false,
+            false,
+        );
+        cyl.make_nurb(&k).unwrap();
+        // x = r - lens - z / 10: on the axis at z = 10 (r - lens), lowest at x = r
+        let x_axis = Vec3::new(1.0, 0.0, -10.0) * (1.0 / 101.0_f64.sqrt());
+        let ivls = ellipse_trim_intervals_in_contact(
+            &k,
+            Vec3::new(0.0, 0.0, 10.0 * (r - lens)),
+            x_axis,
+            Vec3::new(0.0, 1.0, 0.0),
+            r * 101.0_f64.sqrt(),
+            r,
+            0.0,
+            360.0,
+            &cyl,
+            &cyl.rev().base().natural_uv_domain(),
+            5e-6,
+            contact,
+        )
+        .unwrap();
+        // at the angle t the ellipse is at z = 10 (r - lens - r cos t), 0 on the rim
+        (ivls, det::acos((r - lens) / r).to_degrees())
+    }
+
+    /// Whether an interval ends at `angle` (degrees, a whole turn apart being the same).
+    fn cut_at(ivls: &[Extent1d], angle: f64) -> bool {
+        ivls.iter().flat_map(|i| [i.min(), i.max()]).any(|end| {
+            let off = (end - angle).rem_euclid(360.0);
+            off.min(360.0 - off) < 1e-7
+        })
+    }
+
+    /// A sweep that starts between the rim's two crossings: with the contact rule the ellipse
+    /// is one arc from the sweep's end, and without it, or past the contact tolerance, it is
+    /// cut at the crossing.
+    #[test]
+    fn an_ellipse_past_the_rim_in_contact_starts_at_the_end_of_the_sweep() {
+        for (lens, contact, touches) in [
+            (2e-9, 1e-5, true),
+            // the cap is lens * sqrt(101) deep: 9.05e-6 and 1.106e-5
+            (9e-7, 1e-5, true),
+            (1.1e-6, 1e-5, false),
+            (2e-9, 0.0, false),
+        ] {
+            let (ivls, crossing) = leaning_plane_past_the_rim(lens, (0.0, 40.0), contact);
+            assert_eq!(cut_at(&ivls, crossing), !touches, "{lens:e}: {ivls:?}");
+            if touches {
+                assert_eq!(ivls.len(), 1, "{lens:e}: {ivls:?}");
+                assert!(cut_at(&ivls, 0.0), "{lens:e}: {ivls:?}");
+            }
+        }
+    }
+
+    /// A sweep that runs on past both crossings keeps them: they lie on the rim's own edge.
+    #[test]
+    fn an_ellipse_past_the_middle_of_a_rim_keeps_both_crossings() {
+        let (ivls, crossing) = leaning_plane_past_the_rim(2e-9, (-40.0, 40.0), 1e-5);
+        assert!(
+            cut_at(&ivls, crossing) && cut_at(&ivls, -crossing),
+            "{ivls:?}"
+        );
     }
 
     /// WR-490: the trim intervals of an ellipse on a cylinder r 10, h 100 trimmed to
