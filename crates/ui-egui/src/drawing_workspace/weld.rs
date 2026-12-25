@@ -11,13 +11,13 @@ use cad_values::{Seg2, Vec2};
 use solidcraft_engine::geom::prelude::*;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::Controls;
-use solidcraft_engine::doc::drawing::weld::drawn_convention;
+use solidcraft_engine::doc::drawing::weld::{AWS_PROFILE, drawn_convention};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::text::TextRun;
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
-use solidcraft_feature_weld::symbol_drawing::{Contour, Kind, Size, Weld, WeldSide};
+use solidcraft_feature_weld::symbol_drawing::{Contour, Convention, Kind, Size, Weld, WeldSide};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
 
@@ -494,15 +494,26 @@ fn commit(app: &mut SolveApp) -> bool {
     }
 }
 
+fn convention_label(convention: Convention) -> &'static str {
+    match convention {
+        Convention::Iso2553_2019A { .. } => tr!("ui.drawing_manual_weld.drawn_iso_a"),
+        Convention::Iso2553_2019B => tr!("ui.drawing_manual_weld.drawn_iso_b"),
+        Convention::AwsA2_4_2020 => tr!("ui.drawing_manual_weld.drawn_aws"),
+    }
+}
+
 /// The manual weld symbol tool's panel.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let is_aws = app
+    let (is_aws, active_profile) = app
         .session
         .drawing("drawing.inspect")
         .ok()
-        .is_some_and(|d| d.drafting_profile().id == solidcraft_engine::doc::drawing::weld::AWS_PROFILE);
+        .map(|d| (d.drafting_profile().id == AWS_PROFILE, d.drafting_profile().clone()))
+        .unzip();
+    let is_aws = is_aws.unwrap_or(false);
     let Some(mut draft) = app.drawing_workspace.weld.take() else { return };
     let mut action = None;
+    let space = Tokens::get().space_8;
     super::inset(ui, |ui| {
         let step = if draft.picking() {
             tr!("ui.drawing_manual_weld.pick")
@@ -522,11 +533,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             });
         }
+        ui.add_space(space);
         ui.separator();
+        ui_kit::section_heading(ui, tr!("ui.drawing_manual_weld.section_weld"));
         let before = (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut draft.arrow_side, tr!("ui.drawing_manual_weld.arrow_side"));
-            ui.checkbox(&mut draft.other_side, tr!("ui.drawing_manual_weld.other_side"));
+        ui_kit::row(ui, tr!("ui.drawing_manual_weld.side"), |ui| {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut draft.arrow_side, tr!("ui.drawing_manual_weld.arrow_side"));
+                ui.checkbox(&mut draft.other_side, tr!("ui.drawing_manual_weld.other_side"));
+            });
         });
         let kind_index = KINDS.iter().position(|k| *k == draft.kind).unwrap_or(0);
         let kind_labels: Vec<&'static str> = KINDS.iter().map(|k| kind_label(*k)).collect();
@@ -536,12 +551,15 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             draft.kind = *kind;
         }
         let size_before = draft.size_mm.clone();
-        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.size"), &mut draft.size_mm, "");
+        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.size"), &mut draft.size_mm, tr!("ui.drawing_manual_weld.optional_hint"));
         if draft.kind == Kind::Fillet {
-            ui.checkbox(&mut draft.size_is_throat, tr!("ui.drawing_manual_weld.size_throat"));
+            let mut meaning = usize::from(draft.size_is_throat);
+            let meaning_labels = [tr!("ui.drawing_manual_weld.size_leg"), tr!("ui.drawing_manual_weld.size_throat")];
+            ui_kit::choice_row(ui, tr!("ui.drawing_manual_weld.size_meaning"), "drawing_manual_weld_size_meaning", &mut meaning, &meaning_labels);
+            draft.size_is_throat = meaning == 1;
         }
         let length_before = draft.length_mm.clone();
-        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.length"), &mut draft.length_mm, "");
+        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.length"), &mut draft.length_mm, tr!("ui.drawing_manual_weld.optional_hint"));
         let contour_index = CONTOURS.iter().position(|c| *c == draft.contour).unwrap_or(0);
         let contour_labels: Vec<&'static str> = CONTOURS.iter().map(|c| contour_label(*c)).collect();
         let mut chosen_contour = contour_index;
@@ -549,24 +567,36 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if let Some(contour) = CONTOURS.get(chosen_contour) {
             draft.contour = *contour;
         }
+        ui.add_space(space);
+        ui_kit::section_heading(ui, tr!("ui.drawing_manual_weld.section_marks"));
         ui.horizontal(|ui| {
             ui.checkbox(&mut draft.all_around, tr!("ui.drawing_manual_weld.all_around"));
             ui.checkbox(&mut draft.field_weld, tr!("ui.drawing_manual_weld.field_weld"));
         });
+        let tail_before = draft.tail.clone();
+        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.tail"), &mut draft.tail, tr!("ui.drawing_manual_weld.tail_hint"));
+        ui.add_space(space);
+        ui_kit::section_heading(ui, tr!("ui.drawing_manual_weld.section_standard"));
+        if let Some(profile) = &active_profile {
+            let convention = drawn_convention(profile, draft.system_b);
+            ui_kit::row(ui, tr!("ui.drawing_manual_weld.drawn_as"), |ui| {
+                ui_kit::text(ui, convention_label(convention), ui_kit::Text::Note("drawing_manual_weld_convention"));
+            });
+        }
         ui.checkbox(&mut draft.system_b, tr!("ui.drawing_manual_weld.system_b"));
         if is_aws && draft.system_b {
             ui_kit::text(ui, tr!("ui.drawing_manual_weld.system_b_aws_note"), ui_kit::Text::Note("drawing_manual_weld_aws_note"));
         }
-        let tail_before = draft.tail.clone();
-        ui_kit::text_row(ui, tr!("ui.drawing_manual_weld.tail"), &mut draft.tail, "");
         let after = (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
         if after != before || draft.size_mm != size_before || draft.length_mm != length_before || draft.tail != tail_before {
             draft.refused = None;
         }
         if let Some(problem) = draft.problem() {
+            ui.add_space(space);
             ui_kit::text(ui, &problem, ui_kit::Text::Note("drawing_manual_weld_problem"));
         }
         let ready = draft.build_weld().is_ok() && !draft.picking() && !draft.placing();
+        ui.add_space(space);
         ui.separator();
         action = footer(ui, draft.editing.is_some(), ready);
     });
