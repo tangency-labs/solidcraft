@@ -136,7 +136,9 @@ A 40 × 20 × 10 mm block of 10.32 g with a corner at the origin, about its bott
 A picked point is in world coordinates, where the design has the part; an exploded view does not
 move it. Of a part placed several times, the pick is on the placement it touches. Where two of
 them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
-(Block:2)`), says which. A pick that finds no edge, face or vertex, or an edge with no axis, is
+(Block:2)`), says which. A sketch line or construction geometry
+of the part measured is the one of the placement measured; of any other part it is where the
+view draws it. A pick that finds no edge, face or vertex, or an edge with no axis, is
 refused with the reason and gives no value. While `total.inertia_g_mm2` is null, the inertia about
 an axis or a point is null too, and `total.inertia_omitted_bodies` names the bodies it needs.
 

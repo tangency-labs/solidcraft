@@ -3708,6 +3708,23 @@ pub(crate) fn several_bodies_have_face(st: &ModelState, name: &str) -> bool {
     legacy_name(name).is_none() && st.bodies.iter().filter(|b| !b.body.is_mesh() && body_has_exact_face_named(b, name)).nth(1).is_some()
 }
 
+/// Where [`several_bodies_have_face`]: the body and the face of it called `name` that `p` lies on,
+/// within [`pick_reach`], and nearest to by the exact trimmed faces, where [`locate_face`] measures
+/// to the drawn triangles. `None` when `p` is on none of them, or when a body that has the name
+/// can't say which face of it is meant.
+pub(crate) fn named_face_at<'a>(st: &'a ModelState, name: &str, p: Vec3) -> Option<(&'a ModelBody, usize)> {
+    use solidcraft_kernel::{Members, point_closest};
+    let mut nearest: Option<(&ModelBody, usize, f64)> = None;
+    for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body_has_exact_face_named(b, name)) {
+        let face = locate_in(std::iter::once((i, b)), name, Some(p)).ok()?.face;
+        let distance = point_closest(p, &b.body, Members::Faces(&[face])).ok()??.distance;
+        if distance <= pick_reach(b) && nearest.is_none_or(|(.., least)| distance < least) {
+            nearest = Some((b, face, distance));
+        }
+    }
+    nearest.map(|(b, face, _)| (b, face))
+}
+
 /// Whether some face of a body is exactly the face a stored name names (see [`face_has_name`]).
 pub(crate) fn body_has_face_named(b: &ModelBody, name: &str) -> bool {
     if legacy_name(name).is_some() {

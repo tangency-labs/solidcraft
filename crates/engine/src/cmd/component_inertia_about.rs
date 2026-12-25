@@ -6,7 +6,7 @@ use cad_geom::mass;
 use cad_values::Vec3;
 use serde_json::{Map, Value, json};
 use solidcraft_doc::construct::{self, ConstructGeom, DatumItem, DatumRef, GeoRef};
-use solidcraft_doc::{DocError, FeatureKind, ModelState};
+use solidcraft_doc::{DocError, FeatureKind, Mat, ModelState, apply_point, apply_vector, mat_inverse, mat_mul};
 use solidcraft_geom::inertia::{self, Tensor3};
 
 use crate::cmd::construct::{GeoForm, GeoFormError, construction_feature, geo_form, is_model_axis, is_sketch_curve_ref, stored_axis_key};
@@ -105,12 +105,12 @@ pub(super) enum About {
 }
 
 impl About {
-    /// The point or line `about` in `p` names, where the properties commands measure the bodies.
-    /// An error says why there is none: a pick whose edge or vertex is gone is never read as
-    /// another one near it.
-    pub(super) fn read(s: &Session, p: &Value, cmd: &str) -> Result<Option<About>> {
+    /// The point or line `about` in `p` names, where the properties commands measure the bodies
+    /// of the placement `path` (empty: the whole design). An error says why there is none: a pick
+    /// whose edge or vertex is gone is never read as another one near it.
+    pub(super) fn read(s: &Session, p: &Value, path: &[u64], cmd: &str) -> Result<Option<About>> {
         let Some(form) = p.get("about").map(about_form).transpose().map_err(|why| bad(cmd, why))?.flatten() else { return Ok(None) };
-        let place = Place { s, cmd };
+        let place = Place { s, path, cmd };
         Ok(Some(match form {
             AboutForm::Point(at) => About::Point(at),
             AboutForm::PointRef(point) => About::Point(place.point(point)?),
@@ -146,6 +146,8 @@ impl About {
 /// Finds what `about` names in the design placed as the properties commands measure it.
 struct Place<'a> {
     s: &'a Session,
+    /// The placement measured: occurrence ids from the top of the design.
+    path: &'a [u64],
     cmd: &'a str,
 }
 
@@ -174,6 +176,24 @@ impl Place<'_> {
         let mut placed = solidcraft_doc::PlacedBodies::default();
         let world = solidcraft_doc::world_state_moved_reusing_keeping_forms(&s.doc, &s.model.state(), &moves, &mut placed);
         s.authored_sketches_with(world.map_err(|e| self.refuse(e))?, &moves).map(Arc::new)
+    }
+
+    /// The move from `drawn`, the placement of `component` that [`Place::world`] has its sketches
+    /// or its construction geometry at, to the placement measured. `None` where they stay as they
+    /// are drawn: that is the placement measured, or it is not one of `component` nor inside one.
+    fn from_drawn(&self, component: u64, drawn: &[u64]) -> Option<Mat> {
+        let moves = self.s.uncaptured_moves();
+        let world = |path: &[u64]| self.s.occurrence_placement_with(path, &moves).ok().filter(|p| p.component == component).map(|p| p.world);
+        let (path, measured) = (1..=self.path.len()).filter_map(|n| self.path.get(..n)).find_map(|path| Some((path, world(path)?)))?;
+        if path == drawn {
+            return None;
+        }
+        Some(mat_mul(&measured, &mat_inverse(&world(drawn)?)?))
+    }
+
+    /// The component of the sketch or construction feature `feature`; 0 for the design's own.
+    fn component_of(&self, feature: u64) -> u64 {
+        self.s.doc.feature(feature).map_or(0, |f| f.component)
     }
 
     /// [`Place::world`] for a pick on the model; with `body` in it, that body alone. Every
@@ -245,7 +265,13 @@ impl Place<'_> {
         }
         if is_sketch_curve_ref(axis) {
             let line = super::super::construct::geo(self.s, Some(axis), self.cmd, "about")?;
-            return construct::measured_axis(&self.s.doc, &*self.world()?, &line).map_err(|e| self.lost(e, "sketch line"));
+            let (origin, direction) = construct::measured_axis(&self.s.doc, &*self.world()?, &line).map_err(|e| self.lost(e, "sketch line"))?;
+            let GeoRef::SketchCurve { sketch, .. } = line else { return Ok((origin, direction)) };
+            let component = self.component_of(sketch);
+            return Ok(match self.from_drawn(component, &self.s.feature_path(component)) {
+                Some(m) => (apply_point(&m, origin), construct::canonical_dir(apply_vector(&m, direction))),
+                None => (origin, direction),
+            });
         }
         if !axis.is_object() {
             return Err(bad(self.cmd, AXIS_FORMS));
@@ -277,14 +303,18 @@ impl Place<'_> {
         }
     }
 
-    /// Construction geometry where its component stands now.
+    /// Construction geometry where its component stands now: at the placement measured, if that
+    /// is one of the component's or inside one, else where the world state has it.
     fn construction(&self, feature: u64) -> Result<ConstructGeom> {
-        self.world()?.construct.iter().find(|c| c.feature == feature).map(|c| c.geom.clone()).ok_or_else(|| {
+        let geom = self.world()?.construct.iter().find(|c| c.feature == feature).map(|c| c.geom.clone()).ok_or_else(|| {
             self.refuse(format_args!(
                 "`{}` is not in the model now: it is suppressed, rolled back, failed or deleted",
                 self.s.doc.feature_label(feature)
             ))
-        })
+        })?;
+        let component = self.component_of(feature);
+        let moved = self.from_drawn(component, &self.s.doc.first_placed_path(component));
+        Ok(moved.map_or_else(|| geom.clone(), |m| geom.placed(&m)))
     }
 
     /// An origin item of the placement its key names, where that placement is measured.
