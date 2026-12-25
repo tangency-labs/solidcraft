@@ -19,7 +19,7 @@
 //! `MAX_CONVERSION_DEPTH` (was the literal 4). Otherwise only formatting and doc comments on every
 //! public item.
 
-use super::p21::{Exchange, Param};
+use super::p21::{Entity, Exchange, Param};
 
 /// Most `CONVERSION_BASED_UNIT` links followed from one unit (a unit defined from a unit defined
 /// from …); a deeper chain, or a cycle, reads as no unit.
@@ -93,6 +93,19 @@ pub fn unit_factor(ex: &Exchange, id: u64) -> Option<(UnitKind, f64)> {
     factor(ex, id, 0)
 }
 
+/// The value and unit of the conversion factor `m` of a `CONVERSION_BASED_UNIT`: the parameters of
+/// its measure record (the record named `...MEASURE_WITH_UNIT` that holds both), whichever record a
+/// complex factor lists first. ISO 10303-21 lists a complex instance's records in alphabetical
+/// order, so an inch can be written with an empty `LENGTH_MEASURE_WITH_UNIT()` before the
+/// `MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#mm)` that holds its size (#33773). A factor with no
+/// such record gives its first record's parameters.
+fn measure_params(m: &Entity) -> &[Param] {
+    m.records
+        .iter()
+        .find(|r| r.name.ends_with("MEASURE_WITH_UNIT") && r.params.len() >= 2)
+        .map_or_else(|| m.params(), |r| &r.params[..])
+}
+
 fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     if depth > MAX_CONVERSION_DEPTH {
         return None;
@@ -115,7 +128,7 @@ fn factor(ex: &Exchange, id: u64, depth: usize) -> Option<(UnitKind, f64)> {
     }
     if let Some(cb) = e.record("CONVERSION_BASED_UNIT") {
         let m = ex.get(cb.get(1)?.as_ref_id()?)?;
-        let mp = m.params();
+        let mp = measure_params(m);
         let v = mp.first()?.as_f64()?;
         let (_, f) = factor(ex, mp.get(1)?.as_ref_id()?, depth + 1)?;
         let x = v * f;
@@ -481,5 +494,19 @@ mod tests {
             "#20,#21,#99",
         );
         assert_eq!(c.uncertainty, Some(1e-4 * (1e-3 * 1000.0)));
+    }
+
+    #[test]
+    fn complex_inch_factor_is_read_from_its_measure_record() {
+        let c = ctx(
+            &format!(
+                "{MM}#6=(LENGTH_MEASURE_WITH_UNIT()MEASURE_WITH_UNIT(LENGTH_MEASURE(25.4),#1));\
+                 #7=(CONVERSION_BASED_UNIT('INCH',#6)LENGTH_UNIT()NAMED_UNIT(#8));\
+                 #8=DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.);"
+            ),
+            "#7",
+            "",
+        );
+        assert_eq!(c.units.len, 25.4);
     }
 }
