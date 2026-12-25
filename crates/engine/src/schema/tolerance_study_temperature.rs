@@ -6,31 +6,81 @@ use serde::{Deserialize, Serialize};
 
 use super::tolerance_study::{StudyClosingInput, StudyRequirement, StudyRequirementLimit, StudyVariableInput, StudyViolation};
 
-/// A temperature in °C: `at`, or a range from `min` to `max`.
+/// A dimension that does not grow with temperature.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyNoExpansion {
+    /// Its author decided so. A missing entry is never taken as this.
+    None,
+}
+
+/// A typed coefficient of expansion.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyTypedExpansion {
+    /// Linear coefficient of expansion per kelvin: 0.000012 for 12 µm/(m·K).
+    #[schemars(range(min = -0.001, max = 0.001))]
+    pub per_k: f64,
+    /// Where the value comes from, such as `supplier sheet` (at most 200 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// How a dimension grows with temperature: a typed coefficient, or `none`.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged, expecting = "`expansion` must be {\"per_k\": number, \"note\"?: text} or \"none\"")]
+pub enum StudyExpansion {
+    /// It does not grow.
+    None(StudyNoExpansion),
+    /// By a typed value.
+    Typed(StudyTypedExpansion),
+}
+
+/// The unit of a temperature.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+pub enum StudyTemperatureUnit {
+    /// °C.
+    C,
+    /// °F.
+    F,
+    /// Kelvin.
+    K,
+}
+
+/// One temperature.
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyFixedTemperature {
+    /// From absolute zero to 2000 °C.
+    pub value: f64,
+    /// `C`, `F` or `K`.
+    pub unit: StudyTemperatureUnit,
+}
+
+/// A temperature (`value`) or a range (`from`, `to`), from absolute zero to 2000 °C.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudyTemperature {
-    /// A fixed temperature in °C. Cannot be combined with `min` or `max`.
+    /// A fixed temperature. Cannot be combined with `from` or `to`.
     #[serde(default)]
-    #[schemars(range(min = -273.15, max = 2000.0))]
-    pub at: Option<f64>,
-    /// Lowest temperature of a range in °C. Needs `max`.
+    pub value: Option<f64>,
+    /// The lowest temperature of a range. Needs `to`.
     #[serde(default)]
-    #[schemars(range(min = -273.15, max = 2000.0))]
-    pub min: Option<f64>,
-    /// Highest temperature of a range in °C. Needs `min` and must not be below it.
+    pub from: Option<f64>,
+    /// The highest temperature of a range. Needs `from` and must not be below it.
     #[serde(default)]
-    #[schemars(range(min = -273.15, max = 2000.0))]
-    pub max: Option<f64>,
+    pub to: Option<f64>,
+    /// `C`, `F` or `K`.
+    pub unit: StudyTemperatureUnit,
 }
 
-/// A part with a temperature of its own.
+/// Variables with a temperature of their own.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct StudyPartTemperature {
-    /// The part, as at least one variable names it.
-    pub part: String,
-    /// Its temperature. A range varies on its own, whatever the other parts do.
+pub struct StudyOtherTemperature {
+    /// The variables' names. They warm together, as the dimensions of one part do.
+    pub variables: Vec<String>,
+    /// Their temperature. A range varies on its own, whatever the other variables do.
     pub temperature: StudyTemperature,
 }
 
@@ -39,21 +89,21 @@ pub struct StudyPartTemperature {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ToleranceStudyTemperatureParams {
-    /// 1 to 256 input dimensions, given at the reference temperature. Each needs `expansion`.
+    /// 1 to 256 input dimensions, given at the reference temperature. Each needs `expansion`
+    /// unless every temperature of the request is the reference temperature.
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to evaluate.
     pub closing_dimensions: Vec<StudyClosingInput>,
-    /// The temperature in °C at which the variables' sizes hold. Default: 20.
+    /// The temperature at which the variables' sizes hold. Default: 20 °C.
     #[serde(default)]
-    #[schemars(range(min = -273.15, max = 2000.0))]
-    pub reference_temperature: Option<f64>,
-    /// The temperature shared by all variables whose part is not in `part_temperatures`. A range
-    /// warms them together. Default: the reference temperature. Give this, `part_temperatures` or both.
+    pub reference_temperature: Option<StudyFixedTemperature>,
+    /// The temperature of all variables that `other_temperatures` does not name. A range warms
+    /// them together. Default: the reference temperature. Give this, `other_temperatures` or both.
     #[serde(default)]
     pub temperature: Option<StudyTemperature>,
-    /// Up to 256 parts with temperatures of their own.
+    /// Up to 256 other temperatures for single variables.
     #[serde(default)]
-    pub part_temperatures: Option<Vec<StudyPartTemperature>>,
+    pub other_temperatures: Option<Vec<StudyOtherTemperature>>,
 }
 
 /// One variable at its temperatures.
@@ -61,11 +111,9 @@ pub struct ToleranceStudyTemperatureParams {
 pub struct StudyVariableTemperature {
     /// The variable's name.
     pub name: String,
-    /// The entry of `part_temperatures` it follows. Absent when it has the shared temperature.
+    /// Its expansion, as the request gives it.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part: Option<String>,
-    /// Its coefficient of expansion in µm/(m·K).
-    pub expansion: f64,
+    pub expansion: Option<StudyExpansion>,
     /// Its lowest temperature in °C.
     pub min_temperature: f64,
     /// Its highest temperature in °C. The same as `min_temperature` for a fixed one.
@@ -87,14 +135,32 @@ pub struct StudyAtReference {
     pub max: f64,
 }
 
-/// The temperature of one part, or the shared one.
+/// The temperature of some variables, or the shared one.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyTemperatureOf {
-    /// The part. Absent for the shared temperature.
+    /// The variables of an entry of `other_temperatures`. Absent for the shared temperature.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part: Option<String>,
+    pub variables: Option<Vec<String>>,
     /// In °C.
     pub temperature: f64,
+}
+
+/// What the growth of one variable does to a closing dimension.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StudyGrowth {
+    /// The variable's name.
+    pub variable: String,
+    /// How far its growth from the reference temperature moves the nominal value, in mm, with its sign.
+    pub shift: f64,
+}
+
+/// What the limits `min` and `max` of a closing dimension are.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyTemperatureBound {
+    /// Proven: the dimension is a straight line in every size and temperature, so checking the
+    /// ends of the ranges covers everything between.
+    Proven,
 }
 
 /// The smallest or the largest value over all temperatures and limits.
@@ -106,6 +172,8 @@ pub struct StudyTemperatureExtreme {
     pub nominal: f64,
     /// The temperatures at which it occurs, one entry a temperature the equation depends on.
     pub temperatures: Vec<StudyTemperatureOf>,
+    /// What each variable's growth adds, in the equation's order.
+    pub growth: Vec<StudyGrowth>,
 }
 
 /// On which side of a temperature a limit is violated.
@@ -118,20 +186,32 @@ pub enum StudyTemperatureSide {
     Below,
 }
 
-/// The temperature at which the worst case reaches a limit of the requirement.
+/// Which value of a closing dimension reaches a limit.
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum StudyCrossingValue {
+    /// The worst case, tolerances included.
+    WorstCase,
+    /// The value with every variable at its nominal size.
+    Nominal,
+}
+
+/// The temperature at which a closing dimension reaches a limit of its requirement.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyTemperatureCrossing {
     /// Which limit.
     pub limit: StudyRequirementLimit,
     /// The limit's value in mm.
     pub required: f64,
-    /// Whose temperature. Absent for the shared one. Every other part keeps the temperature listed
-    /// at `min` for the lower limit, at `max` for the upper one.
+    /// Which value reaches it.
+    pub value: StudyCrossingValue,
+    /// Whose temperature. Absent for the shared one. Every other one stays as listed at `min` for
+    /// the lower limit, at `max` for the upper one.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub part: Option<String>,
+    pub variables: Option<Vec<String>>,
     /// In °C. It may lie outside the temperatures of the request.
     pub temperature: f64,
-    /// On which side of it the limit is violated.
+    /// On which side of it the value is past the limit.
     pub violated: StudyTemperatureSide,
 }
 
@@ -142,6 +222,8 @@ pub struct StudyClosingTemperature {
     pub name: String,
     /// Its values at the reference temperature, for comparison. They are not checked.
     pub reference: StudyAtReference,
+    /// What `min` and `max` are.
+    pub bound: StudyTemperatureBound,
     /// Its smallest value.
     pub min: StudyTemperatureExtreme,
     /// Its largest value.
@@ -154,8 +236,9 @@ pub struct StudyClosingTemperature {
     pub satisfied: Option<bool>,
     /// The violated limits, `min` before `max`. Sizes and shifts are at the temperatures listed there.
     pub violations: Vec<StudyViolation>,
-    /// Where the worst case reaches a limit, one entry a limit and temperature. No entry where the
-    /// temperature does not move the dimension or the limit is not reached from -273.15 to 2000 °C.
+    /// Where the worst case and the nominal value reach a limit, one entry a limit and temperature.
+    /// No entry where the temperature does not move the dimension, the limit is not reached between
+    /// absolute zero and 2000 °C, or a variable has no `expansion`.
     pub crossings: Vec<StudyTemperatureCrossing>,
 }
 

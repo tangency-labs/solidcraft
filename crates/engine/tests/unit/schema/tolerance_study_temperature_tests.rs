@@ -10,17 +10,17 @@ const CMD: &str = "tolerance.study.temperature";
 fn request(requirement: &Value) -> Value {
     json!({
         "variables": [
-            {"name": "Bore", "nominal": 10, "tolerance": 0.01, "part": "Housing", "expansion": 12},
-            {"name": "Pin", "nominal": 10, "tolerance": 0.01, "expansion": 23}
+            {"name": "Bore", "nominal": 10, "tolerance": 0.01, "expansion": {"per_k": 0.000012, "note": "supplier sheet"}},
+            {"name": "Pin", "nominal": 10, "tolerance": 0.01, "expansion": "none"}
         ],
         "closing_dimensions": [{
             "name": "Play",
             "equation": {"kind": "linear", "terms": [{"variable": "Bore"}, {"variable": "Pin", "coefficient": -1}]},
             "requirement": requirement
         }],
-        "reference_temperature": 23,
-        "temperature": {"at": 40},
-        "part_temperatures": [{"part": "Housing", "temperature": {"min": -20, "max": 60}}]
+        "reference_temperature": {"value": 73.4, "unit": "F"},
+        "temperature": {"value": 313.15, "unit": "K"},
+        "other_temperatures": [{"variables": ["Bore"], "temperature": {"from": -20, "to": 60, "unit": "C"}}]
     })
 }
 
@@ -28,7 +28,7 @@ fn request(requirement: &Value) -> Value {
 fn schema_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ToleranceStudyTemperatureParams>(),
-        &["closing_dimensions", "part_temperatures", "reference_temperature", "temperature", "variables"],
+        &["closing_dimensions", "other_temperatures", "reference_temperature", "temperature", "variables"],
     );
 }
 

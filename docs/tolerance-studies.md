@@ -43,15 +43,15 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 ## At another temperature
 
 Parts grow when they warm up, and parts of different materials grow by different amounts.
-`tolerance.study.temperature` takes the same study, with a coefficient of expansion for every
-variable, and evaluates it at the temperatures you give. A 100 mm bore and a 99.95 mm shaft, both
+`tolerance.study.temperature` takes the same study, says for every variable how it
+grows, and evaluates it at the temperatures you give. A 100 mm bore and a 99.95 mm shaft, both
 measured at 20 °C, at 70 °C:
 
 ```json
 {
   "variables": [
-    {"name": "Bore", "nominal": 100, "part": "Housing", "expansion": 12},
-    {"name": "Shaft", "nominal": 99.95, "part": "Rotor", "expansion": 23}
+    {"name": "Bore", "nominal": 100, "expansion": {"per_k": 0.000012}},
+    {"name": "Shaft", "nominal": 99.95, "expansion": {"per_k": 0.000023, "note": "supplier sheet"}}
   ],
   "closing_dimensions": [
     {
@@ -63,27 +63,36 @@ measured at 20 °C, at 70 °C:
       "requirement": {"min": 0}
     }
   ],
-  "temperature": {"at": 70}
+  "temperature": {"value": 70, "unit": "C"}
 }
 ```
 
 The bore grows to 100.06 mm and the shaft to 100.0649425 mm, so the gap of 0.05 mm becomes
 -0.0049425 mm. The reply also says that the gap reaches 0 at about 65.50 °C and is too small above.
 
-- **`expansion`** is in µm/(m·K), which is 1e-6/K, and is typed in: the part's material is not read.
-  Every variable needs one, also at the reference temperature. The dimension and its limits grow by
-  the same factor, `1 + expansion × 1e-6 × (temperature - reference_temperature)`.
-- **`reference_temperature`** is where the sizes hold: 20 °C unless you give another.
-- **`temperature`** is `{"at": 70}` or a range, `{"min": -20, "max": 70}`. All variables share it, so a
-  range warms them together.
-- **`part_temperatures`** gives single parts their own, as
-  `[{"part": "Housing", "temperature": {"at": 70}}]`. Heating only the bore opens the gap to 0.11 mm.
-  Ranges of different parts are independent: any combination may occur. With 20 to 70 °C for each
-  part the gap lies between -0.0649425 and 0.11 mm; with one shared range it lies between -0.0049425
-  and 0.05 mm. Without `temperature`, all other parts stay at the reference temperature.
-- **`crossings`** are the temperatures at which the worst case, tolerances included, reaches a limit of
-  the requirement. They may lie outside the temperatures of the request. With several temperatures
-  there is one entry for each, and the others stay where they are in the worst case.
+- **`expansion`** is `{"per_k": 0.000012}` for 12 µm/(m·K), with an optional `note` that says where the
+  value comes from, or `"none"` for a dimension that does not grow. It is typed in: the part's material
+  is not read. A missing entry is never taken as zero growth. It stops every request with a temperature
+  other than the reference temperature.
+- **`reference_temperature`** is where the sizes hold: 20 °C unless you give another. The dimension and
+  its limits grow by the same factor, `1 + per_k × (temperature - reference_temperature)`.
+- **`temperature`** is `{"value": 70, "unit": "C"}` or a range, `{"from": 20, "to": 70, "unit": "C"}`. The
+  unit is `C`, `F` or `K`; the reply is in °C. A range warms the variables together, so it never pairs a
+  hot shaft with a cold bore.
+- **`other_temperatures`** gives single variables another temperature, as
+  `[{"variables": ["Bore"], "temperature": {"value": 70, "unit": "C"}}]`. Heating only the bore opens the
+  gap to 0.11 mm. The variables of one entry warm together: name all dimensions of a part in one entry.
+  Ranges of two entries are independent, and any combination may occur. With 20 to 70 °C for each
+  variable the gap lies between -0.0649425 and 0.11 mm; with one shared range it lies between -0.0049425
+  and 0.05 mm. Without `temperature`, all other variables stay at the reference temperature.
+- **`bound`** is `proven`: the gap is a straight line in every size and temperature, so the ends of the
+  ranges cover everything between.
+- **`crossings`** are the temperatures at which a limit is reached, by the worst case with its tolerances
+  and by the nominal value. They may lie outside the temperatures of the request. With several
+  temperatures there is one entry for each, and the others stay where they are in the worst case.
+
+A negative gap means that the parts would overlap. It says nothing about force or stress. The parts grow
+freely and evenly: heat flow, clamping and creep are not considered.
 
 ## Refusals
 

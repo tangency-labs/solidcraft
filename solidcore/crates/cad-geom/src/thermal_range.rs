@@ -38,6 +38,9 @@ pub struct ThermalLengths {
     pub reference: f64,
     /// The groups' temperatures, in the same unit as `reference`.
     pub groups: Vec<Span>,
+    /// How far any of these temperatures may be from the one meant, such as after a conversion of
+    /// units. It only widens the bound on rounding.
+    pub temperature_error: f64,
 }
 
 /// One end of the sum's range.
@@ -52,6 +55,8 @@ pub struct ThermalEnd {
     /// How far this end moves for each degree of a group. `None` for a group that does not move
     /// it: none of its lengths is in the sum, or their movements cancel.
     pub slopes: Vec<Option<f64>>,
+    /// The same for the sum of the nominal lengths.
+    pub nominal_slopes: Vec<Option<f64>>,
 }
 
 /// Both ends of the sum's range.
@@ -97,8 +102,8 @@ impl ThermalLengths {
     }
 
     fn end(&self, terms: &[Term], cold: &LinearRange, side: Side) -> Option<ThermalEnd> {
-        // Per group: the slope, and the sum of its parts' sizes for the slope's rounding.
-        let mut slopes = vec![(0.0_f64, 0.0_f64); self.groups.len()];
+        // Per group: the slope, the nominal one, and the sum of the parts' sizes for their rounding.
+        let mut slopes = vec![[0.0_f64; 3]; self.groups.len()];
         for share in &cold.shares {
             let input = self.inputs.get(share.input)?;
             let at_lower = (share.coefficient < 0.0) == (side == Side::High);
@@ -107,19 +112,23 @@ impl ThermalLengths {
             } else {
                 input.length.upper
             };
-            slopes.get_mut(input.group)?.0 +=
-                share.coefficient * (input.length.nominal + deviation) * input.expansion;
+            let [slope, nominal, _] = slopes.get_mut(input.group)?;
+            *slope += share.coefficient * (input.length.nominal + deviation) * input.expansion;
+            *nominal += share.coefficient * input.length.nominal * input.expansion;
         }
         for term in terms {
             let input = self.inputs.get(term.input)?;
-            slopes.get_mut(input.group)?.1 +=
-                term.coefficient.abs() * reach(&input.length) * input.expansion.abs();
+            let [_, _, weight] = slopes.get_mut(input.group)?;
+            *weight += term.coefficient.abs() * reach(&input.length) * input.expansion.abs();
+        }
+        if !slopes.iter().flatten().all(|v| v.is_finite()) {
+            return None;
         }
         let temperatures: Vec<f64> = self
             .groups
             .iter()
             .zip(&slopes)
-            .map(|(span, &(slope, _))| {
+            .map(|(span, &[slope, ..])| {
                 if (slope < 0.0) == (side == Side::Low) {
                     span.max
                 } else {
@@ -140,40 +149,46 @@ impl ThermalLengths {
         let mut sum = linear_range(&lengths, terms)?;
         sum.rounding += self.growth_rounding(terms, &temperatures)?;
         let noise = (terms.len() as f64 + 8.0) * f64::EPSILON;
-        let end = ThermalEnd {
+        let noticeable = |slope: f64, weight: f64| (slope.abs() > noise * weight).then_some(slope);
+        let worst = |&[slope, _, weight]: &[f64; 3]| noticeable(slope, weight);
+        let nominal = |&[_, slope, weight]: &[f64; 3]| noticeable(slope, weight);
+        sum.rounding.is_finite().then(|| ThermalEnd {
             temperatures,
             lengths,
             sum,
-            slopes: slopes
-                .iter()
-                .map(|&(slope, weight)| (slope.abs() > noise * weight).then_some(slope))
-                .collect(),
-        };
-        (end.sum.rounding.is_finite() && slopes.iter().all(|s| s.0.is_finite() && s.1.is_finite()))
-            .then_some(end)
+            slopes: slopes.iter().map(worst).collect(),
+            nominal_slopes: slopes.iter().map(nominal).collect(),
+        })
     }
 
     /// What scaling the lengths adds to the sum's rounding. With `u = 2^-53`, the coefficient (a
     /// decimal, perhaps divided once), both temperatures, their difference and the product put
     /// `a (T - T0)` off by at most `5 u |a| (|T| + |T0|)`; adding 1 and scaling round twice more.
-    /// `8 u` covers both with the higher orders.
+    /// `8 u` covers both with the higher orders. `temperature_error` counts for both temperatures.
     fn growth_rounding(&self, terms: &[Term], temperatures: &[f64]) -> Option<f64> {
-        let mut weight = 0.0;
+        let (mut weight, mut meant) = (0.0, 0.0);
         for term in terms {
             let input = self.inputs.get(term.input)?;
             let at = temperatures.get(input.group)?;
             let warmth = input.expansion.abs() * (at.abs() + self.reference.abs());
-            weight += term.coefficient.abs() * reach(&input.length) * (1.0 + warmth);
+            let size = term.coefficient.abs() * reach(&input.length);
+            weight += size * (1.0 + warmth);
+            meant += size * input.expansion.abs() * 2.0 * self.temperature_error;
         }
-        Some(4.0 * f64::EPSILON * weight)
+        Some(4.0 * f64::EPSILON * weight + meant)
     }
 
-    /// The temperature of `group` at which `end`'s value, `value`, becomes `target`, with every
-    /// other group kept where it is at that end. `None` when the group does not move the value, or
-    /// the law has lost its meaning there.
+    /// The temperature of `group` at which a value that `end` has, and that moves by `slope` a
+    /// degree of this group, becomes `target`. Every other group keeps its temperature at that
+    /// end. `None` when the law has lost its meaning there.
     #[must_use]
-    pub fn crossing(&self, end: &ThermalEnd, value: f64, group: usize, target: f64) -> Option<f64> {
-        let slope = end.slopes.get(group).copied().flatten()?;
+    pub fn crossing(
+        &self,
+        end: &ThermalEnd,
+        (value, slope): (f64, f64),
+        group: usize,
+        target: f64,
+    ) -> Option<f64> {
         let at = end.temperatures.get(group)? + (target - value) / slope;
         let lawful = self
             .inputs
@@ -231,13 +246,16 @@ mod tests {
             inputs,
             reference: 20.0,
             groups: vec![span(70.0, 70.0)],
+            temperature_error: 0.0,
         };
         let r = hot.range(&GAP).unwrap();
         assert!((r.low.lengths[0].nominal - 100.06).abs() < 1e-12);
         assert!((r.low.lengths[1].nominal - 100.064_942_5).abs() < 1e-12);
         assert!((r.low.sum.min + 0.004_942_5).abs() <= r.low.sum.rounding);
         assert!((r.low.slopes[0].unwrap() + 0.001_098_85).abs() < 1e-15);
-        let zero = hot.crossing(&r.low, r.low.sum.min, 0, 0.0).unwrap();
+        assert_eq!(r.low.nominal_slopes, r.low.slopes);
+        let falling = (r.low.sum.min, r.low.slopes[0].unwrap());
+        let zero = hot.crossing(&r.low, falling, 0, 0.0).unwrap();
         assert!((zero - (20.0 + 0.05 / 0.001_098_85)).abs() < 1e-9, "{zero}");
     }
 
@@ -253,12 +271,13 @@ mod tests {
             inputs,
             reference: 20.0,
             groups: vec![span(-40.0, 90.0), span(0.0, 50.0)],
+            temperature_error: 0.0,
         };
         let terms = [(0, 1.0), (1, -1.0), (2, -1.0)]
             .map(|(input, coefficient)| Term { input, coefficient });
         let r = all.range(&terms).unwrap();
         assert_eq!(r.low.slopes, [None, None]);
-        assert_eq!(all.crossing(&r.low, r.low.sum.min, 0, 1.0), None);
+        assert_eq!(r.low.nominal_slopes, [None, None]);
     }
 
     #[test]
@@ -267,6 +286,7 @@ mod tests {
             inputs: vec![length(1.0, 0.0, expansion, group), length(1.0, 0.0, 0.0, 0)],
             reference: 20.0,
             groups: vec![span(-80.0, 70.0)],
+            temperature_error: 0.0,
         };
         assert!(with(1e-5, 0).range(&GAP).is_some());
         // 1 - 0.01 100 = 0 at the cold end.
@@ -292,6 +312,7 @@ mod tests {
                     span(draw(-50.0, 20.0), draw(20.0, 120.0)),
                     span(draw(-50.0, 20.0), draw(20.0, 120.0)),
                 ],
+                temperature_error: 0.0,
             };
             let terms: Vec<Term> = [0, 1, 2, 3, 0]
                 .map(|input| Term {

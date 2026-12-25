@@ -1,14 +1,14 @@
 //! A study at other temperatures than the one its dimensions are given at (#36599).
 //!
-//! Each variable has a typed coefficient of expansion and may name the part it belongs to
-//! ([`Thermal`]). A [`TemperatureCase`] gives the reference temperature, a shared temperature and
-//! temperatures of single parts, each fixed or a range. Parts without a temperature of their own
-//! share one: a shared range warms them together. A part with its own range varies on its own.
+//! Each variable has a typed coefficient of expansion or says that it does not grow
+//! ([`Expansion`]). A [`TemperatureCase`] gives the reference temperature, a shared temperature and
+//! temperatures for single variables, each fixed or a range. The variables of one entry warm
+//! together, and so do all variables without an entry. Two entries vary on their own.
 //!
 //! [`evaluate_at`] scales each dimension and its limits by `1 + expansion x (T - reference)`, finds
 //! the temperatures at which each closing dimension is lowest and highest, checks the requirement
 //! there and gives the temperatures at which a limit is reached. The maths is
-//! [`cad_geom::thermal_range`]'s.
+//! [`cad_geom::thermal_range`]'s, which proves that no temperature between is worse.
 
 use std::collections::BTreeMap;
 
@@ -16,10 +16,9 @@ use cad_geom::linear_range::{self, Input};
 use cad_geom::thermal_range::{Span, ThermalEnd, ThermalInput, ThermalLengths, growth};
 use thiserror::Error;
 
-use super::refusal::name_refusal;
 use super::{
-    Closing, ClosingDimension, ClosingRefusal, ClosingResult, Equation, EquationKind, Limit, Limits, Linear, MAX_NAME, Requirement, Study,
-    StudyRefusal, Variable, Violation, row,
+    Closing, ClosingDimension, ClosingRefusal, ClosingResult, Equation, EquationKind, Limit, Limits, Linear, MAX_VARIABLES, Requirement, Study,
+    StudyRefusal, Variable, Violation, row, shown,
 };
 
 /// The temperature drawings give sizes at, in °C, unless they say otherwise.
@@ -28,18 +27,50 @@ pub const DEFAULT_REFERENCE: f64 = 20.0;
 pub const MIN_TEMPERATURE: f64 = -273.15;
 /// The highest temperature accepted, in °C.
 pub const MAX_TEMPERATURE: f64 = 2000.0;
-/// The largest coefficient of expansion accepted, with either sign, in µm/(m·K).
-pub const MAX_EXPANSION: f64 = 1000.0;
-/// Most parts with a temperature of their own.
-pub const MAX_PART_TEMPERATURES: usize = 256;
+/// The largest coefficient of expansion accepted, with either sign, per kelvin. Solids stay far
+/// below it, so it also catches a value typed in µm/(m·K).
+pub const MAX_EXPANSION: f64 = 1e-3;
+/// Most entries of [`TemperatureCase::others`].
+pub const MAX_OTHER_TEMPERATURES: usize = MAX_VARIABLES;
+/// A temperature read from °F or K and turned into °C is this close to the one typed in: three
+/// roundings of numbers below 4096 are off by at most 3 x 2^-42 = 7e-13.
+const TEMPERATURE_ERROR: f64 = 1e-12;
 
-/// What a variable needs to be evaluated at another temperature.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Thermal {
-    /// The part the dimension belongs to. Without one it has the shared temperature.
-    pub part: Option<String>,
-    /// Linear coefficient of expansion in µm/(m·K), which is 1e-6/K.
-    pub expansion: Option<f64>,
+/// How a variable grows with temperature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Expansion {
+    /// By its author's decision it does not grow.
+    None,
+    /// By this linear coefficient, per kelvin.
+    PerKelvin(f64),
+}
+
+impl Expansion {
+    fn per_kelvin(self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::PerKelvin(value) => value,
+        }
+    }
+}
+
+/// What a temperature is given in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TemperatureUnit {
+    Celsius,
+    Fahrenheit,
+    Kelvin,
+}
+
+impl TemperatureUnit {
+    #[must_use]
+    pub fn to_celsius(self, value: f64) -> f64 {
+        match self {
+            Self::Celsius => value,
+            Self::Fahrenheit => (value - 32.0) / 1.8,
+            Self::Kelvin => value - 273.15,
+        }
+    }
 }
 
 /// A temperature in °C, or a range of them. A fixed one has `min` equal to `max`.
@@ -56,10 +87,11 @@ impl Temperatures {
     }
 }
 
-/// A part with a temperature of its own.
+/// Variables with a temperature other than the shared one.
 #[derive(Debug, Clone, PartialEq)]
-pub struct PartTemperature {
-    pub part: String,
+pub struct OtherTemperature {
+    /// Their indices in the study. They warm together, as dimensions of one part do.
+    pub variables: Vec<usize>,
     pub temperatures: Temperatures,
 }
 
@@ -68,9 +100,9 @@ pub struct PartTemperature {
 pub struct TemperatureCase {
     /// The temperature the study's dimensions are given at.
     pub reference: f64,
-    /// What every variable has whose part is not in `parts`.
+    /// What every variable has that `others` does not name.
     pub shared: Temperatures,
-    pub parts: Vec<PartTemperature>,
+    pub others: Vec<OtherTemperature>,
 }
 
 /// Why a study cannot be evaluated at the case's temperatures.
@@ -78,59 +110,57 @@ pub struct TemperatureCase {
 pub enum TemperatureRefusal {
     #[error(transparent)]
     Study(#[from] StudyRefusal),
-    #[error("`reference_temperature` must be between {MIN_TEMPERATURE} and {MAX_TEMPERATURE} °C")]
-    Reference,
+    #[error("`reference_temperature`: {0}")]
+    Reference(TemperaturesRefusal),
     #[error("`temperature`: {0}")]
     Shared(TemperaturesRefusal),
-    #[error("`part_temperatures` accepts at most {MAX_PART_TEMPERATURES} items")]
-    TooManyParts,
-    #[error("{}: {why}", row("part_temperatures", *.index, .part))]
-    Part { index: usize, part: String, why: PartRefusal },
+    #[error("`other_temperatures` accepts at most {MAX_OTHER_TEMPERATURES} items")]
+    TooManyOthers,
+    #[error("other_temperatures[{index}]: {why}")]
+    Other { index: usize, why: OtherRefusal },
     #[error("{}: {why}", row("variables", *.index, .name))]
-    Variable { index: usize, name: String, why: ThermalRefusal },
+    Variable { index: usize, name: String, why: ExpansionRefusal },
 }
 
 /// Why a temperature is refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 pub enum TemperaturesRefusal {
-    #[error("a temperature must be between {MIN_TEMPERATURE} and {MAX_TEMPERATURE} °C")]
+    #[error("a temperature must be between {MIN_TEMPERATURE} °C (absolute zero) and {MAX_TEMPERATURE} °C")]
     OutOfBounds,
-    #[error("`min` must be <= `max`")]
-    Crossed,
+    #[error("`from` must be <= `to`")]
+    Backwards,
 }
 
-/// Why a part's temperature is refused.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum PartRefusal {
-    #[error("`part` must have 1 to {MAX_NAME} characters")]
-    Name,
-    #[error("part_temperatures[{first}] gives the same part")]
-    Repeated { first: usize },
-    #[error("no variable belongs to this part")]
-    Unknown,
+/// Why an entry of [`TemperatureCase::others`] is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum OtherRefusal {
+    #[error("`variables` must name at least 1 variable")]
+    NoVariables,
+    #[error("the study has no such variable")]
+    NoSuchVariable,
+    #[error("other_temperatures[{first}] already gives a temperature for `{}`", shown(.name))]
+    Repeated { first: usize, name: String },
     #[error(transparent)]
     Temperatures(TemperaturesRefusal),
 }
 
 /// Why a variable cannot be evaluated at another temperature.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
-pub enum ThermalRefusal {
-    #[error("`part` must have 1 to {MAX_NAME} characters")]
-    Part,
-    #[error("`expansion` is missing: give its coefficient of expansion in µm/(m·K)")]
-    NoExpansion,
-    #[error("`expansion` must be between -{MAX_EXPANSION} and {MAX_EXPANSION} µm/(m·K)")]
-    Expansion,
-    #[error("at the case's temperatures this `expansion` would shrink the dimension to nothing")]
+pub enum ExpansionRefusal {
+    #[error("no expansion data. Enter a value or set it to `none`")]
+    Missing,
+    #[error("`per_k` must be between -{MAX_EXPANSION} and {MAX_EXPANSION} per kelvin (12 µm/(m·K) is 0.000012)")]
+    OutOfBounds,
+    #[error("at the case's temperatures this `per_k` would shrink the dimension to nothing")]
     Vanishes,
 }
 
-/// Which variables warm together: those that share the case's temperature, or one of its parts.
+/// Which variables warm together: those with the shared temperature, or those of one entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Group {
     Shared,
-    /// The index into [`TemperatureCase::parts`].
-    Part(usize),
+    /// The index into [`TemperatureCase::others`].
+    Other(usize),
 }
 
 /// A variable's temperatures and its nominal size there.
@@ -138,8 +168,6 @@ pub enum Group {
 pub struct VariableAt {
     pub group: Group,
     pub temperatures: Temperatures,
-    /// Its coefficient of expansion in µm/(m·K).
-    pub expansion: f64,
     /// Its nominal size at the lowest temperature.
     pub nominal_at_min: f64,
     /// Its nominal size at the highest temperature.
@@ -154,17 +182,22 @@ pub struct Extreme {
     pub nominal: f64,
     /// The temperatures at which it occurs, one entry a group the equation names.
     pub temperatures: Vec<(Group, f64)>,
+    /// How far each variable's growth from the reference temperature moves `nominal`, by the
+    /// variable's index, in the equation's order.
+    pub growth: Vec<(usize, f64)>,
     /// The study's variables at these temperatures.
     pub variables: Vec<Variable>,
     /// The requirement's limit on this side, when the value passes it.
     pub violation: Option<Violation>,
 }
 
-/// The temperature at which the worst case reaches a limit of the requirement.
+/// The temperature at which a closing dimension reaches a limit of its requirement.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Crossing {
     pub limit: Limit,
     pub required: f64,
+    /// Whether the nominal value reaches it, or the worst case.
+    pub nominal: bool,
     /// Whose temperature. The other groups stay where they are at this side's [`Extreme`].
     pub group: Group,
     pub temperature: f64,
@@ -179,7 +212,8 @@ pub struct ClosingAt {
     pub reference: ClosingResult,
     pub min: Extreme,
     pub max: Extreme,
-    /// The lower limit's first.
+    /// The lower limit's first, and of each limit the worst case's before the nominal value's.
+    /// Empty when a variable of the equation has no expansion data.
     pub crossings: Vec<Crossing>,
 }
 
@@ -215,81 +249,74 @@ fn check(temperatures: Temperatures) -> Result<(), TemperaturesRefusal> {
     if !in_bounds(min) || !in_bounds(max) {
         return Err(TemperaturesRefusal::OutOfBounds);
     }
-    if min > max { Err(TemperaturesRefusal::Crossed) } else { Ok(()) }
+    if min > max { Err(TemperaturesRefusal::Backwards) } else { Ok(()) }
 }
 
 /// The group's place in [`ThermalLengths::groups`]: the shared temperature first.
 fn place(group: Group) -> usize {
     match group {
         Group::Shared => 0,
-        Group::Part(part) => part + 1,
+        Group::Other(index) => index + 1,
     }
+}
+
+/// Which entry of `others` each variable has, by the variable's index.
+fn entries(study: &Study, others: &[OtherTemperature]) -> Result<BTreeMap<usize, usize>, TemperatureRefusal> {
+    if others.len() > MAX_OTHER_TEMPERATURES {
+        return Err(TemperatureRefusal::TooManyOthers);
+    }
+    let mut found = BTreeMap::new();
+    for (index, entry) in others.iter().enumerate() {
+        let refused = |why| TemperatureRefusal::Other { index, why };
+        check(entry.temperatures).map_err(|why| refused(OtherRefusal::Temperatures(why)))?;
+        if entry.variables.is_empty() {
+            return Err(refused(OtherRefusal::NoVariables));
+        }
+        for &variable in &entry.variables {
+            let name = &study.variables.get(variable).ok_or_else(|| refused(OtherRefusal::NoSuchVariable))?.name;
+            if let Some(first) = found.insert(variable, index) {
+                return Err(refused(OtherRefusal::Repeated { first, name: name.clone() }));
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Checks the case and joins it with the study's variables.
 fn lengths(study: &Study, case: &TemperatureCase) -> Result<(ThermalLengths, Vec<VariableAt>), TemperatureRefusal> {
-    if !in_bounds(case.reference) {
-        return Err(TemperatureRefusal::Reference);
-    }
+    check(Temperatures::fixed(case.reference)).map_err(TemperatureRefusal::Reference)?;
     check(case.shared).map_err(TemperatureRefusal::Shared)?;
-    if case.parts.len() > MAX_PART_TEMPERATURES {
-        return Err(TemperatureRefusal::TooManyParts);
-    }
-    // Each part with its row, and whether a variable belongs to it.
-    let mut parts: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
-    let refused = |index: usize, why| {
-        let part = case.parts.get(index).map(|p| p.part.clone()).unwrap_or_default();
-        TemperatureRefusal::Part { index, part, why }
-    };
-    for (index, part) in case.parts.iter().enumerate() {
-        if name_refusal(&part.part).is_some() {
-            return Err(refused(index, PartRefusal::Name));
-        }
-        check(part.temperatures).map_err(|why| refused(index, PartRefusal::Temperatures(why)))?;
-        if let Some((first, _)) = parts.insert(&part.part, (index, false)) {
-            return Err(refused(index, PartRefusal::Repeated { first }));
-        }
-    }
+    let entries = entries(study, &case.others)?;
+    let at_reference = Temperatures::fixed(case.reference);
+    // Without data nothing is known of a case that differs from the reference temperature.
+    let differs =
+        case.others.iter().any(|o| o.temperatures != at_reference) || (case.shared != at_reference && entries.len() < study.variables.len());
 
     let mut inputs = Vec::with_capacity(study.variables.len());
     let mut variables = Vec::with_capacity(study.variables.len());
     for (index, variable) in study.variables.iter().enumerate() {
         let refused = |why| TemperatureRefusal::Variable { index, name: variable.name.clone(), why };
-        let mut group = Group::Shared;
-        let mut temperatures = case.shared;
-        if let Some(part) = &variable.thermal.part {
-            if name_refusal(part).is_some() {
-                return Err(refused(ThermalRefusal::Part));
-            }
-            if let Some((at, used)) = parts.get_mut(part.as_str()) {
-                *used = true;
-                group = Group::Part(*at);
-                temperatures = case.parts.get(*at).map_or(temperatures, |p| p.temperatures);
-            }
+        let group = entries.get(&index).map_or(Group::Shared, |&entry| Group::Other(entry));
+        let temperatures = match group {
+            Group::Shared => case.shared,
+            Group::Other(entry) => case.others.get(entry).map_or(case.shared, |o| o.temperatures),
+        };
+        if differs && variable.expansion.is_none() {
+            return Err(refused(ExpansionRefusal::Missing));
         }
-        let expansion = variable.thermal.expansion.ok_or_else(|| refused(ThermalRefusal::NoExpansion))?;
+        let expansion = variable.expansion.map_or(0.0, Expansion::per_kelvin);
         if !(-MAX_EXPANSION..=MAX_EXPANSION).contains(&expansion) {
-            return Err(refused(ThermalRefusal::Expansion));
+            return Err(refused(ExpansionRefusal::OutOfBounds));
         }
-        let per_kelvin = expansion / 1e6;
         let nominal =
-            |at| growth(per_kelvin, case.reference, at).map(|factor| variable.nominal * factor).ok_or_else(|| refused(ThermalRefusal::Vanishes));
-        variables.push(VariableAt {
-            group,
-            temperatures,
-            expansion,
-            nominal_at_min: nominal(temperatures.min)?,
-            nominal_at_max: nominal(temperatures.max)?,
-        });
+            |at| growth(expansion, case.reference, at).map(|factor| variable.nominal * factor).ok_or_else(|| refused(ExpansionRefusal::Vanishes));
+        variables.push(VariableAt { group, temperatures, nominal_at_min: nominal(temperatures.min)?, nominal_at_max: nominal(temperatures.max)? });
         let Limits { lower, upper } = variable.limits;
-        inputs.push(ThermalInput { length: Input { nominal: variable.nominal, lower, upper }, expansion: per_kelvin, group: place(group) });
+        inputs.push(ThermalInput { length: Input { nominal: variable.nominal, lower, upper }, expansion, group: place(group) });
     }
-    if let Some(&(index, _)) = parts.values().filter(|(_, used)| !used).min() {
-        return Err(refused(index, PartRefusal::Unknown));
-    }
-    let groups = std::iter::once(case.shared).chain(case.parts.iter().map(|p| p.temperatures));
+    let groups = std::iter::once(case.shared).chain(case.others.iter().map(|o| o.temperatures));
     let groups = groups.map(|t| Span { min: t.min, max: t.max }).collect();
-    Ok((ThermalLengths { inputs, reference: case.reference, groups }, variables))
+    Ok((ThermalLengths { inputs, reference: case.reference, groups, temperature_error: TEMPERATURE_ERROR }, variables))
 }
 
 /// The sum behind an equation. The search for the worst temperatures relies on it: along other
@@ -305,16 +332,16 @@ fn closing_at(study: &Study, lengths: &ThermalLengths, dimension: &ClosingDimens
     let terms: Vec<linear_range::Term> =
         linear(&dimension.equation).terms.iter().map(|t| linear_range::Term { input: t.variable, coefficient: t.coefficient }).collect();
     let range = lengths.range(&terms).ok_or(ClosingRefusal::Overflow)?;
+    let influences = &reference.closing.influences;
     // The groups the equation names.
-    let mut groups: Vec<Group> = reference
-        .closing
-        .influences
+    let mut groups: Vec<Group> = influences
         .iter()
         .filter_map(|i| lengths.inputs.get(i.variable))
-        .map(|input| input.group.checked_sub(1).map_or(Group::Shared, Group::Part))
+        .map(|input| input.group.checked_sub(1).map_or(Group::Shared, Group::Other))
         .collect();
     groups.sort_unstable();
     groups.dedup();
+    let known = influences.iter().all(|i| study.variables.get(i.variable).is_some_and(|v| v.expansion.is_some()));
 
     let mut crossings = Vec::new();
     let mut side = |limit: Limit, end: &ThermalEnd| -> Result<Extreme, ClosingRefusal> {
@@ -329,17 +356,27 @@ fn closing_at(study: &Study, lengths: &ThermalLengths, dimension: &ClosingDimens
             Limit::Lower => (closing.range.min, asked.min, Requirement { min: asked.min, max: None }),
             Limit::Upper => (closing.range.max, asked.max, Requirement { min: None, max: asked.max }),
         };
-        if let Some(required) = required {
-            crossings.extend(groups.iter().filter_map(|&group| {
-                let temperature = lengths.crossing(end, value, place(group), required).filter(|&t| in_bounds(t))?;
-                let rises = end.slopes.get(place(group)).copied().flatten()? > 0.0;
-                Some(Crossing { limit, required, group, temperature, violated_above: rises == (limit == Limit::Upper) })
-            }));
+        if let Some(required) = required.filter(|_| known) {
+            for (nominal, value, slopes) in [(false, value, &end.slopes), (true, closing.nominal, &end.nominal_slopes)] {
+                crossings.extend(groups.iter().filter_map(|&group| {
+                    let slope = slopes.get(place(group)).copied().flatten()?;
+                    let temperature = lengths.crossing(end, (value, slope), place(group), required).filter(|&t| in_bounds(t))?;
+                    let violated_above = (slope > 0.0) == (limit == Limit::Upper);
+                    Some(Crossing { limit, required, nominal, group, temperature, violated_above })
+                }));
+            }
         }
+        let growth = influences
+            .iter()
+            .filter_map(|i| {
+                Some((i.variable, i.sensitivity * (end.lengths.get(i.variable)?.nominal - study.variables.get(i.variable)?.nominal) + 0.0))
+            })
+            .collect();
         Ok(Extreme {
             value,
             nominal: closing.nominal,
             temperatures: groups.iter().filter_map(|&g| Some((g, *end.temperatures.get(place(g))?))).collect(),
+            growth,
             variables,
             violation: only.violations(&closing).pop(),
         })
