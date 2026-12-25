@@ -244,3 +244,24 @@ fn pieces_of_a_linked_board_inside_a_kept_copy_are_shown() {
     assert!(shown.len() == 4 && shown.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "{shown:?} against {want:?}");
     assert_eq!((shown[2].1.as_str(), shown[3].1.as_str()), ("B (3)", "B (2)"));
 }
+
+/// #39054: a board B, which 0.70.0 refused to split into three, mirrored onto itself as M and then moved
+/// up by 50. The Move is edited to 80 before the rebuild has ended: B is shown as rebuilt, a sliver, and M
+/// is kept as saved. The other two pieces of B lie wholly in M and are still shown, and said: M must not
+/// take them away, since no saved B is there to hold them.
+#[test]
+fn pieces_of_an_edited_board_inside_a_kept_copy_are_shown() {
+    let (whole, sliver) = (700.0 * 60.0 * 7.0, 12627.3569559311);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-refused-then-mirrored-and-moved-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(s.rechecking(), "the rebuild has not ended");
+    run(&mut s, "timeline.edit", json!({"feature": "Move1", "set": {"translate": ["0", "0", "80"]}}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("so B is shown as rebuilt") && said.contains("M came out differently"), "{said}");
+    assert!(said.contains("B (1) (12627.357 mm³) was not in the design") && said.contains("B (2) (268745.286 mm³) was not in the design"), "{said}");
+    let shown = volumes(&mut s);
+    let want = [sliver, sliver, whole - 2.0 * sliver, whole];
+    assert!(shown.len() == 4 && shown.iter().zip(want).all(|(got, want)| rel(got.0, want) < 1e-7), "{shown:?} against {want:?}");
+    assert_eq!((shown[2].1.as_str(), shown[3].1.as_str()), ("B (2)", "M"));
+}

@@ -1788,9 +1788,10 @@ fn keep_named_bodies(
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
     }
-    // A piece of a body shown as rebuilt is shown with it, also where a kept body has its shape or has it
-    // inside: it is that body's, not one the kept body takes away.
-    let shown_with = |name: &str| of_saved.get(name).is_some_and(|from| linked.contains_key(&from.holder) || users.contains_key(&from.holder));
+    // The bodies with pieces that did not come out as they were saved.
+    let differs = |name: &str| saved_state.body(name).is_none_or(|was| difference(was, rebuilt.body(name)).is_some());
+    let in_pieces: BTreeSet<&str> = of_saved.values().map(|from| from.holder.as_str()).collect();
+    let in_pieces: Vec<&str> = in_pieces.into_iter().filter(|name| differs(name)).collect();
     // Put them in the design as it opened; one whose saved shape does not come back keeps its
     // rebuild, and the rest are put in again from the design as it opened, so nothing of it
     // stays (its features, its face references).
@@ -1799,6 +1800,11 @@ fn keep_named_bodies(
         let mut kept: Vec<Kept> = Vec::new();
         let mut failed: Vec<usize> = Vec::new();
         let mut gone: BTreeSet<String> = BTreeSet::new();
+        // A piece of a body shown as rebuilt (a link made it, it was edited, or it could not be kept) is
+        // shown with it, also where a kept body has its shape or has it inside: it is that body's, not
+        // one the kept body takes away.
+        let not_as_saved: Vec<&str> = in_pieces.iter().copied().filter(|name| !candidates.iter().any(|(body, ..)| body.name == *name)).collect();
+        let shown_with = |name: &str| of_saved.get(name).is_some_and(|from| not_as_saved.contains(&from.holder.as_str()));
         for (i, (body, why, still_built, frozen)) in candidates.iter().enumerate() {
             // Replacing the saved whole must also remove pieces that exist only
             // because this rebuild separated it. Bodies already saved separately stay.
