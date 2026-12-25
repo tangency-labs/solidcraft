@@ -2303,11 +2303,11 @@ fn section_status_formats_actual_geometry_in_design_units_without_flip_sign_chan
     h.app.preferences.viewport_status_details = false;
     for (params, metric, imperial) in [
         (json!({"plane":"XY","at":25.4,"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
-        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y · -25.40 mm", "Y · -1.000 in"),
-        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X · -25.40 mm", "X · -1.000 in"),
+        (json!({"plane":"XZ","at":-25.4,"flip":true}), "Y · −25.40 mm", "Y · −1.000 in"),
+        (json!({"plane":{"origin":[-25.4,8,2],"normal":[-3,0,0]},"hatch":false}), "X · −25.40 mm", "X · −1.000 in"),
         (json!({"plane":{"origin":[0,0,25.4],"normal":[1e-10,0,-2]},"hatch":false}), "Z · 25.40 mm", "Z · 1.000 in"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
-        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "Y · -14.40 mm · 0° / 36.9°", "Y · -0.5669 in · 0° / 36.9°"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"hatch":false}), "Y · −14.40 mm · 0° / 36.9°", "Y · −0.5669 in · 0° / 36.9°"),
+        (json!({"plane":{"origin":[-12,-9,4],"normal":[3,4,0]},"flip":true}), "Y · −14.40 mm · 0° / 36.9°", "Y · −0.5669 in · 0° / 36.9°"),
     ] {
         h.app.session.doc_mut().units = "mm".into();
         h.app.run("inspect.section", params).unwrap();
