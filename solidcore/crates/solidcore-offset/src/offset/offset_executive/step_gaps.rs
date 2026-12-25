@@ -2884,7 +2884,8 @@ impl OffsetExecutive {
                         let Some(&p) = polygon.corners.get(i) else {
                             break;
                         };
-                        let Some(&q) = polygon.corners.get((i + 1) % n) else {
+                        let next = if i + 1 == n { 0 } else { i + 1 };
+                        let Some(&q) = polygon.corners.get(next) else {
                             break;
                         };
                         if let Some(e) = along_an_edge(kernel, b, p, q, polygon.tol)? {
@@ -2919,9 +2920,23 @@ impl OffsetExecutive {
                 for (i, e, whole_edge) in tries {
                     let mut rotated = polygon.clone();
                     if n > 0 {
-                        let shift = (i + 1) % n;
-                        rotated.corners.rotate_left(shift);
-                        rotated.sides.rotate_left(shift);
+                        let shift = if i + 1 == n { 0 } else { i + 1 };
+                        rotated.corners = polygon
+                            .corners
+                            .iter()
+                            .copied()
+                            .cycle()
+                            .skip(shift)
+                            .take(n)
+                            .collect();
+                        rotated.sides = polygon
+                            .sides
+                            .iter()
+                            .cloned()
+                            .cycle()
+                            .skip(shift)
+                            .take(n)
+                            .collect();
                     }
                     rotated.along = Some(e);
                     let mut b = self
