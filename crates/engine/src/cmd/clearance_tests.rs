@@ -2693,6 +2693,30 @@ fn a_gap_is_changed_by_its_width_and_fixed_only_by_a_check_that_looks_as_far() {
     assert_eq!(look(&mut s, json!({"review": true})).0, "fixed", "the saved check's clearance, when none is given");
 }
 
+/// What moves with its partner did not move, and a pin that turns in the plate is where it was: the
+/// plate goes round it only as the pin sees it. Pushed 2 mm along its axis it shares the same
+/// 90π mm³ around the same point, and is changed.
+#[test]
+fn a_pin_that_turns_is_as_before_and_one_pushed_through_is_changed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [15, 10, -10], "operation": "new", "body_name": "Pin"}));
+    let decided = set(&mut s, "Pin", "Plate", "accepted", "press fit");
+    assert_eq!(decided["findings"], 1, "{decided}");
+    run(&mut s, "solid.move", json!({"bodies": ["Pin"], "axis": [0, 0, 1], "angle": "90 deg", "origin": [15, 10, 0]}));
+    let r = reviewed(&mut s);
+    assert!((f(&r["intended"][0]["volume_mm3"]) - 90.0 * std::f64::consts::PI).abs() < 1e-6, "{r}");
+    assert_eq!(state(&r, "Pin", "Plate"), "accepted", "{r}");
+    run(&mut s, "solid.move", json!({"bodies": ["Pin", "Plate"], "axis": [0, 1, 0], "angle": "90 deg", "translate": [7, 0, 30]}));
+    let r = reviewed(&mut s);
+    assert_eq!(state(&r, "Pin", "Plate"), "accepted", "both moved: {r}");
+    // The pin's axis is along x now.
+    slide(&mut s, "Pin", [2.0, 0.0, 0.0]);
+    let (is, r) = state_of(&reviewed(&mut s), "Pin", "Plate");
+    assert_eq!((is.as_str(), &r["change"]), ("changed", &json!("moved")), "{r}");
+    assert!((f(&r["moved_mm"]) - 2.0).abs() < 1e-6, "{r}");
+}
+
 /// The saved check, the decisions and the reasons are in the design file. One without them is
 /// written as before, and the intended contacts of such a design are accepted pairs.
 #[test]
@@ -2785,7 +2809,8 @@ fn renamed_and_deleted_bodies_keep_their_own_decisions() {
     // A decision on a part that is gone can only be taken out.
     let e = s.execute("assembly.clash_review.set", &json!({"a": "Pin", "b": "Nope", "state": "open"})).unwrap_err().to_string();
     assert!(e.contains("Nope"), "{e}");
-    run(&mut s, "timeline.delete", json!({"features": [s.model.state().body("Pin").unwrap().feature]}));
+    let maker = s.model.state().body("Pin").unwrap().feature;
+    run(&mut s, "timeline.delete", json!({"features": [maker]}));
     let out = run(&mut s, "assembly.clash_review.set", json!({"a": "Plate", "b": "Pin", "state": "open"}));
     assert_eq!((&out["removed"], &out["count"]), (&json!(true), &json!(0)), "{out}");
 }

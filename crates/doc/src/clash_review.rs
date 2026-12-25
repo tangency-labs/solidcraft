@@ -6,7 +6,6 @@
 //! values and need no model. Which saved finding belongs to which bodies of the model is the
 //! engine's part (`cmd/clash_review.rs`).
 
-use cad_geom::prelude::*;
 use cad_geom::rigid::Rigid3;
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
@@ -20,8 +19,8 @@ pub const MAX_CLASHES: usize = 10_000;
 /// saved one (and by more than the check's own tolerance).
 pub const VALUE_SHARE: f64 = 0.01;
 
-/// A finding counts as moved when it or one of its bodies moved by more than this, as seen from
-/// the other body (mm).
+/// A finding counts as moved when the shared volume moved by more than this as seen from one of
+/// the bodies, or the bodies did against each other (mm).
 pub const PLACE_TOLERANCE: f64 = 0.1;
 
 /// Two volumes of a body within this share of each other are taken for the same shape: far below
@@ -222,9 +221,12 @@ impl SavedFinding {
         (value || moved.is_some()).then_some(Change { value, moved })
     }
 
-    /// The farthest the shared volume's centre or one of the two bodies moved, as seen from the
-    /// other body: 0 when the two moved together, and what a shaft turning in its bearing gives.
-    /// `None` when that is not known.
+    /// How far the shared volume's centre moved as seen from the body that saw it move farther, or
+    /// the two bodies against each other when that is more. `None` when that is not known.
+    ///
+    /// It is 0 for two bodies that moved together, and for a shaft that turned in its bearing: the
+    /// bearing goes round as seen from the shaft, but the shaft stands still as seen from the
+    /// bearing. So the bodies moved against each other as far as both saw the other one move.
     ///
     /// A body is where its centre of mass is, so a body moved by its dimensions counts as much as
     /// one moved by a Move or a joint. That says nothing about a body that got another shape: there
@@ -245,11 +247,11 @@ impl SavedFinding {
             // Where they stood was not saved: the way of the centre, as seen from the world.
             return centers.map(|(was, is)| Rigid3::IDENTITY.seen_apart(was, &Rigid3::IDENTITY, is)).filter(|d| d.is_finite());
         };
-        let seen = |from: &(Rigid3, Rigid3), other: &(Rigid3, Rigid3)| {
-            let body = from.0.seen_apart(other.0.shift, &from.1, other.1.shift);
-            centers.map_or(body, |(was, is)| body.max(from.0.seen_apart(was, &from.1, is)))
-        };
-        Some(seen(&a, &b).max(seen(&b, &a))).filter(|d| d.is_finite())
+        let seen = |from: &(Rigid3, Rigid3), was: Vec3, is: Vec3| from.0.seen_apart(was, &from.1, is);
+        let (of_a, of_b) = (seen(&b, a.0.shift, a.1.shift), seen(&a, b.0.shift, b.1.shift));
+        let center = centers.map_or(0.0, |(was, is)| seen(&a, was, is).max(seen(&b, was, is)));
+        // Before the smaller and the larger are taken, which would drop a number that is none.
+        [of_a, of_b, center].iter().all(|d| d.is_finite()).then(|| of_a.min(of_b).max(center))
     }
 
     /// Why a check with the settings `check` that finds the pair clear says nothing about this
@@ -429,6 +431,12 @@ mod tests {
         };
         let spun = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], WORLD[2], WORLD[3]];
         assert_eq!(shaft(&WORLD).change(&shaft(&spun), &check()), None);
+        assert_eq!(shaft(&WORLD).swapped().change(&shaft(&spun).swapped(), &check()), None);
+        // The same turn with the shared volume 4 off the axis: it is at another place of the shaft,
+        // a quarter turn round, 4√2 away.
+        let keyed = |frame: &crate::Mat| SavedFinding { value: Found::Overlap { volume: 100.0, center: [4.0, 0.0, 5.0] }, ..shaft(frame) };
+        let moved = keyed(&WORLD).change(&keyed(&spun), &check()).and_then(|c| c.moved).unwrap();
+        assert!((moved - 32f64.sqrt()).abs() < 1e-12, "{moved}");
     }
 
     /// A plate made longer at its far end leaves the clash as it was, though its centre moved.

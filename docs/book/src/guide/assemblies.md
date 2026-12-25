@@ -363,11 +363,11 @@ occurrence they are in. `save_check` checks the whole design and saves what it f
 | `not_checked` | In the saved check, and not measured by this one, with the reason |
 
 A pair is changed when the volume or gap differs by more than 1 % (and by more than the check's
-`min_volume` or `tolerance`), or when the overlap or one of the bodies moved by more than 0.1 mm as
-seen from the other body. So a cube that slides 5 mm along a plate is changed although it shares the
-same volume, while two parts that move together, or a shaft that turns in its bearing, are not. A
-changed pair keeps its decision and reason in view, and stays changed, also when the check is saved
-again, until you decide on it again.
+`min_volume` or `tolerance`), when the overlap is at another place of one of the bodies, or when the
+bodies moved against each other, both by more than 0.1 mm. So a cube that slides 5 mm along a plate
+is changed although it shares the same volume, while two parts that move together, or a shaft that
+turns in its bearing, are not. A changed pair keeps its decision and reason in view, and stays
+changed, also when the check is saved again, until you decide on it again.
 
 The check only reads. `set` and `save_check` are one undo step each. A renamed body keeps its
 decision, and so does each copy of a part. A body that is suppressed or whose feature fails, a
