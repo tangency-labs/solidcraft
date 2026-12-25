@@ -304,54 +304,12 @@ pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: 
 /// With the rows, where each lies along the loft (0 to 1); none without rails.
 ///
 /// The sections are spaced along the loft by how far their vertices move from one to the next,
-/// and each faces the way the plain loft through them runs. Through three or more sections of
-/// very different sizes, that plain loft can swing back although the rails run on (#40111):
-/// circles touching a rail have their vertices opposite it, so a short step along the rail
-/// counts as a long one where the size changes. A station's plane then meets a rail behind the
-/// station before, or a section faces back. Such a loft is spaced by its sections' middles and
-/// faced the way the rails cross each section instead ([`Spacing::Middles`]); where that is
-/// refused as well, the first refusal stands.
+/// and each faces the way the plain loft through them runs; where that loft heads against the
+/// rails at a section, by how far their middles move, each facing the way the rails cross it
+/// (#40111).
 fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: RailFit, to_point: bool) -> Result<ToPoint> {
-    let turns_back = |i: usize| {
-        KernelError::Invalid(format!(
-            "a guide rail turns back between sections {} and {}: it has to run on from one section to the next",
-            i + 1,
-            i + 2
-        ))
-    };
-    match railed_spaced(sections, closed, rails, fit, to_point, Spacing::Vertices)? {
-        Ok(rows) => Ok(rows),
-        Err(i) => match railed_spaced(sections, closed, rails, fit, to_point, Spacing::Middles) {
-            Ok(Ok(rows)) => Ok(rows),
-            _ => Err(turns_back(i)),
-        },
-    }
-}
-
-/// How [`railed_spaced`] spaces the sections along the loft and faces them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum Spacing {
-    /// In proportion to the mean distance between the sections' vertices, each facing along the
-    /// plain loft through them ([`section_normals`]).
-    Vertices,
-    /// In proportion to the distance between the sections' middles, each facing the way the rails
-    /// cross it.
-    Middles,
-}
-
-/// [`railed_ending`] with the sections spaced as `spacing` says; `Err(i)` where a guide rail turns
-/// back between sections i and i + 1 (counted from 0): it meets a station's plane nowhere on from
-/// the station before.
-fn railed_spaced(
-    sections: &[Section],
-    closed: bool,
-    rails: &[Vec<Vec3>],
-    fit: RailFit,
-    to_point: bool,
-    spacing: Spacing,
-) -> Result<std::result::Result<ToPoint, usize>> {
     if rails.is_empty() {
-        return Ok(Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new())));
+        return Ok((sections.iter().map(|s| s.curves.clone()).collect(), Vec::new()));
     }
     // Three or more rails between sections are solidcore's loft (`smlib_sweeps::railed_skin`);
     // to a point they warp the stations made here (#20985).
@@ -418,57 +376,30 @@ fn railed_spaced(
     };
     let sections = &section_planes(sections, &ctrl, tol);
     // The sections' parameters along the loft: in proportion to the mean distance between their
-    // vertices, or between their middles ([`Spacing`]). Spaced by the middles, each section
-    // faces the way the rails cross it (`crossing`, their mean direction there).
-    let mut along = vec![0.0];
-    let mut crossing: Vec<Option<Vec3>> = Vec::new();
-    match spacing {
-        Spacing::Vertices => {
-            for w in vertices.windows(2) {
-                let count = w[0].len().min(w[1].len()).max(1) as f64;
-                let step = w[0].iter().zip(&w[1]).map(|(a, b)| a.dist(*b)).sum::<f64>() / count;
-                along.push(along.last().copied().unwrap_or(0.0) + step);
-            }
-        }
-        Spacing::Middles => {
-            let middles: Vec<Vec3> = sections.iter().map(|s| centroid(&s.curves)).collect::<Option<_>>().ok_or_else(|| fail("sections"))?;
-            for w in middles.windows(2) {
-                along.push(along.last().copied().unwrap_or(0.0) + w[0].dist(w[1]));
-            }
-            let found: Vec<Rail> = rails.iter().map(|r| rail(r, sections, tol)).collect::<Result<_>>()?;
-            crossing = (0..count)
-                .map(|i| {
-                    cad_geom::polyline::mean_heading(found.iter().filter_map(|r| {
-                        let (k, _) = r.anchors.get(i)?.at;
-                        Some((*r.pts.get(k)?, *r.pts.get(k + 1)?))
-                    }))
-                })
-                .collect();
-        }
-    }
-    let total = along.last().copied().unwrap_or(0.0);
-    if !(total > 1e-9) || along.windows(2).any(|w| !(w[1] - w[0] > 1e-9 * total)) {
-        return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
-    }
-    along.iter_mut().for_each(|u| *u /= total);
-    // The plain loft between the sections: each control point (and its weight) straight between
-    // two sections, the curve (quadratic, or cubic from four) through them across more.
+    // vertices.
+    let mut along =
+        cad_geom::polyline::row_spacing(&vertices).ok_or_else(|| KernelError::Invalid("two loft sections sit on top of each other".into()))?;
+    // The plain loft between the sections at `along`: each control point (and its weight)
+    // straight between two sections, the curve (quadratic, or cubic from four) through them
+    // across more.
     let degree = (count - 1).min(3);
-    let across: Vec<Vec<CurveN<4>>> = if count == 2 {
-        Vec::new()
-    } else {
+    let across_at = |along: &[f64]| -> Result<Vec<Vec<CurveN<4>>>> {
+        if count == 2 {
+            return Ok(Vec::new());
+        }
         (0..n)
             .map(|k| {
                 (0..lead.get(k).map_or(0, |c| c.ctrl.len()))
                     .map(|j| {
                         let pts: Vec<[f64; 4]> = pctrl.iter().filter_map(|s| s.get(k)?.get(j).copied()).collect();
-                        CurveN::interpolate(&along, &pts, degree).map_err(|e| fail(&e.to_string()))
+                        CurveN::interpolate(along, &pts, degree).map_err(|e| fail(&e.to_string()))
                     })
                     .collect::<Result<Vec<_>>>()
             })
-            .collect::<Result<_>>()?
+            .collect()
     };
-    let plain = |v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
+    let mut across = across_at(&along)?;
+    let plain_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<Vec<Vec<[f64; 4]>>> {
         let (Some(a), Some(b)) = (pctrl.first(), pctrl.last()) else { return Err(fail("sections")) };
         if count == 2 {
             let lerp = |p: &[f64; 4], q: &[f64; 4]| [0, 1, 2, 3].map(|i| p[i] + (q[i] - p[i]) * v);
@@ -490,8 +421,8 @@ fn railed_spaced(
             .collect()
     };
     // The plain loft's middle and its direction there.
-    let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain(v)?)?).ok_or_else(|| fail("the plain loft")) };
-    let middle = |v: f64| -> Result<(Vec3, Vec3)> {
+    let middle_in = |across: &[Vec<CurveN<4>>], v: f64| -> Result<(Vec3, Vec3)> {
+        let middle_at = |v: f64| -> Result<Vec3> { centroid(&curves_of(&plain_in(across, v)?)?).ok_or_else(|| fail("the plain loft")) };
         let h = 1e-4;
         let d = middle_at((v + h).min(1.0))? - middle_at((v - h).max(0.0))?;
         let d = d.normalized().ok_or_else(|| KernelError::Invalid("two loft sections sit on top of each other".into()))?;
@@ -519,13 +450,36 @@ fn railed_spaced(
             }
         }
     }
-    let normals = match spacing {
-        Spacing::Vertices => section_normals(sections, |v| middle(v).ok().map(|(_, d)| d), &along),
+    // The way the rails run where they cross each section. Where the plain loft through sections
+    // spaced by their vertices heads against them (#40111), the vertices mislead: circles
+    // touching a rail have them opposite it, so where the size changes sharply a short step
+    // along the rail counts as a long one, and the loft swings back although the rails run on.
+    // Such sections are spaced by their middles instead, and each faces the way the rails cross
+    // it.
+    let crossing: Vec<Option<Vec3>> = (0..count)
+        .map(|i| {
+            cad_geom::polyline::mean_heading(rails.iter().filter_map(|r| {
+                let (k, _) = r.anchors.get(i)?.at;
+                Some((*r.pts.get(k)?, *r.pts.get(k + 1)?))
+            }))
+        })
+        .collect();
+    let by_middles = cad_geom::polyline::runs_against(along.iter().map(|&v| middle_in(&across, v).ok().map(|(_, d)| d)), crossing.iter().copied())
+        .then(|| sections.iter().map(|s| centroid(&s.curves).map(|m| vec![m])).collect::<Option<Vec<_>>>())
+        .flatten()
+        .and_then(|middles| cad_geom::polyline::row_spacing(&middles));
+    if let Some(spacing) = &by_middles {
+        along.clone_from(spacing);
+        across = across_at(&along)?;
+    }
+    let plain = |v: f64| plain_in(&across, v);
+    let middle = |v: f64| middle_in(&across, v);
+    let normals = if by_middles.is_some() {
         // The sections numbered, so that each takes the rails' direction where they cross it.
-        Spacing::Middles => {
-            let numbered: Vec<f64> = (0..count).map(|i| i as f64).collect();
-            section_normals(sections, |i| crossing.get(i as usize).copied().flatten(), &numbered)
-        }
+        let numbered: Vec<f64> = (0..count).map(|i| i as f64).collect();
+        section_normals(sections, |i| crossing.get(i as usize).copied().flatten(), &numbered)
+    } else {
+        section_normals(sections, |v| middle(v).ok().map(|(_, d)| d), &along)
     };
     let spans = count - 1;
     let per = (MAX_WIRES.saturating_sub(count) / spans).clamp(1, MAX_PER_SPAN);
@@ -542,8 +496,8 @@ fn railed_spaced(
         let start: Vec<(usize, f64)> = ends.iter().map(|(a0, _)| a0.at).collect();
         // The plain loft's station `f` of the way through the span, each guided point of it with
         // its rail's point and its wire parameter, and the station's plane's normal, walking each
-        // rail on from `cursors`; `None` where a rail meets the plane nowhere on from its cursor.
-        let guided = |f: f64, cursors: &mut [(usize, f64)]| -> Result<Option<Guided>> {
+        // rail on from `cursors`.
+        let guided = |f: f64, cursors: &mut [(usize, f64)]| -> Result<Guided> {
             let station = curves_of(&plain(v0 + f * (v1 - v0))?)?;
             // The station's plane turns from one section's to the next's.
             let normal = n0.lerp(n1, f).normalized().ok_or_else(|| fail("section planes"))?;
@@ -555,11 +509,17 @@ fn railed_spaced(
                 let anchor = wire_point(&station, g)?;
                 // Where the rail crosses the station's plane through the point it guides, nudged so
                 // that at each section it is the section's own point.
-                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor, normal, *cursor, tol) else { return Ok(None) };
+                let Some((hit, at)) = crate::sweep_path::rail_crossing(&r.pts, anchor, normal, *cursor, tol) else {
+                    return Err(KernelError::Invalid(format!(
+                        "a guide rail turns back between sections {} and {}: it has to run on from one section to the next",
+                        i + 1,
+                        i + 2
+                    )));
+                };
                 *cursor = at;
                 pairs.push((anchor, hit + a0.nudge * (1.0 - f) + a1.nudge * f));
             }
-            Ok(Some(Guided { station, pairs, gs, normal }))
+            Ok(Guided { station, pairs, gs, normal })
         };
         // Each rail's track: where it meets the stations at fine, even steps through the span,
         // from section to section. The steps' grid holds the even stations.
@@ -568,7 +528,7 @@ fn railed_spaced(
         let mut cursors = start.clone();
         let mut tracks: Vec<Vec<Vec3>> = ends.iter().map(|(a0, _)| vec![a0.on]).collect();
         for s in 1..steps {
-            let Some(Guided { pairs, .. }) = guided(at(s), &mut cursors)? else { return Ok(Err(i)) };
+            let Guided { pairs, .. } = guided(at(s), &mut cursors)?;
             for (track, (_, q)) in tracks.iter_mut().zip(pairs) {
                 track.push(q);
             }
@@ -579,12 +539,11 @@ fn railed_spaced(
         let mut cursors = start;
         let stations = spaced(&tracks, per, 0.5 * tol, at)
             .into_iter()
-            .map(|s| -> Result<Option<(f64, Guided)>> {
+            .map(|s| -> Result<(f64, Guided)> {
                 let f = at(s);
-                Ok(guided(f, &mut cursors)?.map(|g| (v0 + f * (v1 - v0), g)))
+                Ok((v0 + f * (v1 - v0), guided(f, &mut cursors)?))
             })
-            .collect::<Result<Vec<_>>>()?;
-        let Some(stations) = stations.into_iter().collect::<Option<Vec<(f64, Guided)>>>() else { return Ok(Err(i)) };
+            .collect::<Result<Vec<(f64, Guided)>>>()?;
         if many {
             for (_, g) in &stations {
                 out.push(warped(&g.station, &g.gs, &g.pairs, g.normal, size, fit)?);
@@ -609,7 +568,7 @@ fn railed_spaced(
     }
     out.push(sections.last().map(|s| s.curves.clone()).ok_or_else(|| fail("sections"))?);
     out_along.push(along.last().copied().ok_or_else(|| fail("sections"))?);
-    Ok(Ok((out, out_along)))
+    Ok((out, out_along))
 }
 
 /// The stations of the span between the sections `ends` (their normals `normals`), as `turned`

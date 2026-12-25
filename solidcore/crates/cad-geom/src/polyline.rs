@@ -67,6 +67,51 @@ pub fn mean_heading(segments: impl IntoIterator<Item = (Vec3, Vec3)>) -> Option<
         .normalized()
 }
 
+/// Where each of `rows` lies along the lines through their corresponding points, as a share of
+/// the way from the first row (0) to the last (1): each row on from the one before by the mean
+/// distance its points move, over the points both have (a step between rows with none counts
+/// nothing). The spacing of a loft's sections by their vertices, or by their middles with one
+/// point a row (#40111). `None` where the rows have no length between them or two of them sit
+/// on top of each other (a step under 1e-9 of the whole).
+#[must_use]
+pub fn row_spacing(rows: &[Vec<Vec3>]) -> Option<Vec<f64>> {
+    let mut along = vec![0.0];
+    let mut total = 0.0;
+    for (a, b) in rows.iter().zip(rows.iter().skip(1)) {
+        let count = a.len().min(b.len()).max(1) as f64;
+        total += a.iter().zip(b).map(|(p, q)| p.dist(*q)).sum::<f64>() / count;
+        along.push(total);
+    }
+    let apart = |step: f64| step.partial_cmp(&(1e-9 * total)) == Some(std::cmp::Ordering::Greater);
+    if total.partial_cmp(&1e-9) != Some(std::cmp::Ordering::Greater)
+        || along
+            .iter()
+            .zip(along.iter().skip(1))
+            .any(|(u, v)| !apart(v - u))
+    {
+        return None;
+    }
+    for u in &mut along {
+        *u /= total;
+    }
+    Some(along)
+}
+
+/// Whether a path whose direction at a run of places is `directions` runs against `headings`
+/// there anywhere: at some place the two point apart (a negative dot product). Places missing
+/// either are passed over. A loft through sections spaced by their vertices that heads back
+/// where its guide rails run on (#40111).
+#[must_use]
+pub fn runs_against(
+    directions: impl IntoIterator<Item = Option<Vec3>>,
+    headings: impl IntoIterator<Item = Option<Vec3>>,
+) -> bool {
+    directions
+        .into_iter()
+        .zip(headings)
+        .any(|(d, h)| matches!((d, h), (Some(d), Some(h)) if d.dot(h) < 0.0))
+}
+
 /// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
 /// sample), measured by length along the path: `(total, stop, reached)`. `total` is the path's
 /// length; `reached` how far along it sample `i - 1` lies (0 for `i == 0`). `stop` is where `end`
@@ -236,6 +281,49 @@ mod tests {
         let x = Vec3::new(2.0, 0.0, 0.0);
         assert_eq!(super::mean_heading([(o, o + x), (o + x, o)]), None);
         assert_eq!(super::mean_heading([]), None);
+    }
+
+    /// #40111: rows lie along the loft by the mean distance their points move, a row of one
+    /// point by its own; rows on top of each other, or of no length, have no spacing.
+    #[test]
+    fn rows_are_spaced_by_the_mean_move_of_their_points() {
+        let p = |x: f64, y: f64| Vec3::new(x, y, 0.0);
+        let rows = [
+            vec![p(0.0, 0.0), p(0.0, 4.0)],
+            vec![p(1.0, 0.0), p(3.0, 4.0)],
+            vec![p(1.0, 6.0)],
+        ];
+        let along = super::row_spacing(&rows).unwrap();
+        let expected = [0.0, 2.0 / 8.0, 1.0];
+        assert!(
+            along
+                .iter()
+                .zip(expected)
+                .all(|(a, e)| (a - e).abs() < 1e-12),
+            "{along:?}"
+        );
+        let middles = [vec![p(0.0, 0.0)], vec![p(3.0, 4.0)], vec![p(3.0, 9.0)]];
+        let along = super::row_spacing(&middles).unwrap();
+        assert!((along[1] - 0.5).abs() < 1e-12, "{along:?}");
+        assert_eq!(
+            super::row_spacing(&[vec![p(1.0, 0.0)], vec![p(1.0, 0.0)], vec![p(2.0, 0.0)]]),
+            None
+        );
+        assert_eq!(super::row_spacing(&[vec![p(1.0, 0.0)]]), None);
+    }
+
+    /// #40111: a path runs against the headings where it points away from one; at right
+    /// angles, or where a place lacks either, it does not.
+    #[test]
+    fn a_path_runs_against_headings_it_points_away_from() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let back = Vec3::new(-1.0, 0.2, 0.0);
+        assert!(super::runs_against(
+            [Some(x), Some(back)],
+            [Some(x), Some(x)]
+        ));
+        assert!(!super::runs_against([Some(x), Some(y)], [Some(x), Some(x)]));
+        assert!(!super::runs_against([None, Some(back)], [Some(x), None]));
     }
 
     /// #33928: a point between two samples' planes is read linearly between them; one before

@@ -1,0 +1,1 @@
+make: a loft along guide rails whose plain loft, its sections spaced by their vertices, heads against the rails at a section is spaced by the sections' middles instead, each facing the way the rails cross it (#40111)
