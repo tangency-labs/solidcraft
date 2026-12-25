@@ -80,11 +80,8 @@ pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum>
         max = max.min(high);
     }
     let share = |s: f64| {
-        if sigma > 0.0 {
-            (s / sigma).powi(2)
-        } else {
-            0.0
-        }
+        let part = if sigma > 0.0 { s / sigma } else { 0.0 };
+        part * part
     };
     [min, max]
         .into_iter()
