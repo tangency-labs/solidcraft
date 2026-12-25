@@ -692,6 +692,10 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   gives the whole stretch within it, which shrinks to one of its ends when it is classified.
   Curves that cross or touch, runs to an end of either curve, seams, gap repairs, blends, surfaces of no analytic kind
   and edges that do not lie where their surfaces meet are left to the classifier as before.
+  The rule needs the curves themselves to be right. Where the plane stands a hair outside the
+  rim, the cone/plane section is the exact hyperbola (`section_touching_a_rim`,
+  `surface/cone/p3.rs`): the curve fitted there passed midway between the rim and the edge,
+  so its closest approach to the edge was 1.4e-4 mm beside the rim's.
   The vertex a rim starts at is no corner, so it follows the rim: a straight curve is proved
   clear of it and the whole rim as other curves are (`NativeSupport::straight_or_curve`,
   `curve/contact.rs`), and it splits a line edge of the other operand

@@ -11794,6 +11794,23 @@ fn a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner() {
     check_prism_and_cone(&flats, 3.039, 3.25, slope, "the rim's start, e = 0.9e-5");
 }
 
+/// [`a_cone_just_touching_a_flat_at_its_rims_start_cuts_every_corner`] at the gaps from 0.00000125
+/// to 0.00000925 mm: the hyperbola on that flat crosses the cone's seam within 1.07e-5 of the
+/// rim's start, 0.577 of the gap above it, and all of it is one place.
+#[test]
+#[allow(clippy::disallowed_methods)] // the angle's tangent, for the test's operand
+fn a_cone_a_hair_inside_a_flat_at_its_rims_start_cuts_every_corner() {
+    all_fixes();
+    let third = TAU / 3.0;
+    let slope = det::tan(PI / 3.0);
+    for step in 1..=9 {
+        let e = 1e-6 * (f64::from(step) + 0.25);
+        let flats = [0.0, 1.0, 2.0].map(|i| (i * third, 3.25 + e));
+        let label = format!("the rim's start, e = {e:e}");
+        check_prism_and_cone(&flats, 3.039, 3.25, slope, &label);
+    }
+}
+
 /// #37653's hexagon: across corners 5 / cos 30 degrees = 5.7735, which rounded to four decimals
 /// (its half to 2.8868) puts four flats 1.99e-5 outside a rim of radius 5 and leaves two on it.
 /// By hand 666.945 is inside a cone of 75 degrees, whose hyperbolas stand 5.3e-6 above the
