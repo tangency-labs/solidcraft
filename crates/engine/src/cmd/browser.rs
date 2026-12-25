@@ -4183,7 +4183,7 @@ pub(super) fn rename_one(s: &mut Session, cmd: &str, given: &str, name: &str, mo
     };
     let previous = s.doc.clone();
     let st = s.model.state();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let maker = st.body(&old).ok_or_else(|| bad(cmd, format!("no body `{old}`")))?.feature;
     // A piece a join split off is still its first piece's feature's body, but its name is kept on
     // the join (#30840).
@@ -4371,7 +4371,7 @@ pub(super) fn rename_import_bodies_batch(
     let numbered_note = |old: &str, name: &str, target: &str, why: &str| format!("body {old} is called {name} instead of {target}: {why}");
 
     let before_doc = s.doc.clone();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let pairs: Vec<(String, String)> = planned.iter().map(|(old, name, ..)| (old.clone(), name.clone())).collect();
     let renames_btree: BTreeMap<String, String> = pairs.iter().cloned().collect();
 

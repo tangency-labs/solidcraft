@@ -864,8 +864,23 @@ fn state_for_sketch_scoped<'a>(
 /// name, component, occurrence path and frame.
 pub(super) type PlacedBodies = Vec<(String, String, u64, Vec<u64>, solidcraft_doc::Mat)>;
 
-/// Sketch links and 3D constraints' faces, combine tools and Split Body's other surface bodies keep a
-/// further placement's body by the name the world gives it (`Block (Part:2)`, #9957), which a rename
+/// The placed bodies of `doc` in the model `st`, for [`follow_placed_renames`], with the further
+/// placements' bodies that a step weighs and a later one used up: `st` no longer has those.
+pub(super) fn placed_bodies(doc: &Document, st: &solidcraft_doc::ModelState) -> PlacedBodies {
+    let mut placed = doc.body_frames_with_source(st);
+    let mut lost: std::collections::HashSet<&str> = doc.features.iter().flat_map(|f| f.kind.weighed_bodies()).map(|b| b.0.as_str()).collect();
+    if !lost.is_empty() {
+        placed.iter().for_each(|(world, ..)| {
+            lost.remove(world.as_str());
+        });
+        placed.extend(doc.placed_copies_named(&lost));
+    }
+    placed
+}
+
+/// Sketch links and 3D constraints' faces, combine tools, Split Body's other surface bodies and
+/// the bodies a construction placed by the mass weighs keep a further placement's body by the name
+/// the world gives it (`Block (Part:2)`, #9957), which a rename
 /// of the body or of its component changes: each reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
 /// `renamed` is the body renamed (old name, new name), if one was.
@@ -953,7 +968,15 @@ fn apply_placed_rename_map(doc: &mut Document, renames: &std::collections::HashM
                     }
                 }
             }
-            _ => {}
+            // And the bodies a construction placed by the mass weighs (#36623).
+            kind => {
+                for body in kind.weighed_bodies_mut() {
+                    if let Some(new) = renames.get(body.0.as_str()) {
+                        body.0.clone_from(new);
+                        changed = true;
+                    }
+                }
+            }
         }
     }
     changed

@@ -382,8 +382,10 @@ fn choose(app: &SolveApp, tool: &'static str, picks: Vec<Sel>, was: Option<&Dial
         let builds = |d: &Dialog| apply_commands(app, d).is_ok_and(|cmds| s.preview(&cmds).is_ok());
         let complete = |d: &Dialog| apply_commands(app, d).is_ok();
         let any = |_: &Dialog| true;
+        // Whole bodies are weighed together: why they can't be is said, none is dropped for it.
+        let fewest = if weighs { picks.len() } else { 0 };
         'asked: for good in [&builds as &dyn Fn(&Dialog) -> bool, &complete, &any] {
-            for n in (0..=picks.len()).rev() {
+            for n in (fewest..=picks.len()).rev() {
                 if let Some(d) = for_method(app, spec, &picks[picks.len() - n..], was, good) {
                     chosen = Some(d);
                     break 'asked;

@@ -674,7 +674,7 @@ fn sync_doc_inner(
         let name = c.name.trim();
         !name.is_empty() && components.get(&c.id).is_some_and(|&id| d.components.iter().any(|x| x.id == id && x.name != name))
     });
-    let placed_before = state.filter(|_| will_rename).map(|st| d.body_frames_with_source(st));
+    let placed_before = state.filter(|_| will_rename).map(|st| super::super::sketch_project::placed_bodies(d, st));
     let mut parent_before: Vec<(u64, u64)> = Vec::new();
     for c in &source.components {
         let Some(&id) = components.get(&c.id) else { continue };

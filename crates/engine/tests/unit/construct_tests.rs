@@ -1071,6 +1071,95 @@ fn a_point_at_the_center_of_mass_works_in_a_moved_component_and_over_placements(
     no_errors(&s);
 }
 
+/// The design saved and opened again, so nothing of the model it had is left.
+fn reopened(s: &Session) -> Session {
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    crate::session_new(crate::io::read_design(&bytes).unwrap())
+}
+
+/// Boxes `Block` (0 to 20 along X) and `Peg` (20 to 60) in `Part`, placed at the origin and 200 mm
+/// along Y, with the root active.
+fn part_placed_twice() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 200, 0]}));
+    s
+}
+
+/// #36623: the name of a further placement's body holds the body's and the component's, and a
+/// rename of either is followed in the design itself: the step finds its bodies once nothing of
+/// the old model is left. So it does for a body that a later Combine used up.
+#[test]
+fn a_point_at_the_center_of_mass_keeps_a_renamed_placement_when_reopened() {
+    let mut s = part_placed_twice();
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Block", "Block (Part:2)"], "name": "Both"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Peg (Part:2)"], "name": "Far"}));
+    let check = |s: &Session, what: &str| {
+        for (name, at) in [("Both", Vec3::new(10.0, 110.0, 10.0)), ("Far", Vec3::new(40.0, 210.0, 10.0))] {
+            assert_eq!(step_notes(s, name), (None, None), "{what}: {name}");
+            assert!(exactly(point(s, name), at), "{what}: {name} {:?}", point(s, name));
+        }
+    };
+    check(&s, "made");
+    run(&mut s, "body.rename", json!({"body": "Block", "name": "Slab"}));
+    check(&s, "body renamed");
+    check(&reopened(&s), "body renamed, reopened");
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    check(&s, "component renamed");
+    check(&reopened(&s), "component renamed, reopened");
+    run(&mut s, "component.activate", json!({"component": "Arm"}));
+    run(&mut s, "solid.combine", json!({"target": "Slab", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.rename", json!({"component": "Arm", "name": "Leg"}));
+    check(&s, "joined later");
+    check(&reopened(&s), "joined later, reopened");
+    no_errors(&s);
+}
+
+/// #36623: a body joined into another before the step is weighed as that body, at the placement
+/// chosen and not at the component's first.
+#[test]
+fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
+    let mut s = part_placed_twice();
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Peg (Part:2)"], "name": "Far"}));
+    assert!(exactly(point(&s, "Far"), Vec3::new(40.0, 210.0, 10.0)), "{:?}", point(&s, "Far"));
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    for (s, what) in [(&reopened(&s), "reopened"), (&s, "joined")] {
+        let (error, warning) = step_notes(s, "Far");
+        assert_eq!(error, None, "{what}");
+        assert!(warning.as_ref().is_some_and(|w| w.contains("`Peg (Part:2)` is part of `Block (Part:2)` now")), "{what}: {warning:?}");
+        assert!(exactly(point(s, "Far"), Vec3::new(30.0, 210.0, 10.0)), "{what}: 0 to 60 in one body: {:?}", point(s, "Far"));
+    }
+}
+
+/// A rename changes the names a construction goes with its bodies by, in the model too: a Move
+/// right after it takes along what was built on the renamed body, the center of mass (#36623) and
+/// an axis through its cylinder alike.
+#[test]
+fn construction_on_a_renamed_body_still_moves_with_it() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    run(&mut s, "construct.point.mass_center", json!({"bodies": ["Pin"], "name": "Balance"}));
+    run(&mut s, "construct.axis.through_cylinder", json!({"face": {"face": [5, 0, 10]}, "name": "PinAxis"}));
+    run(&mut s, "body.rename", json!({"body": "Pin", "name": "Dowel"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Dowel"], "translate": [30, 0, 0]}));
+    let check = |s: &Session, what: &str| {
+        assert!(near(point(s, "Balance"), Vec3::new(30.0, 0.0, 10.0)), "{what}: {:?}", point(s, "Balance"));
+        let (o, d) = axis(s, "PinAxis");
+        assert!(parallel(d, Vec3::Z) && on_line(o, d, Vec3::new(30.0, 0.0, 0.0)), "{what}: {o:?} {d:?}");
+    };
+    check(&s, "moved");
+    check(&reopened(&s), "reopened");
+    no_errors(&s);
+}
+
 /// #36623: what is no list of bodies is refused and leaves the design as it was.
 #[test]
 fn a_point_at_the_center_of_mass_needs_bodies() {

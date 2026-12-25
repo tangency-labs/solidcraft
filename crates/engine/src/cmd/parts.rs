@@ -4109,7 +4109,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     // The placed bodies as they are named now, to keep links to them (sketches, combine tools) through the rename.
     let before = follows.then(|| {
         let st = s.model.state();
-        let placed = s.doc.body_frames_with_source(&st);
+        let placed = super::sketch_project::placed_bodies(&s.doc, &st);
         (st, placed)
     });
     // The holes a countersunk screw is seated in, as the design has them (#35494): rolled back to

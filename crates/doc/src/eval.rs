@@ -8205,37 +8205,32 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
     h.finish()
 }
 
-/// What the bodies a step weighs ([`crate::weigh`]) add to its keys beside their geometry: each
-/// one's density and whether it counts towards the mass, neither of which the bodies hold. A
-/// material that changes nothing but the look, or another body's, leaves the step as it is. A
-/// name `st` lacks is a further placement's body (`Block (Part:2)`) or one joined into another
-/// since: every material and every body left out is read then. Nothing for a step that weighs
-/// nothing.
+/// What the bodies a step weighs ([`crate::weigh`]) add to its keys beside their geometry: which
+/// body each chosen name is now (a further placement's, or one an earlier Combine joined into
+/// another), its density and whether it counts towards the mass, none of which the bodies hold. A
+/// material that changes nothing but the look, or another body's, leaves the step as it is.
+/// Nothing for a step that weighs nothing.
 fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
-    let bodies = match &f.kind {
-        FeatureKind::ConstructionPoint { def } => def.bodies(),
-        _ => &[],
-    };
-    if bodies.is_empty() {
+    let names = f.kind.weighed_bodies();
+    if names.is_empty() {
         return 0;
     }
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "weighed bodies".hash(&mut h);
-    for crate::BodyName(name) in bodies {
-        name.hash(&mut h);
-        match st.and_then(|st| st.body(name)) {
-            Some(b) => {
-                let own = b.definition_name();
-                (doc.density(own).to_bits(), doc.adds_mass(own)).hash(&mut h);
-            }
-            None => {
-                doc.materials.hash(&mut h);
-                for m in &doc.user_materials {
-                    (&m.name, m.density.to_bits()).hash(&mut h);
-                }
-                doc.massless_bodies.hash(&mut h);
-            }
+    for name in names {
+        name.0.hash(&mut h);
+    }
+    let Some(st) = st else {
+        doc.materials.hash(&mut h);
+        for m in &doc.user_materials {
+            (&m.name, m.density.to_bits()).hash(&mut h);
         }
+        doc.massless_bodies.hash(&mut h);
+        return h.finish();
+    };
+    for chosen in crate::weigh::chosen(doc, st, f, names) {
+        // One that is not there fails the step, whatever the materials are.
+        chosen.map(|c| (c.own, c.seen, c.joined, doc.density(c.own).to_bits(), doc.adds_mass(c.own))).hash(&mut h);
     }
     h.finish()
 }
@@ -14871,6 +14866,10 @@ impl Model {
                     for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
                         *b = new.to_string();
                     }
+                    // Construction geometry names the bodies it goes with when they move (#10127).
+                    for b in st.construct.iter_mut().flat_map(|c| c.bodies.iter_mut()).filter(|b| b.as_str() == old) {
+                        *b = new.to_string();
+                    }
                     // A feature's touched-body record names the bodies it changed (#39643).
                     for b in st.feature_bodies.values_mut().flatten().filter(|b| b.as_str() == old) {
                         *b = new.to_string();
@@ -16951,6 +16950,34 @@ thread_local! {
     static IMPORT_READS: std::cell::RefCell<Option<ImportsRead>> = const { std::cell::RefCell::new(None) };
 }
 
+/// The body the Combine `g` joins its tools into, and the names of those tools: the ones it lists
+/// and the bodies of the features it lists. `None` for any other feature, and for a cut or
+/// intersect, which consumes its tools: they are part of nothing.
+fn joined_tools<'a>(doc: &'a Document, state: &'a ModelState, g: &'a Feature) -> Option<(&'a str, Vec<&'a str>)> {
+    let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
+    else {
+        return None;
+    };
+    let mut names: Vec<&str> = tools.iter().map(|t| t.0.as_str()).collect();
+    if !tool_features.is_empty() {
+        for h in doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && tool_features.iter().any(|id| id.0 == h.id)) {
+            names.extend(state.feature_bodies.get(&h.id).into_iter().flatten().map(String::as_str));
+            names.extend(h.body_names.iter().map(|n| n.trim()));
+        }
+    }
+    Some((target.0.as_str(), names))
+}
+
+/// Every body the Combines before `f` joined into another one, by its own name, with the body it
+/// is part of now ([`joined_into`]).
+pub(crate) fn joined_bodies<'a>(doc: &'a Document, state: &'a ModelState, f: &Feature) -> Vec<(&'a str, &'a str)> {
+    let joins = doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed);
+    let mut lost: Vec<&str> = joins.filter_map(|g| joined_tools(doc, state, g)).flat_map(|(_, tools)| tools).collect();
+    lost.sort_unstable();
+    lost.dedup();
+    lost.into_iter().filter_map(|name| Some((name, joined_into(doc, state, f, name)?))).collect()
+}
+
 /// The body that the target `name`, gone from the model, is part of now: a Combine before `f`
 /// joined it into its target, which a later Combine may have joined on in turn (#17807). `None`
 /// when no such Combine took it (a cut or intersect consumes its tools: they are part of
@@ -16958,20 +16985,9 @@ thread_local! {
 pub(crate) fn joined_into<'d>(doc: &'d Document, state: &ModelState, f: &Feature, name: &str) -> Option<&'d str> {
     let mut now: Option<&'d str> = None;
     for g in doc.features.iter().take_while(|g| g.id != f.id).filter(|g| !g.suppressed) {
-        if let FeatureKind::Combine { target, tools, tool_features, operation: Operation::Join | Operation::NewBody, keep_tools: false, .. } = &g.kind
-        {
-            let current = now.unwrap_or(name);
-            let by_name = tools.iter().any(|t| t.0.as_str() == current);
-            let by_feature = !tool_features.is_empty()
-                && doc.features.iter().take_while(|h| h.id != g.id).filter(|h| !h.suppressed && tool_features.iter().any(|id| id.0 == h.id)).any(
-                    |h| {
-                        state.feature_bodies.get(&h.id).is_some_and(|names| names.iter().any(|n| n.as_str() == current))
-                            || h.body_names.iter().any(|n| n.trim() == current)
-                    },
-                );
-            if by_name || by_feature {
-                now = Some(target.0.as_str());
-            }
+        let FeatureKind::Combine { target, .. } = &g.kind else { continue };
+        if joined_tools(doc, state, g).is_some_and(|(_, tools)| tools.contains(&now.unwrap_or(name))) {
+            now = Some(target.0.as_str());
         }
     }
     now.filter(|b| state.body(b).is_some())

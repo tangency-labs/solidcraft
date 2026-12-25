@@ -1682,6 +1682,44 @@ impl Document {
         out
     }
 
+    /// The further placements' bodies that `wanted` names (`Block (Part:2)`), as
+    /// [`Self::body_frames_with_source`] lists them, each at its placement's transform. They are
+    /// read from the bodies the timeline makes, not from a model of it: one that a later step
+    /// uses up is found too.
+    pub fn placed_copies_named(&self, wanted: &std::collections::HashSet<&str>) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
+        if wanted.is_empty() || self.occurrences.is_empty() {
+            return Vec::new();
+        }
+        let mut made: std::collections::BTreeMap<u64, std::collections::BTreeSet<&str>> = std::collections::BTreeMap::new();
+        for f in &self.features {
+            for name in f.body_names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
+                let owner = self.body_components.get(name).copied().unwrap_or(f.component);
+                made.entry(owner).or_default().insert(name);
+            }
+            if let crate::FeatureKind::BodyTransfer { bodies, to, .. } = &f.kind {
+                made.entry(*to).or_default().extend(bodies.iter().map(|b| b.0.as_str()));
+            }
+        }
+        // A body's own name is no further placement's, and needs no placement looked at.
+        if wanted.iter().all(|name| made.values().any(|own| own.contains(name))) {
+            return Vec::new();
+        }
+        let model = crate::ModelState::default();
+        let mut names = WorldNames::new(self, &model);
+        names.bodies.extend(made.values().flatten().copied());
+        names.reserved |= names.bodies.iter().any(|name| name.contains("@occ["));
+        let mut out = Vec::new();
+        for (component, path, m) in self.placements() {
+            for own in made.get(&component).into_iter().flatten() {
+                let name = names.name(own, component, &path);
+                if name != *own && wanted.contains(name.as_str()) {
+                    out.push((name, own.to_string(), component, path.clone(), m));
+                }
+            }
+        }
+        out
+    }
+
     /// Computed placement name. Source names retain priority; ambiguous labels use full IDs.
     /// Resolves label ambiguity with bounded dynamic counts instead of expanding all placements.
     /// To name many placed bodies, make one [`WorldNames`] and ask it for each.

@@ -921,7 +921,7 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|n| !n.is_empty() && n.chars().count() <= 128)
         .ok_or_else(|| bad(cmd, "`name` must be 1…128 characters"))?;
     let st = s.model.state();
-    let placed = s.doc.body_frames_with_source(&st);
+    let placed = super::sketch_project::placed_bodies(&s.doc, &st);
     let d = s.doc_mut();
     if id == 0 {
         d.name = name.to_string();
