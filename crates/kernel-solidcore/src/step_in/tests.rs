@@ -14861,3 +14861,20 @@ fn walls_get_seams_that_pass_the_check_whatever_order_their_faces_are_in() {
         }
     }
 }
+
+/// #35873: circles that start further apart than the file's tolerance, but nearer than an edge can be short: a seam from
+/// one start cut a piece of 2 to 9 millionths of a mm off the other circle. They start at one angle instead, which leaves
+/// them the same circles. The shaft and rounded edge of the tests above.
+#[test]
+fn walls_whose_circles_start_a_little_over_the_tolerance_apart_get_no_short_edge() {
+    use std::f64::consts::PI;
+    let volume = PI * (108.0 + 32.0 + 8.0 * PI + 16.0 / 3.0);
+    let walls = ["CYLINDRICAL_SURFACE('',#14,6.)", "TOROIDAL_SURFACE('',#14,4.,2.)"];
+    for shifts in [[0.0, 4.0e-7, -5.0e-7], [0.7, 0.7 + 1.5e-6, 0.7 - 2.0e-7]] {
+        let rims = [(-3.0, 6.0, shifts[0]), (0.0, 6.0, shifts[1]), (2.0, 4.0, shifts[2])];
+        let text = turned_without_seams(&rims, &walls);
+        assert_passes_the_check(&text, volume, &format!("{shifts:?}"));
+        // three circles and a seam up each wall
+        assert_eq!(step_import(&text).unwrap().bodies[0].body.edge_count(), 5, "{shifts:?}");
+    }
+}

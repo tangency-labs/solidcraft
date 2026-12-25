@@ -59,6 +59,10 @@ use solidcore::math::det;
 /// A vertex this near to its place (mm) is on it.
 const SEATED: f64 = 1e-10;
 
+/// Whole circles that start nearer than this to one angle (mm) are started at it, however fine the file's tolerance is: a
+/// seam from one start would cut a piece this short off the other circle, too short to be an edge.
+const SHORT_PIECE: f64 = 1e-4;
+
 /// Samples per edge when following a loop around the axis.
 const SAMPLES: usize = 16;
 /// How often a Bézier piece that reaches half a turn about an axis is halved for its parts'
@@ -3781,8 +3785,8 @@ impl Assembly<'_> {
     }
 
     /// Where vertex `v` goes when it is moved round the surface to parameter `u` (in direction `d`), at its own height
-    /// and as far off the surface as it is. `None` when that is further than the tolerance, or the surface cannot place
-    /// it, or an end of an edge at it would be over [`super::MAX_TOLERANCE`] away.
+    /// and as far off the surface as it is. `None` when that is further than its reach ([`Self::reach`]), or the surface
+    /// cannot place it, or an end of an edge at it would be over [`super::MAX_TOLERANCE`] away.
     fn at_angle(&self, v: u32, u: f64, d: usize, eval: &SurfaceEval) -> R<Option<Vec3>> {
         let p = self.vpoint(v)?;
         let Some(q) = eval.project(p, None, f64::INFINITY) else { return Ok(None) };
@@ -3796,7 +3800,7 @@ impl Assembly<'_> {
             return Ok(Some(p));
         }
         let on = p + (is - was);
-        Ok((gap <= self.tol && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
+        Ok((gap <= self.reach(v) && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
     }
 
     /// How far `on` is from vertex `v` or from the end of an edge at it, at most.
@@ -3829,18 +3833,28 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// How far vertex `v` may be moved round its circle (mm): the tolerance, or [`SHORT_PIECE`] where whole circles that
+    /// may start elsewhere are all that ends there, for they stay the same circles.
+    fn reach(&self, v: u32) -> f64 {
+        let mut at_v = self.edges.iter().zip(0..).filter(|(x, _)| x.vertices.contains(&v));
+        if at_v.all(|(x, e)| x.vertices == [v, v] && self.may_start_elsewhere(e)) { self.tol.max(SHORT_PIECE) } else { self.tol }
+    }
+
+    /// Edge `e` is a whole circle that no face's own pcurve follows, so it may start at any of its points.
+    fn may_start_elsewhere(&self, e: u32) -> bool {
+        let whole = |x: &EdgeB| matches!(x.curve, BCurve::Circle { .. }) && (x.interval[1] - x.interval[0] - TAU).abs() <= 1e-9 && x.form.is_none();
+        self.edges.get(e as usize).is_some_and(whole)
+            && !self.faces.iter().filter_map(|f| f.given.as_ref()).any(|g| g.loops.iter().flatten().any(|u| u.0 == e))
+    }
+
     /// Edge `e`, a whole circle, starts at its point beside `p` instead, a hair from where it did: left where it was, its
     /// start would lie that hair beside a seam that ends at `p`, which is no better to SMLib's check than a vertex there.
-    /// A circle that a face's own pcurve follows keeps its start.
     fn start_circle_at(&mut self, e: u32, p: Vec3) {
-        if self.faces.iter().filter_map(|f| f.given.as_ref()).any(|g| g.loops.iter().flatten().any(|u| u.0 == e)) {
+        if !self.may_start_elsewhere(e) {
             return;
         }
         let Some(edge) = self.edges.get_mut(e as usize) else { return };
         let (BCurve::Circle { frame, .. }, [lo, hi]) = (&edge.curve, edge.interval) else { return };
-        if (hi - lo - TAU).abs() > 1e-9 || edge.form.is_some() {
-            return;
-        }
         let out = p - Vec3::from(frame.origin);
         let by = wrap(det::atan2(out.dot(Vec3::from(frame.y_axis)), out.dot(Vec3::from(frame.x_axis))) - lo);
         // a turn that starts at its end starts at its start
@@ -3849,7 +3863,7 @@ impl Assembly<'_> {
     }
 
     /// The start vertices of the closed edges at the two ends of face `fi`, a whole wall round a cylinder, cone, sphere
-    /// or torus with no seam yet, where they are at one angle within the tolerance. `None` for any other face.
+    /// or torus with no seam yet, where they are at one angle within their reach. `None` for any other face.
     fn wall_starts(&self, fi: usize) -> R<Option<[u32; 2]>> {
         let Some(face) = self.faces.get(fi) else {
             return Ok(None);
@@ -3874,7 +3888,7 @@ impl Assembly<'_> {
         };
         let out = pa - ax.origin;
         let radius = (out - ax.z * out.dot(ax.z)).len();
-        Ok((wrap(ua - ub).abs() * radius <= self.tol).then_some(ends))
+        Ok((wrap(ua - ub).abs() * radius <= self.reach(ends[0]).max(self.reach(ends[1]))).then_some(ends))
     }
 
     /// Both loops of face `fi` go once round its axis, not round a torus's tube.
@@ -3908,7 +3922,7 @@ impl Assembly<'_> {
     /// Walls of a turned part that follow each other share the circles between them, and so those circles' start
     /// vertices: each ends the seams of two walls. Before any seam is made, all of them are put at one angle, unless they
     /// are already. It is the angle of the ones a seam of the file ends at, which stay; else the quarter line of a
-    /// wall's surface that one of them is nearest to, where that is within the tolerance, and else that vertex's own
+    /// wall's surface that one of them is nearest to, where that is within its reach, and else that vertex's own
     /// angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would leave the first
     /// one's seam for the second's. A run of walls with a vertex that is further than the tolerance from there is left
     /// to that.
@@ -3992,7 +4006,7 @@ impl Assembly<'_> {
             return Ok(at_own);
         }
         if let Some(&(off, fi, v, quarter)) = starts.first()
-            && off <= self.tol
+            && off <= self.reach(v)
             && let Some(on) = self.at_angle(v, quarter, 0, &self.surface_of(fi)?)?
             && let Some(seats) = self.seated_along(run, BTreeMap::from([(v, on)]))?
         {
