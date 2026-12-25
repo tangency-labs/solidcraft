@@ -56,12 +56,13 @@ pub fn hint(delta_y: f64, wheel_delta_y: Option<f64>) -> Option<Verdict> {
     if !legacy.is_finite() || !delta_y.is_finite() || legacy == 0.0 {
         return None;
     }
-    // A trackpad reports `-3 × deltaY` (up to rounding); notched wheels send multiples of 120 that
-    // differ, and high-resolution wheels send fractional steps that also differ beyond rounding
-    // (#20825).
-    let diff = (legacy - -3.0 * delta_y).abs();
-    let threshold = if legacy % 120.0 == 0.0 { 1e-6 } else { (legacy.abs() * 0.1).max(2.0) };
-    (diff > threshold).then_some(Verdict::Wheel)
+    // A trackpad reports about `-3 × deltaY` (scaling with browser page zoom if `wheelDeltaY`
+    // isn't scaled alongside `deltaY`). Notched wheels send multiples of 120 that differ from
+    // `-3 × deltaY`; fractional high-resolution wheels report ~`1.2 × deltaY`, so require
+    // `|wheelDeltaY| < 1.4 × |deltaY|` to leave zoomed trackpads out (#20825).
+    let wheel =
+        if legacy % 120.0 == 0.0 { (legacy - -3.0 * delta_y).abs() > 1e-6 } else { legacy * delta_y < 0.0 && legacy.abs() < 1.4 * delta_y.abs() };
+    wheel.then_some(Verdict::Wheel)
 }
 
 /// The timing check over a scroll's first steps: same direction and within 10% of the first step's
@@ -285,6 +286,8 @@ mod tests {
         assert_eq!(hint(25.0, Some(-30.0)), Some(Verdict::Wheel), "quarter-notch high-res wheel tick");
         assert_eq!(hint(3.0, Some(-9.0)), None, "-3 x deltaY is what a trackpad reports");
         assert_eq!(hint(10.0, Some(-29.0)), None, "minor rounding on a trackpad stays unknown");
+        assert_eq!(hint(8.0, Some(-30.0)), None, "trackpad at 125% page zoom");
+        assert_eq!(hint(12.5, Some(-30.0)), None, "trackpad at 80% page zoom");
         assert_eq!(hint(40.0, Some(-120.0)), None, "120 = -3 x -40 cannot tell");
         assert_eq!(hint(3.0, Some(0.0)), None);
         assert_eq!(hint(f64::NAN, Some(-120.0)), None);
