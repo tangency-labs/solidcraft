@@ -169,6 +169,44 @@ fn full_length_rollover_builds() {
     }
 }
 
+/// SolidCraft #39429: sizes at which the round that rolled over was not found from its end
+/// section's old guess, and the floor carried on past the rim's round instead, so the foot ended
+/// in a ledge: 6709.5868 for the first (as SolidCraft builds it), where the ball leaves 6697.1370.
+#[test]
+fn full_length_rollover_builds_at_every_size() {
+    fixes();
+    for &(w, r1, r) in &[
+        (6.0, 4.0, 4.0),
+        (6.0, 3.0, 5.0),
+        (6.54, 5.66, 2.92),
+        (5.89, 4.56, 2.8),
+        (5.86, 5.5, 4.2),
+        (8.53, 7.21, 5.24),
+        (7.55, 2.74, 7.27),
+        (6.46, 2.51, 6.4),
+        (7.34, 4.14, 5.83),
+        (6.56, 3.61, 4.21),
+    ] {
+        // the rim's round is taller than `step`'s cliff at some of these
+        let base = make_box([-10.0, -8.0, 0.0], [10.0 + w, 8.0, LENGTH]).unwrap();
+        let wall = make_box([-10.0, 0.0, 0.0], [10.0, 14.0, LENGTH]).unwrap();
+        let b = boolean(base, wall, BooleanOp::Union).unwrap().unwrap();
+        for (x, radius) in [(w, r1), (0.0, r)] {
+            let e = edge_at(&b, [x, 0.0, LENGTH / 2.0]);
+            blend(&b, Blend::Round, &[e], &[radius], &[], Corners::Filled).unwrap();
+        }
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "w {w} r1 {r1} r {r}: {report}");
+        let v = b.volume(1e-9).unwrap();
+        let sharp = (10.0 + w) * 8.0 + 10.0 * 14.0;
+        let e = LENGTH * (sharp - r1 * r1 * (1.0 - PI / 4.0) + added_area(w - r1, r1, r));
+        assert!(
+            (v - e).abs() < 1e-6,
+            "w {w} r1 {r1} r {r}: {v}, expected {e}"
+        );
+    }
+}
+
 /// The section area a chamfer at equal distances `d` at the wall's foot adds (the wedge square,
 /// so its feet are those of the point a distance `d` from both faces), the strip flat for `a`
 /// and then a convex round of radius `r1` (centre (a, -r1)): the triangle `d^2 / 2` while the
