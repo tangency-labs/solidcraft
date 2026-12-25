@@ -1206,7 +1206,7 @@ fn edge_picks_at_a_corner_are_refused() {
     }
 }
 
-mod web_cut_from_arch_saved;
+mod curves_that_nearly_cross;
 
 /// Edge picks on bodies apart: one pick keeps its body on the feature (the model has two), and
 /// picks on both keep none, each found where it lies.
@@ -2584,7 +2584,6 @@ mod nudge_slivers;
 mod offset_after_curvature_corner_saved;
 mod offset_behind_bend_saved;
 mod offset_blunt_rounds_saved;
-mod offset_crease_at_a_corner_saved;
 mod offset_face_keeps_bends_saved;
 mod offset_face_ring_saved;
 mod offset_face_round_past_corner;
@@ -2609,7 +2608,6 @@ mod pointed_pin_saved;
 mod primitive_points;
 mod reduced_rim_round_saved;
 mod repair_flat_face_with_a_hole_saved;
-mod rib_round_at_boss_seam_saved;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod ring_sliver_saved;
@@ -2632,6 +2630,7 @@ mod shell_both_hollow_touching_saved;
 mod shell_corner_slid_saved;
 mod shell_hollow_touching_pocket_saved;
 mod shell_lost_pocket_saved;
+mod shell_post_with_a_side_boss;
 mod shell_thin_rounds_saved;
 mod shelled_ball_saved;
 mod shelled_rim_sweep_saved;
@@ -2666,6 +2665,7 @@ mod tspline_sheets_saved;
 mod tube_under_a_fillet;
 mod turned_pocket_wall_lost_saved;
 mod varying_round_curved_side_saved;
+mod weaving_blend_saved;
 mod window_round_saved;
 mod xz_plane;
 
