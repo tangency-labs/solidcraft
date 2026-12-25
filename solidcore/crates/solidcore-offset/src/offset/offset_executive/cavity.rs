@@ -465,6 +465,41 @@ pub(super) fn solid_where_hollow(
     cavity: &Brep,
     tried: Option<Vec<Point3>>,
 ) -> Result<Option<Point3>> {
+    solid_point(kernel, body, open, wall, fit, cavity, tried, true)
+}
+
+/// [`solid_where_hollow`] of the points `tried` without its second look: beside a round's end the
+/// hollow can be a wedge a few hundredths wide, and [`in_sharp_corner`] takes a point in one for a
+/// point in the corner at the far end of the wall next to the round. For
+/// [`points_along_rounds`], which lie the wall behind a round and in no corner of it.
+///
+/// # Errors
+///
+/// Those of [`solid_where_hollow`].
+pub(super) fn solid_along_rounds(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    tried: Vec<Point3>,
+) -> Result<Option<Point3>> {
+    solid_point(kernel, body, open, wall, fit, cavity, Some(tried), false)
+}
+
+/// [`solid_where_hollow`], with its second look at a point (`twice`) or without.
+#[allow(clippy::too_many_arguments)]
+fn solid_point(
+    kernel: &mut Kernel,
+    body: &Brep,
+    open: &[FaceId],
+    wall: f64,
+    fit: f64,
+    cavity: &Brep,
+    tried: Option<Vec<Point3>>,
+    twice: bool,
+) -> Result<Option<Point3>> {
     let mut body = body.clone_standing_for_self()?;
     let margin = CLEAR
         * fit
@@ -485,6 +520,9 @@ pub(super) fn solid_where_hollow(
         if material_at(kernel, &mut in_cavity, cavity_zone, p)? == Some(false)
             && material_at(kernel, &mut in_body, body_zone, p)? == Some(true)
         {
+            if !twice {
+                return Ok(Some(p));
+            }
             let copy = match apart_from_cavity.as_mut() {
                 Some(copy) => copy,
                 None => apart_from_cavity.insert(cavity.clone_standing_for_self()?),

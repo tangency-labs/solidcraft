@@ -25,7 +25,7 @@
 
 use std::collections::BTreeSet;
 
-use super::cavity::{points_along_rounds, solid_where_hollow};
+use super::cavity::{points_along_rounds, solid_along_rounds};
 use super::consumed::{faces_on_planes, match_plane, plane, Plane};
 use super::p2::{faces_meeting_across, local_operation_simple, ShellOptions};
 use super::step_gaps::LoopGaps;
@@ -175,7 +175,7 @@ fn cavity_moving(
     let rounds = points_along_rounds(kernel, source, opened, wall, &made)?;
     let fit = source.tolerance();
     if !rounds.is_empty()
-        && solid_where_hollow(kernel, source, opened, wall, fit, &made, Some(rounds))?.is_some()
+        && solid_along_rounds(kernel, source, opened, wall, fit, &made, rounds)?.is_some()
     {
         return Ok(None);
     }
