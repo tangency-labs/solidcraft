@@ -200,8 +200,6 @@ jobs:
       quick: ${{ steps.paths.outputs.quick }}
       # A pull request's one full run (the full-ci label was just added); true for nothing else.
       full_run: ${{ steps.paths.outputs.full_run }}
-      # An approved pull request's push: Clippy only, beside the format and repository checks.
-      lint: ${{ steps.paths.outputs.lint }}
       packages: ${{ steps.paths.outputs.packages }}
       oracle: ${{ steps.paths.outputs.oracle }}
       # The Python client's tests: approved pull requests and merge groups that touch the client, its
@@ -277,13 +275,11 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           native=false
-          lint=false
           full_run=false
           windows=false
           deps=false
           wasm=false
           solidcore=false
-          solidcore_lint=false
           python=false
           typescript=false
           full=true
@@ -652,21 +648,10 @@ jobs:
               python=false
               typescript=false
             elif [ "$full_run" != true ]; then
-              # Approved, not reviewed at this head yet: the fast checks. approved-for-ci added again,
-              # or full-ci from an account that may not start it, on a head whose Clippy passed has nothing
-              # to do.
-              echo "Fast checks only: the full run starts when full-ci is added to the reviewed head."
-              echo "The full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
-              lint=$native
-              solidcore_lint=$solidcore
-              if [ "$ADDED_LABEL" = approved-for-ci ] || [ "$ADDED_LABEL" = full-ci ]; then
-                linted=$(merge_state --linted | sed -n 's/^linted=//p')
-                if [ -n "$linted" ]; then
-                  echo "Clippy already passed on this head in $linted."
-                  lint=false
-                  solidcore_lint=false
-                fi
-              fi
+              # Approved, not reviewed at this head yet: the format and repository checks only. Clippy is the
+              # first step of the full run, whose tests wait for it.
+              echo "Repository checks only: the full run starts when full-ci is added to the reviewed head."
+              echo "Clippy and the full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
               native=false
               solidcore=false
               python=false
@@ -686,11 +671,9 @@ jobs:
             if [ -n "$release_pr" ]; then
               echo "Release $release_pr version PR: repository checks only; its merge batch runs the full suite."
               native=false
-              lint=false
               full_run=false
               quick=false
               solidcore=false
-              solidcore_lint=false
               python=false
               typescript=false
               deps=false
@@ -769,7 +752,7 @@ jobs:
           fi
           # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
           # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
-          # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
+          # the doctests and the build on its own, below) to its batch.
           # Except cargo-deny when it changes SolidCore's dependencies or their rules: the workspace's
           # check never sees those, and a licence or a source is for the review, not the batch.
           solidcore_checks=
@@ -780,12 +763,9 @@ jobs:
             fi
           elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
-          elif [ "$solidcore_lint" = true ]; then
-            solidcore_checks='["fmt and clippy"]'
           fi
           {
             echo "native=$native"
-            echo "lint=$lint"
             echo "full_run=$full_run"
             echo "solidcore_checks=$solidcore_checks"
             echo "loopback=$loopback"
@@ -988,7 +968,7 @@ jobs:
   clippy:
     name: Native Linux Clippy
     needs: changes
-    if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.lint == 'true')
+    if: github.event_name == 'pull_request' && needs.changes.outputs.native == 'true'
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
@@ -2187,7 +2167,6 @@ jobs:
           QUEUE_TESTED: ${{ needs.changes.outputs.queue_tested }}
           RELEASE_BATCH: ${{ needs.changes.outputs.release_batch }}
           NATIVE: ${{ needs.changes.outputs.native }}
-          LINT: ${{ needs.changes.outputs.lint }}
           SOLIDCORE_CHECKS: ${{ needs.changes.outputs.solidcore_checks }}
           QUICK: ${{ needs.changes.outputs.quick }}
           QUICK_COMPILE: ${{ needs.quick-compile.result }}
@@ -2243,10 +2222,6 @@ jobs:
           # An unapproved pull request: the heavy jobs are skipped on purpose.
           if [ "$QUICK" = true ]; then
             test "$QUICK_COMPILE" = success
-          fi
-          # An approved pull request's push: the fast checks.
-          if [ "$LINT" = true ]; then
-            test "$CLIPPY" = success
           fi
           if [ -n "$SOLIDCORE_CHECKS" ]; then
             test "$SOLIDCORE" = success
