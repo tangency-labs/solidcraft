@@ -15840,6 +15840,95 @@ fn a_recess_or_flared_hole_wholly_inside_a_sharp_bend_is_read_as_the_bends() {
     assert!((taken - PI * 25.0).abs() < 0.01, "the recess took {taken}");
 }
 
+/// A 100 x 60 sheet `t` thick (K = 0.5) with a 70 high edge flange folded by `degrees` round
+/// `radius`, unfolded, and its volume. The bend starts at x 100 in the flat.
+fn unfolded_beside_a_bend(t: f64, radius: f64, degrees: f64) -> (Session, f64) {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": t, "k_factor": 0.5, "bend_radius": radius, "active": true}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, t]], "height": 70, "angle": format!("{degrees} deg"), "position": "outside"}));
+    let folded = exact_volume(&s);
+    run(&mut s, "sheet.unfold", json!({}));
+    (s, folded)
+}
+
+/// A recess across a bend's edge, partly on the flat wall, was cut square to the wall by Refold
+/// where the bend has turned away, and lost part of itself (#39913): the issue's 4 x 6 one, 0.5
+/// deep, lost 3.68 of its 12 mm³, its Ø10 one 7.48 of 39.27, and a 5 x 8 one, 0.6 deep, 6.69 of 24.
+/// Each is refused now. At x past the bend's start the bend's outer face, R + t = 6 from its axis,
+/// lies 6 - √(36 - x²) off the wall's: 0.71 at the first one's end, x 2.838, past its 0.5.
+#[test]
+fn a_recess_across_an_unfolded_bends_edge_that_refold_would_lose_is_refused() {
+    let below = |x: f64, length: f64, width: f64, deep: f64| json!({"corner": [x, 21, -20], "length": length, "width": width, "height": 20.0 + deep, "operation": "cut"});
+    let width = 5.0 * 150.0_f64.to_radians();
+    // The second one's centre lies 0.57 past the bend's far edge.
+    let far = 100.0 + 2.5 * 160.0_f64.to_radians() + 0.57;
+    let cases = [
+        (2.0, 4.0, 150.0, "solid.box", below(98.838, 4.0, 6.0, 0.5)),
+        // The same recess beside the bend's other edge.
+        (2.0, 4.0, 150.0, "solid.box", below(100.0 + width - 2.838, 4.0, 6.0, 0.5)),
+        (1.0, 2.0, 160.0, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [far, 30, 0.5], "axis": "Z", "operation": "cut"})),
+        (2.0, 5.0, 140.0, "solid.box", below(98.3, 5.0, 8.0, 0.6)),
+    ];
+    for (t, radius, degrees, command, cut) in cases {
+        let (mut s, _) = unfolded_beside_a_bend(t, radius, degrees);
+        let flat = exact_volume(&s);
+        let error = s.execute(command, &cut).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(error.contains("leaves a recess reaching into a bend from"), "{degrees}°, {cut}: {error:?}");
+        assert!((exact_volume(&s) - flat).abs() < 0.01, "{degrees}°, {cut}: the sheet changed");
+    }
+}
+
+/// A recess that only just reaches past the bend's edge keeps nearly all of itself folded, and is
+/// kept (#39913). 5 x 6, 0.5 deep and 1.2 past the start of a 150° bend of R 4, it takes 15 mm³
+/// flat. At x past the start the outer face lies 6 - √(36 - x²) off the wall's, x² / 12 to within
+/// 1 %, so folded the recess loses 6 · 1.2³ / 36 = 0.288. One beside the bend loses nothing. A cut
+/// through the sheet that takes all of the first one's flat part but 0.1 leaves a recess that loses
+/// 0.288 of 3.9, but it did not make that recess: it is read as before.
+#[test]
+fn a_recess_just_past_an_unfolded_bends_edge_is_kept() {
+    let recess = |x: f64| json!({"corner": [x, 21, -20], "length": 5, "width": 6, "height": 20.5, "operation": "cut"});
+    for (x, lost) in [(96.2, 0.288), (90.0, 0.0)] {
+        let (mut s, folded) = unfolded_beside_a_bend(2.0, 4.0, 150.0);
+        let flat = exact_volume(&s);
+        run(&mut s, "solid.box", recess(x));
+        assert!((flat - exact_volume(&s) - 15.0).abs() < 0.01, "x {x}: the flat lost {}", flat - exact_volume(&s));
+        run(&mut s, "sheet.refold", json!({}));
+        let taken = folded - exact_volume(&s);
+        assert!((taken - (15.0 - lost)).abs() < 0.02, "x {x}: folded it took {taken}");
+    }
+
+    let (mut s, _) = unfolded_beside_a_bend(2.0, 4.0, 150.0);
+    let flat = exact_volume(&s);
+    run(&mut s, "solid.box", recess(96.2));
+    run(&mut s, "solid.box", json!({"corner": [90, 15, -10], "length": 9.9, "width": 20, "height": 20, "operation": "cut"}));
+    // 9.9 x 20 through 2, and what is left of the recess, 1.3 x 6, 0.5 deep.
+    let taken = flat - exact_volume(&s);
+    assert!((taken - (396.0 + 3.9)).abs() < 0.01, "both took {taken}");
+}
+
+/// `sheet-recess-across-bend-edge-0.72.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
+/// high edge flange folded 150°, unfolded, a 4 x 6 recess 0.5 deep cut from below across the
+/// bend's start, folded again and saved with its model by the 0.72.0 release (#39913), which
+/// measured 19275.282 mm³: 8.44 taken of the recess's 12. The recess is refused now, so the saved
+/// body is kept and said, and Undo shows the sheet without it: the base, and the 120 area of each
+/// unit of length past it, the bend's 5 · 150° on the neutral surface and the flange less its
+/// outside setback (R + t) tan 75° = 6 (2 + √3).
+#[test]
+#[allow(clippy::disallowed_methods, reason = "the expected volume, by hand")]
+fn a_recess_across_a_bends_edge_saved_by_0_72_0_keeps_its_saved_shape() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-recess-across-bend-edge-0.72.0.sc");
+    let whole = 100.0 * 60.0 * 2.0 + 60.0 * 2.0 * (5.0 * 150.0_f64.to_radians() + 70.0 - 6.0 * (2.0 + 3.0f64.sqrt()));
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+    assert!(said.contains("Box1 can't be rebuilt") && said.contains("leaves a recess reaching into a bend"), "{said:?}");
+    assert!((exact_volume(&s) - 19275.282).abs() < 0.005, "kept as saved: {}", exact_volume(&s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!((exact_volume(&s) - whole).abs() < 0.005, "rebuilt without the recess: {}", exact_volume(&s));
+}
+
 /// `sheet-hole-beside-sharp-bend-0.70.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
 /// high edge flange folded 150°, unfolded, a Ø10 hole cut at (94, 30), saved with its model by the
 /// 0.70.0 release, which also cut a slit in the bend: the file holds 19126.089 mm³. Without the

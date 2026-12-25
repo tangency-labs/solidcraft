@@ -811,7 +811,8 @@ positive retained or removed depth layer must meet the kernel's 0.000001 mm extr
 resolution; smaller layers report an error rather than being rounded away. To Object can
 retain a tool that trims to a straight prism, using its actual trimmed footprint. A curved
 tool with varying depth is refused before changing sheet geometry. Pocket profiles can move with planar panels when forming,
-but a pocket crossing a bend zone cannot yet be refolded. Machining folded bend material,
+but a pocket crossing a bend zone cannot yet be refolded. A pocket cut into the unfolded sheet across a
+bend's edge is refused where Refold would lose more than 5% of it. Machining folded bend material,
 tapered sheet cuts and other unsupported 3D sheet Cut/Intersect operations report an error before changing
 the design; they cannot silently restore removed material during a later sheet rebuild.
 
