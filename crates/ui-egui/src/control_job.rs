@@ -207,7 +207,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "occurrence.properties",
     // Reads the design's parameters; a study may hold 64 measures over 256 variables.
     "tolerance.study.evaluate",
-    // The sources of every row, drawing dimensions measured; a list reads every study's.
+    // The sources of every row, drawing dimensions measured; a list reads every study's, and a case
+    // rebuilds its configuration.
     "tolerance.study.inspect",
     "tolerance.study.list",
     // The mass, centre and inertia of every placement, and the centre of mass of every body:
