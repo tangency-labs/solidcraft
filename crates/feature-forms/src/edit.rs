@@ -459,6 +459,33 @@ impl Cage {
         out.copy_creases(self, &duplicates);
         out.finish_edit_with_map()
     }
+    /// Where Thicken puts the copied skin's controls: each one's limit point `distance` off the
+    /// sheet's limit surface, along the surface's normal there, so the wall is as thick as asked
+    /// wherever the skins run side by side, also where the sheet is curved. Moving the controls
+    /// themselves by `distance` left a curved wall thinner: 9.8 % on a tube of eight sides. On a
+    /// sharp crease the limit point goes `distance` off both sides up to a fold of 120°, and
+    /// twice `distance` along the bisector beside a sharper one (`offset_aims`). Where no
+    /// controls give every aim (a closed box of one face a side), the best reached is kept.
+    fn limit_offset(&self, distance: f64) -> Result<Vec<Vec3>> {
+        use solidcraft_kernel::form_services::form_cage;
+        let aims = self.limit_aims(distance)?;
+        let rows = self.net().limit_rows(&self.topology()?)?;
+        form_cage::offset_limit(&self.points, &rows, &aims, distance).map_err(|error| bad(&error.to_string()))
+    }
+    /// Where each control's limit point is aimed: its step from the sheet's limit point.
+    fn limit_aims(&self, distance: f64) -> Result<Vec<Vec3>> {
+        use solidcraft_kernel::form_services::form_cage;
+        // Each control's normal is sampled on the faces around it two levels finer, within the
+        // evaluation budget for every sheet Thicken takes (at most half the editable faces).
+        const NORMAL_LEVELS: usize = 2;
+        self.refined_budget_at(NORMAL_LEVELS, NORMAL_LEVELS, super::MAX_EVAL_FACES)?;
+        let mut fine = self.clone();
+        for _ in 0..NORMAL_LEVELS {
+            fine = fine.step()?;
+        }
+        let sharp: Vec<[usize; 2]> = fine.edge_creases.iter().filter(|c| c.sharpness >= 10.0).map(|c| c.edge).collect();
+        form_cage::offset_aims(&fine.limit_vertices()?, &fine.faces, &sharp, self.points.len(), distance).map_err(|error| bad(&error.to_string()))
+    }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
         if self.faces.iter().any(|f| f.len() != 4) {
@@ -475,8 +502,7 @@ impl Cage {
         if self.points.len().saturating_mul(2) > super::MAX_POINTS || self.faces.len().saturating_mul(2) + walls > super::MAX_FACES {
             return Err(bad("thickened cage exceeds the editing budget"));
         }
-        let moved = solidcraft_kernel::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
-            .map_err(|error| bad(&error.to_string()))?;
+        let moved = self.limit_offset(distance)?;
         let mut out = self.clone();
         let n = self.points.len();
         out.vertex_creases.extend(self.vertex_creases.iter().map(|c| super::VertexCrease { vertex: c.vertex + n, sharpness: c.sharpness }));
@@ -1442,6 +1468,302 @@ mod tests {
         let positions =
             |c: &super::Cage| c.points.iter().map(|p| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]).collect::<std::collections::BTreeSet<_>>();
         assert_eq!(positions(&restored), positions(&cage));
+    }
+    #[test]
+    fn thickened_curved_sheets_keep_the_wall_asked_on_the_limit_surface() {
+        // An open tube of eight sides: the cylinder without its caps. Its skins are B-spline
+        // circles; at each control the limit point is (previous + 4 × own + next) / 6 around it,
+        // so moving the controls out by 2 moved the limit only 2 (2 + cos 45°) / 3 = 1.8047.
+        let cylinder = Parameters { kind: "cylinder".into(), dimensions: [40.0; 3], segments: [1, 4, 1], ..Default::default() }.build().unwrap();
+        let caps: Vec<usize> =
+            (0..cylinder.faces.len()).filter(|&f| cylinder.faces[f].iter().all(|&v| (cylinder.points[v].z.abs() - 20.0).abs() < 1e-9)).collect();
+        let tube = cylinder.delete_faces(&caps).unwrap();
+        let n = tube.points.len();
+        let rim: BTreeSet<usize> = tube.boundary_loops().unwrap().into_iter().flatten().collect();
+        let radius = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt();
+        for (distance, sharp) in [(2.0, true), (-2.0, true), (2.0, false), (-2.0, false)] {
+            let limit = tube.thicken(distance, sharp).unwrap().limit_vertices().unwrap();
+            for i in 0..n {
+                // Smooth rims round the join: only the controls off the rim keep the wall there.
+                if sharp || !rim.contains(&i) {
+                    let wall = radius(limit[i + n]) - radius(limit[i]);
+                    // The solve stops once every limit point is within a millionth of the distance.
+                    assert!((wall - distance).abs() < 1e-5, "{distance} {sharp}: wall {wall} at control {i}");
+                }
+            }
+        }
+        // A sheet bent round a cylinder of radius 30 about Y, as wide as 2 rad, in seven columns
+        // of controls. Away from its two straight rims (two columns in from each) the limit is
+        // round about that axis and its normal points away from it, so the wall is the step in
+        // radius: 1.9675 before, as thin as on the tube for the same reason.
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        let middle: Vec<bool> = sheet.points.iter().map(|p| p.x.abs() < 15.0).collect();
+        for p in &mut sheet.points {
+            let angle = p.x / 30.0;
+            *p = Vec3::new(30.0 * angle.det_sin(), p.y, 30.0 * angle.det_cos());
+        }
+        let n = sheet.points.len();
+        let around = |p: Vec3| (p.x * p.x + p.z * p.z).sqrt();
+        for distance in [2.0, -2.0] {
+            let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+            for i in (0..n).filter(|&i| middle[i]) {
+                let wall = around(limit[i + n]) - around(limit[i]);
+                assert!((wall - distance).abs() < 1e-3, "{distance}: wall {wall} at control {i}");
+            }
+        }
+    }
+    /// Each control's step from the sheet's limit point to the copy's, in the thickened Form.
+    fn limit_steps(sheet: &Cage, distance: f64) -> Vec<Vec3> {
+        let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+        let n = sheet.points.len();
+        (0..n).map(|i| limit[i + n] - limit[i]).collect()
+    }
+    /// Every control's limit point steps `distance`, as a control off any crease does (its aim
+    /// is the normal times the distance, and the solve lands it within 1e-6 of the distance).
+    fn assert_limit_steps(sheet: &Cage, distance: f64) {
+        for (i, step) in limit_steps(sheet, distance).into_iter().enumerate() {
+            assert!((step.length() - distance.abs()).abs() < 1e-5, "{distance}: step {} at control {i}", step.length());
+        }
+    }
+    #[test]
+    fn limit_rows_give_the_limit_points_at_every_kind_of_crease() {
+        // A wavy sheet with a semi-sharp column, a fully sharp half row ending inside (a dart),
+        // a fully sharp row crossing it (a corner of three sharp edges) and a semi-sharp point.
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            p.z = 4.0 * (p.x / 13.0).det_sin() * (p.y / 9.0).det_cos();
+        }
+        let at =
+            |x: f64, y: f64| (0..sheet.points.len()).find(|&i| (sheet.points[i].x - x).abs() < 1e-9 && (sheet.points[i].y - y).abs() < 1e-9).unwrap();
+        let semi: Vec<[usize; 2]> = [-20.0, -10.0, 0.0, 10.0].iter().map(|&y| [at(0.0, y), at(0.0, y + 10.0)]).collect();
+        let dart: Vec<[usize; 2]> = [-30.0, -20.0, -10.0].iter().map(|&x| [at(x, 0.0), at(x + 10.0, 0.0)]).collect();
+        let row: Vec<[usize; 2]> = [-30.0, -20.0, -10.0, 0.0, 10.0, 20.0].iter().map(|&x| [at(x, 10.0), at(x + 10.0, 10.0)]).collect();
+        let cage = sheet
+            .with_creases(&semi, &[], 2.5)
+            .unwrap()
+            .with_creases(&dart, &[], 10.0)
+            .unwrap()
+            .with_creases(&row, &[], 10.0)
+            .unwrap()
+            .with_creases(&[], &[at(20.0, -10.0)], 1.5)
+            .unwrap();
+        let rows = cage.net().limit_rows(&cage.topology().unwrap()).unwrap();
+        for (i, (row, limit)) in rows.iter().zip(cage.limit_vertices().unwrap()).enumerate() {
+            let made = row.iter().fold(Vec3::ZERO, |sum, &(j, w)| sum + cage.points[j] * w);
+            assert!(made.dist(limit) < 1e-9, "point {i}: {made:?} for {limit:?}");
+        }
+    }
+    #[test]
+    fn a_flat_plate_thickens_by_exactly_the_distance() {
+        let plate = Parameters { kind: "face".into(), segments: [3; 3], dimensions: [30.0; 3], ..Default::default() }.build().unwrap();
+        for distance in [0.1, -0.7, 2.5] {
+            let thick = plate.thicken(distance, false).unwrap();
+            for (copy, source) in thick.points[plate.points.len()..].iter().zip(&plate.points) {
+                assert_eq!(*copy, *source + Vec3::Z * distance);
+            }
+        }
+    }
+    #[test]
+    fn the_copy_steps_along_the_surface_normal_not_the_cage_normal() {
+        // An unevenly divided curved sheet. Off its rim every control has four edges and no
+        // crease, so the surface there is the uniform bicubic B-spline's, whose tangents at a
+        // control are exact: (1, 4, 1) / 6 across, times the central difference along.
+        let xs = [-30.0, -24.0, -10.0, -4.0, 8.0, 12.0, 30.0];
+        let ys = [-20.0, -14.0, 0.0, 6.0, 20.0];
+        let mut points = Vec::new();
+        for &y in &ys {
+            for &x in &xs {
+                points.push(Vec3::new(x, y, 8.0 * (x / 11.0).det_sin() * (y / 13.0).det_cos()));
+            }
+        }
+        let faces = (0..4).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() };
+        let cage_normals = crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap();
+        let steps = limit_steps(&sheet, 2.0);
+        let (mut aimed, mut leaning) = (0.0_f64, 0.0_f64);
+        let degrees = |a: Vec3, b: Vec3| a.dot(b).clamp(-1.0, 1.0).det_acos().to_degrees();
+        for j in 1..4 {
+            for i in 1..6 {
+                // The control at (i, j) and its ring: p(a, b) at (i + a - 1, j + b - 1).
+                let p = |a: usize, b: usize| sheet.points[(j + b - 1) * 7 + i + a - 1];
+                let along_x = (p(2, 0) - p(0, 0)) + (p(2, 1) - p(0, 1)) * 4.0 + (p(2, 2) - p(0, 2));
+                let along_y = (p(0, 2) - p(0, 0)) + (p(1, 2) - p(1, 0)) * 4.0 + (p(2, 2) - p(2, 0));
+                let normal = along_x.cross(along_y).normalized().unwrap();
+                let k = j * 7 + i;
+                aimed = aimed.max(degrees(steps[k] / 2.0, normal));
+                leaning = leaning.max(degrees(cage_normals[k].unwrap(), normal));
+            }
+        }
+        // About 0.55° at most from the normals two levels finer, against 5.7° from the cage's.
+        assert!(aimed < 1.5, "{aimed}° off the surface's normal");
+        assert!(leaning > 5.0, "the cage normals lean only {leaning}°");
+    }
+    #[test]
+    fn a_sheet_round_a_point_of_two_edges_thickens() {
+        // A bent sheet of 3 x 3 faces whose middle face is four faces round a point of two edges
+        // (two more of three): the limit map's least eigenvalue is about 0.037 there, so its
+        // misses shrink slowly.
+        let mut points = Vec::new();
+        for y in [-15.0, -5.0, 5.0, 15.0] {
+            for x in [0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(Vec3::new(10.0 * x - 15.0, y, 2.0 * (x - 1.5) * (x - 1.5)));
+            }
+        }
+        let mut faces: Vec<Vec<usize>> = Vec::new();
+        for j in 0..3 {
+            for i in 0..3 {
+                if (i, j) != (1, 1) {
+                    faces.push(vec![j * 4 + i, j * 4 + i + 1, (j + 1) * 4 + i + 1, (j + 1) * 4 + i]);
+                }
+            }
+        }
+        let [d1, x, d2, y] = [5, 6, 10, 9];
+        let middle = (points[d1] + points[x] + points[d2] + points[y]) * 0.25;
+        let (a, b, v) = (16, 17, 18);
+        points.extend([middle + (points[x] - middle) * 0.5, middle + (points[y] - middle) * 0.5, middle]);
+        faces.extend([vec![a, d1, x, d2], vec![b, d2, y, d1], vec![b, d1, a, v], vec![a, d2, b, v]]);
+        let sheet = Cage { points, faces, ..Default::default() };
+        sheet.validate().unwrap();
+        assert_limit_steps(&sheet, 2.0);
+    }
+    #[test]
+    fn an_open_box_of_one_face_a_side_thickens() {
+        let cage = Parameters { kind: "box".into(), segments: [1; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        let top = (0..cage.faces.len()).find(|&f| cage.faces[f].iter().all(|&v| cage.points[v].z > 19.0)).unwrap();
+        let open = cage.delete_faces(&[top]).unwrap();
+        assert_limit_steps(&open, 2.0);
+        assert_limit_steps(&open, -2.0);
+    }
+    #[test]
+    fn a_sheet_with_a_semi_sharp_crease_thickens() {
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            let angle = p.x / 30.0;
+            *p = Vec3::new(30.0 * angle.det_sin(), p.y, 30.0 * angle.det_cos());
+        }
+        let column: Vec<usize> = (0..sheet.points.len()).filter(|&i| sheet.points[i].x.abs() < 1e-9).collect();
+        let edges: Vec<[usize; 2]> = sheet.edges().unwrap().into_iter().filter(|e| e.iter().all(|v| column.contains(v))).collect();
+        assert_eq!(edges.len(), 4);
+        let creased = sheet.with_creases(&edges, &[], 2.5).unwrap();
+        assert_limit_steps(&creased, 2.0);
+    }
+    /// A sheet folded 90° at a sharp crease along Y: flat at z = 0 for x from -3 × `left` to the
+    /// crease at x = 0, then standing at x = 0 up to z = 3 × `up`, in rows 10 mm apart.
+    fn folded(left: f64, up: f64) -> Cage {
+        let mut points = Vec::new();
+        for y in [0.0, 10.0, 20.0, 30.0] {
+            for k in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(if k <= 0.0 { Vec3::new(left * k, y, 0.0) } else { Vec3::new(0.0, y, up * k) });
+            }
+        }
+        let faces = (0..3).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let cage = Cage { points, faces, ..Default::default() };
+        cage.with_creases(&[[3, 10], [10, 17], [17, 24]], &[], 10.0).unwrap()
+    }
+    #[test]
+    fn both_flat_sides_of_a_sharp_fold_keep_the_wall() {
+        // The flat side's faces run +X then +Y, its normal +Z; the standing side's +Z then +Y,
+        // its normal -X. Each side's limit surface is its plane, so the copy's must be that plane
+        // moved by the thickness: z = d where x <= 0 on the flat side and the crease, x = -d where
+        // z >= 0 on the standing side and the crease.
+        for (left, up) in [(10.0, 10.0), (10.0, 1.0)] {
+            let sheet = folded(left, up);
+            let n = sheet.points.len();
+            for distance in [2.0, -2.0] {
+                let limit = sheet.thicken(distance, true).unwrap().limit_vertices().unwrap();
+                for i in 0..n {
+                    let column = i % 7;
+                    let copy = limit[i + n];
+                    if column <= 3 {
+                        assert!((copy.z - distance).abs() < 1e-9, "{left}/{up} {distance}: z {} at control {i}", copy.z);
+                    }
+                    if column >= 3 {
+                        assert!((copy.x + distance).abs() < 1e-9, "{left}/{up} {distance}: x {} at control {i}", copy.x);
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn a_fold_past_120_degrees_keeps_its_crease_twice_the_wall_off() {
+        // The sheet folded at a sharp crease along Y so that its normals part by 150°: flat at
+        // z = 0 (normal +Z) for x <= 0, then leaning 60° back over it (normal (-1/2, 0, -√3/2)).
+        // Each side's controls aim at that side's normal times the distance, those on the crease
+        // at twice the distance along the bisector, so 2·d·cos 75° = 0.52·d off each side.
+        let (s, c) = (std::f64::consts::FRAC_PI_3.det_sin(), std::f64::consts::FRAC_PI_3.det_cos());
+        let mut points = Vec::new();
+        for y in [0.0, 10.0, 20.0, 30.0] {
+            for k in [-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0_f64] {
+                points.push(if k <= 0.0 { Vec3::new(10.0 * k, y, 0.0) } else { Vec3::new(-10.0 * k * s, y, 10.0 * k * c) });
+            }
+        }
+        let faces = (0..3).flat_map(|j| (0..6).map(move |i| vec![j * 7 + i, j * 7 + i + 1, (j + 1) * 7 + i + 1, (j + 1) * 7 + i])).collect();
+        let sheet = Cage { points, faces, ..Default::default() }.with_creases(&[[3, 10], [10, 17], [17, 24]], &[], 10.0).unwrap();
+        let (flat, leaning) = (Vec3::Z, Vec3::new(-c, 0.0, -s));
+        let bisector = (flat + leaning).normalized().unwrap();
+        for distance in [2.0, -2.0] {
+            for (i, step) in limit_steps(&sheet, distance).into_iter().enumerate() {
+                let aim = match i % 7 {
+                    0..=2 => flat * distance,
+                    3 => bisector * 2.0 * distance,
+                    _ => leaning * distance,
+                };
+                assert!(step.dist(aim) < 1e-5, "{distance}: step {step:?} at control {i}, aimed {aim:?}");
+            }
+        }
+    }
+    #[test]
+    fn a_closed_box_beside_a_sheet_keeps_the_best_wall_it_reaches() {
+        // A box of one face a side with one face cut loose as a sheet and the hole filled: the
+        // closed box's limit map misses a mode (eigenvalue 0), so once a corner is moved its aims
+        // can't all be met. Thicken still completes, its miss no larger than that of moving the
+        // controls along their cage normals, and the controls stay near.
+        let cube = Parameters { kind: "box".into(), segments: [1; 3], dimensions: [40.0; 3], ..Default::default() }.build().unwrap();
+        let loose = cube.unweld(&[0]).unwrap();
+        let used = |cage: &Cage, v: usize| cage.faces.iter().filter(|f| f.contains(&v)).count();
+        let hole = loose.boundary_loops().unwrap().into_iter().find(|ring| used(&loose, ring[0]) > 1).unwrap();
+        let filled = loose.fill_hole(hole[0]).unwrap();
+        let corner = (0..filled.points.len()).find(|&v| used(&filled, v) == 3).unwrap();
+        for shift in [Vec3::X, Vec3::new(5.0, 3.0, 2.0)] {
+            let mut sheet = filled.clone();
+            sheet.points[corner] += shift;
+            let distance = 2.0;
+            let n = sheet.points.len();
+            let aims = sheet.limit_aims(distance).unwrap();
+            let thick = sheet.thicken(distance, true).unwrap();
+            // Main's offset: each control along the unit sum of its faces' vector areas.
+            let mut plain = thick.clone();
+            for v in 0..n {
+                let area = sheet.faces.iter().filter(|f| f.contains(&v)).fold(Vec3::ZERO, |sum, f| {
+                    let p = |k: usize| sheet.points[f[k]];
+                    sum + (p(2) - p(0)).cross(p(3) - p(1))
+                });
+                plain.points[v + n] = sheet.points[v] + area.normalized().unwrap() * distance;
+            }
+            let miss = |cage: &Cage| {
+                let limit = cage.limit_vertices().unwrap();
+                (0..n).map(|i| (limit[i + n] - limit[i]).dist(aims[i])).fold(0.0_f64, f64::max)
+            };
+            let (kept, main) = (miss(&thick), miss(&plain));
+            assert!(kept > 1e-5, "{shift:?}: the box met every aim ({kept}), so it does not stall");
+            assert!(kept <= main, "{shift:?}: miss {kept} against {main} moving along the cage normals");
+            for v in 0..n {
+                let moved = thick.points[v + n].dist(sheet.points[v]);
+                assert!(moved < 4.0 * distance, "{shift:?}: control {v} moved {moved}");
+            }
+        }
+    }
+    #[test]
+    fn a_mirrored_curved_sheet_thickens_mirrored() {
+        use super::super::symmetry::Symmetry;
+        let mut sheet = Parameters { kind: "face".into(), dimensions: [60.0, 40.0, 1.0], segments: [6, 4, 1], ..Default::default() }.build().unwrap();
+        for p in &mut sheet.points {
+            *p = Vec3::new(p.x, p.y, 0.01 * p.x * p.x + 0.004 * p.y * p.y * p.y / 20.0);
+        }
+        let mirrored = Symmetry::new(&sheet, 0).unwrap();
+        mirrored.validate(&sheet).unwrap();
+        let thick = sheet.thicken(2.0, true).unwrap();
+        Symmetry::new(&thick, 0).unwrap().validate(&thick).unwrap();
     }
     #[test]
     fn sharp_thickening_preserves_the_two_skins_and_duplicates_source_creases() {

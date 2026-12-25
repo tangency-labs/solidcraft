@@ -247,12 +247,24 @@ retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
 In the Form editor, **Thicken** duplicates an open base cage and joins the two
-skins at their rims. **Thickness** sets how far each copied control point moves
-along its cage normal. With **Sharp rims** off, existing rim creases keep their
-sharpness on both skins. Subdivision rounds uncreased rim edges, so the
-finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
-give every rim edge full sharpness on both skins. Use **Reverse** to move the
-copy to the other side.
+skins at their rims. **Thickness** is the wall measured on the subdivision
+surface: at every control point off the rims the copy lies that far from the
+sheet, also where it is curved. In between it is within about 1 % on an evenly
+divided cylinder or sphere, and farther off on a coarse cage. On a fully sharp
+crease, also where it meets the rim, the copy lies that far from both sides, so
+a flat side stays flat. Where the two sides fold by more than 120°, the copy's
+crease stays at twice the thickness, so the wall is thinner there. On the inside
+of a sharp fold keep the thickness under about three quarters of the width of
+the faces beside it; beyond that the copy folds over itself there. Where sharp
+edges part the faces round a point into three or more sides, as at a corner of
+three, the point moves along the mean normal of its faces, so the wall beside it
+is thinner. A semi-sharp crease is rounded, and the copy follows its normal
+there, so the wall is thinner across a tight one. On a closed box of one face a
+side in the same Form the wall is not exact: no copy of it holds the thickness
+at every corner, and Thicken keeps the closest it reaches. With **Sharp rims**
+off, existing rim creases keep their sharpness on both skins and the wall is
+thinner at the rim; on, every rim edge is fully sharp on both skins and the wall
+holds there too. Use **Reverse** to move the copy to the other side.
 
 To offset the fitted CAD surface by a specified distance, finish the open Form
 and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
