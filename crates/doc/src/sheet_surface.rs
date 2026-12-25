@@ -971,7 +971,8 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
     let outline: f64 = pieces.iter().flat_map(|(_, r)| r.loops()).flat_map(|l| &l.segs).map(|s| s.length()).sum();
     let area = laid - flat.iter().map(|r| r.area()).sum::<f64>();
     // Rounding, as in `meeting`.
-    if !(area > 10.0 * CLOSE * outline) {
+    let rounding = 10.0 * CLOSE * outline;
+    if !(area > rounding) {
         return None;
     }
     let of = |x: &Piece| match *x {
@@ -990,26 +991,35 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
             // A budget of its own: finding the place takes nothing from the build's.
             let mut work = FlatWork::new();
             let Ok(common) = planar_boolean(&[a], &[b], BoolOp::Intersect, &[from_a], &[from_b], &mut work) else { continue };
-            for r in &common.geometry {
+            for r in common.geometry.iter().filter(|r| r.area() > rounding) {
                 let [p, q] = of(x);
                 let shared = of(y).into_iter().find(|s| *s == p || *s == q);
                 patches.push((loop_box(&r.outer), r.area(), shared.unwrap_or(p)));
             }
         }
     }
-    // Patches that meet are one place: a bend and its flange both lie over a wall there.
+    Some(Over { area, near: places(patches) })
+}
+
+/// The places `patches` make, each patch a box, its area and a panel it lies on: patches that meet are
+/// one place (a bend and its flange both lie over a wall there), said by the middle of its largest
+/// patch and that one's panel. The place of the largest patch first.
+fn places(mut patches: Vec<(Aabb2, f64, usize)>) -> Vec<(Vec2, usize)> {
     patches.sort_by(|a, b| b.1.total_cmp(&a.1));
-    let (mut near, mut places): (Vec<(Vec2, usize)>, Vec<Vec<Aabb2>>) = (Vec::new(), Vec::new());
+    let mut places: Vec<((Vec2, usize), Vec<Aabb2>)> = Vec::new();
     for (reach, _, panel) in patches {
-        match places.iter_mut().find(|place| !boxes_clear(&reach, place)) {
-            Some(place) => place.push(reach),
-            None => {
-                near.push((reach.center(), panel));
-                places.push(vec![reach]);
-            }
+        let met: Vec<usize> = places.iter().enumerate().filter(|(_, (_, boxes))| !boxes_clear(&reach, boxes)).map(|(i, _)| i).collect();
+        // A patch between places makes them one, said by the first of them.
+        let mut boxes = vec![reach];
+        for &i in met.iter().skip(1).rev() {
+            boxes.extend(places.remove(i).1);
+        }
+        match met.first().and_then(|&i| places.get_mut(i)) {
+            Some((_, first)) => first.extend(boxes),
+            None => places.push(((reach.center(), panel), boxes)),
         }
     }
-    Some(Over { area, near })
+    places.into_iter().map(|(at, _)| at).collect()
 }
 
 /// Region `r` with only the holes that reach region `of`'s box: a hole clear of it can't meet `of`.
@@ -1321,6 +1331,19 @@ mod tests {
 
     fn rect_loop(x0: f64, y0: f64, x1: f64, y1: f64) -> Loop2 {
         Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)])
+    }
+
+    /// Two patches apart are two places, the larger first; a third that meets both makes them one,
+    /// said by the largest. Patches that only touch along an edge meet.
+    #[test]
+    fn patches_that_meet_are_one_place_said_by_the_largest() {
+        let patch = |x0: f64, x1: f64, panel: usize| (Aabb2 { min: Vec2::new(x0, 0.0), max: Vec2::new(x1, 2.0) }, 2.0 * (x1 - x0), panel);
+        let (small, large, between) = (patch(0.0, 3.0, 7), patch(4.0, 10.0, 8), patch(3.0, 4.0, 9));
+        assert_eq!(places(vec![small, large]), vec![(Vec2::new(7.0, 1.0), 8), (Vec2::new(1.5, 1.0), 7)]);
+        assert_eq!(places(vec![between, small, large]), vec![(Vec2::new(7.0, 1.0), 8)]);
+        let apart = patch(20.0, 21.0, 5);
+        assert_eq!(places(vec![apart, between, small, large]), vec![(Vec2::new(7.0, 1.0), 8), (Vec2::new(20.5, 1.0), 5)]);
+        assert!(places(Vec::new()).is_empty());
     }
 
     #[test]

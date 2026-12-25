@@ -4493,7 +4493,8 @@ fn a_path_flange_and_a_hem_say_their_flat_lies_over_itself() {
     run(&mut path, "sketch.line", json!({"points": [[50, 1.5], [50, 21.5]], "ids": ["p1"]}));
     run(&mut path, "sketch.finish", json!({}));
     run(&mut path, "sheet.path_flange", json!({"edge": [50, 80, 1.5], "sketch": "Path", "curves": ["p1"]}));
-    assert!(lies_over(&path).is_some(), "{:?}", path.model.results);
+    // The hem and the end of its bend each lie over the flange and its bend: four patches, one place.
+    assert!(lies_over(&path).is_some_and(|w| w.contains(" near (") && !w.contains(") and (")), "{:?}", path.model.results);
 }
 
 /// A tray 0.69.1 saved with its flat doubled, and nothing said, says so when it opens.
