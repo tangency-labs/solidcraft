@@ -4853,7 +4853,18 @@ fn editing_stages(
     // faces' classes, a copied face found on the wrong side is checked as with a closed loop.
     // A sector that the clear edges overruled (`overruled`) is such an edge: the loop stays open
     // and a failure keeps its name (`open_loop_failure`).
-    if settled && open_loop.is_none() && state.overruled.is_none() {
+    // The faces copied after one that was put elsewhere may then fit in no region (#40067), so an
+    // operation that fails is done again with the loop left open (`LateSteps`).
+    if settled
+        && open_loop.is_none()
+        && state.overruled.is_none()
+        && (closed
+            || kernels
+                .primary
+                .contact_readings()
+                .late_steps()
+                .take_loop_closed())
+    {
         intersector.set_intersection_loop_closed(true);
     }
     resolve_tangent_patches(kernels, state, faces, marks);

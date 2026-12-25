@@ -123,7 +123,10 @@ internal point of the face before switching to a shared region on the kept side 
 void-space partition faces in void. That check is skipped while an intersection loop is open,
 unless the classification settled and no common edge that reads clearly speaks against a face's
 class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
-counts as an open loop but parts nothing (#37598). A union and an intersection leave that failure to
+counts as an open loop but parts nothing (#37598). A face put elsewhere beside such a loop can leave
+the faces copied after it without a region they fit in, so where the result is then refused the
+operation runs once more with the loop left open (`LateSteps`, below). A union and an intersection
+leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
@@ -134,6 +137,13 @@ of the sector the first use left free (`slit_sector`, `topology/brep/p6.rs`). Wh
 leaves the edge within 10° of the first use, rounding can make the narrow part between them read as
 a whole turn; the second use then goes in the other part, or the solid leaks out through the slit
 (#37598).
+
+That rule, and the one that reads a curve at a domain's end against that end
+(`SurfaceIntersector::is_gap_open`, #35332), each let some booleans build and make others fail, and
+so does the check for a face's side beside an open loop (above) once it puts a face elsewhere. Where
+one of the three gave something else than there was without it (`LateSteps`, `kernel.rs`) and the boolean
+is then refused, the app does it once more without them (`settling_late_steps`, `session.rs` in
+`solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,

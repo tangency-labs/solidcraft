@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::error::SolidError;
@@ -151,6 +151,21 @@ pub enum ContactReading {
     Exact,
 }
 
+/// Which ends of a cut crossing curve an intersection turns onto its branch where the curve was
+/// split at a point the two surfaces touch in, and how its UV curves follow (not upstream,
+/// tangency-labs/solidcraft#30928, #40041). Some joins of a torus and a cylinder that touches it
+/// need the one, and some shells whose offsets meet beside a loft's corner the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HookTurns {
+    /// An end whose curve moves by no more than the trace's tolerance; a UV curve whose end span
+    /// is not the 3D curve's gets its end leg from the turned 3D one.
+    #[default]
+    ByCurve,
+    /// An end whose control point moves by no more than that; every UV curve moves by the drop
+    /// of the 3D control point's move.
+    ByControlPoint,
+}
+
 /// How an intersection draws the last span of a crossing curve into a node, a point where the two
 /// surfaces touch and crossing curves meet (not upstream, tangency-labs/solidcraft#36869). An
 /// offset joins the pieces of a branch that runs through a node by their directions there. Where
@@ -170,12 +185,15 @@ pub enum NodeEnds {
 /// The [`ContactReading`] and [`NodeEnds`] an operation's intersections use, and what was in
 /// doubt: which readings [`ContactReading::Measured`] gave, and whether [`NodeEnds::Straight`]
 /// drew an end that [`NodeEnds::Paired`] leaves as traced. A clone notes into the same record, so
-/// what an operation's worker threads read is known to the caller that made it.
+/// what an operation's worker threads read is known to the caller that made it. So are its
+/// [`HookTurns`], and whether the two differed.
 #[derive(Clone, Debug, Default)]
 pub struct ContactReadings {
+    late_steps: LateSteps,
     reading: ContactReading,
     node_ends: NodeEnds,
-    given: Arc<AtomicU8>,
+    hook_turns: HookTurns,
+    given: Arc<AtomicU16>,
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
@@ -222,6 +240,92 @@ impl CylinderLenses {
     #[must_use]
     pub fn any(&self) -> bool {
         self.kept.load(Ordering::Relaxed)
+    }
+}
+
+/// Three steps that let some operations build and make others fail (not upstream): whether they are
+/// left out, and whether one gave something else than there was without it. A combine that is
+/// refused after one did is done once more without them (`solidcore_ops::session::settling_late_steps`).
+/// A clone notes into the same record. The steps are:
+///
+/// - The second use a face makes of an edge drawn inside it goes in the other part of its sector
+///   where the part it was found in is a sliver (`slit_sector`, `topology::brep::p6`,
+///   tangency-labs/solidcraft#37598).
+/// - Where a curve that starts at a domain's end runs on is read against that end, not against the
+///   curve's own samples (`SurfaceIntersector::is_gap_open`, tangency-labs/solidcraft#35332).
+/// - A copied face is checked for the wrong side where an intersection loop is open but nothing
+///   beside it disagrees (`boolean::merge::p4`, tangency-labs/solidcraft#37598). A face put
+///   elsewhere so is on its right side there, but the faces copied after it can then fit in no
+///   region (tangency-labs/solidcraft#40067).
+#[derive(Clone, Debug, Default)]
+pub struct LateSteps {
+    left_out: bool,
+    told: Arc<AtomicBool>,
+    loop_taken_closed: Arc<AtomicBool>,
+}
+
+impl LateSteps {
+    /// The steps left out, with a record of their own.
+    #[must_use]
+    pub fn left_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// What to go by where a step gives `with` and there was `without`: `with`, noted where the two
+    /// differ, or `without` where the steps are left out.
+    #[must_use]
+    pub fn settle<T: PartialEq>(&self, with: T, without: T) -> T {
+        if with == without {
+            return with;
+        }
+        if self.left_out {
+            return without;
+        }
+        self.told.store(true, Ordering::Relaxed);
+        with
+    }
+
+    /// Whether an open intersection loop that nothing beside it speaks against is taken as closed,
+    /// so that the faces copied beside it are checked for the wrong side: noted where it is, as a
+    /// step that has told only once it put a face elsewhere ([`Self::note_face_put_elsewhere`]).
+    pub(crate) fn take_loop_closed(&self) -> bool {
+        if !self.left_out {
+            self.loop_taken_closed.store(true, Ordering::Relaxed);
+        }
+        !self.left_out
+    }
+
+    /// Notes that a copied face was found on the wrong side and put in another region.
+    pub(crate) fn note_face_put_elsewhere(&self) {
+        if self.loop_taken_closed.load(Ordering::Relaxed) {
+            self.told.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Whether some step gave something else than there was without it.
+    #[must_use]
+    pub fn told(&self) -> bool {
+        self.told.load(Ordering::Relaxed)
+    }
+}
+
+impl ContactReadings {
+    /// These readings, taking the late steps as `steps` says and noting them there.
+    #[must_use]
+    pub fn with_late_steps(self, steps: &LateSteps) -> Self {
+        Self {
+            late_steps: steps.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with the late steps.
+    #[must_use]
+    pub const fn late_steps(&self) -> &LateSteps {
+        &self.late_steps
     }
 }
 
@@ -298,10 +402,11 @@ impl AddedCrossings {
 }
 
 impl ContactReadings {
-    const COINCIDENT: u8 = 1;
-    const TOUCHING: u8 = 2;
-    const EXACT: u8 = 4;
-    const PAIR_TURNED: u8 = 8;
+    const COINCIDENT: u16 = 1;
+    const TOUCHING: u16 = 2;
+    const EXACT: u16 = 4;
+    const PAIR_TURNED: u16 = 8;
+    const HOOK_IN_DOUBT: u16 = 1 << 8;
 
     /// Readings by `reading`, with none given yet.
     #[must_use]
@@ -361,6 +466,31 @@ impl ContactReadings {
     #[must_use]
     pub const fn node_ends(&self) -> NodeEnds {
         self.node_ends
+    }
+
+    /// These readings with the ends of cut curves turned by `hook_turns`. They note into the same
+    /// record.
+    #[must_use]
+    pub fn turning(self, hook_turns: HookTurns) -> Self {
+        Self { hook_turns, ..self }
+    }
+
+    /// How the ends of cut curves are turned.
+    #[must_use]
+    pub const fn hook_turns(&self) -> HookTurns {
+        self.hook_turns
+    }
+
+    /// Notes that the two [`HookTurns`] turn an end differently.
+    pub(crate) fn note_hook_in_doubt(&self) {
+        self.given.fetch_or(Self::HOOK_IN_DOUBT, Ordering::Relaxed);
+    }
+
+    /// Whether the two [`HookTurns`] turned some end differently, so an operation that failed
+    /// with these may succeed with the other.
+    #[must_use]
+    pub fn hook_in_doubt(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::HOOK_IN_DOUBT != 0
     }
 
     /// Notes that an end was drawn straight that [`NodeEnds::Paired`] leaves as traced.
@@ -424,8 +554,8 @@ impl ContactReadings {
 /// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
 /// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
 impl ContactReadings {
-    /// (the top bit of the record, clear of the contacts' and nodes' above)
-    const SPLIT_AT_TOLERANCE: u8 = 1 << 7;
+    /// (a bit of the record, clear of the contacts' and nodes' above)
+    const SPLIT_AT_TOLERANCE: u16 = 1 << 7;
 
     /// These readings with an edge split only at a vertex of the other body strictly within
     /// the tolerance of it, never at one exactly the tolerance off. They note into the same
@@ -479,9 +609,9 @@ pub enum DoubtfulCurves {
 
 /// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
 impl ContactReadings {
-    const SHARED_RUN_KEPT: u8 = 1 << 4;
-    const LOOSE_END_DROPPED: u8 = 1 << 5;
-    const LOOSE_END_KEPT: u8 = 1 << 6;
+    const SHARED_RUN_KEPT: u16 = 1 << 4;
+    const LOOSE_END_DROPPED: u16 = 1 << 5;
+    const LOOSE_END_KEPT: u16 = 1 << 6;
 
     /// These readings with the curves in doubt dropped by `curves`. They note into the same
     /// record.
@@ -519,7 +649,7 @@ impl ContactReadings {
     /// an operation that failed may succeed by one: none where no curve was in doubt.
     pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
         let given = self.given.load(Ordering::Relaxed);
-        let has = |bit: u8| given & bit != 0;
+        let has = |bit: u16| given & bit != 0;
         let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
         [
             (kept || dropped, DoubtfulCurves::SharedRuns),
@@ -3784,6 +3914,26 @@ impl Kernel {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each thing [`ContactReadings`] notes has a bit of the record to itself: one that two shared
+    /// would have an operation tried again for what the other noted.
+    #[test]
+    fn what_contact_readings_note_shares_no_bit() {
+        type R = ContactReadings;
+        let bits = [
+            R::COINCIDENT,
+            R::TOUCHING,
+            R::EXACT,
+            R::PAIR_TURNED,
+            R::SHARED_RUN_KEPT,
+            R::LOOSE_END_DROPPED,
+            R::LOOSE_END_KEPT,
+            R::SPLIT_AT_TOLERANCE,
+            R::HOOK_IN_DOUBT,
+        ];
+        assert!(bits.iter().all(|b| b.count_ones() == 1));
+        assert_eq!(bits.iter().fold(0, |all, b| all | b).count_ones(), 9);
+    }
 
     #[test]
     fn all_turns_every_flag_on_and_default_none() {

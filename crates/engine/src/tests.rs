@@ -2513,6 +2513,7 @@ mod chamfer_slanted_rim_width_saved;
 mod chamfer_two_distance_saved;
 mod chord_g2_band_features;
 mod coil_touches_rod_saved;
+mod combine_late_steps;
 mod component_frames;
 mod cone_past_apex_import_saved;
 mod convert_mesh_crossing_cavity_saved;

@@ -9016,3 +9016,42 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+/// A plate with a spline side that touches the bar's flat in one line and crosses it again only past
+/// the bar's end (#40067). The touching line's end leaves the intersection open; one of the bar's
+/// faces was then found on the wrong side and put in the plate, and the last of its faces fitted in
+/// no region ("no radial edge use is left after culling").
+///
+/// Up to the bar's end the side stays on or below the flat, 4.8e-10 mm at the touch, so the common
+/// part is a box: the bar's length on the plate by the plate's height above the flat by the plate's
+/// top above the bar's bottom, 10.447 x 5.08 x (8.91 - 3.303).
+#[test]
+fn a_bar_whose_flat_a_spline_side_touches_keeps_its_common_part() {
+    let mut s = crate::session();
+    let plane = |z: f64| json!({"origin": [11.694, 9.586, z], "x_dir": [-0.19980891886282257, 0.9798348819790352, 0], "y_dir": [-0.9798348819790352, -0.19980891886282257, 0]});
+    let side = [
+        [0.0, -0.16510474130887942],
+        [5.218, 0.12798620414369238],
+        [10.436, -0.07508165575248404],
+        [15.654, 0.044336444427480526],
+        [20.872, -0.1419318272950113],
+        [26.089999999999996, 0.6126656755798837],
+    ];
+    let steps = [
+        ("sketch.create", json!({"plane": plane(0.0), "name": "A"})),
+        ("sketch.spline.control_point_5", json!({"points": side})),
+        ("sketch.line", json!({"points": [side[5], [26.09, 5.08], [0, 5.08], side[0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 8.91, "operation": "new", "body_name": "Plate"})),
+        ("sketch.create", json!({"plane": plane(3.303), "name": "B"})),
+        ("sketch.line", json!({"points": [[-1, 0], [10.447, 0], [10.447, 6.6], [-1, 6.6]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 8.407, "operation": "new", "body_name": "Bar"})),
+        ("solid.combine", json!({"target": "Plate", "tools": ["Bar"], "operation": "intersect"})),
+    ];
+    for (command, params) in steps {
+        s.execute(command, &params).unwrap_or_else(|e| panic!("{command}: {e}"));
+    }
+    let (made, expected) = (volume(&s, "Plate"), 10.447 * 5.08 * (8.91 - 3.303));
+    assert!((made - expected).abs() < 1e-5, "{made} for {expected}");
+}

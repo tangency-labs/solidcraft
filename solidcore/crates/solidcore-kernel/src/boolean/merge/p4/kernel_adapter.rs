@@ -1628,6 +1628,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
                         region,
                         want,
                     )? {
+                        k.contact_readings().late_steps().note_face_put_elsewhere();
                         return Ok(Some(confirmed));
                     }
                 }
