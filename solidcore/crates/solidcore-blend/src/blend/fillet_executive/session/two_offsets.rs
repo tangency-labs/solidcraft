@@ -128,7 +128,7 @@ const FOLD_MARGIN: f64 = 1000.0;
 /// a curved face from its size and still stand in for a chamfer that cannot be held (#37207). At an
 /// end that leans by minutes of arc the two offsets differ by about that angle: past the body's
 /// tolerance, but far less than a chamfer is made to.
-pub(super) const NEAR_THE_SIZE: f64 = 0.01;
+const NEAR_THE_SIZE: f64 = 0.01;
 
 fn value<T: Copy>(op: &'static str, values: &[T], index: usize) -> Result<T> {
     values
@@ -1204,7 +1204,7 @@ fn chain_members(
         }
     }
     Ok(Members {
-        members,
+        edges: members,
         on_second,
         one_side,
         smooth,
@@ -1214,7 +1214,7 @@ fn chain_members(
 /// What [`chain_members`] finds of a chain.
 #[derive(Default)]
 struct Members {
-    members: Vec<Member>,
+    edges: Vec<Member>,
     /// For each whether the chain's first size is along its second edge use's face.
     on_second: Vec<bool>,
     /// Whether those sides are one side all along the chain.
@@ -2382,7 +2382,7 @@ impl FilletSession<'_> {
                 let first = on_chain.first().copied().unwrap_or(index);
                 if !planned.iter().any(|&(of, _)| of == first) {
                     let Members {
-                        members,
+                        edges: members,
                         on_second,
                         one_side,
                         smooth,

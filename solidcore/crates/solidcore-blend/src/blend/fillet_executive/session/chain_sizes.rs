@@ -22,9 +22,15 @@
 
 use std::cmp::Ordering;
 
-use super::two_offsets::{apart, offsets_at, NEAR_THE_SIZE};
+use super::two_offsets::{apart, offsets_at};
 use crate::blend::chamfer_section;
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
+
+/// How far, as a part of the distance asked, one offset may take a chain's longest edge from its size
+/// before the chain is held instead. Nothing is refused for this alone (that is
+/// [`FAR_FROM_THE_SIZE`]), so it is less than an edge between planes on the chain allows
+/// (`two_offsets`).
+const NEAR_THE_SIZE: f64 = 0.01;
 
 /// How far, as a part of the distance asked, the chamfer of a held chain may be off on an edge
 /// other than the one its setbacks are taken from: a tenth, where a chamfer that comes out narrow
