@@ -1696,6 +1696,33 @@ mod smlib {
         }
     }
 
+    /// Bosses that touch along a line, shelled closed with a wall of 3, are hollowed to the volume
+    /// by hand or refused by name, never made a body that is not valid. By hand: a Ø100 × 50
+    /// cylinder, less its hollow (r 47, 44 high), with each boss's area and that of its inset over
+    /// its height: a pair r 10 that only touches. A third boss
+    /// that touches one of two whose insets part leaves these refused.
+    #[test]
+    fn a_closed_shell_of_touching_bosses_is_right_or_refused() {
+        let on = |bosses: &[(f64, f64, f64, f64)]| {
+            let mut b = cylinder(Vec3::ZERO, Vec3::Z, 50.0, 50.0).unwrap();
+            for &(x, y, r, h) in bosses {
+                let boss = cylinder(Vec3::new(x, y, 50.0), Vec3::Z, r, h).unwrap();
+                b = boolean(&b, &boss, BoolOp::Union).unwrap().unwrap();
+            }
+            b
+        };
+        let made = crate::shell(&on(&[(-10.0, 0.0, 10.0, 20.0), (10.0, 0.0, 10.0, 20.0)]), &[], 3.0).unwrap();
+        assert!(made.validity().is_empty(), "{:?}", made.validity());
+        let want = std::f64::consts::PI * (50.0 * 50.0 * 50.0 - 47.0 * 47.0 * 44.0 + 2.0 * (10.0 * 10.0 - 7.0 * 7.0) * 20.0);
+        let got = made.measured_volume().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "{got} for {want}");
+        for h in [20.0, 12.0] {
+            let b = on(&[(10.0, 0.0, 8.0, 20.0), (-5.0, 0.0, 8.0, h), (-18.0, 0.0, 5.0, 20.0)]);
+            let e = crate::shell(&b, &[], 3.0).unwrap_err().to_string();
+            assert!(e.contains("the wall parts the insets of two bosses whose sides cross"), "{e}");
+        }
+    }
+
     /// #18239's S0711 in small: a 30 long prism whose section is a 20 wide base rising in
     /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10. Shelled closed,
     /// the crest's offset shortens by about 0.89 of the wall and closes to nothing past about

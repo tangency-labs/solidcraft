@@ -1256,8 +1256,10 @@ Round bosses that overlap keep their hollows joined only while the wall leaves t
 crossing. Past that each boss holds a column of its own, and a shared top would need a disc for
 each, which the offset cannot make: it keeps every face's loops. For bosses in a row or a tree,
 `shell_with_parted_columns` takes them off, shells the rest, joins them back on solid and cuts the
-columns out (solidcraft#18284). `parted_row` first proves that every point of a column is at least
-the wall from every face. A ring of bosses, and insets that just touch, stay refused.
+columns out. `parted_row` first proves that every point of a column is at least the wall from every
+face. It leaves alone a ring of bosses, insets that just touch, and a body that is no manifold
+solid because two bosses only touch along a line (`bosses_whose_insets_part_get_a_hollow_each`,
+`solidcore-ops/src/offset/tests.rs`).
 
 **The rules for a touching wall** (`Kernel::with_touching_wall_rules`, solidcore#3776). Three of
 the rules of §5.2 are for a curved wall that touches its neighbours at a corner of four faces: an
