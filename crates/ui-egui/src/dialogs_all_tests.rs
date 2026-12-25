@@ -5217,7 +5217,7 @@ fn coil_and_revolve_share_axis_pick_filters_and_origin_visibility() {
     for command in ["solid.revolve", "solid.coil"] {
         h.app.dialog = Some(Dialog::for_command(&h.app, command).unwrap());
         h.app.dialog.as_mut().unwrap().active = 1;
-        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, AXIS_PICKS);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].accept, selection::AXIS_PICKS);
         h.app.set_origin_shown(false);
         // A hidden Origin's axes come back while the axis is picked, its planes stay hidden (#28555).
         assert!(h.app.origin_visible(), "{command} offers the origin axes while its axis is picked");
@@ -6135,6 +6135,219 @@ fn every_selection_field_label_is_translated() {
         }
     }
     assert!(missing.is_empty(), "selection fields without a message: {missing:#?}");
+}
+
+/// A pick field with a purpose takes exactly that purpose's kinds, in every command's dialog, and
+/// a field that takes those kinds, or is named for the purpose, is built with its constructor:
+/// without it the field loses the filter, the hint, the axis drawn in the view and the name on its
+/// chip (#39314).
+#[test]
+fn fields_of_one_purpose_take_the_same_picks() {
+    use crate::selection::Purpose;
+    /// The fields that differ, as `command: label`. This list only gets shorter: build a new field
+    /// with its purpose's constructor (`SelInput::axis`, `SelInput::direction`, `SelInput::plane`,
+    /// `SelInput::point`, `SelInput::face_place`, `SelInput::round_face`, `SelInput::joint_origin`)
+    /// instead of adding it here.
+    ///
+    /// Why they differ, and what has to come first:
+    /// - A line whose place counts as well is no direction: Axis Through Edge's Edge, Perpendicular
+    ///   Plane's Line, the two edges of Plane Through Two Edges, and the axis of Plane Through Axis
+    ///   and Point, which takes any sketch curve.
+    /// - The Line of Plane Square to Line and Rotate Member's Parallel To take any sketch curve too.
+    /// - Axis Perpendicular to Face takes a curved face, at the point picked beside it.
+    /// - Align Scan finds a direction or a plane through several points as well.
+    /// - A sketch pattern's directions are lines of the sketch being edited.
+    /// - Living Hinge's Anchor takes fewer kinds until its command keeps the point picked.
+    /// - Split Body's planes are several origin and construction planes, and no face.
+    /// - A boss, a rest and a snap fit stand on a flat face. Trim's Keep and a helix's start and end
+    ///   take a place on a face, and no sketch point.
+    /// - Thread and Shaft Spline take the round face, and no edge of it.
+    /// - The Joint window's own fields are built by hand until they take a position with a direction.
+    const EXCEPTIONS: [&str; 26] = [
+        "construct.axis.edge: Edge",
+        "construct.axis.normal_to_face: Face or plane",
+        "construct.plane.axis_point: Axis",
+        "construct.plane.perpendicular: Line",
+        "construct.plane.square_to_line: Line",
+        "construct.plane.two_edges: First edge",
+        "construct.plane.two_edges: Second edge",
+        "frame.rotate_member: ui.rotate_member.parallel_to",
+        "joint.as_built: Position",
+        "joint.create: Component 1",
+        "joint.create: Component 2",
+        "plastic.boss: Position",
+        "plastic.rest: Position",
+        "plastic.snap_fit: Position",
+        "scan.align: Direction",
+        "scan.align: Primary plane",
+        "shaft_spline.insert: shaft_spline.pick_bore",
+        "shaft_spline.insert: shaft_spline.pick_shaft",
+        "sketch.helix, at a point: ui.helix_start_point",
+        "sketch.pattern.rectangular: Direction",
+        "sketch.pattern.rectangular: Direction 2",
+        "solid.living_hinge: Anchor",
+        "solid.split_body, keep one side: planes",
+        "solid.thread: Cylindrical face",
+        "surface.trim: Keep (points on it)",
+        "surface.trim: Keep of the other surface",
+    ];
+    let kinds = |purpose| match purpose {
+        Purpose::Other => None,
+        Purpose::Axis => Some(selection::AXIS_PICKS),
+        Purpose::Direction => Some(selection::DIRECTION_PICKS),
+        Purpose::Plane => Some(selection::PLANE_PICKS),
+        Purpose::Point => Some(selection::POINT_PICKS),
+        Purpose::FacePlace => Some(selection::FACE_PLACE_PICKS),
+        Purpose::RoundFace => Some(selection::ROUND_FACE_PICKS),
+        Purpose::JointOrigin => Some(crate::dialogs_assembly::SNAPS),
+    };
+    let h = fixture();
+    let mut fields: Vec<(String, SelInput)> = Vec::new();
+    for spec in solidcraft_engine::command_specs() {
+        let Some(d) = Dialog::for_command(&h.app, spec.id) else { continue };
+        fields.extend(d.inputs.into_iter().map(|input| (format!("{}: {}", spec.id, input.label), input)));
+    }
+    let mut axes: Vec<&str> = fields.iter().filter(|(_, input)| input.is_axis()).map(|(field, _)| field.as_str()).collect();
+    axes.sort_unstable();
+    assert_eq!(
+        axes,
+        ["construct.plane.at_angle: Axis", "solid.coil: Axis", "solid.pattern.circular: Axis", "solid.revolve: Axis", "surface.revolve: Axis"],
+        "the axis fields a command's window opens with"
+    );
+    // Fields a window shows for one of its types only.
+    for (mode, name) in crate::dialogs_move::TYPES.iter().enumerate() {
+        fields.extend(crate::dialogs_move::inputs(mode).into_iter().map(|input| (format!("solid.move, {name}: {}", input.label), input)));
+    }
+    let mut pattern = Dialog::for_command(&h.app, "solid.pattern.rectangular").unwrap();
+    switch_pattern_type(&mut pattern, &h.app.session, 0, 1);
+    fields.extend(pattern.inputs.into_iter().map(|input| (format!("solid.pattern.rectangular, Circular: {}", input.label), input)));
+    let mut angle = Dialog::for_command(&h.app, "construct.plane.at_angle").unwrap();
+    show_angle_pivot(&mut angle, true);
+    fields.extend(angle.inputs.into_iter().map(|input| (format!("construct.plane.at_angle, axis direction only: {}", input.label), input)));
+    fields.push(("solid.split_body, keep one side: planes".to_string(), split_trim::plane_input(true)));
+    let start = crate::dialogs_helix::point_input(crate::dialogs_helix::START_POINT);
+    fields.push((format!("sketch.helix, at a point: {}", start.label), start));
+    // A cam being edited has the fields of a new one, but no Tangent Chain on its profile and no
+    // snap points for its tip.
+    let (cam, edited) = (crate::dialogs_coupling::cam::inputs(false), crate::dialogs_coupling::cam::inputs(true));
+    let changed: Vec<&str> = cam.iter().zip(&edited).filter(|(new, edited)| new != edited).map(|(new, _)| new.label).collect();
+    assert_eq!(changed, ["Profile", "Tip (optional)"], "the fields of an edited cam that differ from a new one's");
+    let of = |purpose| {
+        let mut of: Vec<&str> = fields.iter().filter(|(_, input)| input.purpose == purpose).map(|(field, _)| field.as_str()).collect();
+        of.sort_unstable();
+        of
+    };
+    assert_eq!(
+        of(Purpose::Direction),
+        [
+            "construct.plane.square_to_line: Line",
+            "frame.rotate_member: ui.rotate_member.parallel_to",
+            "scan.align: Direction",
+            "sketch.pattern.rectangular: Direction",
+            "sketch.pattern.rectangular: Direction 2",
+            "solid.pattern.rectangular: Direction",
+            "solid.pattern.rectangular: Direction 2",
+            "solid.split_face: Direction",
+            "solid.sweep: Direction",
+            "surface.ruled: Direction",
+            "surface.sweep: Direction",
+        ],
+        "the fields for a direction"
+    );
+    assert_eq!(
+        of(Purpose::Plane),
+        [
+            "annotation.plane.add: ui.model_gdt.plane_on",
+            "construct.axis.two_planes: First plane",
+            "construct.axis.two_planes: Second plane",
+            "construct.plane.at_angle, axis direction only: Plane",
+            "construct.plane.at_angle: Plane",
+            "construct.plane.midplane: First plane",
+            "construct.plane.midplane: Second plane",
+            "construct.plane.offset: Plane",
+            "construct.plane.perpendicular: Plane",
+            "construct.plane.tangent: Reference plane",
+            "construct.point.edge_plane: Plane",
+            "construct.point.three_planes: First plane",
+            "construct.point.three_planes: Second plane",
+            "construct.point.three_planes: Third plane",
+            "inspect.section: Plane",
+            "mesh.section_stack: Plane",
+            "scan.align: Primary plane",
+            "sketch.create: Plane",
+            "solid.draft: Neutral plane",
+            "solid.mirror: Mirror Plane",
+            "solid.parting_draft: Parting plane",
+            "solid.replace_face: Target",
+            "surface.tspline: Plane",
+        ],
+        "the fields for a plane"
+    );
+    assert_eq!(
+        of(Purpose::Point),
+        [
+            "construct.plane.at_angle, axis direction only: Pivot",
+            "construct.plane.offset: Through point",
+            "solid.cell_grid: Anchor",
+            "solid.living_hinge: Anchor"
+        ],
+        "the fields for one point of the model"
+    );
+
+    assert_eq!(
+        of(Purpose::FacePlace),
+        [
+            "plastic.boss: Position",
+            "plastic.rest: Position",
+            "plastic.snap_fit: Position",
+            "sheet.hardware: ui.hardware_place",
+            "sketch.helix, at a point: ui.helix_start_point",
+            "solid.hole: Face",
+            "surface.trim: Keep (points on it)",
+            "surface.trim: Keep of the other surface",
+        ],
+        "the fields for a place on a face"
+    );
+    assert_eq!(
+        of(Purpose::RoundFace),
+        [
+            "construct.axis.through_cylinder: Face",
+            "joint.cam: Roller (optional)",
+            "joint.gear: Gear 1 (optional)",
+            "joint.gear: Gear 2 (optional)",
+            "joint.rack_pinion: Pinion (optional)",
+            "shaft_spline.insert: shaft_spline.pick_bore",
+            "shaft_spline.insert: shaft_spline.pick_shaft",
+            "solid.thread: Cylindrical face",
+        ],
+        "the fields for a round face"
+    );
+    assert_eq!(
+        of(Purpose::JointOrigin),
+        [
+            "assembly.constraint.create: Reference 1",
+            "assembly.constraint.create: Reference 2",
+            "joint.origin: Snap",
+            "motion.study: Point",
+            "motion.trace: Point",
+        ],
+        "the fields for a joint's origin"
+    );
+
+    // A face or an edge alone says no purpose (an annotation's feature), so a round face field
+    // is known by its constructor only.
+    let named = |label: &str| label == "Axis" || label.starts_with("Direction") || label.to_lowercase().contains("plane");
+    let differs = |input: &SelInput| match kinds(input.purpose) {
+        Some(accept) => input.accept != accept,
+        None => {
+            named(input.label)
+                || [Purpose::Axis, Purpose::Direction, Purpose::Plane, Purpose::Point, Purpose::FacePlace, Purpose::JointOrigin]
+                    .into_iter()
+                    .any(|p| kinds(p) == Some(input.accept))
+        }
+    };
+    let found: std::collections::BTreeSet<&str> = fields.iter().filter(|(_, input)| differs(input)).map(|(field, _)| field.as_str()).collect();
+    assert_eq!(found.into_iter().collect::<Vec<_>>(), EXCEPTIONS, "fields that differ from their purpose, or are built without its constructor");
 }
 
 #[test]

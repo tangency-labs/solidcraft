@@ -2326,8 +2326,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             );
             *through_axis = reference == 1;
             *direction_only = reference == 2;
-            const PIVOT: Accept = selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS;
-            d.mode_drafts.pick(&mut d.inputs, &mut d.active, "Pivot", PIVOT, *direction_only);
+            let pivot = *direction_only;
+            super::show_angle_pivot(d, pivot);
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
@@ -3166,7 +3166,7 @@ mod tests {
         let session = solidcraft_engine::Session::default();
         let mut d = Dialog::new(
             Kind::PatternCirc { count: "11".into(), angle: "75 deg".into() },
-            vec![SelInput::new("Objects", BODIES, true), SelInput::new("Axis", AXIS_PICKS, false)],
+            vec![SelInput::new("Objects", BODIES, true), SelInput::axis("Axis")],
         );
         d.extra.insert("alignment".into(), json!("center"));
         switch_pattern_type(&mut d, &session, 1, 0);

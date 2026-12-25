@@ -47,7 +47,7 @@ pub fn start(_: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         let inputs = vec![
             SelInput::new("ui.rotate_member.member", PLANAR_FACES, false),
             // What Plane Through Axis and Point takes as its axis.
-            SelInput::new("ui.rotate_member.parallel_to", EDGES | AXES | CURVES, false),
+            SelInput { accept: EDGES | AXES | CURVES, ..SelInput::direction("ui.rotate_member.parallel_to") },
         ];
         (Kind::RotateMember(RotateMember::default()), inputs)
     })

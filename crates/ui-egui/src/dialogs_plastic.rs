@@ -19,7 +19,7 @@ use crate::selection::{BODIES, FACES, PLANAR_FACES, SelInput, SelectionExt as _,
 crate::dialog_descriptor::dialog_descriptors! {
     #[derive(Clone, Debug)]
     pub enum Pl {
-        Boss("plastic.boss", "BOSS", [("Position", PLANAR_FACES, false)],
+        Boss("plastic.boss", "BOSS", [(position())],
             FeatureKind::Boss { diameter, height, hole_diameter, hole_depth, draft, fillet, ribs, rib_thickness, rib_length, rib_offset, .. }) {
             diameter: String = "6 mm".into() => shown_expr(diameter, ValueKind::Length),
             height: String = "10 mm".into() => shown_expr(height, ValueKind::Length),
@@ -40,7 +40,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             gap: String = String::new() => shown_expr(&s(gap), ValueKind::Length),
             outside: bool = false => *outside,
         } => json!({"width": width, "height": height, "type": if *groove { "groove" } else { "lip" }, "side": if *outside { "outside" } else { "inside" }});
-        Rest("plastic.rest", "REST", [("Position", PLANAR_FACES, false)],
+        Rest("plastic.rest", "REST", [(position())],
             FeatureKind::Rest { width, length, height, draft, thickness, .. }) {
             round: bool = true => length.is_none(),
             diameter: String = "10 mm".into() => if length.is_none() { shown_expr(width, ValueKind::Length) } else { "10 mm".into() },
@@ -113,10 +113,15 @@ fn snap_fit(app: &SolveApp) -> Pl {
     }
 }
 
+/// Where a boss, rest or snap fit stands. Flat faces only: it is built square to the face.
+fn position() -> SelInput {
+    SelInput { accept: PLANAR_FACES, ..SelInput::face_place("Position") }
+}
+
 /// The dialog for a plastic command.
 pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
     let (pl, inputs) = match id {
-        "plastic.snap_fit" => (snap_fit(app), vec![SelInput::new("Position", PLANAR_FACES, false)]),
+        "plastic.snap_fit" => (snap_fit(app), vec![position()]),
         "plastic.manage_rules" => {
             let rules = app.session.doc.plastic_rules();
             let pick = app.session.doc.plastic.active.as_ref().and_then(|a| rules.iter().position(|r| &r.name == a)).unwrap_or(0);

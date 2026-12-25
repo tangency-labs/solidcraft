@@ -20,7 +20,7 @@ use solidcraft_engine::io::{DxfExportProfile, DxfLinetype, DxfRole, DxfRoleStyle
 use solidcraft_ui_intent::form::{CardDelete, Quantity};
 
 use crate::SolveApp;
-use crate::dialogs::{Dialog, HOLE_FACES, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
+use crate::dialogs::{Dialog, Kind, edge_sel, edge_sel_on, face_sel, profile_indices};
 use crate::selection::{AXES, BODIES, CURVES, EDGES, FACES, PLANAR_FACES, PROFILES, SelInput, SelectionExt as _, items, point_value as pt};
 use solidcraft_theme::Tokens;
 
@@ -725,7 +725,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         }
         "sheet.hardware" => (
             Sm::Hardware { kind: 0, thread: "M3".into(), length: crate::dialogs::length_default(&app.session, "10") },
-            vec![SelInput::new("ui.hardware_place", HOLE_FACES, true)],
+            vec![SelInput { multi: true, ..SelInput::face_place("ui.hardware_place") }],
         ),
         "sheet.flat_pattern" => (
             Sm::FlatPattern { data: None, key: None, status: None, export: None, hardware_notes: false, profile: None },

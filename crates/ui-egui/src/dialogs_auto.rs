@@ -11,8 +11,8 @@
 //! for Automatic, which hands the choice back to the picks.
 
 use super::{
-    AXES, AXIS_PICKS, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, fits, one_line_angle_plane, planar_face,
-    selection, takes_as_axis,
+    AXES, Accept, CURVES, Dialog, EDGES, FACES, Kind, PLANES, SelInput, apply_commands, field_takes, fits, one_line_angle_plane, planar_face,
+    selection,
 };
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -294,19 +294,15 @@ pub(super) fn sync(app: &SolveApp, d: &mut Dialog) {
 }
 
 /// Whether `inp` can hold `sel` too, as a pre-selection fills it.
-fn takes(s: &Session, inp: &SelInput, sel: &Sel) -> bool {
-    let planar_ok = match sel {
-        Sel::Face { body, index, .. } => inp.accept & FACES != 0 || planar_face(s, body, *index).is_some(),
-        _ => true,
-    };
-    (inp.multi || inp.items.is_empty()) && fits(inp.accept, sel) && planar_ok && (inp.accept != AXIS_PICKS || takes_as_axis(s, sel))
+fn takes(s: &Session, kind: &Kind, inp: &SelInput, sel: &Sel) -> bool {
+    (inp.multi || inp.items.is_empty()) && field_takes::takes(s, kind, inp, sel, field_takes::Way::Selected)
 }
 
 /// Put every one of `picks` in an input of `d` that takes it, the first way `good` accepts.
 fn place(s: &Session, d: &mut Dialog, picks: &[Sel], good: &dyn Fn(&Dialog) -> bool) -> bool {
     let Some((sel, rest)) = picks.split_first() else { return good(d) };
     for k in 0..d.inputs.len() {
-        if !d.inputs.get(k).is_some_and(|inp| takes(s, inp, sel)) {
+        if !d.inputs.get(k).is_some_and(|inp| takes(s, &d.kind, inp, sel)) {
             continue;
         }
         if let Some(inp) = d.inputs.get_mut(k) {
