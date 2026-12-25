@@ -147,7 +147,7 @@ fail explicitly.
 
 On GitHub, one job builds the tests into a [cargo-nextest](https://nexte.st/) archive and four
 jobs run a quarter of the tests each (two halves on a pull request; `--partition slice:N/4`,
-settings in `.config/nextest.toml`), the slowest tests first; doc tests run in their own job.
+settings in `.config/nextest.toml`), the slowest tests first; doc tests run after them in the same job.
 Pull requests skip a few heavy tests (each takes one to twelve minutes); they run on every push to
 `main`, nightly, and in `cargo xtask test` (and in `cargo xtask ci` with `SOLIDCRAFT_TEST_HEAVY=1`,
 or without nextest):
