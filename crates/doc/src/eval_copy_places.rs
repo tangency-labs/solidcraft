@@ -40,6 +40,11 @@ fn places(grid: &[CopyLevel]) -> impl Iterator<Item = Vec<PatternStep>> + '_ {
     })
 }
 
+/// The places of the copies that the one at `place` is made within, nearest first.
+fn enclosing(place: &[PatternStep]) -> impl Iterator<Item = &[PatternStep]> {
+    (1..place.len()).rev().filter_map(move |depth| place.get(..depth))
+}
+
 /// The kept grids that count, up to [`MAX_KEPT_PLACES`].
 fn counted(kept: &[Vec<CopyLevel>]) -> impl Iterator<Item = &[CopyLevel]> {
     let mut left = MAX_KEPT_PLACES;
@@ -99,22 +104,10 @@ fn keeping(kept: &[Vec<CopyLevel>], now: &[Vec<CopyLevel>]) -> Result<Vec<Vec<Co
 fn level(vals: &BTreeMap<String, Value>, owner: FeatureId, pattern: Option<&PatternKind>) -> Result<CopyLevel> {
     let Some(pattern) = pattern else { return Ok(CopyLevel(owner, 1, 1)) };
     let columns = pattern.rectangular_columns(vals)?;
+    let columns = if pattern.leaves_out_direction_2() { 1 } else { columns };
     let places = match pattern {
         PatternKind::Circular { count, .. } | PatternKind::Path { count, .. } => pattern_count(vals, count)?,
-        PatternKind::Rectangular {
-            count1,
-            spacing1,
-            extent1,
-            distance1,
-            copy_at_end1,
-            alignment,
-            reference1,
-            spacing_list1,
-            distance2,
-            extent2,
-            reference2,
-            ..
-        } => {
+        PatternKind::Rectangular { count1, spacing1, extent1, distance1, copy_at_end1, alignment, reference1, spacing_list1, .. } => {
             let rows = if reference1.is_some() || *distance1 == PatternDistance::CountTotal {
                 pattern_count(vals, count1)?
             } else {
@@ -128,9 +121,7 @@ fn level(vals: &BTreeMap<String, Value>, owner: FeatureId, pattern: Option<&Patt
                 };
                 pattern_row(vals, values, *alignment)?.count
             };
-            // A second direction by its total length is left out while that length is missing.
-            let left_out = *distance2 == PatternDistance::CountTotal && extent2.is_none() && reference2.is_none();
-            if left_out { rows } else { rows.saturating_mul(columns) }
+            rows.saturating_mul(columns)
         }
     };
     Ok(CopyLevel(owner, places.saturating_sub(1), columns))
@@ -225,18 +216,23 @@ impl CopyNumbers {
         self.0.is_none()
     }
 
-    /// The number of the copy at `steps`, the `through`-th one through the grids as they are now.
-    pub(super) fn number(&self, steps: &[PatternStep], through: usize) -> usize {
+    /// The number of the copy at `place`, the `through`-th one through the grids as they are now.
+    pub(super) fn number(&self, place: &[PatternStep], through: usize) -> usize {
         match &self.0 {
             None => through,
-            Some(numbers) => numbers.get(steps).copied().unwrap_or(numbers.len().saturating_add(through)),
+            Some(numbers) => numbers.get(place).copied().unwrap_or(numbers.len().saturating_add(through)),
         }
     }
 
+    /// Give the copies of `plan` their numbers, and the copies they are made within the same ones: a
+    /// nested cut finds the copy of the body it belongs to by them.
     pub(super) fn renumber(&self, plan: &mut [FeatureCopies<'_>]) {
         if self.0.is_some() {
             for copy in plan.iter_mut().flat_map(|(_, copies, _)| copies) {
-                copy.instance = self.number(&copy.slot.steps, copy.instance);
+                copy.instance = self.number(&copy.slot.place, copy.instance);
+                for (outer, place) in copy.outer.iter_mut().zip(enclosing(&copy.slot.place)) {
+                    *outer = self.number(place, *outer);
+                }
             }
         }
     }
@@ -254,7 +250,9 @@ pub(super) fn assert_counted_alike(
 ) {
     let found = grids(doc, vals, features, pattern).map(|now| numbers(&[], &now)).unwrap_or_default();
     for copy in plan.iter().flat_map(|(_, copies, _)| copies) {
-        assert_eq!(found.get(&copy.slot.steps), Some(&copy.instance), "the copy at {:?}", copy.slot.steps);
+        assert_eq!(found.get(&copy.slot.place), Some(&copy.instance), "the copy at {:?}", copy.slot.place);
+        let around: Vec<_> = enclosing(&copy.slot.place).filter_map(|place| found.get(place).copied()).collect();
+        assert_eq!(around, copy.outer, "around the copy at {:?}", copy.slot.place);
     }
 }
 

@@ -28125,6 +28125,13 @@ impl PatternKind {
         Ok(row.count)
     }
 
+    /// Whether Direction 2 is set by its total length and left out while that length is missing. The
+    /// copies are one row then, though exclusions address them by [`Self::rectangular_columns`], its
+    /// quantity.
+    fn leaves_out_direction_2(&self) -> bool {
+        matches!(self, Self::Rectangular { distance2: crate::PatternDistance::CountTotal, extent2: None, reference2: None, .. })
+    }
+
     pub fn skips(&self) -> &[PatternAddress] {
         match self {
             Self::Rectangular { skip, .. } | Self::Circular { skip, .. } | Self::Path { skip, .. } => skip,
@@ -30205,7 +30212,11 @@ fn pattern_step(owner: FeatureId, ordinal: usize, columns: usize) -> PatternStep
 struct PatternSlot {
     transform: Option<Mat>,
     number: usize,
+    /// The steps exclusions address it by.
     steps: Vec<PatternStep>,
+    /// Its place in the grids as they are laid out, which it is numbered by ([`CopyNumbers`]): its
+    /// steps, but in one column where Direction 2 is left out.
+    place: Vec<PatternStep>,
 }
 
 fn warn_inactive_pattern_skips(doc: &Document, st: &ModelState, f: &Feature, warning: &mut Option<String>) -> Result<()> {
@@ -30301,6 +30312,7 @@ fn pattern_slots(
     include_skipped: bool,
 ) -> Result<Vec<PatternSlot>> {
     let columns = pattern.map_or(Ok(1), |p| p.rectangular_columns(vals))?;
+    let laid_out = if pattern.is_some_and(PatternKind::leaves_out_direction_2) { 1 } else { columns };
     let excluded: std::collections::BTreeSet<_> = pattern.filter(|_| !include_skipped).into_iter().flat_map(skipped_instances).cloned().collect();
     Ok(mats
         .iter()
@@ -30309,7 +30321,8 @@ fn pattern_slots(
             let step = pattern_step(owner, k + 1, columns);
             let address = PatternAddress::Steps(vec![PatternStep(FeatureId::DANGLING, step.1, step.2)]);
             let enabled = !excluded.contains(&address);
-            PatternSlot { transform: enabled.then_some(transform), number: k + 2, steps: vec![step] }
+            let place = vec![pattern_step(owner, k + 1, laid_out)];
+            PatternSlot { transform: enabled.then_some(transform), number: k + 2, steps: vec![step], place }
         })
         .collect())
 }
@@ -30816,8 +30829,10 @@ fn copy_plan<'a>(
                         inner_mats.iter().map(move |inner| {
                             let mut steps = m.steps.clone();
                             steps.extend_from_slice(&inner.steps);
+                            let mut place = m.place.clone();
+                            place.extend_from_slice(&inner.place);
                             let transform = m.transform.as_ref().zip(inner.transform.as_ref()).map(|(a, b)| crate::mat_mul(&carry(*a), b));
-                            PatternSlot { transform, number: m.number, steps }
+                            PatternSlot { transform, number: m.number, steps, place }
                         })
                     })
                     .collect()
@@ -31119,7 +31134,7 @@ fn copy_instances(
     let plan = copy_plan(doc, vals, st, f.component, features, mats, pattern, true, None, doc.feature_index(f.id))?;
     let numbers = CopyNumbers::of(doc, vals, &f.copy_places, features, pattern)?;
     let own = pattern_slots(vals, mats, pattern, FeatureId::DANGLING, true)?;
-    let own = own.iter().zip(mats).enumerate().map(|(k, (slot, m))| (numbers.number(&slot.steps, k + 1), *m));
+    let own = own.iter().zip(mats).enumerate().map(|(k, (slot, m))| (numbers.number(&slot.place, k + 1), *m));
     let placed: Vec<(usize, Mat)> = own.chain(plan.iter().flat_map(|(_, copies, _)| copies).map(|p| (p.instance, p.transform))).collect();
     let none = if numbers.are_through_the_grids() { crate::IDENTITY } else { [[0.0; 4]; 4] };
     let mut all = vec![none; placed.iter().map(|(number, _)| *number).max().unwrap_or(0)];
