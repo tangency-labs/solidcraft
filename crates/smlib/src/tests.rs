@@ -169,6 +169,8 @@ const NO_KERNEL: &[&str] = &[
     "left_a_ride",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
+    // how far a taper reached before its walls closed, from the profile: arithmetic, no kernel call
+    "from_profile",
     // what an error already in hand stands for, no kernel call
     "is_generic_kernel_failure",
     "is_axis_inside_face",
