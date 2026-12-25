@@ -24,6 +24,13 @@
 //! changed places along P'. N1' and N2' then meet on the branch they meet on at the distance
 //! where the three curves pass through one point.
 //!
+//! **In the order they go** (solidcraft#37404). A wall can stand beside another one that closes
+//! first: past that distance it runs to the wall beyond, at another corner, and what its old
+//! corner does no longer counts. Two slots that cross at a small angle leave a short side whose
+//! corner runs along the next side so fast that this one, read against it, would be gone long
+//! before it is. So a wall found to close is asked again beside its neighbours that close too,
+//! taking out the first one each time ([`outlives`]), and stays where it is left at `d`.
+//!
 //! **A hole that comes back out** (solidcraft#37123). With some of P' left, the hole's wall,
 //! moved in, can still cross the line or circle of the side beyond P's reentrant corner twice
 //! past that corner: a second piece of the hole's wall belongs to the outline there. Where the hole
@@ -68,6 +75,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::surface::implicit::AnalyticSupport;
 use crate::topology::edge;
+use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face2;
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::vertex;
@@ -702,6 +710,8 @@ struct Wall {
     turns: [f64; 2],
     /// Which corner is reentrant.
     reentrant: usize,
+    /// Whether the other one is convex.
+    mixed: bool,
     /// The middle of the wall, and the direction there from the first corner to the second.
     middle: P2,
     along: P2,
@@ -711,6 +721,12 @@ impl Wall {
     /// Reads the wall between the corners `q`; `None` where the corners are not one reentrant
     /// and one convex, or one of them is no crossing beyond the sine `parallel`.
     fn new(p: Section, beside: [Section; 2], q: [P2; 2], parallel: f64) -> Option<Self> {
+        Self::between(p, beside, q, parallel).filter(|w| w.mixed)
+    }
+
+    /// Reads the wall between the corners `q`, of whatever kind they are; `None` where one of
+    /// them is no crossing beyond the sine `parallel`.
+    fn between(p: Section, beside: [Section; 2], q: [P2; 2], parallel: f64) -> Option<Self> {
         let chord = sub(q[1], q[0]);
         let length = dot(chord, chord).sqrt();
         let middle = match p {
@@ -752,11 +768,12 @@ impl Wall {
                 *flag = dot(ns, t) * sense > 0.0;
             }
         }
-        (reentrant[0] != reentrant[1]).then_some(Self {
+        Some(Self {
             p,
             beside,
             turns,
             reentrant: usize::from(reentrant[1]),
+            mixed: reentrant[0] != reentrant[1],
             middle,
             along,
         })
@@ -846,25 +863,28 @@ impl Wall {
         })
     }
 
-    /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
-    fn closes(&self, d: f64, tol: f64, parallel: f64) -> bool {
-        let (Some((open, _)), Some((shut, _))) = (self.length(0.0, tol), self.length(d, tol))
-        else {
-            return false;
-        };
+    /// The inset up to `d` at which the wall has shrunk to a point, and that point; `None`
+    /// where some of it is left at `d`.
+    fn event(&self, d: f64, tol: f64) -> Option<(f64, P2)> {
+        let ((open, _), (shut, _)) = (self.length(0.0, tol)?, self.length(d, tol)?);
         if open <= tol || shut > -tol {
-            return false;
+            return None;
         }
         let (mut lo, mut hi) = (0.0, d);
         for _ in 0..EVENT_STEPS {
             let mid = 0.5 * (lo + hi);
-            match self.length(mid, tol) {
-                Some((l, _)) if l > 0.0 => lo = mid,
-                Some(_) => hi = mid,
-                None => return false,
+            match self.length(mid, tol)? {
+                (l, _) if l > 0.0 => lo = mid,
+                _ => hi = mid,
             }
         }
-        let Some((_, x)) = self.length(hi, tol) else {
+        let (_, x) = self.length(hi, tol)?;
+        Some((hi, x))
+    }
+
+    /// Whether nothing of the wall is left at the inset `d` and its neighbours meet there.
+    fn closes(&self, d: f64, tol: f64, parallel: f64) -> bool {
+        let Some((hi, x)) = self.event(d, tol) else {
             return false;
         };
         let at = |d| Some((self.beside[0].inset(d, tol)?, self.beside[1].inset(d, tol)?));
@@ -1499,6 +1519,151 @@ fn meets_along(
     Ok(reached >= high - tol)
 }
 
+/// The most neighbours in a row, on each side of a wall, that are asked whether they close first.
+const MAX_NEIGHBOURS: usize = 16;
+
+/// A wall in a row of them, in the section across all.
+#[derive(Clone, Copy, Debug)]
+struct Link {
+    section: Section,
+    /// Its corner with the wall after it (unused in the last one).
+    next: P2,
+    /// Whether it is the wall that is asked about.
+    asked: bool,
+}
+
+/// Whether some of the asked wall is left at the inset `d` once the walls beside it that close
+/// before it are taken out, the first one each time. The first and the last wall of `row` stay.
+/// `None` where that is not decided: a corner too flat to follow, or one lost on the way.
+fn outlives(row: &[Link], d: f64, tol: f64, parallel: f64) -> Option<bool> {
+    let mut row = row.to_vec();
+    let mut left = d;
+    // each round takes one wall out
+    for _ in 0..row.len() {
+        let mut first: Option<(f64, P2, usize)> = None;
+        let mut own = None;
+        let walls = row.iter().zip(row.iter().skip(1)).zip(row.iter().skip(2));
+        for (before, ((prev, wall), after)) in walls.enumerate() {
+            let w = Wall::between(
+                wall.section,
+                [prev.section, after.section],
+                [prev.next, wall.next],
+                parallel,
+            )?;
+            if wall.asked && w.length(0.0, tol)?.0 <= tol {
+                return None;
+            }
+            let Some((at, x)) = w.event(left, tol) else {
+                continue;
+            };
+            if wall.asked {
+                own = Some(at);
+            }
+            if first.is_none_or(|(least, ..)| at < least) {
+                first = Some((at, x, before));
+            }
+        }
+        let Some((at, x, before)) = first else {
+            return Some(true);
+        };
+        if own.is_some_and(|own| own <= at + tol) {
+            return Some(false);
+        }
+        let mut moved = Vec::new();
+        for (j, link) in row.iter().enumerate() {
+            if j == before + 1 {
+                continue;
+            }
+            let section = link.section.inset(at, tol)?;
+            let next = match row.get(j + 1) {
+                _ if j == before => x,
+                Some(after) => {
+                    let turn = cross(
+                        link.section.normal(link.next),
+                        after.section.normal(link.next),
+                    );
+                    section.meet(after.section.inset(at, tol)?, turn)?
+                }
+                None => link.next,
+            };
+            moved.push(Link {
+                section,
+                next,
+                asked: link.asked,
+            });
+        }
+        row = moved;
+        left -= at;
+    }
+    None
+}
+
+/// The edge across face `f` from its edge `e`, where the face has one loop of four edges.
+fn opposite(b: &Brep, f: FaceId, e: EdgeId) -> Result<Option<EdgeId>> {
+    let Some(fu) = face2::outer_faceuse(b, f)? else {
+        return Ok(None);
+    };
+    let [lu] = b.faceuse(fu)?.loopuses.as_slice() else {
+        return Ok(None);
+    };
+    let uses = eu::loopuse_edgeuses(b, *lu)?;
+    let [u0, u1, u2, u3] = uses.as_slice() else {
+        return Ok(None);
+    };
+    for (near, far) in [(u0, u2), (u1, u3), (u2, u0), (u3, u1)] {
+        if eu::edge(b, *near)? == Some(e) {
+            return eu::edge(b, *far);
+        }
+    }
+    Ok(None)
+}
+
+/// The walls from `p` on past its corner `q` with face `f`, across edge `e`: each with its corner
+/// on the side of `p`, up to the first that does not close alone within `d`, and that one.
+/// `None` where one of them is not ruled along `v`.
+#[allow(clippy::too_many_arguments)] // the section's frame, as its callers hold it
+fn beside(
+    k: &Kernel,
+    b: &Brep,
+    [p, f]: [FaceId; 2],
+    e: EdgeId,
+    (wall, q): (Section, P2),
+    of: &impl Fn(FaceId) -> Result<Option<Section>>,
+    flat: &impl Fn(Point3) -> P2,
+    (v, slack): (Vec3, f64),
+    (d, parallel): (f64, f64),
+) -> Result<Option<Vec<(Section, P2)>>> {
+    let tol = b.tolerance();
+    let mut seen = vec![p, f];
+    let mut out = Vec::new();
+    let (mut from, mut near, mut face, mut edge) = (wall, q, f, e);
+    for _ in 0..MAX_NEIGHBOURS {
+        k.check_cancelled("offset::offset_executive::short_wall")?;
+        let Some(section) = of(face)? else {
+            return Ok(None);
+        };
+        out.push((section, near));
+        let Some(far) = opposite(b, face, edge)? else {
+            break;
+        };
+        let Some((corner, next)) = beyond(b, face, far, v, slack)? else {
+            break;
+        };
+        let Some(after) = of(next)? else {
+            break;
+        };
+        let corner = flat(corner);
+        let closes = Wall::between(section, [from, after], [near, corner], parallel)
+            .is_some_and(|w| w.event(d, tol).is_some());
+        if !closes || seen.contains(&next) {
+            break;
+        }
+        seen.push(next);
+        (from, near, face, edge) = (section, corner, next, far);
+    }
+    Ok(Some(out))
+}
+
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
 /// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance.
 ///
@@ -1532,6 +1697,51 @@ pub(super) fn closes(
     let [_, _, v] = axes;
     let of = |f| section(k, b, f, axes, origin, slack);
     let flat = |q: Point3| [(q - origin).dot(axes[0]), (q - origin).dot(axes[1])];
+    // the walls beside it that close too, and may do so first
+    let Some((far, _, _)) = ruling(b, e2)? else {
+        return Ok(false);
+    };
+    let ends = [[0.0, 0.0], flat(far)];
+    let row = |f, e, q| {
+        beside(
+            k,
+            b,
+            [p, f],
+            e,
+            (wall.p, q),
+            &of,
+            &flat,
+            (v, slack),
+            (d, parallel),
+        )
+    };
+    if let (Some(before), Some(after)) = (row(f1, e1, ends[0])?, row(f2, e2, ends[1])?) {
+        if before.len() > 1 || after.len() > 1 {
+            let mut links: Vec<Link> = before
+                .iter()
+                .rev()
+                .map(|&(section, next)| Link {
+                    section,
+                    next,
+                    asked: false,
+                })
+                .collect();
+            links.push(Link {
+                section: wall.p,
+                next: ends[1],
+                asked: true,
+            });
+            let corners = after.iter().skip(1).map(|&(_, q)| q).chain([ends[1]]);
+            links.extend(after.iter().zip(corners).map(|(&(section, _), next)| Link {
+                section,
+                next,
+                asked: false,
+            }));
+            if outlives(&links, d, tol, parallel) == Some(true) {
+                return Ok(false);
+            }
+        }
+    }
     // The walls beyond the two neighbours: where one of them comes back out past the pocket's
     // other end, the outline is not made right with this wall left out either, so the offset is
     // left to the refusal it has.
@@ -1925,6 +2135,54 @@ mod tests {
             let above = Section::Line { n: [0.0, s], c: s };
             assert!(Wall::new(side, [below, above], q, 1e-3).is_none());
         }
+    }
+
+    /// Two slots that cross at 75 degrees, as in the issue: a side N of length 5.59 whose end
+    /// runs into a short one P (2.46) at a turn of 165 degrees, and P into the next side at a
+    /// right angle. Inset by d, P has the length `2.46 - (tan 82.5 - 1) d` and is gone at 0.374.
+    /// Read against P, N would be gone at `5.59 / (tan 82.5 - 1) = 0.849`; past P it is
+    /// `5.59 + d - (2.46 / cos 15 + tan(37.5) d)` long, which grows.
+    #[test]
+    fn a_wall_outlives_a_neighbour_that_closes_first() {
+        let turn = |deg: f64| [det::cos(deg.to_radians()), det::sin(deg.to_radians())];
+        // the outline runs with the material on its right: start side, N, P, end side
+        let headings = [-90.0, 0.0, -165.0, -75.0];
+        let lengths = [7.11, 5.59, 2.46];
+        let mut x = [0.0, 0.0];
+        let mut row = Vec::new();
+        for (i, heading) in headings.into_iter().enumerate() {
+            let t = turn(heading);
+            // void on the left of the heading
+            let n = [-t[1], t[0]];
+            let section = Section::Line { n, c: dot(n, x) };
+            if let Some(l) = lengths.get(i) {
+                x = [x[0] + l * t[0], x[1] + l * t[1]];
+            }
+            row.push(Link {
+                section,
+                next: x,
+                asked: i == 1,
+            });
+        }
+        let wall = |i: usize| {
+            let (a, w, c) = (row[i - 1], row[i], row[i + 1]);
+            Wall::between(w.section, [a.section, c.section], [a.next, w.next], 1e-3).unwrap()
+        };
+        let rate = det::tan(82.5_f64.to_radians()) - 1.0;
+        let (n, p) = (wall(1), wall(2));
+        assert!((p.event(1.0, 1e-6).unwrap().0 - 2.46 / rate).abs() < 1e-9);
+        assert!((n.event(1.0, 1e-6).unwrap().0 - 5.59 / rate).abs() < 1e-9);
+        for d in [0.9, 1.0, 2.0] {
+            assert!(n.closes(d, 1e-6, 1e-3), "read alone at {d}");
+            assert_eq!(outlives(&row, d, 1e-6, 1e-3), Some(true), "{d}");
+        }
+        // the short one is gone itself
+        for link in &mut row {
+            link.asked = false;
+        }
+        row[2].asked = true;
+        assert_eq!(outlives(&row, 0.9, 1e-6, 1e-3), Some(false));
+        assert_eq!(outlives(&row, 0.3, 1e-6, 1e-3), Some(true));
     }
 
     /// The short piece of a second hole's wall between a pocket's side and the first hole.
