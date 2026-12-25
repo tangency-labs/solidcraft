@@ -1,0 +1,1 @@
+boolean: a refused boolean that had copied an edge onto a face of another kind farther off it than the tolerance is done again without that copy, so a cut with a side just short of a rounded bore's wall builds (#38099)

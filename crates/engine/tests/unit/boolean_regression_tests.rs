@@ -8846,6 +8846,135 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #38099: a box cut into a tube whose bore's rims are rounded, its side a hair short of the bore's
+/// wall and its corner just past the line where the two come closest. Wall and side lie within the
+/// tolerance of each other over a strip there, and the round's edge was copied from the wall onto
+/// the side up to 3.6e-4 mm off it; faces that bound nothing were kept and the cut was refused. The
+/// numbers are those of cuts that failed: other digits can build at once. What the box takes is the
+/// area between the bore's arc and the side, integrated over the height.
+#[test]
+fn a_box_side_just_short_of_a_rounded_bore_cuts() {
+    use std::f64::consts::PI;
+    // the tube's bore, outside, rounds and height; the side's gap, the box's x, its y and top
+    let cuts = [
+        (
+            [5.0, 13.078765937623759, 1.0, 10.0],
+            -9.497895101758854e-7,
+            [-0.04407890734472174, 2.7404308199050043],
+            1.6258006743125297,
+            5.731091538701822,
+        ),
+        (
+            [5.0, 9.47609436735018, 1.0, 20.0],
+            -5.985274347798141e-8,
+            [-0.06929361800910891, 2.3275889301274253],
+            1.8070641729325403,
+            12.662819456658765,
+        ),
+        (
+            [3.0, 7.020038510252245, 1.0, 27.5],
+            -1.5054321883924066e-7,
+            [-0.02292904835882011, 3.415351348893208],
+            2.3576066296459715,
+            15.569696437436573,
+        ),
+        (
+            [12.0, 17.06255005163725, 1.0, 10.0],
+            -1.5896455493395355e-7,
+            [-7.625239263489768, 0.10308388803523366],
+            7.11905557077304,
+            4.2172902863237045,
+        ),
+    ];
+    for ([r, outer, f, height], past, [x0, x1], y0, top) in cuts {
+        let mut s = crate::session();
+        for (id, params) in [
+            ("solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": outer, "height": height, "body_name": "A"})),
+            (
+                "solid.cylinder",
+                json!({"base": [0, 0, -5], "axis": [0, 0, 1], "radius": r, "height": height + 10.0, "operation": "cut", "targets": ["A"]}),
+            ),
+            ("solid.fillet", json!({"edges": [[-r, 0, height], [-r, 0, 0]], "radius": f})),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let volume = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().volume;
+        let tube = volume(&s);
+        s.execute("solid.box", &json!({"corner": [x0, y0, -1.0], "length": x1 - x0, "width": r + past - y0, "height": top + 1.0, "body_name": "B"}))
+            .unwrap();
+        s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "cut"}))
+            .unwrap_or_else(|e| panic!("bore {r}, tube {outer}: {e}"));
+
+        let side = r + past;
+        // the area the box takes of a section with bore radius `q`, both ways from the middle
+        let taken = |q: f64| -> f64 {
+            let under = |x: f64| 0.5 * (x * (q * q - x * x).max(0.0).sqrt() + q * q * (x / q).det_asin());
+            let (from, floor) = ((q * q - side * side).max(0.0).sqrt(), (q * q - y0 * y0).max(0.0).sqrt());
+            let half = |x: f64| {
+                // past `floor` the arc is below the box
+                let arc = x.min(floor);
+                side * (x - from) - (under(arc) - under(from)) - y0 * (x - arc)
+            };
+            [-x0, x1].into_iter().filter(|&x| x > from).map(half).sum()
+        };
+        // the bottom round by Simpson's rule in its angle, then the straight wall
+        let round = |t: f64| taken(r + f - f * t.det_sin()) * f * t.det_sin();
+        let n = 2000_u32;
+        let h = PI / 2.0 / f64::from(n);
+        let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * round(h * f64::from(i))).sum();
+        let want = tube - taken(r) * (top - f) - (round(0.0) + inner + round(PI / 2.0)) * h / 3.0;
+
+        assert_eq!(s.model.state().bodies.len(), 1);
+        let validity = s.model.state().bodies[0].body.validity();
+        assert!(validity.is_empty(), "bore {r}, tube {outer}: {validity:?}");
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-3, "bore {r}, tube {outer}: {got}, want {want}");
+    }
+}
+
+/// #38099: a block with a bore, both rims rounded by 0.1616, and a box whose side stops 6.2e-7 short
+/// of the bore's wall. An earlier form of the second try gave the cut back as the whole block,
+/// 7.558087, and the common part as 8.7e-7, both without a message. By integrating the exact sections
+/// the cut is 6.930884937 mm³ and the common part 0.627202285 mm³; each is that, or it is refused.
+/// The common part is two pieces, one on either side of where the box side comes nearest the wall
+/// (0.627201 and 0.0000009 mm³), so its volume is that of its bodies together.
+#[test]
+fn a_box_beside_a_rounded_bore_in_a_block_is_right_or_refused() {
+    for (operation, want, pieces) in [("cut", 6.930_884_937, 1), ("intersect", 0.627_202_285, 2)] {
+        let mut s = crate::session();
+        for (id, params) in [
+            (
+                "solid.box",
+                json!({"corner": [-1.55985, -1.55985, 0], "length": 3.1197, "width": 3.1197, "height": 0.9752, "operation": "new", "body_name": "A"}),
+            ),
+            ("solid.cylinder", json!({"base": [0, 0, -0.1], "axis": "Z", "radius": 0.7824, "height": 1.1752, "operation": "cut", "targets": ["A"]})),
+            ("solid.fillet", json!({"edges": [[0.7824, 0, 0.9752], [0.7824, 0, 0]], "radius": 0.1616})),
+            (
+                "solid.box",
+                json!({
+                    "corner": [-0.30646955045650215, -0.01983580345269568, 0.2884],
+                    "length": 1.0888689348948013, "width": 1.5248338937598214, "height": 1.4583,
+                    "operation": "new", "body_name": "B"
+                }),
+            ),
+        ] {
+            s.execute(id, &params).unwrap();
+        }
+        let volumes =
+            |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect() };
+        let before = volumes(&s);
+        let done = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": operation}));
+        let after = volumes(&s);
+        match done {
+            Ok(_) => {
+                let volume: f64 = after.iter().sum();
+                assert!(after.len() <= pieces && (volume - want).abs() < 1e-6, "{operation}: {after:?}, want {want}");
+            }
+            Err(e) => assert_eq!(after, before, "{operation}: both bodies stay: {e}"),
+        }
+    }
+}
+
 /// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
 /// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
 /// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it

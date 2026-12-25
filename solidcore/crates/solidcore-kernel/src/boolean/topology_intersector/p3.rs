@@ -73,6 +73,12 @@
 //!   upstream's plain `Relate` and its repair. An unambiguous endpoint pairing must fit
 //!   the stored intersection tolerances; existing vertex mates survive coalescing, and
 //!   deleted children leave both the search and the later classification bookkeeping.
+//! - SolidCraft (#38099): upstream copies an edge onto the other of two coincident faces up to
+//!   ten times the tolerance off it, which allows for two loose copies of one surface. Two
+//!   analytic surfaces of different kinds are never one surface (`of_two_kinds`): a thin strip
+//!   of a bore beside a flat side had its edge copied onto the side 3.6e-4 off it, and the
+//!   wrong faces were kept. Such a copy is noted, and by [`ContactReading::Close`] it is not
+//!   made. Upstream's copy stays the first answer: other booleans build only with it.
 //! - **Recursion.** None: `MergeCoincidentSurfaces` calls `MergeCurveOnSurfaces`,
 //!   which calls `MergeCurveClasses`; none calls back.
 
@@ -90,11 +96,12 @@ use crate::intersect::curve_class::p6::{merge_into_object_mut, MergeIntervalBrep
 use crate::intersect::point_class::{
     ClassObject, ClassObjectKind, PointClassType, PointClassification,
 };
-use crate::kernel::Kernel;
+use crate::kernel::{ContactReading, Kernel};
 use crate::math::{max2, BIG_DOUBLE};
 use crate::nurbs::b_spline_curve::p2::BoundingBoxRequest;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::SurfaceKind;
 
 use super::p1::{
@@ -343,6 +350,17 @@ fn is_plane<O: Copy>(brep: &impl IntersectorBrep<O>, surface: O) -> Result<bool>
         .surface(surface)
         .ok_or(dangling("surface handle cannot be resolved"))?;
     Ok(matches!(s.kind(), SurfaceKind::Plane(_)))
+}
+
+/// Whether two surfaces are analytic and of different kinds (a plane, a cone or cylinder, a
+/// sphere, a torus). Two such surfaces are never one surface: they lie on each other at most
+/// over a patch beside a tangency.
+fn of_two_kinds<O: Copy>(brep: &impl IntersectorBrep<O>, a: O, b: O) -> bool {
+    let kind = |h| {
+        let support = brep.surface(h).and_then(AnalyticSupport::of)?;
+        Some(core::mem::discriminant(&support.implicit()))
+    };
+    matches!((kind(a), kind(b)), (Some(x), Some(y)) if x != y)
 }
 
 // ---- outputs and inputs ------------------------------------------------------------------------
@@ -2142,6 +2160,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 }
                 if dropped.max_drop_to_surf > tol * 10.0 {
                     continue;
+                }
+                // (not upstream, tangency-labs/solidcraft#38099) nor onto a face of another kind
+                // beyond the tolerance by `ContactReading::Close`
+                if dropped.max_drop_to_surf > tol && of_two_kinds(brep, b_surface, o_surface) {
+                    if k.contact_readings().reading() == ContactReading::Close {
+                        continue;
+                    }
+                    k.contact_readings().note_copied_off();
                 }
 
                 // expand Tol as needed (cbiTol == 0)
