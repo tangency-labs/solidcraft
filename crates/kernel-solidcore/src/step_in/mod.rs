@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod holes;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -388,8 +389,12 @@ struct Reader {
     aspect_materials: HashMap<(u64, u64), FileMaterial>,
     /// Representation → the product definitions whose own shape it is (one of their shape
     /// representations, or one linked to them), in id order; filled only when the file states a
-    /// material.
+    /// material or a hole.
     rep_owner: HashMap<u64, Vec<u64>>,
+    /// The holes the file describes, by part ([`Reader::read_holes`]).
+    stated_holes: solidcore_step::holes::FileHoles,
+    /// The part each of `bodies` is of ([`Batch::owner`]).
+    owners: Vec<Option<u64>>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
     /// while that is read; `None` outside every product.
@@ -497,6 +502,8 @@ impl Reader {
             part_materials: HashMap::new(),
             aspect_materials: HashMap::new(),
             rep_owner: HashMap::new(),
+            stated_holes: solidcore_step::holes::FileHoles::default(),
+            owners: Vec::new(),
             walk_owner: None,
             unreadable: HashMap::new(),
             shown_exactly: HashMap::new(),
@@ -1016,6 +1023,14 @@ impl Reader {
                 Target::Items { definition: None, .. } => {}
             }
         }
+        self.own_representations();
+    }
+
+    /// Fill `rep_owner`, which reading something of the parts' own needs.
+    fn own_representations(&mut self) {
+        if !self.rep_owner.is_empty() {
+            return;
+        }
         let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
         owned.sort();
         for (pd, reps) in owned {
@@ -1410,7 +1425,7 @@ impl Reader {
             let Some(e) = ex.get(item) else { continue };
             let Some(at) = self.plan.get(i).map(|p| p.batch) else { continue };
             let Some(batch) = self.batches.get(at) else { continue };
-            let (m, path, product, instance) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone());
+            let (m, path, product, instance, owner) = (batch.m, batch.path.clone(), batch.product.clone(), batch.instance.clone(), batch.owner);
             let material = self.material_of(item, batch);
             match made {
                 Ok(parallel::Made { body, missing, part, read }) => {
@@ -1512,6 +1527,7 @@ impl Reader {
                         }
                     }
                     self.instances.push((item, m));
+                    self.owners.push(owner);
                     self.bodies.push(ImportedBody {
                         name,
                         common_face_name,
@@ -1576,7 +1592,7 @@ impl Reader {
                 detail: detail.clone(),
             })
             .collect();
-        ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, checks: ImportChecks::default() }
+        ImportReport { parts, solids, issues, single_root, split_edges: self.split_edges, holes: Default::default(), checks: ImportChecks::default() }
     }
 
     /// Planned-solid indices (a node's `bodies` after the walk) as body indices and the STEP
@@ -2653,6 +2669,7 @@ impl LiveReading {
             rd.stated = solidcore_step::validation::read(&ex);
         }
         rd.read_materials();
+        rd.read_holes();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2848,6 +2865,7 @@ impl LiveReading {
         let warnings: Vec<String> = rd.warnings.iter().map(|(m, n)| if n.times > 1 { format!("{m} (×{})", n.times) } else { m.clone() }).collect();
         let single_root = if self.body_index.is_some() { self.source_single_root } else { tree.len() == 1 };
         let mut report = rd.report(&warnings, single_root);
+        report.holes = rd.body_holes(self.body_index.is_some());
         let jobs = std::mem::take(&mut rd.check_jobs);
         // A check the caller's token stopped stops the import, as a stopped read does.
         if self.single && rd.check_outcomes.iter().any(|o| matches!(o, checks::Outcome::Stopped)) {

@@ -17,6 +17,9 @@
 //! `ITEM_IDENTIFIED_REPRESENTATION_USAGE` it is a kind of) of the hole or its definition, or those
 //! its own shape representation lists (`PROPERTY_DEFINITION` and `SHAPE_DEFINITION_REPRESENTATION`).
 //!
+//! A stated diameter is compared with the cylinders the file has for the hole's faces, and nothing
+//! else of the shape is looked at.
+//!
 //! The entities are gone over once to find the hole records, and once more to index what refers to
 //! them when there are any. Input is hostile: every reference is checked and the counts are
 //! capped. Nothing here fails: what cannot be read is said in the hole's findings, or in
@@ -25,13 +28,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub use solidcore_record::step::holes::{
-    BottomKind, HoleBottom, HoleCone, HoleFinding, HoleFindingKind, HoleKind, HolePlacement, HoleSize, HoleStep, HoleTaper, HoleTolerance, StatedHole,
+    BottomKind, HoleBottom, HoleCone, HoleFinding, HoleFindingKind, HoleKind, HolePlacement, HoleSize, HoleStep, HoleTaper, HoleTolerance,
+    SAME_LENGTH_MM, StatedHole,
 };
 
 use crate::material::part;
 use crate::p21::{Entity, Exchange, Param};
-use crate::read::Reader;
-use crate::units::{self, UnitKind, Units};
+use crate::read::{Reader, Units};
+use crate::units::{self, UnitKind};
 
 mod profiles;
 
@@ -244,17 +248,26 @@ impl Index {
     }
 }
 
-/// Every hole `ex` describes. `same_space` says whether a representation context (entity id) is
-/// that of the shape of a part (its `PRODUCT_DEFINITION`'s id): a place given in another one is
-/// not a place on the part.
-pub fn read(ex: &Exchange, same_space: &mut dyn FnMut(u64, u64) -> bool) -> FileHoles {
+/// Every hole `ex` describes. `contexts` gives the representation contexts (entity ids) of a part's
+/// shape by the id of its `PRODUCT_DEFINITION`: a position given in another one is not a position
+/// on the part.
+pub fn read(ex: &Exchange, contexts: &mut dyn FnMut(u64) -> Vec<u64>) -> FileHoles {
     let found = Found::scan(ex);
     if found.is_empty() {
         return FileHoles::default();
     }
     let index = Index::new(ex, &found);
-    let mut book =
-        Book { ex, found: &found, index: &index, same_space, uses: HashMap::new(), contexts: HashMap::new(), face_work: 0, faces_cut: false };
+    let mut book = Book {
+        ex,
+        found: &found,
+        index: &index,
+        contexts,
+        uses: HashMap::new(),
+        parts: HashMap::new(),
+        units: HashMap::new(),
+        face_work: 0,
+        faces_cut: false,
+    };
     let (on_parts, mut not_read) = book.on_parts();
     let mut holes: Vec<(u64, StatedHole)> = Vec::new();
     for on in &on_parts {
@@ -334,10 +347,13 @@ struct Book<'a> {
     ex: &'a Exchange,
     found: &'a Found,
     index: &'a Index,
-    same_space: &'a mut dyn FnMut(u64, u64) -> bool,
+    contexts: &'a mut dyn FnMut(u64) -> Vec<u64>,
     /// Hole definition → how many holes on parts are of it.
     uses: HashMap<u64, usize>,
-    contexts: HashMap<u64, Units>,
+    /// Part → the contexts of its shape.
+    parts: HashMap<u64, Vec<u64>>,
+    /// Context → its units.
+    units: HashMap<u64, Units>,
     face_work: usize,
     faces_cut: bool,
 }
@@ -433,6 +449,7 @@ impl Book<'_> {
             }
         }
         self.tie_faces(&aspects, &mut hole);
+        self.compare_cylinders(on.part, &mut hole);
         if hole.diameter.is_none() && !hole.findings.iter().any(|f| f.kind == HoleFindingKind::NoUnit) {
             hole.find(HoleFindingKind::NotRead, "the file states no diameter for it");
         }
@@ -629,13 +646,55 @@ impl Book<'_> {
             (None, Some(definitions)) => definitions,
             (None, None) => return hole.find(HoleFindingKind::NoPosition, "the file does not say where it is"),
         };
-        let Some(context) = context.filter(|c| (self.same_space)(on.part, *c)) else {
+        let Some(context) = context.filter(|c| self.contexts_of(on.part).contains(c)) else {
             return hole.find(HoleFindingKind::NoPosition, "its position is not given in the coordinates of the part's shape");
         };
-        let units = *self.contexts.entry(context).or_insert_with(|| units::context(self.ex, context).units);
+        let units = self.units_of(context);
         match Reader::new(self.ex, units).placement(at) {
             Ok(p) => hole.placement = Some(HolePlacement { point: p.origin, axis: p.axis }),
             Err(why) => hole.find(HoleFindingKind::NoPosition, format!("its position cannot be read: {why}")),
+        }
+    }
+
+    /// The contexts of the part's shape.
+    fn contexts_of(&mut self, part: u64) -> &[u64] {
+        self.parts.entry(part).or_insert_with(|| (self.contexts)(part))
+    }
+
+    fn units_of(&mut self, context: u64) -> Units {
+        *self.units.entry(context).or_insert_with(|| units::context(self.ex, context).units)
+    }
+
+    /// Says of each cylinder among the hole's faces that is as wide as none of the diameters the
+    /// file states for the hole.
+    fn compare_cylinders(&mut self, part: u64, hole: &mut StatedHole) {
+        let ex = self.ex;
+        let radius = |face: u64| {
+            let surface = ex.get(ex.get(face)?.params().get(2)?.as_ref_id()?).filter(|s| s.name() == "CYLINDRICAL_SURFACE")?;
+            surface.params().get(2)?.as_f64().filter(|r| *r > 0.0)
+        };
+        let radii: Vec<(u64, f64)> = hole.faces.iter().filter_map(|f| Some((*f, radius(*f)?))).collect();
+        let stated: Vec<HoleSize> = hole.diameters().cloned().collect();
+        if radii.is_empty() || stated.is_empty() {
+            return;
+        }
+        let Some(context) = self.contexts_of(part).first().copied() else { return };
+        let mm = self.units_of(context).len;
+        let mut differing: Vec<(u64, f64)> = Vec::new();
+        for (face, radius) in radii {
+            let d = 2.0 * radius * mm;
+            // The halves of one wall say so once.
+            let said = differing.iter().any(|(_, other)| (other - d).abs() <= SAME_LENGTH_MM);
+            if !said && differing.len() < MAX_STEPS && !stated.iter().any(|s| s.allows(d)) {
+                differing.push((face, d));
+            }
+        }
+        let diameters = stated.iter().map(|s| format!("{} mm", shown(s.value))).collect::<Vec<_>>().join(" and ");
+        for (face, d) in differing {
+            hole.find(
+                HoleFindingKind::DiameterDiffers,
+                format!("its cylinder, face #{face}, is {} mm wide, and the file states {diameters}", shown(d)),
+            );
         }
     }
 
@@ -763,6 +822,12 @@ fn blank(id: u64, name: String, record: String, kind: HoleKind) -> StatedHole {
         faces: Vec::new(),
         findings: Vec::new(),
     }
+}
+
+/// A length to a micrometre, as a sentence says it.
+fn shown(mm: f64) -> f64 {
+    let rounded = (mm * 1e3).round() / 1e3;
+    if rounded.is_finite() { rounded } else { mm }
 }
 
 /// `0` (an id no entity has) for something given that is no reference, so that it is said to be

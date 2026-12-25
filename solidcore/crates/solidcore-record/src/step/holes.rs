@@ -53,6 +53,23 @@ pub struct HoleSize {
     pub tolerance: Option<HoleTolerance>,
 }
 
+/// A stated length and one measured on the shape are the same to within this (mm): what files round
+/// lengths to.
+pub const SAME_LENGTH_MM: f64 = 1e-3;
+
+impl HoleSize {
+    /// Whether a length of `value` is this one: its nominal value, or one its deviations allow. A
+    /// class of fit is not worked out.
+    #[must_use]
+    pub fn allows(&self, value: f64) -> bool {
+        let (lower, upper) = match self.tolerance {
+            Some(HoleTolerance::Deviations { lower, upper }) => (lower.min(0.0), upper.max(0.0)),
+            _ => (0.0, 0.0),
+        };
+        (self.value + lower - SAME_LENGTH_MM..=self.value + upper + SAME_LENGTH_MM).contains(&value)
+    }
+}
+
 /// The shape of a hole's bottom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -146,6 +163,8 @@ pub enum HoleFindingKind {
     Contradiction,
     /// The file does not say where the hole is.
     NoPosition,
+    /// No cylinder of the hole on the body is on the axis the file states.
+    PositionDiffers,
     /// Something the hole's record names cannot be read: it is left out.
     NotRead,
     /// The file places the part scaled, so the stated sizes are not those of the body.
@@ -193,4 +212,13 @@ pub struct StatedHole {
     pub faces: Vec<u64>,
     /// What is wrong with the description.
     pub findings: Vec<HoleFinding>,
+}
+
+impl StatedHole {
+    /// Every diameter the file states for the hole and its wider parts.
+    pub fn diameters(&self) -> impl Iterator<Item = &HoleSize> {
+        self.diameter
+            .iter()
+            .chain(self.steps.iter().filter_map(|s| s.diameter.as_ref()))
+    }
 }

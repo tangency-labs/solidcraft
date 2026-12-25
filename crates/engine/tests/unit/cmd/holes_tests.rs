@@ -1145,3 +1145,222 @@ fn bores_that_differ_only_in_a_middle_step_are_grouped_apart() {
     let r = run(&mut s, "inspect.holes", json!({}));
     assert!(at(&r, 30.0, 20.0).get("stages").is_none() && r["groups"][0].get("stages").is_none(), "{r}");
 }
+
+/// The washer of `tests/step-conformance`: 40 mm wide, 3 mm thick, its hole 10 mm wide about the
+/// z axis (the file's face #97, of the solid #99 of the part #12 with the shape #13).
+const WASHER: &str = include_str!("../../../../../tests/step-conformance/washer.step");
+
+/// The washer's hole as AP242 describes it: B1, 10 mm (-0.02, +0.05) wide, 3 mm deep, through,
+/// from the top face down.
+const WASHER_HOLE: &str = "\
+#200=BASIC_ROUND_HOLE('bore','',#210,$,#211,#212,#220,.T.);
+#201=BASIC_ROUND_HOLE_OCCURRENCE('B1','',#13,.T.,#200);
+#210=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(3.),#1);
+#211=LENGTH_MEASURE_WITH_UNIT(POSITIVE_LENGTH_MEASURE(10.),#1);
+#212=TOLERANCE_VALUE(#213,#214);
+#213=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(-0.02),#1);
+#214=LENGTH_MEASURE_WITH_UNIT(LENGTH_MEASURE(0.05),#1);
+#220=SHAPE_REPRESENTATION('',(#221),#5);
+#221=AXIS2_PLACEMENT_3D('',#222,#223,$);
+#222=CARTESIAN_POINT('',(0.,0.,3.));
+#223=DIRECTION('',(0.,0.,-1.));
+#230=GEOMETRIC_ITEM_SPECIFIC_USAGE('','',#201,#100,#97);
+";
+
+/// The washer (part #12, shape representation #100) placed twice in an assembly: where it is, and
+/// at (100, 0, 0) with its z axis along x.
+const WASHER_TWICE: &str = "\
+#300=PRODUCT('pair','pair','',(#8));
+#301=PRODUCT_DEFINITION_FORMATION('','',#300);
+#302=PRODUCT_DEFINITION('design','',#301,#9);
+#303=PRODUCT_DEFINITION_SHAPE('','',#302);
+#304=SHAPE_REPRESENTATION('',(#305,#306),#5);
+#305=AXIS2_PLACEMENT_3D('',#14,#15,#16);
+#306=AXIS2_PLACEMENT_3D('',#307,#16,#308);
+#307=CARTESIAN_POINT('',(100.,0.,0.));
+#308=DIRECTION('',(0.,1.,0.));
+#309=SHAPE_DEFINITION_REPRESENTATION(#303,#304);
+#320=NEXT_ASSEMBLY_USAGE_OCCURRENCE('1','first','',#302,#12,$);
+#321=PRODUCT_DEFINITION_SHAPE('','',#320);
+#322=ITEM_DEFINED_TRANSFORMATION('','',#17,#305);
+#323=(REPRESENTATION_RELATIONSHIP('','',#100,#304)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#322)SHAPE_REPRESENTATION_RELATIONSHIP());
+#324=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#323,#321);
+#330=NEXT_ASSEMBLY_USAGE_OCCURRENCE('2','second','',#302,#12,$);
+#331=PRODUCT_DEFINITION_SHAPE('','',#330);
+#332=ITEM_DEFINED_TRANSFORMATION('','',#17,#306);
+#333=(REPRESENTATION_RELATIONSHIP('','',#100,#304)REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#332)SHAPE_REPRESENTATION_RELATIONSHIP());
+#334=CONTEXT_DEPENDENT_SHAPE_REPRESENTATION(#333,#331);
+";
+
+/// A folder of `tag`'s own and in it the washer's file with `entities` added.
+fn washer_file(tag: &str, entities: &str) -> (std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-file-holes-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let end = WASHER.rfind("ENDSEC;").unwrap();
+    let path = dir.join("washer.step");
+    std::fs::write(&path, format!("{}{entities}{}", &WASHER[..end], &WASHER[end..])).unwrap();
+    (dir, path.to_string_lossy().to_string())
+}
+
+/// The holes the reply `r` says a file describes, each with its body, by body and id.
+fn file_holes(r: &Value) -> Vec<(String, Value)> {
+    let bodies = r["file_holes"]["bodies"].as_array().cloned().unwrap_or_default();
+    assert!(bodies.iter().all(|b| b["source"] == "file"), "{r}");
+    let of = |b: &Value| {
+        let name = b["body"].as_str().unwrap().to_string();
+        b["holes"].as_array().unwrap().iter().map(|h| (name.clone(), h.clone())).collect::<Vec<_>>()
+    };
+    bodies.iter().flat_map(of).collect()
+}
+
+fn finding_kinds(hole: &Value) -> Vec<String> {
+    hole["findings"].as_array().into_iter().flatten().map(|f| f["kind"].as_str().unwrap().to_string()).collect()
+}
+
+/// The faces of `body` on a cylinder of `diameter`.
+fn walls(s: &Session, body: &str, diameter: f64) -> Vec<usize> {
+    let state = s.model.state();
+    let body = &state.body(body).unwrap().body;
+    let wide = |f: &usize| match solidcraft_kernel::face_surface(body, *f) {
+        Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }) => (2.0 * radius - diameter).abs() < 1e-6,
+        _ => false,
+    };
+    (0..body.face_count()).filter(wide).collect()
+}
+
+/// What a STEP file states of its holes comes back from the import and from `inspect.holes`,
+/// tolerance included, marked as the file's and beside the hole read from the faces; a file that
+/// states none adds nothing to either reply.
+#[test]
+fn a_files_holes_are_reported_as_the_file_states_them() {
+    let (dir, path) = washer_file("stated", WASHER_HOLE);
+    let mut s = crate::session();
+    let inserted = run(&mut s, "file.insert_step", json!({"path": path}));
+    let body = inserted["bodies"][0].as_str().unwrap().to_string();
+    let bore = walls(&s, &body, 10.0);
+    assert!(!bore.is_empty());
+    let want = json!({"bodies": [{"body": body, "source": "file", "holes": [{
+        "id": 201, "name": "B1", "kind": "simple", "record": "BASIC_ROUND_HOLE",
+        "center": [0.0, 0.0, 3.0], "axis": [0.0, 0.0, -1.0],
+        "diameter": 10.0, "diameter_tolerance": {"lower": -0.02, "upper": 0.05},
+        "depth": 3.0, "through": true, "faces": bore,
+    }]}]});
+    assert_eq!(inserted["file_holes"], want);
+    let features = s.doc.features.len();
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let mut placed = want.clone();
+    placed["bodies"][0]["body"] = r["holes"][0]["body"].clone();
+    assert_eq!(r["file_holes"], placed);
+    assert_eq!((holes(&r).len(), s.doc.features.len()), (1, features), "{r}");
+    // The box of `within` holds for them too, and another body has none.
+    let far = run(&mut s, "inspect.holes", json!({"within": {"min": [50, 50, 50], "max": [60, 60, 60]}}));
+    assert!(far.get("file_holes").is_none(), "{far}");
+    let near = run(&mut s, "inspect.holes", json!({"within": {"min": [-1, -1, 2], "max": [1, 1, 4]}}));
+    assert_eq!(file_holes(&near).len(), 1, "{near}");
+    plate(&mut s);
+    let other = run(&mut s, "inspect.holes", json!({"body": "Plate"}));
+    assert!(other.get("file_holes").is_none(), "{other}");
+    // Opened as a design of its own, twice: the second time from the kept import, where there is one.
+    for _ in 0..2 {
+        let mut s = crate::session();
+        let opened = run(&mut s, "doc.open", json!({"path": path}));
+        assert_eq!(opened["file_holes"]["bodies"][0]["holes"], want["bodies"][0]["holes"], "{opened}");
+    }
+    let (plain_dir, plain) = washer_file("plain", "");
+    let mut s = crate::session();
+    assert!(run(&mut s, "file.insert_step", json!({"path": plain})).get("file_holes").is_none());
+    assert!(run(&mut s, "inspect.holes", json!({})).get("file_holes").is_none());
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::remove_dir_all(plain_dir);
+}
+
+/// The holes stay with the body through a move, a rename, a save and a fresh evaluation; where
+/// the design changed what the file states, the hole says so and its sizes stay the file's.
+#[test]
+fn a_files_holes_follow_the_body_and_say_what_the_design_changed() {
+    let (dir, path) = washer_file("follow", WASHER_HOLE);
+    let mut s = crate::session();
+    let body = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "solid.move", json!({"bodies": [body], "translate": [0, 10, 0]}));
+    run(&mut s, "body.rename", json!({"body": body, "name": "Ring"}));
+    let one = |s: &mut Session| {
+        let r = run(s, "inspect.holes", json!({}));
+        let all = file_holes(&r);
+        assert_eq!(all.len(), 1, "{r}");
+        assert!(all[0].0.starts_with("Ring"), "{r}");
+        assert_eq!((&all[0].1["diameter"], &all[0].1["diameter_tolerance"]["upper"]), (&json!(10.0), &json!(0.05)), "{r}");
+        all[0].1.clone()
+    };
+    let moved = one(&mut s);
+    assert_eq!((&moved["center"], &moved["axis"]), (&json!([0.0, 10.0, 3.0]), &json!([0.0, 0.0, -1.0])));
+    assert_eq!(finding_kinds(&moved), Vec::<String>::new());
+    let design = dir.join("ring.sc").to_string_lossy().to_string();
+    run(&mut s, "file.save_as", json!({"path": design}));
+    let mut again = crate::session();
+    run(&mut again, "doc.open", json!({"path": design}));
+    assert_eq!(one(&mut again), moved, "after opening the saved design");
+    let mut fresh = Session::new((*s.doc).clone());
+    assert_eq!(one(&mut fresh), moved, "evaluated anew");
+
+    // Twice as large about the hole's axis: 20 mm wide, and still 10 mm as the file has it.
+    run(&mut again, "solid.scale", json!({"bodies": ["Ring"], "factor": 2, "origin": [0, 10, 0]}));
+    let scaled = one(&mut again);
+    assert_eq!(finding_kinds(&scaled), vec!["diameter_differs"], "{scaled}");
+    assert!(scaled["findings"][0]["detail"].as_str().is_some_and(|d| d.contains("20 mm wide")), "{scaled}");
+    // Bored out: none of its faces is left.
+    run(&mut s, "solid.cylinder", json!({"center": [0, 10, -1], "diameter": 16, "height": 6, "operation": "cut", "targets": ["Ring"]}));
+    let gone = one(&mut s);
+    assert_eq!((finding_kinds(&gone), &gone["faces"]), (vec!["face_gone".to_string()], &json!([])), "{gone}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Split through its hole, each half has the hole with the faces it kept.
+#[test]
+fn a_split_bodys_pieces_each_keep_the_files_hole() {
+    let (dir, path) = washer_file("split", WASHER_HOLE);
+    let mut s = crate::session();
+    let body = run(&mut s, "file.insert_step", json!({"path": path}))["bodies"][0].as_str().unwrap().to_string();
+    run(&mut s, "solid.split_body", json!({"body": body, "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    let all = file_holes(&r);
+    assert_eq!(all.len(), 2, "{r}");
+    assert_ne!(all[0].0, all[1].0);
+    for (_, hole) in &all {
+        assert_eq!((&hole["id"], &hole["center"], finding_kinds(hole)), (&json!(201), &json!([0.0, 0.0, 3.0]), Vec::new()), "{r}");
+        assert!(hole["faces"].as_array().is_some_and(|f| !f.is_empty()), "{r}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A part an assembly has twice has its hole at both places in the design. The import names it
+/// once for the part it makes a component of, and for each body where it makes no components.
+#[test]
+fn a_repeated_parts_file_holes_are_at_each_of_its_places() {
+    let (dir, path) = washer_file("twice", &format!("{WASHER_HOLE}{WASHER_TWICE}"));
+    let first = (json!([0.0, 0.0, 3.0]), json!([0.0, 0.0, -1.0]));
+    let second = (json!([103.0, 0.0, 0.0]), json!([-1.0, 0.0, 0.0]));
+    let places = |r: &Value| {
+        let mut all: Vec<(Value, Value)> = file_holes(r).into_iter().map(|(_, h)| (h["center"].clone(), h["axis"].clone())).collect();
+        all.sort_by_key(|(c, _)| c[0].as_f64().map(|x| x as i64));
+        all
+    };
+    for (options, listed) in
+        [(json!({"path": path}), vec![first.clone()]), (json!({"path": path, "flatten": true}), vec![first.clone(), second.clone()])]
+    {
+        let mut s = crate::session();
+        let inserted = run(&mut s, "file.insert_step", options.clone());
+        assert_eq!(places(&inserted), listed, "{options}: {inserted}");
+        let r = run(&mut s, "inspect.holes", json!({}));
+        assert_eq!(places(&r), vec![first.clone(), second.clone()], "{options}: {r}");
+        let names: std::collections::BTreeSet<String> = file_holes(&r).into_iter().map(|(b, _)| b).collect();
+        let exact: std::collections::BTreeSet<String> = holes(&r).iter().map(|h| h["body"].as_str().unwrap().to_string()).collect();
+        assert_eq!((names.len(), &names), (2, &exact), "{r}");
+        assert!(file_holes(&r).iter().all(|(_, h)| finding_kinds(h).is_empty() && h["faces"] != json!([])), "{r}");
+    }
+    // The second place alone.
+    let mut s = crate::session();
+    let alone = run(&mut s, "file.insert_step", json!({"path": path, "body_index": 1}));
+    assert_eq!(places(&alone), vec![second], "{alone}");
+    let _ = std::fs::remove_dir_all(dir);
+}

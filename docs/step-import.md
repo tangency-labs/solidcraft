@@ -120,6 +120,41 @@ opened file's bodies get the material (`file_import.rs`, `file_material`). A STE
 the same form for every body whose material is not the Default one. Not read: the "material as
 product" form (their section 5), and materials through the cadmpeg reader.
 
+## Holes the file describes
+
+An AP242 file can say of a part's holes what they are, apart from the faces that show them: round
+hole, counterbore, countersink, counterdrill or spotface, with diameters, depths, angles, whether
+it goes through, its bottom, tolerances, position and faces. SolidCraft's reader takes these
+records as they are (`solidcore-step`'s `holes` module). Nothing is recognised from the shape,
+nothing the file leaves out is filled in, and no feature or thread is made of them.
+
+The replies of `file.insert_step` and `doc.open` list them in `file_holes`, by body and with
+`source: "file"`, each body's once and in the file's coordinates. `inspect.holes` lists them too, beside the
+holes it reads from the faces and never merged with those, at every place the body has in the
+design. Lengths are in millimetres and angles in degrees, whatever the file's units.
+
+The standard has two valid ways to say most of this, and both are read; `record` names the one a
+hole uses:
+
+| | First way | Second way |
+|---|---|---|
+| Hole | `BASIC_ROUND_HOLE`, `COUNTERBORE_HOLE_DEFINITION`, `COUNTERSINK_HOLE_DEFINITION`, `COUNTERDRILL_HOLE_DEFINITION`, `SPOTFACE_HOLE_DEFINITION`, sizes as attributes, placed by occurrences | `ROUND_HOLE` and `COMPOSITE_HOLE`, sizes in the representations of its shape aspects, on the part itself (`INSTANCED_FEATURE`) |
+| Tolerance | `TOLERANCE_VALUE`, a lower and an upper deviation | `LIMITS_AND_FITS`, a class such as H7, whose deviations are not worked out |
+| Faces | `GEOMETRIC_ITEM_SPECIFIC_USAGE`, `ITEM_IDENTIFIED_REPRESENTATION_USAGE` | a `SHAPE_DEFINITION_REPRESENTATION` of the hole's shape aspect |
+
+The second way of describing a hole has no place for tolerances, so its holes have none.
+
+Each hole lists what is wrong with it in `findings`: a diameter that is not its cylinder's, no
+face, a face that is another hole's too, a size without a unit (which is left out), statements
+that exclude each other, no position, or a part the file places scaled. What the design does to
+the body later is said there as well: the sizes stay the file's. `not_read` names what is left
+out, threads and kinds the reader does not know among them.
+
+The list is kept in the import's report, which a saved design holds with its model and which is
+made again from the file's text in the design, so it is there after reopening. Not read: pockets,
+slots and process plans, holes an assembly rather than a part has, and anything through the
+cadmpeg reader. A STEP export does not write the records.
+
 ## Imported appearances
 
 Imported body colours and face colours are retained through later features. Body
