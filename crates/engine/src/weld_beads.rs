@@ -450,6 +450,12 @@ fn build(settings: &WeldSettings, world: &ModelState) -> Result<(Vec<Body>, Arc<
     }
 }
 
+/// What the builder tells of the weld `settings` laid on `world`, found again on its parts as its
+/// beads are. `None` where it does not build.
+pub(crate) fn told_on(settings: &WeldSettings, world: &ModelState) -> Option<Arc<[WeldNotice]>> {
+    build(settings, world).ok().map(|(_, notices)| notices)
+}
+
 /// [`build`] as the view keeps it: the beads named after weld `name`, and the builder's notices
 /// (none when it does not build).
 fn build_named(settings: &WeldSettings, world: &ModelState, name: &str) -> (Result<Vec<ModelBody>, String>, Arc<[WeldNotice]>) {
@@ -872,7 +878,8 @@ impl Session {
         if held.early.contains(&id) {
             return None;
         }
-        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.settings == weld.settings)?;
+        // (the last good beads of a weld that does not build now are no bead of it)
+        let built = held.built.get(&id).filter(|b| b.beads.is_ok() && b.failed.is_none() && b.settings == weld.settings)?;
         untouched(built, world).then(|| built.notices.clone())
     }
 

@@ -156,7 +156,7 @@ pub use refusals::{
     CallError, CheckFailure, Checked, DomeRefusal, DomeShape, FailedTest, HealFailure, LipRefusal, NotChecked, OffsetCause, RepairRefusal,
 };
 pub use regions::{
-    OutlineRegion, OutlineSegment, ParallelFace, ParallelFaces, PlanarFaceOn, PlanarFaceOutline, PlaneDirection, RegionPlace, Regions,
+    OutlineRegion, OutlineSegment, ParallelFace, ParallelFaces, PlanarFaceOn, PlanarFaceOutline, PlaneDirection, RegionPlace, Regions, SectionRegion,
 };
 pub use runtime::{ErrorClass, ErrorCode, FailureCode, Runtime};
 pub use sections::{BlendFrame, FramesRefused, Sections, TurnRefusal};
