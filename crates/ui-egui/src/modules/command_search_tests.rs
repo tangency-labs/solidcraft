@@ -41,6 +41,33 @@ fn quick_measurement_is_searchable_by_name_and_task() {
     assert_eq!(search(&app, "measure").first().map(|row| row.0), Some("inspect.measure"));
 }
 
+/// A name read on a ribbon button finds its command, where the button has words of its own, and
+/// so do the names a button or window had before (#39154).
+#[test]
+fn a_ribbon_button_name_and_a_former_name_find_the_command() {
+    let app = app();
+    let finds = |query: &str, id: &str| {
+        let rows = search(&app, query);
+        assert!(rows.iter().any(|row| row.0 == id), "{query:?} finds {id}: {rows:?}");
+    };
+    for (query, id) in [
+        ("X-Lines", "sketch.construction_line"),
+        ("Save View", "view.save"),
+        ("Sketch Report", "sketch.inspect"),
+        ("New Sketch", "sketch.create"),
+        ("Mass Center", "inspect.center_of_mass"),
+        ("Resize Part", "parts.resize"),
+        ("Stock", "solid.bounding_solid"),
+    ] {
+        finds(query, id);
+    }
+    // The command's own name still comes first.
+    assert_eq!(search(&app, "extrude").first().map(|row| row.0), Some("solid.extrude"));
+    let _german = solidcraft_ui_text::scope("de");
+    finds("Hilfslinien", "sketch.construction_line");
+    finds("X-Lines", "sketch.construction_line");
+}
+
 #[test]
 fn the_same_query_reuses_its_ranking_until_what_it_reads_changes() {
     let mut app = app();

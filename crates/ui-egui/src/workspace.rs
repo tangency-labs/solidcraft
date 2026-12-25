@@ -1958,7 +1958,9 @@ mod tests {
         }
         for (id, label) in RIBBON_LABELS {
             assert!(solidcraft_engine_app::find_command(id).is_some(), "unknown command {id}");
-            assert!(label.chars().count() <= 13, "{id}: {label}");
+            // A compact label is short; a name that fits the button on two lines stands whole.
+            let whole = solidcraft_engine_app::find_command(id).is_some_and(|c| c.label == *label);
+            assert!(label.chars().count() <= if whole { 16 } else { 13 }, "{id}: {label}");
             assert!(english.values().any(|value| value == label), "untranslated ribbon label {label}");
         }
         assert_eq!(ribbon_button_label(solidcraft_engine_app::find_command("sketch.create").unwrap()), "New Sketch");
@@ -1966,6 +1968,47 @@ mod tests {
         let construction = crate::sketch_families::family("sketch.construction_line").unwrap();
         assert_eq!(ribbon_family_label(construction), "X-Lines");
         assert_eq!(construction.label, "Construction Line");
+    }
+
+    /// A ribbon button shortens its command's name with the same words in the same order (#39154):
+    /// the menu, the tooltip, command search and the window show the whole name.
+    #[test]
+    fn ribbon_labels_shorten_the_command_name_in_its_own_words() {
+        fn words(text: &str) -> Vec<String> {
+            text.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '&').filter(|w| !w.is_empty()).map(str::to_owned).collect()
+        }
+        // "tbl" for "table": the same first letter, the others in order.
+        fn abbreviates(short: &str, word: &str) -> bool {
+            let mut letters = word.chars();
+            short.chars().next() == word.chars().next() && short.chars().all(|c| letters.any(|l| l == c))
+        }
+        fn shortens(button: &str, name: &str) -> bool {
+            let name = words(name);
+            let mut left = name.iter();
+            words(button).iter().all(|short| left.any(|word| abbreviates(short, word)))
+        }
+        assert!(shortens("Horiz./Vert.", "Horizontal/Vertical") && shortens("Center of Mass", "Center of Mass"));
+        assert!(!shortens("Mass Center", "Center of Mass") && !shortens("Resize Part", "Change Part Size"));
+        // Buttons with words of their own. Give a new button its command's words instead of adding
+        // it here; one that is put right leaves the list.
+        let own_words = [
+            "annotation.frame.add",
+            "assemble.begin",
+            "drawing.gdt",
+            "pointcloud.insert",
+            "sketch.construction_line",
+            "sketch.create",
+            "sketch.inspect",
+            "view.save",
+        ];
+        // The Render workspace names its controls by what they set; they are on no ribbon tab.
+        let found: Vec<&str> = RIBBON_LABELS
+            .iter()
+            .filter(|(id, _)| !id.starts_with("render."))
+            .filter(|(id, label)| !shortens(label, solidcraft_engine_app::find_command(id).unwrap().label))
+            .map(|(id, _)| *id)
+            .collect();
+        assert_eq!(found, own_words);
     }
 
     #[test]

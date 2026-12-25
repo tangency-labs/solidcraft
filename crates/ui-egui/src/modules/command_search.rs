@@ -56,6 +56,10 @@ fn keywords(id: &str) -> &'static str {
         "file.export_urdf" | "file.export_urdf_options" => "robot ros simulation",
         "file.export_sdf" => "gazebo model simulation world texture",
         "file.export_mjcf" => "mujoco robot simulation",
+        // What these were called on the ribbon and in their window before (#39154).
+        "inspect.center_of_mass" => "mass center centre",
+        "parts.resize" => "resize part",
+        "solid.bounding_solid" => "stock",
         "sketch.arc.tangent" => "tangentialbogen",
         "sketch.rectangle.rounded" => "abgerundetes rechteck",
         "sketch.constraint.tangent" => "g1 tangency continuity smooth",
@@ -105,8 +109,9 @@ fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
 /// Commands matching `q`, best first. With an empty query, recent commands come first, then
 /// everything by name.
 ///
-/// The query matches the label, tab and panel in the current language and in English, and the
-/// id, so a name typed in either language, or an id, finds the command in every language.
+/// The query matches the label, the ribbon button's label, the tab and the panel in the current
+/// language and in English, and the id, so a name typed in either language, or an id, finds the
+/// command in every language.
 fn ranked(app: &SolveApp, q: &str) -> Vec<(CatalogCommand, SearchMatch)> {
     let q = q.trim().to_lowercase();
     // The window refreshes the left-out commands once per revision (`refresh_hidden`); a caller
@@ -172,11 +177,14 @@ impl Ranking {
                     solidcraft_ui_text::tr_label(crate::workspace::tab_label(home_tab)),
                     solidcraft_ui_text::tr_label(home_panel),
                 );
+                // The ribbon's name for the command ("X-Lines"), where its button has one of its own.
+                let button = crate::workspace::ribbon_button_label(c);
                 let place = (!home_tab.is_empty()).then_some((tab, panel));
                 let s = command_score(&q, label)
                     .max(command_score(&q, c.label))
                     .max(command_score(&q, info.label))
                     .max(command_score(&q, c.id) * 9 / 10)
+                    .max(command_score(&q, solidcraft_ui_text::tr_command(c.id, button)).max(command_score(&q, button)) * 3 / 4)
                     .max(keyword_score(&q, keywords(c.id)))
                     .max(command_score(&q, tab).max(command_score(&q, home_tab)) / 3)
                     .max(command_score(&q, panel).max(command_score(&q, home_panel)) / 3);

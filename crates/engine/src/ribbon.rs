@@ -539,6 +539,10 @@ const LEGACY_RENDER_SECTIONS: &[Section] = &[
 
 /// Compact source labels for painted big buttons only. Menus, search and tooltips
 /// retain the engine label. Route these through `tr_label`, like other UI labels.
+///
+/// A compact label shortens the command's name: the same words in the same order, some left out
+/// or abbreviated, so a command seen on the ribbon is known again in a menu or a window. A name
+/// that fits the button whole stands here as it is.
 pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("render.batch", "All Shots"),
     ("render.cancel", "Cancel"),
@@ -614,7 +618,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
     ("inspect.accessibility", "Access"),
-    ("inspect.center_of_mass", "Mass Center"),
+    ("inspect.center_of_mass", "Center of Mass"),
     ("inspect.curvature_comb", "Curv. Comb"),
     ("inspect.curvature_map", "Curvature"),
     ("inspect.draft", "Draft"),
@@ -634,7 +638,7 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("parameters.graph", "Param. Graph"),
     ("parts.fastener", "Fastener"),
     ("parts.library", "Parts"),
-    ("parts.resize", "Resize Part"),
+    ("parts.resize", "Change Part Size"),
     ("pulley.insert", "Pulley"),
     ("plastic.assign_rule", "Assign Rule"),
     ("plastic.manage_rules", "Plastic Rules"),
