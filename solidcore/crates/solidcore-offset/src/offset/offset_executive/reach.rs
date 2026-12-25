@@ -3437,10 +3437,10 @@ fn cylinder_section(
 /// The certified upper bound of the reach over a piece where a plane `(o, ν)` and a bare
 /// net meet in the edge's normal sections ([`local_extension_reach`]): the plane's trace
 /// `x0(s) + τ u(s)` there meets the net (or its extension) at a `τ` proved for every section
-/// of the piece (by linear-predictor Krawczyk [`net::line_meets_piece`] on closed nets, and
-/// [`net::line_meets`] on open nets), `√(|x0 − p|² + τ²)` from the edge point; the same at
-/// the middle is the value that steers the halving. `guess` carries Newton's last root from
-/// piece to piece.
+/// of the piece (by linear-predictor Krawczyk [`net::line_meets_piece`] on closed nets and
+/// on a round that stays, and [`net::line_meets`] on open nets), `√(|x0 − p|² + τ²)` from the
+/// edge point; the same at the middle is the value that steers the halving. `guess` carries
+/// Newton's last root from piece to piece.
 fn plane_net_piece(
     over: (Dv, Dv),
     mid: (Dv, Dv),
@@ -3469,7 +3469,7 @@ fn plane_net_piece(
         let along = round_up(tau.mag() * net::length_bound(u));
         round_up(sqrt(round_up(foot2.hi.max(0.0) + round_up(along * along))))
     };
-    let (upper, lower) = if net.is_closed() {
+    let predicted = || {
         let derivs = |a: Dv| [a.x.d, a.y.d, a.z.d];
         let deriv_numbers = |a: Dv| Vec3::new(a.x.d.mid(), a.y.d.mid(), a.z.d.mid());
         let u_over = centred(line.u, mline.u);
@@ -3487,14 +3487,24 @@ fn plane_net_piece(
             dt,
         };
         let Ok(Some((tau, tau_mid))) = net::line_meets_piece(net, &piece, guess) else {
-            return PieceBound::Unknown;
+            return None;
         };
         let upper = reach(mean_value(line.foot2, mline.foot2, dt), tau, u_over);
         let lower = match tau_mid {
             Some(tau) => sqrt(mline.foot2.v.lo.max(0.0) + tau.mig() * tau.mig()),
             None => 0.0,
         };
-        (upper, lower)
+        Some((upper, lower))
+    };
+    // (solidcraft#39536) a round that stays too: along its arc the other enclosure narrows only
+    // as fast as the pieces, and runs out of them
+    let predicted = (net.is_closed() || net.is_kept_round())
+        .then(predicted)
+        .flatten();
+    let (upper, lower) = if let Some(found) = predicted {
+        found
+    } else if net.is_closed() {
+        return PieceBound::Unknown;
     } else {
         let at_middle = (numbers(mline.x0), numbers(mline.u));
         let piece = (centred(line.x0, mline.x0), centred(line.u, mline.u));
@@ -5200,9 +5210,15 @@ pub fn local_extension_reach_across(
         let c = match surface {
             Some(s) => match exact_class_reading(k, s, tolerance, tori)? {
                 // (solidcraft#11377) a swept wall the move keeps, a spring's flank beside
-                // a moved wall: the executive extends its net
-                None if !is_moved(Some(face)) => net::Net::of_kept_sweep(k, s, tolerance)?
-                    .map(|n| Exact::Net(std::rc::Rc::new(n))),
+                // a moved wall, and (solidcraft#39536) a round it keeps, beside a moved end:
+                // the executive extends its net
+                None if !is_moved(Some(face)) => {
+                    let net = match net::Net::of_kept_sweep(k, s, tolerance)? {
+                        None => net::Net::of_kept_round(k, s, tolerance)?,
+                        swept => swept,
+                    };
+                    net.map(|n| Exact::Net(std::rc::Rc::new(n)))
+                }
                 found => found,
             },
             None => None,
