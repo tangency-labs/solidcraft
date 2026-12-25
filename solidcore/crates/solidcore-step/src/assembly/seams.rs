@@ -1473,6 +1473,7 @@ impl Assembly<'_> {
             }
         }
         let i = self.new_edge(curve, interval, if along { [a, b] } else { [b, a] })?;
+        self.seam_ends.extend([a, b]);
         Ok((i, along))
     }
 
@@ -3757,9 +3758,9 @@ impl Assembly<'_> {
         Err(unsupported("a loop round a pole that misses its seam's angle"))
     }
 
-    /// Vertex `vb`, which the file puts a hair off the ruling through vertex `va` (within the
-    /// tolerance, as two loops' start vertices written to their own rounding are), moved onto that
-    /// ruling at its own height. The seam is then the ruling itself, an isoline of the surface,
+    /// Vertex `vb`, which the file puts a hair off the ruling (on a sphere or a torus the meridian)
+    /// through vertex `va` (within the tolerance, as two loops' start vertices written to their own
+    /// rounding are), moved onto it at its own height. The seam is then that isoline of the surface
     /// with a vertex at each end. Left as the line between the two points, it slants across the
     /// surface's seam by that hair, so the vertex that is off the seam line is a vertex "near the
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
@@ -3920,10 +3921,18 @@ impl Assembly<'_> {
             }
         }
         if let Some((i, j)) = pair {
-            if ax.kind == Kind::Ruled {
+            // A seam drawn from one vertex to the other, or at the angle of one of them, misses the
+            // other by the hair they are apart: that one is put on it. One that ends a seam of a face
+            // beside this stays, or that seam would miss it in turn.
+            if matches!(ax.kind, Kind::Ruled | Kind::Sphere(_) | Kind::Torus { .. }) {
                 let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
                 let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
-                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
+                let onto_b = match (self.seam_ends.contains(&va), self.seam_ends.contains(&vb)) {
+                    (true, false) => false,
+                    (false, true) => true,
+                    _ => off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?),
+                };
+                if onto_b {
                     self.seat_on_ruling(vb, va, d, eval)?;
                 } else {
                     self.seat_on_ruling(va, vb, d, eval)?;

@@ -469,6 +469,8 @@ pub struct Assembly<'t> {
     pub(crate) curves_rebuilt: usize,
     /// Inner loops written running the way the outer loop runs, run the other way.
     pub(crate) inner_loops_turned: usize,
+    /// The vertices a seam that was added ends at: one of them moved leaves that seam's ruling.
+    pub(crate) seam_ends: HashSet<u32>,
     /// Loops that touched another loop of their face at one vertex, made one loop with it
     /// (`touching::join`).
     pub(crate) loops_joined: usize,
@@ -535,6 +537,7 @@ impl<'t> Assembly<'t> {
             carried: Vec::new(),
             curves_rebuilt: 0,
             inner_loops_turned: 0,
+            seam_ends: HashSet::new(),
             loops_joined: 0,
             loops_left_touching: Vec::new(),
             patches_extended: 0,

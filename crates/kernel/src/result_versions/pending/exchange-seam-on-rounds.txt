@@ -1,0 +1,1 @@
+exchange: a ball's or ring's face between two circles that start a hair apart gets a seam both start on, in STEP import and in Convert Mesh's Reconstruct, so the kernel's check takes the solid (#35873)
