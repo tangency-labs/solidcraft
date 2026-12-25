@@ -1112,20 +1112,23 @@ pub fn list_row_turned(ui: &mut Ui, key: &str, text: &str, ink: egui::Color32, t
     let remove = egui::Rect::from_min_max(egui::pos2((rect.right() - h).max(rect.left()), rect.top()), rect.max);
     let spin = egui::Rect::from_min_max(egui::pos2((remove.left() - h).max(rect.left()), rect.top()), egui::pos2(remove.left(), rect.bottom()));
     let box_left = (spin.left() - t.space_4 - t.control_height * 2.5).max(rect.left());
-    let field = egui::Rect::from_min_max(egui::pos2(box_left, rect.top()), egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()));
-    let label = egui::Rect::from_min_max(rect.min, egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()));
-    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
-    let row = if elided { row.backing_on_hover_text(text) } else { row };
+    // The most the box may take; it is as wide as its number, against the button.
+    let room = egui::Rect::from_min_max(egui::pos2(box_left, rect.top()), egui::pos2((spin.left() - t.space_4).max(box_left), rect.bottom()));
     let mut value = turn;
-    let typed = ui
+    let field = ui
         .push_id((key, "turn"), |ui| {
-            let mut boxed = ui.new_child(egui::UiBuilder::new().max_rect(field).layout(egui::Layout::left_to_right(egui::Align::Center)));
+            let mut boxed = ui.new_child(egui::UiBuilder::new().max_rect(room).layout(egui::Layout::right_to_left(egui::Align::Center)));
             if turn != 0.0 {
                 boxed.visuals_mut().override_text_color = Some(t.accent);
             }
-            named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value)).changed()
+            named_control(&mut boxed, "Turn", |ui| super::angle_field(ui, &mut value))
         })
         .inner;
+    let typed = field.changed();
+    let field = field.rect;
+    let label = egui::Rect::from_min_max(rect.min, egui::pos2((field.left() - t.space_8).max(rect.left()), rect.bottom()));
+    let elided = crate::text::paint_text_elided(ui, label, text, egui::FontId::proportional(t.font_label), ink, false);
+    let row = if elided { row.backing_on_hover_text(text) } else { row };
     let (step, label) = if flip { (180.0, "Flip 180°") } else { (90.0, "Turn another 90°") };
     let more = ui.push_id((key, "turn_more"), |ui| turn_button_at(ui, spin, label, flip)).inner;
     let response = ui.push_id(key, |ui| super::icon_button_at(ui, remove, "close", "Remove")).inner;
