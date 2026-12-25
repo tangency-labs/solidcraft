@@ -335,10 +335,9 @@ pub struct MidsurfaceJoint {
     /// a joint is not made `why` gives the build's reason. When the build would
     /// fail on one of these joints, every flat joint is `not_joined`, each two pairs once, and the
     /// first one's `why` holds the build's error. `unread` (see `why`): how the build joins the two
-    /// flat walls is not known, so nothing is said either way (the build may join them): a sheet
-    /// of either has curved edges in its outline, which joint lines are not read from yet (the
-    /// build does not extend or trim such a sheet), or the joint lines could not be read at all
-    /// (more than 10,000 meetings), when every two flat walls meeting are `unread`. A build of
+    /// flat walls is not known, so nothing is said either way (the build may join them): the joint
+    /// lines could not be read at all (more than 10,000 meetings), when every two flat walls
+    /// meeting are `unread`. A build of
     /// fewer pairs makes only the joints between the pairs it builds, and their ends may then lie
     /// elsewhere.
     pub kind: String,
@@ -369,8 +368,8 @@ pub struct MidsurfaceJoint {
     /// meeting, are not joined yet; a round wall that is not built; two flat walls meeting at a
     /// slant, with the angle between their halfway planes in degrees, or whose sheets the build
     /// leaves apart; a freeform wall meeting another wall, whose sheet keeps its own edges; the
-    /// build's error, when it would fail; for `unread`, the sheet with curved edges, or why the
-    /// joint lines could not be read).
+    /// build's error, when it would fail; for `unread`, why the joint lines
+    /// could not be read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }
