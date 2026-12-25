@@ -296,3 +296,41 @@ fn a_piece_nothing_names_follows_the_body_it_is_numbered_after() {
     holds(&s, &first, "undone");
     rename(&mut s, "Body1 (1)", "Stopper", "a block");
 }
+
+/// Whatever is set for the block alone keeps the block's name when the bar is renamed, and stays on it.
+#[test]
+fn what_is_set_for_a_piece_stays_on_it_when_the_other_is_renamed() {
+    let block = "Body1 (1)";
+    let settings = [
+        ("assembly.intended_contact.add", json!({"a": "Body1", "b": block, "reason": "glued"})),
+        ("body.collision", json!({"body": block, "shape": "box"})),
+        ("body.mass", json!({"body": block, "include": false})),
+        ("appearance.assign", json!({"bodies": [block], "color": "#ff0000"})),
+        ("browser.opacity", json!({"bodies": [block], "percent": 40})),
+        ("browser.visibility", json!({"items": [block], "visible": false})),
+        ("config.configure", json!({"materials": [block], "appearances": [block]})),
+        ("named_selection.save", json!({"name": "Picked", "items": [{"type": "body", "name": block}]})),
+    ];
+    // The block has no name of its own yet, or one it was given and then given back.
+    for own_name in [false, true] {
+        for (command, params) in &settings {
+            let what = format!("{command}, own name: {own_name}");
+            let mut s = Session::default();
+            bar_and_block(&mut s);
+            if own_name {
+                run(&mut s, "body.rename", json!({"body": block, "name": "Stopper"}));
+                run(&mut s, "body.rename", json!({"body": "Stopper", "name": block}));
+            }
+            run(&mut s, command, params.clone());
+            rename(&mut s, "Body1", "Rail", &what);
+            let kept = format!("{}{}", s.doc.to_json(), serde_json::to_string(&s.visibility).unwrap());
+            assert!(!kept.contains("Rail (1)"), "{what}: something names a body that is not there");
+            if *command == "assembly.intended_contact.add" {
+                let contacts = run(&mut s, "assembly.intended_contact.list", json!({}));
+                let sides = &contacts["contacts"][0];
+                assert_eq!((&sides["a"]["found"], &sides["b"]["found"]), (&json!(true), &json!(true)), "{what}: {contacts}");
+                assert_eq!((&sides["a"]["body"], &sides["b"]["body"]), (&json!("Rail"), &json!(block)), "{what}: {contacts}");
+            }
+        }
+    }
+}
