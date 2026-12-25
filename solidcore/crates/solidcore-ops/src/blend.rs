@@ -3885,6 +3885,12 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
+    let under = if kind == Blend::Chamfer && setbacks.is_empty() && corners == Corners::Filled {
+        let size = sizes.iter().copied().fold(0.0, f64::max);
+        round_into_wall::under_posts(body, order, edges, size, true, options)?
+    } else {
+        None
+    };
     let mut op = crate::attempts::begin("ops.blend");
     if crate::attempts::enabled() {
         attempt_features::note_blend_features(
@@ -3895,7 +3901,22 @@ fn blend_impl(
         body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
     );
     op.end(&made);
-    made
+    // (#39562) a chamfer built through what stands under a post beside its edge stops at the
+    // post's side
+    match (made, under) {
+        (Ok(mut blended), Some(under)) => {
+            if let Some(faces) = round_into_wall::give_back_under_posts(
+                body,
+                &under,
+                &blended.made,
+                options.contract,
+            )? {
+                blended.made = faces;
+            }
+            Ok(blended)
+        }
+        (made, _) => made,
+    }
 }
 
 /// What `run` makes. Where it is refused and the curve of two surfaces was stopped on a `C0` knot
@@ -12097,7 +12118,23 @@ fn chamfer_sides_impl(
     in_turn: InTurn,
 ) -> Result<()> {
     let equal = matches!(second, ChamferSecond::Distance(d) if d == distance);
-    match or_refused_at_the_wall(|| {
+    let under = if in_turn == InTurn::No {
+        let (size, measured) = match second {
+            ChamferSecond::Distance(d) => (distance.max(d), true),
+            ChamferSecond::Angle(a) => (
+                solidcore::blend::round_into_wall::larger_setback(distance, a),
+                false,
+            ),
+        };
+        let options = BlendOptions {
+            contract,
+            ..BlendOptions::default()
+        };
+        round_into_wall::under_posts(body, order, edges, size, measured, options)?
+    } else {
+        None
+    };
+    let made = match or_refused_at_the_wall(|| {
         chamfer_sides_by_executives(
             body, order, edges, along, distance, second, contract, in_turn,
         )
@@ -12107,7 +12144,12 @@ fn chamfer_sides_impl(
             cut_where_refused(body, order, edges, &each, contract, None, true, refused).map(|_| ())
         }
         made => made,
+    };
+    // (#39562) as in [`blend_impl`]
+    if let (Ok(()), Some(under)) = (&made, &under) {
+        round_into_wall::give_back_under_posts(body, under, &[], contract)?;
     }
+    made
 }
 
 /// (not upstream) An equal chamfer of `edges` (distances `each`) that everything else has `refused`,

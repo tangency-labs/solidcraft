@@ -1,0 +1,1 @@
+blend: a rim chamfer that runs in under a post leaves the material the post stands on (#39562)

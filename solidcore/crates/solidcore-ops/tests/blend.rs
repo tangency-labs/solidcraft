@@ -38108,6 +38108,87 @@ mod round_into_wall {
         rim_blend_takes(BOSS, Blend::Chamfer, 1.0, taken(BOSS, chamfer_section(1.0)));
     }
 
+    /// The volume a chamfer `along` back on a disc's top and `down` its wall takes at the rim,
+    /// outside a post of radius `post` whose axis is `off` from the disc's.
+    fn chamfer_beside_a_post(disc: f64, off: f64, post: f64, along: f64, down: f64) -> f64 {
+        let n = 400_000_u32;
+        (0..n)
+            .map(|i| {
+                let t = (f64::from(i) + 0.5) / f64::from(n);
+                let rho = disc - along * t;
+                let c = (rho * rho + off * off - post * post) / (2.0 * off * rho);
+                let angle = 2.0 * (PI - c.clamp(-1.0, 1.0).acos());
+                rho * angle * down * (1.0 - t) * along / f64::from(n)
+            })
+            .sum()
+    }
+
+    /// #39562: a cylinder with a round post on its top near the rim, where the kernel builds the
+    /// rim's chamfer on under the post and took what the post stands on. The chamfer takes the
+    /// ring's section outside the post's cylinder only: equal distances, two either way round,
+    /// and a distance and an angle. The part has six faces.
+    #[test]
+    fn a_rim_chamfer_in_under_a_post_leaves_what_the_post_stands_on() {
+        use solidcore_ops::blend::{chamfer_sides_facing, ChamferSecond};
+        all_fixes();
+        let (disc, high) = (10.081_943_167_526_692_f64, 6.468_004_513_072_573);
+        let (x, y, post) = (-6.948_944_186_f64, 1.172_659_626, 2.763_225_730_560_077_6);
+        let long = 1.512_291_475_129_003_7;
+        for (along, down, by_angle) in [
+            (long, long, false),
+            (long, 0.8, false),
+            (0.8, long, false),
+            (long, 0.8, true),
+            (0.2, 0.2, false),
+        ] {
+            let case = format!("{along} {down} {by_angle}");
+            let top = make_cylinder([x, y, 0.0], post, 4.0).unwrap();
+            let base = make_cylinder([0.0, 0.0, -high], disc, high).unwrap();
+            let b = boolean(base, top, BooleanOp::Union).unwrap().unwrap();
+            let before = volume(&b);
+            let rim = edge_at(&b, [0.0, -disc, 0.0]);
+            if along == down {
+                let made = blend(&b, Blend::Chamfer, &[rim], &[along], &[], Corners::Filled);
+                assert_eq!(made.unwrap().made.len(), 1, "{case}");
+            } else {
+                let second = if by_angle {
+                    ChamferSecond::Angle((down / along).atan())
+                } else {
+                    ChamferSecond::Distance(down)
+                };
+                chamfer_sides_facing(&b, &[rim], along, second, [0.0, 0.0, 1.0]).unwrap();
+            }
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            assert_eq!(b.solid_count().unwrap(), 1, "{case}");
+            assert_eq!(b.to_record().unwrap().0.faces.len(), 6, "{case}");
+            let (got, want) = (
+                before - volume(&b),
+                chamfer_beside_a_post(disc, x.hypot(y), post, along, down),
+            );
+            assert!(rel(got, want) < 1e-7, "{case}: took {got} for {want}");
+        }
+    }
+
+    /// The same on a plate 2 thick with both rims chamfered at once: the upper chamfer stops at
+    /// the post, the lower one, under the post too, is a whole ring.
+    #[test]
+    fn both_rims_of_a_thin_plate_under_a_post_are_chamfered() {
+        all_fixes();
+        let plate = make_cylinder([0.0, 0.0, -2.0], DISC, 2.0).unwrap();
+        let post = make_cylinder([-7.0, 0.0, 0.0], 2.5, 3.0).unwrap();
+        let b = boolean(plate, post, BooleanOp::Union).unwrap().unwrap();
+        let before = volume(&b);
+        let rims = [-2.0, 0.0].map(|z| edge_at(&b, [0.0, -DISC, z]));
+        let d = 0.8;
+        blend(&b, Blend::Chamfer, &rims, &[d], &[], Corners::Filled).unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        // the whole ring: the section's area about its centroid, a third in from the rim
+        let ring = d * d * PI * (DISC - d / 3.0);
+        let want = ring + chamfer_beside_a_post(DISC, 7.0, 2.5, d, d);
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-7, "took {got} for {want}");
+    }
+
     /// Where the bottom face is wider than the round everywhere, the round is the whole ring's,
     /// as before (the oracle there is Pappus's: the section `(1 - pi/4) r^2` about its centroid
     /// `r (5/6 - pi/4) / (1 - pi/4)` in from the rim).
