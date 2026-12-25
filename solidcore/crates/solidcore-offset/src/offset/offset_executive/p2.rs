@@ -525,9 +525,15 @@ fn make_shell_edges_exact(
 /// how well its ends are known, and can be tighter than it is short. Only an edge certified to
 /// lie that near the vertex that stays, with the edges of the other certified ending there, goes
 /// ([`collapse_short_edge_onto_within`]); any other stays as it is, for the check to judge.
+///
+/// `own` are the ends of the part's own edges ([`ends_of_edges`]). Where an import states its
+/// points coarsely, the tolerances at a hairline step or chamfer can reach each other too, but the
+/// offset made none of its corners twice: an edge of the part goes only where it is shorter than
+/// its own tolerance.
 fn collapse_short_shell_edges(
     kernel: &mut Kernel,
     shell: &mut Brep,
+    own: &[[Vec3; 2]],
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     let editing = shell.editing_enabled();
@@ -552,11 +558,18 @@ fn collapse_short_shell_edges(
                 else {
                     continue;
                 };
-                let apart = shell.vertex(v)?.point.distance(shell.vertex(w)?.point);
-                let reach = crate::topology::edge::tolerance(shell, e)?.max(
-                    crate::topology::vertex::tolerance(shell, v)?
-                        + crate::topology::vertex::tolerance(shell, w)?,
-                );
+                let (from, to) = (shell.vertex(v)?.point, shell.vertex(w)?.point);
+                let apart = from.distance(to);
+                let mut reach = crate::topology::edge::tolerance(shell, e)?;
+                let both = vertices_reach(shell, v, w)?;
+                // (the cavity is a wall away from the part's own edges)
+                let is_own = |[a, b]: &[Vec3; 2]| {
+                    a.distance(from).max(b.distance(to)) <= both
+                        || a.distance(to).max(b.distance(from)) <= both
+                };
+                if apart > reach && apart <= both && !own.iter().any(is_own) {
+                    reach = both;
+                }
                 if v == w || apart > reach {
                     continue;
                 }
@@ -573,6 +586,22 @@ fn collapse_short_shell_edges(
     );
     shell.set_editing_enabled(editing);
     collapsed?
+}
+
+/// How far apart the tolerances of two vertices let them be one place.
+fn vertices_reach(b: &Brep, v: VertexId, w: VertexId) -> Result<f64> {
+    Ok(crate::topology::vertex::tolerance(b, v)? + crate::topology::vertex::tolerance(b, w)?)
+}
+
+/// The points of the two vertices of each of `b`'s edges.
+fn ends_of_edges(b: &Brep) -> Result<Vec<[Vec3; 2]>> {
+    let mut ends = Vec::new();
+    for e in bp1::edges(b, None)? {
+        if let (Some(v), Some(w)) = crate::topology::edge::start_end_vertices(b, e)? {
+            ends.push([b.vertex(v)?.point, b.vertex(w)?.point]);
+        }
+    }
+    Ok(ends)
 }
 
 /// Not upstream (#2350): refuses the offset surface `offset` of `face` with
@@ -2115,6 +2144,7 @@ impl OffsetExecutive {
             let tolerance = original.tolerance();
             let input_is_manifold = brep_is_manifold_solid(original)?;
             check_shell_radius(radius, tolerance)?;
+            let own_edges = ends_of_edges(original)?;
 
             // cpp:217–251: the helper's scope drops any separately retained
             // executive temporary before querying the result's manifold status.
@@ -2335,7 +2365,7 @@ impl OffsetExecutive {
             {
                 return Err(Failure::new(OP_SHELL, OffsetFailure::Unsound { what }).into_error());
             }
-            collapse_short_shell_edges(kernel, &mut shell, notifications)?;
+            collapse_short_shell_edges(kernel, &mut shell, &own_edges, notifications)?;
             make_shell_edges_exact(kernel, &mut shell, notifications)?;
             Ok(shell)
         })();
