@@ -11,6 +11,7 @@ use solidcraft_doc::ProfileSel;
 use solidcraft_kernel::planar;
 use solidcraft_sketch::{
     ConstraintKind, Curve, CurveKind, END_TOL, OffsetEnd, Shape, Sketch, TwoCircles, Wire, WireSpace, intersections, intersections_within,
+    touches_by_corner,
 };
 
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
@@ -5776,7 +5777,14 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         if matches!(x, Piece::Free(_)) || matches!(y, Piece::Free(_)) {
             return Some((guess, guess, None));
         }
-        let meet = intersections(&piece_shape(x), &piece_shape(y)).into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
+        let mut found = intersections(&piece_shape(x), &piece_shape(y));
+        if found.is_empty() {
+            // At a smooth corner that is almost tangent the copies always meet, but rounding can hide
+            // it: a round there would turn all the way about the corner (#38542). The offset's
+            // refresh does the same.
+            found = touches_by_corner(&piece_shape(x), start_of(x), (e, s0), &piece_shape(y), end_of(y), TOL * 10.0);
+        }
+        let meet = found.into_iter().min_by(|a, b| a.dist(guess).total_cmp(&b.dist(guess)));
         Some(match (meet, touch(k, l)) {
             (Some(p), _) => (p, p, None),
             (None, Some(t)) => (e, s0, Some(t)),

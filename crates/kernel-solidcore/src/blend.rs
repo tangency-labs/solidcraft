@@ -5535,13 +5535,70 @@ mod tests {
                 assert!(out.validity().is_empty(), "{:?}", out.validity());
                 assert_eq!(out.crossed_face_loops().unwrap(), 0);
                 assert_eq!(out.face_count(), 7);
-                // Analytic volume: the equal-area section removes (1 - pi/4) r², and its first
-                // moment ∫y dA is 0.0474559669443 r³ (Green's theorem on the section at the
-                // square corner's equal-area thumbweight). Axial length is 40−(left+right)y.
+                // The block is a trapezoid of height 20 with parallel sides 40 and
+                // 40 - 20 (left + right), 20 thick: 16000 - 4000 (left + right). At y in from the
+                // picked edge it is 40 - (left + right) y long, so the round takes off
+                // 40 A - (left + right) M, its section's area A and first moment M = ∫y dA. The
+                // equal-area section has A = (1 - pi/4) r² and M = 0.0474559669443 r³ (Green's
+                // theorem on the section at the square corner's equal-area thumbweight).
                 let removed = 40.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 25.0 - (left + right) * 0.0474559669443 * 125.0;
                 let expected = 16000.0 - 4000.0 * (left + right) - removed;
-                let volume = out.mesh(&crate::MeshTolerance::chord(0.0001)).unwrap().measure().volume;
-                assert!((volume - expected).abs() < 0.05, "{volume} vs {expected}");
+                // Integrated on the exact faces, to 1e-8 of the volume. A mesh's volume is also
+                // wrong where the mesher leaves a face out: without the round's triangles the
+                // case with one square end reads 12636.80 for 13788.36.
+                let volume = crate::measure(&out).unwrap().volume;
+                assert!((volume - expected).abs() < 1e-8 * expected, "{volume} vs {expected}");
+            }
+        }
+    }
+
+    /// The two ends slope by 0.2 and 0.7, so an end met at the other's slope shows in its area.
+    #[test]
+    fn g2_fillet_between_ends_of_two_slopes_meets_each_on_its_own_plane() {
+        let region =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(26.0, 20.0), Vec2::new(4.0, 20.0)]), holes: vec![] };
+        let body = crate::extrude(&Plane::XY, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+        let out = fillet_g2(&body, &[Vec3::new(20.0, 0.0, 20.0)], 5.0).unwrap();
+        assert!(out.validity().is_empty(), "{:?}", out.validity());
+        assert_eq!(out.face_count(), 7);
+        // The block: (40 + 22) / 2 * 20 * 20 = 12400. The section takes A = (1 - pi/4) 25 =
+        // 5.365045915 with first moment M = 0.0474559669443 * 125 = 5.931995868, and at y in from
+        // the edge the block is 40 - 0.9 y long: 40 A - 0.9 M = 214.601836603 - 5.338796281 =
+        // 209.263040321 off, 12190.736959679 left.
+        let volume = crate::measure(&out).unwrap().volume;
+        assert!((volume - 12190.736959679).abs() < 1e-8 * 12190.736959679, "{volume}");
+        // Seen along the edge each end is the 20 x 20 square less A, 394.634954085, and its plane
+        // leans by its slope s: sqrt(1 + s²) times that.
+        let end_area = |towards: f64| {
+            let ends: Vec<usize> =
+                (0..out.face_count()).filter(|&f| out.face_plane_normal(f).unwrap().is_some_and(|n| n.value[0] * towards > 0.5)).collect();
+            assert_eq!(ends.len(), 1, "one flat face towards {towards}: {ends:?}");
+            out.face_area(ends[0]).unwrap().unwrap()
+        };
+        for (towards, slope) in [(-1.0, 0.2f64), (1.0, 0.7)] {
+            let (area, expected) = (end_area(towards), 394.634954085 * (1.0 + slope * slope).sqrt());
+            assert!((area - expected).abs() < 1e-6 * expected, "the end of slope {slope}: {area} vs {expected}");
+        }
+    }
+
+    /// The mesh of a G2 round between sloped ends has every face, the round's too: its volume is
+    /// the exact body's, less what chords of 1e-4 leave out.
+    #[test]
+    fn a_g2_round_between_sloped_ends_is_meshed_whole() {
+        for plane in [Plane::XY, Plane::XZ] {
+            for (left, right) in [(-0.5, -0.5), (0.5, 0.5), (0.0, 0.5), (-0.25, 0.5)] {
+                let region = Region2 {
+                    outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(40.0, 0.0), Vec2::new(40.0 - right * 20.0, 20.0), Vec2::new(left * 20.0, 20.0)]),
+                    holes: vec![],
+                };
+                let body = crate::extrude(&plane, &[region], 0.0, 20.0).unwrap().pop().unwrap();
+                let pick = plane.to_world(Vec2::new(20.0, 0.0)) + plane.normal() * 20.0;
+                let out = fillet_g2(&body, &[pick], 5.0).unwrap();
+                let mesh = out.mesh(&crate::MeshTolerance::chord(0.0001)).unwrap();
+                let left_out: Vec<usize> = (0..out.face_count()).filter(|&f| !mesh.tri_face.iter().any(|&t| t as usize == f)).collect();
+                assert!(left_out.is_empty(), "faces with no triangles: {left_out:?}");
+                let (volume, exact) = (mesh.measure().volume, crate::measure(&out).unwrap().volume);
+                assert!((volume - exact).abs() < 0.05, "{volume} vs {exact}");
             }
         }
     }

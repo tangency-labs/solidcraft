@@ -1,6 +1,7 @@
 //! How a loft's sections are spaced (#33625): a loft saved by 0.69.0 through arcs, ellipses or
 //! conics keeps the spacing it was made with, so it rebuilds as it was and follows edits, and a new
-//! loft (`measured_spacing`) has the same shape wherever it lies.
+//! loft (`measured_spacing`) has the same shape wherever it lies. How its ends above g0 leave circles
+//! (`measured_ends`, #38055) is kept and marked the same way.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -72,6 +73,14 @@ fn measured(s: &Session, loft: &str) -> bool {
     }
 }
 
+/// Whether the loft's ends above g0 leave circles at speeds measured on them (#38055).
+fn round_ends(s: &Session, loft: &str) -> bool {
+    match s.doc.find_feature(loft).unwrap().kind {
+        FeatureKind::Loft { measured_ends, .. } | FeatureKind::SurfaceLoft { measured_ends, .. } => measured_ends,
+        _ => panic!("{loft} is a loft"),
+    }
+}
+
 fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() < 1e-9 * want, "{what}: {got}, 0.69.0 made {want}");
 }
@@ -89,6 +98,7 @@ fn lofts_saved_by_0_69_0_rebuild_as_they_were_and_follow_edits() {
     let features = s.doc.features.len();
     for (body, saved, _) in SAVED {
         assert!(!measured(&s, &format!("{body} loft")), "{body}");
+        assert!(!round_ends(&s, &format!("{body} loft")), "{body}");
         close(size(&mut s, body), saved, body);
     }
     let reply = run(&mut s, "parameters.change", json!({"name": "mid", "expression": "33 mm"}));
@@ -170,7 +180,7 @@ fn a_loft_saved_by_0_69_0_keeps_its_spacing_through_every_edit() {
         let mut params = json!({"sections": sections, "body_name": body, "name": loft});
         params.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         let reply = run(&mut s, "timeline.redefine", json!({"feature": loft, "command": command, "params": params}));
-        assert!(!measured(&s, &loft) && reply.get("note").is_none(), "{reply}");
+        assert!(!measured(&s, &loft) && !round_ends(&s, &loft) && reply.get("note").is_none(), "{reply}");
         // Two sections alone have no spacing: that step is only passed through.
         if want.is_finite() {
             close(size(&mut s, body), want, &format!("{body} through {} sections", sections.len()));
@@ -287,6 +297,83 @@ fn a_connector_between_3d_sketch_arcs_keeps_the_loft_s_spacing() {
     let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     let (near, far) = (size(&mut old, "Near"), size(&mut old, "Far"));
     assert!((near - far).abs() > 1e-5 * near, "{near} near, {far} far");
+}
+
+/// Circles of radius 2 (z = 0) and 4.5 (z = 3) about one axis, lofted with ends above g0 (#38055):
+/// a new loft is round. Every point leaves at the speed c = √(2.5² + 3²) = √15.25, and with S(t)
+/// the Hermite interpolant from 0 to 1 with no slope at an end above g0, the wall is
+/// r = 2 + 2.5 S, z = c (t − S) + 3 S turned about the axis. Its volume is
+///
+/// π ∫ r² dz = π ((3 − c) ∫ r² dS + c ∫ r² dt), ∫ r² dS = (4.5³ − 2³) / 7.5 = 133/12:
+///
+/// - g1 at both ends, S = 3t² − 2t³ and ∫ r² dt = 4 + 5 + 6.25 · 13/35: π (133/4 + 5c/21) =
+///   107.378982 mm³;
+/// - g1 at the first alone, S = t² and ∫ r² dt = 4 + 10/3 + 6.25/5: π (133/4 − 5c/2);
+/// - g1 at the last alone, S = 2t − t² and ∫ r² dt = 4 + 20/3 + 6.25 · 8/15: π (133/4 + 35c/12);
+/// - g2 at both, S the cubic spline with its knots at 1/3 and 2/3 and ∫ S = 1/2,
+///   ∫ S² = 1021/2520: π (133/4 + 905c/2016).
+///
+/// The sheet with g1 at both ends has the area 2π ∫ r √(r'² + z'²) dt = 83.113701 mm², by
+/// Simpson's rule on 20000 steps.
+///
+/// A loft saved without `measured_ends`, as 0.69.0 and 0.70.0 save it, keeps the shape they gave
+/// it, 107.528526 mm³ with a crease at each quarter, saved and opened again and through an edit
+/// of its ends and back; one made again from the same sections is round.
+#[test]
+fn a_new_loft_between_coaxial_circles_is_round_and_a_saved_one_stays_as_it_was() {
+    use std::f64::consts::PI;
+    let mut s = crate::session();
+    for (name, z, r) in [("Low", 0, 2.0), ("High", 3, 4.5)] {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let params = |body: &str, ends: [&str; 2]| json!({"sections": [{"sketch": "Low"}, {"sketch": "High"}], "continuity": ends, "body_name": body, "name": format!("{body} loft")});
+    // (the bodies lie in one place, so none joins another)
+    let solid = |body: &str, ends: [&str; 2]| {
+        let mut p = params(body, ends);
+        p["operation"] = json!("new");
+        p
+    };
+    let near = |got: f64, want: f64, what: &str| assert!((got - want).abs() < 1e-6 * want, "{what}: {got} for {want}");
+    let c = 15.25_f64.sqrt();
+    for (body, ends, share) in [
+        ("Both", ["g1", "g1"], 5.0 / 21.0),
+        ("First", ["g1", "g0"], -2.5),
+        ("Last", ["g0", "g1"], 35.0 / 12.0),
+        ("Bent", ["g2", "g2"], 905.0 / 2016.0),
+    ] {
+        run(&mut s, "solid.loft", solid(body, ends));
+        assert!(round_ends(&s, &format!("{body} loft")), "{body}");
+        near(size(&mut s, body), PI * (33.25 + c * share), body);
+    }
+    run(&mut s, "surface.loft", params("Sheet", ["g1", "g1"]));
+    assert!(round_ends(&s, "Sheet loft"));
+    let sheet = size(&mut s, "Sheet");
+    assert!((sheet - 83.113_701).abs() < 1e-3, "the sheet: {sheet}");
+
+    // As the releases saved it: the field taken out.
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let unmarked = saved["features"].as_array_mut().unwrap().iter_mut().filter_map(Value::as_object_mut).filter_map(|f| f.remove("measured_ends"));
+    assert_eq!(unmarked.count(), 5);
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let was = |s: &mut Session, what: &str| {
+        assert!(!round_ends(s, "Both loft"), "{what}");
+        let got = size(s, "Both");
+        assert!((got - 107.528_526).abs() < 1e-4, "{what}: {got}");
+    };
+    was(&mut old, "opened");
+    // (its creased wall has about 0.28 mm² more, by quadrature)
+    let sheet = size(&mut old, "Sheet");
+    assert!(sheet - 83.113_701 > 0.1, "the sheet keeps its shape too: {sheet}");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&old.doc.to_json()).unwrap());
+    was(&mut again, "saved again");
+    for ends in [["g2", "g1"], ["g1", "g1"]] {
+        run(&mut again, "timeline.redefine", json!({"feature": "Both loft", "command": "solid.loft", "params": solid("Both", ends)}));
+    }
+    was(&mut again, "edited and back");
+    run(&mut again, "solid.loft", solid("Anew", ["g1", "g1"]));
+    near(size(&mut again, "Anew"), PI * (33.25 + c * 5.0 / 21.0), "made again");
 }
 
 /// Lofts 0.69.0 builds, whose sections spaced by points on them give no valid body: the walls of

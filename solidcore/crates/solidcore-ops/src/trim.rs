@@ -1724,7 +1724,7 @@ pub fn split_edges_at(
 
 /// Where one cut goes on its edge of the copy.
 #[derive(Clone, Copy, Debug)]
-enum KernelCutAt {
+pub(crate) enum KernelCutAt {
     /// A kernel parameter of the edge ([`kernel_parameter`]).
     Parameter(f64),
     Point(solidcore::math::Point3),
@@ -1742,9 +1742,9 @@ enum KernelCutMade {
 }
 
 /// What [`cut_edges`] did.
-struct EdgesCut {
+pub(crate) struct EdgesCut {
     /// Whether a cut made a vertex.
-    made: bool,
+    pub(crate) made: bool,
     /// Each cut's outcome, in order.
     cuts: Vec<KernelCutMade>,
     /// Each edge given and its pieces, in the order the cuts made them.
@@ -1760,7 +1760,7 @@ impl crate::session::Answer for EdgesCut {}
 /// vertex of that piece where its curve point meets it as a point cut's would ([`end_met`]).
 /// Either is cut by the kernel's split, which refuses a parameter near an end and names that
 /// end.
-fn cut_edges(
+pub(crate) fn cut_edges(
     k: &mut Kernel,
     b: &mut Brep,
     cuts: &[(EdgeId, KernelCutAt)],

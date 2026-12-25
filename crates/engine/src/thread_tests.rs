@@ -7188,7 +7188,7 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
                 continue;
             }
             let error = result.expect_err(&what).to_string();
-            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            assert!(error.contains("the hole leaves no wall to thread: no ⌀4.2 mm cylindrical wall is left around it"), "{what}: {error}");
             let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
             assert_eq!(block, Some(true), "{what}: the block is kept");
             let cube = side * side * side;
@@ -7394,7 +7394,7 @@ fn a_blind_tapped_hole_over_a_narrow_post_reports_no_wall() {
         )
         .unwrap_err()
         .to_string();
-    assert!(error.contains("the hole leaves no wall to thread: no Ø6.8 mm cylindrical wall is left around it"), "{error}");
+    assert!(error.contains("the hole leaves no wall to thread: no ⌀6.8 mm cylindrical wall is left around it"), "{error}");
     assert!(!error.contains("use Hole with a thread"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().threads.is_empty());

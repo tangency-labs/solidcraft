@@ -11,7 +11,9 @@ use crate::model::{Result, SketchError};
 pub mod fallback;
 
 static DEFAULT_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/liberation-sans/LiberationSans-Regular.ttf"));
-static DRAWING_SYMBOL_FONT: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
+/// The drawing symbols shared by paper text and the desktop and web interfaces.
+pub static DRAWING_SYMBOL_FONT: &[u8] =
+    include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/assets/fonts/drawing-symbols/SolidCraftDrawingSymbols.ttf"));
 
 /// Family name of the built-in font (also what an empty or absent font name means).
 pub const DEFAULT_FONT_FAMILY: &str = "Liberation Sans";
@@ -77,7 +79,7 @@ impl FontData {
     }
 }
 
-/// The bundled paper fallback for depth, counterbore and countersink symbols.
+/// The bundled paper fallback for diameter, depth, counterbore and countersink symbols.
 pub(crate) fn drawing_symbols() -> FontData {
     FontData { bytes: FontBytes::Builtin(DRAWING_SYMBOL_FONT), index: 0, weight: None }
 }

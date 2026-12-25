@@ -3295,6 +3295,8 @@ fn classify_remaining(
                 pending.push(f);
             }
         }
+        // Faces no edge point placed, which the operation keeps on either side.
+        let mut unplaced = Vec::new();
         for &f in pending.iter() {
             if source_marks.is_marked(source_k, Entity::Face(f), mark) {
                 continue;
@@ -3406,6 +3408,12 @@ fn classify_remaining(
                     } else {
                         faces.delete.extend(collected);
                     }
+                } else if reverse
+                    && [true, false]
+                        .into_iter()
+                        .all(|side| region_keep(operation, reverse, side, None) == Some(true))
+                {
+                    unplaced.push(f);
                 }
                 continue;
             };
@@ -3432,6 +3440,36 @@ fn classify_remaining(
                     (true, true) => faces.other_keep.extend(collected),
                     (true, false) => faces.other_delete.extend(collected),
                 }
+            }
+        }
+        // Not upstream (#24729): a merge or an exclusive-or keeps a face of the other body on
+        // either side of the primary, but the faces above were left out without an error: a
+        // disc whose one circle edge the primary already holds, where the two edges were not
+        // related. Such a face is kept where a point inside it lies in a region of the
+        // primary, which then doesn't hold that face. Where that point lies on the primary's
+        // boundary the primary may hold the face already, and it is left out as before. This
+        // runs last, so a set of faces that another of them placed is kept as before.
+        for f in unplaced {
+            if source_marks.is_marked(source_k, Entity::Face(f), mark) {
+                continue;
+            }
+            let Some(point) = ignored(face::calculate_an_internal_point_snapshot(
+                source_k, source, f,
+            ))?
+            else {
+                continue;
+            };
+            let located = ignored(p1::classify_point_editing_disabled(
+                opposite_k,
+                &query,
+                opposite,
+                point,
+                crate::math::EFF_ZERO,
+                true,
+            ))?;
+            if located.is_some_and(|at| at.point_class() == PointClassType::Region) {
+                source_marks.mark(source_k, Entity::Face(f), mark);
+                faces.other_keep.push(f);
             }
         }
     }
@@ -5682,6 +5720,110 @@ mod tests {
         assert!(construction.delete.is_empty());
         assert!(construction.other_keep.is_empty());
         assert!(construction.other_delete.is_empty());
+    }
+
+    /// Runs `classify_remaining` on one cap of a cylinder (radius `r`, height `h`, on `frame`)
+    /// as the other body, against the same cylinder's wall, with its two caps where
+    /// `with_caps`. The bodies' edges are not related to each other. Returns the cap and the
+    /// other body's keep and delete lists.
+    fn a_cap_against_the_wall_it_closes(
+        (frame, r, h): (&Axis2Placement, f64, f64),
+        with_caps: bool,
+        operation: BooleanOperation,
+    ) -> (FaceId, Vec<FaceId>, Vec<FaceId>) {
+        use crate::primitive::api_primitives::create_cylinder_on;
+        use crate::surface::surface::p2::SurfaceKind;
+        let cylinder = |k: &mut Kernel| {
+            let b = create_cylinder_on(k, frame, r, h).unwrap();
+            let (caps, walls): (Vec<_>, Vec<_>) =
+                bp::faces(&b, None).unwrap().into_iter().partition(|&f| {
+                    let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+                    matches!(surface.kind(), SurfaceKind::Plane(_))
+                });
+            assert_eq!((caps.len(), walls.len()), (2, 1));
+            (b, caps, walls)
+        };
+        let remove = |k: &mut Kernel, b: &mut Brep, faces: &[FaceId]| {
+            b.set_editing_enabled(true);
+            crate::topology::brep::p5::remove_faces(k, b, true, faces).unwrap();
+        };
+        let (mut first, mut second) = (Kernel::default(), Kernel::default());
+        let (mut primary, caps, _) = cylinder(&mut first);
+        if !with_caps {
+            remove(&mut first, &mut primary, &caps);
+        }
+        let (mut other, caps, walls) = cylinder(&mut second);
+        remove(&mut second, &mut other, &[walls[0], caps[1]]);
+        let mut kernels = BooleanKernels {
+            primary: &mut first,
+            other: Some(&mut second),
+        };
+        let mut lock = kernels
+            .mark_action(|contexts| MarkLock::new_pair(contexts, 0, 1))
+            .unwrap();
+        kernels
+            .mark_action(|contexts| lock.new_mark(contexts))
+            .unwrap();
+        let marks = (lock.mark_type1(), lock.mark_type2());
+        let mut faces = Faces::default();
+        classify_remaining(
+            &kernels,
+            &mut primary,
+            &mut other,
+            &mut ManifoldState::default(),
+            operation,
+            marks,
+            &mut faces,
+        )
+        .unwrap();
+        kernels
+            .mark_action(|contexts| lock.release(contexts))
+            .unwrap();
+        // these operations keep every face of the primary
+        assert_eq!(faces.keep, bp::faces(&primary, None).unwrap());
+        (caps[0], faces.other_keep, faces.other_delete)
+    }
+
+    /// #24729: a merge or an exclusive-or keeps a face of the other body on either side of the
+    /// primary. A disc whose one circle edge the primary's wall already holds has no edge point
+    /// in a region of the primary, and was on neither list: the result lacked it without an
+    /// error. Where the primary holds the disc itself, it still isn't added a second time.
+    #[test]
+    fn a_disc_whose_one_edge_the_primary_holds_is_kept() {
+        let (s, c) = det::sin_cos(0.6131);
+        let level = |origin| Axis2Placement::new(origin, Vec3::X, Vec3::Y);
+        let tilted = Axis2Placement::new(
+            Vec3::new(-7.0, 12.0, 3.0),
+            Vec3::new(c, s, 0.0),
+            Vec3::new(-s * s, c * s, c),
+        );
+        let hair = Axis2Placement::new(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, det::cos(1e-7), det::sin(1e-7)),
+        );
+        for (frame, r, h) in [
+            (level(Vec3::ZERO), 2.2, 10.0),
+            (level(Vec3::new(1e4, -2e4, 3e4)), 2.2, 10.0),
+            (level(Vec3::ZERO), 2200.0, 10_000.0),
+            (level(Vec3::ZERO), 0.022, 0.1),
+            (tilted, 2.2, 10.0),
+            (hair, 2.2, 10.0),
+        ] {
+            for operation in [
+                BooleanOperation::Merge,
+                BooleanOperation::PartialMerge,
+                BooleanOperation::ExclusiveOr,
+            ] {
+                let part = (&frame, r, h);
+                let (cap, keep, delete) = a_cap_against_the_wall_it_closes(part, false, operation);
+                assert_eq!(keep, [cap], "{operation:?} r {r} at {frame:?}");
+                assert!(delete.is_empty());
+                let (_, keep, delete) = a_cap_against_the_wall_it_closes(part, true, operation);
+                assert!(keep.is_empty(), "{operation:?} r {r} at {frame:?}");
+                assert!(delete.is_empty());
+            }
+        }
     }
 
     #[test]

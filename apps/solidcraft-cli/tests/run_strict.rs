@@ -217,6 +217,7 @@ fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
 
     // The reader has no warning for the block: its reply alone lets the import through.
     let mut session = solidcraft_engine::Session::default();
+    session.set_answers_import_checks(false);
     let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
     assert_eq!(opened["warnings"], json!([]), "{opened}");
     assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");

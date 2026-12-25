@@ -642,7 +642,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let thickness = read_thickness.filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v)).unwrap_or(1.6);
     // A thickness the board states but the import does not believe is replaced by 1.6 mm, and says
     // so; a caller who gives a thickness replaces it anyway, so there is nothing to say then.
-    let thickness_note = match (stated_thickness, read_thickness, options.thickness) {
+    let mut thickness_note = match (stated_thickness, read_thickness, options.thickness) {
         (_, _, Some(_)) => None,
         (Some(_), Some(v), None) if thickness != v => {
             Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is used"))
@@ -854,7 +854,6 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         board.warnings.push(warning);
     }
     board.warnings.extend(approximated_pad_warnings(&board));
-    board.warnings.extend(thickness_note);
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
     (board.copper_thicknesses, board.copper_finish) = stackup_copper(&root);
@@ -863,10 +862,13 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
             Ok((span, bottoms)) => {
                 board.thickness = options.thickness.unwrap_or(span);
                 board.inner_bottoms = bottoms;
+                // The stackup gives the thickness, so the 1.6 mm is not used.
+                thickness_note = None;
             }
             Err(reason) => board.warnings.push(format!("KiCad exact stackup ignored: {reason}")),
         }
     }
+    board.warnings.extend(thickness_note);
     expand_text_variables(&mut board, &root);
     Ok(board)
 }
@@ -4426,8 +4428,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     // Where an inner layer's foil sits: centred at its depth, kept inside the board.
     let inner_heights = |n: u32| -> (f64, f64) {
-        if let Some((_, bottom)) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
-            return *bottom;
+        if let Some((_, (z0, z1))) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
+            // A typed thickness can end the board below this foil: it moves down to stay inside.
+            let above = (z1 - thickness).max(0.0);
+            return (z0 - above, z1 - above);
         }
         let half = foil_thickness(board, CopperLayer::Inner(n)) / 2.0;
         let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));

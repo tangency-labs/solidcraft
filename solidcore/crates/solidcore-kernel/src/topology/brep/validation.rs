@@ -43,7 +43,7 @@ pub use pointers::{
     vertex_ball_reaches, PointerCheck,
 };
 pub(crate) use pointers::{validate_pointers_excluding, validate_pointers_traced};
-pub use soundness::lost_manifold;
+pub use soundness::{empty_parameters, lost_manifold};
 pub use soundness::{soundness, standing, volume_sign, Soundness, Standing};
 pub use wide_vertices::update_tolerances_after_boolean;
 

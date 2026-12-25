@@ -77,6 +77,92 @@ fn linked_sketch_points_keep_separate_capture_poses_through_copy_and_component_m
     check(&reopened, copied, live);
 }
 
+fn sketch_on_another_parts_plane(paste: bool) {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"Source", "grounded":false}));
+    run(&mut s, "construct.plane.offset", json!({"base":"XY", "offset":5, "name":"Guide"}));
+    run(&mut s, "component.create", json!({"name":"Part", "parent":"root", "grounded":false}));
+    // Exercise a direct plane on move and one beneath a flip on paste.
+    let profile = run(&mut s, "sketch.create", json!({"plane":"Guide", "name":"Profile", "flip":paste}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[4,6], "radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let copy = |s: &mut Session, id: u64, params: Value| {
+        run(s, "timeline.copy", json!({"features":[id]}));
+        run(s, "timeline.paste", params)["pasted"][0]["id"].as_u64().unwrap()
+    };
+    let transfer = |s: &mut Session, id: u64| {
+        if paste {
+            copy(s, id, json!({"component":"root"}))
+        } else {
+            run(s, "component.move_features", json!({"features":[id], "component":"root"}));
+            id
+        }
+    };
+
+    let mut picks = Session::new((*s.doc).clone());
+    run(&mut picks, "solid.box", json!({"corner":[0,0,8], "length":60, "width":20, "height":10, "body_name":"Block"}));
+    // A pick on the long edge stays at its world X. The box spans Z = 8..18, so only
+    // the shifted plane at Z = 12 cuts it, not the original plane at Z = 5.
+    let destination = if paste { "root" } else { "Part" };
+    let picked = copy(&mut picks, profile, json!({"component":destination, "translate":[10,3,0]}));
+    run(&mut picks, "sketch.edit", json!({"sketch":picked}));
+    run(&mut picks, "sketch.line", json!({"points":[{"on_edge":[42,0,18]}, [32,-14]], "ids":["picked"]}));
+    run(&mut picks, "sketch.finish", json!({}));
+    let state = picks.model.state();
+    let ss = state.sketch(picked).unwrap();
+    let start = ss.plane.to_world(ss.sketch.point_by_ref("picked.start").unwrap().pos);
+    assert!(start.dist(cad_values::Vec3::new(42., 0., 5.)) < 1e-6, "{start:?}");
+
+    let section = copy(&mut picks, profile, json!({"component":destination, "translate":[10,3,7]}));
+    run(&mut picks, "sketch.edit", json!({"sketch":section}));
+    let cut = run(&mut picks, "sketch.intersect", json!({"refs":[{"body":"Block"}]}));
+    assert_eq!(ids(&cut["links"][0]["curves"]).len(), 4, "{cut}");
+    run(&mut picks, "sketch.finish", json!({}));
+
+    // A translation requested before, during or after transfer stays separate from the capture.
+    let in_part = copy(&mut s, profile, json!({"component":"Part", "translate":[2,3,10]}));
+    let direct = copy(&mut s, profile, json!({"component":"root", "translate":[2,3,10]}));
+    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let earlier = transfer(&mut s, in_part);
+    let root = transfer(&mut s, profile);
+    let later = copy(&mut s, root, json!({"component":"root", "translate":[2,3,10]}));
+    let repeated = copy(&mut s, direct, json!({"component":"root"}));
+    let check_copies = |s: &Session, z: f64| {
+        for id in [earlier, direct, later, repeated] {
+            let origin = s.model.state().sketch(id).unwrap().plane.origin;
+            assert_eq!([origin.x, origin.y, origin.z], [2., 3., z], "translated sketch {id}");
+        }
+    };
+    check_copies(&s, 15.);
+    run(&mut s, "occurrence.move", json!({"occurrence":"Source", "translate":[0,0,10], "capture":true}));
+    run(&mut s, "timeline.edit", json!({"feature":"Guide", "set":{"plane.distance":"8"}}));
+    let check = |s: &Session| {
+        check_copies(s, 28.);
+        let state = s.model.state();
+        // In the root the plane moves with Source. In Part only the plane's own offset changes.
+        let z = state.sketch(root).unwrap().plane.origin.z;
+        assert!((z - 18.).abs() < 1e-6, "root sketch at z={z}");
+        if paste {
+            let z = state.sketch(profile).unwrap().plane.origin.z;
+            assert!((z - 8.).abs() < 1e-6, "original sketch at z={z}");
+        }
+    };
+    check(&s);
+    check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "sketch.redefine", json!({"sketch":repeated, "plane":"XY"}));
+    assert_eq!(s.model.state().sketch(repeated).unwrap().plane.origin, cad_values::Vec3::ZERO);
+}
+
+#[test]
+fn sketch_moved_into_the_root_follows_its_construction_plane() {
+    sketch_on_another_parts_plane(false);
+}
+
+#[test]
+fn sketch_pasted_into_the_root_follows_its_construction_plane() {
+    sketch_on_another_parts_plane(true);
+}
+
 #[test]
 fn moving_or_pasting_a_root_sketch_into_a_part_captures_new_foreign_references() {
     for paste in [false, true] {
@@ -572,6 +658,48 @@ fn a_face_whose_hole_touches_its_outer_edge_projects_with_a_current_link() {
     assert!(!sk.link(&link).unwrap().lost, "{:?}", sk.link(&link));
     let st = s.model.state();
     assert_eq!(st.sketch(sketch).unwrap().profiles.len(), 2, "the plate around the hole, and the hole");
+}
+
+/// A plate with a round hole, and a second hole that touches the first (#38026): the model has a
+/// corner point at the touch. A sketch on the plate's top face shows its border with a current
+/// link, and the link follows the plate when it gets thicker.
+#[test]
+fn a_face_whose_holes_touch_at_a_corner_point_projects_with_a_current_link() {
+    for (turn, shift) in [(0.0_f64, [0.0, 0.0]), (17.0, [123.4, -56.7])] {
+        let (sin, cos) = turn.to_radians().det_sin_cos();
+        let at = |x: f64, y: f64| [x * cos - y * sin + shift[0], x * sin + y * cos + shift[1]];
+        let top = |z: f64| json!({"plane": {"face": [at(1.0, 1.0)[0], at(1.0, 1.0)[1], z]}});
+        let mut s = Session::default();
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "4 mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [at(0.0, 0.0), at(40.0, 0.0), at(40.0, 30.0), at(0.0, 30.0), at(0.0, 0.0)]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": "h"}));
+        for (center, radius) in [(at(12.0, 15.0), 8.0), (at(23.0, 15.0), 3.0)] {
+            run(&mut s, "sketch.create", top(4.0));
+            run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": -4, "operation": "cut"}));
+        }
+        let r = run(&mut s, "sketch.create", top(4.0));
+        let sketch = r["sketch"].as_u64().unwrap();
+        let link = r["projected"].as_str().unwrap().to_string();
+        let refs = run(&mut s, "sketch.references", json!({}));
+        assert_eq!(refs["references"][0]["status"], "current", "turned {turn}: {refs}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "parameters.change", json!({"name": "h", "expression": "6 mm"}));
+        let sk = evaluated(&s, sketch);
+        assert!(!sk.link(&link).unwrap().lost, "turned {turn}: {:?}", sk.link(&link));
+        // The border moved up with the face, from z 4 to 6.
+        let state = s.model.state();
+        let ss = state.sketch(sketch).unwrap();
+        let points = ss.sketch.link_points(&link);
+        assert!(!points.is_empty(), "turned {turn}");
+        for p in points {
+            let at = ss.plane.to_world(ss.sketch.points[p].pos);
+            assert!((at.z - 6.0).abs() < 1e-9, "turned {turn}: {at:?}");
+        }
+    }
 }
 
 /// A tab drawn from a corner of a projected face, with its side held on the face's edge,

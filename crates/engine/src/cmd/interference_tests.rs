@@ -1451,7 +1451,8 @@ fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
     assert_eq!(world.bodies.len(), 6);
     let warm = world.bodies[0].name.clone();
     assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
-    world.bodies[0].body.exact_bounds().unwrap();
+    // (A measure of a placed copy keeps none, #26513; the check of the form does.)
+    world.bodies[0].body.native_form_check().unwrap();
     assert_eq!(holding_forms(&s), vec![warm.clone()]);
 
     let first = now(&mut s, &p);

@@ -1460,7 +1460,7 @@
     "measure.spacing_hint": "scegli tre o più spigoli tondi o fori",
     "measure.spacing_none": "{count} elementi, non su una linea o un cerchio",
     "measure.spacing_option": "Spaziatura di più fori",
-    "measure.spacing_pcd": "Ø circonferenza primitiva",
+    "measure.spacing_pcd": "⌀ circonferenza primitiva",
     "measure.spacing_row": "Fila di {count}",
     "measure.spacing_span": "Estensione",
     "measure.spacing_uneven": "Spaziatura non uniforme",

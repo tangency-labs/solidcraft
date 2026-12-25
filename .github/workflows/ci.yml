@@ -878,6 +878,14 @@ jobs:
         run: |
           cargo xtask app-geometry
           cargo test -p xtask app_geometry --locked
+      - name: Engine files go through the shared file rules
+        run: |
+          cargo xtask raw-files
+          cargo test -p xtask raw_files --locked
+      - name: Maths is not copied out of SolidCore
+        run: |
+          cargo xtask maths-copies
+          cargo test -p xtask maths_copies --locked
       # #20255: new code reads UI text with `tr!`; branches opened before it only warn.
       - name: UI text is read by checked ids
         run: |
