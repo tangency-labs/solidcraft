@@ -3667,6 +3667,20 @@ impl SolveApp {
             }
             return;
         }
+        // Notes left out of the view after a show (their own eye, a hidden Annotations folder or
+        // plane) are counted in the status line, so the command never seems to do nothing.
+        if id == "browser.toggle_notes" {
+            match self.run(id, json!({})) {
+                Ok(done) => {
+                    if let Some(kept) = done["still_hidden"].as_array() {
+                        let text = tr!("ui.notes_still_hidden", count = &kept.len().to_string());
+                        self.set_localized_status(text, false);
+                    }
+                }
+                Err(why) => self.set_status(why, true),
+            }
+            return;
+        }
         // Started by its key or from command search, it shows the hidden body under the cursor
         // (#24208): the ray the view casts there.
         if id == "browser.show_hidden_at" {

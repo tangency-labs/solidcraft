@@ -21,13 +21,13 @@ use crate::params::{bad, bool_, expr, str_};
 use crate::schema::browser::{
     BodyRenameParams, BodyRenamed, BrowserFoldParams, BrowserFoldResult, BrowserGroupMade, BrowserGroupParams, BrowserGroupRenamed,
     BrowserMoveParams, BrowserMoved, BrowserOpacityParams, BrowserOpacityResult, BrowserOrderParams, BrowserOrdered, BrowserRenameGroupParams,
-    BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult, DocumentCertifyGeometryParams,
-    DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis, FrameFaceParam, HiddenByFolder,
-    Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult, OpacityState, PlaneFrame, PlaneSizeParams,
-    PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone, RepairFace, RepairHole, RepairParams,
-    RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ViewApplyParams, ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult,
-    ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed, ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams,
-    VisibilityState,
+    BrowserToggleNotesParams, BrowserUngroupParams, BrowserUngrouped, BrowserVisibilityParams, BrowserVisibilityResult,
+    DocumentCertifyGeometryParams, DocumentCertifyGeometryResult, DocumentUnitsParams, DocumentUnitsResult, FindParams, FindResult, FlipAxis,
+    FrameFaceParam, HiddenByFolder, HiddenNote, Isolated, MAX_FOLD_KEY_BYTES, MAX_FOLD_KEYS, OccurrenceEnableParams, OccurrenceEnableResult,
+    OpacityState, PlaneFrame, PlaneSizeParams, PlaneSized, RedefineAttachment, RedefineSketchParams, RedefineSketchResult, RenamedBody, RepairDone,
+    RepairFace, RepairHole, RepairParams, RepairResult, RepairSewn, ShowHiddenAtParams, ShownHiddenBody, ToggledNotes, ViewApplyParams,
+    ViewDeleteParams, ViewDeleted, ViewFrameParams, ViewFrameResult, ViewHome, ViewListParams, ViewListResult, ViewRenameParams, ViewRenamed,
+    ViewResetHomeParams, ViewSaveParams, ViewSaved, ViewSetHomeParams, VisibilityState,
 };
 use crate::schema::view_navigation::CameraReply;
 use crate::schema::{TypedContract, output_schema_for};
@@ -49,6 +49,7 @@ const OPACITY_CONTRACT: TypedContract<BrowserOpacityParams> = TypedContract::new
 const TOGGLE_CONTRACT: TypedContract<crate::schema::browser::BrowserToggleParams> = TypedContract::new();
 const ISOLATE_CONTRACT: TypedContract<crate::schema::browser::BrowserIsolateParams> = TypedContract::new();
 const SWAP_CONTRACT: TypedContract<crate::schema::browser::BrowserSwapParams> = TypedContract::new();
+const TOGGLE_NOTES_CONTRACT: TypedContract<BrowserToggleNotesParams> = TypedContract::new();
 const ENABLE_CONTRACT: TypedContract<OccurrenceEnableParams> = TypedContract::new();
 const FOLD_CONTRACT: TypedContract<BrowserFoldParams> = TypedContract::new();
 const REDEFINE_SKETCH_CONTRACT: TypedContract<RedefineSketchParams> = TypedContract::new();
@@ -276,6 +277,15 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<BrowserVisibilityResult>)
         .params(
         "(no parameters) all reference geometry: the origin (point, axes, planes), every construction plane, axis and point, and every sketch; hidden when any of it shows, shown otherwise (showing does not show a sketch a feature uses unless it was shown on its own). Bodies and joints keep their state. Saved with the design and undone like browser.visibility",
+    ),
+    CommandSpec::new("browser.toggle_notes", "Show/Hide Notes", crate::checked!("browser.toggle_notes", toggle_notes))
+        .icon("eye")
+        .key("Alt+Shift+N")
+        .contract(&TOGGLE_NOTES_CONTRACT)
+        .output(output_schema_for::<ToggledNotes>)
+        .enabled(has_notes)
+        .params(
+        "visible?: bool (without it: hidden when the view draws any note, shown otherwise). The notes of every component, by the Notes folder keys the Annotations folder's Hide Notes uses (c<id>/annotations/notes); dimensions, frames, datums and each note's own eye stay as they are. Saved with the design, one undo step → visible, changed (components whose Notes folder was hidden or shown), still_hidden?: [{note, hidden?: true (its own eye: note.update), folder?: (a hidden Annotations folder: browser.visibility tree_folders), plane?: (a hidden annotation plane: annotation.plane.edit)}] (when showing: the notes that stay out of the view)",
     ),
     CommandSpec::new("browser.expand_all", "Expand All", crate::checked!("browser.expand_all", expand_all))
         .icon("folder")
@@ -2028,6 +2038,45 @@ fn placement_paths(s: &Session, value: &Value, cmd: &str) -> Result<Vec<Vec<u64>
             Ok(path)
         })
         .collect()
+}
+
+fn has_notes(s: &Session) -> std::result::Result<(), String> {
+    if s.doc.notes.is_empty() { Err("the design has no notes".into()) } else { Ok(()) }
+}
+
+/// `browser.toggle_notes`: every component's notes at once, hidden when the view draws any, shown
+/// otherwise, through the Notes folder keys of each component's Annotations folder.
+fn toggle_notes(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "browser.toggle_notes";
+    let visible = match p.get("visible") {
+        None | Some(Value::Null) => !s.doc.notes.iter().any(|n| !n.hidden && s.note_hidden_by(n) == (None, None)),
+        Some(Value::Bool(visible)) => *visible,
+        Some(_) => return Err(bad(cmd, "`visible` must be true or false")),
+    };
+    let keys: BTreeSet<String> = s.doc.notes.iter().map(|n| format!("c{}/annotations/notes", n.component)).collect();
+    let folders = &mut s.visibility.hidden_folders;
+    let before = folders.len();
+    if visible {
+        folders.retain(|k| !keys.contains(k));
+    } else {
+        for key in keys {
+            if !folders.contains(&key) {
+                folders.push(key);
+            }
+        }
+    }
+    let changed = before.abs_diff(folders.len());
+    s.refresh_display();
+    let mut still_hidden = Vec::new();
+    if visible {
+        for n in &s.doc.notes {
+            let (folder, plane) = s.note_hidden_by(n);
+            if n.hidden || folder.is_some() || plane.is_some() {
+                still_hidden.push(HiddenNote { note: n.id, hidden: n.hidden, folder, plane });
+            }
+        }
+    }
+    reply(cmd, ToggledNotes { visible, changed, still_hidden })
 }
 
 /// `browser.toggle_planes`: the origin planes and the construction planes, hidden when any shows.

@@ -1,0 +1,40 @@
+{
+  "ar": {
+    "cmd.browser_toggle_notes": "إظهار/إخفاء الملاحظات",
+    "ui.notes_still_hidden": "ملاحظات ما زالت مخفية: {count}. إما أن الملاحظة نفسها مخفية، أو مجلد التعليقات التوضيحية، أو مستوى التعليقات."
+  },
+  "de": {
+    "cmd.browser_toggle_notes": "Hinweise ein-/ausblenden",
+    "ui.notes_still_hidden": "Noch ausgeblendete Hinweise: {count}. Der Hinweis selbst, sein Annotationsordner oder seine Annotationsebene ist ausgeblendet."
+  },
+  "en": {
+    "cmd.browser_toggle_notes": "Show/Hide Notes",
+    "ui.notes_still_hidden": "Notes still hidden: {count}. Their own eye, their Annotations folder or their annotation plane is off."
+  },
+  "fr": {
+    "cmd.browser_toggle_notes": "Afficher/Masquer les notes",
+    "ui.annotations_hide_notes": "Masquer les notes",
+    "ui.annotations_show_notes": "Afficher les notes",
+    "ui.notes_still_hidden": "Notes encore masquées : {count}. La note elle-même, son dossier Annotations ou son plan d’annotation est masqué."
+  },
+  "he": {
+    "cmd.browser_toggle_notes": "הצגה/הסתרה של הערות",
+    "ui.notes_still_hidden": "הערות שעדיין מוסתרות: {count}. ההערה עצמה, תיקיית ההערות התלת־ממדיות שלה או מישור ההערות שלה מוסתרים."
+  },
+  "ja": {
+    "cmd.browser_toggle_notes": "メモの表示/非表示",
+    "ui.notes_still_hidden": "非表示のままのメモ: {count}。メモ自体、注記フォルダー、または注記平面が非表示です。"
+  },
+  "ko": {
+    "cmd.browser_toggle_notes": "노트 표시/숨기기",
+    "ui.notes_still_hidden": "아직 숨겨진 노트: {count}. 노트 자체, 주석 폴더 또는 주석 평면이 꺼져 있습니다."
+  },
+  "vi": {
+    "cmd.browser_toggle_notes": "Hiện/Ẩn ghi chú",
+    "ui.notes_still_hidden": "Ghi chú vẫn đang ẩn: {count}. Bản thân ghi chú, thư mục Annotations hoặc mặt phẳng chú thích của nó đang tắt."
+  },
+  "zh": {
+    "cmd.browser_toggle_notes": "显示/隐藏注释",
+    "ui.notes_still_hidden": "仍处于隐藏状态的注释：{count}。注释本身、其批注文件夹或批注平面已关闭。"
+  }
+}

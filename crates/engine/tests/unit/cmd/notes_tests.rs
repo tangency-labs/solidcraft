@@ -154,3 +154,98 @@ fn deleting_a_component_takes_its_notes_and_annotation_planes() {
     assert_eq!(run(&mut s, "note.list", json!({}))["notes"].as_array().unwrap().len(), 4, "one step, which Undo brings back");
     assert_eq!(run(&mut s, "annotation.plane.list", json!({}))["planes"].as_array().unwrap().len(), 2);
 }
+
+/// `browser.toggle_notes`: every component's notes at once, a sub-assembly's too, by the Notes
+/// folder keys the Annotations folder's menu uses, one undo step each way. A note's own eye and the
+/// other annotation filters stay as they are.
+#[test]
+fn toggle_notes_hides_and_shows_every_components_notes() {
+    let mut s = crate::session();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub"}))["component"].as_u64().unwrap();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "parent": sub}))["component"].as_u64().unwrap();
+    for component in [0, sub, part] {
+        run(&mut s, "note.add", json!({"text": "Shown", "component": component}));
+    }
+    let own = run(&mut s, "note.add", json!({"text": "Off", "component": part, "hidden": true}))["note"].as_u64().unwrap();
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/dimensions"], "visible": false}));
+    let keys: Vec<String> = [0, sub, part].iter().map(|c| format!("c{c}/annotations/notes")).collect();
+    let steps = s.undo.len();
+
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({})), json!({"visible": false, "changed": 3}));
+    assert!(keys.iter().all(|k| s.folder_hidden(k)));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step for all");
+
+    let shown = run(&mut s, "browser.toggle_notes", json!({}));
+    assert_eq!(shown, json!({"visible": true, "changed": 3, "still_hidden": [{"note": own, "hidden": true}]}));
+    assert!(keys.iter().all(|k| !s.folder_hidden(k)));
+    assert!(s.folder_hidden("c0/annotations/dimensions"), "the dimensions stay hidden");
+    assert_eq!(s.doc.notes.iter().filter(|n| n.hidden).count(), 1, "each note keeps its own eye");
+    assert_eq!(s.undo.len(), steps + 2);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(keys.iter().all(|k| s.folder_hidden(k)), "Undo hides them again");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(keys.iter().all(|k| !s.folder_hidden(k)), "Redo shows them");
+}
+
+/// The view draws the notes of a component whose placement is hidden, so they count as shown: the
+/// first press hides them, never a show that changes nothing.
+#[test]
+fn toggle_notes_hides_the_notes_of_a_hidden_component() {
+    let mut s = crate::session();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"text": "Plate", "component": plate}));
+    let placement = s.doc.occurrences[0].id;
+    run(&mut s, "browser.visibility", json!({"paths": [[placement]], "visible": false}));
+    assert!(!s.occurrence_visible(&[placement]));
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({})), json!({"visible": false, "changed": 1}));
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({})), json!({"visible": true, "changed": 1}));
+    assert!(!s.occurrence_visible(&[placement]), "the component stays hidden");
+}
+
+/// One Notes folder still shown means notes show, so they are all hidden; `visible` asks for a
+/// state, and asking for the one in place leaves no undo step.
+#[test]
+fn toggle_notes_hides_the_rest_and_takes_a_state() {
+    let mut s = crate::session();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    run(&mut s, "note.add", json!({"text": "Root"}));
+    run(&mut s, "note.add", json!({"text": "Plate", "component": plate}));
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/notes"], "visible": false}));
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({})), json!({"visible": false, "changed": 1}));
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({"visible": false})), json!({"visible": false, "changed": 0}));
+    assert_eq!(s.undo.len(), steps);
+    assert_eq!(run(&mut s, "browser.toggle_notes", json!({"visible": true})), json!({"visible": true, "changed": 2}));
+    assert!(s.execute("browser.toggle_notes", &json!({"visible": 1})).is_err());
+}
+
+/// What a show leaves out of the view is said: a hidden Annotations folder and a hidden annotation
+/// plane keep their notes hidden, and the command changes neither.
+#[test]
+fn toggle_notes_says_what_a_hidden_folder_or_plane_keeps_out() {
+    let mut s = crate::session();
+    let plate = run(&mut s, "component.create", json!({"name": "Plate"}))["component"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": plate, "on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    let root = run(&mut s, "note.add", json!({"text": "Root"}))["note"].as_u64().unwrap();
+    let on_plane = run(&mut s, "note.add", json!({"text": "On the plane", "plane": plane}))["note"].as_u64().unwrap();
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations"], "visible": false}));
+    run(&mut s, "annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}}));
+    let steps = s.undo.len();
+    let done = run(&mut s, "browser.toggle_notes", json!({}));
+    let kept = json!([{"note": root, "folder": "c0/annotations"}, {"note": on_plane, "plane": plane}]);
+    assert_eq!(done, json!({"visible": true, "changed": 0, "still_hidden": kept}));
+    assert!(s.folder_hidden("c0/annotations"));
+    assert_eq!(s.undo.len(), steps, "nothing changed, so no undo step");
+}
+
+#[test]
+fn toggle_notes_with_no_note_changes_nothing() {
+    let mut s = crate::session();
+    let enabled = |s: &Session| crate::find_command("browser.toggle_notes").unwrap().info(s).enabled;
+    assert!(!enabled(&s));
+    let refused = s.execute("browser.toggle_notes", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("the design has no notes"), "{refused}");
+    assert!(s.undo.is_empty() && s.visibility.hidden_folders.is_empty());
+    run(&mut s, "note.add", json!({"text": "x"}));
+    assert!(enabled(&s));
+}

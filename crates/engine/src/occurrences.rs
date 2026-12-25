@@ -1521,6 +1521,17 @@ impl Session {
         self.visibility.hidden_folders.iter().any(|k| k == key)
     }
 
+    /// What keeps a note out of the view besides its own eye: its component's Annotations folder
+    /// or that folder's Notes (the tree key of the hidden one, the whole folder first), and the
+    /// hidden annotation plane it lies on.
+    pub fn note_hidden_by(&self, note: &solidcraft_doc::Note) -> (Option<String>, Option<u64>) {
+        let all = format!("c{}/annotations", note.component);
+        let notes = format!("{all}/notes");
+        let folder = [all, notes].into_iter().find(|key| self.folder_hidden(key));
+        let plane = note.plane.filter(|id| self.doc.annotations.plane(*id).is_some_and(|plane| plane.hidden));
+        (folder, plane)
+    }
+
     /// Is an item (its browser key: body name, feature id) hidden by its folder, or by a group
     /// of that folder it is in, at a placement scope ([`Self::folder_scope`])?
     pub fn item_folder_hidden(&self, scope: &str, component: u64, folder: &str, item: &str) -> bool {
