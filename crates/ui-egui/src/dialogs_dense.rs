@@ -1282,7 +1282,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             // Join, Cut and Intersect take their bodies in Target Bodies. A body picked there is a
             // choice by hand, so Extrude's automatic operation stops changing it.
-            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation, true);
+            super::targets::set_input(&mut d.inputs, &mut d.active, &mut d.extra, *operation);
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
