@@ -69,6 +69,7 @@ fn an_inch_design_with_an_a3_drawing_says_that_the_two_differ() {
     // An inch model without a dimension, a datum or a frame has nothing the drawing could misread.
     let mut s = Session::default();
     run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
     run(&mut s, "drawing.create", json!({}));
     assert_eq!(kinds(&read_all(&mut s)), []);
 }
@@ -147,7 +148,7 @@ fn welds_list_their_symbols_and_the_limits_that_follow() {
     assert!(r.standards.iter().all(|s| s.welds.is_empty()), "one standard applies to every weld: {r:?}");
     // As an older design may hold them: one weld of another standard, one with aluminium limits.
     s.doc_mut().welds[0].settings.symbol_standard = "aws_a2_4_2020".into();
-    s.doc_mut().welds[1].settings.quality = Some("iso10042-B".into());
+    s.doc_mut().welds[1].settings.quality = Some("ISO 10042-B".into());
     let r = read_all(&mut s);
     let listed =
         |area| r.standards.iter().filter(|s| s.area == area).map(|s| (s.value.clone().unwrap(), s.source, s.welds.clone())).collect::<Vec<_>>();
@@ -167,6 +168,7 @@ fn welds_list_their_symbols_and_the_limits_that_follow() {
 #[test]
 fn a_drawings_numbers_are_compared_with_its_tolerances() {
     let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30}));
     run(&mut s, "drawing.create", json!({}));
     run(&mut s, "drawing.set", json!({"profile": "asme_y14_5", "projection": "third"}));
     let r = read_all(&mut s);
