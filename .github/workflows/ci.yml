@@ -6,7 +6,7 @@
 # select the packages that read them. Changes to the lockfile, root manifest,
 # toolchain/cargo/nextest config, this workflow, scripts/ or any file no package owns select the
 # whole workspace, as do pushes to main that change code, the nightly run and Run workflow.
-# Documentation, packaging, the other workflows and the GitHub bots' scripts select nothing:
+# Documentation and packaging no crate reads, the other workflows and the bots' scripts select nothing:
 # no native job runs for them, on pull requests or on main.
 # Tests are built and run in one job on a big runner, slowest first, starting beside the repository
 # checks (no archive to upload and download). The GPU path tracer's tests run one at a time
