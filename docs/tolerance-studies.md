@@ -96,7 +96,7 @@ keep to it, so a row can be renamed or moved.
 ```
 
 The other changes are `rename`, `move_variable`, `remove_variable`, `add_measure`, `edit_measure`,
-`move_measure` and `remove_measure`.
+`move_measure`, `remove_measure`, `add_case`, `edit_case`, `move_case` and `remove_case`.
 
 The design saves where a size comes from, never what it came to, so a study cannot answer with an old
 value. `inspect` gives each row a state:
@@ -123,6 +123,32 @@ and the row is lost. The name stays reserved while a study reads it, so the row 
 dimension by accident.
 
 A design holds at most 200 studies.
+
+## Cases
+
+The saved study itself is the base case, so a simple check needs none. A case saves only what differs: a
+`configuration` (a row of the configuration table), a `pose` (joints at values of their own, or a step of
+a motion study), and `changes` to the nominal size or the limits of single variables. The rest follows
+the study, so a correction is made once. `create` takes up to 64 `cases` beside the definition:
+
+```json
+"cases": [
+  {"id": "tighter", "name": "Tighter insert",
+   "changes": [{"variable": "insert", "limits": {"deviations": {"lower": "-0.2 mm", "upper": "0.2 mm"}}}]},
+  {"id": "open", "name": "Long, lid open", "configuration": "Long",
+   "pose": [{"joint": "Hinge", "values": [90]}]}
+]
+```
+
+`{"study": "Insert in housing", "case": "tighter"}` evaluates one case. For the example at the top the gap
+is then -0.1 to 0.9 mm: the upper limit is met, and the lower one is still missed by 0.1 mm.
+
+A configuration and a pose are put on a copy, so the design never changes, and all rows are read on that
+copy. A joint value past its limit is read at the limit; the reply's `case` has the `joints` with the
+values used, and `errors` for features that fail in the configuration and not in the design.
+
+`inspect` with a `case` shows how the rows stand in it. A case whose configuration, joint, motion study or
+source is gone is `lost` and cannot be evaluated; the study and its other cases still can.
 
 ## Refusals
 
