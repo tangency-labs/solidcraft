@@ -3910,6 +3910,8 @@ pub fn request_quit(app: &mut SolveApp) {
     if app.file_picker_busy() || app.docs.closing_busy.is_some() {
         return;
     }
+    // Someone is here to answer: the background programs at work are asked about.
+    app.updater.at_quit.unattended = false;
     if app.docs.quitting.is_none() {
         // Quit replaces a pending tab-close group with this window's complete set. The
         // legacy preference keeps an existing individual question before moving on.
