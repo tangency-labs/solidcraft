@@ -513,7 +513,6 @@ macro_rules! intersection_side {
                     "anyOf": [
                         {"type": "string"},
                         {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"]},
-                {"type": "object", "properties": {"feature": {"type": ["number", "string"]}}, "required": ["feature"]},
                         {
                             "type": "object",
                             "properties": {"face": point, "body": {"type": "string"}},
