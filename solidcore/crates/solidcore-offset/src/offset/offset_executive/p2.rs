@@ -5340,8 +5340,20 @@ impl OffsetExecutive {
                         false,
                     )?
                     .domain;
-                let original_surface =
+                let mut original_surface =
                     present(original_surface, OP_EXTENDED, OLD_SURFACE_NOT_KEPT)?;
+                // (not upstream, solidcraft#38549: a plane has no end of its own, so one
+                // whose box, and whose extension's, stops short of the face's trims is made
+                // larger in place, and the trims are made again on it)
+                let original_domain = if trim_domain
+                    .is_contained_by(&original_domain, crate::math::EFF_ZERO)
+                    || trim_domain.is_contained_by(&extension_domain, crate::math::EFF_ZERO)
+                {
+                    original_domain
+                } else {
+                    hold_face_on_plane(kernel, &temporary, id, &mut original_surface, &trim_domain)?
+                        .unwrap_or(original_domain)
+                };
                 let round_trims = if self.has_thread_reach()
                     && !trim_domain.is_contained_by(&original_domain, crate::math::EFF_ZERO)
                     && trim_domain.is_contained_by(&extension_domain, crate::math::EFF_ZERO)
@@ -7198,6 +7210,67 @@ fn check_shell_radius(radius: f64, tolerance: f64) -> Result<()> {
     } else {
         Ok(())
     }
+}
+
+/// Not upstream (solidcraft#38549): the plane `surface` of face `f` given a domain that holds the
+/// face's trims, `trims` their box: the box of the face's edge curves in the plane's parameters
+/// with `trims`, and as much again round them, and what the plane had. The plane, its origin,
+/// axes and scale stay as they are, so every point keeps its parameters. The new domain, or
+/// `None` (and `surface` as it was) for a surface that is not a plane, which may end where its
+/// domain does.
+///
+/// A trim's box is its control polygon's, which bulges past the curve where the curve bends. An
+/// offset edge fitted anew has other control points than its source, so a box taken round the
+/// source's trims (a STEP reader's) need not hold them, though the edge runs where it did. The
+/// trims are then made again by projecting the edges' control points, exactly where the plane's
+/// box holds those: hence the edge curves' boxes, and the room, since the box of a single
+/// quadratic or cubic span is taken from its halves' control points. An inner point of the span
+/// is as far past its leg's middle, which is one of those, as the span's end is before it: past
+/// the box by at most the box's size.
+///
+/// # Errors
+///
+/// Those of the face's edges, their curves' boxes and the plane's net.
+fn hold_face_on_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &mut crate::surface::surface::Surface,
+    trims: &Extent2d,
+) -> Result<Option<Extent2d>> {
+    use crate::surface::surface::SurfaceKind;
+
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) || trims.has_negative_area() {
+        return Ok(None);
+    }
+    let SurfaceKind::Plane(plane) = surface.kind_mut() else {
+        return Ok(None);
+    };
+    let request = crate::nurbs::b_spline_curve::p2::BoundingBoxRequest {
+        normal: true,
+        ..Default::default()
+    };
+    let mut held = *trims;
+    for e in crate::topology::face::p4::edges(b, f, None, false, None)? {
+        let Some(curve) = b.edge(e)?.curve.as_ref() else {
+            continue;
+        };
+        let interval = crate::topology::edge::interval(b, e)?;
+        let Some(curve_box) = curve
+            .calculate_bounding_box(k, &interval, request, true)?
+            .normal
+        else {
+            continue;
+        };
+        for corner in curve_box.corners() {
+            held.add_point(plane.project_point_to_uv_domain(corner));
+        }
+    }
+    let room = held.x_length().max(held.y_length());
+    held.expand_absolute(room);
+    let held = held.union(&plane.step_uv_domain());
+    plane.adjust_step_uv_domain(&held)?;
+    Ok(Some(surface.natural_uv_domain_with_nurb(k)?))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -9363,6 +9436,72 @@ mod tests {
         let record = fixture.records.get(&key.key).unwrap();
         assert_eq!(record.user_index1(), 654);
         assert!(record.is_marked(&kernel.context, MarkType::Mark));
+    }
+
+    /// #38549: a plane whose box stops short of the trims is given one that holds them and the
+    /// face's edges with as much again round them, and keeps its parameters. A cylinder, which
+    /// ends where its domain does, stays as it is.
+    #[test]
+    fn a_plane_is_widened_to_hold_trims_past_its_box_and_a_cylinder_is_not() {
+        use crate::math::{Point2, Point3};
+
+        let mut k = Kernel::default();
+        let brep = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let f = bp1::faces(&brep, None).unwrap()[0];
+        let plane = Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 10.0, 10.0),
+        );
+        let mut surface = Surface::from(plane);
+        let at = Point2::new(3.0, 4.0);
+        let before = surface.evaluate_point(&k, at).unwrap();
+
+        // the trims' box is 11 long along v and every edge lies in [0, 10] x [0, 10], so the
+        // new box is at least 11 past the trims' on every side
+        let trims = Extent2d::from_bounds(0.0, 0.0, 10.0, 11.0);
+        let held = hold_face_on_plane(&k, &brep, f, &mut surface, &trims)
+            .unwrap()
+            .unwrap();
+        let room = Extent2d::from_bounds(-11.0, -11.0, 21.0, 22.0);
+        assert!(room.is_contained_by(&held, 1e-9), "{held:?}");
+        assert_eq!(surface.natural_uv_domain_with_nurb(&k).unwrap(), held);
+        assert!(surface.evaluate_point(&k, at).unwrap().distance(before) < 1e-12);
+        let past = surface.evaluate_point(&k, Point2::new(3.0, 11.0)).unwrap();
+        assert!(
+            past.distance(Point3::new(3.0, 11.0, 0.0)) < 1e-12,
+            "{past:?}"
+        );
+
+        let mut cylinder = Surface::from(crate::surface::cone::p1::Cone::new_cylinder_bounded(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            5.0,
+            0.0,
+            90.0,
+            10.0,
+            false,
+            false,
+            true,
+        ));
+        let own = cylinder.natural_uv_domain_with_nurb(&k).unwrap();
+        let mut outside = own;
+        outside.expand_absolute(1.0);
+        assert_eq!(
+            hold_face_on_plane(&k, &brep, f, &mut cylinder, &outside),
+            Ok(None)
+        );
+        assert_eq!(cylinder.natural_uv_domain_with_nurb(&k).unwrap(), own);
     }
 
     #[test]

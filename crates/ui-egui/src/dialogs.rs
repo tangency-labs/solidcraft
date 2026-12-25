@@ -9125,6 +9125,33 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             None => {}
         }
     }
+    complete_dialog(app, ctx, d, Completion { keep, cancel, applied, adopted, apply_again, then_start });
+}
+
+struct Completion {
+    keep: bool,
+    cancel: bool,
+    applied: bool,
+    adopted: bool,
+    apply_again: bool,
+    then_start: Option<&'static str>,
+}
+
+/// Receive feature transactions while Home or a clean view hides the dialog. Only for a frame
+/// that doesn't call [`show`]: polled twice in one frame, a ready result would skip the frame it
+/// waits before it is adopted.
+pub(crate) fn poll_apply(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.applying.is_none() {
+        return;
+    }
+    let Some(d) = app.dialog.take() else { return };
+    ctx.request_repaint();
+    let apply_again = d.repeat_after_apply;
+    complete_dialog(app, ctx, d, Completion { keep: true, cancel: false, applied: false, adopted: false, apply_again, then_start: None });
+}
+
+fn complete_dialog(app: &mut SolveApp, ctx: &egui::Context, mut d: Dialog, completion: Completion) {
+    let Completion { keep, mut cancel, mut applied, mut adopted, apply_again, then_start } = completion;
     // Adopt the complete transaction. Never rerun a Boolean on the window thread.
     let finished = if cancel { None } else { app.applying.as_mut().and_then(Applying::finished) };
     // Preferences received after this frame's renderer setup take effect next frame.
