@@ -143,11 +143,23 @@ bitflags! {
     }
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Debug, Eq, PartialEq)]
 pub enum ImeState {
     Disabled,
     Enabled,
     Preedit,
+}
+
+impl ImeState {
+    /// SolidCraft: the state a composition string (`GCS_COMPSTR`) leaves. Only text still being
+    /// composed is a preedit, which `WM_IME_ENDCOMPOSITION` then commits.
+    pub fn composing(text: &str) -> Self {
+        if text.is_empty() {
+            Self::Enabled
+        } else {
+            Self::Preedit
+        }
+    }
 }
 
 impl WindowState {
