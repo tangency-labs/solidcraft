@@ -81,6 +81,8 @@ pub struct Grants {
 pub struct UserState {
     /// One UI request's consent, never serialised or persisted. Consumed before entering a guest.
     pub dialog_folders: Option<folders::DialogFolders>,
+    /// The files chosen for the plugin run under way, on that run's own session only.
+    pub(crate) run_files: Vec<FileGrant>,
     /// Trusted interactive open only; never populated from command parameters.
     pub import_prompt: Option<import_consent::Prompt>,
     /// Settings location supplied by the app or tests; otherwise the user's native settings folder.
@@ -1083,6 +1085,7 @@ fn run_package(
     };
     let params = prepared.as_ref().unwrap_or(params);
     let input_folders = folders::for_entry(session, &package, entry, params, consent.as_ref())?;
+    let run_files = folders::for_run_files(session, &package, entry, params, consent.as_ref())?;
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
         // What this call may reach: the groups both the manifest asks for and the user granted,
@@ -1100,6 +1103,7 @@ fn run_package(
         scratch.plugin_state.workspace_hook = read_only;
         scratch.plugin_state.ui_caller = Some(package.manifest.id.clone());
         scratch.plugin_state.file_grants = grants.folders;
+        scratch.plugin_state.user.run_files = run_files;
         scratch.plugin_state.user.user_storage_caller =
             package.manifest.granted_capabilities().iter().any(|c| c.starts_with("user-storage@")).then(|| package.manifest.id.clone());
         // Only `doc.info` reads it, and only with `doc`: skip the dirty check for every other run.
@@ -1150,7 +1154,7 @@ fn run_package(
     }
     #[cfg(not(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64"))))]
     {
-        let _ = (params, input_folders, ui_event, read_only);
+        let _ = (params, input_folders, run_files, ui_event, read_only);
         Err(error("plugin execution requires an x86-64 or AArch64 native build with the plugins feature"))
     }
 }
@@ -1585,6 +1589,9 @@ impl PluginHost for SolidCraftHost {
     fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
         solidcraft_io::vfs::hidden_beneath(folder, relative)
     }
+    fn granted_run_files(&self) -> Vec<FileGrant> {
+        self.session.plugin_state.user.run_files.clone()
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
     }
@@ -1604,6 +1611,9 @@ impl PluginHost for SolidCraftHost {
             // ancestor must be in scope, as with `check_new`. A read needs the whole path to exist.
             let allowed = if write { scope.check_new(&path.to_string_lossy()) } else { scope.check(&path.to_string_lossy()) };
             return allowed.map_err(|e| HostError::PermissionDenied { permission: e.to_string() });
+        }
+        if self.session.plugin_state.user.run_files.iter().any(|file| file.folder == path && if write { file.write } else { file.read }) {
+            return Ok(());
         }
         grant_covers(&self.session.plugin_state.file_grants, path, write)
     }

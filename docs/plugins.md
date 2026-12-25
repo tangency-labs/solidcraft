@@ -246,6 +246,26 @@ Fuel approval has a hard host ceiling of **10,000,000,000,000** (`craft_plugin::
 A request above it is refused at install with `OverCeiling`, naming the request and the hard ceiling,
 even when Max plugin fuel is higher.
 
+After installation, the plugin's card in **Preferences > Plugins** lists its requested
+folder names and access. Type a folder path and choose **Apply folder**, use **Browse…**,
+or choose **Remove folder** to take back that folder's grant. The same directory and
+manifest permission checks apply as at installation. Other approvals remain unchanged.
+
+Programs replace the complete approval set without reinstalling through `plugin.approve`:
+
+```json
+{"path":"/plugins/gears","approval":"REVIEWED_PACKAGE_HASH","approve":{"folders":[{"name":"project","path":"/parts","read":true,"write":false}]}}
+```
+
+The path must name the installed package. Include other approvals to keep them;
+an empty `approve` object removes all approvals. A stale hash, an unrequested name,
+or excessive access refuses the change. No code runs, and no dialog opens.
+
+For an edit based on a previous approval record, include `expected: {"grants": RECORD}`
+(or `expected: {"grants": null}` when no record existed). SolidCraft refuses the replacement
+if the stored record has changed. Preferences uses this check so a concurrent revocation
+cannot be restored by an edit based on older approvals.
+
 Programs use the same `plugin.install` command without opening dialogs:
 
 ```json
@@ -2390,3 +2410,49 @@ Command discovery exposes each built-in command's default `ribbon` placements th
 placements to describe where a command lives; its legacy `panel` category and
 command label can differ from the ribbon's group and button caption. This is
 catalogue metadata and requires no new plugin capability or manifest field.
+
+## Recovering from a missing folder grant
+
+A plugin may require `folder-errors@0.1` to handle a missing named folder grant.
+For a declared folder with no matching user approval, `files.read-file` and
+`files.write-file` return the existing typed `permission-denied` error. The guest
+can catch it and complete successfully, for example by showing an explanation.
+This works with both frozen 0.1 and current 0.2 command interfaces; no WIT
+signature changes are needed. It does not grant access or open a dialog.
+
+Without this additive capability, a missing folder grant still fails the
+transaction even if the guest catches the error. Undeclared names, hostile paths,
+and access beyond an existing grant remain fatal with either policy. An older
+host refuses the required capability through its existing unsupported-capability
+message. Installation shows the requested capability before approval.
+
+## Open or save one file for an entry run
+
+Require `file-dialogs@0.1` and annotate a top-level entry input property with
+`x-solidcraft-file-dialog`. For example, an entry that saves a report declares:
+
+```json
+{"type":"object","properties":{"report":{"type":"object","title":"Report","x-solidcraft-file-dialog":"save"}},"required":["report"]}
+```
+
+Use `"open"` to read an existing file or `"save"` to write one selected file.
+The host's entry form offers a file chooser. The entry receives
+`{"status":"selected","path":"/absolute/report.txt"}` for that field, or
+`{"status":"cancelled"}` when the chooser is cancelled. The plugin can handle
+cancellation without attempting a file operation. Selected paths must contain 1 to 4096 UTF-8
+bytes and no control characters. The published tool schema includes a control-character
+`pattern`, `x-solidcraft-max-utf8-bytes: 4096`, and
+`x-solidcraft-no-control-characters: true`. SolidCraft enforces these extensions; external
+JSON Schema validators need extension support to enforce the byte limit, since `maxLength`
+counts Unicode characters.
+
+Read with `files.read-file("report", "")` or write with
+`files.write-file("report", "", bytes)`. Only the selected file is accessible;
+paths naming siblings or children are refused. Open grants read access, and save
+grants write access. Writes follow the existing transaction staging and publication
+rules. The grant is bound to this package, entry, and invocation, and is never saved.
+
+Programs and MCP pass the same result object with a path they are already allowed
+to use. They never open a chooser or manufacture UI consent. Without an applicable
+approval, the host refuses access plainly. A required capability is listed at
+installation, and hosts lacking it refuse it through the existing capability message.

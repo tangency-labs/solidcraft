@@ -2961,6 +2961,7 @@ pub(crate) fn listed(id: &str, entries: Vec<solidcraft_engine::plugin::Entry>) -
         disabled: false,
         approval: String::new(),
         groups: BTreeSet::new(),
+        folder_requests: Vec::new(),
         entries,
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),
@@ -7021,4 +7022,56 @@ fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
     assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
     let rest = h.frames_at_rest(1.0, 0.016);
     assert!(rest <= 2, "{rest} frames drawn in a second at rest");
+}
+
+#[test]
+fn entry_file_dialogs_return_cancelled_and_grant_only_the_chosen_file() {
+    let mut h = crate::scenario::Harness::new();
+    let path = h.dir.join("chosen.txt");
+    std::fs::write(&path, b"chosen").unwrap();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    apply_browsed_run_file(&mut h.app, id, "source", None);
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["source"], json!({"status":"cancelled"}));
+    assert!(h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap().files.is_empty());
+    apply_browsed_run_file(&mut h.app, id, "source", Some(path.to_string_lossy().into_owned()));
+    let consent = h.app.plugin_menu.dialog().unwrap().folder_consent().unwrap();
+    assert_eq!(consent.files.len(), 1);
+    assert_eq!(consent.files[0].folder, std::fs::canonicalize(path).unwrap());
+    assert!(consent.files[0].read && !consent.files[0].write);
+    assert!(h.app.session.plugin_state.grants.is_empty() && h.app.preferences.plugin_grants.is_empty());
+}
+
+#[test]
+fn remembered_options_omit_run_file_answers() {
+    let mut h = crate::scenario::Harness::new();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema =
+        json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"size":{"type":"number"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    remember_options(&mut h.app, "files", "load", &json!({"source":{"status":"selected","path":"/tmp/private.txt"},"size":2}), true);
+    assert_eq!(remembered(&h.app, "files", "load").unwrap(), &json!({"size":2}));
+}
+
+#[test]
+fn stored_file_answers_use_the_same_encoding_for_validation_and_submission() {
+    let mut h = Harness::new();
+    let mut command = entry("load", "read", json!([]));
+    command.input_schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+    h.app.plugin_menu.listed = vec![listed("files", vec![command])];
+    open_entry(&mut h.app, 0, 0);
+    let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+    let (field, input) = fields.iter_mut().find(|(field, _)| field.key == "source").unwrap();
+    for answer in [json!({"status":"selected","path":"/tmp/input.txt"}), json!({"status":"cancelled"})] {
+        *input = stored_input(field, &answer).unwrap();
+        assert!(matches!(input, Input::Text(_)));
+        assert_eq!(input_value(field, input), Some(answer.clone()));
+        let schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}});
+        craft_plugin::check_input(&schema, &json!({"source":input_value(field, input).unwrap()})).unwrap();
+        assert_eq!(params(&[(field.clone(), input.clone())]).unwrap()["source"], answer);
+        assert!(!field.folder_chosen, "restoration must not grant access");
+    }
 }

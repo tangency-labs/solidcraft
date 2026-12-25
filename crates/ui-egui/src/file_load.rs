@@ -3708,6 +3708,7 @@ mod tests {
                 approval: "reviewed".into(),
                 disabled: false,
                 groups: Default::default(),
+                folder_requests: Vec::new(),
                 entries: vec![entry],
                 declarations: Default::default(),
                 ribbon_groups: Vec::new(),
