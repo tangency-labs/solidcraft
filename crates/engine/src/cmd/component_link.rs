@@ -4730,7 +4730,8 @@ pub(super) fn with_before_settle_reread<T>(hook: impl FnOnce() + 'static, run: i
 /// one the link last read are read again here, as Update Links reads them. A link whose file
 /// changed, cannot be read, or has no recorded digest stays as it was, so Update Links handles it
 /// with its warnings and undo step. Neither an unsaved change nor a step to undo: the design looks
-/// as the linked designs say.
+/// as the linked designs say. A change the open itself left unsaved (a body kept as it was saved)
+/// stays unsaved.
 ///
 /// Returns a warning for the open's reply when a link could not be read. As in Update Links, the
 /// others are still settled then; but when the update as a whole fails, or is cancelled, the design
@@ -4757,6 +4758,7 @@ pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     if comps.is_empty() || comps.len() > 10_000 {
         return None;
     }
+    let unsaved = s.is_dirty();
     let before = s.before_change();
     let done = update_links_inner(s, &json!({"components": comps}), true);
     if solidcraft_doc::progress::cancelled() {
@@ -4765,7 +4767,9 @@ pub(super) fn settle_old_links(s: &mut Session) -> Option<String> {
     }
     let unread: Vec<String> = match done {
         Ok(reply) => {
-            s.mark_saved();
+            if !unsaved {
+                s.mark_saved();
+            }
             let text = |v: &Value| v.as_str().unwrap_or_default().to_string();
             reply["failed"].as_array().into_iter().flatten().map(|f| format!("{}: {}", text(&f["name"]), text(&f["error"]))).collect()
         }
@@ -4794,12 +4798,12 @@ fn unsettled_links(s: &Session, comps: &[u64], e: EngineError) -> Vec<String> {
     // The update fails for any link of the design whose bodies can't be built, read again or not.
     let broken: Vec<String> =
         s.doc.links.iter().filter_map(|(c, link)| Some(format!("{}: {}", name(*c), s.model.result(link.feature)?.error.as_ref()?))).collect();
-    match e {
-        // It names each link itself.
-        EngineError::BadParams { msg, .. } => vec![msg],
-        EngineError::Other(_) if !broken.is_empty() => broken,
-        e => vec![format!("{}: {e}", comps.iter().map(|c| name(*c)).collect::<Vec<_>>().join(", "))],
-    }
+    let why = match e {
+        EngineError::Other(_) if !broken.is_empty() => return broken,
+        EngineError::BadParams { msg, .. } => msg,
+        e => e.to_string(),
+    };
+    comps.iter().map(|c| format!("{}: {why}", name(*c))).collect()
 }
 
 /// Take the linked design's properties (`source`, its `metadata`, which Insert Design seeds a new
@@ -6793,8 +6797,8 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
         }
     }
     solidcraft_doc::progress::item(None);
-    // None could be read: nothing to take back either.
-    if post_entries.is_empty() && !failed.is_empty() {
+    // None could be read: nothing to take back either. Opening a design has each from the reply.
+    if post_entries.is_empty() && !failed.is_empty() && !only_if_unchanged {
         if let Some(paths) = failed[0].cycle.clone() {
             return Err(EngineError::LinkCycle { paths });
         }

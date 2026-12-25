@@ -1635,6 +1635,19 @@ fn unreadable_import() -> solidcraft_doc::FeatureKind {
     }
 }
 
+/// Save the design `name` that `s` links with a feature that fails to build. The link counts as
+/// having last read this file, so opening the assembly reads it again.
+fn make_unreadable(s: &mut Session, dir: &Path, name: &str) {
+    let file = dir.join(format!("{name}.solidcraft"));
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": file}));
+    part.doc_mut().add_feature(unreadable_import(), Some("Lost")).unwrap();
+    part.refresh();
+    run(&mut part, "file.save", json!({}));
+    let c = component_named(s, name);
+    s.doc_mut().links.get_mut(&c).unwrap().file_sha256 = super::file_sha256(&file, None, false);
+}
+
 fn open_warnings(reply: &Value) -> Vec<&str> {
     reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect()
 }
@@ -1684,15 +1697,7 @@ fn an_open_names_every_old_link_it_cannot_read_and_settles_the_others() {
     let all = ["Good", "BadOne", "BadTwo"];
     let mut s = assembly_with_old_links(&dir, &all, &all);
     for name in ["BadOne", "BadTwo"] {
-        // The part fails to build now. The link last read this file, so opening reads it again.
-        let file = dir.join(format!("{name}.solidcraft"));
-        let mut part = Session::default();
-        run(&mut part, "doc.open", json!({"path": file}));
-        part.doc_mut().add_feature(unreadable_import(), Some("Lost")).unwrap();
-        part.refresh();
-        run(&mut part, "file.save", json!({}));
-        let c = component_named(&s, name);
-        s.doc_mut().links.get_mut(&c).unwrap().file_sha256 = super::file_sha256(&file, None, false);
+        make_unreadable(&mut s, &dir, name);
     }
     let assembly = dir.join("assembly.solidcraft");
     run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
@@ -1706,6 +1711,49 @@ fn an_open_names_every_old_link_it_cannot_read_and_settles_the_others() {
     let numbers = all.map(|name| part_number(&opened, name).unwrap());
     assert_eq!(numbers, ["Good-1", "UNIT-3000", "UNIT-3000"]);
     assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// When none of many old links can be read, the warning names the first five and counts the rest,
+/// and the design is as it was saved.
+#[test]
+fn an_open_that_can_read_none_of_its_old_links_names_a_few() {
+    let dir = folder("old-links-none-read");
+    let all = ["P1", "P2", "P3", "P4", "P5", "P6"];
+    let mut s = assembly_with_old_links(&dir, &all, &all);
+    for name in all {
+        make_unreadable(&mut s, &dir, name);
+    }
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    let reply = run(&mut opened, "doc.open", json!({"path": assembly}));
+    let warnings = open_warnings(&reply);
+    let said: Vec<_> = warnings.iter().filter(|w| w.contains("Update Links")).collect();
+    assert_eq!(said.len(), 1, "{warnings:?}");
+    assert!(said[0].contains("P1: ") && said[0].contains("P5: ") && !said[0].contains("P6: "), "{warnings:?}");
+    assert!(said[0].ends_with("(+1)"), "{warnings:?}");
+    for name in all {
+        assert_eq!(part_number(&opened, name).as_deref(), Some("UNIT-3000"), "{name}");
+    }
+    assert!(!opened.is_dirty() && opened.undo.is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Opening may leave an unsaved change of its own (a body kept as an earlier version saved it).
+/// Settling the old links after that must not pass it off as saved.
+#[test]
+fn settling_old_links_leaves_an_unsaved_change_unsaved() {
+    let dir = folder("old-links-unsaved");
+    let mut s = assembly_with_old_links(&dir, &["Good"], &["Good"]);
+    run(&mut s, "file.save", json!({"path": dir.join("assembly.solidcraft"), "linked_bodies": true}));
+    assert!(!s.is_dirty());
+    run(&mut s, "parameters.add", json!({"name": "unsaved", "expression": "5 mm"}));
+    assert!(s.is_dirty());
+    assert_eq!(super::settle_old_links(&mut s), None);
+    assert_eq!(part_number(&s, "Good").as_deref(), Some("Good-1"), "the link is settled");
+    assert!(s.is_dirty(), "the parameter is still not saved");
     let _ = std::fs::remove_dir_all(dir);
 }
 
