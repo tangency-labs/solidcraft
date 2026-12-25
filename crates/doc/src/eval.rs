@@ -27387,6 +27387,10 @@ fn has_thread_wall(body: &Body, t: &ThreadInfo) -> bool {
             return false;
         }
         let Some(wall) = kernel::exact_cylinder_face(body, face) else { return false };
+        // A bore is no shaft: the outside of a thin boss is on its bore's axis too.
+        if wall.internal != t.internal {
+            return false;
+        }
         let wall = (wall.axis_point.into(), wall.axis.vec().into(), (wall.start, wall.end));
         kernel::coaxial_overlap(thread, wall, tol, 1e-6) > tol
     })

@@ -7814,3 +7814,16 @@ fn threads_go_with_the_pieces_of_a_split_body() {
         }
     }
 }
+
+/// A boss of radius 3 around an M6 bore, split beside the bore: the cap holds only the outside of
+/// the boss, which is on the thread's axis but is no wall of an internal thread.
+#[test]
+fn a_split_beside_a_threaded_bore_gives_the_outside_no_thread() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "radius": 3, "height": 10, "body_name": "Boss"}));
+    run(&mut s, "solid.hole", json!({"position": [0, 0, 10], "thread": "M6", "depth": 8}));
+    run(&mut s, "solid.split_body", json!({"body": "Boss", "plane": {"origin": [2.7, 0, 0], "normal": [1, 0, 0]}}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let threads = threads_and_their_bodies(&mut s);
+    assert_eq!(threads.len(), 1, "{threads:?}");
+}
