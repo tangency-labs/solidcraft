@@ -12353,7 +12353,7 @@ fn a_blocks_figures_match_in_millimetres_centimetres_and_inches() {
 fn a_stated_volume_matches_differs_or_is_not_checked() {
     let bore = |x: f64| cylinder(Vec3::new(x, 15.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 14.0).unwrap();
     let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 12.0)).unwrap();
-    let plate = [10.0, 30.0].iter().fold(plate, |plate, x| boolean(&plate, &bore(*x), BoolOp::Cut).unwrap());
+    let plate = [10.0, 30.0].iter().fold(plate, |plate, x| boolean(&plate, &bore(*x), BoolOp::Cut).unwrap().unwrap());
     let volume = 14400.0 - 216.0 * std::f64::consts::PI;
     let text = step_export(&[&plate], "Plate").unwrap();
     let id = |entity: &str| -> u64 {
