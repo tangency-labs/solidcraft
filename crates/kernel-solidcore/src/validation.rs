@@ -315,6 +315,21 @@ pub(crate) fn check_decoded(what: &str, record: &Record) -> Result<DecodedCheck>
     check_decoded_scoped(what, record, false)
 }
 
+/// [`check_decoded`] of `body`'s record, its unproved faces ([`Body::unchecked_faces`]) taken with
+/// their stated bounds, as [`Body::smlib`] takes them: a check the body can fail for its shape, and
+/// not for a proof nobody made. Nothing of it is kept with the body.
+pub(crate) fn check_decoded_as_marked(what: &str, body: &Body) -> Result<DecodedCheck> {
+    let marked = body.unchecked_faces();
+    if marked.is_empty() {
+        return check_decoded(what, body.record());
+    }
+    match solidcraft_smlib::Brep::from_record_unchecked(body.record(), true, &marked) {
+        Ok(b) => b.check_owned(CheckLevel::All).map(DecodedCheck::of).map_err(|e| crate::smlib_error(format!("{what}: check"), e)),
+        Err(solidcraft_smlib::Error::Record(u)) => Ok(DecodedCheck::Refused(u.to_string())),
+        Err(e) => Err(crate::smlib_error(format!("{what}: re-import"), e)),
+    }
+}
+
 /// [`check_decoded`] at the stitch's scope (`check_stitched`): the tolerance pass holds to
 /// [`solidcore_ops::check::ValidityScope::Stitched`], as a stitch's own check does.
 fn check_decoded_scoped(what: &str, record: &Record, stitched: bool) -> Result<DecodedCheck> {
