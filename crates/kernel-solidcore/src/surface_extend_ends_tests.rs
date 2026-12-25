@@ -142,6 +142,42 @@ fn a_side_cut_back_by_one_extended_before_it_is_still_the_one_picked() {
     assert!(gone.contains("is gone"), "{gone}");
 }
 
+/// The L's step moved up 14.999 leaves the last 0.001 of the wall beside it, y = 24.999 to 25: the
+/// wall is still there, and moves out 14.999 too, a strip 0.001 high between the step's new side
+/// and the top.
+#[test]
+fn a_side_cut_back_to_a_thousandth_is_still_the_one_picked() {
+    let s = ell(0.0);
+    let out = extended(&s, &[Vec3::new(30.0, 10.0, 0.0), Vec3::new(20.0, 24.0, 0.0)], ExtendLimit::Distance(14.999)).unwrap();
+    assert_area(&out, measure(&s).unwrap().area + 14.999 * (20.0 + 0.001));
+    assert_eq!((out.face_count(), out.edge_count()), (1, 6));
+    // the wall moved: the step's new side runs from x = 34.999, not from 20
+    for at in [[34.999, 24.999, 0.0], [34.999, 25.0, 0.0]] {
+        assert!(out.record().vertices.iter().any(|v| v.point.iter().zip(at).all(|(p, q)| (p - q).abs() < 1e-5)), "no corner at {at:?}");
+    }
+}
+
+/// A wall x = 20 from y = 10 to 30 at the bottom of a notch, between a level side at y = 10 and one
+/// climbing at 45° from y = 30. Both moved 8.2 into the notch cut it back from both ends, to
+/// y = 18.2 and 30 − 8.2 √2 = 18.4034: a hundredth of it is left, and moves out 8.2 itself. The
+/// level side adds 20 × 8.2; the climbing one, met by the top carried on, (20 + 8.2 √2)² / 2 − 200;
+/// the wall 8.2 wide, 0.2034 high at x = 20 and climbing at 45°.
+#[test]
+fn a_side_cut_back_from_both_ends_is_still_the_one_picked() {
+    let half = (20.0_f64 / 42.5).det_asin();
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 37.5), radius: 42.5, start: -FRAC_PI_2 - half, sweep: 2.0 * half };
+    let at = [[40.0, 0.0], [40.0, 10.0], [20.0, 10.0], [20.0, 30.0], [40.0, 50.0], [0.0, 50.0], [0.0, 0.0]];
+    let s = sheet(std::iter::once(arc).chain(at.windows(2).map(|w| line(w[0], w[1]))).collect());
+    let d = 8.2;
+    let picks = [Vec3::new(30.0, 10.0, 0.0), Vec3::new(30.0, 40.0, 0.0), Vec3::new(20.0, 13.0, 0.0)];
+    let out = extended(&s, &picks, ExtendLimit::Distance(d)).unwrap();
+    let down = d * 2.0_f64.sqrt();
+    let climbing = 0.5 * (20.0 + down) * (20.0 + down) - 200.0;
+    let wall = d * (20.0 - d - down) + 0.5 * d * d;
+    assert_area(&out, measure(&s).unwrap().area + 20.0 * d + climbing + wall);
+    assert_eq!((out.face_count(), out.edge_count()), (1, 7));
+}
+
 /// Two L's apart in one body, the step of one moved up 15 to the top of the wall beside it, which
 /// is then gone: 300 mm² more, with one edge fewer in the extended face and the other as it was.
 #[test]
