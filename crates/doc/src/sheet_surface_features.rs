@@ -3503,8 +3503,8 @@ impl SurfaceSheet {
         // A bend's panel made on a rim across or past another bend's end: that rim as the copy's
         // build reports it.
         for (_, made) in &mut self.recipes {
-            if let PanelMade::Bend { on: Some(part), .. } = made {
-                turn_part(part);
+            if let PanelMade::Bend { on, edge, .. } = made {
+                on.iter_mut().chain(edge).for_each(turn_part);
             }
         }
     }
@@ -4272,6 +4272,48 @@ impl SurfaceSheet {
                 .fold(0.0, f64::max)
         };
         [back(a, b), back(b, a)]
+    }
+
+    /// Diagnostic only: a hem and an edge flange sharing a panel, with at least one
+    /// made by the current feature. Contour bends retain their separate stopping rule;
+    /// folds already give their flat panels tangent boundaries. No geometry is changed.
+    /// Without the folded places nothing is said: a warning never fails its feature.
+    pub(crate) fn hem_bend_overruns_since(&self, first: usize) -> Vec<(Vec3, f64)> {
+        use cad_geom::sheet_crossing::bend_end_overruns;
+        let mut found = Vec::new();
+        let mut folded = None;
+        for (h, hem) in self.sheet.joints.iter().enumerate() {
+            let JointKind::Bend(hb) = &hem.kind else { continue };
+            if hb.angle != std::f64::consts::PI || self.bend_feature(h).is_none() {
+                continue;
+            }
+            for (k, joint) in self.sheet.joints.iter().enumerate() {
+                let JointKind::Bend(bend) = &joint.kind else { continue };
+                // A path flange's bends past its first are flange bends too.
+                let chain = self.sheet.panels.get(joint.b.panel).is_some_and(|p| {
+                    self.recipes.iter().any(|(key, made)| *key == p.name && matches!(made, crate::sheet_surface_convert::PanelMade::Chain { .. }))
+                });
+                if (h < first && k < first) || bend.angle == std::f64::consts::PI || (self.bend_feature(k).is_none() && !chain) {
+                    continue;
+                }
+                for (anchor, inward) in [(&joint.a, 1.0), (&joint.b, -1.0)] {
+                    if anchor.panel != hem.a.panel {
+                        continue;
+                    }
+                    let ends = [hem.a.origin, hem.a.origin + hem.a.dir * hb.length];
+                    let over = bend_end_overruns(ends, anchor.origin, anchor.dir, bend.length, inward, bend.setback(self.sheet.thickness), 1e-6);
+                    for (point, distance) in ends.into_iter().zip(over) {
+                        if distance > 1e-6 {
+                            let places = folded.get_or_insert_with(|| self.folded_places().unwrap_or_default());
+                            if let Some(place) = places.get(hem.a.panel).copied().flatten() {
+                                found.push((place.point(point.extend(0.0)), distance));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        found
     }
 
     /// [`SurfaceSheet::add_hem`] on an edge already found.
@@ -6221,6 +6263,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[0],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l1".into() } }),
+                    edge: None,
                 },
             ),
             (
@@ -6228,6 +6271,7 @@ mod tests {
                 PanelMade::Bend {
                     feature: makers[1],
                     on: Some(SheetPart::Rim { panel: "support".into(), edge: RimEdge::Sketch { curve: "l2".into() } }),
+                    edge: None,
                 },
             ),
         ];

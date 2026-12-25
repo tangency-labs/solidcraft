@@ -158,7 +158,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing → imported, errors, mate_warnings?: [one line for each assembly joint that held before and no longer does after the import: its name, the occurrences it joins and how far off it is, in the design's length unit; the import is kept; left out when every joint holds]"),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -1080,9 +1080,11 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
     let solved = s.solved_sketches();
+    let issues_before = s.joint_issues().clone();
     let names = s.doc_mut().import_params(&text)?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    let mate_warnings = broken_mates(s, &issues_before);
+    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new(), mate_warnings })
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
