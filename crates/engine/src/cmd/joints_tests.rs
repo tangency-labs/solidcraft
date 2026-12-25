@@ -9557,3 +9557,87 @@ fn keep_joints_leaves_the_container_of_the_first_joints_part() {
         assert!(shown_at(&mut s, part, min, max), "{part} at {:?}", shown_box(&mut s, part));
     }
 }
+
+/// A joint to the container that lost its origin joins nothing: the part the first joint holds is
+/// held itself, so what is joined to it is still placed (#39892).
+#[test]
+fn a_lost_joint_to_the_container_does_not_choose_the_part_to_hold() {
+    let mut s = gate("revolute", &[]);
+    part(&mut s, "Arm", [100.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Gate"}));
+    run(&mut s, "component.activate", json!({"component": "Pin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "PinSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 20}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = |part: &str| json!({"occurrence": part, "point": [80, 0, 30], "z": [0, 1, 0], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "name": "Turn", "flip": false, "a": at("Pin"), "b": at("Arm")}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Seat", "a": {"occurrence": "Pin", "circle": [85, 0, 20]}, "b": {"occurrence": "Gate", "face": [30, 5, 8]}}),
+    );
+    // The circle the second joint is made from goes.
+    run(&mut s, "sketch.edit", json!({"sketch": "PinSketch"}));
+    run(&mut s, "sketch.delete", json!({"entities": ["c1"]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "id": "c2"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let seat = run(&mut s, "joint.inspect", json!({"joint": "Seat"}))["joints"][0].clone();
+    assert!(!seat["errors"].as_array().is_none_or(Vec::is_empty), "{seat}");
+    let (gate, pin, arm) = (shown_box(&mut s, "Gate"), shown_box(&mut s, "Pin"), shown_box(&mut s, "Arm"));
+    let r = run(&mut s, "joint.drive", json!({"joint": "Turn", "value": 40}));
+    assert_eq!(r["moved"], true, "{r}");
+    let same = |a: [Vec3; 2], b: [Vec3; 2]| near(a[0], b[0]) && near(a[1], b[1]);
+    assert!(same(shown_box(&mut s, "Gate"), gate) && same(shown_box(&mut s, "Pin"), pin), "the pin and the gate stay");
+    assert!(!same(shown_box(&mut s, "Arm"), arm), "the arm turns");
+}
+
+/// The same joint in a linked design made flexible: driven here the inner part moves as it does
+/// in its own design, the container stays, and saving and opening move nothing (#39892).
+#[test]
+fn a_flexible_subassembly_holds_the_container_of_its_first_joints_part() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-39892-flexible-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (unit, host) = (dir.join("unit.sc"), dir.join("host.sc"));
+    let boxes = |s: &Session, up: f64| -> Vec<[i64; 6]> {
+        let mut out: Vec<[i64; 6]> = s
+            .world_state()
+            .unwrap()
+            .bodies
+            .iter()
+            .map(|b| {
+                let x = b.body.exact_bounds().unwrap();
+                [x.min.x, x.min.y, x.min.z - up, x.max.x, x.max.y, x.max.z - up].map(|v| (v * 1e3).round() as i64)
+            })
+            .collect();
+        out.sort_unstable();
+        out
+    };
+    let mut source = gate("slider", &[("Bolt", "Gate")]);
+    run(&mut source, "file.save_as", json!({"path": unit}));
+    let home = boxes(&source, 0.0);
+    let gate_box = [0, 0, 0, 60_000, 30_000, 8_000];
+    assert!(home.contains(&gate_box), "{home:?}");
+    run(&mut source, "joint.drive", json!({"joint": "J0", "value": 10}));
+    let driven = boxes(&source, 0.0);
+    assert!(driven != home && driven.contains(&gate_box), "the bolt moves on the gate: {driven:?}");
+
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": unit, "translate": [0, 0, 50], "structure": true}))["component"].clone();
+    run(&mut s, "component.link_mode", json!({"component": top, "flexible": true}));
+    assert_eq!(boxes(&s, 50.0), home, "made flexible, nothing moves");
+    let r = run(&mut s, "joint.drive", json!({"joint": "J0", "value": 10}));
+    assert_eq!(r["moved"], true, "{r}");
+    assert_eq!(boxes(&s, 50.0), driven, "driven as in its own design");
+    run(&mut s, "file.save_as", json!({"path": host}));
+    for opening in 1..=2 {
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": host}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}");
+        run(&mut opened, "timeline.compute_all", json!({}));
+        assert_eq!(boxes(&opened, 50.0), driven, "opening {opening}, rebuilt");
+        run(&mut opened, "file.save", json!({}));
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}

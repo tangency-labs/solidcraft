@@ -2569,7 +2569,8 @@ impl Solution {
 /// are, where the joints it solves no longer say it ([`placed::expand`]).
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Start {
-    /// The occurrence to hold when nothing joined is fixed. `None`: the first joint's A side.
+    /// The occurrence to hold when nothing joined is fixed, or the joined one it sits in. `None`:
+    /// the first joint's A side.
     pub(crate) anchor: Option<u64>,
     /// Whether a joint has a datum plane or axis side. `None`: as the joints solved have.
     pub(crate) datum: Option<bool>,
@@ -4313,25 +4314,6 @@ fn held_why(j: &Joint, grounded: impl Fn(u64) -> bool, named: impl Fn(u64) -> Op
     Some(format!("both its parts are {held} ({}, {}), so it can move neither", name(a), name(b)))
 }
 
-/// The outermost occurrence `occurrence` is inside among those the active joints join it to,
-/// directly or through others (itself when it is inside none of them): the one the solver holds
-/// for it in a group nothing fixed reaches.
-pub fn outermost_joined(doc: &Document, occurrence: u64) -> u64 {
-    let mut joined: HashMap<u64, Vec<u64>> = HashMap::new();
-    for j in doc.assembly.joints.iter().filter(|j| !j.suppressed) {
-        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
-        joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
-    }
-    let mut seen = BTreeSet::from([occurrence]);
-    let mut group = vec![occurrence];
-    let mut at = 0;
-    while let Some(occ) = group.get(at).copied() {
-        at += 1;
-        group.extend(joined.get(&occ).into_iter().flatten().copied().filter(|&next| seen.insert(next)));
-    }
-    placed::Worlds::of(doc).outermost(occurrence, &group)
-}
-
 /// Place occurrences from the joint graph.
 pub fn solve(doc: &Document, st: &ModelState) -> Solution {
     solve_holding(doc, st, &BTreeMap::new())
@@ -4712,8 +4694,9 @@ impl<'a> OccurrenceIndex<'a> {
 }
 
 /// Lay out the joint graph: the spanning tree out from the fixed occurrences (the root, grounded
-/// ones; with neither involved, the first joint's A side) and the joints left over, which close
-/// loops. Joints whose origins can't be resolved go to `sol.errors`; `sol.fixed` is set.
+/// ones; with neither involved, the first joint's A side or the joined part it sits in) and the
+/// joints left over, which close loops. Joints whose origins can't be resolved go to `sol.errors`;
+/// `sol.fixed` is set.
 ///
 /// Candidates are taken in FIFO order from a `VecDeque`: a parent popped earlier at depth `D-1`
 /// enqueues its children first, so its edge reaches an occurrence before any parent popped later
@@ -4800,7 +4783,8 @@ fn build<'a>(
             }
         }
     }
-    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side.
+    // Fixed: the root, grounded occurrences; with neither involved, the first joint's A side or the
+    // joined part it sits in.
     let mut placed: BTreeMap<u64, Mat> = BTreeMap::new();
     let mut dof: BTreeMap<u64, usize> = BTreeMap::new();
     placed.insert(0, IDENTITY);
@@ -4830,11 +4814,11 @@ fn build<'a>(
         driven_seeds.entry(image).or_insert(source);
     }
     let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
-    let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut joined: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
     for j in &joints {
-        joined.entry(j.a.occurrence).or_default().push(j.b.occurrence);
+        joined.entry(j.a.occurrence).or_default().push((j.b.occurrence, j.id));
         if j.a.occurrence != j.b.occurrence {
-            joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
+            joined.entry(j.b.occurrence).or_default().push((j.a.occurrence, j.id));
         }
     }
     let mut afloat: BTreeSet<u64> = BTreeSet::new();
@@ -4850,7 +4834,7 @@ fn build<'a>(
                 continue;
             }
             group.push(occ);
-            walk.extend(joined.get(&occ).into_iter().flatten().copied());
+            walk.extend(joined.get(&occ).into_iter().flatten().map(|&(other, _)| other));
         }
         if group.iter().any(|occ| placed.contains_key(occ)) {
             continue;
@@ -4872,7 +4856,19 @@ fn build<'a>(
                 .skip(nth % 2)
                 .find(|occ| group.contains(occ) && worlds.has(*occ))
         });
-        let hold = first.map(|first| worlds.outermost(first, &group));
+        // The container is looked for among what the joints that can be solved lead to: one that
+        // only a joint left out joins to `first` would place nothing on `first`'s side.
+        let hold = first.map(|first| {
+            let mut seen = BTreeSet::from([first]);
+            let mut reached = vec![first];
+            let mut at = 0;
+            while let Some(occ) = reached.get(at).copied() {
+                at += 1;
+                let next = joined.get(&occ).into_iter().flatten().filter(|(_, joint)| frames.contains_key(joint));
+                reached.extend(next.map(|&(other, _)| other).filter(|&other| seen.insert(other)));
+            }
+            worlds.outermost(first, &reached)
+        });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
             dof.insert(hold, 0);

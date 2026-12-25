@@ -1092,7 +1092,8 @@ pub(crate) fn expand(doc: &Document, st: &ModelState) -> Option<Expanded> {
         j.suppressed = true;
         errors.push((j.id, j.name.clone(), why));
     }
-    // With nothing fixed among the joined occurrences, the first joint's A side is held: the
+    // With nothing fixed among the joined occurrences, the first joint's A side is held (or the
+    // joined part it sits in): the
     // design's own occurrence there, which for a copy is the subassembly's occurrence.
     let anchor = assembly.joints.iter().find(|j| !j.suppressed).map(|j| {
         let body = copies.bodies.binary_search_by(|b| b.id.cmp(&j.a.occurrence)).ok().and_then(|at| copies.bodies.get(at));

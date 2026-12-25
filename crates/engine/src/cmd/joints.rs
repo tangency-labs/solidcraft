@@ -4780,8 +4780,20 @@ pub(super) fn shift_joints_of(s: &mut Session, occurrence: u64, world: Vec3, cmd
     if !live.iter().any(|j| anchored.contains(&j.a.occurrence) || anchored.contains(&j.b.occurrence))
         && let Some(first) = live.first()
     {
-        let hold = solidcraft_doc::joints::outermost_joined(&s.doc, first.a.occurrence);
-        let seed = if hold == first.a.occurrence { node(&first.a) } else { hold };
+        // Which of the two the solve held: the side itself, or the outermost held one above it.
+        let held = joints::solve(&s.doc, &s.model.state()).fixed;
+        let mut seed = node(&first.a);
+        if !held.contains(&first.a.occurrence) {
+            let above = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).and_then(|o| s.doc.occurrence_of(o.parent)).map(|o| o.id);
+            let mut seen = BTreeSet::from([first.a.occurrence]);
+            let mut at = above(first.a.occurrence);
+            while let Some(id) = at.filter(|id| seen.insert(*id)) {
+                if held.contains(&id) {
+                    seed = id;
+                }
+                at = above(id);
+            }
+        }
         if seed == occurrence {
             return Ok(Vec::new());
         }
