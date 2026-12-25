@@ -1565,6 +1565,7 @@ fn run_rust_op(
                 *scaled_zero,
                 orient,
                 *for_tess,
+                [0.0; 2],
             );
             match r {
                 Ok(()) => o.push(0.0),
