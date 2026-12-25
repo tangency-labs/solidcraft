@@ -654,10 +654,10 @@ pub fn calc_vertex_face_gap(
 
     // when asked - clear cache
     if cache {
-        b.vertexuse_mut(vu)?.vertex_face_gap.reset();
+        b.vertex_face_gap_mut(vu)?.reset();
         // keep equivalent vertexuses synchronized
         for &x in &siblings {
-            b.vertexuse_mut(x)?.vertex_face_gap.reset();
+            b.vertex_face_gap_mut(x)?.reset();
         }
     }
 
@@ -672,7 +672,7 @@ pub fn calc_vertex_face_gap(
     }
     if cache {
         let g = set_vertex_face_gap(k, b, vu, uv)?;
-        b.vertexuse_mut(vu)?.vertex_face_gap = g;
+        *b.vertex_face_gap_mut(vu)? = g;
     }
 
     // all done

@@ -1759,7 +1759,40 @@ impl<O: LoopObject> FaceProps<O> {
         face_index: u64,
         exe_heal_op: HealerOpType,
     ) -> Result<()> {
-        let mut cache = CurveOnClassifyCache::default();
+        self.set_props_with_cache(
+            k,
+            b,
+            stage,
+            face,
+            face_index,
+            exe_heal_op,
+            &mut CurveOnClassifyCache::default(),
+        )
+    }
+
+    /// [`FaceProps::set_props_with_query_gaps`] for one face of a healing pass: stage 3 runs on
+    /// the snapshot `cache` keeps from the faces before it and leaves it for the next one, as
+    /// long as it equals `b` ([`CurveOnClassifyCache::finish_heal_face`]). Any other call starts
+    /// without a snapshot and leaves none, because stage 2 edits `b` in place.
+    pub(crate) fn set_props_with_cache(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        stage: PropStage,
+        face: FaceId,
+        face_index: u64,
+        exe_heal_op: HealerOpType,
+        cache: &mut CurveOnClassifyCache,
+    ) -> Result<()> {
+        let mark = if stage == PropStage::Stage3
+            && self.has_props_stage2(Some(face))
+            && !self.has_props_stage3(Some(face))
+        {
+            Some(cache.snapshot(k, b).mark_gap_writes())
+        } else {
+            *cache = CurveOnClassifyCache::default();
+            None
+        };
         let result = self.set_props_with_seam(
             k,
             &mut PropsBrep::InPlace(&mut *b),
@@ -1767,9 +1800,9 @@ impl<O: LoopObject> FaceProps<O> {
             face,
             face_index,
             exe_heal_op,
-            &mut cache,
+            cache,
         );
-        if let Err(error) = cache.apply_uv_trim_updates(b) {
+        if let Err(error) = cache.finish_heal_face(b, mark.as_ref().filter(|_| result.is_ok())) {
             if self.prop_stage >= PropStage::Stage3A {
                 self.prop_stage = PropStage::Stage2;
             }
@@ -1777,7 +1810,13 @@ impl<O: LoopObject> FaceProps<O> {
         }
         result?;
         if stage == PropStage::Stage3 {
-            self.finish_stage3_after_copyback(k, b, face, face_index, exe_heal_op)?;
+            let before = b.write_stamps();
+            let done = self.finish_stage3_after_copyback(k, b, face, face_index, exe_heal_op);
+            // (the reconciliation edits `b`, not the snapshot)
+            if before != b.write_stamps() {
+                *cache = CurveOnClassifyCache::default();
+            }
+            done?;
         }
         Ok(())
     }
