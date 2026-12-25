@@ -12967,6 +12967,14 @@ pub(crate) fn sketch_plane_cursor(app: &SolveApp, proj: &Proj, pos: Pos2) -> Opt
     crate::sketch_cursor_readout::plane_point(&ss.plane, o, d)
 }
 
+/// The two steps of [`sketch_grid_step_with`] that a sketch's points snap to in the view being painted.
+/// Paper draws no grid, so a point there can't be aimed at a line: it takes a tenth of the step a grid
+/// would have at this zoom, which is 1 mm with a whole A3 sheet in view.
+pub(crate) fn sketch_snap_steps(app: &SolveApp, ctx: solidcraft_engine::view::GridDrawContext) -> (f64, f64) {
+    let (minor, fine) = sketch_grid_step_with(app.cam.half_height(), ctx);
+    if crate::sketch_view::on_sheet(app) { (fine / 10.0, fine / 10.0) } else { (minor, fine) }
+}
+
 /// Point on the active sketch plane under the cursor (sketch coordinates), snapped to sketch
 /// points within a few pixels and otherwise to a fine grid. Returns the snapped point and the
 /// id of the sketch point it snapped to.
@@ -12991,7 +12999,7 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     }
     let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
     let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
-    let (minor, fine) = sketch_grid_step_with(app.cam.half_height(), grid_ctx);
+    let (minor, fine) = sketch_snap_steps(app, grid_ctx);
     let snapped = if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &ss.plane, lp) {
         p
     } else if ss.sketch.view.no_snap {

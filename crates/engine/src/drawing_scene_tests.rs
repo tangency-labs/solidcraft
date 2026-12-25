@@ -9037,7 +9037,7 @@ fn a_fill_on_a_views_sketch_follows_the_view_with_its_hatch_in_paper_sizes() {
 }
 
 /// A click takes a fill where it is painted: not in its hole, where the view under it is, nor on its
-/// sketch's line, which is the sketch. The smaller of a fill and the view it is on wins.
+/// sketch's line, which is the sketch. A fill is taken before the view its sketch is on.
 #[test]
 fn a_click_takes_a_fill_only_where_it_is_painted() {
     use crate::schema::drawing_fill::Boundary;

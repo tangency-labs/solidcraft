@@ -3095,7 +3095,7 @@ fn a_view_edge_at_an_angle_to_the_view_is_foreshortened() {
     let mut model = crate::Model::new();
     model.evaluate(&doc);
     // The bottom front edge, 80 long, now runs from the origin at 45 degrees to the view.
-    let half = 40.0 * quarter.cos();
+    let half = 40.0 * cad_geom::det::DetMath::det_cos(quarter);
     let (d, link) = with_view_edge(&doc, &model, id, Vec3::new(half, half, 0.0), &[placed]);
     let mut sketch = view_sketch(&d);
     let states = doc.refresh_view_links(&model, &d, view, &mut sketch).unwrap();

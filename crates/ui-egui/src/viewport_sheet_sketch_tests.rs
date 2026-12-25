@@ -236,13 +236,13 @@ fn a_model_view_beside_a_sheet_ends_neither_its_drag_nor_its_box() {
         h.app.run("sketch.line", json!({"points": [[10, 10], [30, 25]], "ids": ["low"]})).unwrap();
         h.app.run("sketch.line", json!({"points": [[60, 10], [60, 40]], "ids": ["target"]})).unwrap();
         h.frames(3);
-        let steps = h.app.session.undo.len();
+        let points = |h: &Harness| crate::sketch_view::tool_solved(&h.app).unwrap().sketch.points.len();
+        let (steps, before) = (h.app.session.undo.len(), points(&h));
         press_and_move(&mut h, [30.0, 25.0], [60.0, 40.0]);
         let [x, y] = h.at(&at([60.0, 40.0])).unwrap();
         release(&mut h, pos2(x as f32, y as f32));
         assert!(close(lines(&h)[0][1], [60.0, 40.0], 1e-6), "{edge:?}: {:?}", lines(&h));
-        let solved = crate::sketch_view::tool_solved(&h.app).unwrap();
-        assert_eq!(solved.sketch.constraints.len(), 1, "{edge:?}: let go on a point, it stays on it: {:?}", solved.sketch.constraints);
+        assert_eq!(points(&h), before - 1, "{edge:?}: let go on another line's end, the two are one point");
         assert_eq!(h.app.session.undo.len(), steps + 1, "{edge:?}");
 
         h.app.session.selection.clear();
@@ -368,7 +368,8 @@ fn a_sheet_sketch_leaves_the_sheet_and_the_model_alone() {
     h.frames(3);
     let model = |h: &Harness| h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Sketch { .. })).count();
     let (features, sketches) = (h.app.session.doc.features.len(), model(&h));
-    h.run(&json!([{"click": at([20.0, 17.5])}, {"frames": 2}])).unwrap();
+    // Beside the line's middle, which is a pick of its own.
+    h.run(&json!([{"click": at([14.0, 13.0])}, {"frames": 2}])).unwrap();
     assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { sketch: None, .. }]), "{:?}", h.app.session.selection);
     // Over the plate's own outline, away from the line.
     h.run(&json!([{"click": at([0.0, 0.0])}, {"frames": 2}])).unwrap();
@@ -411,11 +412,14 @@ fn every_sketch_tool_works_on_a_sheet_or_says_why_not() {
             }
             continue;
         }
+        // A file dialog that stays open, as a person's does.
+        h.app.services.pick_open = Some(Box::new(|_| Box::pin(std::future::pending())));
         let before = h.app.session.doc.clone();
         h.app.status = None;
         h.app.start(spec.id);
         h.frames(2);
-        let opened = h.app.tool.is_some() || h.app.dialog.is_some() || h.app.session.active_sheet_sketch.is_none();
+        let asks = h.app.file_picker_busy() || h.app.sketch_report.is_some();
+        let opened = asks || h.app.tool.is_some() || h.app.dialog.is_some() || h.app.session.active_sheet_sketch.is_none();
         let answered = h.app.status.is_some() || !std::sync::Arc::ptr_eq(&before, &h.app.session.doc);
         if !opened && !answered {
             silent.push(format!("{}: nothing happened", spec.id));
@@ -435,7 +439,8 @@ fn a_sheet_dimension_is_typed_and_typed_again() {
             h.frames(3);
             let params = h.app.session.doc.params.clone();
             let steps = h.app.session.undo.len();
-            h.run(&json!([{"start": "sketch.dimension"}, {"click": at([25.0, 10.0])}, {"frames": 2}])).unwrap();
+            // Beside the line's middle, which is a pick of its own.
+            h.run(&json!([{"start": "sketch.dimension"}, {"click": at([17.5, 10.0])}, {"frames": 2}])).unwrap();
             assert!(crate::dim_view::editing(), "{place:?} {units}: {:?}", h.app.status);
             h.run(&json!([{"text": first.0}, {"key": "Enter"}, {"key": "Escape"}, {"frames": 3}])).unwrap();
             let is = |h: &Harness, want: (&str, &str, f64)| {
@@ -527,14 +532,15 @@ fn changing_one_sheet_dimension_leaves_its_twin() {
 #[test]
 fn escape_twice_never_deletes_a_model_sketch_with_the_same_number() {
     let mut h = sketching_after(Place::Sheet, |h| {
-        for _ in 0..16 {
-            h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
-            h.app.run("sketch.finish", json!({})).unwrap();
-        }
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
     });
     h.app.preferences.escape_twice_finishes_sketch = true;
     let number = crate::sketch_view::tool_sketch(&h.app).expect("a sketch is open").id();
-    assert!(h.app.session.doc.sketch(number).is_ok(), "no sketch of the model is numbered {number}: the test proves nothing");
+    // Numbers are drawn at random: the model's sketch is given the sheet sketch's.
+    let model = h.app.session.doc_mut().features.iter_mut().find(|f| matches!(f.kind, FeatureKind::Sketch { .. })).unwrap();
+    model.id = number;
+    assert!(h.app.session.doc.sketch(number).is_ok());
     let features = h.app.session.doc.features.len();
     h.run(&json!([{"key": "Escape"}, {"key": "Escape"}, {"frames": 3}])).unwrap();
     assert!(h.app.session.active_sheet_sketch.is_none(), "Esc twice finishes the sketch");
@@ -656,7 +662,8 @@ fn the_hatch_button_fills_the_closed_shape_clicked() {
         h.app.run("drawing.fill.edit", json!({"fill": ids::encode(made[0].0), "paint": {"kind": "solid"}})).unwrap();
         h.frames_after_preview(4);
         h.run(&json!([{"click": ring}, {"frames": 60}])).unwrap();
-        assert_eq!((fills(&h).len(), &fills(&h)[0].2), (2, &made[0].2), "{place:?}: a filled shape takes the card's paint");
+        let paint = h.app.session.drawing("test").unwrap().sheet_fill(made[0].0).unwrap().paint.clone();
+        assert_eq!((fills(&h).len(), &paint), (2, &made[0].2), "{place:?}: a filled shape takes the card's paint");
 
         let finish = h.widget("Finish").expect("the card's Finish");
         h.run(&json!([{"click": finish}, {"frames": 3}])).unwrap();
@@ -751,10 +758,15 @@ fn a_fill_takes_another_shape_of_its_sketch() {
         h.frames_after_preview(4);
         let [first, second, third] = [11.0, 41.0, 71.0].map(|x| on_page(&mut h, x, 7.0));
         let beside = on_page(&mut h, 25.0, 7.0);
-        h.run(&json!([{"click": first}, {"frames": 60}, {"click": third}, {"frames": 60}, {"key": "Escape"}, {"frames": 60}])).unwrap();
-        let shapes = |h: &Harness| -> Vec<_> { h.app.session.drawing("test").unwrap().fills.iter().map(|fill| fill.boundary.clone()).collect() };
-        let (was, before) = (fills(&h), shapes(&h));
+        h.run(&json!([{"click": first}, {"frames": 60}])).unwrap();
+        let one = fills(&h)[0].0;
+        h.run(&json!([{"click": third}, {"frames": 60}, {"key": "Escape"}, {"frames": 60}])).unwrap();
+        let was = fills(&h);
         assert_eq!(was.len(), 2, "{place:?}");
+        let two = was.iter().find(|fill| fill.0 != one).unwrap().0;
+        // As they were made: the drawing keeps them in the order of their random ids.
+        let shapes = |h: &Harness| [one, two].map(|id| h.app.session.drawing("test").unwrap().sheet_fill(id).unwrap().boundary.clone());
+        let before = shapes(&h);
         let steps = h.app.session.undo.len();
         let button = tr!("ui.drawing_fill_tool.change_shape");
         let press = |h: &mut Harness| {
@@ -862,7 +874,7 @@ fn the_sheet_sketch_button_asks_what_to_sketch_on() {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let size = solidcraft_engine::drawing_scene::extract(&mut h.app.session, sheet).unwrap().scene.size_mm;
     let at = |x: f64, y: f64| [paper.left() + paper.width() * (x / size.x) as f32, paper.bottom() - paper.height() * (y / size.y) as f32];
-    let (on_view, beside) = (at(155.0, 152.0), at(150.0, 220.0));
+    let (on_view, beside) = (at(155.0, 150.5), at(150.0, 220.0));
 
     for (what, click, expected) in [
         ("on the view", json!({"click": on_view}), Owner::View(view)),

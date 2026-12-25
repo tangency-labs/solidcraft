@@ -589,7 +589,8 @@ fn boxed_hit(objects: &[SheetObject], point_mm: Vec2, band_mm: f64) -> Option<(f
 
 /// What a click at `point_mm` takes on a sheet of `d` drawn as `scene`: a sketch by its lines, within
 /// `band_mm`, else the smaller of the fill painted there, by the area it paints, and what [`hit`]
-/// finds. A line gives way to text and tables drawn there, never to the box round a view, a dimension
+/// finds. A fill on a view's own sketch is taken before that view, however small the view: it lies on
+/// the view. A line gives way to text and tables drawn there, never to the box round a view, a dimension
 /// or a picture, so a sketch over a view can be picked and the view inside it still can. A fill is only
 /// where its region of `fills` is, so the hole in one is not it. Only the sketches and fills whose box
 /// holds the point have their lines and regions measured.
@@ -607,8 +608,10 @@ pub fn pick(d: &Drawing, scene: &Scene, objects: &[SheetObject], fills: &[FillSt
             continue;
         }
         let area = region.area();
+        let owner = d.sheet_fill(object.object).and_then(|fill| d.sheet_sketch(fill.sketch)).and_then(|sketch| sketch.owner.view());
+        let on_its_view = under.is_some_and(|hit| hit.kind == ObjectKind::View && owner == Some(hit.object));
         // `<=`: of two the same size, the one painted later is on top.
-        if smallest.is_none_or(|smallest| area <= smallest) {
+        if on_its_view || smallest.is_none_or(|smallest| area <= smallest) {
             smallest = Some(area);
             under = Some(Hit { object: object.object, kind: ObjectKind::Fill, on_edge: false });
         }
