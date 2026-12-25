@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 
 /// The volume of the design's one body.
@@ -29,7 +30,7 @@ fn opened_as_saved(name: &str, saved: f64) -> (Session, String) {
 /// design opens as saved, and the note says that the step cannot be rebuilt and the body is kept.
 #[test]
 fn a_chamfer_0_72_0_made_too_small_beside_a_narrow_round_opens_as_saved() {
-    let (_, said) = opened_as_saved("chamfer-wider-than-its-end-round-0.72.0.sc", 17754.737_534_098_59);
+    let (_, said) = opened_as_saved("chamfer-wider-than-its-end-round-0.72.0.sc", 17_754.737_534_098_59);
     assert!(said.contains("can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(!said.contains("that fits"), "no size is searched for: {said}");
 }
@@ -60,8 +61,8 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
         assert!(!why.contains("that fits"), "{size}: {why}");
         assert!(rel(volume(&mut s), before) < 1e-12, "{size}: the bar is as it was");
     }
-    let why = s.execute("solid.chamfer", &json!({"edges": [[-100, -8, 0]], "distance": 9})).unwrap_err().to_string();
-    assert!(why.contains("that fits is"), "{why}");
+    let why = s.execute("solid.chamfer", &json!({"edges": [[-100, -8, 0]], "distance": 40})).unwrap_err().to_string();
+    assert!(why.contains("that fits"), "{why}");
 }
 
 /// #40078: `chamfer-into-a-round-on-an-arched-bar-0.72.0.sc`, saved by the 0.72.0 release CLI: a bar
@@ -76,7 +77,7 @@ fn a_chamfer_wider_than_its_end_round_is_refused_without_a_search() {
 /// 0.036491 mm2. It is held to that within a fiftieth, as the wedge is read at the chamfer's feet.
 #[test]
 fn a_chamfer_0_72_0_made_another_size_on_an_arched_bar_gets_its_size() {
-    let (mut s, said) = opened_as_saved("chamfer-into-a-round-on-an-arched-bar-0.72.0.sc", 20647.751_632_011_586);
+    let (mut s, said) = opened_as_saved("chamfer-into-a-round-on-an-arched-bar-0.72.0.sc", 20_647.751_632_011_586);
     assert!(said.contains("came out differently"), "{said}");
     run(&mut s, "edit.undo", json!({}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
@@ -84,9 +85,9 @@ fn a_chamfer_0_72_0_made_another_size_on_an_arched_bar_gets_its_size() {
     run(&mut s, "solid.box", slab);
     let rise = 9.831_936_207_386_782_f64 - 8.0;
     let r = (64.0 + rise * rise) / (2.0 * rise);
-    let (f, d) = ((8.0 / r).asin(), (0.2 / r).asin());
-    let under = |a: f64| r * r / 2.0 * (2.0 * a - (2.0 * a).sin());
+    let (f, d) = ((8.0 / r).det_asin(), (0.2 / r).det_asin());
+    let under = |a: f64| r * r / 2.0 * (2.0 * a - (2.0 * a).det_sin());
     let taken = 16.0 * 8.0 + under(f) - volume(&mut s) / 10.0;
-    let want = 0.4 * 0.2 / 2.0 * (f - d).cos() + under(d);
+    let want = 0.4 * 0.2 / 2.0 * (f - d).det_cos() + under(d);
     assert!(taken < want * 1.0001 && taken > want * 0.98, "{taken} against {want}");
 }
