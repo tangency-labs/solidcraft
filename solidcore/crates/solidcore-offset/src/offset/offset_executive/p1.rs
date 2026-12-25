@@ -130,6 +130,7 @@ use crate::nurbs::knots::Side;
 use crate::offset::offset_geometry_creation::{MateSsiAhead, OffsetGeometryCreation, SsiData};
 
 use crate::query::curve_surface_gap::point_face_gap_bound;
+use crate::surface::offset_definition::{give_wider_base, OffsetDefinition};
 use crate::surface::offset_surface::OffsetSurface;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -1616,6 +1617,38 @@ impl OffsetExecutive {
         approximation_tol_3d: f64,
         notifications: &mut NotificationStores<'_>,
     ) -> Result<()> {
+        Self::replace_implicit_offsets_of(kernel, brep, approximation_tol_3d, &[], notifications)
+    }
+
+    /// [`Self::replace_implicit_offsets`], where the faces' offsets were asked of the surfaces
+    /// `asked` (not upstream, solidcraft#40841): the net of a face on one of them keeps as its
+    /// definition's base that surface's own base, as far as it goes and not cut to the face
+    /// ([`keep_the_whole_base`]). The nets are the same with and without.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::replace_implicit_offsets`].
+    pub fn replace_implicit_offsets_of(
+        kernel: &mut Kernel,
+        brep: &mut Brep,
+        approximation_tol_3d: f64,
+        asked: &[OffsetSurface],
+        notifications: &mut NotificationStores<'_>,
+    ) -> Result<()> {
+        // (#40841) the bases as the operation carried them on, before the shrink cuts them
+        let mut carried_on: BTreeMap<FaceId, Surface> = BTreeMap::new();
+        if !asked.is_empty() {
+            for f in bp1::faces(brep, None)? {
+                if let Some(SurfaceKind::OffsetSurface(offset)) =
+                    brep.face(f)?.surface.as_ref().map(Surface::kind)
+                {
+                    let base = offset
+                        .extended_base_surface()
+                        .unwrap_or_else(|| offset.base_surface());
+                    carried_on.insert(f, base.clone());
+                }
+            }
+        }
         // remove curve and surface portions not used by edges and faces (status
         // ignored upstream)
         shrink_geometry(kernel, brep)?;
@@ -1666,6 +1699,12 @@ impl OffsetExecutive {
             }
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
+        }
+
+        for (f, net, _) in &mut fix {
+            if let Some(base) = carried_on.get(f) {
+                keep_the_whole_base(kernel, net, base, asked, approximation_tol_3d)?;
+            }
         }
 
         // for every face that had an approximate surface built for an exact offset
@@ -4916,6 +4955,67 @@ pub fn certified_offset_surface_with_joints(
 ) -> Result<(Surface, f64, bool)> {
     // as [`certified_offset_surface`]: sampled with "Certify geometry" off
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+}
+
+/// (not upstream, solidcraft#40841) Gives `net`, a face's certified net of an offset, the surface
+/// the offset was asked of as its definition's base: the base of the one of `asked` it is proved an
+/// offset of, whole. What a face moved out reaches past its walls is cut off the net, and a later
+/// offset back in needs it again. Where the face goes past that surface on some side, the base is
+/// `carried_on`, the same surface as the operation carried it on, over the face and the surface's
+/// own extent. Nothing is changed where no proof is found ([`give_wider_base`]).
+///
+/// # Errors
+///
+/// A cancel and an empty fuel tank; those of the surfaces' domains.
+fn keep_the_whole_base(
+    kernel: &Kernel,
+    net: &mut Surface,
+    carried_on: &Surface,
+    asked: &[OffsetSurface],
+    limit: f64,
+) -> Result<()> {
+    let Some(distance) = net.offset_definition().map(OffsetDefinition::distance) else {
+        return Ok(());
+    };
+    let used = net.natural_uv_domain_with_nurb(kernel)?;
+    for offset in asked {
+        if offset.offset_distance().to_bits() != distance.to_bits() {
+            continue;
+        }
+        let own = offset.base_surface();
+        let whole = own.natural_uv_domain_with_nurb(kernel)?;
+        if whole.contains_point(used.min(), 0.0) && whole.contains_point(used.max(), 0.0) {
+            if let Some(base) = bare_net(kernel, own)? {
+                if give_wider_base(kernel, net, base, limit)? {
+                    return Ok(());
+                }
+            }
+        }
+        // the face goes past the surface on some side: the two together
+        let mut base = carried_on.clone();
+        let there = base.natural_uv_domain_with_nurb(kernel)?;
+        let mut both = there.intersect(&whole.union(&used))?;
+        if crate::error::ignored(base.trim_with_domain(kernel, &mut both))?.is_none() {
+            continue;
+        }
+        if let Some(base) = bare_net(kernel, &base)? {
+            if give_wider_base(kernel, net, base, limit)? {
+                return Ok(());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The NURBS form of `surface` as a surface of its own, as an offset's definition keeps its base.
+fn bare_net(kernel: &Kernel, surface: &Surface) -> Result<Option<Surface>> {
+    Ok(as_b_spline(kernel, surface)?
+        .and_then(|form| form.gw_nurb().cloned())
+        .map(|form| {
+            Surface::from(
+                crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(form, false),
+            )
+        }))
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
