@@ -101,6 +101,55 @@ pub(super) fn freeze(s: &Session, body: &ModelBody) -> Result<Frozen> {
     Ok(Frozen { payload: FrozenPayload::Step(step), faces, names, component })
 }
 
+/// The largest gap (mm) between an edge and its face that [`freeze_as_saved`] states in a record: a
+/// few times the 0.0027 mm of the worst round known (#39228), and too small to see. A body with a
+/// larger one goes the way it always has.
+const SAVED_GAP: f64 = 0.01;
+
+/// [`freeze`], for a body kept as an earlier version saved it. One with a gap that version let
+/// through (#39228) is refused as a record, and its STEP text can come back without the face at the
+/// gap: it is frozen as its own record with the gap stated as the edge's tolerance, where that
+/// comes back as it was saved and passes the check. Only a closed body is, and only opening a saved design asks for it.
+pub(super) fn freeze_as_saved(s: &Session, body: &ModelBody) -> Result<Frozen> {
+    let frozen = freeze(s, body);
+    let back = match &frozen {
+        Ok(Frozen { payload: FrozenPayload::Records(_), .. }) => true,
+        Ok(Frozen { payload: FrozenPayload::Step(step), .. }) => {
+            solidcraft_kernel::step_import_shared(step).is_ok_and(|read| matches!(read.bodies.as_slice(), [read] if comes_back(body, &read.body)))
+        }
+        Err(_) => false,
+    };
+    if back || body.body.is_surface() {
+        return frozen;
+    }
+    let stated = || {
+        let entry = solidcraft_kernel::NativeRecordBody { name: body.name.clone(), body: &body.body, issues: Vec::new() };
+        let (records, _) = solidcraft_kernel::records_from_bodies(&body.name, &[entry]).ok()?;
+        let records = solidcraft_kernel::records_stating_their_gaps(&records.0, SAVED_GAP)?;
+        let read = solidcraft_kernel::records_import(&records).ok()?;
+        // As [`try_freeze_native`] wants it: nothing to warn of, and a check that ran and passed.
+        let sound = |read: &solidcraft_kernel::Body| {
+            read.smlib_refusal().is_none() && matches!(solidcraft_kernel::failing_check(read).and_then(solidcraft_kernel::Checked::gate), Ok(None))
+        };
+        let kept = read.warnings.is_empty() && matches!(read.bodies.as_slice(), [read] if sound(&read.body) && comes_back(body, &read.body));
+        kept.then_some(records)
+    };
+    let Some(records) = stated() else { return frozen };
+    Ok(Frozen {
+        payload: FrozenPayload::Records(records),
+        faces: (0..body.body.face_count()).map(Some).collect(),
+        names: solidcraft_doc::naming::face_names(body),
+        component: s.doc.model_body_component(body),
+    })
+}
+
+/// Whether `read` is `body`'s shape.
+fn comes_back(body: &ModelBody, read: &solidcraft_kernel::Body) -> bool {
+    let mut again = body.clone();
+    again.body = read.clone();
+    super::open_saved_model::difference(body, Some(&again)).is_none()
+}
+
 /// The faces of the body that show a face appearance of the design (by index), each with a point on it.
 type LookPieces = Vec<(usize, Vec3)>;
 
