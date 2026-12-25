@@ -506,12 +506,14 @@ it off.
 Both tools work on an unrefined Form without Match or Form Surface, and Apply is
 one Undo step.
 
-With symmetry on, **Weld** of another Form keeps the symmetry when the joined
-cage still has it, as when the other Form continues both sides alike, and is
-refused otherwise. **Unweld** along a seam keeps it when the seam leaves two
-separate Forms that each have it, as a ring around a fuselage does that crosses
-the mirror plane; a cut along the mirror plane, and one that leaves both parts
-in one Form, are refused. Turn symmetry off first for those.
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
 
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which
