@@ -647,7 +647,7 @@ pub(crate) fn as_stored_within_tolerance_limit(body: Body) -> Result<Body> {
     if record.edges.iter().map(|e| e.tolerance).chain(record.vertices.iter().map(|v| v.tolerance)).all(|t| t <= most) {
         return Ok(body);
     }
-    let stored = decode_native_body(&encode_native_body(&body)?)?;
+    let stored = decode_native_body(&encode_native_body(&body)?)?.with_unchecked_faces(body.unchecked_faces());
     // The stored form leaves the import's note to the file around it; what the limit says of the
     // geometry comes first.
     if stored.import_note.is_none()
