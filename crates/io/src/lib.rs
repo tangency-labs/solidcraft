@@ -4206,6 +4206,59 @@ mod tests {
         assert!(export_named_step(&st, &[], &names, false, "t", &Metadata::default()).is_err());
     }
 
+    /// An IGES string holds ASCII only (#39408): the export says which body names it changed, and
+    /// bodies whose names differ keep names that differ, a plain name before a changed one.
+    #[test]
+    fn iges_names_the_bodies_it_renames_and_keeps_different_names_different() {
+        let (_, m) = model();
+        let written = |names: &[&str]| {
+            let mut st = (*m.state()).clone();
+            let body = st.bodies[0].clone();
+            st.bodies = names
+                .iter()
+                .map(|name| {
+                    let mut b = body.clone();
+                    b.name = (*name).to_string();
+                    b
+                })
+                .collect();
+            let (bytes, notes) =
+                export_with_parts_noted(&st, &[], &[], Format::IGES, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap();
+            assert!(bytes.is_ascii(), "{names:?}");
+            // Each name property (406 form 15) in the file, its string as written.
+            let data: String = String::from_utf8(bytes).unwrap().lines().filter(|l| l.as_bytes()[72] == b'P').map(|l| l[..64].trim_end()).collect();
+            let in_file: Vec<String> =
+                data.split(';').filter_map(|e| e.strip_prefix("406,1,")).map(|n| n.split_once('H').unwrap().1.to_string()).collect();
+            (in_file, notes)
+        };
+
+        let (names, notes) = written(&["Gehäuse", "底板", "盖板"]);
+        assert_eq!(names, ["Geh_use", "__", "__ (2)"]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        for part in ["3 body names", "`Gehäuse` as `Geh_use`", "`底板` as `__`", "`盖板` as `__ (2)`"] {
+            assert!(notes[0].contains(part), "{part}: {notes:?}");
+        }
+
+        // A body that has the plain name keeps it, wherever it stands, and so does one that has
+        // the numbered name.
+        let (names, notes) = written(&["底板", "__ (2)", "__", "Lid"]);
+        assert_eq!(names, ["__ (3)", "__ (2)", "__", "Lid"]);
+        assert!(matches!(notes.as_slice(), [note] if note.contains("1 body name ") && note.contains("`底板` as `__ (3)`")), "{notes:?}");
+
+        // Bodies that share a name still share it, and plain names are written without a note.
+        assert_eq!(written(&["底板", "盖板", "底板"]).0, ["__", "__ (2)", "__"]);
+        assert_eq!(written(&["Plate", "Plate", "Lid"]), (["Plate", "Plate", "Lid"].map(String::from).to_vec(), Vec::new()));
+
+        // The first note stays short, and every renamed body is named once.
+        let many = ["一", "二", "三", "四", "五"];
+        let (names, notes) = written(&many);
+        assert_eq!(names, ["_", "_ (2)", "_ (3)", "_ (4)", "_ (5)"]);
+        assert!(notes[0].contains("5 body names") && notes[0].contains("and 2 more"), "{notes:?}");
+        for name in many {
+            assert_eq!(notes.iter().filter(|n| n.contains(&format!("`{name}`"))).count(), 1, "{name}: {notes:?}");
+        }
+    }
+
     /// A refusal of an all-mesh STEP or IGES export names the first three meshes and counts the
     /// rest (#25828): a few hundred mesh bodies made a message of thousands of characters.
     #[test]
