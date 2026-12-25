@@ -2531,7 +2531,7 @@ pub(crate) fn waits_for_rebuild(result: &Value) -> bool {
 
 /// A command that writes a file for the person, and says where it went once it has.
 fn writes_a_file(id: &str) -> bool {
-    matches!(id, "file.export" | "file.package" | "file.send_to_slicer" | "sheet.export_dxf" | "sheet.export_bend_table")
+    matches!(id, "file.export" | "file.export_step" | "file.package" | "file.send_to_slicer" | "sheet.export_dxf" | "sheet.export_bend_table")
 }
 
 /// What the person is told once a command that waited for the rebuild has run and written its
@@ -2539,6 +2539,10 @@ fn writes_a_file(id: &str) -> bool {
 fn say_after_rebuild(app: &mut SolveApp, id: &str, params: &Value, result: &Value) {
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
     match id {
+        "file.export_step" => {
+            let visible_only = params.get("visible_only").and_then(Value::as_bool).unwrap_or(false);
+            crate::toolbar::exported(app, path, result, visible_only);
+        }
         "file.export" => match params.get("format").and_then(Value::as_str) {
             Some("urdf") => crate::dialogs_urdf::report(app, path, result),
             Some("sdf") => crate::dialogs_sdf::report(app, path, result),
@@ -2549,7 +2553,8 @@ fn say_after_rebuild(app: &mut SolveApp, id: &str, params: &Value, result: &Valu
         },
         "file.package" => crate::dialogs_package::report(app, path, result),
         "file.send_to_slicer" => crate::dialogs_save_mesh::after_send(app, params.clone(), result),
-        _ => crate::dialogs_sheet::report_flat(app, path, result),
+        "sheet.export_dxf" | "sheet.export_bend_table" => crate::dialogs_sheet::report_flat(app, path, result),
+        _ => {}
     }
 }
 
@@ -2558,7 +2563,6 @@ fn say_dropped(app: &mut SolveApp, params: &Value) {
     let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
     let text = tr!(language, "file_load.export_dropped", path = &crate::display_user_path(path));
-    app.messages.push(&text, true, crate::now_ms());
     app.set_localized_status(text, true);
 }
 
@@ -5973,13 +5977,25 @@ M30
         let (line, error) = h.app.status.clone().map(|s| (s.0, s.2)).unwrap_or_default();
         assert!(line.starts_with("Exported ") && !error, "{line}");
 
+        // The toolbar's STEP export with options goes through `file.export_step`.
+        let step = h.dir.join("named.step").to_string_lossy().into_owned();
+        h.app.session.provisional = true;
+        export_command(&mut h.app, &step, "file.export_step", json!({}), true);
+        assert!(h.app.status.clone().unwrap_or_default().0.contains("rebuilding"));
+        assert!(!std::path::Path::new(&step).exists());
+        h.app.session.provisional = false;
+        run_after_rebuild(&mut h.app);
+        assert!(std::path::Path::new(&step).is_file(), "{:?}", h.app.status);
+        let line = h.app.status.clone().unwrap_or_default().0;
+        assert!(line.starts_with("Exported ") && line.contains("named.step"), "{line}");
+
         // The tab closed before the rebuild ended: nothing is written, and Messages says so.
         let lost = h.dir.join("lost.step").to_string_lossy().into_owned();
         h.app.rebuild_queue.push((u64::MAX, "file.export".into(), json!({"path": lost})));
         run_after_rebuild(&mut h.app);
         assert!(h.app.rebuild_queue.is_empty());
         assert!(!std::path::Path::new(&lost).exists());
-        assert!(h.app.messages.iter().any(|m| m.error && m.text.contains("Not exported") && m.text.contains("lost.step")));
+        assert!(h.app.messages.iter().any(|m| m.error && m.count == 1 && m.text.contains("Not exported") && m.text.contains("lost.step")));
     }
 
     #[test]

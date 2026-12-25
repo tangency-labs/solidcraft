@@ -1996,7 +1996,10 @@ fn export_flat_with_profile(app: &mut SolveApp, body: &str, dxf: Option<DxfExpor
             }
             match app.run(command, params) {
                 // Waiting for the rebuild: the status line says so, and it is said when written.
-                Ok(r) if crate::file_load::waits_for_rebuild(&r) => format!("Waiting to export {}", crate::display_user_path(&path)),
+                Ok(r) if crate::file_load::waits_for_rebuild(&r) => {
+                    let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+                    tr!(language, "file_load.export_waiting", path = &crate::display_user_path(&path))
+                }
                 Ok(r) => {
                     let shown = crate::display_user_path(&path);
                     report_flat(app, &path, &r);
