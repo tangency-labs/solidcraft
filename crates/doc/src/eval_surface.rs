@@ -1449,7 +1449,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         append_warning(
                             warning,
                             format!(
-                                "a section has corners: the surface runs through {BLEND_STATIONS} points of each section and may round them. The sections pair by position along their length, not corner to corner"
+                                "a section has corners: the surface runs through at least {BLEND_STATIONS} points of each section and may round them. The sections pair by position along their length, not corner to corner"
                             ),
                         );
                     }

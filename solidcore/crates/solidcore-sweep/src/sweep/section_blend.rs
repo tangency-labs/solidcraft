@@ -17,8 +17,9 @@ use cad_geom::loop_match::{
 
 use crate::curve::curve::{Curve, CurveKind};
 use crate::geom::extent1d::Extent1d;
-use crate::math::{det, Point3, Vec3};
+use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{self, p1 as eu};
 use crate::topology::{edge, Brep, EdgeId, EdgeuseId, FaceId};
 use crate::{Kernel, Result, SolidError};
@@ -325,6 +326,39 @@ impl ClosedSection {
         }
         out.extend(out.first().copied());
         Ok(out)
+    }
+
+    /// Whether the section has a corner, which no curve through its stations follows.
+    #[must_use]
+    pub fn has_corners(&self) -> bool {
+        !self.corners.is_empty()
+    }
+
+    /// The furthest the end `u` of a blend through the section, started at `place` with
+    /// `stations` stations, lies from the section: read at the quarters between two stations, from
+    /// the blend's point to the section's at the same share of its length. The nearest point of
+    /// the section can only be nearer.
+    ///
+    /// # Errors
+    /// Those of the arc lengths and evaluations; a cancelled call.
+    pub fn strays(
+        &self,
+        k: &Kernel,
+        place: Placement,
+        stations: usize,
+        blend: &Surface,
+        u: f64,
+    ) -> Result<f64> {
+        let parts = 4 * stations.saturating_sub(1);
+        let mut most = 0.0f64;
+        for i in (0..parts).filter(|i| i % 4 != 0) {
+            k.check_cancelled(OP_CLOSED)?;
+            #[allow(clippy::cast_precision_loss)] // at most four times MAX_STATIONS
+            let share = i as f64 / parts as f64;
+            let there = blend.evaluate_point(k, Point2::new(u, share))?;
+            most = most.max(self.stop(k, place.share(share))?.p.distance(there));
+        }
+        Ok(most)
     }
 }
 

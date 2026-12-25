@@ -1968,13 +1968,19 @@ fn kept_a_surface(body: Body) -> Result<Body> {
     Ok(out)
 }
 
+/// How far apart two edges may lie for a stitch asked for no tolerance to sew them, of bodies the
+/// largest of which is `size` across.
+pub(crate) fn stitch_reach(size: f64) -> f64 {
+    size * 1e-6 + 1e-6
+}
+
 fn stitch_using(bodies: &[&Body], tol: f64, requested: bool, stays_surface: bool) -> Result<Body> {
     crate::checks::stitch(bodies.len())?;
     for b in bodies {
         b.require_brep("stitch")?;
     }
     let size = bodies.iter().map(|b| b.size()).fold(0.0, f64::max);
-    let tol = if tol.is_finite() && tol > 0.0 { tol } else { size * 1e-6 + 1e-6 };
+    let tol = if tol.is_finite() && tol > 0.0 { tol } else { stitch_reach(size) };
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let parts = parts.with_unchecked(&offsets, &bodies.iter().map(|b| b.unchecked_faces()).collect::<Vec<_>>());

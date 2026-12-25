@@ -132,7 +132,9 @@ pub fn section_closes(body: &Body, edges: &[Vec3]) -> Result<bool> {
 ///
 /// solidcore reads and pairs the sections ([`solidcore_ops::sweep::railed::closed_loft`]): the way
 /// a section is drawn round and where it starts make no difference. A corner is rounded by the
-/// curve through the `samples` stations of its section, except at the sheet's own seam.
+/// curve through the `samples` stations of its section, except at the sheet's own seam. A body's
+/// edges without corners at either end get more stations where the sheet would otherwise lie too far
+/// from them for a stitch to sew the two.
 pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity; 2], crown: [f64; 2], samples: usize) -> Result<(Body, bool)> {
     let ends = end_orders(orders)?;
     // Each body's form first: the sections below borrow them.
@@ -154,7 +156,14 @@ pub fn closed_loft(sections: &[ClosedLoftSection<'_, Body>], orders: [Continuity
             None => railed::ClosedSection::Curves { curves: curves.clone(), chords: chords.clone() },
         })
         .collect();
-    let made = railed::closed_loft(&closed, ends, crown, samples).map_err(|e| match e {
+    let follow = sections
+        .iter()
+        .filter_map(|section| match section {
+            ClosedLoftSection::Edges { body, .. } => Some(crate::surfaces::stitch_reach(body.size())),
+            ClosedLoftSection::Curves { .. } => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    let made = railed::closed_loft(&closed, ends, crown, samples, follow).map_err(|e| match e {
         // solidcore says what to change; its routine's name is not the user's.
         solidcore_ops::Error::Refused { reason, .. } => KernelError::Invalid(reason.into()),
         e => crate::body::ops_failure("loft blend", e),
