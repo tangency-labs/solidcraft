@@ -484,6 +484,21 @@ pub fn set_tolerance(
 ///
 /// Those of [`set_tolerance`]; [`SolidError::NotFound`] for a dangling id.
 pub fn cover_widest_tolerance(k: &Kernel, b: &mut Brep) -> Result<bool> {
+    let widest = widest_tolerance(b)?;
+    let ratio = crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
+    if !widest.is_finite() || widest < ratio * b.tolerance() {
+        return Ok(false);
+    }
+    set_tolerance(k, b, widest * 1.01 / ratio, true, true)?;
+    Ok(true)
+}
+
+/// Not upstream: the widest tolerance of `b`'s faces, edges and vertices; 0 for a body with none.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+pub fn widest_tolerance(b: &Brep) -> Result<f64> {
     let mut widest = 0.0_f64;
     for f in brep_faces(b)? {
         widest = widest.max(b.face(f)?.tolerance);
@@ -494,12 +509,7 @@ pub fn cover_widest_tolerance(k: &Kernel, b: &mut Brep) -> Result<bool> {
     for v in brep_vertices(b, None)? {
         widest = widest.max(b.vertex(v)?.tolerance);
     }
-    let ratio = crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
-    if !widest.is_finite() || widest < ratio * b.tolerance() {
-        return Ok(false);
-    }
-    set_tolerance(k, b, widest * 1.01 / ratio, true, true)?;
-    Ok(true)
+    Ok(widest)
 }
 
 // ---- UV trim curves -----------------------------------------------------------------------
@@ -853,6 +863,26 @@ pub(crate) mod seeded {
     }
 }
 
+/// How often [`restore_decoded_attributes`] has gone through a B-rep's attributes, for the
+/// tests of the callers that must not do it for each edit they make. Counted as [`seeded`] is.
+#[cfg(test)]
+pub(crate) mod restored {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note() {
+        CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// The calls on this thread since the last [`take`].
+    pub(crate) fn take() -> u64 {
+        CALLS.with(|c| c.replace(0))
+    }
+}
+
 impl NotifyArg {
     fn object_ref(self, env: &NotifyEnv<'_>) -> ObjectRef {
         match self {
@@ -1139,10 +1169,23 @@ impl ArenaNotifyState {
     /// ([`reseed_records`](crate::topology::brep::p3::reseed_records)). `serial` is `b`'s
     /// serial in the context the edit notifies through, if it has one.
     pub(crate) fn reusing(
-        mut records: crate::topology::topology::NotifyRecords,
+        records: crate::topology::topology::NotifyRecords,
         b: &mut Brep,
         serial: Option<u64>,
     ) -> Self {
+        let mut state = Self {
+            records,
+            attributes: AttributeStore::default(),
+        };
+        state.ready_for_next_edit(b, serial);
+        state
+    }
+
+    /// Makes the records those [`Self::new`] makes for `b` as it now is, visiting only what
+    /// changed ([`Self::reusing`]), and leaves the attributes held: for a run of edits of `b`
+    /// under one state, which gives `b` its attributes back once
+    /// ([`Self::restore_attributes`] looks at every attributed object).
+    pub(crate) fn ready_for_next_edit(&mut self, b: &mut Brep, serial: Option<u64>) {
         use crate::topology::loopuse::{entity_of_notify_key, notify_ref};
         let scheme = crate::topology::brep::p3::KeyScheme {
             key_of: &notify_ref,
@@ -1150,11 +1193,7 @@ impl ArenaNotifyState {
             brep_key: notify_ref(EntityRef::Brep(BrepId::from_index(0))).key,
             serial,
         };
-        crate::topology::brep::p3::reseed_records(&mut records, b, &scheme);
-        Self {
-            records,
-            attributes: AttributeStore::default(),
-        }
+        crate::topology::brep::p3::reseed_records(&mut self.records, b, &scheme);
     }
 
     /// The records, for [`Self::with_attributes_of_reusing`].
@@ -1393,6 +1432,8 @@ pub(crate) fn restore_decoded_attributes(
     decode: &dyn Fn(ObjectKey) -> Option<EntityRef>,
 ) -> Result<()> {
     if !store.attributed_objects().is_empty() {
+        #[cfg(test)]
+        restored::note();
         let live = &*b;
         let listed = ListedFlags::of(live);
         store.retain_rekeyed(&|key| {
@@ -1939,14 +1980,15 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// start ([`OrientType::Same`]) or end ([`OrientType::Opposite`]) and its known
 /// intersection `hit` with the B-rep, found by stepping `10 * GetTolerance()` along
 /// the curve and sectoring the face, the edge's radial sectors, or the faces and edges
-/// around the vertex hit (voting for the most frequent region). `None` when the vote
+/// around the vertex hit (each voting for a region). `None` when the vote
 /// finds no region.
 ///
 /// # Errors
 ///
 /// `SM_ERR` for a hit that is not a face, edge or vertex, for an edge whose sectoring
 /// finds no edge use, and for a vertex use that is neither an edge nor a loop vertex
-/// use; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
+/// use; (not upstream) [`QueryFailure::VertexSectorsDisagree`] for a vertex hit whose
+/// votes name more than one region; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
 ///
@@ -2096,6 +2138,16 @@ pub fn local_curve_sector<'e>(
                 }
             }
 
+            // Not upstream (#36299): each edge's vote reads the curve against that edge's two
+            // faces alone, which bound the space round the vertex only near the edge. A curve
+            // leaving the vertex away from an edge (across the end of a seam between tangent
+            // faces, under the face that ends it) can lie on the far side of that edge's faces
+            // and still in the material, and the edge then votes for the wrong region. Votes
+            // naming more than one region say no region for certain, and the caller fires its
+            // next ray, as for a ray grazing an edge.
+            if regions.len() > 1 {
+                return Err(SolidError::query(OP, QueryFailure::VertexSectorsDisagree));
+            }
             p1::find_highest_vote(&regions, &votes)
         }
         _ => Err(SolidError::topology(OP, TopologyFailure::HitNotOnBoundary)),
@@ -2194,7 +2246,10 @@ fn shared_boundary_of_faces(
 /// What [`ray_fire`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RayFireResult {
-    /// `rpRegionOfPoint`: the region containing the ray's start point.
+    /// `rpRegionOfPoint`: the region containing the ray's start point. (Not upstream)
+    /// `None` from [`ray_fire_kept`] at a vertex hit whose votes name more than one region
+    /// ([`QueryFailure::VertexSectorsDisagree`]): no region holds the start for certain, and
+    /// the hit still stands.
     pub region: Option<RegionId>,
     /// `rRayIntersection`: the best ray/B-rep intersection (unknown when the ray hits
     /// nothing).
@@ -2217,7 +2272,8 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// `owner_of` as in [`BrepObjects`](crate::topology::brep_cache::BrepObjects)) and classifies
 /// the start point: the infinite region (or the first region when there is none) when
 /// nothing is hit, else the region [`local_curve_sector`] finds stepping back from the
-/// closest, lowest dimensional hit along the ray. `answer_limit` bounds the distance
+/// closest, lowest dimensional hit along the ray. A hit on a face within the B-rep's tolerance
+/// of its boundary is one on the boundary (not upstream). `answer_limit` bounds the distance
 /// searched (`pOptAnswerLimit`).
 ///
 /// # Errors
@@ -2225,7 +2281,10 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// `SM_ERR` when the best hit is closer than `SM_EFF_ZERO * (1 + max |start|)`, and (not
 /// upstream) [`QueryFailure::TangentAlongEdge`] when it is on a curved edge the ray grazes
 /// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
-/// a non-wire edge in the surface of one of the edge's faces, so the caller fires another ray;
+/// a non-wire edge in the surface of one of the edge's faces, and (not upstream)
+/// [`QueryFailure::VertexSectorsDisagree`] when it is on a vertex whose edges and faces vote
+/// for different regions ([`local_curve_sector`]; [`ray_fire_kept`] returns that hit with no
+/// region instead), so the caller fires another ray;
 /// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
@@ -2248,6 +2307,7 @@ pub fn ray_fire(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        SplitVertexVote::Refuse,
         |mut b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2270,11 +2330,15 @@ pub fn ray_fire(
 /// of `b` in the same state, and keeps those it makes for the next
 /// ([`crate::query::brep::solve_mutable_brep_point_kept`]; upstream's
 /// `smsurf_GetSurfaceCache` finds a face's cache an earlier ray fire made): the same answer,
-/// without each face's trimmed cache made again for each ray.
+/// without each face's trimmed cache made again for each ray. (Not upstream) It answers the
+/// ray's hit: at a vertex hit whose votes name more than one region the hit is returned
+/// with no region (`region` `None`) instead of [`QueryFailure::VertexSectorsDisagree`]. Its
+/// caller, the body's ray fire, reads the hit alone; the point classification and region
+/// nesting, which read the region, fire their next ray on the refusal.
 ///
 /// # Errors
 ///
-/// As [`ray_fire`].
+/// As [`ray_fire`], except [`QueryFailure::VertexSectorsDisagree`].
 #[allow(clippy::too_many_arguments)] // one upstream routine
 pub fn ray_fire_kept<'e>(
     k: &Kernel,
@@ -2296,6 +2360,7 @@ pub fn ray_fire_kept<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        SplitVertexVote::KeepHit,
         |b, point, options| {
             let identity = crate::query::brep::BrepIdentity {
                 brep_id,
@@ -2309,16 +2374,27 @@ pub fn ray_fire_kept<'e>(
     )
 }
 
+/// What a ray fire does at a vertex hit whose votes name more than one region
+/// ([`QueryFailure::VertexSectorsDisagree`] from [`local_curve_sector`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SplitVertexVote {
+    /// The fire fails, so a caller that reads the region fires its next ray.
+    Refuse,
+    /// The hit is returned with no region, for a caller that reads the hit alone.
+    KeepHit,
+}
+
 /// Shared numeric ray selection and sector classification; the caller supplies the
 /// solve's geometry access, including mutable lazy preparation when available.
-pub(crate) fn ray_fire_with_solver<'e>(
+fn ray_fire_with_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
     start: Point3,
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    solve: impl FnOnce(
+    split_vote: SplitVertexVote,
+    solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2327,7 +2403,7 @@ pub(crate) fn ray_fire_with_solver<'e>(
     let b = b.into();
     // (the loose box, `tight` off: it only reads the B-rep)
     let bbox = qbrep::calculate_bounding_box(k, &*b, BoundingBoxOptions::default())?;
-    ray_fire_with_bbox_and_solver(
+    ray_fire_split_vote(
         k,
         b,
         bbox,
@@ -2335,10 +2411,14 @@ pub(crate) fn ray_fire_with_solver<'e>(
         direction,
         ray_zone_tol_3d,
         answer_limit,
+        split_vote,
         solve,
     )
 }
 
+/// [`ray_fire`] over the B-rep's box `bbox` and the caller's solve, for the callers that read
+/// the region (the point classification, region nesting): a vertex hit whose votes name more
+/// than one region fails with [`QueryFailure::VertexSectorsDisagree`].
 pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     k: &Kernel,
     b: impl Into<BrepEdit<'e>>,
@@ -2347,7 +2427,35 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
     direction: Vec3,
     ray_zone_tol_3d: f64,
     answer_limit: Option<f64>,
-    solve: impl FnOnce(
+    solve: impl FnMut(
+        BrepEdit<'_>,
+        Point3,
+        TopologySolveOptions<'_>,
+    ) -> Result<crate::geom::solution_array::SolutionArray<CacheObject>>,
+) -> Result<RayFireResult> {
+    ray_fire_split_vote(
+        k,
+        b,
+        bbox,
+        start,
+        direction,
+        ray_zone_tol_3d,
+        answer_limit,
+        SplitVertexVote::Refuse,
+        solve,
+    )
+}
+
+fn ray_fire_split_vote<'e>(
+    k: &Kernel,
+    b: impl Into<BrepEdit<'e>>,
+    bbox: Extent3d,
+    start: Point3,
+    direction: Vec3,
+    ray_zone_tol_3d: f64,
+    answer_limit: Option<f64>,
+    split_vote: SplitVertexVote,
+    mut solve: impl FnMut(
         BrepEdit<'_>,
         Point3,
         TopologySolveOptions<'_>,
@@ -2470,12 +2578,47 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
         }
     }
 
+    // Not upstream: the same boundary where only one of the faces ending there reports the ray.
+    // A ray level with the lowest edge of a leaning wall passes it 1e-10 off: beyond the ray's own
+    // tolerance (1e-12 from a boolean), so the edge is no hit, and off both of its faces, one of
+    // which the solve still takes for met. That face alone says the start is on its material side,
+    // where the edge's sectors say it is beside the wall.
+    let mut hit_tol = ray_zone_tol_3d;
+    if intersection.point_class() == PointClassType::Face {
+        let tolerance_3d = ray_zone_tol_3d.max(b.tolerance());
+        let boundary = solve(
+            b.reborrow(),
+            start + best.start.solution_value * ray,
+            TopologySolveOptions {
+                operation: SolverOperation::Intersect,
+                requested: SolutionRequested::Single,
+                tolerance_3d,
+                best_answer_so_far_sq: 0.0,
+                opt_vectors: &[],
+            },
+        )?;
+        if let Some(on) = boundary.get(0) {
+            let object = cache_entity(on.objects[0].ok_or(null_deref("null solution object"))?)?;
+            if matches!(object, EntityRef::Edge(_) | EntityRef::Vertex(_)) {
+                intersection.load_from_intersection(
+                    ray_zone_tol_3d,
+                    object,
+                    &on.start,
+                    0,
+                    best.start.solution_value,
+                )?;
+                intersection.set_gap_3d(best.start.solution_value);
+                hit_tol = tolerance_3d;
+            }
+        }
+    }
+
     // Not upstream (#22582): a ray that grazes a curved edge says nothing about the edge's
     // sectors, and the next ray is fired instead.
     if let (PointClassType::Edge, Some(EntityRef::Edge(e))) =
         (intersection.point_class(), intersection.object())
     {
-        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, ray_zone_tol_3d)? {
+        if ray_grazes_edge(k, &b, e, intersection.t_param(), ray, hit_tol)? {
             return Err(SolidError::query(OP, QueryFailure::TangentAlongEdge));
         }
     }
@@ -2513,7 +2656,17 @@ pub(crate) fn ray_fire_with_bbox_and_solver<'e>(
 
     // Classify from the end of the ray -- the point on the Edge -- back towards
     // the ray point: Orientation is Opposite.
-    let region = local_curve_sector(k, b, &line, &ivl, OrientType::Opposite, &intersection)?;
+    // (Not upstream) A vertex whose votes name more than one region leaves the start's region
+    // unknown, not the hit: a caller that reads the hit alone keeps it.
+    let region = match local_curve_sector(k, b, &line, &ivl, OrientType::Opposite, &intersection) {
+        Err(e)
+            if split_vote == SplitVertexVote::KeepHit
+                && matches!(e.query_failure(), Some(QueryFailure::VertexSectorsDisagree)) =>
+        {
+            None
+        }
+        sectored => sectored?,
+    };
     Ok(RayFireResult {
         region,
         intersection,

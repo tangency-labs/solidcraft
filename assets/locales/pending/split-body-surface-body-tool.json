@@ -1,42 +1,34 @@
 {
   "en": {
     "ui.split_body.tool_body_itself": "The body to split cannot be its own splitting tool.",
-    "ui.split_body.tool_body_no_face": "No face of {body} was found. Pick one of its faces as the splitting tool.",
-    "ui.split_body.tool_body_solid": "{body} is a solid. Pick a surface body, or a face of a solid, as the splitting tool."
+    "ui.split_body.tool_body_no_face": "No face of {body} was found. Pick one of its faces as the splitting tool."
   },
   "ar": {
     "ui.split_body.tool_body_itself": "لا يمكن أن يكون الجسم المراد تقسيمه أداة التقسيم الخاصة به.",
-    "ui.split_body.tool_body_no_face": "لم يُعثر على أي وجه في {body}. اختر أحد وجوهه كأداة للتقسيم.",
-    "ui.split_body.tool_body_solid": "{body} جسم مصمت. اختر جسمًا سطحيًا، أو وجهًا من جسم مصمت، كأداة للتقسيم."
+    "ui.split_body.tool_body_no_face": "لم يُعثر على أي وجه في {body}. اختر أحد وجوهه كأداة للتقسيم."
   },
   "de": {
     "ui.split_body.tool_body_itself": "Der zu teilende Körper kann nicht sein eigenes Teilungswerkzeug sein.",
-    "ui.split_body.tool_body_no_face": "Keine Fläche von {body} gefunden. Wählen Sie eine seiner Flächen als Teilungswerkzeug.",
-    "ui.split_body.tool_body_solid": "{body} ist ein Volumenkörper. Wählen Sie einen Flächenkörper oder eine Fläche eines Volumenkörpers als Teilungswerkzeug."
+    "ui.split_body.tool_body_no_face": "Keine Fläche von {body} gefunden. Wählen Sie eine seiner Flächen als Teilungswerkzeug."
   },
   "he": {
     "ui.split_body.tool_body_itself": "הגוף לפיצול לא יכול להיות כלי הפיצול של עצמו.",
-    "ui.split_body.tool_body_no_face": "לא נמצאה פאה של {body}. יש לבחור אחת מהפאות שלו ככלי הפיצול.",
-    "ui.split_body.tool_body_solid": "{body} הוא גוף מלא. יש לבחור גוף משטח, או פאה של גוף מלא, ככלי הפיצול."
+    "ui.split_body.tool_body_no_face": "לא נמצאה פאה של {body}. יש לבחור אחת מהפאות שלו ככלי הפיצול."
   },
   "ja": {
     "ui.split_body.tool_body_itself": "分割するボディをそれ自身の分割ツールにすることはできません。",
-    "ui.split_body.tool_body_no_face": "{body} の面が見つかりません。その面のひとつを分割ツールとして選択してください。",
-    "ui.split_body.tool_body_solid": "{body} はソリッドです。分割ツールにはサーフェスボディ、またはソリッドの面を選択してください。"
+    "ui.split_body.tool_body_no_face": "{body} の面が見つかりません。その面のひとつを分割ツールとして選択してください。"
   },
   "ko": {
     "ui.split_body.tool_body_itself": "분할할 바디는 자기 자신의 분할 도구가 될 수 없습니다.",
-    "ui.split_body.tool_body_no_face": "{body}의 면을 찾지 못했습니다. 그 면 중 하나를 분할 도구로 선택하세요.",
-    "ui.split_body.tool_body_solid": "{body}은(는) 솔리드입니다. 분할 도구로 서피스 바디 또는 솔리드의 면을 선택하세요."
+    "ui.split_body.tool_body_no_face": "{body}의 면을 찾지 못했습니다. 그 면 중 하나를 분할 도구로 선택하세요."
   },
   "vi": {
     "ui.split_body.tool_body_itself": "Thân cần tách không thể là công cụ tách của chính nó.",
-    "ui.split_body.tool_body_no_face": "Không tìm thấy mặt nào của {body}. Hãy chọn một mặt của nó làm công cụ tách.",
-    "ui.split_body.tool_body_solid": "{body} là thân đặc. Hãy chọn một thân bề mặt, hoặc một mặt của thân đặc, làm công cụ tách."
+    "ui.split_body.tool_body_no_face": "Không tìm thấy mặt nào của {body}. Hãy chọn một mặt của nó làm công cụ tách."
   },
   "zh": {
     "ui.split_body.tool_body_itself": "要分割的实体不能作为它自己的分割工具。",
-    "ui.split_body.tool_body_no_face": "未找到 {body} 的面。请选择它的一个面作为分割工具。",
-    "ui.split_body.tool_body_solid": "{body} 是实体。请选择曲面体或实体的一个面作为分割工具。"
+    "ui.split_body.tool_body_no_face": "未找到 {body} 的面。请选择它的一个面作为分割工具。"
   }
 }

@@ -78,7 +78,7 @@ only when the component has annotations. The existing 3D Notes move into it too.
 | Weld symbol record and strokes | `crates/feature-weld/src/symbol_drawing.rs` (KazW, #21761: `Weld`, `WeldSide`, `Kind`, `Size`, semantic `Side`, `Convention` as a rendering choice), `symbol_mark.rs`, `weld_symbol.rs`. These are the "weld marks" moved out of solidcore | The one weld symbol record and its paper strokes |
 | Weld symbols on screen | `ui-egui/src/weld_symbol_paint.rs` (paper → plane → screen mapping), `ui-egui/src/weld_panel/symbol.rs` (the weld's symbol editor) | One renderer and one editor. FCFs on a plane reuse the same mapping. Drawings have **no** weld symbol placement record yet: placed symbols (#13063) are generic |
 | Drafting profiles | `crates/doc/src/drafting_profile.rs`: built-ins `iso_129_1`, `iso_decimal_point`, `asme_y14_5` | The existing ISO/ASME choice, which also picks the weld symbol convention (4.6) |
-| Sheet-metal bends | `crates/doc/src/sheet.rs`: `BendInfo { angle_deg, radius, up, allowance, length, start, end }`, and the design's `AngleDisplay` (bend or included angle) that its bend notes use; `sheet.bend_table`; flat pattern views draw bend lines (`engine/src/drawing_view.rs`, `bend_dashes_mm`) | Everything a bend note says is already known |
+| Sheet-metal bends | `crates/doc/src/sheet.rs`: `BendInfo { angle_deg, radius, up, allowance, length, start, end }`, and the sheet rule's `AngleDisplay` (bend or included angle) that the DXF bend notes use; `sheet.bend_table`; flat pattern views draw bend lines (`engine/src/drawing_view.rs`, `bend_dashes_mm`) | Everything a bend note says is already known |
 | AP242 PMI in cadmpeg | `cadmpeg-ir` 0.6.12 `pmi.rs` (`PmiAnnotation`, `PmiTarget`, `PmiDefinition`: Datum, DatumSystem, DatumTarget, GeometricTolerance, Dimension, Presentation); `cadmpeg-codec-step` `reader/pmi.rs` and `export.rs` (`emit_pmi`) | The PMI arena #18275 refers to. It reads and writes semantic PMI |
 | STEP writer | `crates/kernel-solidcore/src/step_out.rs` | Our AP242 writer. It keeps the `ADVANCED_FACE` ids for each body and face, so PMI can point at them |
 | PMI test corpus | `solidcore/scripts/fetch-nist-pmi-corpus.sh` | The NIST CTC and FTC files that tholutz counted on #18275 |
@@ -268,7 +268,7 @@ Welds and bends already know everything their callouts say, so their callouts ar
 **Bend notes**
 
 - **Source:** the sheet-metal bend's `BendInfo` (`crates/doc/src/sheet.rs`): direction (`up`), `angle_deg` and
-  `radius`. The design's `bend_note_angles` says whether the angle reads as the bend angle or the included angle.
+  `radius`. The sheet rule's `angle_display` says whether the angle reads as the bend angle or the included angle.
 - **Text:** for example "UP 90° R2" or "DOWN 45° R1.5". It comes from one function shared by the DXF bend notes, 3D
   and drawings, so all three read the same.
 - **Reference:** the bend's inner face by persistent name, not the bend table's index. A note follows its bend

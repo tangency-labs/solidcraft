@@ -532,20 +532,40 @@ fn newly_failing<'a>(before: &Session, after: &'a Session) -> Option<&'a solidcr
 /// Publish a successful plugin transaction. Selection-only runs need a redraw and keep the live model.
 fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
     live.plugin_state.panels.clone_from(&computed.plugin_state.panels);
+    let analysis = computed.analysis;
+    let limits = computed.thickness_limits.clone();
     if changed_by(live, &computed) {
-        return live.accept_computed(computed);
+        live.accept_computed(computed)?;
+        adopt_analysis(live, analysis, limits);
+        return Ok(());
     }
     if live.selection != computed.selection || live.selection_all_bodies != computed.selection_all_bodies {
         live.selection = computed.selection;
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
+    adopt_analysis(live, analysis, limits);
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
         live.echo(message);
     }
     Ok(())
+}
+
+/// A surface analysis the run turned on stays on, as after the same command called directly: the
+/// activation counts even when the settings match the live ones, which decides what a later
+/// single-analysis policy keeps. (The run starts with none, so it cannot be seen turning one off.)
+fn adopt_analysis(live: &mut Session, analysis: Option<crate::SurfaceAnalysis>, limits: [Option<String>; 3]) {
+    let Some(analysis) = analysis else { return };
+    live.analysis = Some(analysis);
+    if matches!(analysis, crate::SurfaceAnalysis::Thickness { .. }) {
+        // The limits' expressions go with their values, so they follow the parameters.
+        live.thickness_limits = limits;
+    }
+    live.analyses_off(Some(analysis.command()));
+    live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
+    live.refresh_display();
 }
 
 /// Both the manifest and the user must approve a folder for the intended access.
@@ -626,16 +646,38 @@ pub struct Package {
     pub component: Vec<u8>,
 }
 
+/// The entry `name` of a plugin's runtime. A name it has none of is refused with the names it
+/// has, since a mistyped name in a call is the likely cause.
+pub(crate) fn declared_entry<'a>(runtime: &'a RuntimeManifest, name: &str) -> Result<&'a Entry> {
+    runtime.entries.iter().find(|e| e.name == name).ok_or_else(|| {
+        let shown: String = name.chars().take(64).collect();
+        let cut = if shown.len() < name.len() { "..." } else { "" };
+        let mut has: Vec<&str> = runtime.entries.iter().map(|e| e.name.as_str()).take(20).collect();
+        if runtime.entries.len() > has.len() {
+            has.push("...");
+        }
+        let has = if has.is_empty() { "no entries".to_string() } else { has.join(", ") };
+        error(format!("no entry `{shown}{cut}`; the plugin has {has}"))
+    })
+}
+
+/// A file of a package, read at most `max` bytes. What goes wrong names the file: the operating
+/// system's words ("No such file or directory") name none, so a removed or mistyped plugin gave
+/// no hint which plugin or file it was.
+fn read_package_file(path: &Path, max: usize) -> Result<Vec<u8>> {
+    solidcraft_io::vfs::read(&path.to_string_lossy(), max).map_err(|e| error(format!("could not read {}: {e}", path.display())))
+}
+
 /// Reads through the caller's existing file scope; no permissions are added here.
 pub fn read_package(path: &str) -> Result<Package> {
     let dir = Path::new(path);
     let folder = dir.file_name().and_then(|s| s.to_str()).ok_or_else(|| error("package needs an id folder"))?;
     let manifest_path = dir.join("plugin.json");
-    let bytes = solidcraft_io::vfs::read(&manifest_path.to_string_lossy(), MAX_MANIFEST_BYTES).map_err(|e| error(e.to_string()))?;
+    let bytes = read_package_file(&manifest_path, MAX_MANIFEST_BYTES)?;
     let manifest = parse_package_manifest(&bytes, folder, dir)?;
     let component = if let Some(runtime) = &manifest.runtime {
         let module_path = dir.join(&runtime.module);
-        solidcraft_io::vfs::read(&module_path.to_string_lossy(), runtime.max_component_bytes()).map_err(|e| error(e.to_string()))?
+        read_package_file(&module_path, runtime.max_component_bytes())?
     } else {
         Vec::new()
     };
@@ -773,7 +815,7 @@ pub fn update_dialog(
     complete: bool,
 ) -> Result<dialog::Update> {
     let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(runtime, entry)?;
     let schema = conditions::bind_file_conditions(&declared.input_schema, None)?;
     update_dialog_with_schema(session, package, entry, values, protected, complete, &schema)
 }
@@ -795,7 +837,7 @@ fn update_dialog_with_schema(
         return Err(HostError::PermissionDenied { permission: "plugin grants need re-approval".into() }.into());
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let baseline = dialog::apply(schema, values, protected, None, false)?.values;
     if !declared.dialog_hook {
         return dialog::apply(schema, &baseline, protected, None, complete).map_err(Into::into);
@@ -1023,7 +1065,7 @@ fn run_package(
     }
     let rt = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
     host_limits_for(session, &package.manifest.id, &package.approval).check(&rt.limits)?;
-    let declared = rt.entries.iter().find(|e| e.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let declared = declared_entry(rt, entry)?;
     let fields = craft_plugin::directory_read_fields(&declared.input_schema)?;
     let prepared = if declared.dialog_hook {
         let protected = params.as_object().map(|v| v.keys().cloned().collect()).unwrap_or_default();
@@ -1538,6 +1580,9 @@ impl PluginHost for SolidCraftHost {
             None => Ok(false),
         }
     }
+    fn hidden_beside_import(&self, folder: &Path, relative: &Path) -> bool {
+        solidcraft_io::vfs::hidden_beneath(folder, relative)
+    }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.clone()
     }
@@ -1622,10 +1667,7 @@ fn grant_covers_or(grants: &[FileGrant], path: &Path, write: bool, missing: impl
         .max_by_key(|(depth, _)| *depth)
         .map(|(_, relative)| relative)
         .ok_or_else(|| HostError::PermissionDenied { permission: missing() })?;
-    if relative.components().any(|c| {
-        let name = c.as_os_str().to_string_lossy();
-        name.starts_with('.') || (cfg!(windows) && name.eq_ignore_ascii_case("AppData"))
-    }) {
+    if relative.components().any(|c| solidcraft_io::vfs::hidden(c.as_os_str())) {
         return Err(HostError::PermissionDenied { permission: "hidden file path requires an explicit caller scope grant".into() });
     }
     Ok(())

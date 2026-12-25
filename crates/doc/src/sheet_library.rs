@@ -212,6 +212,24 @@ impl PackRule {
         })
     }
 
+    /// The rule's lengths that put a number without a unit beside one that has it (`Thickness + 0.02`),
+    /// by field name: that number would be read in the unit of whichever design the rule goes into.
+    pub fn lengths_without_a_unit(&self) -> Vec<&'static str> {
+        let unknown = |n: &str| Err(crate::DocError::Expr(format!("unknown parameter `{n}`")));
+        // The rule's own thickness: a value may have none at another. A thickness that reads a
+        // design's parameter is not known here, and 1 mm stands in for it.
+        let own = expr::eval_with(&self.rule.thickness, &unknown).and_then(|v| v.to_kind(expr::Kind::Length));
+        let thickness = expr::Value::length(own.unwrap_or(1.0));
+        let with_thickness = |n: &str| if n == "Thickness" { Ok(thickness) } else { unknown(n) };
+        let fields = self.rule.fields().into_iter().filter(|(.., kind)| *kind == expr::Kind::Length);
+        // One that doesn't work out here (an empty one, or one that reads a design's parameter) says
+        // nothing of its numbers.
+        fields
+            .filter(|(_, e, _)| expr::eval_with(e, &with_thickness).is_ok() && expr::eval_with_units_given(e, &with_thickness).is_none())
+            .map(|(key, ..)| key)
+            .collect()
+    }
+
     /// The minimum inside radius for a sheet `thickness` mm thick, when one is published.
     pub fn min_bend_radius_mm(&self, thickness: f64) -> Option<f64> {
         if self.min_bend_radius.is_empty() {
@@ -448,7 +466,7 @@ impl Skipped {
 }
 
 /// Whether a row's field says only that bend notes read bend angles, which a design has already.
-/// Every pack written up to 0.69 says how its rules' notes read theirs, now the design's setting.
+/// Every pack written up to 0.72 says how its rules' notes read theirs, now the design's setting.
 fn bend_angles(key: &str, value: &str) -> bool {
     key.eq_ignore_ascii_case("angle_display") && matches!(value.trim(), "" | "bend")
 }
@@ -498,6 +516,9 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         }
         if expr::definition(text).is_some() {
             return Err(fail(format!("`{key}` is `{text}`: give a value, not a parameter definition")));
+        }
+        if let Some(why) = expr::thousands_separator(text) {
+            return Err(fail(format!("`{key}`: {why}")));
         }
         if let Some(other) = crate::sheet::rule_references(key, text).into_iter().next() {
             return Err(fail(format!("`{key}` uses `{other}`: a pack's values may use only the rule's own `Thickness`")));
