@@ -170,6 +170,41 @@ fn the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt() 
     is(&mut opened, want, "rebuilt");
 }
 
+/// #38595: an L section with a root round of 5, swept along a line, a 3° arc, and a second line
+/// without turning. The part is one sweep, so there is no later round to take off first, as the
+/// refusal said: the round comes off to the sharp corner. The section stays parallel to itself, so
+/// the bar's volume is the section's area times the path's reach across it: 30 x 3 + 27 x 3, and
+/// 5^2 (1 - pi/4) for the round.
+#[test]
+fn a_root_round_on_a_bar_swept_without_turning_comes_off() {
+    let mut s = crate::session();
+    let end = [62.09343824971773, -0.05481860981704364];
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Sec"}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 8], [3, 30], [0, 30], [0, 0], [30, 0], [30, 3], [8, 3]]}));
+    let middle = 8.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.arc.three_point", json!({"start": [8, 3], "through": [middle, middle], "end": [3, 8]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [60, 0]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [60, 0], "through": [61.04707793231493, -0.013707000977710493], "end": end}));
+    run(&mut s, "sketch.line", json!({"points": [end, [122.01121033499219, -3.194975984393675]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let path = json!({"sketch": "Sec", "path_sketch": "Path", "path": ["l1", "a1", "l2"], "body_name": "Part", "orientation": "parallel"});
+    run(&mut s, "solid.sweep", path);
+    let (reach, sharp) = (122.01121033499219, 171.0);
+    let rounded = (sharp + 25.0 * (1.0 - std::f64::consts::FRAC_PI_4)) * reach;
+    let before = volume(&mut s, "Part");
+    assert!((before - rounded).abs() < 1e-6 * rounded, "{before}, want {rounded}");
+    let picks = [
+        [44.554431240128935, 4.183529686322075, 4.810307466052011],
+        [60.39662703512573, 4.191002753193947, 4.762754469896368],
+        [62.54048797052688, 4.182209099417834, 4.890180642124643],
+    ];
+    run(&mut s, "face.delete", json!({"faces": picks, "body": "Part"}));
+    let (v, want) = (volume(&mut s, "Part"), sharp * reach);
+    assert!((v - want).abs() < 1e-6 * want, "{v}, want {want}");
+}
+
 /// A face whose neighbours can't close the gap is refused, and the design is unchanged.
 #[test]
 fn a_box_face_cannot_be_deleted() {
