@@ -111,20 +111,26 @@ fn a_design_with_a_refused_split_and_later_steps_opens_as_it_was_saved() {
 
 /// #39054: boards 0.70.0 saved with the refused split, where every saved body comes out as it was. The
 /// pieces are joined into the board again, which gives the whole board, and a block that the board cut,
-/// using it up, only touches it, so its pieces cut nothing off either. The pieces left over were in the
+/// using it up, only touches it, so its pieces cut nothing off either. One join built without the piece
+/// it names, which was missing then, and separates that piece now. The pieces left over were in the
 /// design twice, or had been used up with the board. They are left out, and Undo shows them.
 #[test]
 fn pieces_left_beside_bodies_that_came_out_as_saved_are_left_out() {
     let board = 700.0 * 60.0 * 7.0;
     let block = 50.0 * 60.0 * 9.0;
-    for (fixture, name, volume) in
-        [("split-refused-pieces-joined-whole-0.70.0.sc", "B", board), ("split-refused-board-used-by-a-cut-0.70.0.sc", "C", block)]
-    {
+    for (fixture, name, volume) in [
+        ("split-refused-pieces-joined-whole-0.70.0.sc", "B", board),
+        ("split-refused-piece-joined-twice-0.70.0.sc", "B", board),
+        ("split-refused-board-used-by-a-cut-0.70.0.sc", "C", block),
+    ] {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
         let said = s.settle_recheck(true).join(" ");
-        assert!(said.contains("B (2) is left out: ") && !said.contains("was not in the design"), "{fixture}: {said}");
+        assert!(
+            said.contains(" is left out: Split1 did not build when the design was saved") && !said.contains("was not in the design"),
+            "{fixture}: {said}"
+        );
         let shown = volumes(&mut s);
         assert!(shown.len() == 1 && shown[0].1 == name && rel(shown[0].0, volume) < 1e-9, "{fixture}: {shown:?}");
         run(&mut s, "edit.undo", json!({}));

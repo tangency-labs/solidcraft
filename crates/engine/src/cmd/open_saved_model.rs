@@ -1226,7 +1226,7 @@ fn same_step(was: Option<&Feature>, now: Option<&Feature>, renames: &BTreeMap<St
 struct FromSaved {
     /// The saved body that holds it.
     holder: String,
-    /// The first step on the way to it that the saved model had not built, if there is one.
+    /// A step on the way to it that the saved model had not built, if there is one.
     refused: Option<u64>,
 }
 
@@ -1298,14 +1298,36 @@ fn made_of_saved(
             more.push(((*name).to_string(), traced));
         }
         if more.is_empty() {
-            return found;
+            break;
         }
         found.extend(more);
     }
+    // A step the saved model built without such a piece, which it did not have, makes something else of it.
+    loop {
+        let mut more: Vec<(&str, u64)> = Vec::new();
+        for (name, _, parent) in &to_trace {
+            if found.get(*name).is_none_or(|from| from.refused.is_some()) {
+                continue;
+            }
+            let step = made.get(*name).and_then(|made| doc.feature(made.step));
+            let bodies = step.map(|step| step.kind.input_bodies()).unwrap_or_default();
+            if let Some(refused) = bodies.iter().chain(parent).find_map(|body| found.get(body)?.refused) {
+                more.push((*name, refused));
+            }
+        }
+        if more.is_empty() {
+            return found;
+        }
+        for (name, refused) in more {
+            if let Some(from) = found.get_mut(name) {
+                from.refused = Some(refused);
+            }
+        }
+    }
 }
 
-/// The saved bodies that a step the saved model had not built now joins or cuts with a piece of a body
-/// shown as rebuilt, using the piece up: each with that step's name and that body. `linked` are the
+/// The saved bodies that a step now joins or cuts with a piece of a body shown as rebuilt, using the piece
+/// up, where the step or the piece was not built when the design was saved: each with that step's name and that body. `linked` are the
 /// bodies shown as rebuilt because a link made them. Kept as saved, such a body would leave the design
 /// without the piece, so it is shown as rebuilt too.
 fn uses_up_shown_pieces(
@@ -1322,10 +1344,11 @@ fn uses_up_shown_pieces(
     let whole_of = |name: &str| of_saved.get(name).map(|from| from.holder.clone()).or_else(|| saved.body(name).map(|body| body.name.clone()));
     loop {
         let mut more = false;
-        for step in doc.features.iter().filter(|step| !step.suppressed && !built.contains(&step.id)) {
+        for step in doc.features.iter().filter(|step| !step.suppressed) {
             let FeatureKind::Combine { target, tools, .. } = &step.kind else { continue };
             let Some(user) = whole_of(&target.0).filter(|user| !linked.contains_key(user) && !users.contains_key(user)) else { continue };
-            let gone = tools.iter().filter(|tool| saved.body(&tool.0).is_none() && rebuilt.body(&tool.0).is_none());
+            let is_new = |tool: &str| !built.contains(&step.id) || of_saved.get(tool).is_some_and(|from| from.refused.is_some());
+            let gone = tools.iter().filter(|tool| saved.body(&tool.0).is_none() && rebuilt.body(&tool.0).is_none() && is_new(&tool.0));
             let whole = gone.filter_map(|tool| whole_of(&tool.0)).find(|whole| linked.contains_key(whole) || users.contains_key(whole));
             if let Some(whole) = whole {
                 users.insert(user, (step.name.clone(), whole));
@@ -1376,7 +1399,7 @@ fn free_piece_names(s: &Session, (model, opened): (&SavedModel, &Document), save
     let states = model.states_after().ok()?;
     let mut then: BTreeMap<u64, Vec<String>> = BTreeMap::new();
     for (step, state) in opened.features.iter().zip(&states).filter(|(step, _)| steps.contains(&step.id)) {
-        let names = match state.as_deref() {
+        let names: Vec<String> = match state.as_deref() {
             Some(state) => named(state, step.id).into_iter().map(|name| renames.get(&name).cloned().unwrap_or(name)).collect(),
             None => named(saved_state, step.id),
         };
