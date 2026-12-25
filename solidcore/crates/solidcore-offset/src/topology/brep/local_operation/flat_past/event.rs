@@ -42,7 +42,9 @@
 //! sides that only touch at the new plane, though one closes there, a side that closes there
 //! between two that run on as one line or circle (a groove's axis under the side of a boss), or
 //! an inside corner with another face between the two beside the moved ones (a top creased at the
-//! corner: the crease stays where it is, [`another_beyond`]).
+//! corner, or past it but before the new plane: the crease stays where it is,
+//! [`another_beyond`]), or a side that closes between a valley and an outside corner
+//! ([`zigzag`]).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -63,7 +65,7 @@ use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
 use crate::topology::vertex;
-use crate::topology::{Brep, EdgeId, FaceId, LoopuseId};
+use crate::topology::{Brep, EdgeId, FaceId, LoopuseId, VertexId};
 use std::f64::consts::TAU;
 
 /// The cosine under which a direction counts as square to another (the sine of its tilt from
@@ -127,7 +129,7 @@ pub fn flat_event(
     }
     if m.adds {
         let event = passed(k, b, &m, depth)?;
-        Ok(if event.is_some() && another_beyond(k, b, &m)? {
+        Ok(if event.is_some() && another_beyond(k, b, &m, depth)? {
             None
         } else {
             event
@@ -154,33 +156,93 @@ fn runs_into_round(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
     Ok(false)
 }
 
-/// Whether an edge at which a face rises from the moved ones ends at a corner where another face
-/// lies between the two beside them there (the top of an inside corner of two walls, creased at
-/// the corner). The layer lies against the rising face, and past the corner that other face
-/// bounds it, not the one the layer would run on.
-fn another_beyond(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
-    let moved = |g: &FaceId| m.picked.contains(g);
+/// Whether past a corner at which a face rises from the moved ones, before the new plane,
+/// another face begins that bounds the layer there, not the one the layer would run on (the
+/// top of an inside corner of two walls, creased at the corner or a little past it).
+fn another_beyond(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
     for &f in m.picked {
         for e in face4::edges(b, f, None, false, None)? {
-            if edge::faces(b, e, None)?.iter().all(moved) || convex(k, b, e)? {
+            let faces = edge::faces(b, e, None)?;
+            let Some(&rising) = faces.iter().find(|g| !m.picked.contains(g)) else {
+                continue;
+            };
+            if convex(k, b, e)? {
                 continue;
             }
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
-                let mut beside = Vec::new();
-                for at in vertex::edges(b, v, None)? {
-                    let faces = edge::faces(b, at, None)?;
-                    if faces.iter().any(moved) {
-                        beside.extend(faces);
-                    }
-                }
-                if vertex::faces(b, v)?.iter().any(|g| !beside.contains(g)) {
+                if begins_beyond(k, b, m, depth, rising, v)? {
                     return Ok(true);
                 }
             }
         }
     }
     Ok(false)
+}
+
+/// [`another_beyond`] for the corner `v` and the face `rising` there: at the corner any face
+/// that lies on no edge of the moved ones counts. From there the edge of the rising face is
+/// followed out of the old plane, and a face that begins on it counts where it falls away from
+/// the rising one. Where it rises further (the far side of a hole) the body is behind it, and
+/// the edge is followed on along that face.
+fn begins_beyond(
+    k: &Kernel,
+    b: &mut Brep,
+    m: &Moved<'_>,
+    depth: f64,
+    mut rising: FaceId,
+    mut v: VertexId,
+) -> Result<bool> {
+    let moved = |g: &FaceId| m.picked.contains(g);
+    let mut known = Vec::new();
+    for e in vertex::edges(b, v, None)? {
+        let faces = edge::faces(b, e, None)?;
+        if faces.iter().any(moved) {
+            known.extend(faces);
+        }
+    }
+    let mut seen: Vec<EdgeId> = Vec::new();
+    loop {
+        let mut further = vertex::faces(b, v)?;
+        further.retain(|g| !known.contains(g));
+        if further.len() > 1 || (seen.is_empty() && !further.is_empty()) {
+            return Ok(true);
+        }
+        let next = further.first().copied();
+        let mut on = None;
+        for e in vertex::edges(b, v, None)? {
+            let faces = edge::faces(b, e, None)?;
+            if seen.contains(&e)
+                || faces.iter().any(moved)
+                || !faces.contains(&next.unwrap_or(rising))
+            {
+                continue;
+            }
+            if next.is_some() && faces.contains(&rising) {
+                if convex(k, b, e)? {
+                    return Ok(true);
+                }
+            } else if faces.iter().any(|g| known.contains(g)) {
+                on = Some((e, faces));
+            }
+        }
+        let Some((e, faces)) = on else {
+            return Ok(false);
+        };
+        let Some([low, high, ..]) = heights(k, b, e, m.origin, m.way)? else {
+            return Ok(false);
+        };
+        let (start, end) = edge::start_end_vertices(b, e)?;
+        let other = [start, end].into_iter().flatten().find(|&w| w != v);
+        let (true, Some(to)) = (low >= -m.tol && high < depth - m.tol, other) else {
+            return Ok(false);
+        };
+        if vertex::faces(b, to)?.iter().any(moved) {
+            return Ok(false);
+        }
+        seen.push(e);
+        (rising, v, known) = (next.unwrap_or(rising), to, faces);
+    }
 }
 
 /// The least and the greatest of the heights of edge `e` over the point `from` the way `along`,
@@ -1074,6 +1136,22 @@ enum Passed {
     Untold,
 }
 
+/// Whether the outline turns one way at the start of the straight side `i` and the other way at
+/// its end, between two straight sides (a top creased in a valley, beside an outside corner).
+/// Where such a side closes, the cells of the layer past it are told two ways; the general move
+/// lets the two sides beside it meet.
+fn zigzag(sides: &[Side], i: usize) -> bool {
+    let n = sides.len();
+    let way = |j: usize| {
+        let side = sides.get(j % n).filter(|s| s.sweep == 0.0)?;
+        Some(side.ends[1] - side.ends[0])
+    };
+    match (way(i + n - 1), way(i), way(i + 1)) {
+        (Some(a), Some(s), Some(z)) => cross(a, s) * cross(s, z) < 0.0,
+        _ => false,
+    }
+}
+
 /// The sides of one loop in the plane at the height `t`.
 fn pieces(sides: &[Side], t: f64, tol: f64) -> std::result::Result<Vec<Piece>, Passed> {
     let was = corners(sides, 0.0, tol)?;
@@ -1081,6 +1159,7 @@ fn pieces(sides: &[Side], t: f64, tol: f64) -> std::result::Result<Vec<Piece>, P
     let next = |i: usize| if i + 1 < sides.len() { i + 1 } else { 0 };
     let last = sides.len().saturating_sub(1);
     let mut out = Vec::new();
+    let mut ended = false;
     for (i, side) in sides.iter().enumerate() {
         let before = if i == 0 { last } else { i - 1 };
         let at = |of: &[(Cut, Vec2)], i: usize| of.get(i).copied().ok_or(Passed::Untold);
@@ -1106,7 +1185,10 @@ fn pieces(sides: &[Side], t: f64, tol: f64) -> std::result::Result<Vec<Piece>, P
             }
         };
         if length < -tol {
-            return Err(Passed::Event(FlatEvent::EdgeEnds));
+            if zigzag(sides, i) {
+                return Err(Passed::Untold);
+            }
+            ended = true;
         }
         out.push(Piece {
             cut,
@@ -1115,6 +1197,9 @@ fn pieces(sides: &[Side], t: f64, tol: f64) -> std::result::Result<Vec<Piece>, P
             sweep,
             closed: length <= tol,
         });
+    }
+    if ended {
+        return Err(Passed::Event(FlatEvent::EdgeEnds));
     }
     Ok(out)
 }
