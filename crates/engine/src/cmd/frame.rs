@@ -114,7 +114,6 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("frame.profile.properties", "Profile Properties", crate::checked!("frame.profile.properties", properties))
         .icon("measure")
         .noundo()
-        .doc_only()
         .contract(&PROPERTIES_CONTRACT)
         .output(output_schema_for::<ProfilePropertiesResult>)
         .params(concat!(

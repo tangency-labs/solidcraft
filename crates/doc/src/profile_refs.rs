@@ -560,13 +560,14 @@ fn curve_ids(ss: &SolvedSketch, curves: BTreeSet<usize>) -> Vec<String> {
 }
 
 /// The splines round the profiles `made_of` (by index) of `ss` that cross or touch themselves
-/// ([`cad_geom::bezier::curve_meets_itself`]). [`solidcraft_sketch::crossing_loops`] asks lines
-/// and arcs only.
+/// ([`cad_geom::bezier::curve_meets_itself`]), one whose ends the profile search joins being closed.
+/// [`solidcraft_sketch::crossing_loops`] asks lines and arcs only.
 pub(crate) fn own_crossings(ss: &SolvedSketch, made_of: &[usize]) -> Vec<String> {
     let by_id = curves_by_id(ss);
     let profiles = made_of.iter().filter_map(|i| ss.profiles.get(*i));
     let mut curves: BTreeSet<usize> = profiles.flat_map(|p| p.curve_ids()).filter_map(|id| by_id.get(id.as_str()).copied()).collect();
-    curves.retain(|&ci| is_spline(ss, ci) && ss.sketch.exact_segs(ci).is_some_and(|segs| cad_geom::bezier::curve_meets_itself(&segs)));
+    let meets_itself = |segs: Vec<Seg2>| cad_geom::bezier::curve_meets_itself(&segs, solidcraft_sketch::ENDPOINT_JOIN_TOL);
+    curves.retain(|&ci| is_spline(ss, ci) && ss.sketch.exact_segs(ci).is_some_and(meets_itself));
     curve_ids(ss, curves)
 }
 

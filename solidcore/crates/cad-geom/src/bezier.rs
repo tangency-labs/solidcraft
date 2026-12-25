@@ -215,17 +215,27 @@ pub fn chain_meets_itself(chain: &[Vec<HPoint>], closed: bool) -> bool {
 }
 
 /// Whether the plane curve made of the pieces `segs`, end to end, crosses or touches itself, by
-/// [`chain_meets_itself`]. Where it ends at its own start it is closed and does not count as
-/// touching itself there, at whatever angle but straight back. An arc has no Bézier of its own
-/// here, so a curve with one answers `true`, as one that cannot be shown to stay clear of itself
-/// does.
+/// [`chain_meets_itself`]. Where it ends at its own start, to within `join` (how far apart the
+/// caller joins two ends into one corner), it is closed and does not count as touching itself
+/// there, at whatever angle but straight back. An arc has no Bézier of its own here, so a curve
+/// with one answers `true`, as one that cannot be shown to stay clear of itself does.
 #[must_use]
-pub fn curve_meets_itself(segs: &[Seg2]) -> bool {
-    let flat = |p: Vec2, w: f64| HPoint {
-        x: p.x * w,
-        y: p.y * w,
-        z: 0.0,
-        w,
+pub fn curve_meets_itself(segs: &[Seg2], join: f64) -> bool {
+    let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
+        return false;
+    };
+    let start = crate::sketch::seg_start(first);
+    let gap = crate::sketch::seg_end(last) - start;
+    let closed = (gap.x * gap.x + gap.y * gap.y).sqrt() <= join;
+    // Taken from its own start: the answer is the same wherever the curve lies.
+    let flat = |p: Vec2, w: f64| {
+        let p = p - start;
+        HPoint {
+            x: p.x * w,
+            y: p.y * w,
+            z: 0.0,
+            w,
+        }
     };
     let chain: Vec<Vec<HPoint>> = segs
         .iter()
@@ -240,11 +250,6 @@ pub fn curve_meets_itself(segs: &[Seg2]) -> bool {
             }
         })
         .collect();
-    let ends = |chain: &[Vec<HPoint>]| Some((*chain.first()?.first()?, *chain.last()?.last()?));
-    let closed = ends(&chain).is_some_and(|(a, b)| {
-        let size = 1.0 + a.x.abs().max(a.y.abs());
-        (a.x - b.x).abs().max((a.y - b.y).abs()) <= 1e-6 * size
-    });
     chain_meets_itself(&chain, closed)
 }
 
@@ -646,6 +651,9 @@ mod tests {
         assert!(chain_meets_itself(&sides([0, 2, 1, 3, 0]), true));
     }
 
+    /// How far apart (mm) the tests join two ends into one corner.
+    const JOIN: f64 = 1e-4;
+
     /// The looped cubic of the test above and a figure eight of two cubics cross themselves. A
     /// drop, one cubic that ends at its own start with a corner of 53° there, only closes, and so
     /// does an ellipse.
@@ -655,22 +663,20 @@ mod tests {
             let [p0, p1, p2, p3] = p.map(|(x, y)| Vec2::new(x, y));
             Seg2::Cubic { p0, p1, p2, p3 }
         };
-        assert!(curve_meets_itself(&[cubic([
+        let looped = [cubic([
             (-90.0, 45.0),
             (150.0, -15.0),
             (-150.0, -15.0),
-            (90.0, 45.0)
-        ])]));
-        assert!(curve_meets_itself(&[
+            (90.0, 45.0),
+        ])];
+        assert!(curve_meets_itself(&looped, JOIN));
+        let eight = [
             cubic([(-10.0, 0.0), (-10.0, 20.0), (10.0, -20.0), (10.0, 0.0)]),
             cubic([(10.0, 0.0), (10.0, 20.0), (-10.0, -20.0), (-10.0, 0.0)]),
-        ]));
-        assert!(!curve_meets_itself(&[cubic([
-            (0.0, 0.0),
-            (20.0, 40.0),
-            (-20.0, 40.0),
-            (0.0, 0.0)
-        ])]));
+        ];
+        assert!(curve_meets_itself(&eight, JOIN));
+        let drop = [cubic([(0.0, 0.0), (20.0, 40.0), (-20.0, 40.0), (0.0, 0.0)])];
+        assert!(!curve_meets_itself(&drop, JOIN));
         let w = std::f64::consts::FRAC_1_SQRT_2;
         let quarter = |a: Vec2, b: Vec2| Seg2::Conic {
             a,
@@ -685,7 +691,7 @@ mod tests {
             quarter(-x, -y),
             quarter(-y, x),
         ];
-        assert!(!curve_meets_itself(&ellipse));
+        assert!(!curve_meets_itself(&ellipse, JOIN));
     }
 
     /// Closed outlines of straight pieces, asked from each of their corners in turn. The first two
@@ -740,8 +746,36 @@ mod tests {
                     .zip(ring.iter().skip(1))
                     .map(|(&a, &b)| Seg2::Line { a, b })
                     .collect();
-                let met = curve_meets_itself(&sides);
+                let met = curve_meets_itself(&sides, JOIN);
                 assert_eq!(met, crosses, "{corners:?} from {start}");
+            }
+        }
+    }
+
+    /// An open curve whose last side ends 0.05 mm across its first, 0.11 mm from its start, and the
+    /// wedge of the test above, which closes: at the origin, and with the origin 1 km and 10 km off.
+    #[test]
+    fn a_curve_crosses_itself_or_not_wherever_it_lies() {
+        let open = [
+            (0.0, 0.0),
+            (100.0, 0.0),
+            (100.0, 10.0),
+            (-10.0, 10.0),
+            (-10.0, -10.0),
+            (0.1, 0.05),
+        ];
+        let wedge = [(0.0, 0.0), (100.0, 35.0), (100.0, 30.0), (0.0, 0.0)];
+        let curves: [(&[(f64, f64)], bool); 2] = [(&open, true), (&wedge, false)];
+        for (corners, crosses) in curves {
+            for off in [0.0, 1e6, -1e7] {
+                let at = |&(x, y): &(f64, f64)| Vec2::new(x + off, y - off);
+                let sides: Vec<Seg2> = corners
+                    .iter()
+                    .zip(corners.iter().skip(1))
+                    .map(|(a, b)| Seg2::Line { a: at(a), b: at(b) })
+                    .collect();
+                let met = curve_meets_itself(&sides, JOIN);
+                assert_eq!(met, crosses, "{corners:?} {off} mm off");
             }
         }
     }

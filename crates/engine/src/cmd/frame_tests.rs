@@ -310,6 +310,22 @@ fn a_spline_that_crosses_itself_is_named() {
     assert!(f(&r["area"]) > 0.0 && r.get("warning").is_none(), "{r}");
 }
 
+/// While a circle is dragged, the sketches made after its own stay as they were until a command reads
+/// the model. The section of a sketch that projects the circle is that of the circle as it is now.
+#[test]
+fn a_sketchs_section_follows_a_drag_still_under_way() {
+    let mut s = Session::default();
+    draw_section(&mut s, "Pipe", &json!("XY"), &[("sketch.circle.center", json!({"center": [0, 0], "radius": 10}))]);
+    draw_section(&mut s, "Stock", &json!("XY"), &[("sketch.project", json!({"refs": [{"sketch": "Pipe", "curve": "c1"}]}))]);
+    let area = |s: &mut Session, sketch: &str| f(&run(s, "frame.profile.properties", json!({"profile_sketch": sketch, "profiles": [0]}))["area"]);
+    assert!(rel(area(&mut s, "Stock"), 100.0 * PI) < 1e-9);
+    run(&mut s, "sketch.edit", json!({"sketch": "Pipe", "restore_marker": false}));
+    run(&mut s, "sketch.drag", json!({"entity": "c1", "from": [10, 0], "to": [12, 0], "live": true}));
+    assert!(s.model.is_stale(), "the drag leaves the later sketch as it was");
+    let (stock, pipe) = (area(&mut s, "Stock"), area(&mut s, "Pipe"));
+    assert!(rel(pipe, 144.0 * PI) < 1e-9 && rel(stock, pipe) < 1e-9, "{stock} {pipe}");
+}
+
 /// A sketch with no section says why: where it is open, or which of its curves cross.
 #[test]
 fn a_sketch_with_no_section_says_why() {
