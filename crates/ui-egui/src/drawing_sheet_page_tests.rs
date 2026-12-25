@@ -8972,7 +8972,7 @@ fn parts_list_panel_source_box_adds_and_removes_its_columns() {
     assert_eq!(with.last().map(|column| &column.name), before.table.columns.last().map(|column| &column.name));
     let license = &source_columns()[2].name;
     let set = json!({"filter": {"text": [{"column": license, "contains": "MIT"}]}, "overrides": [{"row": "a", "column": license, "text": "x"}]});
-    h.call("engine.execute", json!({"command": "drawing.table.edit", "params": {"table": ids::encode(id), "set": set}}));
+    h.call("engine.execute", json!({"command": "drawing.table.edit", "params": {"table": solidcraft_engine::doc::ids::encode(id), "set": set}}));
     h.frames(3);
     assert_eq!(table_of(&h, id).table.overrides.len(), 1);
     h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
@@ -8992,7 +8992,10 @@ fn parts_list_panel_source_box_leaves_a_column_of_the_same_name_alone() {
     let mut own = columns[0].clone();
     (own.name, own.heading) = ("source".into(), "BOUGHT AT".into());
     columns.insert(0, own);
-    h.call("engine.execute", json!({"command": "drawing.table.edit", "params": {"table": ids::encode(id), "set": {"columns": columns}}}));
+    h.call(
+        "engine.execute",
+        json!({"command": "drawing.table.edit", "params": {"table": solidcraft_engine::doc::ids::encode(id), "set": {"columns": columns}}}),
+    );
     h.frames(3);
     let before = table_of(&h, id);
     assert_eq!(before.table.columns[0].heading, "BOUGHT AT");

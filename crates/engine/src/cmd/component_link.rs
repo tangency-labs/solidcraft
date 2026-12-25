@@ -14644,12 +14644,12 @@ mod tests {
         let from_library = *opened.doc.links.iter().find(|(_, link)| link.path.ends_with("part_a.sc")).unwrap().0;
         let origin = solidcraft_doc::part_origin::PartOrigin {
             library: "maker.parts".into(),
-            name: "Maker parts".into(),
+            name: None,
             version: "1.2.0".into(),
-            author: "A Maker".into(),
-            license: "MIT".into(),
-            repository: "https://github.com/maker/parts".into(),
-            tag: "v1.2.0".into(),
+            author: None,
+            license: Some("MIT".into()),
+            repository: None,
+            tag: None,
             file: "part_a.sc".into(),
             sha256: "a".repeat(64),
         };
