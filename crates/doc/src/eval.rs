@@ -10173,7 +10173,10 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         kind if drawn_tools_change_bodies(kind) => reads.drawn_targets(st, f),
         // So does a hole at sketch points, in its sketch's frame (#17623).
         FeatureKind::Hole { points: Some(sp), .. } => {
-            frame = doc.feature(sp.sketch.0).map(|s| doc.component_transform(s.component));
+            frame = hole_tool_component(doc, sp).map(|c| doc.component_transform(c));
+            for sid in hole_source_sketches(doc, sp) {
+                reads.sketch(doc, sid);
+            }
             reads.drawn_targets(st, f);
         }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).

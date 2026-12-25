@@ -6492,10 +6492,23 @@ fn feature_point_selection_hole_review_regressions() {
         // Combined cross-component [sk_a, sk_b] places holes at X=10 and X=110 on Bar (2 distinct holes).
         s.execute("component.activate", &json!({"component": 0})).unwrap();
         s.execute("solid.hole", &json!({"point_features": [sk_a, sk_b], "targets": ["Bar"], "diameter": 6, "depth": 10})).unwrap();
+        let is_drilled = |s: &solidcraft_engine::Session, x: f64| {
+            let st = s.model.state();
+            matches!(st.body("Bar").unwrap().body.classify_point(Vec3::new(x, 20.0, 5.0)), Ok(solidcraft_kernel::PointClass::Outside))
+        };
+        assert!(is_drilled(&s, 10.0), "hole from sk_a must be at X=10");
+        assert!(is_drilled(&s, 110.0), "hole from sk_b must be at X=110");
+        assert!(!is_drilled(&s, 70.0), "X=70 must not be drilled before second move");
+
+        // Moving CompB after creating the hole moves its hole from X=110 to X=70.
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [-40, 0, 0]})).unwrap();
+        assert!(is_drilled(&s, 10.0), "hole from sk_a must remain at X=10");
+        assert!(!is_drilled(&s, 110.0), "old CompB hole at X=110 must move");
+        assert!(is_drilled(&s, 70.0), "moved CompB hole must now be at X=70");
         let bar_vol = solidcraft_kernel::measure(&s.model.state().body("Bar").unwrap().body).unwrap().volume;
         assert!(
             (bar_vol - (140.0 * 40.0 * 10.0 - 2.0 * one_hole_vol(3.0, 10.0))).abs() < 1e-2,
-            "expected 2 distinct holes at X=10 and X=110, got vol {bar_vol}"
+            "expected 2 distinct holes after move, got vol {bar_vol}"
         );
     }
 
@@ -6639,6 +6652,38 @@ fn feature_point_selection_hole_review_regressions() {
         s.execute("solid.hole", &json!({"point_features": [sk], "diameter": 6, "depth": 10})).unwrap();
         let vol_dyn = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
         assert!((vol_dyn - (plate_vol - one_hole)).abs() < 1e-2, "point_features hole should exclude construction circle centre: {vol_dyn}");
+    }
+
+    // 11. Deleting the original sketch B after editing a hole to follow B and C (keeping `sketch: B`
+    //     for plain face names) must NOT delete the hole: C's hole remains with a warning.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let sk_b = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [25, 30], "id": "q0"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk_c = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [75, 30], "id": "c0"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        let hole_id =
+            s.execute("solid.hole", &json!({"sketch": sk_b, "points": ["q0"], "diameter": 6, "depth": 10})).unwrap()["feature"].as_u64().unwrap();
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": hole_id, "command": "solid.hole", "params": {"sketch": sk_b, "point_features": [sk_b, sk_c], "diameter": 6, "depth": 10}}),
+        )
+        .unwrap();
+        assert!(s.doc.feature(hole_id).unwrap().kind.input_sketches().is_empty(), "original sketch must not be a hard input when ids is empty");
+
+        s.execute("timeline.delete", &json!({"feature": sk_b})).unwrap();
+        assert!(s.doc.feature(hole_id).is_some(), "deleting sketch B must keep the hole for C");
+        let vol = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        let expected = 100.0 * 60.0 * 10.0 - one_hole_vol(3.0, 10.0);
+        assert!((vol - expected).abs() < 1e-2, "C's hole must remain after deleting B: {vol} vs {expected}");
     }
 }
 
