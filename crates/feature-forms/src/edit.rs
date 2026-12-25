@@ -1333,6 +1333,54 @@ mod tests {
         let edge = [cage.faces[0][0], cage.faces[0][1]];
         let error = cage.weld_openings(&opposite, edge, edge).unwrap_err();
         assert!(error.to_string().contains("identical controls"));
+        // Same-winding duplicate plane is also refused instead of folding crosswise.
+        let same_error = cage.weld_openings(&cage, edge, edge).unwrap_err();
+        assert!(same_error.to_string().contains("identical controls"));
+    }
+
+    /// #40506: welding two equal openings that run the same way round (e.g. a 40 × 40 mm Form Face
+    /// under an open 40 × 40 × 20 mm Box) pairs each corner with its matching partner and flips
+    /// the welded component of `other`, instead of crossing corners onto x = 0.
+    #[test]
+    fn boundary_weld_pairs_same_winding_openings_without_crossing_corners() {
+        use cad_values::Vec3;
+        let face = Parameters { kind: "plane".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let full_box = Parameters { kind: "box".into(), dimensions: [40.0, 40.0, 20.0], segments: [1; 3], ..Default::default() }.build().unwrap();
+        let bottom = full_box.faces.iter().position(|f| f.iter().all(|&v| full_box.points[v].z < 0.0)).expect("bottom face of box");
+        let mut open_box = full_box.delete_faces(&[bottom]).unwrap();
+        for p in &mut open_box.points {
+            p.z += 13.0;
+        }
+        let edge_of = |c: &super::super::Cage| {
+            let r = c.boundary_loops().unwrap().remove(0);
+            [r[0], r[1]]
+        };
+        // Both orders: box welding face, and face welding box.
+        for (first, second) in [(&open_box, &face), (&face, &open_box)] {
+            let welded = first.weld_openings(second, edge_of(first), edge_of(second)).unwrap();
+            assert_eq!((welded.points.len(), welded.faces.len()), (8, 6));
+            assert!(welded.boundary_loops().unwrap().is_empty());
+            // Seam corners sit at (±20, ±20, 1.5), never collapsed onto x = 0 or y = 0.
+            let seam_pts: Vec<Vec3> = welded.points.iter().copied().filter(|p| (p.z - 1.5).abs() < 1e-9).collect();
+            assert_eq!(seam_pts.len(), 4, "{seam_pts:?}");
+            for p in &seam_pts {
+                assert!((p.x.abs() - 20.0).abs() < 1e-9, "seam x collapsed: {p:?}");
+                assert!((p.y.abs() - 20.0).abs() < 1e-9, "seam y collapsed: {p:?}");
+            }
+        }
+        // An unrelated disconnected component in `other` keeps its own original winding.
+        let mut detached = face.clone();
+        for p in &mut detached.points {
+            p.x += 100.0;
+        }
+        let other = face.disjoint_union(&detached).unwrap();
+        let seed = edge_of(&face);
+        let welded = open_box.weld_openings(&other, edge_of(&open_box), seed).unwrap();
+        assert_eq!(welded.faces.len(), 7);
+        let kept_face = welded.faces.iter().find(|f| f.iter().all(|&v| welded.points[v].x > 50.0)).expect("detached face");
+        let orig_pts: Vec<Vec3> = detached.faces[0].iter().map(|&v| detached.points[v]).collect();
+        let kept_pts: Vec<Vec3> = kept_face.iter().map(|&v| welded.points[v]).collect();
+        assert_eq!(kept_pts, orig_pts, "disconnected component must not be flipped");
     }
     #[test]
     fn ring_insertion_keeps_quads_and_transfers_sharpness_to_split_edges() {

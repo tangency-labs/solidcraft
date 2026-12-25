@@ -185,18 +185,64 @@ impl Cage {
         if a.len() != b.len() || a.len() > 256 {
             return Err(bad("Weld requires equal openings within256 controls"));
         }
-        b.reverse();
-        let mut best = (0, f64::INFINITY);
-        for offset in 0..b.len() {
-            let mut score = 0.0;
-            for (i, &v) in a.iter().enumerate() {
-                score += (self.point(v)? - other.point(b[(i + offset) % b.len()])?).len2();
-            }
-            if score < best.1 {
-                best = (offset, score);
+        // Try `other`'s opening reversed first (matching outward windings run opposite ways around
+        // their openings), then unreversed (both openings wound the same way round, e.g. an open
+        // Form Face welded onto a bottomless Box). Take the unreversed pairing only when it is
+        // strictly closer, and then flip the connected component of `other` that borders `b` so
+        // the welded cage keeps consistent manifold winding (#40506).
+        let n = b.len();
+        let mut best = (false, 0, f64::INFINITY);
+        for flip in [false, true] {
+            for offset in 0..n {
+                let mut score = 0.0;
+                for (i, &v) in a.iter().enumerate() {
+                    let k = (i + offset) % n;
+                    let idx = if flip { k } else { n - 1 - k };
+                    let other_v = *b.get(idx).ok_or_else(|| bad("missing Weld boundary control"))?;
+                    score += (self.point(v)? - other.point(other_v)?).len2();
+                }
+                if score < best.2 {
+                    best = (flip, offset, score);
+                }
             }
         }
-        b.rotate_left(best.0);
+        let (flip, offset, _) = best;
+        if !flip {
+            b.reverse();
+        }
+        b.rotate_left(offset);
+        let flipped_faces = if flip {
+            let topology = other.topology()?;
+            let mut adjacency = vec![Vec::new(); other.faces.len()];
+            for edge in &topology.edges {
+                if let [f0, f1] = edge.faces.as_slice() {
+                    if let Some(slot) = adjacency.get_mut(*f0) {
+                        slot.push(*f1);
+                    }
+                    if let Some(slot) = adjacency.get_mut(*f1) {
+                        slot.push(*f0);
+                    }
+                }
+            }
+            let seed_edge = topology
+                .lookup
+                .get(&key(second_edge[0], second_edge[1]))
+                .and_then(|&id| topology.edges.get(id))
+                .ok_or_else(|| bad("select a free boundary edge on each Form"))?;
+            let mut flipped = BTreeSet::new();
+            let mut pending: Vec<usize> = seed_edge.faces.clone();
+            while let Some(face_id) = pending.pop() {
+                if !flipped.insert(face_id) {
+                    continue;
+                }
+                if let Some(neighbors) = adjacency.get(face_id) {
+                    pending.extend(neighbors.iter().copied().filter(|id| !flipped.contains(id)));
+                }
+            }
+            flipped
+        } else {
+            BTreeSet::new()
+        };
         let mut out = self.clone();
         let mut remap: BTreeMap<_, _> = b.iter().copied().zip(a.iter().copied()).collect();
         for (&source, &target) in &remap {
@@ -209,8 +255,11 @@ impl Cage {
             }
         }
         let mut existing: BTreeSet<_> = self.faces.iter().map(|f| f.iter().copied().collect::<BTreeSet<_>>()).collect();
-        for face in &other.faces {
-            let face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+        for (face_id, face) in other.faces.iter().enumerate() {
+            let mut face: Vec<_> = face.iter().map(|id| remap.get(id).copied().ok_or_else(|| bad("missing Weld remap"))).collect::<Result<_>>()?;
+            if flipped_faces.contains(&face_id) {
+                face.reverse();
+            }
             if !existing.insert(face.iter().copied().collect()) {
                 return Err(bad("Weld would create faces with identical controls"));
             }
