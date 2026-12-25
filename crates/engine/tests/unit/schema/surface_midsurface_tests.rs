@@ -1618,6 +1618,39 @@ fn offsets_of_a_midsurface_stay_on_ribs_in_line() {
     }
 }
 
+/// #39192: ribs in a U, 2 thick, from the edge of a plate 160 x 50 x 4 cut its sheet in two, at one
+/// height and over one underside: 48 x 36.966 inside the U, the rest outside it, each up to the
+/// middle of the ribs. Ribs 22 instead of 12 high change the order of the sheets. Only the upper
+/// walls tell the two apart, so each Offset stays on its own part, with nothing in doubt, also in a
+/// design saved without the walls.
+#[test]
+fn offsets_of_a_plate_that_ribs_part_in_two_stay_on_their_parts() {
+    let rib = |corner: Value, length: f64, width: f64| json!({"corner": corner, "length": length, "width": width, "height": "H", "operation": "join", "targets": ["P"]});
+    let made = design(&[
+        ("parameters.add", json!({"name": "H", "value": "12"})),
+        ("solid.box", json!({"corner": [0, 0, 0], "length": 160, "width": 50, "height": 4, "body_name": "P"})),
+        ("solid.box", rib(json!([30, 0, 4]), 2.0, 37.966)),
+        ("solid.box", rib(json!([78, 0, 4]), 2.0, 37.966)),
+        ("solid.box", rib(json!([30, 35.966, 4]), 48.0, 2.0)),
+        ("surface.midsurface", json!({"body": "P", "body_name": "Mid", "max_thickness": 7})),
+        ("surface.offset", json!({"faces": [[141.7, 28.5, 2]], "distance": 5, "body_name": "Outside"})),
+        ("surface.offset", json!({"faces": [[66.8, 12.2, 2]], "distance": 5, "body_name": "Inside"})),
+    ]);
+    let inside = 48.0 * 36.966;
+    for mut s in [opened_without_sheet_walls(&made), made] {
+        for high in ["12", "22", "9"] {
+            s.execute("parameters.change", &json!({"name": "H", "value": high})).unwrap_or_else(|e| panic!("{e}"));
+            for (name, area) in [("Inside", inside), ("Outside", 160.0 * 50.0 - inside)] {
+                let state = s.model.state();
+                let body = state.body(name).unwrap_or_else(|| panic!("no body {name}"));
+                let got = solidcraft_kernel::measure(&body.body).unwrap_or_else(|e| panic!("{e}")).area;
+                assert!((got - area).abs() < 1e-3, "H = {high}: {name} is {got} mm², not {area}");
+                assert!(!doubtful(&s, name), "H = {high}: {name} is told by its upper wall");
+            }
+        }
+    }
+}
+
 /// #39192: a wall cut shorter than the saved point is not the one picked there, though the two are
 /// parallel. A plate 160 x 50 x 3 with a rib 2 thick along its edge x = 0 and one 40 long at
 /// x = 30, both 12 high; an Offset by 5 of the first's sheet, picked 44 along it, past the other's

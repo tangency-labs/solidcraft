@@ -2717,14 +2717,22 @@ fn sheets_beside<'a>(st: &'a ModelState, body: Option<&str>, name: &str) -> Opti
     holders.next().filter(|_| holders.next().is_none())
 }
 
-/// Whether the flat face `face` of `b` lies halfway between the points `a` and `c` on two walls, and
-/// how many of the two are across from it.
-fn halfway(b: &ModelBody, face: usize, [a, c]: [Vec3; 2]) -> Option<usize> {
+/// How well the sheet `face` of `b` fits between the two walls `pair` of a Midsurface, or `None` where
+/// it does not lie flat halfway between them or is across from neither. `walls` are the names of the
+/// Midsurface's walls and `now` the points on them, two of each a sheet. A wall it is across from
+/// counts more where no other sheet has it: the parts of a plate that ribs cut share its underside.
+fn fits_between(b: &ModelBody, face: usize, pair: usize, (walls, now): (&[String], &[Vec3])) -> Option<usize> {
     let tol = saved_point_tolerance(b);
+    let (own, [a, c]) = (walls.as_chunks::<2>().0.get(pair)?, *now.as_chunks::<2>().0.get(pair)?);
     let solidcraft_kernel::FaceSurface::Plane { normal, point } = solidcraft_kernel::face_surface(&b.body, face)? else { return None };
     let above = |q: Vec3| (q - point).dot(normal.vec());
-    let across = |q: &Vec3| b.body.point_lies_on_face(face, *q - normal.vec() * above(*q), tol).ok().flatten().is_some();
-    (above(a).abs() > tol && (above(a) + above(c)).abs() <= tol).then(|| [a, c].iter().filter(|q| across(q)).count()).filter(|n| *n > 0)
+    if above(a).abs() <= tol || (above(a) + above(c)).abs() > tol {
+        return None;
+    }
+    let across = |q: Vec3| b.body.point_lies_on_face(face, q - normal.vec() * above(q), tol).ok().flatten().is_some();
+    let counts = |wall: &String| if walls.iter().filter(|w| *w == wall).count() == 1 { 3 } else { 1 };
+    let fit = own.iter().zip([a, c]).filter(|(_, q)| across(*q)).map(|(wall, _)| counts(wall)).sum::<usize>();
+    (fit > 0).then_some(fit)
 }
 
 /// The two walls that the sheet `name` of a Midsurface lies halfway between, by the names in `walls`
@@ -2773,52 +2781,68 @@ pub(crate) fn midsurface_walls_in_use(
 
 /// The two walls that the sheet `face` of `b` lies halfway between ([`midsurface_walls_of`]).
 fn walls_beside(b: &ModelBody, face: usize, (walls, now): (&[String], &[Vec3])) -> Option<[String; 2]> {
-    let of_sheet = walls.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0);
-    let of_sheet: Vec<(usize, &[String; 2])> = of_sheet.filter_map(|(walls, at)| Some((halfway(b, face, *at)?, walls))).collect();
-    let most = of_sheet.iter().map(|(across, _)| *across).max()?;
-    let mut best = of_sheet.iter().filter(|(across, _)| *across == most);
+    let of_sheet: Vec<(usize, &[String; 2])> =
+        walls.as_chunks::<2>().0.iter().enumerate().filter_map(|(pair, own)| Some((fits_between(b, face, pair, (walls, now))?, own))).collect();
+    let most = of_sheet.iter().map(|(fit, _)| *fit).max()?;
+    let mut best = of_sheet.iter().filter(|(fit, _)| *fit == most);
     let (_, walls) = best.next().filter(|_| best.next().is_none())?;
     walls.iter().all(|w| !w.is_empty()).then(|| (*walls).clone())
 }
 
 /// The sheet of a Midsurface picked as `name` at `p`, by the two walls it was between then
 /// ([`crate::SheetWalls`]): the one between them now, wherever they went and whatever its number.
-/// Of several (a sheet cut into pieces), the one with the number, else the one across from `p`.
-/// `walls` and `now` are the names of the Midsurface's walls and the points on them. `None` where
-/// it has those walls no more, or that does not tell.
+/// `walls` are the names of the Midsurface's walls, `saved` the points on them it was made with, and
+/// `now` where those are. `None` where it has those walls no more, or that does not tell.
+///
+/// Pieces of one sheet can fit between its walls alike. Of those it is the one that has the number and
+/// is across from `p`. Where these are two, it is the one across from `p`
+/// while no wall has moved, so that the pieces are where they were; else the one with the number, and
+/// the boolean says that it could be the other.
 pub(crate) fn midsurface_sheet_between(
     st: &ModelState,
     body: Option<&str>,
     name: &str,
     p: Vec3,
     between: &[String; 2],
-    (walls, now): (&[String], &[Vec3]),
-) -> Option<FaceHit> {
+    (saved, walls): (&[Vec3], &[String]),
+    now: &[Vec3],
+) -> Option<(FaceHit, bool)> {
     let (at, b, sheets) = sheets_beside(st, body, name)?;
-    let mut pairs = walls.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).filter(|(walls, _)| *walls == between);
-    let (_, points) = pairs.next().filter(|_| pairs.next().is_none())?;
-    let found: Vec<(usize, usize)> = sheets.into_iter().filter_map(|f| Some((f, halfway(b, f, *points)?))).collect();
-    let most = found.iter().map(|(_, across)| *across).max()?;
-    let found: Vec<usize> = found.into_iter().filter(|(_, across)| *across == most).map(|(f, _)| f).collect();
-    let names = naming::names(b);
-    let face = match found.as_slice() {
-        [face] => *face,
+    let tol = saved_point_tolerance(b);
+    let mut pairs = walls.as_chunks::<2>().0.iter().enumerate().filter(|(_, own)| *own == between);
+    let (pair, _) = pairs.next().filter(|_| pairs.next().is_none())?;
+    let found: Vec<(usize, usize)> = sheets.into_iter().filter_map(|f| Some((f, fits_between(b, f, pair, (walls, now))?))).collect();
+    let most = found.iter().map(|(_, fit)| *fit).max()?;
+    let found: Vec<usize> = found.into_iter().filter(|(_, fit)| *fit == most).map(|(f, _)| f).collect();
+    let (face, doubtful) = match found.as_slice() {
+        [face] => (*face, false),
         several => {
+            let names = naming::names(b);
             let numbered = several.iter().copied().find(|&f| names.faces.get(f).is_some_and(|own| own == name));
             let across = |f: &usize| {
                 let Some(solidcraft_kernel::FaceSurface::Plane { normal, point }) = solidcraft_kernel::face_surface(&b.body, *f) else {
                     return false;
                 };
                 let foot = p - normal.vec() * (p - point).dot(normal.vec());
-                b.body.point_lies_on_face(*f, foot, saved_point_tolerance(b)).ok().flatten().is_some()
+                b.body.point_lies_on_face(*f, foot, tol).ok().flatten().is_some()
             };
-            let mut across = several.iter().copied().filter(across);
-            numbered.or_else(|| across.next().filter(|_| across.next().is_none()))?
+            let mut reached = several.iter().copied().filter(across);
+            let reached = reached.next().filter(|_| reached.next().is_none());
+            let unmoved = saved.len() == now.len()
+                && saved.as_chunks::<2>().0.iter().zip(now.as_chunks::<2>().0).all(|([a, c], [a_now, c_now])| {
+                    let across = (*a - *c) * (1.0 / a.dist(*c).max(tol));
+                    (*a_now - *a).dot(across).abs() <= tol && (*c_now - *c).dot(across).abs() <= tol
+                });
+            match (numbered, reached) {
+                (_, Some(reached)) if unmoved => (reached, false),
+                (Some(numbered), reached) => (numbered, reached != Some(numbered)),
+                (None, reached) => (reached?, true),
+            }
         }
     };
     let (_, point) = nearest_on_face(&b.mesh(), face, p)?;
     // The names of the walls tell, not the place: that is as certain as a face's own name.
-    Some(FaceHit { body: at, face, point, verified: true, on_point: point.dist(p) <= saved_point_tolerance(b) })
+    Some((FaceHit { body: at, face, point, verified: true, on_point: point.dist(p) <= tol }, doubtful))
 }
 
 /// The sheet of a Midsurface saved as `name` (`F3:face:0`) at the point `p`, found by its walls:

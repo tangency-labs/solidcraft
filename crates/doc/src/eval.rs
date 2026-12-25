@@ -30386,13 +30386,14 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         let walls = crate::name_lookup::numbered_face_feature(n).and_then(|id| {
             let maker = doc.feature(id).filter(|m| matches!(m.kind, FeatureKind::SurfaceMidsurface { .. }))?;
             let now = state.named_faces.get(&id)?;
-            let kept = f.sheet_walls.iter().find(|w| w.face == *n && w.at == *p);
-            if let Some(hit) =
-                kept.and_then(|kept| crate::name_lookup::midsurface_sheet_between(input, body, n, from, &kept.walls, (&maker.face_names, now)))
+            let made_with = maker.kind.face_points();
+            if let Some(kept) = f.sheet_walls.iter().find(|w| w.face == *n && w.at == *p)
+                && let Some((hit, doubtful)) =
+                    crate::name_lookup::midsurface_sheet_between(input, body, n, from, &kept.walls, (&made_with, &maker.face_names), now)
             {
-                return Some(((hit, kept.is_some_and(|kept| kept.unsure)), maker));
+                return Some(((hit, doubtful || kept.unsure), maker));
             }
-            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, (&maker.kind.face_points(), &maker.face_names), now)?;
+            let found = crate::name_lookup::midsurface_sheet_by_walls(input, body, n, from, (&made_with, &maker.face_names), now)?;
             Some((found, maker))
         });
         let hit = match walls {
