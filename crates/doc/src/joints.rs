@@ -4816,6 +4816,8 @@ fn build<'a>(
             joined.entry(j.b.occurrence).or_default().push(j.a.occurrence);
         }
     }
+    // Asked once: it looks through every occurrence, and a large design has thousands of groups.
+    let captures = LazyCell::new(|| doc.has_capture_position_timeline());
     let mut afloat: BTreeSet<u64> = BTreeSet::new();
     let mut grouped: BTreeSet<u64> = BTreeSet::new();
     for (nth, from) in joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).enumerate() {
@@ -4854,7 +4856,7 @@ fn build<'a>(
                 // Holding a part that is inside another of the group moves that other one to it,
                 // which carries the held part along: each evaluation would start from where the
                 // last one ended and move them on again (#32931). The outer one is held instead.
-                .map(|occ| if doc.has_capture_position_timeline() { worlds.outermost_in(occ, &group) } else { occ })
+                .map(|occ| if *captures { worlds.outermost_in(occ, &group) } else { occ })
         });
         if let Some(hold) = hold {
             placed.insert(hold, worlds.world(hold));
