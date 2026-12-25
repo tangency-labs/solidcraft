@@ -156,6 +156,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
     }
 }
 
+/// Sections sized by hand on one or more edges.
 const FILLET_TYPES: [(&str, &str); 6] = [
     ("Constant radius", "constant"),
     ("Chord length", "chord"),
@@ -165,14 +166,35 @@ const FILLET_TYPES: [(&str, &str); 6] = [
     ("ui.fillet_two_distance", "two_distance"),
 ];
 
+/// The additional three-face type has no size input or edge options.
+const FULL_ROUND: usize = FILLET_TYPES.len();
+fn fillet_choices() -> impl Iterator<Item = (&'static str, &'static str)> {
+    FILLET_TYPES.into_iter().chain([("ui.fillet_full_round", "full_round")])
+}
+
+pub(super) fn fillet_input(inputs: &mut [SelInput], picked: &mut Vec<Sel>, full: bool) {
+    let Some(input) = inputs.first_mut() else { return };
+    if full {
+        input.label = "Faces";
+        input.accept = FACES;
+        input.tip = Some("ui.fillet_full_round_tip");
+        input.items.retain(|p| matches!(p, Sel::Face { .. }));
+        picked.retain(|p| matches!(p, Sel::Face { .. }));
+    } else {
+        input.label = "Edges";
+        input.accept = EDGES | FACES;
+        input.tip = None;
+    }
+}
+
 /// The index in [`FILLET_TYPES`] of the constant (circular) round and of the curvature continuous
 /// one: the same round at Tangent (G1) and at Curvature (G2) in the Continuity row.
 const FILLET_CONSTANT: usize = 0;
 const FILLET_CURVATURE: usize = 3;
 
-/// The types the Type row lists, as indices into [`FILLET_TYPES`]: every section type but the
+/// The types the Type row lists, as indices into [`fillet_choices`]: every section type but the
 /// curvature continuous round, which is Constant radius at Curvature (G2).
-const FILLET_SHOWN_TYPES: [usize; 5] = [0, 1, 2, 4, 5];
+const FILLET_SHOWN_TYPES: [usize; 6] = [0, 1, 2, 4, 5, FULL_ROUND];
 
 /// The continuity levels of a constant round, as the active kernel builds them
 /// (`Construction::Fillet`): Tangent (G1), the circular round (the default, not sent), and
@@ -258,6 +280,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
         "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
+        "tangent_chain" | "overflow" => extra.get("type").and_then(Value::as_str) != Some("full_round"),
         "fit" => constant,
         "corner" => constant && exact,
         "setbacks" => constant && exact && extra.get("corner").and_then(Value::as_str) == Some("g2"),
@@ -615,7 +638,10 @@ fn pattern_restore<T>(host: &mut impl ToolBody, id: &str, choices: impl Iterator
         return None;
     }
     let buttons = choices.iter_mut().map(|((_, target, label, enabled), clicked)| (target.as_str(), label.as_str(), *enabled, clicked)).collect();
-    render(host, [Field::control(id, crate::tool_form::Control::Actions { buttons })]);
+    let buttons = Field::control(id, crate::tool_form::Control::Actions { buttons });
+    // Many of them scroll, so the rows below and the footer stay in reach.
+    let list = format!("{id}_list");
+    render(host, [Field::accessory(&list, crate::tool_form::Accessory::Scroll { visible_rows: 4, children: vec![buttons] })]);
     choices.into_iter().find_map(|((value, _, _, _), clicked)| clicked.then_some(value))
 }
 
@@ -662,7 +688,7 @@ fn pattern_skip_group(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) 
 
 fn fillet_type(extra: &serde_json::Map<String, Value>) -> usize {
     let value = extra.get("type").and_then(Value::as_str).unwrap_or("constant");
-    if value == "g2" { 3 } else { FILLET_TYPES.iter().position(|(_, key)| *key == value).unwrap_or(0) }
+    if value == "g2" { 3 } else { fillet_choices().position(|(_, key)| key == value).unwrap_or(0) }
 }
 
 /// Switch the fillet to type `index`. The size the person typed stays in the field whatever the
@@ -670,7 +696,7 @@ fn fillet_type(extra: &serde_json::Map<String, Value>) -> usize {
 /// size the round from it, and a type switch never resets or converts it (owner, 2026-12-17).
 /// Defaults are introduced only for an explicit new type choice, never for a no-op edit.
 fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, radius: &str) {
-    let Some((_, key)) = FILLET_TYPES.get(index) else {
+    let Some((_, key)) = fillet_choices().nth(index) else {
         return;
     };
     let prior = fillet_type(extra);
@@ -1036,15 +1062,30 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
-        Kind::StepExport { named_selections } => {
-            enter |= render(
-                host,
-                [
+        Kind::StepExport { named_selections, pmi, edition } => {
+            let mut fields = Vec::new();
+            if app.session.named_face_selections().next().is_some() {
+                fields.push(
                     Field::toggle("named_selections", tr!(app, "step_export.named_selections"), named_selections)
                         .target("dialog:step:named_selections"),
-                    Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))),
-                ],
-            )
+                );
+                fields.push(Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))));
+            }
+            let has = app.session.doc.annotations.has_pmi();
+            *pmi &= has;
+            let help = if !has {
+                tr!(app, "step_export.pmi_none")
+            } else if app.session.doc.occurrences.is_empty() {
+                tr!(app, "step_export.pmi_help")
+            } else {
+                tr!(app, "step_export.pmi_components")
+            };
+            fields.push(Field::toggle("pmi", tr!(app, "step_export.pmi"), pmi).enabled(has).target("dialog:step:pmi"));
+            fields.push(Field::content("step_pmi_help", crate::tool_form::Content::Note(help)));
+            let editions = ["step_export.edition_1", "step_export.edition_3", "step_export.edition_4"];
+            fields.push(Field::choice("step_edition", tr!(app, "step_export.edition"), edition, &editions).target("dialog:step:edition"));
+            fields.push(Field::content("step_edition_help", crate::tool_form::Content::Note(tr!(app, "step_export.edition_help"))));
+            enter |= render(host, fields)
         }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
@@ -1245,6 +1286,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             if super::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
                 *auto_op = false;
             }
+            if let Some(note) = super::targets::hidden_joined_note(app, *operation) {
+                render(host, [Field::warning("targets_hidden_joined", &note)]);
+            }
             enter |= crate::dialogs_new_component::name_row(d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
             // Reborrow the draft after the host has presented the pick role. The shared
@@ -1356,7 +1400,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 render(host, [Field::choice("ch_type", "Chamfer Type", ctype, &CHAMFER_TYPES)]);
             }
             let mut between = d.extra.contains_key("between_faces");
-            if !*chamfer && (between || matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }])) {
+            let two_faces = matches!(selection::items(&d.inputs, 0), [Sel::Face { .. }, Sel::Face { .. }]);
+            if !*chamfer && fillet_type(&d.extra) != FULL_ROUND && (between || two_faces) {
                 render(host, [Field::toggle("between_faces", "ui.fillet_between_faces", &mut between).with_help(tr!("ui.fillet_between_faces_tip"))]);
                 if between {
                     d.extra.insert("between_faces".into(), json!(true));
@@ -1369,7 +1414,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let previous = rtype;
                 // The Type row lists the section types; how a constant round meets its faces,
                 // tangent (the circular round) or curvature continuous, is the Continuity row's.
-                let labels = FILLET_SHOWN_TYPES.map(|k| FILLET_TYPES[k].0);
+                let labels = FILLET_SHOWN_TYPES.map(|k| fillet_choices().nth(k).map_or("Constant radius", |(label, _)| label));
                 let mut shown = shown_fillet_type(rtype);
                 render(host, [Field::choice("fi_type", "Type", &mut shown, &labels).with_help(tr!("ui.fillet_types_tip"))]);
                 let picked = FILLET_SHOWN_TYPES.get(shown).copied().unwrap_or(FILLET_CONSTANT);
@@ -1386,8 +1431,15 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 }
                 if previous != rtype {
                     choose_fillet_type(&mut d.extra, rtype, radius);
+                    if previous == FULL_ROUND || rtype == FULL_ROUND {
+                        fillet_input(&mut d.inputs, &mut d.picked_edges, rtype == FULL_ROUND);
+                        // a full round takes its own three faces, not the edges two of them share
+                        d.extra.remove("between_faces");
+                        between = false;
+                    }
                 }
             }
+            let full_round = !*chamfer && rtype == FULL_ROUND;
             let two_distance_fillet = !*chamfer && rtype == 5;
             let (size_key, size_label) = if *chamfer {
                 ("chamfer_distance", if *ctype == 0 { "Distance" } else { "Distance 1" })
@@ -1401,7 +1453,11 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     _ => ("radius", "Radius"),
                 }
             };
-            enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            if full_round {
+                render(host, [Field::hint("full_round_order", tr!("ui.fillet_full_round_tip"))]);
+            } else {
+                enter |= render(host, [Field::positive(size_key, size_label, radius, "")]);
+            }
             // A chamfer of two distances: the row the keyboard is in is the distance its arrow and
             // the canvas box follow.
             let mut editing = host.value_has_focus().then_some(0usize);
@@ -1437,9 +1493,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             // option does. Kept in `extra` as solid.fillet's `overflow`.
             let kept_edges = d.extra.get("overflow").and_then(Value::as_str) != Some("roll_past");
             let mut keep_edges = kept_edges;
-            let mut sheet_corners = d.sheet_corners && !between;
+            let mut sheet_corners = d.sheet_corners && !full_round && !between;
             let mut options = Vec::new();
-            if !between {
+            if !full_round && !between {
                 options.push(Field::toggle("tangent_chain", "Tangent Chain", chain).with_help(tr!("ui.fillet_options_tip")));
                 if cfg!(feature = "solidcore") && !app.session.model.state().surface_sheets.is_empty() {
                     options.push(
@@ -1447,7 +1503,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     );
                 }
             }
-            if !*chamfer {
+            if !*chamfer && !full_round {
                 // Greyed where it has no effect yet: a fillet other than a constant round of the
                 // radius asked, or several edges picked at once, rolls past (#30612, #30568). It
                 // still saves `keep_edges`, so the fillet keeps the edge once those land.
@@ -1820,17 +1876,25 @@ pub(crate) fn primitive_label(key: &str) -> &str {
     }
 }
 
-/// Cylinder and Sphere take their size as a diameter or a radius (#6609). Switching converts the
-/// size, so the part stays as it is, and OK sends the one shown.
+/// Cylinder, Sphere and Cone take their size as a diameter or a radius (#6609), a Cone both of its
+/// sizes (#37527). Switching converts the size, so the part stays as it is, and OK sends the one shown.
 fn round_size_row(host: &mut impl ToolBody, fields: &mut [(&'static str, String)]) {
-    let Some(field) = fields.iter_mut().find(|(k, _)| matches!(*k, "diameter" | "radius")) else { return };
-    let current = usize::from(field.0 == "radius");
+    let Some((key, _)) = fields.iter().find(|(k, _)| matches!(*k, "diameter" | "radius")) else { return };
+    let current = usize::from(*key == "radius");
     let mut selected = current;
     render(host, [Field::segments("size", "Size", &mut selected, &["Diameter", "Radius"], &[])]);
     if selected != current {
         let diameter = selected == 0;
-        field.1 = crate::length_input::scaled(&field.1, diameter);
-        field.0 = if diameter { "diameter" } else { "radius" };
+        for (key, size) in fields.iter_mut() {
+            *key = match (*key, diameter) {
+                ("radius", true) => "diameter",
+                ("diameter", false) => "radius",
+                ("top_radius", true) => "top_diameter",
+                ("top_diameter", false) => "top_radius",
+                _ => continue,
+            };
+            *size = crate::length_input::scaled(size, diameter);
+        }
     }
 }
 
@@ -2005,6 +2069,31 @@ fn degrees(text: &str) -> Option<f64> {
     matches!(kind, solidcraft_engine::doc::expr::Kind::Angle).then(|| value * per_unit * 180.0 / std::f64::consts::PI)
 }
 
+/// Each compact menu covers all eight subsets of the three source axes.
+/// Keep only the command's six booleans with the dialog, even on tool repeat.
+fn align_frame_rows(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
+    use crate::dialogs_align::frames;
+    let mut on = frames::enabled(d);
+    render(host, [Field::toggle("align_match", tr!("align.match"), &mut on).target("dialog:align:match").with_help(tr!("align.match_tip"))]);
+    frames::configure(d, on);
+    if on {
+        picks_range(host, d, &app.session, 3..5, PickLayout::Inline);
+        let mut enabled = frames::axes(d);
+        let directions = ["U V W", "U", "V", "W", "U V", "U W", "V W", tr!("None")];
+        let masks = [7u8, 1, 2, 4, 3, 5, 6, 0];
+        for (start, id, label) in [(0, "align_travel", tr!("align.travel")), (3, "align_turn", tr!("align.turn"))] {
+            let bits = |m: u8| [m & 1 != 0, m & 2 != 0, m & 4 != 0];
+            let mut selected = masks.iter().position(|m| bits(*m) == enabled[start..start + 3]).unwrap_or(0);
+            render(host, [Field::choice(id, label, &mut selected, &directions).with_help(tr!("align.axes_tip"))]);
+            if let Some(&m) = masks.get(selected) {
+                enabled[start..start + 3].copy_from_slice(&bits(m));
+            }
+        }
+        d.extra.insert("match_axes".into(), json!(enabled));
+    }
+    on
+}
+
 /// Align (#21331): From, To, Flip and Angle on top; the axes, Object Type and the bodies or
 /// components that move besides the From pick's under Options; the snaps under Advanced.
 fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
@@ -2022,13 +2111,16 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
             None => flip_field,
         }],
     );
+    let matching = align_frame_rows(app, d, host);
     // A turn about the target's direction after the move (#6257).
-    let enter = !components && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none"))]);
+    let may_turn = !matching || crate::dialogs_align::frames::axes(d)[3..].contains(&true);
+    let enter =
+        (!components || matching) && render(host, [Field::expr("angle", "Angle", &mut turn, solidcraft_ui_text::tr_label("none")).enabled(may_turn)]);
     if let Kind::Align { flip, angle, .. } = &mut d.kind {
         (*flip, *angle) = (on, turn);
     }
     if host.expanded("align_options", "Options", false) {
-        if !components {
+        if !components && !matching {
             let [x, y, z] = &mut xyz;
             render(host, [Field::toggle("x", "X", x), Field::toggle("y", "Y", y), Field::toggle("z", "Z", z)]);
         }
@@ -2038,7 +2130,7 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     // Auto takes what each pick is: a face its plane, a round edge or face its circle, a point
     // itself. The snaps only change that for a face (its centre, or a joint origin).
     let snaps = &crate::dialogs_align::SNAPS[..if components { 2 } else { 3 }];
-    if host.expanded("align_advanced", "Advanced", false) {
+    if !matching && host.expanded("align_advanced", "Advanced", false) {
         for (label, key) in [("From Snap", "from_snap"), ("To Snap", "to_snap")] {
             extra_choice(host, &mut d.extra, label, key, key, snaps);
         }
@@ -2481,7 +2573,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Primitive { cmd, fields, operation, at, .. } => {
             let from_sketch =
                 *cmd == "solid.coil" && d.inputs.first().is_some_and(|i| i.items.iter().any(|item| matches!(item, Sel::Profile { .. })));
-            if matches!(*cmd, "solid.cylinder" | "solid.sphere") {
+            if matches!(*cmd, "solid.cylinder" | "solid.sphere" | "solid.cone") {
                 round_size_row(host, fields);
             }
             let coil_by = if *cmd == "solid.coil" { coil_size_by(&d.extra) } else { 0 };
@@ -2646,7 +2738,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::EndPlate(k) => enter |= crate::dialogs_end_plate::rows(app, host, k, &mut d.inputs, &mut d.extra, &mut d.drag_undo),
         Kind::Dogbone(k) => enter |= crate::dialogs_dogbone::rows(app, host, k, &mut d.extra),
         Kind::Pulley(k) => enter |= crate::dialogs_pulley::rows(app, host, k),
-        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k),
+        Kind::Tspline(k) => enter |= crate::dialogs_tspline::rows(app, host, k, &mut d.inputs),
         Kind::Generator(k) => enter |= crate::dialogs_generator::rows(app, host, k),
         Kind::Note(k) => enter |= crate::model_notes::rows(app, host, k, &d.inputs),
         Kind::ModelGdt(k) => enter |= crate::model_gdt::rows(app, host, k, &d.inputs),
@@ -3919,6 +4011,36 @@ mod tests {
     }
 
     #[test]
+    fn full_round_uses_three_named_faces_and_no_radius_even_on_edit() {
+        let mut h = fillet_harness();
+        choose_type(&mut h, "ui.fillet_full_round");
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.items().is_empty(), "the original edge cannot be a face");
+        assert_eq!(d.inputs[0].accept, FACES);
+        assert!(scenario::handle_at("dialog:Radius").is_none());
+        assert!(scenario::handle_at("dialog:Tangent Chain").is_none());
+        for p in [Vec3::new(5.0, 5.0, 0.0), Vec3::new(10.0, 5.0, 2.5), Vec3::new(5.0, 5.0, 5.0)] {
+            assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+            let session = &h.app.session;
+            h.app.dialog.as_mut().unwrap().pick(session, face_sel(session, p).unwrap());
+        }
+        let params = parameters(&h);
+        assert_eq!(params["type"], "full_round");
+        let faces = params["faces"].as_array().unwrap();
+        assert_eq!(faces.len(), 3);
+        assert!(faces.iter().all(Value::is_string));
+        assert!(params.get("radius").is_none() && params.get("edges").is_none());
+        let result = h.app.run("solid.fillet", params.clone()).unwrap();
+        assert_eq!(result["radius_applied"], 2.5);
+        h.app.edit_feature(result["feature"].as_u64().unwrap());
+        let sent = redefined(&h);
+        assert_eq!(sent["faces"], params["faces"]);
+        assert_eq!(sent["type"], "full_round");
+        assert!(sent.get("radius").is_none() && sent.get("edges").is_none());
+        assert!(sent.get("overflow").is_none() && sent.get("tangent_chain").is_none());
+    }
+
+    #[test]
     fn every_type_choice_produces_its_supported_command_without_changing_defaults() {
         for (label, key) in FILLET_TYPES {
             let mut h = fillet_harness();
@@ -4239,9 +4361,10 @@ mod tests {
         h.frames(3);
     }
 
-    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (two faces of a
-    /// plate with many slots, 1368 edges) says so before OK, the count and the limit in the words,
-    /// and OK waits; 1001 points along one edge reach the same refusal cheaply.
+    /// #35866: a Chamfer whose picks stand for more edges than one feature takes (the faces of a
+    /// plate with very many slots) says so before OK, the count and the limit in the words, and OK
+    /// waits; one point more than the limit (4096 since #35335) along one edge reaches the same
+    /// refusal cheaply.
     #[test]
     fn a_chamfer_of_more_edges_than_one_feature_takes_says_how_many_before_ok() {
         let mut h = Harness::new();
@@ -4265,7 +4388,7 @@ mod tests {
         }
         h.frames(2);
         let shown = h.app.dialog.as_ref().and_then(|d| d.error.clone()).or_else(|| h.app.preview.error.clone()).unwrap_or_default();
-        assert!(shown.contains("1001 edges") && shown.contains("at most 1000"), "the count and the limit before OK: {shown:?}");
+        assert!(shown.contains("4097 edges") && shown.contains("at most 4096"), "the count and the limit before OK: {shown:?}");
         assert!(!h.app.viewport.corner_ok, "OK waits for fewer edges");
     }
 
@@ -4479,7 +4602,7 @@ mod tests {
     #[test]
     fn fillet_continuity_rows_name_the_level_then_its_code() {
         crate::i18n::install();
-        let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| FILLET_TYPES[*k].0).collect();
+        let shown_types: Vec<&str> = FILLET_SHOWN_TYPES.iter().map(|k| fillet_choices().nth(*k).unwrap().0).collect();
         assert!(!shown_types.contains(&FILLET_TYPES[FILLET_CURVATURE].0), "{shown_types:?}");
         // solidcore's levels (the default kernel): the round's and the corners' alike.
         assert_eq!(fillet_levels(1).labels(), &["Tangent (G1)", "Curvature (G2)"]);
@@ -4523,8 +4646,8 @@ mod tests {
         );
         // One that no smaller radius builds either is not told to try a smaller radius: the kernel
         // tried them down to its least.
-        let none = "not supported yet: the fillet is larger than the faces beside its edges allow; no smaller radius builds either \
-                    (down to 0.001 mm: the operation failed: not supported yet: the fillet is larger than the faces beside its edges allow)";
+        let none = "the fillet is larger than the faces beside its edges allow; no smaller radius builds either \
+                    (down to 0.001 mm: the operation failed: the fillet is larger than the faces beside its edges allow)";
         assert_eq!(
             crate::dialogs::fillet_plain_error(none, false),
             Some(crate::dialogs::FilletRefusal::Plain(solidcraft_ui_text::tr_by_id("ui.fillet_error_no_radius").to_string()))
@@ -4563,9 +4686,28 @@ mod tests {
             ),
             Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.0 })
         );
+        // At a narrow bump (#36318) the dialog says where it is and what helps, not a radius.
+        let bump = "The flat side at (2.840, 0.000, 5.000) has a narrow bump, which is in the way. Straighten the spline that side was drawn with there, \
+                    or leave that side out";
         assert_eq!(
             crate::dialogs::fillet_plain_error(
-                "not supported yet: the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",
+                &format!("not supported yet: the fillet is larger than the faces beside its edges allow. {bump}"),
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::Plain(bump.to_string()))
+        );
+        // Beside it, a radius too large for the body says the size that fits, as on a plain side.
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                "not supported yet: the fillet is larger than the faces beside its edges allow, at the edge at (8.000, 0.000, 5.000): the round or chamfer \
+                 runs past its faces and keeps none of its edge; it builds at a radius of 3.99 mm",
+                false
+            ),
+            Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 3.99 })
+        );
+        assert_eq!(
+            crate::dialogs::fillet_plain_error(
+                "the chord fillet is larger than the faces beside its edges allow; the largest chord width that fits is 1.5 mm",
                 false
             ),
             Some(crate::dialogs::FilletRefusal::FitSize { size_mm: 1.5 })
