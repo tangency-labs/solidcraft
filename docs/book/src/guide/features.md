@@ -120,7 +120,9 @@ off: each window then keeps the operation it opens with, Extrude its own Join or
 A Cut that stays inside a body leaves a closed cavity, which opens on no face. The window says so
 while you make or edit the cut, and names the bodies. That is right for something sealed in, such as
 a magnet; otherwise extend the cut until it goes through a face. A Combine that cuts, and a Pattern
-or Mirror of cuts, say it too. The feature keeps a warning in the timeline.
+or Mirror of cuts, say it too. The feature keeps a warning in the timeline. SolidCraft in a web
+browser checks no Extrude, Revolve or other cut with a tool of its own before OK, so there only the
+warning in the timeline says it.
 
 Extrude, Revolve, Sweep, Loft, Pipe, Thicken, Boundary Fill, Coil and the solid primitives (Box, Cylinder, Sphere, Torus and Cone) also offer **New Component**, which they never choose by themselves. It makes a New Body in a
 new component under the active one, and the active component stays as it was. Every body the

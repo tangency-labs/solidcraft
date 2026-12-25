@@ -7087,13 +7087,14 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
 /// inside a body, while the cut can still be changed (#35111). A pocket stopped short of the face by
 /// mistake and one made for a magnet look the same here, so the text names both. Its feature keeps
 /// its own warning in the timeline. Under the fold of a long window (a Pattern's), a new note
-/// scrolls into view once, as a refusal does.
-fn sealed_cavity_row(app: &SolveApp, ui: &mut egui::Ui) {
+/// scrolls into view once, as a refusal does. A window set to another operation says nothing, also
+/// while the preview still shown is that of its Cut.
+fn sealed_cavity_row(app: &SolveApp, d: &Dialog, ui: &mut egui::Ui) {
     use crate::tool_form::{Field, render_region};
     let shown_id = egui::Id::unique("sc_dialog_sealed_cavity_shown");
     let beside = app.cut_check.sealed();
     let sealed = if beside.is_empty() { &app.preview.sealed } else { beside };
-    if sealed.is_empty() {
+    if sealed.is_empty() || !crate::op_auto::may_cut(&d.kind) {
         ui.data_mut(|m| m.remove::<bool>(shown_id));
         return;
     }
@@ -7139,7 +7140,7 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
         ui.data_mut(|m| m.remove::<&'static str>(note_shown_id));
     }
     if d.error.is_none() && app.preview.error.is_none() {
-        sealed_cavity_row(app, ui);
+        sealed_cavity_row(app, d, ui);
     }
     // A Parting Draft that left holes or inside rounds as drawn through their axis builds, and
     // says which features may need a core.

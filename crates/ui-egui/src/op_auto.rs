@@ -540,6 +540,16 @@ fn set_to_cut(kind: &Kind) -> bool {
     }
 }
 
+/// Whether what the window makes can cut: a window with an Operation when that is Cut, and one
+/// without (a Pattern, a Mirror) always, as the features it copies may.
+pub(crate) fn may_cut(kind: &Kind) -> bool {
+    let operation = match kind {
+        Kind::BoundaryFill { operation, .. } | Kind::Combine { operation, .. } => Some(*operation),
+        kind => crate::dialogs::targets::operation(kind),
+    };
+    operation.is_none_or(|operation| operation == CUT)
+}
+
 /// The Cut an open window makes or edits, evaluated on a copy of the design off the window thread:
 /// its preview draws the tool alone, so only this tells the window that the cut leaves a closed
 /// cavity (#35111). A new cut's OK takes it when it is done (`Dialog::editing` runs its own), and

@@ -4438,6 +4438,9 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         WorldScene::Feature
     };
     Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
+        // As a preview of the design unplaced says it (#35111): its Combine, Pattern and Mirror run
+        // their cut here instead.
+        built.sealed = preview.model.sealed_by_cut(&preview.doc, preview.replies.iter().filter_map(|r| r.get("feature").and_then(Value::as_u64)));
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);

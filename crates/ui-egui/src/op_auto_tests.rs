@@ -1335,6 +1335,44 @@ fn every_window_with_a_cut_says_when_it_is_sealed_in() {
     }
 }
 
+/// #35111: a Combine and a Pattern in a design with a part placed away from its component's frame,
+/// whose previews draw the placed design, say so too, and not of a cut that opens. Changed to Join,
+/// the Combine's window drops the note at once, while its last preview is still the Cut's.
+#[test]
+fn a_placed_design_says_when_a_cut_is_sealed_in_and_a_join_never_does() {
+    for open in [false, true] {
+        let mut h = magnet_block();
+        let part = h.app.run("component.create", json!({"name": "Aside", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [80, 0, 0], "body_name": "Peg"})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.copy", json!({"component": part["component"], "translate": [30, 0, 0]})).unwrap();
+        assert!(solidcraft_engine::frames::placed(&h.app.session));
+        let (depth, z) = if open { (12, 17) } else { (4, 8) };
+        for (command, params) in [
+            ("solid.extrude", json!({"name": "Pocket", "sketch": "MagnetSketch", "operation": "cut", "distance": depth})),
+            ("solid.pattern.rectangular", json!({"name": "Row", "features": ["Pocket"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 12})),
+            ("solid.cylinder", json!({"radius": 4, "height": 4, "base": [45, 15, z], "body_name": "Magnet"})),
+            ("solid.combine", json!({"name": "Take", "target": "Block", "tools": ["Magnet"], "operation": "cut"})),
+        ] {
+            h.app.run(command, params).unwrap_or_else(|e| panic!("{command}: {e}"));
+        }
+        for name in ["Row", "Take"] {
+            h.app.run("select.clear", json!({})).unwrap();
+            h.step(&json!({"call": "ui.editFeature", "params": {"feature": name}})).unwrap();
+            assert_eq!(sealed_once_settled(&mut h), !open, "{name}, open: {open}");
+            if name == "Take" && !open {
+                let Some(Kind::Combine { operation, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("a Combine window") };
+                *operation = 1;
+                h.frames(1);
+                assert!(!says_sealed(), "a Join seals nothing, whatever the last preview was");
+                assert!(!sealed_once_settled(&mut h));
+            }
+            h.app.dialog = None;
+            h.frames(2);
+        }
+    }
+}
+
 /// #35111: an edited pocket follows its depth too, and its OK works the edit out itself, on the
 /// design as it was before the window opened. Made 4 mm deep and then 12 mm, it opens on the top
 /// and its feature no longer warns.
