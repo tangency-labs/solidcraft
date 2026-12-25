@@ -3074,6 +3074,12 @@ fn unreadable_design(path: &str, error: &solidcraft_io::IoError) -> EngineError 
     if let Some(error) = material_library_advice(path) {
         return error;
     }
+    // A template holds what a drawing does, so the design reader calls it a drawing to be renamed.
+    if solidcraft_io::is_template_path(path) && !solidcraft_io::is_drawing_path(path) {
+        return EngineError::Other(format!(
+            "{path}: this is a SolidCraft drawing template, not a design. Make a drawing from it (Create Drawing › Template file…, or drawing.create with `template`), or use Apply Drawing Template on an open drawing"
+        ));
+    }
     let extension = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or_default();
     if solidcraft_io::is_design_path(path) || solidcraft_io::is_drawing_path(path) {
         return EngineError::Other(format!("{path}: {error}"));
