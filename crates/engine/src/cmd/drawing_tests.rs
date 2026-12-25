@@ -5896,7 +5896,10 @@ fn a_drawing_file_changed_on_disk_is_replaced_only_with_overwrite() {
     assert!(!s.disk_changed(), "the part's file is as it was");
     run(&mut s, "parameters.add", json!({"name": "wider", "expression": "1 mm"}));
     let before = std::fs::read(&part).unwrap();
-    for (command, params) in [("file.save", json!({})), ("drawing.save_file", json!({"path": file}))] {
+    // Save As to the design's own file, spelt another way, is a save of it too.
+    let own = std::path::Path::new(&part);
+    let spelt = own.parent().unwrap().join(".").join("bracket.scprt");
+    for (command, params) in [("file.save", json!({})), ("file.save_as", json!({"path": spelt})), ("drawing.save_file", json!({"path": file}))] {
         let why = refused(&mut s, command, params);
         assert!(why.contains("bracket.scdwg: the file was changed by another program") && !why.contains("bracket.scprt"), "{command}: {why}");
     }
@@ -6022,6 +6025,30 @@ fn a_drawing_file_written_by_a_failed_save_is_not_another_programs() {
     assert_eq!(s.changed_files().len(), 1);
     s.adopt_drawing_disks(&copy);
     assert!(s.changed_files().is_empty());
+}
+
+/// A save that writes the drawing file and then can't write the design leaves the design unsaved. The
+/// next one finishes it without taking the drawing file for another program's, and does not write
+/// it again, so its `.bak` stays the version from before.
+#[test]
+fn a_save_that_fails_after_its_drawing_file_is_finished_by_the_next() {
+    let folder = Folder::new("drawing-file-half-saved");
+    let (mut s, part, file) = with_drawing_file(&folder);
+    let before = std::fs::read(&part).unwrap();
+    // The design's old version can't be kept where a folder is, so its file is not replaced.
+    let blocked = folder.path("bracket.scprt.bak");
+    let _ = std::fs::remove_file(&blocked);
+    std::fs::create_dir(&blocked).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Second"}));
+    refused(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Second");
+    assert!(std::fs::read(&part).unwrap() == before && s.is_dirty(), "the design is not saved");
+
+    std::fs::remove_dir(&blocked).unwrap();
+    run(&mut s, "file.save", json!({}));
+    assert!(!s.is_dirty());
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Second");
+    assert_eq!(solidcraft_io::read_drawing_file(&folder.path("bracket.scdwg.bak")).unwrap().name, "Mine");
 }
 
 /// A recovered design knows its drawing file as the crashed app did, so a save asks before it
