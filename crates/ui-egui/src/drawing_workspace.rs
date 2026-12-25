@@ -3989,14 +3989,16 @@ mod tests {
             pick(&mut h, row);
             assert_eq!((block(&h, 0), h.app.session.undo.len()), (Some(*wanted), undo + 1), "{at}: {row}");
         }
+        toggle_sheet_settings(&mut h.app);
+        h.frames(3);
         for (count, (index, wanted)) in [(3, BuiltInBlock::Compact), (4, BuiltInBlock::Iso7200), (1, BuiltInBlock::Standard)].into_iter().enumerate()
         {
             let before: Vec<u64> = h.app.session.drawing("test").unwrap().sheets.iter().map(|sheet| sheet.id).collect();
             open_add_sheet(&mut h.app);
             h.frames(3);
             pick(&mut h, &format!("drawing_add_sheet_block_{index}"));
-            h.step(&json!({"key": "Enter"})).unwrap();
-            h.frames(3);
+            h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+            h.frames(4);
             assert_eq!(h.app.session.drawing("test").unwrap().sheets.len(), count + 2, "{wanted:?}: the sheet is added");
             let added = h.app.session.drawing("test").unwrap().sheets.iter().position(|sheet| !before.contains(&sheet.id)).unwrap();
             assert_eq!(block(&h, added), Some(wanted));
