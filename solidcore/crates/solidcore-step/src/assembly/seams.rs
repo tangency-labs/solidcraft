@@ -3958,39 +3958,47 @@ impl Assembly<'_> {
     }
 
     /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]); `None`
-    /// when they are, or one cannot.
+    /// when they are, or no angle tried is within the tolerance of all of them.
     fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
-        let mut seats = BTreeMap::new();
+        let mut kept = BTreeMap::new();
         for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| self.seam_ends.contains(v)) {
-            seats.insert(*v, self.vpoint(*v)?);
+            kept.insert(*v, self.vpoint(*v)?);
         }
-        // the vertex nearest a quarter line, as a distance along its circle, with its wall, its angle and that line's
-        let mut nearest: Option<(f64, usize, u32, [f64; 2])> = None;
+        if !kept.is_empty() {
+            return self.seated_along(run, kept);
+        }
+        // each vertex with its wall, how far along its circle a quarter line is, and that line's angle
+        let mut starts: Vec<(f64, usize, u32, f64)> = Vec::new();
         for (fi, ends) in run {
             let eval = self.surface_of(*fi)?;
             for v in ends {
                 let Some(q) = eval.project(self.vpoint(*v)?, None, f64::INFINITY) else { return Ok(None) };
                 let quarter = (q[0] / FRAC_PI_2).round() * FRAC_PI_2;
                 let (Some(on), Some(own)) = (eval.point([quarter, q[1]]), eval.point(q)) else { return Ok(None) };
-                let off = on.dist(own);
-                if nearest.is_none_or(|(least, ..)| off < least) {
-                    nearest = Some((off, *fi, *v, [q[0], quarter]));
-                }
+                starts.push((on.dist(own), *fi, *v, quarter));
             }
         }
-        let Some((off, fi, first, [own, quarter])) = nearest else { return Ok(None) };
-        if !seats.is_empty() {
-            return self.seated_along(run, seats);
+        starts.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // at the angle of one of them, the one nearest a quarter line first: nothing to do when none moves
+        let mut at_own = None;
+        for (_, _, v, _) in &starts {
+            at_own = self.seated_along(run, BTreeMap::from([(*v, self.vpoint(*v)?)]))?;
+            if at_own.is_some() {
+                break;
+            }
         }
-        // as they are, from that vertex's own angle: nothing to do when none moves
-        let own = self.at_angle(first, own, 0, &self.surface_of(fi)?)?.ok_or("a vertex off its own angle")?;
-        let stay = self.seated_along(run, BTreeMap::from([(first, own)]))?;
         let moved = |seats: &BTreeMap<u32, Vec3>| seats.iter().any(|(v, on)| self.vpoint(*v).is_ok_and(|p| on.dist(p) > SEATED));
-        if off > self.tol || stay.as_ref().is_some_and(|seats| !moved(seats)) {
-            return Ok(stay);
+        if at_own.as_ref().is_some_and(|seats| !moved(seats)) {
+            return Ok(at_own);
         }
-        let Some(on) = self.at_angle(first, quarter, 0, &self.surface_of(fi)?)? else { return Ok(stay) };
-        Ok(self.seated_along(run, BTreeMap::from([(first, on)]))?.or(stay))
+        if let Some(&(off, fi, v, quarter)) = starts.first()
+            && off <= self.tol
+            && let Some(on) = self.at_angle(v, quarter, 0, &self.surface_of(fi)?)?
+            && let Some(seats) = self.seated_along(run, BTreeMap::from([(v, on)]))?
+        {
+            return Ok(Some(seats));
+        }
+        Ok(at_own)
     }
 
     /// `seats` and, from them on along the walls of `run`, every other vertex at the angle of the one before it.
