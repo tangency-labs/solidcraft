@@ -7867,7 +7867,7 @@ fn a_wall_split_beside_its_thin_band_past_a_coaxial_ball_keeps_the_band() {
 /// split by a circle inside the hole. Past the coincidence tolerance (1e-5) the two never meet,
 /// as they never did with the wall in one piece: nothing is in both, a cut takes nothing and a
 /// union is two solids. Up to 2e-5 the circle was drawn on the hole's wall, and the cut was
-/// refused or the part in both came out as a whole rod.
+/// refused or the part in both came out as the rod and the plate together.
 #[test]
 fn a_rod_with_a_split_wall_stands_clear_in_its_hole() {
     all_fixes();
