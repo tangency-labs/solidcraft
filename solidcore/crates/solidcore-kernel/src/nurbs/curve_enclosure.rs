@@ -78,10 +78,11 @@ pub fn knot(u: &[f64], i: isize) -> f64 {
 /// continued past the knots' range.
 #[must_use]
 pub fn span(u: &[f64], p: usize, n: usize, x: f64) -> usize {
-    let mut k = p;
-    while k + 1 < n && x >= knot(u, k as isize + 1) {
-        k += 1;
-    }
+    // the knots after the first span's start and before the last one's end, in increasing order:
+    // each one at or before `x` moves the span on by one. A long edge has tens of thousands, and
+    // every point asked of it looks its span up.
+    let inner = u.get(p.saturating_add(1)..n.min(u.len())).unwrap_or(&[]);
+    let mut k = p + inner.partition_point(|&t| x >= t);
     while k > p && knot(u, k as isize) >= knot(u, k as isize + 1) {
         k -= 1;
     }
@@ -911,6 +912,42 @@ mod tests {
         u.extend((1..n - p).map(|i| i as f64 / (n - p) as f64));
         u.extend(std::iter::repeat_n(1.0, p + 1));
         u
+    }
+
+    /// The span looked up in the sorted knots is the one a walk from the first finds, at the
+    /// knots, between them, past both ends, and at no number.
+    #[test]
+    fn a_span_is_the_one_a_walk_along_the_knots_finds() {
+        let walk = |u: &[f64], p: usize, n: usize, x: f64| {
+            let mut k = p;
+            while k + 1 < n && x >= knot(u, k as isize + 1) {
+                k += 1;
+            }
+            while k > p && knot(u, k as isize) >= knot(u, k as isize + 1) {
+                k -= 1;
+            }
+            k
+        };
+        // (a chain of cubic arcs, single knots, a knot met twice, one span)
+        let arcs: Vec<f64> = (0..=40)
+            .flat_map(|i| std::iter::repeat_n(f64::from(i), 3))
+            .collect();
+        let chain = [&[0.0][..], &arcs, &[40.0]].concat();
+        let twice = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        for (u, p) in [
+            (chain, 3),
+            (even_knots(2, 9), 2),
+            (twice, 2),
+            (even_knots(3, 4), 3),
+        ] {
+            let n = u.len() - p - 1;
+            let mut at: Vec<f64> = u.clone();
+            at.extend(u.windows(2).map(|w| 0.5 * (w[0] + w[1])));
+            at.extend([-1.0, 41.0, f64::NAN]);
+            for x in at {
+                assert_eq!(span(&u, p, n, x), walk(&u, p, n, x), "{x} of {u:?}");
+            }
+        }
     }
 
     fn same_bits(a: &Ivl, b: &Ivl) -> bool {
