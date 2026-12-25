@@ -139,9 +139,11 @@ the web-offline gate still follows a successful native/Wasm/doc run.
 The runner keeps Cargo and binary metadata under `target/xtask-nextest/` and reuses it for the
 native run, freeing Cargo to run the side gates. Nextest prints each test's result and duration
 as it finishes. Without nextest, or with `SOLIDCRAFT_TEST_RUNNER=libtest`, `cargo xtask ci` runs
-each test binary with libtest as `cargo xtask test` does, heavy tests included;
-`cargo xtask test` and its Cargo/libtest argument forwarding are unchanged. Unknown runner names
-fail explicitly.
+each test binary with libtest, heavy tests included. It allows one concurrent command per four
+available CPUs, rounded up. On 16 CPUs that gives four slots, including one for the sequential
+Wasm and doc-test jobs. The same worker split as for `cargo xtask test` applies.
+`SOLIDCRAFT_TEST_JOBS=N` overrides the limit and selects libtest unless you explicitly select
+nextest with `SOLIDCRAFT_TEST_RUNNER=nextest`. Unknown runner names fail explicitly.
 
 ## CI sharding and heavy tests
 
