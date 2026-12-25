@@ -36,6 +36,7 @@ use solidcore::offset::construction::extract_sheet::{
 };
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
 use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
+use solidcore::offset::filled_holes::fill_narrow_holes;
 use solidcore::offset::offset_executive::by_shell::{
     offset_by_shell, offset_faces_by_shell, shell_by_shell,
 };
@@ -918,7 +919,8 @@ fn curved_wall_at_four_face_corner(b: &Brep) -> solidcore::Result<bool> {
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) moved `distance` along their outward normals (negative: inward): each gets its
 /// surface's offset and the faces around it are extended or trimmed to meet it; the tangent
-/// blends on them follow.
+/// blends on them follow. A hole or pocket among the faces that they fill as they move out (a bore
+/// moved by its radius or more) is gone.
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, no faces, an index past the
@@ -1058,14 +1060,15 @@ pub fn offset_faces_with(
                 },
             };
             // (the general move leaves its B-rep unspecified where it fails: the retries below
-            // start from this copy of the body as it was)
-            let before = b.clone_standing_for_self()?;
+            // start from this copy of the body as it was, its rounds' definitions with it
+            // for the one that fills holes; the others read a copy without them, as they did)
+            let before = b.clone_standing_for_self_keeping_definitions()?;
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
                 let cancelled = e.is_cancelled();
                 let refused =
                     faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
-                *b = before;
+                *b = before.clone_standing_for_self()?;
                 // (not upstream) several complete cylinder walls whose rings reach each other
                 // (two holes grown until they merge): the general move leaves the walls that
                 // cross uncut and is refused; they move by their rings together instead
@@ -1090,7 +1093,34 @@ pub fn offset_faces_with(
                         },
                         None => false,
                     };
-                if !rings && !past_holes {
+                // (not upstream) holes and pockets the moved faces grow into and fill: the body
+                // with them filled moves in its place (`filled_holes`)
+                let filled = if cancelled || rings || past_holes {
+                    None
+                } else {
+                    match fill_narrow_holes(k, &before, &picked, distance) {
+                        Ok(found) => found,
+                        Err(e) => return Ok(Err(status(e, &in_order(order)))),
+                    }
+                };
+                let grown = match filled {
+                    Some((mut filled, left)) => {
+                        let mut again = OffsetFacesExecutive::new();
+                        match again.offset_faces(k, &mut filled, &left, distance) {
+                            Ok(()) => {
+                                *b = filled;
+                                exec = again;
+                                true
+                            }
+                            Err(e) if e.is_cancelled() => {
+                                return Ok(Err(status(e, &in_order(order))))
+                            }
+                            Err(_) => false,
+                        }
+                    }
+                    None => false,
+                };
+                if !rings && !past_holes && !grown {
                     // (not upstream) an end of a uniform prism is built again from the prism's
                     // section, with no surfaces intersected: walls that meet at a few degrees
                     // cross too poorly for the general move's check
