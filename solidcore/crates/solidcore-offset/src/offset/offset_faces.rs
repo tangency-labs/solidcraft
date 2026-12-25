@@ -186,7 +186,7 @@ use crate::topology::brep::p5::{
 };
 use crate::topology::brep::seam_turn::{join_across_seam, seam_split};
 use crate::topology::brep::validation::assert_valid;
-use crate::topology::edgeuse::p1::primary_edgeuse;
+use crate::topology::edgeuse::p1::{edge_is_lamina, primary_edgeuse};
 use crate::topology::edgeuse::p3::normalized_evaluate;
 use crate::topology::{edge, vertex, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 
@@ -462,6 +462,10 @@ fn face_across(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<FaceId>> {
         _ => None,
     })
 }
+
+/// Why [`OffsetFacesExecutive::take_off`] refuses a surface body's blend before the move.
+const BLEND_AT_FREE_EDGE: &str = "a round on a moved face ends at a free edge of the surface \
+                                  body; delete the round, move the face, then add the round again";
 
 /// `GetEdges` of a face.
 fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
@@ -5320,7 +5324,8 @@ impl OffsetFacesExecutive {
     /// [`OffsetFacesRefusal::Unsupported`] for a blend that could not be taken off (and
     /// for a mitred group that could not come off, that left no valid solid or that lost
     /// the edges it rounded); `SM_ERR` with
-    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid; those
+    /// [`OffsetFacesRefusal::Unsupported`] when the removals leave no closed solid, and, before
+    /// any comes off, for a blend with an edge that is free ([`BLEND_AT_FREE_EDGE`]); those
     /// of the topology queries and marks.
     #[allow(clippy::too_many_lines)] // one fork routine
     pub fn take_off(
@@ -5329,6 +5334,21 @@ impl OffsetFacesExecutive {
         b: &mut Brep,
         blends: &mut [Followed],
     ) -> Result<()> {
+        // (not in the fork, solidcraft#38616) both removals close the gap a blend leaves against
+        // the faces past its ends, and at a free edge there is none
+        if self.sheet {
+            for blend in blends.iter().filter_map(|x| x.blend) {
+                for e in face_edges(b, blend)? {
+                    if edge_is_lamina(b, e)? {
+                        return Err(self.refuse(
+                            OffsetFacesRefusal::Unsupported,
+                            BLEND_AT_FREE_EDGE,
+                            None,
+                        ));
+                    }
+                }
+            }
+        }
         let mut not_exact = false;
         let mut progress = true;
         while progress {

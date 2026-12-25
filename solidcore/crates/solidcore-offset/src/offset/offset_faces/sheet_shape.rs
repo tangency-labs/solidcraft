@@ -14,16 +14,23 @@
 //!   face gets a free edge of its own along the other: one more.
 //!
 //! An edge that closes to a point is one free edge fewer, and is let through.
+//!
+//! The counts say nothing of a gap a join took into the tolerance of the vertex or edge it made, so
+//! the largest of those tolerances is held too.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::Result;
-use crate::topology::brep::p1::{edges as brep_edges, faces as brep_faces, regions};
+use crate::topology::brep::p1::{edges as brep_edges, faces as brep_faces, regions, vertices};
 use crate::topology::edgeuse::p1::edge_is_lamina;
-use crate::topology::{edge, Brep, FaceId, VertexId};
+use crate::topology::{edge, vertex, Brep, FaceId, VertexId};
 
-/// How a surface body hangs together, counted from its topology alone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// How many of the body's tolerances apart two ends may lie that a move joins as one: the offset
+/// takes a corner it meets again within ten of its tolerances for the same corner.
+const JOINED_WITHIN: f64 = 10.0;
+
+/// How a surface body hangs together: counts of its topology, and how loosely it is joined.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SheetShape {
     /// Its faces.
     faces: usize,
@@ -37,6 +44,10 @@ pub struct SheetShape {
     branches: usize,
     /// Whether some of its faces close round a region.
     closes: bool,
+    /// The largest tolerance of its edges and vertices.
+    loosest: f64,
+    /// Its own tolerance.
+    tolerance: f64,
 }
 
 impl SheetShape {
@@ -50,7 +61,12 @@ impl SheetShape {
         let mut beside: BTreeMap<FaceId, Vec<FaceId>> = BTreeMap::new();
         let mut on_rim: BTreeMap<VertexId, Vec<VertexId>> = BTreeMap::new();
         let (mut free_edges, mut branches, mut rings) = (0_usize, 0_usize, 0_usize);
+        let mut loosest = 0.0_f64;
+        for v in vertices(b, None)? {
+            loosest = loosest.max(vertex::tolerance(b, v)?);
+        }
         for e in brep_edges(b, None)? {
+            loosest = loosest.max(edge::tolerance(b, e)?);
             if edge_is_lamina(b, e)? {
                 free_edges += 1;
                 match edge::start_end_vertices(b, e)? {
@@ -80,6 +96,8 @@ impl SheetShape {
             free_edges,
             branches,
             closes: regions(b, None)?.len() > 1,
+            loosest,
+            tolerance: b.tolerance(),
         })
     }
 
@@ -97,10 +115,11 @@ impl SheetShape {
     }
 
     /// Whether `after`, the body once its faces moved, hangs together as this one did (the
-    /// module's docs).
+    /// module's docs), joined no more loosely than this one was or [`JOINED_WITHIN`] allows.
     #[must_use]
     pub const fn kept_by(&self, after: &Self) -> bool {
         after.is_plain()
+            && (after.loosest <= self.loosest || after.loosest <= JOINED_WITHIN * self.tolerance)
             && after.faces == self.faces
             && after.pieces == self.pieces
             && after.rims == self.rims
@@ -142,6 +161,8 @@ mod tests {
         free_edges: 8,
         branches: 0,
         closes: false,
+        loosest: 1e-6,
+        tolerance: 1e-6,
     };
 
     #[test]
@@ -153,7 +174,8 @@ mod tests {
 
     /// The same shape and one with an edge closed to a point are kept; a face come off (2 pieces,
     /// 2 rims, 10 free edges), a slit (10 free edges in one rim), a corner whose free edges no
-    /// longer meet (9), a lost face and three faces at an edge are not.
+    /// longer meet (9), a lost face and three faces at an edge are not; nor is a corner that holds
+    /// a gap of 0.1 in its tolerance, unless the body held one before.
     #[test]
     fn a_shape_is_kept_only_whole() {
         assert!(STRIPS.is_open() && STRIPS.is_plain());
@@ -171,5 +193,12 @@ mod tests {
         assert!(!with(&|s| s.faces = 2));
         assert!(!with(&|s| s.branches = 1));
         assert!(!with(&|s| s.closes = true));
+        assert!(with(&|s| s.loosest = 9e-6));
+        assert!(!with(&|s| s.loosest = 0.1));
+        let loose = SheetShape {
+            loosest: 0.1,
+            ..STRIPS
+        };
+        assert!(loose.kept_by(&loose));
     }
 }

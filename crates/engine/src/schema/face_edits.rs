@@ -45,7 +45,8 @@ pub struct DeleteFaceParams {
 
 /// Move faces of a solid or a surface body along their normals, the faces around them following and
 /// rounds beside them keeping their radius. On a surface body a face's free edges go with it, and
-/// the free edges of the faces around it run on to meet it. One undo step.
+/// the free edges of the faces around it run on to meet it; a round beside it that ends at a free
+/// edge has to be deleted first and added again after. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = faces_required)]
 pub struct OffsetFaceParams {

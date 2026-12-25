@@ -1054,8 +1054,9 @@ pub fn offset_faces_with(
 /// The faces `picked` of the surface body `b`, whose shape is `sheet`, moved `distance` along their
 /// own normals (#38616) by the general move ([`OffsetFacesExecutive`]) a solid's faces take: a face
 /// beside a moved one is extended or trimmed on its own surface to meet it, and a round between the
-/// two follows at its radius. Where a moved face has a free edge, the edge goes with the face; the
-/// free edges of the faces beside it run on along themselves to the moved face.
+/// two that ends on other faces follows at its radius. Where a moved face has a free edge, the edge
+/// goes with the face; the free edges of the faces beside it run on along themselves to the moved
+/// face.
 ///
 /// What it made is held to the shape the body had ([`SheetShape::kept_by`]), which stands in for
 /// the test a solid's result gets. Returns the axes of the rounds the move extended, as
@@ -1063,8 +1064,8 @@ pub fn offset_faces_with(
 ///
 /// # Errors
 /// [`Error::Unsupported`] for a body with three faces at an edge, or some faces of which close round
-/// a region, and for a result of another shape; the move's own refusals. The caller puts the
-/// body back.
+/// a region, and for a result of another shape; [`Error::BlendsNotFollowed`] for a round on a moved
+/// face that ends at a free edge; the move's other refusals. The caller puts the body back.
 fn move_sheet_faces(
     k: &mut Kernel,
     b: &mut Brep,
@@ -1090,7 +1091,8 @@ fn move_sheet_faces(
 
 /// Why [`move_sheet_faces`] refuses a surface body before the move.
 const SHEET_BRANCHES: &str = "a surface body where three or more faces meet at an edge, or some \
-                              of whose faces close round a space";
+                              of whose faces close round a space; split the body there first, \
+                              then move the face";
 
 /// Why [`move_sheet_faces`] refuses what the move made.
 const SHEET_COMES_APART: &str = "the faces beside the moved one no longer meet it all along the \

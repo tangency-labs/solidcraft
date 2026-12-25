@@ -57,16 +57,26 @@ fn offset_face_moves_a_foot_of_a_surface_body_and_the_upright_follows() {
     is_sheet(&mut opened, "Hat", 3, 4500.0, [0.0, 30.0]);
 }
 
-/// A round of radius 2 between the foot and the upright takes 2 x 2 - pi x 2² / 4 of a mm² off each
-/// mm of the 50, before the move and after: it is the same round at the new corner.
+/// A round between the foot and the upright runs out to the sheet's free edges and can't follow the
+/// foot: refused with what to do, and doing it gives the round at the new corner. It takes
+/// 2 x 2 - pi x 2² / 4 of a mm² off each mm of the 50.
 #[test]
-fn offset_face_keeps_a_round_beside_a_moved_face_of_a_surface_body() {
+fn offset_face_says_to_delete_a_round_that_ends_at_a_free_edge() {
     let mut s = crate::session();
     hat(&mut s);
-    run(&mut s, "solid.fillet", json!({"body": "Hat", "edges": [[30, 25, 3]], "radius": 2}));
+    let round = json!({"body": "Hat", "edges": [[30, 25, 3]], "radius": 2});
+    run(&mut s, "solid.fillet", round);
     let less = 50.0 * (4.0 - std::f64::consts::PI);
     is_sheet(&mut s, "Hat", 4, 4350.0 - less, [3.0, 30.0]);
+    let features = s.doc.features.len();
+    let e = s.execute("solid.offset_face", &json!({"body": "Hat", "faces": [[15, 25, 3]], "distance": -3})).unwrap_err().to_string();
+    assert!(e.contains("delete the round, move the face, then add the round again"), "{e}");
+    assert_eq!(s.doc.features.len(), features);
+    is_sheet(&mut s, "Hat", 4, 4350.0 - less, [3.0, 30.0]);
+    let middle = 2.0 * 0.5_f64.sqrt();
+    run(&mut s, "solid.delete_face", json!({"body": "Hat", "faces": [[28.0 + middle, 25.0, 5.0 - middle]]}));
     offset(&mut s, json!([15, 25, 3]), json!(-3));
+    run(&mut s, "solid.fillet", json!({"body": "Hat", "edges": [[30, 25, 0]], "radius": 2}));
     is_sheet(&mut s, "Hat", 4, 4500.0 - less, [0.0, 30.0]);
 }
 
@@ -96,14 +106,15 @@ fn offset_face_moves_a_surface_body_of_a_moved_component() {
     is_sheet(&mut s, "Hat", 3, 4500.0, [0.0, 30.0]);
 }
 
-/// The foot moved level with the top would leave the upright no height: refused, and the design stays
-/// as it was.
+/// The foot moved level with the top would leave the upright no height: refused for that, in words of
+/// its own, and the design stays as it was.
 #[test]
 fn offset_face_refuses_to_close_a_face_of_a_surface_body() {
     let mut s = crate::session();
     hat(&mut s);
     let features = s.doc.features.len();
-    s.execute("solid.offset_face", &json!({"body": "Hat", "faces": [[15, 25, 3]], "distance": 27})).unwrap_err();
+    let e = s.execute("solid.offset_face", &json!({"body": "Hat", "faces": [[15, 25, 3]], "distance": 27})).unwrap_err().to_string();
+    assert!(!e.contains("invalid argument"), "{e}");
     assert_eq!(s.doc.features.len(), features);
     is_sheet(&mut s, "Hat", 3, 4350.0, [3.0, 30.0]);
 }

@@ -1,6 +1,6 @@
 //! Faces of an open surface body moved along their normals (solidcraft#38616): the faces beside
-//! them follow, a round between them keeps its radius, and the free edges go along. Every expected
-//! number is worked out by hand in the test's own words.
+//! them follow, a round that ends on other faces keeps its radius, and the free edges go along. Every
+//! expected number is worked out by hand in the test's own words.
 #![allow(
     clippy::disallowed_methods, // closed-form oracles, not ops geometry
     clippy::unwrap_used,
@@ -127,96 +127,62 @@ fn a_foot_moved_in_cuts_the_upright_back() {
     is(&b, [3, 10, 8], 4000.0, [0.0, 0.0, 10.0], [60.0, RUN, 30.0]);
 }
 
-/// Moved by 1 and then by 2 the foot is where one move of 3 takes it: its normal still points the
-/// same way after a move, and after one with a round to put back.
-#[test]
-fn two_moves_are_one() {
-    all_fixes();
-    for radius in [None, Some(2.0)] {
-        let b = step();
-        let mut area = 4500.0;
-        let mut counts = [3, 10, 8];
-        if let Some(r) = radius {
-            blend(
-                &b,
-                Blend::Round,
-                &[edge_at(&b, [30.0, 25.0, 3.0])],
-                &[r],
-                &[],
-                Corners::Filled,
-            )
-            .unwrap();
-            area -= RUN * r * r * (2.0 - PI / 2.0);
-            counts = [4, 13, 10];
-        }
-        let mut z = 3.0;
-        for step in [1.0, 2.0] {
-            let order = order(&b);
-            let face = face_at(&b, &order, [15.0, 25.0, z]);
-            let up = b
-                .face_normals_at_points(&order, &[(face, [15.0, 25.0, z])])
-                .unwrap()[0]
-                .unwrap()
-                .value[2];
-            offset_faces_with(&b, &order, &[face], -step * up, Contract::Closed).unwrap();
-            z -= step;
-        }
-        is(&b, counts, area, [0.0; 3], [60.0, RUN, 30.0]);
-    }
+/// The Z part of the unit normal of `b`'s face at `at`.
+fn up_at(b: &Body, at: [f64; 3]) -> f64 {
+    let order = order(b);
+    let face = face_at(b, &order, at);
+    let normals = b.face_normals_at_points(&order, &[(face, at)]).unwrap();
+    normals[0].unwrap().value[2]
 }
 
-/// A round of radius 2 between the foot and the upright takes 2 off each and puts a quarter turn,
-/// pi, in: 4 - pi less profile. The foot 3 down, it is the same round on the longer upright:
-/// 4500 - 50 (4 - pi) = 4457.0796 mm². It is still a cylinder of that radius: every point of it is 2
-/// from the axis (28, 2) it now turns about, its middle among them.
-#[test]
-fn a_round_beside_the_moved_face_keeps_its_radius() {
-    all_fixes();
-    let b = step();
+/// The edge of `b` at `at` rounded at radius 2.
+fn round(b: &Body, at: [f64; 3]) {
     blend(
-        &b,
+        b,
         Blend::Round,
-        &[edge_at(&b, [30.0, 25.0, 3.0])],
+        &[edge_at(b, at)],
         &[2.0],
         &[],
         Corners::Filled,
     )
     .unwrap();
+}
+
+/// Moved by 1 and then by 2, by the same signed distances, the foot is where one move of 3 takes it:
+/// its normal points the way it did before each move.
+#[test]
+fn two_moves_are_one() {
+    all_fixes();
+    let b = step();
+    let up = up_at(&b, [15.0, 25.0, 3.0]);
+    assert!((up.abs() - 1.0).abs() < 1e-12, "{up}");
+    let mut z = 3.0;
+    for down in [1.0, 2.0] {
+        let order = order(&b);
+        let face = face_at(&b, &order, [15.0, 25.0, z]);
+        offset_faces_with(&b, &order, &[face], -down * up, Contract::Closed).unwrap();
+        z -= down;
+        let after = up_at(&b, [15.0, 25.0, z]);
+        assert!((after - up).abs() < 1e-12, "{up} before, {after} after");
+    }
+    is(&b, [3, 10, 8], 4500.0, [0.0; 3], [60.0, RUN, 30.0]);
+}
+
+/// A round of radius 2 between the upright and the top takes 2 off each and puts a quarter turn, pi,
+/// in: 4 - pi less profile. The foot 3 down does not touch it: 4500 - 50 (4 - pi) mm², and its middle is
+/// where it was, 2 from its axis (32, 28).
+#[test]
+fn a_round_away_from_the_moved_face_stays() {
+    all_fixes();
+    let b = step();
+    round(&b, [30.0, 25.0, 30.0]);
     let less = RUN * (4.0 - PI);
-    is(
-        &b,
-        [4, 13, 10],
-        4350.0 - less,
-        [0.0, 0.0, 3.0],
-        [60.0, RUN, 30.0],
-    );
+    let lo = [0.0, 0.0, 3.0];
+    is(&b, [4, 13, 10], 4350.0 - less, lo, [60.0, RUN, 30.0]);
     moved(&b, [15.0, 25.0, 3.0], [0.0, 0.0, -3.0]).unwrap();
     is(&b, [4, 13, 10], 4500.0 - less, [0.0; 3], [60.0, RUN, 30.0]);
     let half = 2.0 * 0.5_f64.sqrt();
-    let middle = [28.0 + half, 25.0, 2.0 - half];
-    let order = order(&b);
-    let round = face_at(&b, &order, middle);
-    assert!(b.face_plane_normal(&order, round).unwrap().is_none());
-    assert!(rel(b.face_area(&order, round, 1e-9).unwrap(), RUN * PI) < 1e-8);
-}
-
-/// The upright 5 along x, between two rounds of radius 2: the foot 5 longer, the top 5 shorter, the
-/// upright as high, so the area stays 4350 - 2 x 50 (4 - pi).
-#[test]
-fn a_face_between_two_rounds_moves_with_both() {
-    all_fixes();
-    let b = step();
-    let edges = [
-        edge_at(&b, [30.0, 25.0, 3.0]),
-        edge_at(&b, [30.0, 25.0, 30.0]),
-    ];
-    blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap();
-    let area = 4350.0 - 2.0 * RUN * (4.0 - PI);
-    is(&b, [5, 16, 12], area, [0.0, 0.0, 3.0], [60.0, RUN, 30.0]);
-    moved(&b, [30.0, 25.0, 15.0], [5.0, 0.0, 0.0]).unwrap();
-    is(&b, [5, 16, 12], area, [0.0, 0.0, 3.0], [60.0, RUN, 30.0]);
-    let order = order(&b);
-    face_at(&b, &order, [35.0, 25.0, 15.0]);
+    face_at(&b, &order(&b), [32.0 - half, 25.0, 28.0 + half]);
 }
 
 /// Half a tube of radius 10 between two flanges 20 wide, moved out by 2: radius 12, half a turn of
@@ -243,6 +209,47 @@ fn half_a_tube_grows_over_its_flanges() {
     is(&b, counts, area, [-30.0, 0.0, 0.0], [30.0, RUN, 12.0]);
 }
 
+/// A quarter of a tube of radius 10 about the Y axis, from a flange 20 wide up to a free edge at its
+/// top. Moved out by 2 it has radius 12 and the flange is 18 wide, 50 (6 pi + 18) mm²; moved in by 2,
+/// radius 8 and 22, 50 (4 pi + 22). Its arcs end at a free edge on one side, over the axis, whichever
+/// way its normal points: drawn from the flange and towards it, the two sheets face opposite ways.
+#[test]
+fn a_quarter_tube_with_a_free_side_moves_either_way() {
+    all_fixes();
+    let arc = |axis, reference| Curve::Arc {
+        center: [0.0; 3],
+        axis,
+        reference,
+        radius: 10.0,
+        start: 0.0,
+        end: PI / 2.0,
+    };
+    let from_flange = [
+        line([30.0, 0.0], [10.0, 0.0]),
+        arc([0.0, -1.0, 0.0], [1.0, 0.0, 0.0]),
+    ];
+    let to_flange = [
+        arc([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        line([10.0, 0.0], [30.0, 0.0]),
+    ];
+    let half = 0.5_f64.sqrt();
+    let on = [10.0 * half, 25.0, 10.0 * half];
+    let facing = [&from_flange, &to_flange].map(|profile| up_at(&strips(profile), on));
+    assert!(facing[0] * facing[1] < -0.49, "{facing:?}");
+    for profile in [&from_flange, &to_flange] {
+        for (by, area, top) in [
+            (2.0, RUN * (6.0 * PI + 18.0), 12.0),
+            (-2.0, RUN * (4.0 * PI + 22.0), 8.0),
+        ] {
+            let b = strips(profile);
+            let start = RUN * (5.0 * PI + 20.0);
+            is(&b, [2, 7, 6], start, [0.0; 3], [30.0, RUN, 10.0]);
+            moved(&b, on, [by * half, 0.0, by * half]).unwrap();
+            is(&b, [2, 7, 6], area, [0.0; 3], [30.0, RUN, top]);
+        }
+    }
+}
+
 /// A sheet of one face has nothing beside it: it goes as it is, 30 x 50.
 #[test]
 fn a_face_alone_moves_as_it_is() {
@@ -252,12 +259,8 @@ fn a_face_alone_moves_as_it_is() {
     is(&b, [1, 4, 4], 1500.0, [0.0, 0.0, 7.0], [30.0, RUN, 7.0]);
 }
 
-/// A tray 40 x 30 x 20 without a lid, its floor 3 down: the four walls grow to 23 high, so
-/// 40 x 30 + 140 x 23 = 4420 mm². The edges between the walls, which end on the rim at the top
-/// and at the floor below, stay sewn.
-#[test]
-fn a_tray_floor_carries_its_four_walls() {
-    all_fixes();
+/// A tray 40 x 30 x 20 without a lid: 40 x 30 + 140 x 20 = 4000 mm².
+fn tray() -> Body {
     let corners = [
         [0.0, 0.0, 0.0],
         [40.0, 0.0, 0.0],
@@ -279,22 +282,37 @@ fn a_tray_floor_carries_its_four_walls() {
         false,
     )
     .unwrap();
-    let b = sew(&[&walls, &flat(&corners)], 1e-6).unwrap().body;
-    is(
-        &b,
-        [5, 12, 8],
-        1200.0 + 140.0 * 20.0,
-        [0.0; 3],
-        [40.0, 30.0, 20.0],
-    );
+    sew(&[&walls, &flat(&corners)], 1e-6).unwrap().body
+}
+
+/// The tray's floor 3 down: the four walls grow to 23 high, so 40 x 30 + 140 x 23 = 4420 mm². The edges
+/// between the walls, which end on the rim at the top and at the floor below, stay sewn.
+#[test]
+fn a_tray_floor_carries_its_four_walls() {
+    all_fixes();
+    let b = tray();
+    is(&b, [5, 12, 8], 4000.0, [0.0; 3], [40.0, 30.0, 20.0]);
     moved(&b, [20.0, 15.0, 0.0], [0.0, 0.0, -3.0]).unwrap();
-    is(
-        &b,
-        [5, 12, 8],
-        1200.0 + 140.0 * 23.0,
-        [0.0, 0.0, -3.0],
-        [40.0, 30.0, 20.0],
-    );
+    let lo = [0.0, 0.0, -3.0];
+    is(&b, [5, 12, 8], 4420.0, lo, [40.0, 30.0, 20.0]);
+}
+
+/// A round of radius 2 along the tray's floor and its wall at y = 0 ends on the two walls beside, not at
+/// a free edge, and follows the floor. It takes 4 - pi off each mm of its 40, and off the corner of
+/// each of the two walls: 42 (4 - pi) mm² less, before the move and after. Its middle is still 2 from
+/// its axis, now at y = 2, z = -1.
+#[test]
+fn a_round_that_ends_on_other_faces_keeps_its_radius() {
+    all_fixes();
+    let b = tray();
+    round(&b, [20.0, 0.0, 0.0]);
+    let less = 42.0 * (4.0 - PI);
+    is(&b, [6, 15, 10], 4000.0 - less, [0.0; 3], [40.0, 30.0, 20.0]);
+    moved(&b, [20.0, 15.0, 0.0], [0.0, 0.0, -3.0]).unwrap();
+    let lo = [0.0, 0.0, -3.0];
+    is(&b, [6, 15, 10], 4420.0 - less, lo, [40.0, 30.0, 20.0]);
+    let half = 2.0 * 0.5_f64.sqrt();
+    face_at(&b, &order(&b), [20.0, 2.0 - half, -1.0 - half]);
 }
 
 /// `b`'s face at `at` is not moved by `by`, and `b` stays as it was.
@@ -306,11 +324,33 @@ fn refused(b: &Body, at: [f64; 3], by: [f64; 3]) -> Error {
     e
 }
 
-/// The foot moved level with the top leaves the upright no height.
+/// The foot moved level with the top leaves the upright no height: refused for that, not as a bad
+/// argument.
 #[test]
 fn a_move_that_closes_the_face_beside_it_is_refused() {
     all_fixes();
-    refused(&step(), [15.0, 25.0, 3.0], [0.0, 0.0, 27.0]);
+    let e = refused(&step(), [15.0, 25.0, 3.0], [0.0, 0.0, 27.0]);
+    assert!(matches!(e, Error::Unsupported(_) | Error::NoRoom), "{e:?}");
+}
+
+/// A round between the foot and the upright ends at the sheet's free edges, where it has no face to
+/// come off against: the foot is not moved, nor the round given another radius, and the message says
+/// what to do.
+#[test]
+fn a_round_that_ends_at_a_free_edge_is_refused() {
+    all_fixes();
+    let b = step();
+    round(&b, [30.0, 25.0, 3.0]);
+    let half = 0.5_f64.sqrt();
+    let middle = [28.0 + 2.0 * half, 25.0, 5.0 - 2.0 * half];
+    for (at, by) in [
+        ([15.0, 25.0, 3.0], [0.0, 0.0, -3.0]),
+        (middle, [half, 0.0, -half]),
+    ] {
+        let e = refused(&b, at, by);
+        assert!(matches!(e, Error::BlendsNotFollowed { .. }), "{e:?}");
+        assert!(e.to_string().contains("delete the round"), "{e}");
+    }
 }
 
 /// The upright's own free edges lean, 10 out over its height of 27, so 5 below the foot they end
@@ -331,7 +371,8 @@ fn free_edges_that_no_longer_meet_are_refused() {
         [30.0, -10.0, 27.0],
     ]);
     let b = sew(&[&foot, &upright], 1e-6).unwrap().body;
-    refused(&b, [15.0, 25.0, 0.0], [0.0, 0.0, -5.0]);
+    let e = refused(&b, [15.0, 25.0, 0.0], [0.0, 0.0, -5.0]);
+    assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
 }
 
 /// Three strips at one edge: which of the other two would a moved one meet?
@@ -341,5 +382,5 @@ fn three_faces_at_an_edge_are_refused() {
     let arms = [[-30.0, 0.0], [30.0, 0.0], [0.0, 30.0]].map(|to| bent(&[[0.0, 0.0], to]));
     let b = sew(&[&arms[0], &arms[1], &arms[2]], 1e-6).unwrap().body;
     let e = refused(&b, [0.0, 25.0, 15.0], [2.0, 0.0, 0.0]);
-    assert!(matches!(e, Error::Unsupported(_)), "{e:?}");
+    assert!(e.to_string().contains("split the body there"), "{e}");
 }
