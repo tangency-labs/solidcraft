@@ -1520,3 +1520,77 @@ fn a_plate_rounded_at_its_corners_and_then_along_its_top_edge_builds_by_default(
     let built = s.execute("surface.midsurface", &json!({"body": "Plate", "body_name": "Mid"})).unwrap_or_else(|e| panic!("{e}"));
     assert!(s.model.state().body("Mid").is_some(), "{built}");
 }
+
+/// #38813: a 120 x 60 x 2 floor (y = -30 to 30) with a wall on it that is `t` thick in some lengths
+/// and `2 t` in others, flush on one side at y = 1.65. The thin lengths' other face then lies exactly
+/// on the thick ones' halfway plane, and the floor's sheet on that side stopped half a wall short of
+/// one thin length's. It ends on y = 1.65 + t/2 beside a thin length and 1.65 + t beside a thick one,
+/// at y = 30 opposite: with t = 3 and lengths of 36, 38.4 (thick) and 45.6, 120 x 26.85 less
+/// 38.4 x 1.5 = 3164.4 mm², where it was 3096. Turned round, the part is mirrored in y = 0.
+#[test]
+fn a_floor_beside_a_wall_twice_as_thick_in_places_reaches_every_halfway_plane() {
+    let issue: &[(f64, f64)] = &[(36.0, 1.0), (38.4, 2.0), (45.6, 1.0)];
+    let twice: &[(f64, f64)] = &[(20.0, 1.0), (25.0, 2.0), (30.0, 1.0), (15.0, 2.0), (30.0, 1.0)];
+    let thick_ends: &[(f64, f64)] = &[(40.0, 2.0), (30.0, 1.0), (50.0, 2.0)];
+    for (lengths, turned) in [(issue, false), (issue, true), (twice, false), (thick_ends, false)] {
+        let t = 3.0;
+        let mut commands = vec![("solid.box", json!({"corner": [0, -30, 0], "length": 120, "width": 60, "height": 2, "body_name": "P"}))];
+        let (mut x, mut expected) = (0.0, 0.0);
+        for (length, times) in lengths {
+            let y = if turned { -1.65 - t * times } else { 1.65 };
+            let height = if *times > 1.0 { 51 } else { 31 };
+            let wall = json!({"corner": [x, y, 2], "length": length, "width": t * times, "height": height, "operation": "join", "targets": ["P"]});
+            commands.push(("solid.box", wall));
+            x += length;
+            expected += length * (30.0 - 1.65 - t * times / 2.0);
+        }
+        let mut s = design(&commands);
+        let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 7.5, "include_review_pairs": true, "stitch": false});
+        let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("Mid")).collect();
+        let mut floors = Vec::new();
+        for name in &names {
+            let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+            for f in listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}")) {
+                let at = |key: &str, axis: usize| f[key][axis].as_f64().unwrap_or_else(|| panic!("{listed}"));
+                if at("plane_normal", 2).abs() > 0.5 && (at("centroid", 1) > 0.0) != turned {
+                    floors.push(f["area"].as_f64().unwrap_or_else(|| panic!("{listed}")));
+                }
+            }
+        }
+        let [floor] = floors.as_slice() else { panic!("{lengths:?}, turned {turned}: {floors:?} of {names:?}, {reply}") };
+        assert!((floor - expected).abs() < 1e-6, "{lengths:?}, turned {turned}: {floor} against {expected}, {reply}");
+    }
+}
+
+/// A floor whose edge beside one length of a wall (12.2 long, from x = 57.2) still stops 1.4625 mm
+/// short says so, though its edge beside another length of the same thickness (from x = 13.3)
+/// reached the line both are meant for. The wall is flush at y = 6.53; the lengths' halfway planes
+/// give the floor 1963.4 mm² on the stepped side.
+#[test]
+fn a_floor_that_stops_short_beside_one_length_of_a_wall_says_so() {
+    let mut commands = vec![("solid.box", json!({"corner": [0, -30, 0], "length": 91.4, "width": 60, "height": 2, "body_name": "P"}))];
+    let (mut x, mut expected) = (0.0, 0.0);
+    for (length, t) in [(13.3, 5.85), (17.0, 2.925), (26.9, 5.85), (12.2, 2.925), (22.0, 1.95)] {
+        let wall = json!({"corner": [x, 6.53, 2], "length": length, "width": t, "height": 31, "operation": "join", "targets": ["P"]});
+        commands.push(("solid.box", wall));
+        x += length;
+        expected += length * (30.0 - 6.53 - t / 2.0);
+    }
+    let mut s = design(&commands);
+    let p = json!({"body": "P", "body_name": "Mid", "max_thickness": 7.5, "include_review_pairs": true, "stitch": false});
+    let reply = s.execute("surface.midsurface", &p).unwrap_or_else(|e| panic!("{e}"));
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("Mid")).collect();
+    let mut floor = 0.0_f64;
+    for name in &names {
+        let listed = s.execute("model.faces", &json!({"body": name})).unwrap_or_else(|e| panic!("{e}"));
+        for f in listed["faces"].as_array().unwrap_or_else(|| panic!("{listed}")) {
+            if f["plane_normal"][2].as_f64().is_some_and(|z| z.abs() > 0.5) && f["centroid"][1].as_f64().is_some_and(|y| y > 6.53) {
+                floor = f["area"].as_f64().unwrap_or_else(|| panic!("{listed}"));
+            }
+        }
+    }
+    // Once the floor reaches every halfway plane, it has nothing to say: then this test can go.
+    assert!(floor < expected - 1.0, "{floor} against {expected}, {reply}");
+    assert!(reply["warning"].as_str().is_some_and(|w| w.contains("was not made")), "{floor} against {expected}, {reply}");
+}
