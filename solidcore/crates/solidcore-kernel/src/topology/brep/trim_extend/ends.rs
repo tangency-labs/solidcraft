@@ -415,7 +415,7 @@ impl Path {
             Self::Spline(moved) => {
                 let moved = Curve::from(moved.copy());
                 let ray = Curve::from(create_line_segment(c.at, c.at + along * reach)?);
-                if let Some((p, t, _)) = searched(first_crossing(k, &ray, &moved, c.at, tol))? {
+                if let Some((p, t, _)) = first_crossing(k, &ray, &moved, c.at, tol)? {
                     // the intersector meets curves up to a thousandth apart: a ray that passes
                     // that near the end meets its continuation
                     if (moved.evaluate_point(k, t)? - p).length() <= tol {
@@ -642,13 +642,6 @@ fn stops_of(k: &Kernel, u: &Use) -> Result<Vec<f64>> {
     Ok(stops)
 }
 
-/// What the intersector found, `r`: a search it fails is refused; a stop (a cancellation, fuel
-/// run out) or a port defect is passed on ([`native_failure`]).
-fn searched<T>(r: Result<T>) -> Result<T> {
-    native_failure(r)?
-        .ok_or_else(|| unsupported("a moved edge the kernel cannot intersect with the outline"))
-}
-
 /// Where the moved edge, running on past its end `tip`, meets the curved neighbour of corner `c`
 /// nearest the corner along it: the point, where on the moved edge's path, and the neighbour's
 /// parameter.
@@ -682,7 +675,7 @@ fn on_curved(
     };
     let corner = c.parameter();
     let mut best: Option<(Point3, f64, f64)> = None;
-    for (p, on_run, on_neighbour) in searched(crossings(k, &c.neighbour.curve, &run, c.at, tol))? {
+    for (p, on_run, on_neighbour) in crossings(k, &c.neighbour.curve, &run, c.at, tol)? {
         let nearer =
             best.is_none_or(|(_, _, t)| (on_neighbour - corner).abs() < (t - corner).abs());
         if nearer {
@@ -805,7 +798,7 @@ pub(super) fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Resu
                 {
                     continue;
                 }
-                Err(e) => return searched(Err(e)),
+                Err(e) => return Err(e),
             };
             let adjoin = apart == 1 || apart + 1 == n;
             for (&on_a, &on_b) in found.params1.iter().zip(&found.params2) {
