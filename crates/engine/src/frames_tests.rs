@@ -4212,11 +4212,46 @@ fn replace_face_goes_to_a_face_of_another_part_where_it_is_shown() {
     }
     // The face given by its name.
     let (mut s, _) = plate_and_post((false, 10.0), (false, 100.0));
-    let faces = run(&mut s, "model.faces", json!({"body": "Plate"}))["faces"].clone();
-    let end = faces.as_array().unwrap().iter().find(|f| f["plane_normal"][0].as_f64().is_some_and(|x| x > 0.5)).unwrap();
-    let name = end["name"].as_str().unwrap().to_string();
-    replace(&mut s, json!(name), [160.0, 5.0, 10.0]);
+    let end = |s: &mut Session| {
+        let faces = run(s, "model.faces", json!({"body": "Plate"}))["faces"].clone();
+        faces.as_array().unwrap().iter().find(|f| f["plane_normal"][0].as_f64().is_some_and(|x| x > 0.5)).unwrap()["name"].clone()
+    };
+    let name = end(&mut s);
+    assert!(name.is_string());
+    replace(&mut s, name, [160.0, 5.0, 10.0]);
     plate_fills(&s, [10.0, 0.0, 0.0], [160.0, 30.0, 10.0], "by name");
+    // And with the part inside another and placed once more, 300 further in the root, where that copy
+    // comes first: the face named is that of the first placement, which goes from 10 to 160.
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Group", "grounded": false}));
+    run(&mut s, "component.create", json!({"name": "PartPlate", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "PartPlate:1", "translate": [10, 0, 0], "capture": true}));
+    run(&mut s, "occurrence.copy", json!({"component": "PartPlate", "parent": "root", "translate": [300, 0, 0]}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [160, 0, 0], "operation": "new", "body_name": "Post"}));
+    let frames = s.body_frames();
+    let plates: Vec<_> = frames.iter().filter(|(_, own, _)| own == "Plate").map(|(world, _, m)| (world.as_str(), m[3][0])).collect();
+    assert_eq!(plates, [("Plate (PartPlate:2)", 310.0), ("Plate", 10.0)]);
+    let name = end(&mut s);
+    replace(&mut s, name, [160.0, 5.0, 10.0]);
+    plate_fills(&s, [10.0, 0.0, 0.0], [160.0, 30.0, 10.0], "by name, placed twice");
+}
+
+/// Two picks can be one point in their own frames. The frame of the pick there is that of the first one
+/// on a body: a pick in the air before it does not hide it. Asked for by the parameter, it is the
+/// pick's given for that one, and none for the pick in the air.
+#[test]
+fn a_pick_in_the_air_does_not_hide_the_frame_of_one_on_a_body_at_the_same_point() {
+    let p = Vec3::new(15.0, 10.0, 10.0);
+    let mut moved = solidcraft_doc::IDENTITY;
+    moved[3][0] = 50.0;
+    super::PICKS.with(|picks| picks.borrow_mut().clear());
+    super::remember("position", p, p, Vec::new(), solidcraft_doc::IDENTITY);
+    assert_eq!(super::picked_frame(p), None);
+    super::remember("extent", p, Vec3::new(65.0, 10.0, 10.0), vec!["Body1".into()], moved);
+    assert_eq!(super::picked_frame(p), Some(moved));
+    assert_eq!((super::picked_for("position", p), super::picked_for("extent", p)), (None, Some((vec!["Body1".into()], moved))));
 }
 
 /// Two parts made alike, the twin moved 100 along x: a face or a corner of the one and the same of
@@ -4238,6 +4273,17 @@ fn a_face_or_a_corner_of_a_part_made_alike_is_the_one_picked() {
     let mut s = twins();
     run(&mut s, "solid.replace_face", json!({"faces": [[40, 15, 5]], "target_face": [140, 15, 5]}));
     plate_fills(&s, [0.0; 3], [140.0, 30.0, 10.0], "the twin's end");
+    // The target is its own pick, whatever else the faces are given with: `at` lies on a third plate
+    // whose end is that same point of its part, at 160. The end goes to the twin's, at 60.
+    let mut s = twins();
+    run(&mut s, "occurrence.move", json!({"occurrence": "PartTwin:1", "translate": [-80, 40, 0], "capture": true}));
+    run(&mut s, "component.create", json!({"name": "PartThird", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Third"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "PartThird:1", "translate": [120, 40, 0], "capture": true}));
+    let face = json!({"point": [40, 15, 5], "at": [160, 55, 5]});
+    run(&mut s, "solid.replace_face", json!({"faces": [face], "target_face": [60, 55, 5]}));
+    plate_fills(&s, [0.0; 3], [60.0, 30.0, 10.0], "the twin's end, not the third's");
     let mut s = twins();
     run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "about": {"vertex": [100, 0, 0]}}));
     plate_fills(&s, [-100.0, 0.0, 0.0], [-20.0, 60.0, 20.0], "the twin's corner");
