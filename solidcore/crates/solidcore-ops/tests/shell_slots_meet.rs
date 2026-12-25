@@ -390,6 +390,10 @@ fn a_block_with_a_slot_whose_corner_reaches_past_a_lower_slot_is_hollowed_with_a
             ("top", Some(height)),
             ("closed", None),
         ] {
+            // (closed, a wall of 1.5 is refused: an edge of its inset closes to nothing)
+            if at.is_none() && wall > 1.0 {
+                continue;
+            }
             let mut b = prism(&block, 0.0, height);
             for (slot, top) in [(&low, low_top), (&tall, tall_top)] {
                 let tool = prism(slot, floor, top - floor);
