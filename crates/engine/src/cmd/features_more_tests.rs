@@ -1047,7 +1047,7 @@ fn a_block_missing_an_area_saved_by_0_70_0_keeps_its_body_and_names_the_new_one(
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
     assert!(said.contains("Body1 (2) (2844.107 mm³) was not in the design when it was saved"), "{said}");
     let state = s.model.state();
-    assert_eq!(super::open_saved_model::difference(&saved, state.body("Body1")), None);
+    assert_eq!(crate::cmd::open_saved_model::difference(&saved, state.body("Body1")), None);
     assert_eq!(state.bodies.len(), 2);
     // The rectangle 1 mm high.
     let whole = 66.796 * 42.579;
