@@ -210,6 +210,12 @@ pub mod ids {
     /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
     /// region selection, and removed immediately after.
     pub const OFFSET_VOID_ORIENT: u64 = 144;
+    /// Not upstream (solidcraft#34515 review, 12-25): a face a draft whose full rounds follow
+    /// does not move ([`crate::offset::draft`]), marked with its place among the body's faces
+    /// before the local operation and read and removed after it, within one draft call, so that a
+    /// face the operation lost (a hole through a wall beside the round) is found and the draft
+    /// runs again with the rounds kept. Its own id, as [`DRAFT_MOVED`]'s.
+    pub const DRAFT_KEPT: u64 = 146;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.
