@@ -53,7 +53,9 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::curve::fit_projection::{bezier_scalar_range, homogeneous_controls};
 use crate::curve::line::Line;
 use crate::curve::spline_projection::bezier_spans;
-use crate::error::{ignore_status, ignored, Failure, Result, SolidError, SM_ERR_OUTSIDE_OF_DOMAIN};
+use crate::error::{
+    ignore_status, ignored, native_failure, Failure, Result, SolidError, SM_ERR_OUTSIDE_OF_DOMAIN,
+};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::{line_point_distance, StartPlanePoint};
@@ -1434,17 +1436,40 @@ impl SurfOfRevolution {
 /// Not upstream: `-1` where the generator `gen` lies behind the axis through `origin`, somewhere
 /// past it on the side `-x` points to (by more than `EFF_ZERO` of its size) and nowhere past it on
 /// the side `x` points to; `1` otherwise: ahead of the axis, on both sides of it, or on it. Read
-/// from the whole generator, not from points of it: its NURB's extent along `x`, each Bezier
-/// span's range from [`bezier_scalar_range`], an outer bound within a quarter of that zero of a
-/// value the span takes. A generator whose range comes within a quarter of the zero of either
-/// limit is read as the bound says, so one that only grazes the axis there may read as touching
-/// it. A line or conic without its NURB has it made for this ([`gen_ensure_nurb`]).
+/// from the whole generator, not from points of it, in two steps ([`side_from_controls`]):
+///
+/// - its NURB's control points, at any degree: with positive weights the generator lies within
+///   their extent along `x`. None past the axis on the `-x` side gives `1`; none past it on the
+///   `x` side, and one past it on the `-x` side, gives `-1`.
+/// - only for control points on both sides, each Bezier span's range from
+///   [`bezier_scalar_range`], an outer bound within a quarter of that zero of a value the span
+///   takes. A generator whose range comes within a quarter of the zero of either limit is read
+///   as the bound says, so one that only grazes the axis there may read as touching it.
+///
+/// A line or conic without its NURB has it made for this ([`gen_ensure_nurb`]).
+///
+/// Where neither step can answer, the side is `1`, as the offset took it before it read the side:
+/// a generator kind not derived from `SmBSplineCurve` (which the offset then refuses, as it did),
+/// a NURB that cannot be made, a weight that is not positive, a number that is not finite, a
+/// degree or a count of controls past what the ranges take, their work or depth run out. So a
+/// generator the offset built on before is never refused here; one of those whose control points
+/// lie on both sides of the axis while the generator lies behind it keeps that side. Only the
+/// errors the kernel passes up from every fallback ([`native_failure`]: a cancelled run, spent
+/// fuel, an unported path) are passed on.
 ///
 /// # Errors
 ///
-/// `SM_ERR` for a generator not derived from `SmBSplineCurve`; those of making its NURB, of its
-/// knots and control points, and of the spans' ranges (a refusal where their work runs out).
+/// Those [`native_failure`] passes on, from making the generator's NURB.
 pub(crate) fn generator_side(k: &Kernel, gen: &Curve, origin: Point3, x: Point3) -> Result<f64> {
+    Ok(native_failure(side_from_controls(k, gen, origin, x))?
+        .flatten()
+        .unwrap_or(1.0))
+}
+
+/// The side [`generator_side`] reads: `Some` where the control points or the spans' ranges
+/// answer, `None` where the weights or numbers do not let the control points bound the
+/// generator; an error where a step refuses.
+fn side_from_controls(k: &Kernel, gen: &Curve, origin: Point3, x: Point3) -> Result<Option<f64>> {
     let made;
     let gen = if gen_base(gen)?.nurb_ref().is_ok() {
         gen
@@ -1457,12 +1482,21 @@ pub(crate) fn generator_side(k: &Kernel, gen: &Curve, origin: Point3, x: Point3)
     let base = gen_base(gen)?;
     let (points, weights) = base.control_polygon()?;
     let nurb = base.nurb_ref()?;
-    let along: Vec<Vec2> = points
-        .iter()
-        .map(|p| Vec2::new((*p - origin).dot(x), 0.0))
-        .collect();
+    let along: Vec<f64> = points.iter().map(|p| (*p - origin).dot(x)).collect();
+    if along.iter().any(|a| !a.is_finite()) || weights.iter().any(|w| !w.is_finite() || *w <= 0.0) {
+        return Ok(None);
+    }
     let size = points.iter().fold(0.0_f64, |m, p| m.max(p.max_dimension()));
     let zero = EFF_ZERO * (1.0 + size);
+    let lo = along.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = along.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if lo >= -zero {
+        return Ok(Some(1.0));
+    }
+    if hi <= zero {
+        return Ok(Some(-1.0));
+    }
+    let along: Vec<Vec2> = along.into_iter().map(|a| Vec2::new(a, 0.0)).collect();
     let controls = homogeneous_controls(&along, &weights)?;
     let spans = bezier_spans(nurb.degree(), nurb.knots(), &controls)?;
     // the work [`linear_image`](crate::curve::fit_projection::linear_image) allows its spans
@@ -1473,7 +1507,7 @@ pub(crate) fn generator_side(k: &Kernel, gen: &Curve, origin: Point3, x: Point3)
         lo = lo.min(a);
         hi = hi.max(b);
     }
-    Ok(if lo < -zero && hi <= zero { -1.0 } else { 1.0 })
+    Ok(Some(if lo < -zero && hi <= zero { -1.0 } else { 1.0 }))
 }
 
 #[cfg(test)]

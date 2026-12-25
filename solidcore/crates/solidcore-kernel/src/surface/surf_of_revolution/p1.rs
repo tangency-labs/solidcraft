@@ -3535,6 +3535,92 @@ mod tests {
         assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
     }
 
+    /// solidcraft#33592: the side of a profile of degree 11, past the degree the spans' ranges
+    /// take, is read from its control points, and a profile they leave open keeps the side of +x
+    /// rather than refusing the offset. The Bezier profiles of degree 11 with the controls
+    /// `x_i = -2 + 0.3 sin(1.3 i)`, `z_i = 4 i / 11` (`x` from -2.3 to -1.7, wholly behind the
+    /// axis) and the same mirrored (wholly ahead) read -1 and 1, and each swept and offset by
+    /// 0.1 either way lies on the true offset over `t` in `[0.02, 0.98]`; the side was refused
+    /// and the offset with it. The controls `x_i = -1 + 2 i / 11 + 0.3 sin(1.3 i)` lie on both
+    /// sides of the axis, and so does the profile: 1, not a refusal. So do the profiles the
+    /// controls cannot bound, a weight below or at zero (the quadratic with controls
+    /// `(-1, 0)`, `(-2, 1)`, `(-1, 2)` and the middle weight -0.5 or 0).
+    #[test]
+    fn a_generator_of_any_degree_has_its_side_read_or_kept() {
+        let k = k();
+        let side = |c: &Curve| super::super::p2::generator_side(&k, c, Vec3::ZERO, Vec3::X);
+        let profile = |x: &dyn Fn(f64) -> f64| {
+            let net = (0..12)
+                .map(|i| {
+                    let i = f64::from(i);
+                    CPoint::new(x(i), 0.0, 4.0 * i / 11.0, NOW)
+                })
+                .collect();
+            let knots = [[0.0; 12], [1.0; 12]].concat();
+            let nurb = NurbCurve::new(net, 11, knots).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nurb, 11, false))
+        };
+        let behind = profile(&|i| -2.0 + 0.3 * (1.3 * i).sin());
+        let ahead = profile(&|i| 2.0 - 0.3 * (1.3 * i).sin());
+        let across = profile(&|i| -1.0 + 2.0 * i / 11.0 + 0.3 * (1.3 * i).sin());
+        let mut wrong = Vec::new();
+        for (name, gen, want) in [
+            ("behind", &behind, -1.0),
+            ("ahead", &ahead, 1.0),
+            ("across", &across, 1.0),
+        ] {
+            match side(gen) {
+                Ok(got) if got == want => {}
+                got => wrong.push(format!("{name}: side {got:?}, not {want}")),
+            }
+        }
+        for weight in [-0.5, 0.0] {
+            let net = vec![
+                CPoint::new(-1.0, 0.0, 0.0, NOW),
+                CPoint::new(-2.0 * weight, 0.0, weight, weight),
+                CPoint::new(-1.0, 0.0, 2.0, NOW),
+            ];
+            let nurb = NurbCurve::new(net, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap();
+            let gen = Curve::from(BSplineCurve::from_nurb(nurb, 2, false));
+            match side(&gen) {
+                Ok(got) if got == 1.0 => {}
+                got => wrong.push(format!("middle weight {weight}: side {got:?}, not 1")),
+            }
+        }
+        for (name, gen) in [("behind", &behind), ("ahead", &ahead)] {
+            for swap in [false, true] {
+                let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+                let mut s = SurfOfRevolution::new(
+                    &k,
+                    gen.clone(),
+                    Vec3::ZERO,
+                    Vec3::X,
+                    Vec3::Y,
+                    domain,
+                    swap,
+                )
+                .unwrap();
+                s.make_nurb(&k).unwrap();
+                let surface = Surface::from(s.clone());
+                for d in [0.1, -0.1] {
+                    match surface.create_offset_surface(&k, d, 1e-6) {
+                        Ok(Some(off)) => {
+                            let e = distance_to_the_offset_profile(&s, &off, d, 0.02, 0.98);
+                            if e.is_nan() || e > 1e-6 {
+                                wrong.push(format!("{name}, swapped {swap}, by {d}: {e:.3e} off"));
+                            }
+                        }
+                        Ok(None) => {
+                            wrong.push(format!("{name}, swapped {swap}, by {d}: no offset"))
+                        }
+                        Err(e) => wrong.push(format!("{name}, swapped {swap}, by {d}: {e}")),
+                    }
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{}:\n{}", wrong.len(), wrong.join("\n"));
+    }
+
     /// A profile a hair off the X axis's half plane is measured from itself too: the line from
     /// `(1, 1e-6, 0)` to `(1, 1e-6, 1)` about z, the placement's X axis `(1, 0, 0)`, a whole
     /// turn. Its circle's point is 1e-6 rad round from X, an angle below `EFF_ZERO_DEG` but a
