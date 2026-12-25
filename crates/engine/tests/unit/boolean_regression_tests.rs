@@ -3886,6 +3886,79 @@ fn a_body_with_round_pieces_swept_under_a_degree_takes_a_later_round() {
     assert!((got - removed).abs() < 1e-5, "removed {got} mm³, the rim's round takes {removed}");
 }
 
+/// #39126: a turned block away from the origin whose four uprights are rounded `r` and then its top
+/// all round by `q`, a hair less. Each corner piece of the top's round turns about an axis it comes
+/// within `r - q` of, where rounding turned the angles read off it, and the block was refused with
+/// "an exact net's NURBS form is not a surface of revolution's parametrisation". 0.70.0 built them.
+///
+/// The top's round takes off the corner between a square and its quarter circle, `q² (1 - pi/4)`,
+/// along the straight sides and, by Pappus, round the four corners at its centroid,
+/// `q (10 - 3 pi) / (12 - 3 pi)` in from the side.
+#[test]
+fn a_top_round_a_hair_smaller_than_the_uprights_builds_away_from_the_origin() {
+    use std::f64::consts::PI;
+    for (at, size, axis, turn, uprights, top, r, q) in [
+        (
+            [-650.0, 195.0, 0.0],
+            [17.279, 24.079, 30.1],
+            [-1.0, -0.82, 0.35],
+            165.3,
+            [
+                [-658.1108389046256, 193.1164526649656, -12.53670776958202],
+                [-638.0661978608891, 187.57115847257108, -24.67179403823126],
+                [-655.8859222857167, 209.79136474111357, -16.48143770858133],
+                [-635.8412812419804, 204.24607054871905, -28.616523977230564],
+            ],
+            [-665.1092194997965, 199.57036136800522, -27.045780508663693],
+            1.0,
+            0.99995,
+        ),
+        (
+            [0.0, 691.0, -158.404],
+            [160.635, 170.45, 309.25],
+            [0.02, -0.01, 0.51],
+            30.0,
+            [
+                [-0.7036499121199975, 687.5656339460375, -3.8187463966612185],
+                [-85.86437790277175, 835.1884268645044, -0.9267023005872836],
+                [138.44337383977887, 767.7895298883903, -1.4030630939444464],
+                [53.2826458491271, 915.4123228068574, 1.488981002129485],
+            ],
+            [68.16621205170944, 724.2432158632513, 151.97434885803597],
+            10.323116,
+            10.322280453292557,
+        ),
+        (
+            [0.0, 439.0, 7.0],
+            [63.046, 64.104, 120.685],
+            [0.24, 0.45, -0.47],
+            118.607399,
+            [
+                [13.446524682161375, 381.4303349716828, 19.08891842760842],
+                [72.87028693039807, 390.64648340229917, -3.119231075893259],
+                [-5.5755592552933475, 364.8548437257902, -38.68833945673363],
+                [53.84820299294335, 374.07099215640665, -60.89648896023532],
+            ],
+            [17.382007395595387, 315.5729243204193, 2.2892079130458143],
+            5.651,
+            5.65,
+        ),
+    ] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"corner": at, "length": size[0], "width": size[1], "height": size[2], "body_name": "A"})).unwrap();
+        s.execute("solid.move", &json!({"bodies": ["A"], "origin": at, "axis": axis, "angle": format!("{turn} deg")})).unwrap();
+        s.execute("solid.fillet", &json!({"body": "A", "edges": uprights, "radius": r})).unwrap();
+        s.execute("solid.fillet", &json!({"body": "A", "edges": [top], "radius": q, "tangent_chain": true})).unwrap_or_else(|e| panic!("{r}: {e}"));
+        let section = q * q * (1.0 - PI / 4.0);
+        let round = 2.0 * (size[0] + size[1]) - 8.0 * r + 2.0 * PI * (r - q * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI));
+        let want = size[2] * (size[0] * size[1] - (4.0 - PI) * r * r) - section * round;
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-10 * want, "{r}: {got} against {want}");
+        let state = s.model.state();
+        assert!(state.body("A").unwrap().body.validity().is_empty(), "{r}");
+    }
+}
+
 /// #15603: a circle (R 55) with a handle, extruded 16 mm. The concave arc (R 49) from the handle's
 /// top meets the circle at a 6° bend, not tangentially, and the two circles cross again 5.5 mm on.
 /// The 2 mm fillet of the arc and the handle's top was refused (status 1001): the kernel ran the
@@ -7730,6 +7803,45 @@ fn half_disc_cut_beside_split_5e6() {
     check_half_disc_cut_beside_split(5e-6);
 }
 
+/// #38458: a 90 degree bend and a straight pipe of the same radius that start on one circle, some meters
+/// from the origin. The pipes touch where the curve they cross in runs into that circle. Rounding put the
+/// curve's end up to 1.3e-3 mm beside where the curve arrived, a kink the check refused (the first two
+/// pairs), or the curve stopped 6e-5 mm before the circle and the loop stayed open (the last). The volumes
+/// are from the pipes' own, `π² r² c / 2` (bend) and `π r² h`, and what they share: at each height `z` the
+/// part of the bend's disc `ρ <= c + w` beyond `x = c - w`, `w² = r² - z²`, integrated over `z`.
+#[test]
+fn two_pipes_parting_from_one_circle_far_from_the_origin_are_combined() {
+    let pi = std::f64::consts::PI;
+    for (c, r, height, shift, shared) in [
+        (4.166, 2.701, 8.56, [-1884.8511, -1347.7167, -62.4102], 103.653602146),
+        (4.645, 2.612, 9.162, [3174.7588, 1254.9954, -3542.6472], 99.461555850),
+        (7.921, 4.488, 17.023, [-893.3901, -985.9278, 608.6991], 502.935570952),
+    ] {
+        let (bend, pipe) = (pi * pi * r * r * c / 2.0, pi * r * r * height);
+        for (operation, volume) in [("join", bend + pipe - shared), ("cut", bend - shared), ("intersect", shared)] {
+            let mut s = crate::session();
+            let mut run = |command: &str, params: Value| s.execute(command, &params).unwrap();
+            run("sketch.create", json!({"plane": "XZ", "name": "sT"}));
+            run("sketch.circle.center", json!({"center": [c, 0], "radius": r}));
+            run("sketch.finish", json!({}));
+            run("solid.revolve", json!({"sketch": "sT", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "T"}));
+            run(
+                "solid.cylinder",
+                json!({
+                    "base": [c, 0, 0], "radius": r, "height": height, "axis": [0, 1, 0],
+                    "operation": "new", "body_name": "A"
+                }),
+            );
+            run("solid.move", json!({"bodies": ["T", "A"], "translate": shift}));
+            run("solid.combine", json!({"operation": operation, "target": "T", "tools": ["A"]}));
+            let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let measured = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+            assert!((measured - volume).abs() < 2e-5 * volume, "{operation} {c}: {measured} is not {volume}");
+        }
+    }
+}
+
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
 /// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
 #[test]
@@ -7946,6 +8058,46 @@ fn a_cut_whose_tool_corner_is_a_hair_above_the_face_it_ends_in_builds() {
         let (got, want) = (volume(&s, "A"), expected(h, fall));
         if (got - want).abs() > 2.0 * 2e-5 * WIDTH * CUT {
             wrong.push(format!("C at {h:e}, falling {fall}: {got} mm³, the closed form gives {want}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A block on a slab, over the curvature-continuous round of one top edge and the round of the
+/// one beside it, joined either way round. Where the block's bottom plane meets the first round
+/// the whole intersection curve is a run a few thousandths long beside an edge, ending at its
+/// vertex. Kept as a run of its own (#35538) it made the join refused; 0.71.0 builds it. The
+/// block touches the slab, or goes 1e-7 into it, so the volume is the two bodies' together, less
+/// at most 1e-7 over the 50 x 80 they share.
+#[test]
+fn a_block_over_the_rounds_of_a_slab_s_top_edges_joins() {
+    let mut wrong = Vec::new();
+    // the slab, its two radii, how far the block goes in, its corner in x and end in y, its height
+    for (slab, radii, depth, x, y, high) in [
+        ([1000.0, 800.0, 200.0], [50.0, 20.0], 0.0, 4.444858583623579, 821.9712602266618, 300.0),
+        ([100.0, 80.0, 20.0], [6.74, 1.18], 1e-7, 0.22903455273995124, 75.26560867815229, 30.0),
+    ] {
+        let [l, w, h] = slab;
+        for (target, tool) in [("A", "B"), ("B", "A")] {
+            let mut s = crate::session();
+            for (command, params) in [
+                ("solid.box", json!({"corner": [0, 0, 0], "length": l, "width": w, "height": h, "body_name": "A"})),
+                ("solid.fillet", json!({"edges": [[l / 2.0, w, h]], "radius": radii[0], "type": "curvature", "body": "A"})),
+                ("solid.fillet", json!({"edges": [[0, w * 0.4, h]], "radius": radii[1], "body": "A"})),
+                ("solid.box", json!({"corner": [x, -h, h - depth], "length": l / 2.0 - x, "width": y + h, "height": high, "body_name": "B"})),
+            ] {
+                s.execute(command, &params).unwrap();
+            }
+            let both = volume(&s, "A") + volume(&s, "B");
+            if let Err(e) = s.execute("solid.combine", &json!({"target": target, "tools": [tool], "operation": "join"})) {
+                wrong.push(format!("{slab:?}, {tool} joined to {target}: {e}"));
+                continue;
+            }
+            let joined = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum::<f64>();
+            let shared = depth * l / 2.0 * w;
+            if s.model.state().bodies.len() != 1 || (joined - both).abs() > shared + 1e-9 * both {
+                wrong.push(format!("{slab:?}, {tool} joined to {target}: {joined} mm³, the two bodies have {both}"));
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -8262,6 +8414,47 @@ fn a_ball_join_that_comes_out_without_a_volume_is_done_the_other_way() {
     assert!((got - want).abs() < 1e-6 * want, "{got} expected {want}");
 }
 
+/// Two balls with one centre, the first turned about z, y and z, a quarter cut out of each along z.
+/// Growing one ball's face over the other reaches a pole. The first three joins build only with the
+/// pole kept off the merged face (#38337); the others only with the pole on it (#35230), and were
+/// refused, each with another message. The volume is the ball's, 4/3 pi r^3, less the part of the
+/// turn both cuts take: 0, 40, 45 and 50 degrees of 360.
+#[test]
+fn ball_parts_whose_growth_reaches_a_pole_still_join() {
+    for (radius, [a, b, c], cuts, [into, other], both) in [
+        (6.0, [120, 30, 40], [45, 135], ["A", "B"], 0.0),
+        (6.0, [220, 200, 290], [130, 180], ["A", "B"], 40.0),
+        (10.876, [180, 90, 45], [135, 90], ["A", "B"], 45.0),
+        (6.0, [30, 50, 0], [0, 100], ["A", "B"], 0.0),
+        (6.0, [180, 90, 40], [0, 120], ["B", "A"], 0.0),
+        (6.0, [90, 50, 200], [60, 100], ["B", "A"], 50.0),
+        (6.0, [120, 50, 150], [45, 160], ["B", "A"], 0.0),
+        (6.0, [180, 30, 150], [60, 160], ["B", "A"], 0.0),
+    ] {
+        let want = 4.0 / 3.0 * std::f64::consts::PI * radius * radius * radius * (1.0 - both / 360.0);
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{a} {b} {c}, {cuts:?}: {command}: {e}"));
+        };
+        for name in ["A", "B"] {
+            run("solid.sphere", json!({"center": [0, 0, 0], "radius": radius, "operation": "new", "body_name": name}));
+        }
+        for (axis, angle) in [([0, 0, 1], a), ([0, 1, 0], b), ([0, 0, 1], c)] {
+            run("solid.move", json!({"bodies": ["A"], "axis": axis, "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+        }
+        for (body, tool, angle) in [("A", "QA", cuts[0]), ("B", "QB", cuts[1])] {
+            run("solid.box", json!({"corner": [0, 0, -40], "length": 60, "width": 60, "height": 80, "operation": "new", "body_name": tool}));
+            run("solid.move", json!({"bodies": [tool], "axis": [0, 0, 1], "origin": [0, 0, 0], "angle": format!("{angle} deg")}));
+            run("solid.combine", json!({"target": body, "tools": [tool], "operation": "cut"}));
+        }
+        run("solid.combine", json!({"target": into, "tools": [other], "operation": "join"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{a} {b} {c}, {cuts:?}");
+        let volume = solidcraft_kernel::measure(&state.bodies[0].body).unwrap().volume;
+        assert!((volume - want).abs() < 1e-6 * want, "{a} {b} {c}, {cuts:?}: {volume}, not {want}");
+    }
+}
+
 /// The joins of #38360: balls of one size and centre, turned against each other, each with a
 /// wedge cut out through the poles, the wedges with nothing in common, so together they are the
 /// whole ball, 4/3 pi r^3. The joined body passed every check and held almost nothing (1e-8 mm3).
@@ -8362,6 +8555,57 @@ fn a_hole_across_two_knots_with_a_fast_strip_between_them_is_still_cut() {
     assert!((volume - 7913.565900279562).abs() < 1e-4, "{volume}");
 }
 
+/// #29866: a block that leans over a cone's tip and takes 1e-5 to 2e-5 mm of it, at 17 and at 20
+/// degrees. The section is an ellipse with one side nearer the apex. Read with the reach of a
+/// section square to the axis, that side was taken onto the apex, and both were refused ("relating
+/// the operands' entities failed", "too large U Dir gap"). The tip itself is below the volumes'
+/// rounding: the cut leaves the cone's `pi / 3 r^2 h`, the join adds the block's.
+#[test]
+fn a_block_leaning_over_a_cone_s_tip_cuts_and_joins() {
+    let shallow = json!([
+        [-0.2, 0.04532137519518839],
+        [0.8, 0.35465762480481167],
+        [0.8, 0.6546576248048117],
+        [-0.2, 0.6546576248048117],
+        [-0.2, 0.04532137519518839]
+    ]);
+    let steep = json!([
+        [-2.45, -0.507644930342912],
+        [2.45, 1.3034411572530422],
+        [2.45, 3.753441157253042],
+        [-2.45, 3.753441157253042],
+        [-2.45, -0.507644930342912]
+    ]);
+    // (the block's outline and depth, the area of the outline, the cone's base, radius and height)
+    let (shallow_area, steep_area) = ((0.6093362496048116 + 0.3) / 2.0, 4.9 * (4.261086087595954 + 2.45) / 2.0);
+    for (outline, depth, area, base, r, h) in
+        [(shallow, 1.0, shallow_area, [0.3, 0.0, 0.5], 0.4, 0.2), (steep, 4.9, steep_area, [0.0, 0.0, 2.45], 0.15, 0.39791462713267234)]
+    {
+        let cone = std::f64::consts::PI / 3.0 * r * r * h;
+        for (op, want) in [("cut", cone), ("join", cone + area * depth)] {
+            let mut s = crate::session();
+            let mut run = |name: &str, params: Value| {
+                if let Err(e) = s.execute(name, &params) {
+                    panic!("{op}, radius {r}: {name}: {e}");
+                }
+            };
+            run("solid.cone", json!({"base": base, "radius": r, "top_radius": 0, "height": h, "axis": "Y", "operation": "new", "body_name": "C"}));
+            run("sketch.create", json!({"plane": "XY", "name": "S"}));
+            run("sketch.line", json!({"points": outline}));
+            run("sketch.finish", json!({}));
+            run("solid.extrude", json!({"sketch": "S", "distance": depth, "operation": "new", "body_name": "B"}));
+            run("solid.combine", json!({"operation": op, "target": "C", "tools": ["B"]}));
+            // (joined at so small a tip, the cone and the block can stay two bodies)
+            let mut got = 0.0;
+            for body in s.model.state().bodies.iter().map(|b| &b.body) {
+                assert!(body.validity().is_empty(), "{op}, radius {r}: {:?}", body.validity());
+                got += solidcraft_kernel::measure(body).unwrap().volume;
+            }
+            assert!((got - want).abs() < 1e-9 * want.max(1.0), "{op}, radius {r}: {got} expected {want}");
+        }
+    }
+}
+
 /// #36830: two imported walls crossing where each has two triple knots a hair apart, the tool's pair
 /// 3e-6 mm beside the part's. A trace that has turned on the part's lines has to turn on both of the
 /// tool's: with those passed over, the strip between them was lost and the cut was refused. What is
@@ -8403,6 +8647,29 @@ fn two_imported_walls_crossing_where_both_have_two_knots_a_hair_apart_are_cut() 
     assert!((left + off - 8707.0).abs() < 1e-3, "{left} + {off}");
 }
 
+/// #37969: two parallel cylinders of radius 450 and height 1390 that overlap by 1e-6 mm. Joined, one
+/// of them was lost without a word, as its only two vertices, its seam's, lie where the two touch. The
+/// common part is under 1e-6 * 0.06 * 1390 mm³, so the join holds twice pi * 450² * 1390 mm³, or it
+/// is refused and both stay.
+#[test]
+fn a_join_of_two_cylinders_that_barely_overlap_never_loses_one() {
+    let mut s = crate::session();
+    for (name, base) in [("A", [0.0, 0.0, 0.0]), ("B", [-736.0691666235471, -517.882399919245, 0.0])] {
+        s.execute(
+            "solid.cylinder",
+            &json!({"base": base, "axis": [0, 0, 1], "radius": 450.0, "height": 1390.0, "operation": "new", "body_name": name}),
+        )
+        .unwrap();
+    }
+    let joined = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "join"}));
+    if let Err(e) = &joined {
+        assert!(e.to_string().contains("the union lost material"), "{e}");
+    }
+    let held: f64 = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+    let want = 2.0 * std::f64::consts::PI * 450.0 * 450.0 * 1390.0;
+    assert!((held - want).abs() < 1e-6 * want, "{held} mm³ of {want}, joined: {}", joined.is_ok());
+}
+
 /// #38238: a box intersected with an imported prism, whose edges lie 0.00819 mm off their faces,
 /// built only when the prism had been measured before. `combine-imported-part-0.69.0.sc` was
 /// saved by the 0.69.0 release CLI that way (`inspect.center_of_mass`, then the Combine): it
@@ -8437,5 +8704,116 @@ fn an_imported_part_combines_the_same_measured_or_not_and_as_saved_by_0_69_0() {
     for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
         let made = volume(s, "Tool");
         assert!((made - expected).abs() < 1e-5 * expected, "{what}: {made} for {expected}");
+    }
+}
+
+/// #39099: Blend Surface, stitched, from one solid slot's rim to that of another above it, turned a
+/// quarter. `blend-ending-on-a-slot-0.71.0.sc` was saved by the 0.71.0 release CLI. The check
+/// refused the sewn body: two of its edges were left narrower than the next step made them. The
+/// design opens as it was saved, and the same blend builds in a new design. With "Certify geometry"
+/// off, as in a new design: with it on, 0.70.0 and 0.71.0 refuse the blend too.
+#[test]
+fn a_blend_that_ends_on_a_slot_builds_as_saved_by_0_71_0() {
+    solidcraft_kernel::rigor::following_designs(blend_that_ends_on_a_slot);
+}
+
+fn blend_that_ends_on_a_slot() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-ending-on-a-slot-0.71.0.sc");
+    let mut opened = crate::session();
+    assert!(!opened.doc.certify_geometry);
+    let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(!reply.to_string().contains("differently"), "{reply}");
+    let rebuilt = Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap());
+    let mut new = crate::session();
+    for (sketch, z, body, lines) in [
+        ("SLow", 0.0, "Low", [[[-10.0, -10.0], [10.0, -10.0]], [[10.0, 10.0], [-10.0, 10.0]]]),
+        (
+            "SHigh",
+            40.0,
+            "High",
+            [[[15.042234337, -17.481777999], [15.042234337, 17.481777999]], [[-15.042234337, 17.481777999], [-15.042234337, -17.481777999]]],
+        ),
+    ] {
+        let plane = json!({"origin": [0, 0, z], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+        new.execute("sketch.create", &json!({"plane": plane, "name": sketch})).unwrap();
+        let through = if z == 0.0 { [[20.0, 0.0], [-20.0, 0.0]] } else { [[0.0, 32.524012336], [0.0, -32.524012336]] };
+        for (i, line) in lines.iter().enumerate() {
+            new.execute("sketch.line", &json!({"points": line})).unwrap();
+            let arc = json!({"start": line[1], "end": lines[1 - i][0], "through": through[i]});
+            new.execute("sketch.arc.three_point", &arc).unwrap();
+        }
+        new.execute("sketch.finish", &json!({})).unwrap();
+        new.execute("solid.extrude", &json!({"sketch": sketch, "distance": 10, "operation": "new", "body_name": body})).unwrap();
+    }
+    let low = json!([[1, -10, 10], [19.553364891, 2.955202067, 10], [1, 10, 10], [-19.553364891, 2.955202067, 10]]);
+    let high =
+        json!([[15.042234337, 1.7481778, 40], [-4.4452842, 31.852173339, 40], [-15.042234337, 1.7481778, 40], [-4.4452842, -31.852173339, 40]]);
+    let blend = json!({"from": {"body": "Low", "edges": low}, "to": {"body": "High", "edges": high}, "continuity": ["g2", "g0"], "stitch": true});
+    new.execute("surface.blend", &blend).unwrap();
+    for (what, s) in [("opened", &opened), ("rebuilt", &rebuilt), ("new", &new)] {
+        let bodies = s.model.state().bodies.clone();
+        assert!(s.model.results.iter().all(|r| r.error.is_none()) && bodies.len() == 1 && bodies[0].is_closed(), "{what}");
+        let made = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
+        assert!((made - 58571.585).abs() < 1e-2, "{what}: {made} mm³");
+    }
+}
+
+/// #39583: a block turned in its plane, with an open slot, cut by and intersected with a tool that
+/// ends flush with the block's far side. The corners are written to 4 decimals, so the tool's wall
+/// parts from the block's by a few 1e-6 mm from the slot on; the one was read as inside the tool and
+/// its partner as before, and the result was refused as not closed. The volumes are those of the
+/// boxes along the turned sides whose corners are rounded: 24 x 18 x 10 less 12 x 18 x 6 and the
+/// slot's 1 x 18 x 2, in two bodies, the smaller 3 x 18 x 2; and 9 x 16 x 12 less the slot's
+/// 3 x 9 x 10. The rounding is worth about 1e-5 of them.
+#[test]
+fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
+    let cut = [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [22.6924, 7.8136], [16.8322, 24.833], [-5.8602, 17.0193]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 10, "operation": "new", "body_name": "A"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 8], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"})),
+        ("sketch.line", json!({"points": [[3.1621, 0.0312], [4.1076, 0.3568], [-2.4037, 19.2671], [-3.3492, 18.9416]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 3, "operation": "new", "body_name": "S0"})),
+        ("solid.combine", json!({"target": "A", "tools": ["S0"], "operation": "cut"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [11.3462, 3.9068], [5.486, 20.9262], [-5.8602, 17.0193]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 6, "operation": "new", "body_name": "B"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "cut"})),
+    ];
+    let intersect = [
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "A"})),
+        ("sketch.line", json!({"points": [[0.0, 0.0], [5.5347, 16.0738], [-2.975, 19.0039], [-8.5097, 2.9301]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "A", "distance": 18, "operation": "new", "body_name": "A"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 4], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S0"})),
+        ("sketch.line", json!({"points": [[1.2711, 0.62], [2.2478, 3.4565], [-8.1529, 7.0378], [-9.1296, 4.2012]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 15, "operation": "new", "body_name": "S0"})),
+        ("solid.combine", json!({"target": "A", "tools": ["S0"], "operation": "cut"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 2], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "B"})),
+        ("sketch.line", json!({"points": [[0.9455, -0.3256], [6.1546, 14.8027], [-3.3006, 18.0584], [-8.5097, 2.9301]], "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "B", "distance": 12, "operation": "new", "body_name": "B"})),
+        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"})),
+    ];
+    let made = |commands: &[(&str, serde_json::Value)]| {
+        let mut s = crate::session();
+        for (name, params) in commands {
+            s.execute(name, params).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        s
+    };
+    let volumes = |s: &Session| {
+        let mut v: Vec<f64> = s.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect();
+        v.sort_by(f64::total_cmp);
+        v
+    };
+    for (what, s, expected) in [("cut", &made(&cut), vec![108.0, 2880.0]), ("intersect", &made(&intersect), vec![1458.0])] {
+        let got = volumes(s);
+        assert!(got.len() == expected.len(), "{what}: {got:?} for {expected:?}");
+        assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }

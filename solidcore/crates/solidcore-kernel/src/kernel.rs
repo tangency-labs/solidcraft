@@ -176,6 +176,9 @@ pub struct ContactReadings {
     reading: ContactReading,
     node_ends: NodeEnds,
     given: Arc<AtomicU8>,
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    strict: bool,
     crossings: AddedCrossings,
 }
 
@@ -365,6 +368,44 @@ impl ContactReadings {
     }
 }
 
+/// Whether a vertex of one body exactly the tolerance off an edge of the other may split that
+/// edge (not upstream, tangency-labs/solidcraft#27209), and whether one did.
+impl ContactReadings {
+    /// (the top bit of the record, clear of the contacts' and nodes' above)
+    const SPLIT_AT_TOLERANCE: u8 = 1 << 7;
+
+    /// These readings with an edge split only at a vertex of the other body strictly within
+    /// the tolerance of it, never at one exactly the tolerance off. They note into the same
+    /// record.
+    #[must_use]
+    pub fn strict(&self) -> Self {
+        Self {
+            strict: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an edge is split only at a vertex strictly within the tolerance of it
+    /// ([`Self::strict`]).
+    #[must_use]
+    pub const fn is_strict(&self) -> bool {
+        self.strict
+    }
+
+    /// Notes that an edge was split at a vertex exactly the tolerance off it, which
+    /// [`Self::strict`] readings would have left whole.
+    pub(crate) fn note_split_at_tolerance(&self) {
+        self.given
+            .fetch_or(Self::SPLIT_AT_TOLERANCE, Ordering::Relaxed);
+    }
+
+    /// Whether an edge was split at a vertex exactly the tolerance off it.
+    #[must_use]
+    pub fn split_at_tolerance(&self) -> bool {
+        self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -432,6 +473,11 @@ pub struct Caches {
     /// each refit of a loose edge's trim at the edge's own tolerance raised it again. Elsewhere
     /// a trim is fitted once, as before. A [`Cell`] as [`Self::refit_raising_trims`].
     pub(crate) refit_loose_trims: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#38397): whether two UV trims that miss each other at
+    /// a vertex always meet at the vertex's UV point, their edges' tolerances raised for it, as
+    /// every release up to 0.70.0 did, and not at the end of one of them where that raises
+    /// nothing (`topology::face::p2::meet_at_an_end`). Set by [`Kernel::set_trims_meet_at_vertex`].
+    pub(crate) trims_meet_at_vertex: bool,
     /// Not upstream (#23441): whether two faces on one cone, torus or surface of revolution
     /// with a planar generator cover each other past their own sweeps
     /// (`surface::surface::p3::sweep_turn_window`): a face of the same surface beyond the
@@ -492,6 +538,7 @@ impl Default for Caches {
             origin_shift_scale: Cell::new(0.0),
             refit_raising_trims: Cell::new(false),
             refit_loose_trims: Cell::new(false),
+            trims_meet_at_vertex: false,
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
@@ -513,6 +560,7 @@ impl Caches {
             origin_shift_scale: Cell::new(self.origin_shift_scale.get()),
             refit_raising_trims: Cell::new(self.refit_raising_trims.get()),
             refit_loose_trims: Cell::new(self.refit_loose_trims.get()),
+            trims_meet_at_vertex: self.trims_meet_at_vertex,
             cover_across_sweeps: Cell::new(self.cover_across_sweeps.get()),
             cover_spline_by_analytic: Cell::new(self.cover_spline_by_analytic.get()),
             close_trim_proofs_at_largest_gap: Cell::new(
@@ -527,7 +575,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 92;
+const COUNTERS: usize = 93;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -659,6 +707,7 @@ pub struct WorkCounters {
     moved_edges_unproved: Cell<u64>,
     trim_deviation_bounds: Cell<u64>,
     split_face_classifications: Cell<u64>,
+    split_face_definitions: Cell<u64>,
     fillet_split_face_classifications: Cell<u64>,
     face_intersections: Cell<u64>,
     same_parameter_bisections: Cell<u64>,
@@ -1139,6 +1188,15 @@ impl WorkCounters {
         self.split_face_classifications.get()
     }
 
+    /// Definitions still to be imprinted, or imprinted already, that a boolean's imprint
+    /// looks at to tell which of the two faces a face was just split into they lie on
+    /// (`ProtoTopologyManager::update_faces`): the ones that split can move, not every one of
+    /// the boolean (tangency-labs/solidcraft#35333). Not the fork's.
+    #[must_use]
+    pub fn split_face_definitions(&self) -> u64 {
+        self.split_face_definitions.get()
+    }
+
     /// Points a fillet's split-face update classifies on the two faces a target face was
     /// split into (`SmFilletVertex::UpdateSplitFace`, `SmFilletEdge::ShouldSwapFaces`): one
     /// for each vertex or rail the update reaches that is not proved apart from the
@@ -1516,6 +1574,7 @@ impl WorkCounters {
         self.moved_edges_unproved.set(0);
         self.trim_deviation_bounds.set(0);
         self.split_face_classifications.set(0);
+        self.split_face_definitions.set(0);
         self.fillet_split_face_classifications.set(0);
         self.face_intersections.set(0);
         self.same_parameter_bisections.set(0);
@@ -1713,6 +1772,12 @@ impl WorkCounters {
     pub(crate) fn add_split_face_classification(&self) {
         self.split_face_classifications
             .set(self.split_face_classifications.get().saturating_add(1));
+    }
+
+    /// Counts one definition looked at after a face was split into two.
+    pub(crate) fn add_split_face_definition(&self) {
+        self.split_face_definitions
+            .set(self.split_face_definitions.get().saturating_add(1));
     }
 
     /// Counts one point a fillet's split-face update classifies on the two faces a
@@ -2001,6 +2066,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -2095,6 +2161,7 @@ impl WorkCounters {
             moved_edges_unproved,
             trim_deviation_bounds,
             split_face_classifications,
+            split_face_definitions,
             fillet_split_face_classifications,
             face_intersections,
             same_parameter_bisections,
@@ -3064,6 +3131,8 @@ impl Kernel {
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
                 // (a boolean's workers build trims as the boolean does)
                 refit_loose_trims: Cell::new(k.caches.refit_loose_trims.get()),
+                // (and trims meet at a vertex as the caller's do)
+                trims_meet_at_vertex: k.caches.trims_meet_at_vertex,
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
@@ -3343,6 +3412,20 @@ impl Kernel {
     /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
     pub fn set_contact_readings(&mut self, readings: ContactReadings) {
         self.caches.contacts = readings;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#38397): with `always`, two UV trims that miss each
+    /// other at a vertex meet at the vertex's UV point even where that raises an edge's tolerance
+    /// and the end of one of them would not. Off by default. A caller sets it for a whole
+    /// operation: a blend's try at a looser tolerance, which builds as it always has.
+    pub fn set_trims_meet_at_vertex(&mut self, always: bool) {
+        self.caches.trims_meet_at_vertex = always;
+    }
+
+    /// Not upstream: what [`Self::set_trims_meet_at_vertex`] set.
+    #[must_use]
+    pub fn trims_meet_at_vertex(&self) -> bool {
+        self.caches.trims_meet_at_vertex
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap

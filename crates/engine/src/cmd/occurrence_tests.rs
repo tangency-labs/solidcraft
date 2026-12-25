@@ -5391,6 +5391,83 @@ fn move_until_contact_reports_no_travel_when_joints_put_it_back() {
     assert_eq!(r["until_contact"]["travel_mm"], 0.0, "{r}");
 }
 
+#[test]
+fn occurrence_align_frame_match_turns_only_the_requested_copy() {
+    use cad_values::Vec3;
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name":"Insert"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component":c["component"],"translate":[40,0,0]}))["occurrence"].as_u64().unwrap();
+    let before = s.doc.clone();
+    run(
+        &mut s,
+        "occurrence.align",
+        json!({
+            "path":[copy],"flip":true,
+            "from_frame":{"occurrence":copy,"frame":{"origin":[40,0,0],"x":[1,0,0],"z":[0,0,1]}},
+            "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}},
+            "match_axes":[true,true,true,true,true,true]
+        }),
+    );
+    assert_eq!(s.doc.features, before.features);
+    let st = s.world_state().unwrap();
+    let b = st.body("Tab (Insert:2)").unwrap().mesh().bounds();
+    assert!(b.min.dist(Vec3::new(26., 10., 5.)) < 1e-6 && b.max.dist(Vec3::new(30., 20., 7.)) < 1e-6, "{b:?}");
+    assert!(st.body("Tab").unwrap().mesh().bounds().min.dist(Vec3::ZERO) < 1e-6);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc, before);
+}
+
+#[test]
+fn occurrence_align_frame_match_rejects_a_target_attached_to_the_moving_parent() {
+    let mut s = Session::default();
+    let (_, parent) = created(&mut s, "Holder");
+    let (_, child) = created(&mut s, "Pin");
+    run(&mut s, "solid.box", json!({"length":4,"width":6,"height":10}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let frame = json!({"origin":[5,3,2],"x":[1,0,0],"z":[0,0,1]});
+    run(&mut s, "joint.origin", json!({"name":"Seat","occurrence":child,"frame":frame}));
+    let before = s.doc.clone();
+    for target in [json!("Seat"), json!({"occurrence":child,"frame":frame})] {
+        let p = json!({"path":[parent],"flip":true,
+            "from_frame":{"occurrence":parent,"frame":{"origin":[0,0,0],"x":[1,0,0],"z":[0,0,1]}},
+            "to_frame":target,"match_axes":[true,true,true,true,true,true]});
+        let err = s.execute("occurrence.align", &p).unwrap_err();
+        assert!(err.to_string().contains("outside the moving components"), "{err}");
+        assert_eq!(s.doc, before);
+    }
+}
+
+#[test]
+fn occurrence_align_frame_match_keeps_the_parent_rotation_and_child_standoff() {
+    let mut s = Session::default();
+    let (_, parent) = created(&mut s, "Frame");
+    run(&mut s, "occurrence.move", json!({"occurrence":parent,"axis":[0,0,1],"angle":"90 deg"}));
+    let (_, child) = created(&mut s, "Insert");
+    run(&mut s, "solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let initial = s.occurrence_placement(&[parent, child]).unwrap();
+    let parent_before = s.occurrence_placement(&[parent]).unwrap().world;
+    let mut p = json!({"path":[parent,child],"flip":true,
+        "from_frame":{"occurrence":child,"frame":{"origin":[0,0,0],"x":[0,1,0],"z":[0,0,1]}},
+        "to_frame":{"occurrence":0,"frame":{"origin":[30,10,5],"x":[-1,0,0],"z":[0,0,1]}},
+        "match_axes":[true,false,false,false,false,false]});
+    let slide = run(&mut s, "occurrence.align", p.clone());
+    let after = s.occurrence_placement(&[parent, child]).unwrap();
+    assert!((after.local[3][0] - 10.).abs() < 1e-8 && after.local[3][1].abs() < 1e-8, "{:?}", after.local);
+    assert!((after.world[3][1] - 10.).abs() < 1e-8 && after.world[3][2].abs() < 1e-8);
+    run(&mut s, "edit.undo", json!({}));
+    p["match_axes"] = json!([false, false, false, false, false, true]);
+    run(&mut s, "occurrence.align", p.clone());
+    let turned = s.occurrence_placement(&[parent, child]).unwrap();
+    assert!((turned.world[0][0] + 1.).abs() < 1e-8 && turned.world[3] == initial.world[3]);
+    assert_eq!(s.occurrence_placement(&[parent]).unwrap().world, parent_before);
+    run(&mut s, "edit.undo", json!({}));
+    p["match_axes"] = json!([true, false, false, false, false, false]);
+    assert_eq!(run(&mut s, "occurrence.align", p)["world_transform"], slide["world_transform"]);
+}
+
 /// #34100: a shown exploded view that leaves a placement where the design has it (a zero move)
 /// does not block a pattern of that placement; one it moves away still does.
 #[test]
