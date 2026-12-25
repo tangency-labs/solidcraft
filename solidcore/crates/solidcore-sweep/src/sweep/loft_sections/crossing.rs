@@ -36,11 +36,11 @@
 //!
 //! **Tangent joints.** Where two pieces of the outline meet tangent (a rounded tooth's tip), the
 //! skin gives the pieces beside the joint a parameter of their own, lines too ([`super::runs`],
-//! "Tangent joints"), which is not taken into account: up to 0.025 of the piece has been measured.
-//! There the answer is close, not proved, and a pairing that only just stays apart can be read as
-//! crossed.
+//! "Tangent joints"). It is not followed here, only bounded ([`Piece::beside_a_tangent`]): two walls
+//! that cross by the pieces' own parameters, but by less than that bound, are [`Walls::Near`], which
+//! is no proof. Walls are called apart by the pieces' own parameters.
 
-use super::{cross2, det, dot, len, Seg2, Vec2, MIN_EDGE};
+use super::{cross2, det, dot, len, runs, tangent, wrap, Seg2, Vec2, Vec3, MIN_EDGE};
 
 /// What [`walls_cross`] finds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +49,9 @@ pub(super) enum Walls {
     Apart,
     /// Two walls pass through each other: proved.
     Cross,
+    /// Two walls would pass through each other if the skin left the pieces beside a tangent joint
+    /// their own parameters: not proved.
+    Near,
     /// Neither is proved.
     Unsure,
 }
@@ -114,6 +117,9 @@ struct Piece {
     /// nearer end, as far as `reach` from it.
     loose: f64,
     reach: f64,
+    /// As `loose`, up to the middle, for the parameter the skin gives a piece beside a tangent
+    /// joint ([`Piece::beside_a_tangent`]).
+    shift: f64,
 }
 
 impl Piece {
@@ -183,7 +189,36 @@ impl Piece {
             bend,
             loose,
             reach,
+            shift: 0.0,
         })
+    }
+
+    /// How fast the piece's own parameter leaves and reaches its ends, before `axes`; `None` for one
+    /// of several spans.
+    fn end_speed(&self) -> Option<f64> {
+        match self.kind {
+            Kind::Line { a, b } => Some(len(b - a)),
+            Kind::Narrow { radius, half, .. } => Some(2.0 * (radius * det::sin(half)).abs()),
+            Kind::Wide { .. } => None,
+        }
+    }
+
+    /// Marks the piece as beside a joint tangent in both sections. The skin brings the sections'
+    /// speed ratios at the joint to one between them, so it slows a piece's end there to `slope` of
+    /// its speed or more, `slope` the lesser ratio over the greater ([`super::runs`]). The new
+    /// parameter is a quotient of quadratics that rises from end to end: over 200,000 of them (any
+    /// slopes and cuts, up to a quarter turn) it was never further from the old than
+    /// `1 - slope cos h` of the way to the nearer end, `h` half the sweep.
+    fn beside_a_tangent(&mut self, slope: f64) {
+        let shift = match self.kind {
+            Kind::Line { a, b } => len(b - a) * (1.0 - slope),
+            Kind::Narrow { radius, half, .. } => {
+                let (sin, cos) = (det::sin(half).abs(), det::cos(half));
+                radius.abs() * 4.0 * sin / (1.0 + cos) * (1.0 - slope * cos)
+            }
+            Kind::Wide { .. } => f64::INFINITY,
+        };
+        self.shift = self.shift.max(shift);
     }
 
     /// The point at the parameter `t`.
@@ -216,6 +251,11 @@ impl Piece {
     fn off(&self, (u0, u1): (f64, f64)) -> f64 {
         let from_end = u1.min(1.0 - u0).min(self.reach);
         self.bend * (u1 - u0) * (u1 - u0) / 8.0 + self.loose * from_end
+    }
+
+    /// How much further it may be, over the parameters `u`, beside a tangent joint.
+    fn shifted(&self, (u0, u1): (f64, f64)) -> f64 {
+        self.shift * u1.min(1.0 - u0).min(0.5)
     }
 }
 
@@ -288,8 +328,15 @@ fn pair(a: [&Piece; 2], b: [&Piece; 2], shared: &[(f64, f64)], left: &mut usize)
                     [p0 * (1.0 - v) + q0 * v, p1 * (1.0 - v) + q1 * v]
                 };
                 let off = a_off * (1.0 - v) + b_off * v + MIN_EDGE;
-                if chords_cross(up(ai_on, bi_on), up(aj_on, bj_on), off) {
-                    return Walls::Cross;
+                let (on_i, on_j) = (up(ai_on, bi_on), up(aj_on, bj_on));
+                if chords_cross(on_i, on_j, off) {
+                    let shift = (ai.shifted(s) + aj.shifted(t)) * (1.0 - v)
+                        + (bi.shifted(s) + bj.shifted(t)) * v;
+                    return if chords_cross(on_i, on_j, off + shift) {
+                        Walls::Cross
+                    } else {
+                        Walls::Near
+                    };
                 }
             }
         }
@@ -341,9 +388,34 @@ pub(super) fn walls_cross(
             .collect()
     };
     let (outline, circle) = (pieces(a, about, axes), pieces(b, *center, own));
-    let (Some(outline), Some(circle)) = (outline, circle) else {
+    let (Some(mut outline), Some(mut circle)) = (outline, circle) else {
         return Walls::Unsure;
     };
+    // The joints where the outline is tangent, as the circle is at every one.
+    for (i, s) in a.iter().enumerate() {
+        let j = wrap(i + 1, n);
+        let Some(next) = a.get(j) else {
+            continue;
+        };
+        let (d, e) = (tangent(s, 1.0), tangent(next, 0.0));
+        if !runs::smooth(Vec3::new(d.x, d.y, 0.0), Vec3::new(e.x, e.y, 0.0)) {
+            continue;
+        }
+        let ratio = |pieces: &[Piece]| -> Option<f64> {
+            Some(pieces.get(j)?.end_speed()? / pieces.get(i)?.end_speed()?)
+        };
+        let slope = match (ratio(&outline), ratio(&circle)) {
+            (Some(x), Some(y)) if x > 0.0 && y > 0.0 => x.min(y) / x.max(y),
+            _ => 0.0,
+        };
+        for pieces in [&mut outline, &mut circle] {
+            for k in [i, j] {
+                if let Some(piece) = pieces.get_mut(k) {
+                    piece.beside_a_tangent(slope);
+                }
+            }
+        }
+    }
     let walls: Vec<(&Piece, &Piece)> = outline.iter().zip(&circle).collect();
     let mut left = ALL_BOXES;
     let mut found = Walls::Apart;
@@ -359,8 +431,9 @@ pub(super) fn walls_cross(
             }
             match pair([ai, aj], [bi, bj], &shared, &mut left) {
                 Walls::Cross => return Walls::Cross,
-                Walls::Unsure => found = Walls::Unsure,
-                Walls::Apart => {}
+                Walls::Near => found = Walls::Near,
+                Walls::Unsure if found == Walls::Apart => found = Walls::Unsure,
+                Walls::Unsure | Walls::Apart => {}
             }
         }
     }

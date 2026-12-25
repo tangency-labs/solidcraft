@@ -51,7 +51,8 @@
 //! in parallel planes and without rails, those walls are judged before they are made: where they
 //! fold ([`folds`]) or two of them are proved to cross ([`crossing`]), the circle is split by the
 //! section's convex hull ([`hull_turn`]) if the walls are then proved apart, and otherwise the loft
-//! is refused.
+//! is refused. Where they only seem to cross ([`crossing::Walls::Near`]), the split by the hull is
+//! taken if it is apart, and otherwise the loft is made as it was.
 //!
 //! **Ellipses.** A full ellipse is paired as any smooth section is. In a loft of an outline of
 //! corners and an ellipse alone, in parallel planes and without rails, the walls are judged as a
@@ -4483,18 +4484,28 @@ fn match_runs(
                     crossing::walls_cross(&fl.segs, fc, axes, &c.segs, &[])
                 }
             };
-            if corners && judged(&r) == crossing::Walls::Cross {
+            let found = if corners {
+                judged(&r)
+            } else {
+                crossing::Walls::Unsure
+            };
+            if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
                 // A break by the hull that cannot be made (a connector leaves it no room) is no
                 // way out either.
-                r = hull_turn(&local, &along, &shares)
+                let by_hull = hull_turn(&local, &along, &shares)
                     .and_then(|run| {
                         let aims: Vec<Vec2> = run.iter().map(|a| from_angle(sign * a)).collect();
                         broken(&run, &aims).ok()
                     })
-                    .filter(|c| judged(c) == crossing::Walls::Apart)
-                    .ok_or_else(|| {
-                        SolidError::sweep(OP, SweepFailure::LoftWallsFold { section: fi.min(k) })
-                    })?;
+                    .filter(|c| judged(c) == crossing::Walls::Apart);
+                if let Some(c) = by_hull {
+                    r = c;
+                } else if found == crossing::Walls::Cross {
+                    return Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftWallsFold { section: fi.min(k) },
+                    ));
+                }
             }
         }
         if r.segs.len() > max_segments {
@@ -4538,18 +4549,24 @@ fn match_runs(
                     let on = ellipse::Ellipse::of(&sections.get(e.0)?.segs)?;
                     let own = &wound.get(o.0)?.l;
                     let corners = joined && (0..own.segs.len()).all(|c| own.is_hard(c));
-                    corners.then_some((o, e, on))
+                    // (one drawn curve: the ends of several arcs are vertices of their own)
+                    let round = givens.get(e.0)?;
+                    let ends = (0..round.segs.len()).filter(|c| round.is_hard(*c)).count();
+                    (corners && ends <= 1).then_some((o, e, on))
                 });
-            let crosses = || -> Option<bool> {
+            let crosses = || -> Option<crossing::Walls> {
                 let (o, e, on) = round.as_ref()?;
                 let (ow, ew) = (wound.get(o.0)?, wound.get(e.0)?);
                 let axes = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0)]
                     .map(|d| ew.frame.undir(ow.frame.dir(d)));
-                Some(on.matched(&o.1, axes, &e.1, &joins) == crossing::Walls::Cross)
+                Some(on.matched(&o.1, axes, &e.1, &joins))
             };
-            if folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins)
-                || crosses().unwrap_or(false)
-            {
+            let found = if folds::walls_fold(&first.1, &pa, &second.1, &pb, &joins) {
+                crossing::Walls::Cross
+            } else {
+                crosses().unwrap_or(crossing::Walls::Unsure)
+            };
+            if matches!(found, crossing::Walls::Cross | crossing::Walls::Near) {
                 // The pairing by the hull, made as connectors make one. (With connectors given,
                 // theirs is the pairing asked for.)
                 let by_hull = || -> Option<LoftMatch> {
@@ -4579,14 +4596,17 @@ fn match_runs(
                     }
                     Some(m)
                 };
-                return by_hull().ok_or_else(|| {
-                    SolidError::sweep(
+                if let Some(m) = by_hull() {
+                    return Ok(m);
+                }
+                if found == crossing::Walls::Cross {
+                    return Err(SolidError::sweep(
                         OP,
                         SweepFailure::LoftWallsFold {
                             section: first.0.min(second.0),
                         },
-                    )
-                });
+                    ));
+                }
             }
         }
     }
@@ -6173,6 +6193,42 @@ mod tests {
             let back = match_loft_section_runs(&turned, &joins, &[], &[], 100).unwrap();
             assert!(!runs_cross(&back.sections), "the ellipse first, {c:?}");
         }
+    }
+
+    /// A comb with one inner corner rounded, to a long flat ellipse. The skin gives the pieces beside
+    /// the rounding a parameter of their own there, and its walls stay apart: the surfaces 0.72.0
+    /// made cross at none of 60 heights round the one where the pieces' own parameters make them
+    /// cross. The hull does not help, so the loft is made as it was, not refused.
+    #[test]
+    fn a_rounded_comb_that_only_seems_to_cross_an_ellipse_is_kept() {
+        let corners = [
+            (0.0, 0.0),
+            (26.2, 0.0),
+            (26.2, 11.3),
+            (20.2, 11.3),
+            (20.2, 7.2),
+            (16.0, 7.2),
+            (16.0, 23.3),
+            (10.1, 23.3),
+            (10.1, 7.2),
+            (5.1, 7.2),
+            (4.4, 7.9),
+            (4.4, 18.9),
+            (0.0, 18.9),
+        ];
+        let mut comb = poly(&corners);
+        // Inside the corner (4.4, 7.2), radius 0.7: from below its centre to the left of it.
+        comb[9] = Seg2::Arc {
+            center: p(5.1, 7.9),
+            radius: 0.7,
+            start: -0.5 * PI,
+            sweep: -0.5 * PI,
+        };
+        let round = ellipse_quarters(p(11.5, 7.4), p(15.0, 0.0), p(0.0, 1.0));
+        let given = [at(0.0, comb), at(40.0, round)];
+        let joins = [vec![false; 13], vec![true; 4]];
+        let m = match_loft_section_runs(&given, &joins, &[], &[], 100).unwrap();
+        sound(&m.sections);
     }
 
     /// A T-slot's walls to an ellipse cross however it is paired: refused, where it was built. A
