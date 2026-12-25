@@ -628,7 +628,7 @@ fn collect_support_hits(
     // 3. Any 3D point explicitly constrained onto `skip_id`.
     for c in &sk.wire_constraints {
         let wp = match &c.kind {
-            WireConstraintKind::PointOnLine { p, line } if line == skip_id => Some(p),
+            WireConstraintKind::PointOnLine { p, line } | WireConstraintKind::Midpoint { p, line } if line == skip_id => Some(p),
             WireConstraintKind::PointOnCurve { p, curve } if curve == skip_id => Some(p),
             _ => None,
         };
@@ -710,6 +710,7 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
                 return true;
             }
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => return true,
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => return true,
             WireConstraintKind::Tangent { line, arc, line_end, arc_end }
                 if (line == id && *line_end == end_idx) || (arc == id && *arc_end == end_idx) =>
             {
@@ -887,9 +888,11 @@ fn apply_wire_extension(
                 let added = sk.add_drawn_wire_in(&[end_pt, hit], w.space)?;
                 Ok(WireExtendOutcome { moved: added.clone(), touched_wires: vec![added] })
             } else {
-                // Release PointOnLine / PointOnCurve on the moved end so the line can run past it.
+                // Release point-on-curve and midpoint relations on the moved end so the line can run past it.
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let mut fit = w.fit.clone();
@@ -926,7 +929,9 @@ fn apply_wire_extension(
                 Ok(WireExtendOutcome { moved: added.clone(), touched_wires: vec![added] })
             } else {
                 sk.wire_constraints.retain(|c| match &c.kind {
-                    WireConstraintKind::PointOnLine { p, .. } | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
+                    WireConstraintKind::Midpoint { p, .. }
+                    | WireConstraintKind::PointOnLine { p, .. }
+                    | WireConstraintKind::PointOnCurve { p, .. } => !(p.wire == id && p.index == end_idx),
                     _ => true,
                 });
                 let new_arc = if at_end { WireArc { end: hit, ..arc } } else { WireArc { start: hit, ..arc } };
@@ -985,8 +990,12 @@ fn remap_trim_constraints(
             return true;
         }
         match &mut c.kind {
+            // A midpoint belongs to the original whole line, not a retained piece.
+            WireConstraintKind::Midpoint { line, .. } if line == id => false,
             // Length equality no longer matches after trimming the line.
             WireConstraintKind::Equal { a, b, arcs: false } if a == id || b == id => false,
+            // Nor does the whole arc's length fit a piece of it.
+            WireConstraintKind::ArcLength { arc, .. } if arc == id && !c.driven => false,
             WireConstraintKind::Coincident { a, b } => {
                 if touches_removed(a) || touches_removed(b) {
                     return false;
@@ -1004,7 +1013,8 @@ fn remap_trim_constraints(
                 remap_point(b);
                 true
             }
-            WireConstraintKind::PointOnLine { p, .. }
+            WireConstraintKind::Midpoint { p, .. }
+            | WireConstraintKind::PointOnLine { p, .. }
             | WireConstraintKind::Fix { p, .. }
             | WireConstraintKind::OnPlane { p, .. }
             | WireConstraintKind::PlaneDistance { p, .. }
@@ -1151,6 +1161,8 @@ impl Sketch {
             remap_trim_constraints(&mut constraints, id, last_index, is_arc, true, true, Some(&created));
             self.wires.splice(wi..=wi, [first, second]);
             self.wire_constraints = constraints;
+            // A blend on the curve's end follows the second piece, which has that end now.
+            self.move_blend_ends(id, crate::wire_blend::WireEnd::End, &created);
             self.prune_wire_constraints();
             self.validate_wire_constraints()?;
             Ok(WireTrimOutcome::Split { kept: id.to_string(), created })

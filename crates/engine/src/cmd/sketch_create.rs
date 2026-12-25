@@ -274,7 +274,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<TextResult>)
         .params(concat!(
         "text: string (\\n breaks lines), or text_expression: the words built from text parameters (parameters.add with unit text), number parameters and quoted texts joined by + (\"Label + '-L'\", \"'W' + Width\"; a number parameter shows its value in the design's units, \"85 mm\", an angle in degrees, \"30°\"; number(Width) is the number alone and number(Width, 2) has 2 decimals): the text keeps it, its words follow the parameters (a parameter edit or a configuration row relabels it) and `exprs` returns it as `text`; at: baseline start [x,y], height?: capital height mm (default 5), angle?: deg; at's x and y, height and angle each take a number or an expression over the design's parameters as a string (\"plate_width / 2\", \"label_size\"): the text keeps the expression, follows the parameters, and returns it in `exprs`; an expression naming no parameter is the number it comes to, a bare number in one is in the design's units, \
-         font?: an installed font's family or full name, or a .ttf/.otf file path (~ and %VAR% expand; default: the built-in Liberation Sans; returns `warnings` when characters lack glyphs in the font), ",
+         font?: =LabelFont to follow a text parameter naming an installed family (returned as `exprs.font`), an installed font's family or full name, or a .ttf/.otf file path (~ and %VAR% expand; default: the built-in Liberation Sans; returns `warnings` when characters lack glyphs in the font), ",
         text_style_doc!(),
         text_sketch_doc!(),
         created_doc!()
@@ -286,7 +286,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_TEXT_CONTRACT)
         .output(output_schema_for::<EditTextResult>)
         .params(concat!(
-            "link: the text's link id (or entity: one of its curves), text? or text_expression? (as in sketch.text; typed words replace the expression), at?, height?, angle?: deg (numbers or expressions as in sketch.text; a number replaces an expression, and so does moving the text), font?: family or file path (empty: the built-in font; returns `warnings` when characters lack glyphs in the font), ",
+            "link: the text's link id (or entity: one of its curves), text? or text_expression? (as in sketch.text; typed words replace the expression), at?, height?, angle?: deg (numbers or expressions as in sketch.text; a number replaces an expression, and so does moving the text), font?: =LabelFont as in sketch.text, family or file path (a literal replaces the parameter, empty: the built-in font; returns `warnings` when characters lack glyphs in the font), ",
             text_style_doc!(),
             " (each kept when left out); or edits: [{link or entity, text?, at?, …}]: several texts changed together, the design rebuilt once \
              (all or nothing; returns edits: each one's result); live?: bool: one frame of an interactive change (the sketch is solved, the features after it stay as they were until `sketch.drag_end`)",
@@ -435,15 +435,16 @@ fn text_value(
 }
 
 /// A text's values as `text_source` works on them: text, place, height, angle (radians), font,
-/// style and the expressions behind the numbers.
-type TextValues = (String, Vec2, f64, f64, Option<String>, TextStyle, TextExprs);
+/// custom RGB colour, style and the expressions behind the values.
+type TextValues = (String, Vec2, f64, f64, Option<String>, Option<[u8; 3]>, TextStyle, TextExprs);
 
 /// A text's source from a command's parameters: what is given replaces what `old` has (the
 /// defaults, for a new text); what is left out stays, an expression with its number. A number
 /// replaces an expression. An input that is not understood is refused, not ignored.
 fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, cmd: &str, old: Option<TextValues>) -> Result<LinkSource> {
-    let (t0, mut at, mut height, mut angle, f0, s0, mut exprs) =
-        old.unwrap_or((String::new(), Vec2::ZERO, 5.0, 0.0, None, TextStyle::default(), TextExprs::default()));
+    let (t0, mut at, mut height, mut angle, f0, c0, s0, mut exprs) =
+        old.unwrap_or((String::new(), Vec2::ZERO, 5.0, 0.0, None, None, TextStyle::default(), TextExprs::default()));
+
     let text = match (p.get("text").filter(|v| !v.is_null()), p.get("text_expression").filter(|v| !v.is_null())) {
         (Some(_), Some(_)) => return Err(bad(cmd, "give `text` or `text_expression`, not both")),
         (None, None) => t0,
@@ -491,10 +492,29 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
     }
     let font = match p.get("font") {
         None | Some(Value::Null) => f0,
-        Some(Value::String(f)) if f.trim().is_empty() => None,
-        // A font file relative to the design's folder is kept whole, as a saved design is read (#20502).
-        Some(Value::String(f)) => Some(super::design_link::whole_font(design, f).unwrap_or_else(|| f.trim().to_string())),
+        Some(Value::String(f)) => {
+            exprs.font = solidcraft_doc::Document::font_parameter(f).map(str::to_owned);
+            // A literal file relative to the design's folder is kept whole (#20502).
+            (!f.trim().is_empty() && exprs.font.is_none()).then(|| super::design_link::whole_font(design, f).unwrap_or_else(|| f.trim().to_string()))
+        }
         Some(_) => return Err(bad(cmd, "`font` must be a font family name or a font file path")),
+    };
+    let font = match &exprs.font {
+        Some(name) => Some(doc.text_font(name, &doc.param_values().0).map_err(|error| bad(cmd, format!("`font`: {error}")))?),
+        None => font,
+    };
+    let color = match p.get("color") {
+        None => c0,
+        Some(Value::Null) => None,
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let mut rgb = [0u8; 3];
+            for (i, v) in a.iter().enumerate() {
+                let n = v.as_u64().filter(|n| *n <= 255).ok_or_else(|| bad(cmd, "`color` must be three RGB values from 0 to 255"))?;
+                rgb[i] = n as u8;
+            }
+            Some(rgb)
+        }
+        Some(_) => return Err(bad(cmd, "`color` must be three RGB values from 0 to 255")),
     };
     let mut style = text_style(p, cmd, s0)?;
     // The spacing: a number replaces an expression, a string is one (in the design's units for
@@ -533,10 +553,10 @@ fn text_source(doc: &solidcraft_doc::Document, design: Option<&str>, p: &Value, 
     // An unknown font, an unreadable file or a style the font lacks is an error now, not a lost
     // link later; so is a font file outside an agent's folders (the font reader asks `vfs`).
     solidcraft_sketch::font_data_styled(font.as_deref(), style.bold, style.italic).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(LinkSource::Text { text, at, height, angle, font, style, exprs: Box::new(exprs) })
+    Ok(LinkSource::Text { text, at, height, angle, font, color, style, exprs: Box::new(exprs) })
 }
 
-/// The expressions behind a text's numbers, for a command's reply (`{"height": "plate_h / 10"}`).
+/// The expressions behind a text's values, for a command's reply (`{"height": "plate_h / 10"}`).
 fn text_exprs(src: &LinkSource) -> Option<TextExpressions> {
     let LinkSource::Text { exprs, .. } = src else { return None };
     let out = TextExpressions {
@@ -547,8 +567,9 @@ fn text_exprs(src: &LinkSource) -> Option<TextExpressions> {
         letter_spacing: exprs.letter_spacing.clone(),
         line_spacing: exprs.line_spacing.clone(),
         text: exprs.text.clone(),
+        font: exprs.font.clone(),
     };
-    let any = [&out.x, &out.y, &out.height, &out.angle, &out.letter_spacing, &out.line_spacing, &out.text].iter().any(|e| e.is_some());
+    let any = [&out.x, &out.y, &out.height, &out.angle, &out.letter_spacing, &out.line_spacing, &out.text, &out.font].iter().any(|e| e.is_some());
     any.then_some(out)
 }
 
@@ -561,6 +582,20 @@ fn text(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch is being edited"))?;
     let exprs = text_exprs(&src);
     let (l, curves, guide, warnings) = sketch_store::update(s, id, |_, _, sk| {
+        // While a group is open for editing its contents, a new text's path must not change a
+        // curve outside that group.
+        if let Some(open) = sk.open_group_now()
+            && let LinkSource::Text { style, .. } = &src
+            && let Some(path_id) = style.path.as_deref()
+            && let Some((_, inside)) = sk.open_contents()
+            && let Some(ci) = sk.curve_index(path_id)
+            && !inside.get(ci).copied().unwrap_or(false)
+        {
+            return Err(bad(
+                cmd,
+                format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+            ));
+        }
         // A text needs nothing outside its sketch (a path is one of its curves).
         let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
         if geom.is_empty() {
@@ -605,19 +640,28 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
     sk.link(link).filter(|source| source.kind == LinkKind::Text).map(|source| source.id.as_str())
 }
 
+pub(super) enum TextTarget {
+    InPlace,
+    /// A new text, with its new path ID when its path is also copied.
+    Copy {
+        path: Option<String>,
+        grouped: bool,
+    },
+}
+
 /// Transform a text source as a unit; generated outlines remain linked and editable.
-pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2, copy: bool) -> Result<Vec<usize>> {
+pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: f64, center: Vec2) -> Result<Vec<usize>> {
     let (sin, cos) = rotation.det_sin_cos();
     let place = move |q: Vec2| {
         let q = q - center;
         center + Vec2::new(q.x * cos - q.y * sin, q.x * sin + q.y * cos) + translate
     };
-    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, copy)
+    transform_text(sk, "sketch.move", link, &place, rotation, 1.0, TextTarget::InPlace)
 }
 
 /// Place a text source as a unit: its baseline start goes where `place` takes it, its angle
-/// turns by `rotation` and its height scales by `factor`. Generated outlines remain linked and
-/// editable.
+/// turns by `rotation` and its height and letter spacing scale by `factor`. Generated outlines
+/// remain linked and editable.
 pub(super) fn transform_text(
     sk: &mut Sketch,
     cmd: &str,
@@ -625,12 +669,18 @@ pub(super) fn transform_text(
     place: &dyn Fn(Vec2) -> Vec2,
     rotation: f64,
     factor: f64,
-    copy: bool,
+    target: TextTarget,
 ) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+    let Some(LinkSource::Text { text, at, height, angle, font, color, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
-    if style.path.is_some() {
+    let copy = matches!(target, TextTarget::Copy { .. });
+    if let TextTarget::Copy { path: Some(path), grouped } = target {
+        if grouped && sk.text_path_swaps_ends(&path, rotation) {
+            style.reverse = !style.reverse;
+        }
+        style.path = Some(path);
+    } else if style.path.is_some() {
         return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));
     }
     let moved = place(at);
@@ -646,10 +696,15 @@ pub(super) fn transform_text(
     }
     if (factor - 1.0).abs() > 1e-12 {
         exprs.height = None;
+        // Letter spacing is a length, so it scales with the letters (line spacing is a factor of them).
+        if style.letter_spacing != 0.0 {
+            style.letter_spacing *= factor;
+            exprs.letter_spacing = None;
+        }
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
-    let geom = solidcraft_sketch::text_geometry_styled(font.as_deref(), &text, at, height, angle, &style, None)?;
-    let source = LinkSource::Text { text, at, height, angle, font, style, exprs };
+    let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
+    let geom = sk.text_source_geometry(&source)?;
     let link = if copy {
         sk.add_link(LinkKind::Text, source, &geom)?
     } else {
@@ -726,10 +781,35 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
         _ => return Err(bad(cmd, "give `link` or `entity`")),
     };
     let old = match sk.link(&l).map(|x| (x.kind, x.source.clone())) {
-        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, style, exprs })) => (text, at, height, angle, font, style, *exprs),
+        Some((LinkKind::Text, LinkSource::Text { text, at, height, angle, font, color, style, exprs })) => {
+            (text, at, height, angle, font, color, style, *exprs)
+        }
         _ => return Err(bad(cmd, format!("`{l}` is not text"))),
     };
+    let existing = sk.link_curves(&l);
+    if let Some(why) = existing.iter().filter_map(|&ci| sk.curves.get(ci)).find_map(|c| sk.group_refusal(&c.id)) {
+        return Err(bad(cmd, why));
+    }
+    if let Some(open) = sk.open_group_now()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(cid) =
+            existing.iter().find(|&&ci| !inside.get(ci).copied().unwrap_or(false)).and_then(|&ci| sk.curves.get(ci)).map(|c| c.id.clone())
+    {
+        return Err(bad(cmd, format!("`{cid}` is outside group {}, which is open for editing its contents: close the group first", open.label())));
+    }
     let src = text_source(doc, design, p, cmd, Some(old))?;
+    if let Some(open) = sk.open_group_now()
+        && let LinkSource::Text { style, .. } = &src
+        && let Some(path_id) = style.path.as_deref()
+        && let Some((_, inside)) = sk.open_contents()
+        && let Some(ci) = sk.curve_index(path_id)
+        && !inside.get(ci).copied().unwrap_or(false)
+    {
+        return Err(bad(
+            cmd,
+            format!("`{path_id}` is outside group {}, which is open for editing its contents: close the group first", open.label()),
+        ));
+    }
     let (geom, missing) = sk.text_source_geometry_with_missing(&src).map_err(|e| bad(cmd, e.to_string()))?;
     if geom.is_empty() {
         return Err(bad(cmd, "the text makes no outline"));
@@ -743,6 +823,25 @@ fn apply_text_edit(sk: &mut Sketch, doc: &solidcraft_doc::Document, design: Opti
     let exprs = text_exprs(&src);
     sk.update_link(&l, &geom)?;
     sk.set_link_source(&l, src);
+    // Saving an open group closes it on load. Reject an edit that would lose the group then.
+    if let Some(group) = sk.open_group_now()
+        && group.texts.iter().any(|t| t.link == l)
+    {
+        let mut closed = sk.clone();
+        closed.close_group(&group.id)?;
+        if !closed.is_closed_group_text_link(&l) {
+            return Err(bad(cmd, "the text and its path must both belong to the group"));
+        }
+        // On load, only listed members are recaptured. Record a path drawn since opening
+        // when this edit makes it a dependency of an existing member.
+        if let Some(LinkSource::Text { style, .. }) = closed.link(&l).map(|link| &link.source)
+            && let Some(path) = &style.path
+            && let Some(open) = sk.groups.iter_mut().find(|b| b.is_open())
+            && !open.curves.contains(path)
+        {
+            open.curves.push(path.clone());
+        }
+    }
     let curves = ids_of(sk, &sk.link_curves(&l));
     Ok((TextChange { link: l, curves, guide, exprs }, warnings))
 }
@@ -759,7 +858,7 @@ fn end_of(sk: &Sketch, pi: usize) -> Option<(usize, Vec2)> {
 
 /// The continuity a blend asks for: the number of derivatives of each reference curve it
 /// matches at both joints (g1 is the tangent construction the tool has always made).
-fn blend_order(p: &Value, cmd: &str) -> Result<usize> {
+pub(super) fn blend_order(p: &Value, cmd: &str) -> Result<usize> {
     match p.get("continuity") {
         None | Some(Value::Null) => Ok(1),
         Some(Value::String(v)) if v.trim().is_empty() => Ok(1),
@@ -939,22 +1038,65 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let a = c.dist(m);
     let typed = if p.get("minor_radius").is_some_and(Value::is_string) { Some(length_expr(s, p, "minor_radius", cmd)?) } else { None };
     let size = typed.as_ref().and_then(|(_, e)| e.clone());
-    let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), p.get("minor").and_then(crate::params::vec2)) {
-        (Some(r), _) => r,
-        (None, Some(q)) => {
-            // Minor radius so the ellipse passes through q.
-            let d = q - c;
-            let (x, y) = (d.dot(u), d.cross(u).abs());
-            let k = 1.0 - (x / a).det_powi(2);
-            if k <= 1e-12 {
-                return Err(bad(cmd, "the minor point must lie within the major axis span"));
-            }
-            y / k.sqrt()
+    // The point `q` as its distance from the major axis and `k`, how far inside the major axis
+    // span it is (1 at the centre, 0 at a major end).
+    let locate = |q: Vec2| -> (f64, f64) {
+        let d = q - c;
+        let (x, y) = (d.dot(u), d.cross(u).abs());
+        (y, 1.0 - (x / a).det_powi(2))
+    };
+    // The minor radius so the ellipse passes through the point `q`.
+    let through = |q: Vec2| -> Result<f64> {
+        let (y, k) = locate(q);
+        if k <= 1e-12 {
+            return Err(bad(cmd, "the minor point must lie within the major axis span"));
         }
-        _ => return Err(bad(cmd, "needs `minor` [x,y] or `minor_radius`")),
+        Ok(y / k.sqrt())
+    };
+    let minor_point = p.get("minor").and_then(crate::params::vec2);
+    let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), minor_point) {
+        // Both given: the radius is used, so a point the ellipse does not pass through would be
+        // dropped without a word. Refused when they differ.
+        (Some(r), Some(q)) if (-1e-12..=1e-12).contains(&locate(q).1) => {
+            // A point at a major end sits on the ellipse whatever its minor radius, so it cannot
+            // imply one (and the span guard would refuse it): it agrees when it is as far from
+            // the axis as an ellipse of the given radius is there (0 at the end itself).
+            let (y, k) = locate(q);
+            let on = r * k.max(0.0).sqrt();
+            if (y - on).abs() > 1e-4 * r.max(1e-9) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`minor_radius` {r} mm and the `minor` point disagree: the point is {y} mm from the major axis, at its end, where an ellipse of minor radius {r} mm is {on} mm from it: give `minor` or `minor_radius`, not two that differ"
+                    ),
+                ));
+            }
+            r
+        }
+        (Some(r), Some(q)) => {
+            let implied = through(q)?;
+            // They agree within 1e-4 of the size (the sketch's own point tolerance scaled by it),
+            // so a `minor` point given to four or five figures still draws.
+            if (implied - r).abs() > 1e-4 * implied.max(r).max(1e-9) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`minor_radius` {r} mm and the `minor` point, which lies on an ellipse of minor radius {implied} mm, disagree: give `minor` or `minor_radius`, not two that differ"
+                    ),
+                ));
+            }
+            r
+        }
+        (Some(r), None) => r,
+        (None, Some(q)) => through(q)?,
+        // A number the shared reader took for no number at all (1e9 or more) is out of range, not missing.
+        _ => match p.get("minor_radius").and_then(Value::as_f64) {
+            Some(r) => return Err(bad(cmd, crate::schema::sketch_create::minor_radius_problem(r))),
+            None => return Err(bad(cmd, "needs `minor` [x,y] or `minor_radius`")),
+        },
     };
     if !(r > 1e-9 && r < 1e8) {
-        return Err(bad(cmd, "the minor radius must be positive"));
+        return Err(bad(cmd, crate::schema::sketch_create::minor_radius_problem(r)));
     }
     let axes = match p.get("axes") {
         None | Some(Value::Null) => true,
@@ -1045,10 +1187,15 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
             pts.push(*pts.first().ok_or_else(|| bad(cmd, "missing first point"))?);
         }
         // A spline given its own knots refuses them as bad parameters, naming what does not fit.
-        let knotted = nurbs.is_some();
-        let c = sk
-            .add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None)
-            .map_err(|e| if knotted { bad(cmd, e.to_string()) } else { EngineError::from(e) })?;
+        let points = pts.len();
+        let c = sk.add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None).map_err(|e| {
+            match &nurbs {
+                // Only a refusal of the values themselves is put in the knots' words; a full sketch
+                // or a taken id is not about them.
+                Some(nurbs) if matches!(e, solidcraft_sketch::SketchError::Invalid(_)) => knots_refused(cmd, &e.to_string(), degree, points, nurbs),
+                _ => EngineError::from(e),
+            }
+        })?;
         mark_construction(sk, &[c], p);
         if control && p.get("control_polygon").and_then(Value::as_bool) == Some(true) {
             sk.add_spline_control_polygon(c)?;
@@ -1140,6 +1287,57 @@ fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
         .iter()
         .map(|x| x.as_f64().ok_or_else(|| bad(cmd, format!("`{key}` must be a list of numbers"))))
         .collect()
+}
+
+/// A refusal of the knots or weights of a spline given its own, in the command's words: the
+/// parameter, what it holds, and what the points and degree need. The check that refuses them is
+/// solidcore's, and its text (an operation's name, then a reason) is not shown as it is; a reason
+/// that is not one of the known ones is shown after the parameters it is about.
+fn knots_refused(cmd: &str, refusal: &str, degree: u8, points: usize, nurbs: &solidcraft_sketch::Nurbs) -> EngineError {
+    let (d, n) = (usize::from(degree), points);
+    let (knots, weights) = (&nurbs.knots, &nurbs.weights);
+    let known = |reason: &str| refusal.contains(reason);
+    let msg = if known("more controls than its degree") {
+        format!(
+            "`points` must hold more than `degree` ({d}) points and at most {} for a spline with its own knots; {n} were given",
+            solidcraft_sketch::MAX_SPLINE_POINTS
+        )
+    } else if known("invalid clamped knot count or order") {
+        let wanted = n.saturating_add(d).saturating_add(1);
+        match knots.windows(2).find_map(|w| match w {
+            [a, b] if b < a => Some((*a, *b)),
+            _ => None,
+        }) {
+            _ if knots.len() != wanted => {
+                format!("`knots` has {} values, but {n} points at degree {d} need {wanted} (points + degree + 1)", knots.len())
+            }
+            Some((a, b)) => format!("`knots` must not decrease, but {b} follows {a}"),
+            None => format!("`knots` ({} values) do not fit {n} points at degree {d}", knots.len()),
+        }
+    } else if known("must clamp a finite nonempty domain") {
+        let k = d + 1;
+        let start: Vec<f64> = knots.iter().copied().take(k).collect();
+        let end: Vec<f64> = knots.iter().rev().copied().take(k).rev().collect();
+        format!(
+            "`knots` must start with {k} equal values and end with {k} equal values, the last larger than the first; it starts {start:?} and ends {end:?}"
+        )
+    } else if known("an interior knot repeats too often") {
+        format!("`knots` has an inner value that repeats more than `degree` ({d}) times, or equals the first or last value")
+    } else if known("one finite positive weight is needed per control") {
+        match weights.iter().position(|w| !(w.is_finite() && *w > 0.0)) {
+            Some(i) if weights.len() == n => {
+                format!("`weights` must all be above zero, but `weights[{i}]` is {}", weights.get(i).copied().unwrap_or(0.0))
+            }
+            _ => format!("`weights` has {} values, but one for each of the {n} points is needed", weights.len()),
+        }
+    } else if known("the control weights differ too much") {
+        let (min, max) = weights.iter().fold((f64::INFINITY, 0.0_f64), |(a, b), w| (a.min(*w), b.max(*w)));
+        format!("`weights` differ too much: the largest ({max}) is more than 1e12 times the smallest ({min})")
+    } else {
+        let reason = refusal.rsplit(": ").next().unwrap_or(refusal);
+        format!("`knots` ({} values) and `weights` ({} values) do not fit {n} points at degree {d}: {reason}", knots.len(), weights.len())
+    };
+    bad(cmd, msg)
 }
 
 /// `sketch.spline.control_knots`: a control spline of the degree, knots and weights it is given.
@@ -1278,9 +1476,16 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.reverse";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let ((), info) = edit(s, p, cmd, false, |sk, _| {
+    // A drawing's sheet sketch has no offset curves, and its edit may not change the design.
+    let design_sketch = if s.sheet_sketching() { None } else { Some(super::sketch_store::target(s, p, cmd)?) };
+    let ((), info) = edit(s, p, cmd, false, |sk, doc| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))
+        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
+        // An offset curve on a face keeps to a side along this spline: it stays where it is.
+        if let Some(sketch) = design_sketch {
+            solidcraft_doc::project::turn_offset_sides(doc, sketch, &id);
+        }
+        Ok(())
     })?;
     let reply = SplineReverseResult { curve: id, sketch: info, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
@@ -1304,7 +1509,10 @@ fn conic(s: &mut Session, p: &Value) -> Result<Value> {
             });
         }
         let (a, b, x) = (idx[0], idx[1], idx[2]);
-        if a == b || a == x || b == x {
+        // A point given as coordinates is a new point each time, so the same place twice has to
+        // be caught by where it is, not by which point it is.
+        let at = |i: usize| sk.point(i).unwrap_or_default();
+        if a == b || a == x || b == x || at(a).dist(at(b)) < 1e-9 || at(a).dist(at(x)) < 1e-9 || at(b).dist(at(x)) < 1e-9 {
             return Err(bad(cmd, "start, end and apex must differ"));
         }
         let c = sk.add_curve(CurveKind::Conic { a, b, apex: x, rho }, None)?;
@@ -2255,6 +2463,26 @@ mod blend_tests {
     }
 
     #[test]
+    fn a_conic_whose_start_end_and_apex_are_one_place_is_refused() {
+        let mut s = new_sketch();
+        let count = |s: &Session| {
+            let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+            (sk.curves.len(), sk.points.len())
+        };
+        let empty = count(&s);
+        // Coordinates make a new point each time, so the same place given twice is two points.
+        for (start, end, apex) in [([0, 0], [0, 0], [5, 5]), ([0, 0], [10, 0], [0, 0]), ([0, 0], [10, 0], [10, 0])] {
+            let e = s.execute("sketch.conic", &json!({"start": start, "end": end, "apex": apex})).unwrap_err().to_string();
+            assert!(e.contains("start, end and apex must differ"), "{start:?} {end:?} {apex:?}: {e}");
+            assert_eq!(count(&s), empty, "a refused conic leaves nothing behind");
+        }
+        // Places that are only close are still three places.
+        run(&mut s, "sketch.conic", json!({"start": [0, 0], "end": [10, 0], "apex": [5, 5]}));
+        run(&mut s, "sketch.conic", json!({"start": [20, 0], "end": [20.001, 0], "apex": [20, 0.001]}));
+        assert_eq!(count(&s).0, empty.0 + 2);
+    }
+
+    #[test]
     fn blend_curve_refuses_hostile_orders_and_degenerate_references() {
         let mut s = new_sketch();
         let (a, b, _) = two_references(&mut s);
@@ -2350,5 +2578,183 @@ mod blend_tests {
         let volume = m["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
         assert!((volume - area * 5.0).abs() / (area * 5.0) < 2e-4, "volume {volume} vs {}", area * 5.0);
         assert!(m["bodies"][0]["faces"].as_u64().unwrap_or(0) >= 3, "a solid with the blend as a side: {m}");
+    }
+}
+
+#[cfg(test)]
+mod text_color_tests {
+    use serde_json::json;
+    use solidcraft_sketch::LinkSource;
+
+    use crate::Session;
+
+    fn run(s: &mut Session, id: &str, p: serde_json::Value) -> serde_json::Value {
+        match s.execute(id, &p) {
+            Ok(v) => v,
+            Err(e) => panic!("{id} {p}: {e}"),
+        }
+    }
+
+    #[test]
+    fn text_creation_stores_custom_rgb_color() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().expect("text link").to_string();
+
+        let sketch_id = s.active_sketch.unwrap();
+        let state = s.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+
+        let source = &sketch.sketch.link(&link).expect("text source").source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_edit_preserves_custom_color_when_omitted() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+
+        run(
+            &mut s,
+            "sketch.edit_text",
+            json!({
+                "link": link,
+                "text": "SolidCraft 2"
+            }),
+        );
+
+        let sketch_id = s.active_sketch.unwrap();
+        // The design holds the colour: the model's solved copy may have an older one.
+        let source = &s.doc.sketch(sketch_id).unwrap().link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_edit_clears_custom_color_with_null() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+
+        run(
+            &mut s,
+            "sketch.edit_text",
+            json!({
+                "link": link,
+                "color": null
+            }),
+        );
+
+        let sketch_id = s.active_sketch.unwrap();
+        // The design holds the colour: the model's solved copy may have an older one.
+        let source = &s.doc.sketch(sketch_id).unwrap().link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, None);
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_custom_color_survives_save_and_reopen() {
+        let mut s = Session::default();
+
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+        let result = run(
+            &mut s,
+            "sketch.text",
+            json!({
+                "text": "SolidCraft",
+                "at": [0, 0],
+                "color": [255, 0, 0]
+            }),
+        );
+
+        let link = result["link"].as_str().unwrap().to_string();
+        let sketch_id = s.active_sketch.unwrap();
+
+        let saved = s.doc.to_json();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+
+        let state = reopened.model.state();
+        let sketch = state.sketch(sketch_id).unwrap();
+        let source = &sketch.sketch.link(&link).unwrap().source;
+
+        match source {
+            LinkSource::Text { color, .. } => {
+                assert_eq!(*color, Some([255, 0, 0]));
+            }
+            _ => panic!("expected a text source"),
+        }
+    }
+
+    #[test]
+    fn text_creation_rejects_invalid_rgb_values() {
+        for color in [json!([256, 0, 0]), json!([-1, 0, 0]), json!([1, 2])] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+
+            let result = s.execute(
+                "sketch.text",
+                &json!({
+                    "text": "SolidCraft",
+                    "at": [0, 0],
+                    "color": color
+                }),
+            );
+
+            assert!(result.is_err(), "Invalid color was accepted");
+        }
     }
 }

@@ -21,7 +21,8 @@
 //! upstream makes them again for every check. The curves are a function of the surface
 //! value, the domain and the kernel's tolerances, so a hit gives what a fresh build
 //! gives; `Kernel::memoize_curve_caches` turns it off with the curve cache memo.
-//! The partial coincidence check distinguishes cones and tori by their analytic
+//! The partial coincidence check excludes isolated tangent rulings of parallel
+//! extrusions (#32311) and distinguishes cones and tori by their analytic
 //! definitions, including at a contact where the second-order shapes agree.
 //! [`SpGlobalSolver::local_solve_branch`] counts the leaves it solves or skips without
 //! an enclosure excluding them ([`SpGlobalSolver::leaves_solved`], #23057).
@@ -138,6 +139,21 @@ use crate::surface::surface_cache::p1::{SolveModes, SurfaceCache};
 use crate::surface::surface_cache::BezierPatch;
 use std::borrow::Cow;
 use std::sync::OnceLock;
+
+thread_local! {
+    /// The point inversions near a singularity this thread ran that built iso curves: a count of
+    /// work read by tests, the same on every machine. Only counting: nothing reads it to decide
+    /// anything.
+    static SINGULAR_INVERSIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many point inversions near a singularity ([`Surface::invert_point_near_singularity`]) this
+/// thread has run so far that built iso curves (a count of work, never of time). Tests read it
+/// before and after a call to see the work the call did; nothing else reads it.
+#[must_use]
+pub fn singular_inversions() -> u64 {
+    SINGULAR_INVERSIONS.with(std::cell::Cell::get)
+}
 
 /// A surface's solve cache kept by a caller across [`Surface::global_line_intersect_held`]
 /// calls (upstream keeps one cache on each surface): `None` until the first call
@@ -531,6 +547,26 @@ fn boundary_intersections(
 }
 
 // ---- SmSurface members ------------------------------------------------------------------------
+
+// A common ruling can pass both the curvature and binormal tests even
+// when the profiles separate across the overlap. Only use the generator
+// proof on the domain it covers.
+fn extrusions_touch_only_at_boundary(a: &Surface, b: &Surface, tol: f64) -> bool {
+    use crate::surface::bspline_coincide::extrusion::{tangent_end, wall};
+    if let (Some((c, ea)), Some((d, eb))) = (wall(a), wall(b)) {
+        return tangent_end(&c, ea, &d, eb, tol).is_some();
+    }
+    let (SurfaceKind::SurfOfExtrusion(a), SurfaceKind::SurfOfExtrusion(b)) = (a.kind(), b.kind())
+    else {
+        return false;
+    };
+    let ((Some(c), ea), (Some(d), eb)) = (a.canonical(), b.canonical()) else {
+        return false;
+    };
+    a.step_uv_domain().u_interval() == c.natural_interval()
+        && b.step_uv_domain().u_interval() == d.natural_interval()
+        && tangent_end(c, ea, d, eb, tol).is_some()
+}
 
 /// A regular cone's rulings preclude a shared open patch with a torus. This also covers
 /// cylinders: their rulings are parallel to the axis. For a cone, the direction of each
@@ -1127,7 +1163,9 @@ impl Surface {
             return self.whole_surface_coincidence(k, other, &domain0, &domain1, tol_3d, res);
         }
 
-        if cone_and_torus_are_distinct(self, other) {
+        if cone_and_torus_are_distinct(self, other)
+            || extrusions_touch_only_at_boundary(self, other, tol_3d)
+        {
             return Ok(res);
         }
 
@@ -3180,7 +3218,7 @@ impl Surface {
         // One solve per gap between the coincident ranges, each into its own array
         // (the solver inserts in its own order and would compare with the ranges).
         let mut found: Vec<Solution<O>> = sols.as_slice().to_vec();
-        for gap in &gaps {
+        let solve_over = |part: &Extent1d| -> Result<SolutionArray<O>> {
             // instance the Solver (not coincident: a coincident part is a range already)
             let mut gs = super::p1::CsiGlobalSolver::new(
                 k,
@@ -3188,7 +3226,7 @@ impl Surface {
                 surface_tree,
                 Some(surface_cache.surface()),
                 false,
-                *gap,
+                *part,
                 *uv_domain,
             );
             gs.curve = Some(curve);
@@ -3211,6 +3249,12 @@ impl Surface {
                 },
                 &mut gap_sols,
             )?;
+            Ok(gap_sols)
+        };
+        let nurb = b_spline_part(curve).and_then(BSplineCurve::gw_nurb);
+        let mut added = false;
+        for gap in &gaps {
+            let gap_sols = solve_over(gap)?;
 
             // A point at a range's end parameter is that end, where the curve leaves
             // the surface. (A point elsewhere on the curve stays, even where the curve
@@ -3224,11 +3268,63 @@ impl Surface {
                 }
                 found.push(*sol);
             }
+
+            // Not upstream (#36862): the crossings of a plane the solve left out, where it
+            // reached another answer in the same leaf (module docs of `plane_crossings`),
+            // each solved for again on its own part of the curve. A boolean refused with them
+            // is done again without (`crate::kernel::AddedCrossings`)
+            let readings = k.contact_readings();
+            if let (SurfaceKind::Plane(plane), Some(nurb), true) =
+                (self.kind(), nurb, readings.adds_crossings())
+            {
+                let (origin, normal, _) = plane.is_planar();
+                let answers = gap_sols.as_slice();
+                let on_face = |p: Point3| {
+                    uv_domain
+                        .contains_point(plane.project_point_to_uv_domain(p), distance_tolerance)
+                };
+                let (left_out, dips) = super::plane_crossings::crossings_left_out(
+                    k,
+                    curve,
+                    nurb,
+                    gap,
+                    (origin, normal),
+                    distance_tolerance,
+                    on_face,
+                    |crossing| {
+                        answers.iter().any(|sol| {
+                            let [start, ..] = sol.start.parameters;
+                            let end = match sol.solution_type {
+                                SolutionType::RangeOfValues => sol.end.parameters[0],
+                                _ => start,
+                            };
+                            let near = 0.5 * crossing.alone;
+                            crossing.t >= start.min(end) - near
+                                && crossing.t <= start.max(end) + near
+                        })
+                    },
+                )?;
+                for crossing in left_out {
+                    if !on_face(curve.evaluate_point(k, crossing.t)?) {
+                        continue;
+                    }
+                    let reach = 0.25 * crossing.alone;
+                    let part = Extent1d::from_min_max(crossing.t - reach, crossing.t + reach);
+                    for sol in solve_over(&part)?.as_slice() {
+                        if sol.solution_type == SolutionType::SingleValue {
+                            found.push(*sol);
+                            added = true;
+                            readings.crossings().note();
+                            readings.crossings().note_dips(&dips);
+                        }
+                    }
+                }
+            }
         }
 
-        // the combining below wants the solutions in curve parameter order (one gap
-        // and no range is the solver's own order, kept as it was)
-        if gaps.len() != 1 || !sols.is_empty() {
+        // the combining below wants the solutions in curve parameter order (one gap,
+        // no range and no crossing added is the solver's own order, kept as it was)
+        if gaps.len() != 1 || !sols.is_empty() || added {
             found.sort_by(|a, b| a.start.parameters[0].total_cmp(&b.start.parameters[0]));
         }
         sols.reset();
@@ -3988,6 +4084,8 @@ impl Surface {
                 reason,
             });
         }
+
+        SINGULAR_INVERSIONS.with(|n| n.set(n.get().wrapping_add(1)));
 
         let sing_dir;
         let degen_param; // the one that doesn't move the point

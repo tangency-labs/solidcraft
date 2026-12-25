@@ -184,6 +184,7 @@ impl StraightPreview {
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),
+            refused: None,
             warning: None,
             bounds,
             layer: None,

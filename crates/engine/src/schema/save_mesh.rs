@@ -333,7 +333,8 @@ impl JsonSchema for MeshObjects {
     }
 }
 
-/// What happened when the saved file was handed to `slicer`. Only the one that applies is there.
+/// What happened when the saved file was handed to `slicer`. Only the one that applies is there,
+/// with `one_window_setting` beside `slicer` when it applies too.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct SlicerDelivery {
     /// The slicer's name: the file was opened there.
@@ -350,6 +351,12 @@ pub struct SlicerDelivery {
     /// not sent. The file is saved.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slicer_timeout: Option<String>,
+    /// Beside `slicer`: the name of the slicer's own setting that keeps one window, when the
+    /// file was to go to a slicer already running but the slicer's settings file says that
+    /// setting is off, so the slicer opens each file in a window of its own (OrcaSlicer, Bambu
+    /// Studio; #22558).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub one_window_setting: Option<String>,
 }
 
 /// What `file.save_mesh` returns.

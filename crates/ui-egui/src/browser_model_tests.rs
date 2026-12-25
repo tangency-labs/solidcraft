@@ -360,6 +360,41 @@ fn bodies_folder_tells_surfaces_from_solids() {
 }
 
 #[test]
+fn swap_visibility_keeps_sketch_rows_and_viewport_in_step() {
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name":"Part"})).unwrap();
+    let component = part["component"].as_u64().unwrap();
+    let own = part["occurrence"].as_u64().unwrap();
+    let mut sketches = Vec::new();
+    for x in [0, 10] {
+        sketches.push(h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap());
+        h.app.run("sketch.point", json!({"point":[x, 1]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    h.app.run("component.activate", json!({"component":0})).unwrap();
+    let copy = h.app.run("occurrence.copy", json!({"occurrence":own,"translate":[36,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("browser.visibility", json!({"items":[sketches[1]],"visible":false})).unwrap();
+    h.app.run("browser.visibility", json!({"paths":[[own]],"visible":false})).unwrap();
+    let rows = super::entries(&h.app, component, "sketches");
+    h.app.run("browser.swap_visibility", json!({})).unwrap();
+    assert_eq!(rows.len(), 2);
+    let design = crate::context_menu::Target::Component { id: 0 };
+    assert!(
+        crate::context_menu::entries(&h.app, &design).iter().any(|item| {
+            item.id == "browser.visibility" && item.params.as_ref().is_some_and(|p| p["folder"] == "sketches" && p["visible"] == true)
+        })
+    );
+    let world = h.app.session.world_state().unwrap();
+    for (row, &id) in rows.iter().zip(&sketches) {
+        assert!(row.is_visible(&h.app, Some(&[own])));
+        assert!(crate::viewport::visible_sketches(&h.app).contains(&id));
+        let show_copy = id == sketches[1];
+        assert_eq!(row.is_visible(&h.app, Some(&[copy])), show_copy);
+        assert_eq!(!crate::viewport::sketch_copies_shown(&h.app, &world, id).is_empty(), show_copy);
+    }
+}
+
+#[test]
 fn construction_rows_include_points_and_axes() {
     let mut h = crate::scenario::Harness::new();
     h.app.run("construct.point.vertex", json!({"point":{"point":[20,15,10]},"name":"Point1"})).unwrap();
@@ -390,11 +425,11 @@ fn construction_rows_include_points_and_axes() {
     // eyes read the session, as a plane's does, not what the row held when it was built.
     h.app.session.visibility.hidden_origin.push("Axis1".into());
     for row in &rows {
-        assert!(!row.is_visible(&h.app), "{} still shows an open eye", row.label);
+        assert!(!row.is_visible(&h.app, None), "{} still shows an open eye", row.label);
     }
     h.app.session.visibility.hidden_origin.clear();
     for row in &rows {
-        assert!(row.is_visible(&h.app), "{} still shows a closed eye", row.label);
+        assert!(row.is_visible(&h.app, None), "{} still shows a closed eye", row.label);
     }
     h.app.run("selection.delete", json!({"items": rows.iter().map(|r| r.sel.clone().unwrap()).collect::<Vec<_>>()})).unwrap();
     super::prepare_model(&mut h.app);
@@ -517,6 +552,68 @@ fn browser_move_copy_takes_a_group_or_the_bodies_folder_in_one_click() {
     assert!(h.app.tree.collapsed.contains("c0/bodies"));
 }
 
+/// #36443: Move/Copy in a body group's menu opens with every body of the group and of the groups
+/// inside it, whatever was selected before.
+#[test]
+fn move_copy_in_a_body_groups_menu_takes_every_body_in_the_group() {
+    use crate::context_menu::{Target, entries, run_item};
+    use solidcraft_engine::doc::ids::ObjectId;
+    let mut h = crate::scenario::Harness::new();
+    two_bodies(&mut h);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "Other"})).unwrap();
+    let mut group = |params: serde_json::Value| ObjectId::from_json(&h.app.run("browser.group", params).unwrap()["group"]).unwrap();
+    let outer = group(json!({"component": 0, "folder": "bodies", "name": "Set", "items": ["Left"]}));
+    group(json!({"component": 0, "folder": "bodies", "name": "Inner", "items": ["Right"], "parent": outer}));
+    let empty = group(json!({"component": 0, "folder": "bodies", "name": "Empty", "items": []}));
+    let item = |app: &crate::SolveApp, id| {
+        entries(app, &Target::Group { id, scope: "c0".into() }).into_iter().find(|i| i.label == "Move/Copy").expect("the group's menu has Move/Copy")
+    };
+
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Other"}]})).unwrap();
+    let entry = item(&h.app, outer);
+    assert!(entry.enabled);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"], "the group's bodies, and not the one selected before");
+    h.app.dialog = None;
+
+    // A component picked before lets go too: its bodies are not in the group.
+    h.app.run("component.from_bodies", json!({"bodies": ["Other"]})).unwrap();
+    let leg = h.app.session.doc.components.last().unwrap().id;
+    assert!(!crate::browser::bodies_of_component(&h.app, leg).is_empty(), "the component has a body of its own");
+    h.app.run("select.clear", json!({})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let mut entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app), ["Left", "Right"], "the group's bodies, and not those of the component picked before");
+    h.app.dialog = None;
+
+    // A body's own menu still takes a component picked together with the body.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.tree.picked_components = vec![leg];
+    let body = entries(&h.app, &Target::Body { name: "Left".into() }).into_iter().find(|i| i.label == "Move/Copy").unwrap();
+    run_item(&mut h.app, &body, egui::pos2(0.0, 0.0));
+    assert_eq!(move_bodies(&h.app).len(), 2, "the body and the component's body: {:?}", move_bodies(&h.app));
+    h.app.dialog = None;
+
+    // More bodies than a selection holds: Move/Copy says so and does not open on the old selection.
+    h.app.run("select.set", json!({"items": [{"type": "body", "name": "Left"}]})).unwrap();
+    entry.params = Some(json!({"bodies": vec!["Left"; 10_001]}));
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert!(h.app.dialog.is_none(), "nothing opens on a selection the group did not make");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and the refusal is shown");
+
+    // A hidden group still moves; the menu is how its bodies are reached.
+    h.app.run("browser.visibility", json!({"tree_folders": [format!("c0/g{outer}")], "visible": false})).unwrap();
+    let entry = item(&h.app, outer);
+    run_item(&mut h.app, &entry, egui::pos2(0.0, 0.0));
+    assert_eq!(body_names(&h.app), ["Left", "Right"]);
+    h.app.dialog = None;
+
+    assert!(!item(&h.app, empty).enabled, "an empty group has nothing to move");
+    h.app.session.visibility.locked_bodies.push("Right".into());
+    assert!(!item(&h.app, outer).enabled, "a locked body keeps the set from moving, as for several selected bodies");
+}
+
 /// #4771: one click on a component adds every body it owns. The design row does the same.
 #[test]
 fn browser_move_copy_takes_a_component_clicked_in_the_tree() {
@@ -585,6 +682,113 @@ fn browser_shift_click_adds_the_bodies_in_between_to_move_copy() {
     h.frames(1);
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()) && names.contains(&"Far".into()), "{names:?}");
+}
+
+/// A canvas picked in the Browser is no part of the selection, so a click that picks something else
+/// instead lets it go: Delete then takes what was clicked, and the canvas stays. A Ctrl-click adds
+/// to it.
+#[test]
+fn a_click_on_anything_else_lets_go_of_a_canvas_picked_in_the_browser() {
+    let bodies = |h: &Harness| h.app.session.world_state().unwrap().bodies.len();
+    // What is clicked, how, and how many of the two bodies Delete then leaves.
+    let clicks: [(&str, fn(&mut Harness), usize); 10] = [
+        ("a row", |h| click(h, "row:Left"), 1),
+        (
+            "a right-click on a row",
+            |h| {
+                h.step(&json!({"click": {"handle": "row:Left"}, "button": "right"})).unwrap();
+                h.frames(3);
+                crate::context_menu::close(&mut h.app);
+            },
+            1,
+        ),
+        (
+            "a range of rows",
+            |h| {
+                h.step(&json!({"click": {"handle": "row:Left"}, "ctrl": true})).unwrap();
+                h.step(&json!({"click": {"handle": "row:Right"}, "shift": true})).unwrap();
+                h.frames(3);
+            },
+            0,
+        ),
+        ("the design's row", |h| click(h, "row:Untitled"), 2),
+        ("a plane's row", |h| super::pick_from_browser(&mut h.app, Sel::Plane { name: "XY".into(), feature: None }, None), 2),
+        ("a body in the view", |h| crate::viewport::select(&mut h.app, Some(Sel::Body { name: "Left".into() }), false, false), 1),
+        ("the empty view", |h| crate::viewport::select(&mut h.app, None, false, false), 2),
+        ("a feature in the History bar", |h| click(h, "timeline:Left box"), 1),
+        (
+            "a range in the History bar",
+            |h| {
+                h.step(&json!({"click": {"handle": "timeline:Left box"}, "ctrl": true})).unwrap();
+                h.step(&json!({"click": {"handle": "timeline:Right box"}, "shift": true})).unwrap();
+                h.frames(3);
+            },
+            0,
+        ),
+        (
+            "Escape",
+            |h| {
+                h.step(&json!({"key": "Escape"})).unwrap();
+                h.frames(2);
+            },
+            2,
+        ),
+    ];
+    let with_the_canvas_picked = || {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.ui.show_browser = true;
+        for (name, x) in [("Left", 0), ("Right", 30)] {
+            let feature = format!("{name} box");
+            h.app
+                .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name, "name": feature}))
+                .unwrap();
+        }
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::new(4, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "width": 40, "name": "Photo"})).unwrap();
+        h.frames(3);
+        click(&mut h, "row:Photo");
+        assert_eq!((h.app.tree.picked_canvases.len(), bodies(&h)), (1, 2));
+        h
+    };
+    for (what, pick_instead, left) in clicks {
+        let mut h = with_the_canvas_picked();
+        pick_instead(&mut h);
+        assert!(h.app.tree.picked_canvases.is_empty(), "{what}: the canvas is let go");
+        crate::delete::delete_selection(&mut h.app);
+        assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (1, left), "{what}: Delete takes what was clicked, and leaves the canvas");
+        let kept_right = h.app.session.world_state().unwrap().bodies.iter().any(|body| body.name == "Right");
+        assert_eq!(kept_right, left > 0, "{what}: the body left is the one not clicked");
+    }
+
+    let mut h = with_the_canvas_picked();
+    h.app.run("named_selection.save", json!({"name": "Kept", "items": [{"type": "body", "name": "Left"}]})).unwrap();
+    super::apply_named_selection(&mut h.app, "Kept");
+    assert!(h.app.tree.picked_canvases.is_empty(), "a named selection lets go too");
+
+    // The other way round: a right-click on the canvas picks it alone.
+    let mut h = with_the_canvas_picked();
+    click(&mut h, "row:Left");
+    h.step(&json!({"click": {"handle": "row:Photo"}, "button": "right"})).unwrap();
+    h.frames(3);
+    crate::context_menu::close(&mut h.app);
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 2), "Delete takes the canvas right-clicked, not the body picked before");
+
+    let mut h = with_the_canvas_picked();
+    h.step(&json!({"click": {"handle": "row:Left"}, "ctrl": true})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 1), "a Ctrl-click adds to the canvas: Delete takes both");
+
+    let mut h = with_the_canvas_picked();
+    h.step(&json!({"click": {"handle": "timeline:Left box"}, "ctrl": true, "shift": true})).unwrap();
+    crate::delete::delete_selection(&mut h.app);
+    assert_eq!((h.app.session.doc.canvases.len(), bodies(&h)), (0, 1), "so does a first Ctrl+Shift-click in the History bar");
+
+    let mut h = with_the_canvas_picked();
+    super::pick_from_browser(&mut h.app, Sel::Plane { name: "XY".into(), feature: None }, Some(&super::How::Toggle));
+    assert_eq!(h.app.tree.picked_canvases.len(), 1, "a Ctrl-click on a plane's row keeps the canvas too");
 }
 
 #[test]
@@ -779,6 +983,95 @@ fn a_design_saved_before_nested_groups_keeps_its_browser_order() {
         let rows = super::arrange(&h.app.session.doc, 0, "bodies", "c0", super::entries(&h.app, 0, "bodies"));
         assert_eq!(drawn(&rows), expected, "groups {groups:?}, saved order {saved:?}");
     }
+}
+
+/// Both lists in the command reply exceed the old UI truncation point (#33144).
+#[test]
+fn expand_and_collapse_all_apply_every_key_in_a_large_reply() {
+    let mut h = Harness::new();
+    let doc = h.app.session.doc_mut();
+    let mut parent = 0;
+    for name in ["Room", "Rack", "Part"] {
+        let component = doc.add_component_unplaced(Some(name), parent).unwrap();
+        for _ in 0..22 {
+            doc.add_occurrence(component, parent, solidcraft_engine::doc::IDENTITY).unwrap();
+        }
+        parent = component;
+    }
+    for (command, open) in [("browser.expand_all", true), ("browser.collapse_all", false)] {
+        let reply = h.app.run(command, json!({})).unwrap();
+        for field in ["open_by_default", "closed_by_default"] {
+            let keys = reply[field].as_array().unwrap();
+            assert!(keys.len() > 10_000);
+            for key in keys {
+                let key = key.as_str().unwrap();
+                assert_eq!(h.app.tree.expanded.contains(key), open, "{command}: {key}");
+                assert_eq!(h.app.tree.collapsed.contains(key), !open, "{command}: {key}");
+            }
+        }
+        assert!(!h.app.tree.collapsed.contains("c0"));
+        // Saved and restored, the folds past the first 10,000 keys are the same too.
+        let folds = (h.app.tree.expanded.clone(), h.app.tree.collapsed.clone());
+        let prefs = h.app.prefs();
+        h.app.load_prefs(&prefs);
+        assert!((&h.app.tree.expanded, &h.app.tree.collapsed) == (&folds.0, &folds.1), "{command}: the saved folds differ");
+    }
+}
+
+/// The preferences keep the Browser's folds whole or not at all (#33144). The web app's storage
+/// refuses a value that is too large, and then no setting is saved: folds over the size that is
+/// saved are left out, the other settings are saved as ever, and the session keeps every fold.
+#[test]
+fn folds_over_the_saved_size_are_left_out_of_the_preferences_and_the_rest_is_saved() {
+    use super::SAVED_FOLD_BYTES;
+    let lists = |prefs: &serde_json::Value| prefs["browser_collapsed"].to_string().len() + prefs["browser_expanded"].to_string().len();
+    let restart = |prefs: &str, grid: bool| {
+        let mut next = Harness::new();
+        next.app.ui.show_grid = !grid;
+        next.app.tree.expanded.insert("namedviews".into());
+        next.app.load_prefs(prefs);
+        assert_eq!(next.app.ui.show_grid, grid, "the other settings are restored");
+        (std::mem::take(&mut next.app.tree.collapsed), std::mem::take(&mut next.app.tree.expanded))
+    };
+    let mut h = Harness::new();
+    let none: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+    // Thirteen characters, the quotes and the comma: 16 bytes a key, so 65,536 keys are the size.
+    let key = |i: usize| format!("o:{i:011}");
+    let count = SAVED_FOLD_BYTES / 16;
+    h.app.tree.collapsed = (0..count / 2).map(key).collect();
+    h.app.tree.expanded = (count / 2..count).map(key).collect();
+    let folds = (h.app.tree.collapsed.clone(), h.app.tree.expanded.clone());
+    let at = h.app.prefs();
+    // Two pairs of brackets, and no comma after the last key of each list.
+    assert_eq!(lists(&serde_json::from_str(&at).unwrap()), SAVED_FOLD_BYTES + 2);
+    assert!(restart(&at, h.app.ui.show_grid) == folds, "at the size every fold is saved and restored");
+
+    // One more row opened is over the size: no fold is saved, a setting changed since is.
+    h.app.tree.expanded.insert("c0/features".into());
+    h.app.ui.show_grid = !h.app.ui.show_grid;
+    let over = h.app.prefs();
+    let saved: serde_json::Value = serde_json::from_str(&over).unwrap();
+    let mut expected = none;
+    expected["grid"] = json!(h.app.ui.show_grid);
+    assert!(saved == expected, "the preferences of an app with no folds and the grid changed");
+    assert_eq!(h.app.tree.collapsed.len() + h.app.tree.expanded.len(), count + 1, "the session keeps its folds");
+    assert!(restart(&over, h.app.ui.show_grid) == Default::default(), "the next start shows the rows as they start");
+
+    // Lists over the size, as an earlier version saved them, restore no fold either.
+    let mut earlier = saved;
+    earlier["browser_collapsed"] = json!(h.app.tree.collapsed);
+    earlier["browser_expanded"] = json!(h.app.tree.expanded);
+    assert!(restart(&earlier.to_string(), h.app.ui.show_grid) == Default::default());
+
+    // A key counts as it is written: a control character takes six bytes, so these are 64 a key.
+    let key = |i: usize| format!("{}{i:07}", "\u{1}".repeat(9));
+    let count = SAVED_FOLD_BYTES / 64;
+    h.app.tree.collapsed = (0..count).map(key).collect();
+    h.app.tree.expanded.clear();
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), SAVED_FOLD_BYTES + 3);
+    h.app.tree.collapsed.insert(key(count));
+    assert_eq!(lists(&serde_json::from_str(&h.app.prefs()).unwrap()), 4, "two empty lists");
 }
 
 /// #9274: placements start closed, so a large assembly opens as a short list. Opening one shows

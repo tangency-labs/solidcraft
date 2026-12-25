@@ -13,6 +13,49 @@ fn fail(why: &str) -> TessError {
     unsupported(format!("guided rectangular charts: {why}"))
 }
 
+/// Bit key for exact IEEE-754 `==` on a UV pair: `-0.0` matches `+0.0`. Callers skip NaN.
+fn uv_key([u, v]: [f64; 2]) -> [u64; 2] {
+    [
+        if u == 0.0 { 0 } else { u.to_bits() },
+        if v == 0.0 { 0 } else { v.to_bits() },
+    ]
+}
+
+/// Guide indices grouped by `DisplayGuide::face`, in input order.
+fn guides_by_face(guides: &[DisplayGuide], faces: usize) -> Vec<Vec<usize>> {
+    let mut by_face = vec![Vec::new(); faces];
+    for (id, guide) in guides.iter().enumerate() {
+        if let Some(ids) = by_face.get_mut(guide.face as usize) {
+            ids.push(id);
+        }
+    }
+    by_face
+}
+
+/// First-match index of each finite UV in the fixed-node prefix, matching
+/// `uv.iter().take(fixed).position(|point| *point == query)`.
+fn first_fixed_uv(uv: &[[f64; 2]], fixed: usize) -> std::collections::BTreeMap<[u64; 2], usize> {
+    let mut map = std::collections::BTreeMap::new();
+    for (idx, point) in uv.iter().copied().take(fixed).enumerate() {
+        if point.iter().all(|value| value.is_finite()) {
+            map.entry(uv_key(point)).or_insert(idx);
+        }
+    }
+    map
+}
+
+/// First index of `uv` in the map from [`first_fixed_uv`], or none for NaN.
+fn first_fixed_index(
+    map: &std::collections::BTreeMap<[u64; 2], usize>,
+    uv: [f64; 2],
+) -> Option<usize> {
+    if uv.iter().all(|value| value.is_finite()) {
+        map.get(&uv_key(uv)).copied()
+    } else {
+        None
+    }
+}
+
 /// A full nonperiodic spline rectangle, certified from the actual oriented
 /// linear pcurves, not from a trim's bounding box or sampled proximity.
 fn rectangle(face: &brep::Face, surface: &EvalSurface) -> Result<[[f64; 2]; 2]> {
@@ -129,6 +172,7 @@ pub fn mesh_with_guides(
     let mut output = vec![Vec::new(); guides.len()];
     let mut total = 0usize;
     let mut native_curves = std::collections::BTreeMap::new();
+    let by_face = guides_by_face(guides, b.faces.len());
     for fp in &mut plan.faces {
         let fi = fp.face as usize;
         let face = b
@@ -152,14 +196,12 @@ pub fn mesh_with_guides(
                 spans[1][0] + point[1] * (spans[1][1] - spans[1][0]),
             ]
         };
-        let indices: Vec<_> = guides
-            .iter()
-            .enumerate()
-            .filter(|(_, guide)| guide.face == fp.face)
-            .map(|(id, _)| id)
-            .collect();
+        let indices = by_face
+            .get(fi)
+            .ok_or_else(|| fail("missing planned face"))?;
         let mut paths = Vec::with_capacity(indices.len());
-        for &id in &indices {
+        let mut first_fixed = None;
+        for &id in indices {
             let guide = guides.get(id).ok_or_else(|| fail("missing guide"))?;
             let mut path = Vec::with_capacity(guide.points.len());
             for point in &guide.points {
@@ -193,11 +235,9 @@ pub fn mesh_with_guides(
                             .ok_or_else(|| fail("pcurve station does not evaluate"))?;
                         // This exact parameter was merged before native planning,
                         // so it must already be a canonical fixed prefix node.
-                        let node = fp
-                            .uv
-                            .iter()
-                            .take(fp.fixed.len())
-                            .position(|point| *point == uv)
+                        let map = first_fixed
+                            .get_or_insert_with(|| first_fixed_uv(&fp.uv, fp.fixed.len()));
+                        let node = first_fixed_index(map, uv)
                             .ok_or_else(|| fail("guided station lost its shared fixed node"))?;
                         let native = b
                             .edges
@@ -271,7 +311,7 @@ pub fn mesh_with_guides(
         // fixed world values agree. A fixed/interior disagreement also refuses.
         let mut same = std::collections::BTreeMap::new();
         for (id, uv) in normalized.iter().enumerate() {
-            let key = uv.map(|value| if value == 0.0 { 0 } else { value.to_bits() });
+            let key = uv_key(*uv);
             let native_uv = *fp
                 .uv
                 .get(id)
@@ -431,4 +471,65 @@ fn qualify(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn surface_guide(face: u32) -> DisplayGuide {
+        DisplayGuide {
+            face,
+            points: vec![
+                DisplayGuidePoint::Surface([0.25, 0.25]),
+                DisplayGuidePoint::Surface([0.5, 0.5]),
+            ],
+        }
+    }
+
+    #[test]
+    fn uv_key_treats_signed_zero_as_zero() {
+        assert_eq!(uv_key([0.0, -0.0]), [0, 0]);
+        assert_eq!(uv_key([-0.0, 1.0]), [0, 1.0_f64.to_bits()]);
+        assert_eq!(uv_key([1.0, 2.0]), [1.0_f64.to_bits(), 2.0_f64.to_bits()]);
+    }
+
+    /// Indexed lookup keeps `.position(...)` first-match, signed-zero, and NaN
+    /// semantics on the fixed prefix.
+    #[test]
+    fn first_fixed_uv_matches_linear_position() {
+        let uv = [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [1.0, 0.0],
+            [-0.0, 0.0],
+            [f64::NAN, 0.0],
+            [2.0, 2.0],
+        ];
+        let linear = |query: [f64; 2]| uv.iter().take(5).position(|point| *point == query);
+        let map = first_fixed_uv(&uv, 5);
+        for query in [
+            [1.0, 0.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [-0.0, 0.0],
+            [2.0, 2.0],
+            [f64::NAN, 0.0],
+            [3.0, 3.0],
+        ] {
+            assert_eq!(first_fixed_index(&map, query), linear(query), "{query:?}");
+        }
+        assert_eq!(first_fixed_index(&map, [1.0, 0.0]), Some(0));
+        assert_eq!(first_fixed_index(&map, [2.0, 2.0]), None);
+    }
+
+    #[test]
+    fn guides_by_face_keeps_input_order_per_face() {
+        let guides = [surface_guide(1), surface_guide(0), surface_guide(1)];
+        assert_eq!(guides_by_face(&guides, 2), vec![vec![1], vec![0, 2]]);
+        assert_eq!(
+            guides_by_face(&guides, 3),
+            vec![vec![1], vec![0, 2], vec![]]
+        );
+    }
 }

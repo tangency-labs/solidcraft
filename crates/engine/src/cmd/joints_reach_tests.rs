@@ -960,6 +960,144 @@ fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
     assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
 }
 
+/// A quiet frame of a drag that a contact stops, with no joint free to go on (the rail moves B):
+/// the step past the contact solves the design the drive left and changes nothing, so the reach
+/// ends on that solve rather than solving the same design again. Its reply is a solve's of the
+/// design it ends on.
+#[test]
+fn a_quiet_frame_a_contact_stops_with_no_joint_free_solves_where_it_ends_once() {
+    let (centre, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut s = blocks_on_a_rail(true);
+    for frame in 1..=2 {
+        let from = place(&s, "B", centre);
+        let p = json!({"occurrence": "B", "at": pt(from), "point": pt(from - Vec3::new(25.0, 0.0, 0.0)), "continuous": true, "quiet": true});
+        super::solve_counts::take();
+        super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.reach", p);
+        let (solves, (_, on_layout)) = (super::solve_counts::take().0, super::solve_counts::take_laid());
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        let x = place(&s, "B", near_face).x;
+        assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "frame {frame}: B stops touching A: its face at x = {x}");
+        // Off the drive's layout: the design as the drive left it, and where the rail alone would
+        // take B. Not the same design a third time.
+        assert_eq!(solves - on_layout, 2, "frame {frame}: {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
+}
+
+/// The same quiet frames try the rail alone on one copy of the design, which they place and read:
+/// not on a copy of the session, which copied its design to store the rail's value and again to
+/// place it.
+#[test]
+fn a_quiet_frame_a_contact_stops_tries_a_joint_alone_on_one_copy_of_the_design() {
+    let centre = Vec3::new(25.0, 5.0, 5.0);
+    let mut s = blocks_on_a_rail(true);
+    for frame in 1..=2 {
+        let from = place(&s, "B", centre);
+        let p = json!({"occurrence": "B", "at": pt(from), "point": pt(from - Vec3::new(25.0, 0.0, 0.0)), "continuous": true, "quiet": true});
+        crate::tests::doc_copies::take();
+        super::solve_counts::take_copies();
+        let r = run(&mut s, "joint.reach", p);
+        let copies = crate::tests::doc_copies::take() + super::solve_counts::take_copies();
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        assert_eq!(copies, COPIES_IN_A_QUIET_FRAME, "frame {frame}: {r}");
+    }
+}
+
+/// The copies of the design a quiet frame of [`blocks_on_a_rail`] stopped by the contact makes:
+/// the reach's own, and one to try the rail alone.
+const COPIES_IN_A_QUIET_FRAME: usize = 3;
+
+/// Where a joint tried alone puts the parts, worked out on a copy of the design alone, is where a
+/// copy of the session with those values stored and solved has them, to the last bit, and the
+/// values the solve leaves are the same: on a rail with a cross slide, the same with the rail's
+/// offset an expression, then with limits on the rail that a value tried past them is held to, then
+/// with the cross slide's value an expression that a value tried for it goes back to, with the cross slide
+/// linked to the rail by an offset that is an expression, and a four-bar, whose loop the solve
+/// closes again.
+#[test]
+fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
+    use std::collections::BTreeMap;
+    let on_a_copy_of_the_session = |s: &Session, values: &BTreeMap<u64, Vec<f64>>| {
+        let mut there = s.scratch();
+        for j in &mut there.doc_mut().assembly.joints {
+            if let Some(q) = values.get(&j.id) {
+                j.values.clone_from(q);
+            }
+        }
+        super::resolve_uncaptured(&mut there, solidcraft_doc::joints::Analysis::Placement);
+        there.doc.as_ref().clone()
+    };
+    let bits = |doc: &solidcraft_doc::Document| {
+        let placed: Vec<(Vec<u64>, Vec<u64>)> =
+            doc.placements().into_iter().map(|(_, path, at)| (path, at.iter().flatten().map(|x| x.to_bits()).collect())).collect();
+        let values: Vec<(u64, Vec<u64>)> = doc.assembly.joints.iter().map(|j| (j.id, j.values.iter().map(|x| x.to_bits()).collect())).collect();
+        (placed, values)
+    };
+    let id = |s: &Session, name: &str| s.doc.assembly.joints.iter().find(|j| j.name == name).map(|j| j.id).unwrap_or_default();
+    let check = |s: &Session, tries: &[&[(&str, Vec<f64>)]]| {
+        for values in tries {
+            let values: BTreeMap<u64, Vec<f64>> = values.iter().map(|(name, q)| (id(s, name), q.clone())).collect();
+            let (mine, theirs) = (super::placed_with_values(s, &values), on_a_copy_of_the_session(s, &values));
+            assert_eq!(bits(&mine), bits(&theirs), "{values:?}");
+        }
+    };
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let slides: [&[(&str, Vec<f64>)]; 4] =
+        [&[("Rail", vec![0.0])], &[("Rail", vec![-3.25])], &[("Cross", vec![17.5])], &[("Rail", vec![4.0]), ("Cross", vec![-2.0])]];
+    check(&s, &slides);
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.edit", json!({"joint": "Rail", "offset": "gap"}));
+    check(&s, &slides);
+    // Limits on the rail, which has an expression: a value tried past them is held to them.
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -2, "max": 2}));
+    check(&s, &slides);
+    // The cross slide's value set by an expression (as a captured position sets one): a value tried
+    // for it goes back to the expression's.
+    for j in s.doc_mut().assembly.joints.iter_mut().filter(|j| j.name == "Cross") {
+        j.exprs.set_value(0, Some("gap * 4".into()));
+    }
+    super::resolve_uncaptured(&mut s, solidcraft_doc::joints::Analysis::Placement);
+    check(&s, &slides);
+    // The cross slide linked to the rail by an offset given as an expression, the offset stored
+    // another than the expression's: both work it out again before they solve.
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
+    run(&mut s, "joint.motion_link", json!({"a": "Rail", "b": "Cross", "ratio": 1, "offset": "gap"}));
+    for l in &mut s.doc_mut().assembly.links {
+        l.offset = 40.0;
+    }
+    check(&s, &slides);
+    let (s, _, _) = four_bar();
+    let turns: [&[(&str, Vec<f64>)]; 3] = [&[("Crank", vec![0.3])], &[("Crank", vec![-1.1])], &[("Rocker", vec![0.2])]];
+    check(&s, &turns);
+}
+
+/// The same quiet frames with a joint free to go on (the cross slide moves neither A nor B): the
+/// second drive still runs and C still ends level with the point, 10 mm along the rail. On the
+/// next frame the cross slide is already there: only the reach's own drive runs.
+#[test]
+fn a_quiet_frame_a_contact_stops_still_drives_the_joint_free_to_go_on() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let to = place(&s, "C", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    for frame in 1..=2 {
+        let drives = crate::cmd::motion::drives_solved();
+        let r = reach(&mut s, "C", centre, json!({"point": pt(to), "continuous": true, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        assert_eq!(crate::cmd::motion::drives_solved() - drives, 3 - frame, "frame {frame}: the reach's drive, then the cross slide's: {r}");
+        let c = place(&s, "C", centre);
+        assert!((c.y - to.y).abs() < 1e-3 && (c.x - 15.0).abs() < 1e-3, "frame {frame}: {c:?} {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
+}
+
 /// The joints that go on are checked for contact as well: C meets a block D in its way, in a set of
 /// its own, after 18 mm of the 30. A stops B when C has gone 15 mm, so only the cross slide going on
 /// brings C to D. The whole reach is one undo step.
@@ -1117,6 +1255,152 @@ fn reach_works_when_design_has_more_than_max_loops_in_unrelated_groups() {
     let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
     assert_eq!(r["reached"], true, "{r}");
     assert!(place(&s, "Fore", tip).dist(to) < 1e-6, "{:?}", place(&s, "Fore", tip));
+}
+
+/// A two-link arm about +Z (Shoulder at the origin, Elbow at x 60) whose fore link is a plate 0.2
+/// thick (x 60..100, z 4..8), in a contact set with a grounded post out of its reach. Spaced evenly at a
+/// quarter of the thinnest part, a reach across half a turn would take some 12000 positions; spaced by
+/// how far the plate really comes to the post, some 24. `contact` turns contact sets on or off.
+fn thin_arm(contact: bool) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", [-1.0, -1.0, -1.0]);
+    let base = occ(&s, "Base");
+    run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
+    for (name, corner, size) in [
+        ("Upper", [2.0, -2.0, 0.0], [58.0, 4.0, 4.0]),
+        ("Fore", [60.0, -0.1, 4.0], [40.0, 0.2, 4.0]),
+        ("Post", [-5.0, -135.0, 0.0], [10.0, 10.0, 8.0]),
+    ] {
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "component.create", json!({"name": name, "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "corner": corner}));
+    }
+    let post = occ(&s, "Post");
+    run(&mut s, "occurrence.ground", json!({"occurrence": post, "grounded": true}));
+    pin(&mut s, "revolute", "Shoulder", "Base", "Upper", Vec3::ZERO, Vec3::Z);
+    pin(&mut s, "revolute", "Elbow", "Upper", "Fore", Vec3::new(60.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "contact.create", json!({"occurrences": ["Fore", "Post"]}));
+    run(&mut s, "contact.enable_sets", json!({"enabled": contact}));
+    s
+}
+
+/// A reach whose drive needs more contact checks than one drive may make goes as far as they allow,
+/// says so, and the next reach goes on from there: the same reach a few times over gets there. It
+/// used to fail whole, leaving the arm where it was, at every step of a drag to a far point. The test
+/// lets a drive check 8 positions (the arm's reach needs some 24), out of samples as the budget says.
+#[test]
+fn a_reach_past_the_contact_check_budget_goes_as_far_as_it_allows_and_on_from_there() {
+    use crate::cmd::motion::contact_sweep::counts;
+    counts::checks(Some(8));
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+        steps += 1;
+        let now = place(&s, "Fore", tip).dist(to);
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "samples" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 8, "step {steps}: {r}");
+        miss = now;
+    }
+    counts::checks(None);
+    assert!(steps >= 2, "one drive took it all the way");
+    assert!(place(&s, "Fore", tip).dist(to) < 1e-6);
+    // With contact sets off, nothing is checked: one step.
+    let mut s = thin_arm(false);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to)}));
+    assert!(r["reached"] == true && r.get("stopped_by_budget").is_none(), "{r}");
+}
+
+/// A frame of a drag (`frame_checks`) checks no more positions for contact than it says: a reach far
+/// ahead goes part of the way, clear, and says the frame stopped it; the same reach again goes on from
+/// there and in a few steps ends where one reach without the limit does. A limit the reach does not
+/// come to changes nothing.
+#[test]
+fn a_frame_with_few_contact_checks_goes_part_of_the_way_and_its_steps_end_where_one_reach_does() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let tip = Vec3::new(100.0, 0.0, 6.0);
+    let to = Vec3::new(-80.0, 20.0, 6.0);
+    let mut whole = thin_arm(true);
+    counts::take_checked();
+    let one = reach(&mut whole, "Fore", tip, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["reached"] == true && one.get("stopped_by_budget").is_none() && needed > 8, "{needed} checks: {one}");
+    let end = place(&whole, "Fore", tip);
+    let mut s = thin_arm(true);
+    let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": needed}));
+    assert_eq!(r, one);
+    assert_eq!(place(&s, "Fore", tip), end);
+    let mut s = thin_arm(true);
+    let mut miss = place(&s, "Fore", tip).dist(to);
+    let mut steps = 0;
+    assert_eq!(counts::take_checked(), needed, "the reach limited to what it needs checks as many");
+    loop {
+        let r = reach(&mut s, "Fore", tip, json!({"point": pt(to), "frame_checks": 4}));
+        steps += 1;
+        let checked = counts::take_checked();
+        assert!(checked <= 4, "step {steps}: {checked} checks: {r}");
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        assert!(r["stopped_by_contact"].is_null() && r["stopped_by_limit"].is_null() && r["stopped_by_loop"].is_null(), "{r}");
+        if r["reached"] == true {
+            assert!(r.get("stopped_by_budget").is_none(), "{r}");
+            break;
+        }
+        let b = &r["stopped_by_budget"];
+        assert!(b["budget"] == "frame" && b["fraction"].as_f64().is_some_and(|f| f > 0.0 && f < 1.0), "step {steps}: {r}");
+        let now = place(&s, "Fore", tip).dist(to);
+        assert!(r["moved"] == true && now < miss - 1.0, "step {steps}: {miss} to {now}: {r}");
+        assert!(steps < 20, "step {steps}: {r}");
+        miss = now;
+    }
+    assert!(steps >= 3, "{steps} steps of 4 checks for {needed}");
+    assert!(place(&s, "Fore", tip).dist(end) < 1e-6, "{:?} {end:?}", place(&s, "Fore", tip));
+}
+
+/// A frame whose checks are enough for the reach to come to a contact says the contact stopped it, not
+/// the frame; frames of one check each come to the same contact over more steps.
+#[test]
+fn a_frame_a_contact_stops_within_its_checks_says_so_and_fewer_checks_come_to_the_same_contact() {
+    use crate::cmd::motion::contact_sweep::counts;
+    let (grab, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut whole = blocks_on_a_rail(true);
+    let to = place(&whole, "B", grab) - Vec3::new(25.0, 0.0, 0.0);
+    counts::take_checked();
+    let one = reach(&mut whole, "B", grab, json!({"point": pt(to)}));
+    let needed = counts::take_checked();
+    assert!(one["stopped_by_contact"].is_object() && needed >= 2, "{needed} checks: {one}");
+    let x = place(&whole, "B", near_face).x;
+    let mut s = blocks_on_a_rail(true);
+    let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": needed}));
+    assert!(r["stopped_by_contact"].is_object() && r.get("stopped_by_budget").is_none(), "{r}");
+    assert_eq!(place(&s, "B", near_face).x, x);
+    let mut s = blocks_on_a_rail(true);
+    let mut steps = 0;
+    let r = loop {
+        let r = reach(&mut s, "B", grab, json!({"point": pt(to), "frame_checks": 1}));
+        steps += 1;
+        let collisions = run(&mut s, "contact.check", json!({}));
+        assert!(collisions["collisions"].as_array().is_some_and(Vec::is_empty), "{collisions}");
+        if r["stopped_by_budget"]["budget"] != "frame" {
+            break r;
+        }
+        assert!(r["moved"] == true && steps < 50, "step {steps}: {r}");
+    };
+    let at = place(&s, "B", near_face).x;
+    assert!(steps >= 2 && r["stopped_by_contact"].is_object(), "{steps} steps: {r}");
+    assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&at) && (at - x).abs() < 1e-3, "B's face at x = {at}, one reach's at {x}");
 }
 
 /// The arm of [`arm`] with a hand, its Fore and Hand inside a `Forearm` sub-assembly: the Wrist
