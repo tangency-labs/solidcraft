@@ -120,3 +120,56 @@ fn an_edit_face_on_a_spline_wall_saved_by_0_72_0_rebuilds_on_its_own_net() {
     let knots: Vec<f64> = net["knots"]["u"].as_array().unwrap().iter().map(|t| t.as_f64().unwrap().round()).collect();
     assert_eq!(knots, [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0]);
 }
+
+/// #32052: Offset Face on a ring revolved from a closed spline of six control points, its wall
+/// moved 0.4674 mm into the ring. The wall holds each joint of the spline once, and its offset is
+/// fitted to a ten-thousandth of the distance: the face had moved, and was refused as unmoved. The
+/// ring is the spline's own offset turned round the axis, by Pappus' theorem on a dense polygon.
+#[test]
+fn a_wall_revolved_from_a_spline_is_moved_by_offset_face() {
+    let points = [[4.867, 0.0], [2.895, 4.102], [-2.484, 4.037], [-5.738, 0.0], [-2.399, -5.079], [2.972, -3.156]];
+    let (axis, distance) = (-20.112, -0.4674);
+    // The uniform cubic B-spline of the points, each sample moved along its outward normal.
+    let samples = 1000;
+    let mut outline = Vec::new();
+    for span in 0..points.len() {
+        for sample in 0..samples {
+            let t = f64::from(sample) / f64::from(samples);
+            let at = [
+                (1.0 - t).powi(3) / 6.0,
+                (3.0 * t.powi(3) - 6.0 * t * t + 4.0) / 6.0,
+                (-3.0 * t.powi(3) + 3.0 * t * t + 3.0 * t + 1.0) / 6.0,
+                t.powi(3) / 6.0,
+            ];
+            let along = [-(1.0 - t).powi(2) / 2.0, (3.0 * t * t - 4.0 * t) / 2.0, (-3.0 * t * t + 2.0 * t + 1.0) / 2.0, t * t / 2.0];
+            let sum = |weights: [f64; 4], axis: usize| -> f64 { (0..4).map(|i| weights[i] * points[(span + i) % points.len()][axis]).sum() };
+            let (dx, dy) = (sum(along, 0), sum(along, 1));
+            let length = (dx * dx + dy * dy).sqrt();
+            outline.push((sum(at, 0) + distance * dy / length - axis, sum(at, 1) - distance * dx / length));
+        }
+    }
+    let moment: f64 = (0..outline.len())
+        .map(|i| {
+            let ((x, y), (u, v)) = (outline[i], outline[(i + 1) % outline.len()]);
+            (x * x + x * u + u * u) * (v - y) / 6.0
+        })
+        .sum();
+    let whole = std::f64::consts::TAU * moment;
+    assert!((whole - 5422.35).abs() < 0.01, "{whole}");
+
+    let mut s = Session::default();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S"})),
+        ("sketch.spline.control_point", json!({"points": points, "periodic": true})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.revolve",
+            json!({"sketch": "S", "axis": {"origin": [axis, 0, 0], "dir": [0, 1, 0]}, "angle": "360 deg", "operation": "new", "body_name": "A"}),
+        ),
+        ("solid.offset_face", json!({"faces": [[-35.58483333333333, -0.17366666666666664, 0.0]], "distance": distance})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let got = volume(&mut s);
+    assert!((got - whole).abs() < 1e-6 * whole, "{got}, by hand {whole}");
+}
