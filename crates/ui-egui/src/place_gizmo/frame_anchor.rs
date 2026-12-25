@@ -330,13 +330,14 @@ fn set_anchor(d: &mut Dialog, index: usize) {
         m.anchor = index;
         m.offset = Default::default();
         m.locate = None;
+        m.from_anchor = None;
     }
     d.error = None;
 }
 
 /// Move the section `off` (Offset A and B, mm) from its anchor: the offsets marked in `write`
 /// written as lengths (the others kept as typed) and `locate` with them, so the section is drawn
-/// there at once. Nothing past the largest profile; true when written.
+/// there at once. Nothing for an offset too large; true when written.
 fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2], write: [bool; 2]) -> bool {
     let Kind::Frame(m) = &mut d.kind else { return false };
     let Some(at) = locate_for(view, m.anchor, off) else { return false };
@@ -346,17 +347,18 @@ fn set_offset(app: &SolveApp, d: &mut Dialog, view: &SectionView, off: [f64; 2],
         }
     }
     m.locate = Some(at);
+    m.from_anchor = Some(off);
     d.error = None;
     true
 }
 
-/// An offset's text in mm (empty is 0), none while it is not a length within the largest profile.
+/// An offset's text in mm (empty is 0), none while it is not a length the engine takes.
 fn offset_value(app: &SolveApp, text: &str) -> Option<f64> {
     let text = text.trim();
     if text.is_empty() {
         return Some(0.0);
     }
-    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_profile_size(*v))
+    crate::length_input::eval(&app.session.doc, text, ValueKind::Length).ok().filter(|v| solidcraft_engine::doc::frame::within_offset(*v))
 }
 
 /// `v` rounded to a millionth, so a value at the press plus whole steps reads as typed plus the
