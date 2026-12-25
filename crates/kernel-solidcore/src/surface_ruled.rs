@@ -1993,7 +1993,24 @@ mod tests {
     #[test]
     fn a_strip_past_a_jump_of_curvature_is_as_wide_as_asked() {
         let bends = [[(0.0, 0.0), (5.0, 0.0), (10.0, 3.0), (12.0, 8.0)], [(12.0, 8.0), (14.0, 13.0), (16.0, 18.0), (18.0, 23.0)]];
-        let b = wall(&bends, true);
+        // The wall as one B-spline face (an extrude makes a face each side of such a joint).
+        let points: Vec<Vec3> = bends[0].iter().chain(&bends[1][1..]).map(|(x, y)| Vec3::new(*x, *y, 0.0)).collect();
+        let foot = CurveN {
+            degree: 3,
+            knots: [[0.0; 4].as_slice(), &[1.0; 3], &[2.0; 4]].concat(),
+            ctrl: points.iter().map(|p| [p.x, p.y, p.z, 1.0]).collect(),
+        };
+        let up = Vec3::Z * 20.0;
+        let reading = |f: f64| {
+            let (p, t) = point_tangent(&foot, f).unwrap();
+            let t = t.normalized().unwrap();
+            (p, t, t.cross(Vec3::Z), Vec3::Z)
+        };
+        let ends = Sampled { first: reading(0.0), last: reading(1.0), planar: false, affine: None };
+        let (start, end) = (ends.first.0, ends.last.0);
+        let strip = Strip::new(foot.clone(), mapped(&foot, |p| p + up), &ends, 20.0);
+        let face = strip.face(&[start, start + up], &[end, end + up], start + up, end + up, 1e-6).unwrap();
+        let b = sheet_of(vec![(face, vec![record::generated(vec![])])], true, &[]).unwrap();
         assert_eq!(b.face_count(), 1);
         for flip in [false, true] {
             let r = Ruled { distance: 2.0, mode: RuledMode::Normal, flip, corners: RuledCorners::Mitre, face: None };
@@ -2080,8 +2097,8 @@ mod tests {
         let ctrl: Vec<Vec3> = plan.strips[0].top.ctrl.iter().map(|h| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3])).collect();
         assert_eq!(ctrl.len(), 4);
         assert!(ctrl[1..3].iter().zip(&own).all(|(a, b)| a.dist(*b) < 1e-12), "{ctrl:?}");
-        let three = vec![Vec3::ZERO; 3];
-        let e = ruled_surface_with(&b, &edge, &r, &[Some(three)]).unwrap_err().to_string();
+        // A cubic's 4 points with its span halved are 5, 7, 11, ...: four handles are none of them.
+        let e = ruled_surface_with(&b, &edge, &r, &[Some(vec![Vec3::ZERO; 4])]).unwrap_err().to_string();
         assert!(e.contains("takes 2 far-curve handles"), "{e}");
     }
 
