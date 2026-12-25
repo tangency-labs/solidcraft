@@ -1,0 +1,1 @@
+blend: a round that rolls over a curved sharp edge far from the origin finds that edge's pipe as it does near it, where the pipe was left unproved and the round built another way or refused (#39661)
