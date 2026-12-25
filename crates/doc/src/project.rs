@@ -9347,6 +9347,7 @@ mod offset_wires_tests {
                 distance: 2.0,
                 tolerance: None,
                 flip: false,
+                side: None,
                 distance_expr: Some(expr.into()),
                 measure: Default::default(),
             };
