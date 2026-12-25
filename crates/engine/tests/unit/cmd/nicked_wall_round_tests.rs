@@ -2,6 +2,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 
 use crate::Session;
@@ -30,7 +31,7 @@ fn volume(s: &mut Session) -> f64 {
 #[test]
 fn the_foot_of_a_wall_beside_a_hole_that_nicks_it_is_rounded() {
     let hole = json!({"base": [-4.9, -24.89, -6.1], "axis": [0, 0, 1], "radius": 5, "height": 28.8, "operation": "cut", "targets": ["P"]});
-    let nick = 25.0 * 0.98_f64.acos() - 4.9 * (25.0_f64 - 4.9 * 4.9).sqrt();
+    let nick = 25.0 * 0.98_f64.det_acos() - 4.9 * (25.0_f64 - 4.9 * 4.9).sqrt();
     let sharp = 35943.84 - 25.0 * std::f64::consts::PI * 5.1 - 21.7 * nick;
     for hole_first in [true, false] {
         let mut s = crate::session();
