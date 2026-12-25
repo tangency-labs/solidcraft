@@ -1953,6 +1953,12 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
+        // Test-owned view memory: never the developer's per-user data folder.
+        #[cfg(test)]
+        {
+            app.docs.view_memory =
+                view_memory::Store::Folder(std::env::temp_dir().join(format!("solidcraft-ui-test-view-memory-{}", std::process::id())));
+        }
         app
     }
 
