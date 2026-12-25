@@ -291,18 +291,19 @@ fn studio_radiance(d: [f32; 3]) -> [f32; 3] {
     in_room(d, wall, floor)
 }
 
-/// The room a reflection sees: this bright at the horizon, falling off with the square of the way
-/// to straight up ([`CEILING`]) and straight down. A metal has no diffuse light, so an upright
-/// face in the iso view shows only the patch of floor about 35° down that it mirrors (#21976).
-const REFLECTED_HORIZON: f32 = 1.2;
-const REFLECTED_BELOW: f32 = 0.4;
+/// The room a reflection sees: this bright at the horizon and [`CEILING`] and this much straight up
+/// and down. A metal has no diffuse light, so an upright face in the iso view shows only the patch
+/// of floor about 35° down that it mirrors (#21976). The ceiling stays bright until high up: a
+/// brushed metal's flat top reflects about 55° up there, and is to stay lighter than its sides.
+const REFLECTED_HORIZON: f32 = 1.0;
+const REFLECTED_BELOW: f32 = 0.3;
 
 /// The radiance a reflection shows along the unit direction `d`: the studio's softboxes in the
 /// brighter room.
 fn reflected_radiance(d: [f32; 3]) -> [f32; 3] {
-    let near = (1.0 - d[1].abs()).clamp(0.0, 1.0).powi(2);
-    let toward_horizon = |end: f32| end + (REFLECTED_HORIZON - end) * near;
-    in_room(d, toward_horizon(CEILING), toward_horizon(REFLECTED_BELOW))
+    let wall = REFLECTED_HORIZON + (CEILING - REFLECTED_HORIZON) * d[1].max(0.0).powi(2);
+    let floor = REFLECTED_BELOW + (REFLECTED_HORIZON - REFLECTED_BELOW) * (1.0 - (-d[1]).max(0.0)).powi(2);
+    in_room(d, wall, floor)
 }
 
 /// The studio's softboxes along the unit direction `d`, in a room with this much light on its
@@ -694,8 +695,8 @@ mod tests {
 
     /// Metallic 1 on a box in the iso view (#21976). A side face is 45° off the eye and upright,
     /// and the eye is asin(1/√3) up, so the face mirrors the direction as far below the horizon.
-    /// The room shows a mirror 0.73 (0.4 + 0.8 (1 - 1/√3)²) = 0.396 there, and the softboxes only
-    /// add light. A rough lobe about that direction sees no less: the room is convex in the height
+    /// The room shows a mirror 0.73 (0.3 + 0.7 (1 - 1/√3)²) = 0.310 there, and the softboxes only
+    /// add light. A rough lobe about that direction sees no less: the floor is convex in the height
     /// below the horizon, and the lobe's mean height is at most the mirror's. The studio's own
     /// floor gives 0.73 (0.52 - 0.4 / 3^¼) = 0.158.
     #[test]
@@ -711,7 +712,7 @@ mod tests {
             for level in [0, 1, 2, 3] {
                 let seen = levels[level].sample(d)[1];
                 eprintln!("side {side} in mip {level}: {seen}");
-                assert!(seen > 0.39, "side {side} in mip {level}: {seen}");
+                assert!(seen > 0.305, "side {side} in mip {level}: {seen}");
             }
         }
     }
