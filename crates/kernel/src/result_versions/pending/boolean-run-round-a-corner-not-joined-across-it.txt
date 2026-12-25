@@ -1,1 +1,0 @@
-boolean: a cut whose surface passes a corner of the other body within the tolerance of both its edges, closer than the imprint holds points apart, touches the corner instead of leaving a slit loop at it that the check refuses (#38928)

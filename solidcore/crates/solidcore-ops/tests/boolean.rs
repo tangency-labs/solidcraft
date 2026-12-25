@@ -2386,11 +2386,11 @@ fn parallel_holes_a_hair_less_than_tangent_cut_as_touching() {
 /// chords) and runs within the tolerance of both chords between the crossings: on the top it
 /// reads as a run along each chord, to the corner and on from it. Each run is shorter than the
 /// radius in which the imprint combines vertex definitions, so the case-2 rule of
-/// `AreCoincidentMaybe` removes it, and the first one was joined across the corner to the run
-/// along the other chord: the joined piece read as on that chord from a point on the first. Its
-/// edge was imprinted inside the cone with nothing on its far side, and the check refused the
-/// slit loop left at each corner ("Face Loop has zero area"). The runs now go into the part of
-/// the circle beyond their crossings, which misses the top, and the cone touches each corner.
+/// `AreCoincidentMaybe` removes it, joining the first one across the corner to the run along
+/// the other chord. That piece was imprinted inside the cone as an edge, while the chord walls
+/// read the corner as touched and the top's corner went with the cut: the edge had nothing on
+/// its far side, a slit loop at each corner, which the check refused ("Face Loop has zero
+/// area"). The cut now removes those loops, and the cone touches each corner.
 ///
 /// Volume, with Θ = 50° the roof's angle and Δ = 60°/n a chord's angle:
 /// - the tube: π (20² · 18 − 15² · 15);
@@ -2510,6 +2510,156 @@ fn a_roof_cut_through_a_chorded_grooves_top_corners_a_hair_off_them_is_valid() {
             );
         }
     }
+}
+
+/// #35136's cut, kept as `main` builds it beside the groove's above: a part 14.4 long, 0.301
+/// wide and 3 deep (top z = 0), and a tool that reaches 7 into it, whose corner C stands h
+/// above the top at y = 0.17003. Toward +y the tool's top falls 1e-3 per unit from C; toward -y
+/// it is an arc of radius 9.9 falling 2e-3 per unit there (the three points of SolidCraft's
+/// sketch). The tool's end face meets the top in a line that crosses the arc h / 2e-3 from C
+/// and the wall h / 1e-3 from C, and runs within the tolerance of both edges between: on the
+/// end face, a run along the arc to C and one along the wall from C. With C at 5e-8 to 2e-7 the
+/// arc's run is shorter than the radius in which the imprint combines vertex definitions, and
+/// the case-2 rule of `AreCoincidentMaybe` joins it across C to the wall's run. That join is
+/// needed: the arc's face meets the top in a line that ends at the arc's crossing. A rule that
+/// sent the arc's run into the part of the line outside the end face left that crossing
+/// without its piece of the end face's line, and the cut was refused (a merged vertex reaching
+/// a vertex it does not bound).
+///
+/// Volume: the cut takes the part's section below the tool's top over its 7 of length, so
+/// V = 14.4 · 0.301 · 3 − 7 (0.301 · 3 − K), K the section the part keeps above the top: under
+/// z = 0 and over the arc from y = 0 to where the arc crosses it, the arc's centre (cy, cz) =
+/// (0.17003 + 9.9 s, h − 9.9 c) with (c, s) the unit normal (1, 2e-3) / |(1, 2e-3)|, through
+/// ½ (u √(9.9² − u²) + 9.9² asin(u / 9.9)), the area under a circle about its centre; and over
+/// the wall from where it crosses z = 0 to y = 0.301, through ∫ (1e-3 (y − 0.17003) − h) dy.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn a_cut_whose_tool_corner_stands_a_hair_above_the_face_it_ends_in_keeps_its_volume() {
+    const LENGTH: f64 = 14.4;
+    const WIDTH: f64 = 0.301;
+    const HEIGHT: f64 = 3.0;
+    const CUT: f64 = 7.0;
+    const YC: f64 = 0.17003;
+    const STEEP: f64 = 2e-3;
+    const FALL: f64 = 1e-3;
+    const RADIUS: f64 = 9.9;
+    all_fixes();
+    let unit = det::sqrt(1.0 + STEEP * STEEP);
+    let (cy, dz) = (YC + RADIUS * STEEP / unit, -RADIUS / unit);
+    let expected = |h: f64| {
+        let cz = h + dz;
+        let crossing = YC.min(cy - det::sqrt(RADIUS * RADIUS - cz * cz));
+        let half_disc = |u: f64| {
+            (u * det::sqrt(RADIUS * RADIUS - u * u) + RADIUS * RADIUS * det::asin(u / RADIUS)) / 2.0
+        };
+        let under_arc = -(cz * crossing + half_disc(crossing - cy) - half_disc(-cy));
+        let under_line = |y: f64| FALL / 2.0 * (y - YC) * (y - YC) - h * (y - YC);
+        let line_crossing = YC.max(YC + h / FALL);
+        let kept = under_arc + under_line(WIDTH) - under_line(line_crossing);
+        LENGTH * WIDTH * HEIGHT - CUT * (WIDTH * HEIGHT - kept)
+    };
+    for h in [5e-8, 1e-7, 2e-7] {
+        let part = make_box([0.0, 0.0, -HEIGHT], [LENGTH, WIDTH, HEIGHT]).unwrap();
+        // the sketch's section in the plane x = -13.6, its C at 1e-7 moved to C at h
+        let at = |y: f64, z: f64| [-13.6, y, z - 1e-7 + h];
+        let corner = at(YC, 1e-7);
+        let end = at(-0.6238739848427551, -0.033476875030983066);
+        let through = at(-0.2272580005204009, -0.008769980318987791);
+        let points = [
+            end,
+            [-13.6, end[1], -3.5],
+            [-13.6, 0.8, -3.5],
+            at(0.8, 1e-7 - FALL * (0.8 - YC)),
+            corner,
+        ];
+        let mut profile: Vec<Curve> = points
+            .windows(2)
+            .map(|w| Curve::Line {
+                start: w[0],
+                end: w[1],
+            })
+            .collect();
+        // the arc from C through `through` to `end`: the circle through the three, turning
+        // about +x (from +y toward +z) as it goes from C away from the wall
+        let (ay, az, by, bz, ey, ez) =
+            (corner[1], corner[2], through[1], through[2], end[1], end[2]);
+        let d = 2.0 * (ay * (bz - ez) + by * (ez - az) + ey * (az - bz));
+        let sq = |y: f64, z: f64| y * y + z * z;
+        let uy = (sq(ay, az) * (bz - ez) + sq(by, bz) * (ez - az) + sq(ey, ez) * (az - bz)) / d;
+        let uz = (sq(ay, az) * (ey - by) + sq(by, bz) * (ay - ey) + sq(ey, ez) * (by - ay)) / d;
+        let r = det::sqrt((ay - uy) * (ay - uy) + (az - uz) * (az - uz));
+        let angle = |y: f64, z: f64| det::atan2(z - uz, y - uy);
+        let mut sweep = angle(ey, ez) - angle(ay, az);
+        if sweep < 0.0 {
+            sweep += TAU;
+        }
+        profile.push(Curve::Arc {
+            center: [-13.6, uy, uz],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, (ay - uy) / r, (az - uz) / r],
+            radius: r,
+            start: 0.0,
+            end: sweep,
+        });
+        let tool = extrude(
+            &profile,
+            [1.0, 0.0, 0.0],
+            13.6 + CUT,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let c = boolean(part, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let report = c.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "C at {h:e}: {}", report.text);
+        assert_eq!(c.solid_count().unwrap(), 1, "C at {h:e}");
+        let want = expected(h);
+        assert!(
+            near(volume(&c), want),
+            "C at {h:e}: {}, closed form {want}",
+            volume(&c)
+        );
+    }
+}
+
+/// A zero-area inner loop whose edge bounds no other face is no boundary of anything. A
+/// 10-cube's top takes the line a vertical sheet cuts in it from (4, 5) to (6, 5), inside the
+/// face, as an inner loop of one edge used both ways ("Face Loop has zero area"). United with a
+/// cube apart from it, the result loses that loop, its edge and its two vertices: two cubes,
+/// valid, 1000 + 8.
+#[test]
+fn a_union_drops_a_slit_that_bounds_nothing() {
+    all_fixes();
+    let cube = make_box([0.0; 3], [10.0; 3]).unwrap();
+    let line = [Curve::Line {
+        start: [4.0, 5.0, 9.0],
+        end: [6.0, 5.0, 9.0],
+    }];
+    let sheet = extrude(
+        &line,
+        [0.0, 0.0, 1.0],
+        2.0,
+        0.0,
+        DraftCorner::Curvature,
+        false,
+    )
+    .unwrap();
+    let (slit, _) = imprint_edges(cube, sheet).unwrap();
+    let refused = slit.check(CheckLevel::All).unwrap();
+    assert!(
+        refused.text.contains("Face Loop has zero area"),
+        "{}",
+        refused.text
+    );
+    assert_eq!(slit.counts().unwrap(), [6, 13, 10]);
+    let apart = make_box([20.0, 0.0, 0.0], [2.0; 3]).unwrap();
+    let u = boolean(slit, apart, BooleanOp::Union).unwrap().unwrap();
+    let report = u.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    assert_eq!(u.solid_count().unwrap(), 2);
+    assert_eq!(u.counts().unwrap(), [12, 24, 16]);
+    assert!(near(volume(&u), 1008.0), "{}", volume(&u));
 }
 
 // ---- #15049: a cut whose profile has a cusp, swept onto a face its line sweeps onto -------

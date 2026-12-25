@@ -1,1 +1,0 @@
-blend: a fillet or chamfer whose session runs a boolean (the shared curve classification) in which a surface passes a corner within the tolerance of both its edges touches the corner, and may build where it was refused (#38928)

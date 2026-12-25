@@ -1,1 +1,0 @@
-exchange: an import whose stitch merge (the shared curve classification) meets a curve passing a corner within the tolerance of both its edges touches the corner (#38928)
