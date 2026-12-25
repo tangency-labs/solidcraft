@@ -8,7 +8,7 @@
 use cad_geom::linear_solve::{self, Allowance, Fixed, Rest, Travel, Window};
 use thiserror::Error;
 
-use super::{Closing, ClosingDimension, ClosingRefusal, Equation, EquationKind, Limits, Range, Requirement, Study, StudyRefusal, Variable, row};
+use super::{ClosingDimension, ClosingRefusal, Equation, EquationKind, Limits, Range, Requirement, Study, StudyRefusal, Variable, row};
 
 /// Most values a setting may be chosen from.
 pub const MAX_CHOICES: usize = 1000;

@@ -319,7 +319,6 @@ mod tests {
 
     #[test]
     fn coefficients_that_cancel_on_paper_cancel() {
-        assert!(0.1 + 0.2 - 0.3 != 0.0);
         assert!(cancels(&[0.1, 0.2, -0.3]));
         assert!(cancels(&[]));
         assert!(!cancels(&[1.0, -1.0, 1e-9]));
