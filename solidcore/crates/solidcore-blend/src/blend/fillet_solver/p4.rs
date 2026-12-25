@@ -5426,13 +5426,12 @@ pub(crate) fn seat_points_on_extensions(
     for point in points {
         match seated_foot(&mut *ops, k, point, tol) {
             Ok(Some((side, uv))) => *point.uv_pos_mut(side) = uv,
-            Ok(None) => {}
             Err(e) if e.is_unported_or_cancelled() => {
                 seated = Err(e);
                 break;
             }
             // (a point that can't be evaluated is left for the trace to report)
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
     }
     ops.solver_mut().station_weights = weights;
