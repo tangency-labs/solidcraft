@@ -756,13 +756,15 @@ respect each panel's allowed zones and place each panel only once. Each workspac
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
 `browser`; one the layout the user came from does not have is left out, and entering never fails for it.
 
-While a plugin workspace is shown it holds exactly the panels it places; the plugin's other
-panels open again in the built-in workspaces. Entering a workspace seeds its declared panel
-placements once. User rearrangements are remembered per workspace, and leaving restores the
-previous workspace's layout. On restart, the host workspace opens first while plugins are
-discovered; returning to the plugin restores its saved arrangement. Updating a plugin with
-registered workspace panels requires restarting SolidCraft before re-entry. No design-format
-default changes. Missing, disabled or unsupported plugins leave Design and Render available.
+Entering a plugin workspace seeds only the panels its `panels` map places once; the plugin's other
+declared panels stay closed on entry, and other plugins' panels wait for built-in workspaces. While
+the plugin workspace is active, calling `show-panel(id, true)` on one of that plugin's own unplaced
+panels opens it in the workspace at its declared default dock zone, and `show-panel(id, false)`
+closes it. User rearrangements are remembered per workspace, and leaving restores the previous
+workspace's layout. On restart, the host workspace opens first while plugins are discovered;
+returning to the plugin restores its saved arrangement. Updating a plugin with registered workspace
+panels requires restarting SolidCraft before re-entry. No design-format default changes. Missing,
+disabled or unsupported plugins leave Design and Render available.
 
 `on_enter` and `on_exit` name optional `read` command entries. Their parameters contain
 `{"workspace":"cam"}` in this example, so the entry's `input_schema` must accept that object;
@@ -1707,7 +1709,10 @@ workspaces' placements and does not cancel a command already running.
 A panel with nothing to show until one of the plugin's commands runs can declare
 `"initially_visible": false`. It then stays out of the dock until the plugin calls
 `show-panel(id, true)`. A plugin workspace that places such a panel remembers its place but
-keeps it closed until then. Without the key a panel is docked as soon as the plugin loads.
+keeps it closed until then. A panel that belongs to the active workspace's plugin, even if the
+workspace does not list it in `panels`, also stays closed on entry and opens at its declared
+default dock zone when the plugin calls `show-panel(id, true)`. Without the key a panel is docked
+as soon as the plugin loads in built-in workspaces.
 
 A panel with little content, such as a button row over a short table, can declare the height it
 opens at: `"default_height": 160`, in points. The host uses it when it first docks the panel, at

@@ -230,11 +230,11 @@ pub(super) fn sync(app: &mut crate::SolveApp) -> PanelResult<()> {
     let panels = state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel data borrowed"))?.panels.clone();
     let mut failure = None;
     for (id, panel) in panels {
-        // A plugin workspace shows exactly the panels it places; the others wait for a built-in workspace.
-        if !crate::plugin_workspaces::panel_allowed(app, &panel.plugin, &panel.panel.id) {
+        let access = crate::plugin_workspaces::panel_access(app, &panel.plugin, &panel.panel.id);
+        if access == crate::plugin_workspaces::PanelAccess::Hidden {
             continue;
         }
-        let result = sync_visibility(app, &state, id, panel);
+        let result = sync_visibility(app, &state, id, panel, access == crate::plugin_workspaces::PanelAccess::Placed);
         if failure.is_none() {
             failure = result.err();
         }
@@ -260,7 +260,7 @@ pub(super) fn refresh_document_if_stale(app: &crate::SolveApp) -> PanelResult<()
     Ok(())
 }
 
-fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot) -> PanelResult<()> {
+fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, panel: PanelSnapshot, auto_open: bool) -> PanelResult<()> {
     let spec = registration(&panel)?;
     // Guest counters restart in each document execution context.
     let visibility_key = (app.session.uid, app.session.document_id.clone(), id.clone());
@@ -273,10 +273,18 @@ fn sync_visibility(app: &mut crate::SolveApp, state: &PluginState, id: String, p
     let prior =
         state.0.try_borrow().map_err(|_| error(Rule::Lifecycle, "plugin panel visibility borrowed"))?.visibility.get(&visibility_key).copied();
     let request = panel.visibility_revision > 0 && prior != Some(panel.visibility_revision);
-    // A panel declared hidden stays out of the dock until the plugin asks for it.
-    let open =
-        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open));
-    let close = request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open));
+    // Placed panels open on initial visibility and follow requests; unplaced panels of the active
+    // plugin workspace stay closed on entry and open or close only on explicit `show-panel` calls.
+    let open = if auto_open {
+        (existing.is_none() && (panel.visible || request)) || (request && panel.visible && existing.is_some_and(|instance| !instance.requested_open))
+    } else {
+        request && panel.visible && existing.is_none_or(|instance| !instance.requested_open)
+    };
+    let close = if auto_open {
+        request && !panel.visible && (existing.is_none() || existing.is_some_and(|instance| instance.requested_open))
+    } else {
+        request && !panel.visible && existing.is_some_and(|instance| instance.requested_open)
+    };
     if !open && !close {
         state
             .0
