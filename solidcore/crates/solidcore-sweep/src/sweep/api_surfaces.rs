@@ -460,20 +460,27 @@ fn turned_piece([first, last]: [Vec3; 2], crossing: Vec3) -> f64 {
 }
 
 /// How far apart the walls beside a straight wall are, `a` leaving it at its first end and `b` at
-/// its last: the lesser distance of each one's corner from the other's line. `None` unless both
-/// leave the wall's line, along `d`, to `side`.
+/// its last: the lesser distance of each one's corner from the other's line, less than zero where
+/// the two have changed places. `None` unless both leave the wall's line, along `d`, to `side`, and
+/// each corner lies to the same side of the other's line.
+///
+/// The wall's own width along `d` does not say this: a short wall can swing round without its
+/// neighbours changing places.
 fn gap_beside([first, last]: [Vec3; 2], [a, b]: [Vec3; 2], (d, side): (Vec3, Vec3)) -> Option<f64> {
     let to_side = |way: Vec3| square_to(way, d).dot(side) > 0.0;
     if !(to_side(a) && to_side(b)) {
         return None;
     }
     let ((_, way_a), (_, way_b)) = a.length_and_unit().zip(b.length_and_unit())?;
+    let (_, normal) = d.cross(side).length_and_unit()?;
     let own = last - first;
-    Some(
-        square_to(own, way_a)
-            .length()
-            .min(square_to(own, way_b).length()),
-    )
+    let (from_a, from_b) = (own.cross(way_a).dot(normal), own.cross(way_b).dot(normal));
+    let least = if from_a.abs() < from_b.abs() {
+        from_a
+    } else {
+        from_b
+    };
+    (from_a * from_b > 0.0).then_some(least)
 }
 
 /// Whether the walls on either side of the wall `s` over `v` pass through each other where it turns
@@ -489,7 +496,7 @@ fn gap_beside([first, last]: [Vec3; 2], [a, b]: [Vec3; 2], (d, side): (Vec3, Vec
 /// Nor is one where the piece they turn inside out is thinner than [`TURNED_PIECE`]. That piece is
 /// the triangle at the crossing. The sides of a slot, nearly along each other, cross only at the
 /// moment they change places, and then the whole slot is inside out: so where a crossing was
-/// seen, the gap between the two walls is measured too, with this wall pointing each way.
+/// seen, the gap between the two walls is measured too, before and after they change places.
 /// Curved walls beside it are not judged.
 fn crosses_where_it_turns_round(
     s: &BSplineSurface,
@@ -555,9 +562,10 @@ fn crosses_where_it_turns_round(
     let Some(side) = segment(a, a_span, at).map(|wall| square_to(leaving(wall, *first), d)) else {
         return Ok(false);
     };
-    // Whether a crossing was seen, and the widest gap with this wall pointing along `d` and back.
+    // Whether a crossing was seen, and the widest gap with the walls beside in their order at the
+    // station `at` and with their places changed.
     let mut crossed = false;
-    let (mut gap_forward, mut gap_back) = (0.0_f64, 0.0_f64);
+    let (mut in_order, mut changed) = (0.0_f64, 0.0_f64);
     for station in 0..WALL_STATIONS {
         let Some(((wall_a, wall_b), own)) = segment(a, a_span, station)
             .zip(segment(b, b_span, station))
@@ -574,13 +582,10 @@ fn crosses_where_it_turns_round(
         let [first, last] = own;
         let ways = [leaving(wall_a, first), leaving(wall_b, last)];
         let gap = gap_beside(own, ways, (d, side)).unwrap_or(0.0);
-        if (last - first).dot(d) > 0.0 {
-            gap_forward = gap_forward.max(gap);
-        } else {
-            gap_back = gap_back.max(gap);
-        }
+        in_order = in_order.max(gap);
+        changed = changed.max(-gap);
     }
-    Ok(crossed && gap_forward.min(gap_back) >= TURNED_PIECE)
+    Ok(crossed && in_order.min(changed) >= TURNED_PIECE)
 }
 
 /// The refusal of a loft whose walls pass through each other.
@@ -1136,16 +1141,26 @@ mod tests {
 
     /// The floor of a slot, 4 wide along x. Its sides straight up are 4 apart. Leaning 3 in 5 to
     /// the right, each corner is 4 * 4 / 5 = 3.2 from the other's line. One side up and one down is
-    /// a step, not a slot.
+    /// a step, not a slot. With the floor's ends 0.5 past each other the sides have changed places,
+    /// 0.5 apart. A floor that swung round, its ends 0.001 past each other and 0.06 apart along the
+    /// sides, has its sides 0.001 apart, not 0.06.
     #[test]
-    fn a_gap_is_measured_square_to_the_walls_beside() {
+    fn a_gap_is_measured_square_to_the_walls_beside_and_has_a_sign() {
         let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
-        let floor = [Vec3::ZERO, Vec3::new(4.0, 0.0, 0.0)];
         let lean = Vec3::new(3.0, 4.0, 0.0);
-        let gap = |a: Vec3, b: Vec3| gap_beside(floor, [a, b], (x, y));
-        assert!(gap(y, y).is_some_and(|g| (g - 4.0).abs() < 1e-12));
-        assert!(gap(lean, lean).is_some_and(|g| (g - 3.2).abs() < 1e-12));
-        assert!(gap(y, -y).is_none());
+        let gap = |last: [f64; 2], a: Vec3, b: Vec3| {
+            gap_beside(
+                [Vec3::ZERO, Vec3::new(last[0], last[1], 0.0)],
+                [a, b],
+                (x, y),
+            )
+        };
+        let is = |got: Option<f64>, want: f64| got.is_some_and(|g| (g - want).abs() < 1e-12);
+        assert!(is(gap([4.0, 0.0], y, y), 4.0));
+        assert!(is(gap([4.0, 0.0], lean, lean), 3.2));
+        assert!(gap([4.0, 0.0], y, -y).is_none());
+        assert!(is(gap([-0.5, 0.0], y, y), -0.5));
+        assert!(is(gap([-0.001, 0.06], y, y), -0.001));
     }
 
     #[test]
