@@ -85,6 +85,7 @@ pub(crate) fn read(
             (doc, raw)
         }
     };
+    doc.tangents_estimated = DESIGN.predates_change(version, applied_names, format::TANGENTS_EXACT);
     let mut upgraded = read_as;
     // Compared with what was read, the file's own shape after the same upgrade.
     format::upgrade(&mut upgraded, version, applied_names)?;

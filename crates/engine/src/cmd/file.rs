@@ -2809,7 +2809,13 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
-    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
+    // Without one, the sketches are compared with those the file stores; not before the rebuild, which
+    // compares them itself.
+    if saved.is_none() && !rebuild {
+        linked.extend(super::open_saved_model::stored_sketches_differing(&opened));
+    }
+    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, saved)?;
     super::component_link::settle_old_links(s);
     if let Some(keep) = keep {
         keep.write(s);
@@ -4205,6 +4211,12 @@ impl Session {
             // Only its pieces' names are taken from an older build's model (#37253).
             let stale = solidcraft_io::read_design_with_stale_model(bytes).map(|(_, model)| model);
             warnings.extend(super::piece_names::settle(&mut opened, stale.as_ref()));
+        }
+        // With a model of the older build in the file, the caller compares the two
+        // ([`Session::rebuilt_differently`]), but not one saved while its checks ran.
+        let moved = super::open_saved_model::stored_sketches_differing(&opened);
+        if !moved.is_empty() && solidcraft_io::read_stale_model(bytes).is_none_or(|model| model.is_unchecked()) {
+            warnings.extend(moved);
         }
         Ok((opened, warnings))
     }

@@ -14,6 +14,7 @@
 //! analysis runs only on what remains.
 
 use cad_geom::det::DetMath;
+use cad_geom::touch::{Partner, piece_reach, turning_gap};
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -696,6 +697,39 @@ impl State<'_> {
             None => Vec::new(),
         }
     }
+    /// The gap at which free-form curve `f` comes nearest to touching the line or round `o`, read
+    /// from its exact shape. `None` when `o` is free-form too, or `f` has no exact shape.
+    fn exact_touch_gap(&self, f: usize, o: usize) -> Option<f64> {
+        let other = if self.is_line(o) {
+            let (a, b) = self.line(o);
+            Partner::Line(a, b)
+        } else if self.is_freeform(o) {
+            return None;
+        } else {
+            let (c, r) = self.round(o);
+            Partner::Round(c, r)
+        };
+        let segs = self.segs(f);
+        if !segs.is_empty() {
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            return turning_gap(segs.len(), &at, &|i| segs.get(i).map_or(f64::INFINITY, piece_reach), other);
+        }
+        // A general weighted spline has no exact pieces: its record, from knot to knot.
+        let CurveKind::Spline { pts, control, periodic, degree, nurbs: Some(nurbs), .. } = &self.sk.curves.get(f)?.kind else { return None };
+        let p = self.spline_points(pts, *periodic && !*control);
+        let record = self.memoized(f, |m| &mut m.records, spline_memo::record_size, || nurbs.rational_record(&p, *degree))?;
+        let solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, .. } = &record else { return None };
+        let mut breaks: Vec<f64> = knots.iter().copied().filter(|u| (0.0..=1.0).contains(u)).collect();
+        breaks.dedup();
+        let at = |i: usize, t: f64| {
+            let (a, b) = (*breaks.get(i)?, *breaks.get(i + 1)?);
+            match solidcraft_kernel::curves::curve_at(&record, a + (b - a) * t, CurveOrder::Velocity).ok().flatten()? {
+                CurveAt::Velocity { point, first } => Some((Vec2::new(point.x, point.y), Vec2::new(first.x, first.y))),
+                _ => None,
+            }
+        };
+        turning_gap(breaks.len().saturating_sub(1), &at, &|_| f64::INFINITY, other)
+    }
     /// Where a point at share `at` of curve `c`'s length lies, with trial values.
     fn along(&self, c: usize, at: f64) -> Vec2 {
         crate::curves::point_along(&self.segs(c), at).unwrap_or_default()
@@ -885,7 +919,6 @@ fn place_pierced_points(sk: &mut Sketch) {
     }
 }
 
-/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 /// What a tangent to a free-form curve has to bring to zero, from the signed gaps of the curve's
 /// samples to the other curve (`closed`: the samples run round): the extremum of the gap nearest
 /// zero, refined between the samples by the parabola through its neighbours. Curves that cross
@@ -928,6 +961,21 @@ fn touch_gap(gaps: &[f64], closed: bool) -> f64 {
     best.unwrap_or(0.0)
 }
 
+/// Whether a Tangent of `sk` between a free-form curve and a line, circle or arc is read from the
+/// gap between them, no point being held where they touch.
+pub fn tangent_read_from_gap(sk: &Sketch) -> bool {
+    let freeform = |c: usize| sk.curves.get(c).is_some_and(|c| c.kind.is_freeform());
+    let mut tangents =
+        sk.constraints.iter().filter(|c| !c.driven && matches!(c.kind, ConstraintKind::Tangent { a, b } if freeform(a) != freeform(b))).peekable();
+    if tangents.peek().is_none() {
+        return false;
+    }
+    let on_curve = points_on_curves(sk);
+    let mut index = None;
+    tangents.any(|c| touch_point(sk, &c.kind, &on_curve, &mut index).is_none())
+}
+
+/// Distance from `p` to the infinite line through `a`, `b` (signed by side).
 fn line_dist(p: Vec2, a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
     let l = d.len().max(1e-12);
@@ -1017,6 +1065,10 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
             if s.is_freeform(a) || s.is_freeform(b) {
                 // Without a shared end point: the curves touch (an extremum of the gap is zero).
                 let (f, o) = if s.is_freeform(a) { (a, b) } else { (b, a) };
+                if let Some(d) = s.exact_touch_gap(f, o) {
+                    out.push(if d.is_finite() { d } else { 0.0 });
+                    return;
+                }
                 let mut poly = s.poly(f);
                 // A closed curve's polyline ends where it starts: its samples run round.
                 let closed = poly.len() > 2 && poly.first().zip(poly.last()).is_some_and(|(p, q)| p.dist(*q) < 1e-9);
@@ -6145,8 +6197,41 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::touch_gap;
+    use super::{CurveKind, Partner, Sketch, Vec2, piece_reach, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
+    use solidcraft_geom::prelude::*;
+
+    /// The gap is the same whether the pieces too far away are skipped or every one is walked, along an
+    /// open and a closed fit spline of 40 points, for lines and rounds of all sizes near and far (#39671).
+    #[test]
+    fn skipping_far_pieces_finds_the_same_touch() {
+        for periodic in [false, true] {
+            let mut sk = Sketch::new();
+            let mut pts: Vec<usize> = (0..40)
+                .map(|i| {
+                    let a = f64::from(i) * std::f64::consts::TAU / 40.0;
+                    sk.add_point(Vec2::new(50.0 * a.det_cos(), (30.0 + 8.0 * (5.0 * a).det_sin()) * a.det_sin()), None).unwrap()
+                })
+                .collect();
+            if periodic {
+                pts.push(pts[0]);
+            }
+            let s = sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic, nurbs: None, handles: Vec::new() }, None).unwrap();
+            let segs = sk.exact_segs(s).unwrap();
+            assert!(segs.len() > 30);
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            for k in 0..300 {
+                let k = f64::from(k);
+                let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
+                let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
+                for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_reach(&segs[i]), other).unwrap();
+                    let whole = turning_gap(segs.len(), &at, &|_| f64::INFINITY, other).unwrap();
+                    assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
+                }
+            }
+        }
+    }
 
     /// #11535: an open curve that touches the other at its end (the gap y = 9t^2 - 8t^3 starts at
     /// zero with zero slope, and has its interior maximum 1.63 further on) has residual zero.
