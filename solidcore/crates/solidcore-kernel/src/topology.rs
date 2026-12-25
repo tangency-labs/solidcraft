@@ -2063,6 +2063,7 @@ impl Brep {
     pub fn edge_mut(&mut self, id: EdgeId) -> Result<&mut Edge> {
         self.note_edge_write(id);
         self.edges
+            .writable(self.undo.as_deref().map(|u| &u.edges))
             .get_mut(id, undo::log(&mut self.undo, |u| &mut u.edges))
             .ok_or_else(|| not_found("topology::Brep::edge_mut", id))
     }
@@ -2099,6 +2100,7 @@ impl Brep {
     pub fn edgeuse_mut(&mut self, id: EdgeuseId) -> Result<&mut Edgeuse> {
         self.note_edgeuse_write(id);
         self.edgeuses
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
             .get_mut(id, undo::log(&mut self.undo, |u| &mut u.edgeuses))
             .ok_or_else(|| not_found("topology::Brep::edgeuse_mut", id))
     }
@@ -2476,7 +2478,10 @@ impl Brep {
     /// Appends an edge record as is (no validation); the edge joins the end of the
     /// B-rep's edge list.
     pub fn add_edge_record(&mut self, edge: Edge) -> Result<EdgeId> {
-        let id = self.edges.insert(edge)?;
+        let id = self
+            .edges
+            .writable(self.undo.as_deref().map(|u| &u.edges))
+            .insert(edge)?;
         self.note_edge_write(id);
         self.edge_list.push(id);
         Ok(id)
@@ -2508,7 +2513,10 @@ impl Brep {
 
     /// Appends an edge use record as is (no validation).
     pub fn add_edgeuse_record(&mut self, edgeuse: Edgeuse) -> Result<EdgeuseId> {
-        let id = self.edgeuses.insert(edgeuse)?;
+        let id = self
+            .edgeuses
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
+            .insert(edgeuse)?;
         self.note_edgeuse_write(id);
         Ok(id)
     }
@@ -2589,6 +2597,7 @@ impl Brep {
         self.note_edge_write(id);
         let edge = self
             .edges
+            .writable(self.undo.as_deref().map(|u| &u.edges))
             .remove(id, undo::log(&mut self.undo, |u| &mut u.edges))
             .ok_or_else(|| not_found("topology::Brep::remove_edge_record", id))
             .inspect(|_| self.removals.push(EntityRef::Edge(id)))?;
@@ -2658,6 +2667,7 @@ impl Brep {
         self.note_edgeuse_write(id);
         let record = self
             .edgeuses
+            .writable(self.undo.as_deref().map(|u| &u.edgeuses))
             .remove(id, undo::log(&mut self.undo, |u| &mut u.edgeuses))
             .ok_or_else(|| not_found("topology::Brep::remove_edgeuse_record", id))
             .inspect(|_| self.removals.push(EntityRef::Edgeuse(id)))?;

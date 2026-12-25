@@ -8,15 +8,20 @@
 //! back to the slots it had. A removal and a mutable access take the log as an argument and
 //! first give it the record as it was, once per record: a write that forgets the log does
 //! not compile. So the log's size is that of the edit, whatever the size of the body.
+//!
+//! The edge and edge use arenas may be shared with a live copy of the B-rep
+//! ([`super::Brep::clone_sharing_surface_caches`]), so that a write copies them first. Under a
+//! log that copy is exact ([`Shared::writable`]): the log knows the records written only.
 
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use super::topology::{ProgressTag, RemovalLog};
 use super::{
-    Brep, Edge, EdgeId, Edgeuse, Face, FaceCacheSyncTracker, FaceId, Faceuse, GeometryWriteLog,
-    Loop, Loopuse, NamingScheme, Region, RegionId, Shell, Snapshot, TrimCoverRaises, Vertex,
-    VertexId, Vertexuse,
+    Arena, Brep, Edge, EdgeId, Edgeuse, Face, FaceCacheSyncTracker, FaceId, Faceuse,
+    GeometryWriteLog, Loop, Loopuse, NamingScheme, Region, RegionId, Shared, Shell, Snapshot,
+    TrimCoverRaises, Vertex, VertexId, Vertexuse,
 };
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
@@ -66,6 +71,29 @@ impl<T> ArenaLog<T> {
     /// The records kept, by slot.
     pub(super) fn into_kept(self) -> BTreeMap<u32, T> {
         self.kept
+    }
+}
+
+impl<I: Clone, T: Clone> Shared<Arena<I, T>> {
+    /// The arena to write to, this value's own from here on. A shared one is copied first: by
+    /// `Clone` as for any writer, which starts a curve without its owner and identity, or
+    /// with `log`, the undo log of an edit under way, by the log's exact copy of each record.
+    pub(super) fn writable(&mut self, log: Option<&ArenaLog<T>>) -> &mut Arena<I, T> {
+        if let Some(log) = log {
+            if Arc::get_mut(&mut self.0).is_none() {
+                let shared = &*self.0;
+                self.0 = Arc::new(Arena {
+                    items: shared
+                        .items
+                        .iter()
+                        .map(|item| item.as_ref().map(log.copy))
+                        .collect(),
+                    live: shared.live,
+                    _id: PhantomData,
+                });
+            }
+        }
+        Arc::make_mut(&mut self.0)
     }
 }
 
@@ -329,10 +357,16 @@ impl Brep {
                 }
             )*};
         }
-        arenas!(
-            shells, faces, loops, edges, vertices, regions, faceuses, loopuses, edgeuses,
-            vertexuses
-        );
+        arenas!(shells, faces, loops, vertices, regions, faceuses, loopuses, vertexuses);
+        // (a copy made since the last write may share these)
+        if self.edges.wrote_since(&log.edges) {
+            self.edges.writable(Some(&log.edges)).undo(log.edges);
+        }
+        if self.edgeuses.wrote_since(&log.edgeuses) {
+            self.edgeuses
+                .writable(Some(&log.edgeuses))
+                .undo(log.edgeuses);
+        }
         macro_rules! fields {
             ($($field:ident),*) => {$(
                 if *self.$field != log.$field {
@@ -579,6 +613,50 @@ mod tests {
         }));
         assert!(panicked.is_err());
         assert_eq!(text(&b), before);
+    }
+
+    /// A live copy that shares the curves' arenas, whenever it was made, has the next write to
+    /// one copy it. The curves the refused edit did not write keep their owners too.
+    #[test]
+    fn a_refused_edit_beside_a_sharing_copy_leaves_every_curves_owner() {
+        let owners = |b: &Brep| {
+            let edges = b.edges().iter().map(|(_, e)| e.curve.as_ref());
+            let trims = b.edgeuses().iter().map(|(_, u)| u.uv_trim_curve.as_ref());
+            edges
+                .chain(trims)
+                .map(|curve| curve.and_then(Curve::owner))
+                .collect::<Vec<_>>()
+        };
+        let mut b = block();
+        for e in b.edge_list().to_vec() {
+            let owner = crate::topology::loopuse::notify_ref(EntityRef::Edge(e));
+            let curve = b.edge_mut(e).unwrap().curve.as_mut().unwrap();
+            let _ = curve.set_owner(Some(owner), None);
+        }
+        let before = owners(&b);
+        assert!(before.iter().flatten().count() >= b.edge_list().len());
+        for made in ["before the edit", "in the edit", "after its writes"] {
+            let mut sharing = (made == "before the edit").then(|| b.clone_sharing_surface_caches());
+            let (r, _) = b.with_undo_log(
+                |b| {
+                    if made == "in the edit" {
+                        sharing = Some(b.clone_sharing_surface_caches());
+                    }
+                    let e = b.edge_list()[0];
+                    let eu = b.edge(e)?.edgeuses[0];
+                    b.edge_mut(e)?.tolerance = 0.25;
+                    b.edgeuse_mut(eu)?.uv_trim_curve = None;
+                    if made == "after its writes" {
+                        sharing = Some(b.clone_sharing_surface_caches());
+                    }
+                    Ok(())
+                },
+                |_| false,
+            );
+            r.unwrap();
+            assert_eq!(owners(&b), before, "a copy made {made}");
+            assert!(sharing.is_some());
+        }
     }
 
     /// An edit inside another one's log takes a copy, and the log goes on through it, kept
