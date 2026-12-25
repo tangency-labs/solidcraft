@@ -133,10 +133,34 @@ impl ForPrint {
 pub(super) struct Laid {
     pub bodies: Vec<String>,
     pub warnings: Vec<String>,
-    pub side_by_side: Option<Box<SideBySide>>,
+    /// `side_by_side`: the rows; `None` without it, or when nothing could be laid out.
+    rows: Option<Rows>,
+}
+
+/// The parts laid out in rows.
+#[derive(Debug, Default)]
+struct Rows {
+    /// Each part's bodies, with their boxes where they were laid.
+    parts: Vec<Vec<(String, Aabb3)>>,
+    /// How many parts could not be laid out and stay where they lie.
+    left: usize,
 }
 
 impl Laid {
+    /// How the parts of the written file are laid out: those of `skipped`, the bodies that could
+    /// not be meshed, are not in it.
+    pub(super) fn side_by_side(&self, skipped: &[String]) -> Option<Box<SideBySide>> {
+        let rows = self.rows.as_ref()?;
+        let (mut parts, mut whole) = (0, Aabb3::EMPTY);
+        for part in &rows.parts {
+            let mut written = part.iter().filter(|(name, _)| !skipped.contains(name)).peekable();
+            parts += usize::from(written.peek().is_some());
+            whole = written.fold(whole, |all, (_, b)| all.union(b));
+        }
+        let size = if parts == 0 { Vec2::ZERO } else { row_layout::footprint(&whole) };
+        Some(Box::new(SideBySide { parts, width: size.x, depth: size.y, left: rows.left }))
+    }
+
     /// Add what happened to an export's reply.
     pub(super) fn report(self, out: &mut serde_json::Value) {
         let Some(obj) = out.as_object_mut() else { return };
@@ -177,7 +201,7 @@ pub(super) fn copies_keep_print_faces(s: &mut Session, reply: &Value, sources: &
 pub(super) fn place_for_print(s: &Session, state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)], how: ForPrint) -> Laid {
     let mut laid = if how.lay { lay_on_print_faces(s, state, bodies, parts) } else { Laid::default() };
     if how.side_by_side {
-        laid.side_by_side = lay_side_by_side(state, bodies, parts, &mut laid.warnings);
+        laid.rows = lay_side_by_side(state, bodies, parts, &mut laid.warnings);
     }
     laid
 }
@@ -185,12 +209,7 @@ pub(super) fn place_for_print(s: &Session, state: &mut ModelState, bodies: &[Str
 /// Lay the named bodies out in rows, [`SIDE_GAP`] apart and each standing on Z = 0, the whole over
 /// the origin. A part is one body, or an object of `parts` with all its bodies. One whose size can't be
 /// measured stays where it was, with a warning.
-fn lay_side_by_side(
-    state: &mut ModelState,
-    bodies: &[String],
-    parts: &[(String, Vec<String>)],
-    warnings: &mut Vec<String>,
-) -> Option<Box<SideBySide>> {
+fn lay_side_by_side(state: &mut ModelState, bodies: &[String], parts: &[(String, Vec<String>)], warnings: &mut Vec<String>) -> Option<Rows> {
     // Each part's bodies, in the design's order; an object's stand where its first one does.
     let mut units: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
     for (i, b) in state.bodies.iter().enumerate().filter(|(_, b)| bodies.is_empty() || bodies.contains(&b.name)) {
@@ -201,29 +220,41 @@ fn lay_side_by_side(
         }
     }
     let name = |state: &ModelState, unit: &[usize]| unit.first().and_then(|i| state.bodies.get(*i)).map(|b| b.name.clone()).unwrap_or_default();
-    let mut placed: Vec<(Vec<usize>, Aabb3)> = Vec::new();
+    let mut rows = Rows::default();
+    // The bodies of each part that can be measured, their boxes, and the box round all of them.
+    let mut measured: Vec<(Vec<usize>, Vec<Aabb3>)> = Vec::new();
+    let mut whole = Vec::new();
     for (_, unit) in units {
         let boxes: std::result::Result<Vec<Aabb3>, _> = unit.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.body.exact_bounds()).collect();
         match boxes {
-            Ok(boxes) => placed.push((unit, boxes.iter().fold(Aabb3::EMPTY, |all, one| all.union(one)))),
-            Err(e) => warnings.push(format!("`{}` was not laid out beside the others: its size can't be measured ({e})", name(state, &unit))),
+            Ok(boxes) => {
+                whole.push(boxes.iter().fold(Aabb3::EMPTY, |all, one| all.union(one)));
+                measured.push((unit, boxes));
+            }
+            Err(e) => {
+                rows.left += 1;
+                warnings.push(format!("`{}` was not laid out beside the others: its size can't be measured ({e})", name(state, &unit)));
+            }
         }
     }
-    let sizes: Vec<Vec2> = placed.iter().map(|(_, b)| Vec2::new(b.max.x - b.min.x, b.max.y - b.min.y)).collect();
-    let Some(layout) = row_layout::rows(&sizes, SIDE_GAP) else {
+    let Some(places) = row_layout::on_the_bed(&whole, SIDE_GAP) else {
         warnings.push("the parts were not laid out side by side: one of them has no measurable size".into());
         return None;
     };
-    let mut parts_placed = 0;
-    for ((unit, b), at) in placed.into_iter().zip(&layout.centres) {
-        let by = Vec3::new(at.x - 0.5 * (b.min.x + b.max.x), at.y - 0.5 * (b.min.y + b.max.y), -b.min.z);
+    for ((unit, boxes), by) in measured.into_iter().zip(places) {
         let m = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [by.x, by.y, by.z, 1.]];
         match move_together(state, &unit, m) {
-            Ok(()) => parts_placed += 1,
-            Err(e) => warnings.push(format!("`{}` was not laid out beside the others: {e}", name(state, &unit))),
+            Ok(()) => {
+                let names = unit.iter().filter_map(|i| state.bodies.get(*i)).map(|b| b.name.clone());
+                rows.parts.push(names.zip(boxes.iter().map(|b| row_layout::moved(b, by))).collect());
+            }
+            Err(e) => {
+                rows.left += 1;
+                warnings.push(format!("`{}` was not laid out beside the others: {e}", name(state, &unit)));
+            }
         }
     }
-    Some(Box::new(SideBySide { parts: parts_placed, width: layout.size.x, depth: layout.size.y }))
+    Some(rows)
 }
 
 /// Move the bodies at `together` by `m`: all of them, or none when one can't be, as one part left
@@ -1062,7 +1093,7 @@ mod tests {
         let mut state = s.doc.painted(&s.world_state().unwrap());
         let parts = [("Box".to_string(), vec!["Tray".to_string(), "Insert".to_string()])];
         let laid = place_for_print(&s, &mut state, &[], &parts, ForPrint { lay: true, side_by_side: true });
-        assert_eq!(laid.side_by_side.map(|l| l.parts), Some(5), "{:?}", laid.warnings);
+        assert_eq!(laid.side_by_side(&[]).map(|l| (l.parts, l.left)), Some((5, 0)), "{:?}", laid.warnings);
         let at = |name: &str| state.body(name).expect("the body").body.exact_bounds().expect("a box");
         let (tray, insert) = (at("Tray"), at("Insert"));
         let from = insert.min - tray.min;
@@ -1070,6 +1101,35 @@ mod tests {
         for name in ["Lid", "Clip", "Pin", "Ball"] {
             assert!(beside(&tray, &at(name)) > SIDE_GAP - 1e-6, "{name}: {:?} and {tray:?}", at(name));
         }
+    }
+
+    /// The reply counts and measures the parts the file holds: a body that could not be meshed is
+    /// not in it, and an object counts while one of its bodies is. A part that was not laid out is
+    /// told apart, as the size does not cover it.
+    #[test]
+    fn the_layout_in_the_reply_is_of_the_bodies_in_the_file() {
+        let s = print_kit();
+        let mut state = s.doc.painted(&s.world_state().unwrap());
+        let parts = [("Box".to_string(), vec!["Tray".to_string(), "Insert".to_string()])];
+        let mut laid = place_for_print(&s, &mut state, &[], &parts, ForPrint { lay: true, side_by_side: true });
+        let reach = |names: &[&str]| {
+            let whole = names.iter().fold(Aabb3::EMPTY, |all, name| all.union(&state.body(name).unwrap().body.exact_bounds().unwrap()));
+            (whole.max.x - whole.min.x, whole.max.y - whole.min.y)
+        };
+        for (skipped, count, written) in [
+            (vec![], 5, vec!["Tray", "Insert", "Lid", "Clip", "Pin", "Ball"]),
+            (vec!["Insert", "Lid"], 4, vec!["Tray", "Clip", "Pin", "Ball"]),
+            (vec!["Tray", "Lid", "Clip", "Pin"], 2, vec!["Insert", "Ball"]),
+        ] {
+            let skipped: Vec<String> = skipped.into_iter().map(String::from).collect();
+            let of = laid.side_by_side(&skipped).unwrap();
+            let (width, depth) = reach(&written);
+            assert_eq!((of.parts, of.left), (count, 0), "without {skipped:?}");
+            assert!(near(of.width, width) && near(of.depth, depth), "without {skipped:?}: {of:?} for {width} x {depth}");
+        }
+        laid.rows.as_mut().unwrap().left = 1;
+        assert_eq!(laid.side_by_side(&[]).unwrap().left, 1);
+        assert!(Laid::default().side_by_side(&[]).is_none());
     }
 
     /// `lay_on_print_faces: false` keeps each part turned as it lies in the design; only the parts named are laid

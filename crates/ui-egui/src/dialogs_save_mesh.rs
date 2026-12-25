@@ -1050,6 +1050,17 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
             }
             None => {
                 let mut line = tr!("ui.saved_to", path = path);
+                // A part left out of the rows is said plainly, and stays until it is dismissed: the size
+                // would not cover it.
+                let left: Vec<&str> = result
+                    .get("warnings")
+                    .and_then(Value::as_array)
+                    .map_or(Vec::new(), |all| all.iter().filter_map(Value::as_str).filter(|w| w.contains("not laid out")).collect());
+                if !left.is_empty() {
+                    line = format!("{line}{skipped_suffix}\n{}", left.join("\n"));
+                    app.set_localized_status_sticky(line);
+                    return;
+                }
                 // How much of the printer's bed the parts laid out side by side take.
                 if let Some(laid) = result.get("side_by_side") {
                     let size = |key: &str| crate::prefs::show_mm(app, laid.get(key).and_then(Value::as_f64).unwrap_or_default(), 1);
@@ -2354,6 +2365,25 @@ mod tests {
         // Nothing skipped: the plain, passing message.
         report(&mut h.app, &json!({"path": "/tmp/out.3mf"}));
         assert!(h.app.status.as_ref().is_some_and(|s| !s.2) && h.app.status_sticky_at != h.app.status.as_ref().map(|s| s.1));
+    }
+
+    /// The size of the rows is said only when they hold every part: a part left out of them is named
+    /// instead, in a warning that stays, as the size would not cover it.
+    #[test]
+    fn a_part_left_out_of_the_rows_is_named_instead_of_their_size() {
+        let mut h = crate::scenario::Harness::new();
+        let warning = "`Ball` was not laid out beside the others: its size can't be measured";
+        let laid = json!({"parts": 2, "width": 45.0, "depth": 30.0});
+        let mut result = json!({"path": "/tmp/out.stl", "side_by_side": laid, "warnings": ["`Lid`: a face was meshed short of its angle"]});
+        let size = tr!("ui.save_mesh_laid_out", width = &crate::prefs::show_mm(&h.app, 45.0, 1), depth = &crate::prefs::show_mm(&h.app, 30.0, 1));
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(&size) && !sticky, "{said}");
+        result["side_by_side"]["left"] = json!(1);
+        result["warnings"] = json!([warning]);
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(warning) && !said.contains(&size) && sticky, "{said}");
     }
 
     /// #22558: a send to a slicer whose own one-window setting is off names that setting in the

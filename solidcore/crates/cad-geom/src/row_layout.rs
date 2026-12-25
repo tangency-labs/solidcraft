@@ -6,7 +6,9 @@
 //! ones after it. The rows are as wide as the side of the square that the boxes and their gaps
 //! would fill, or as the widest box, so the whole is about as wide as it is deep, as a print bed is.
 
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
+
+use crate::values::Aabb3;
 
 /// One row: where along y it starts, and how far along x it is filled (its next box's start).
 struct Row {
@@ -69,6 +71,34 @@ pub fn rows(sizes: &[Vec2], gap: f64) -> Option<RowLayout> {
     Some(RowLayout { centres, size })
 }
 
+/// How far each part goes, given its box, so that all of them stand on z = 0, seen from above in
+/// [`rows`] `gap` apart. `None` when a box is empty or not finite.
+#[must_use]
+pub fn on_the_bed(boxes: &[Aabb3], gap: f64) -> Option<Vec<Vec3>> {
+    let sizes: Vec<Vec2> = boxes.iter().map(footprint).collect();
+    let layout = rows(&sizes, gap)?;
+    let to = boxes.iter().zip(layout.centres).map(|(b, at)| {
+        let (x, y) = (0.5 * (b.min.x + b.max.x), 0.5 * (b.min.y + b.max.y));
+        Vec3::new(at.x - x, at.y - y, -b.min.z)
+    });
+    Some(to.collect())
+}
+
+/// `b` moved `by`.
+#[must_use]
+pub fn moved(b: &Aabb3, by: Vec3) -> Aabb3 {
+    Aabb3 {
+        min: b.min + by,
+        max: b.max + by,
+    }
+}
+
+/// How far `b` reaches along x and y.
+#[must_use]
+pub fn footprint(b: &Aabb3) -> Vec2 {
+    Vec2::new(b.max.x - b.min.x, b.max.y - b.min.y)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,6 +143,45 @@ mod tests {
             "{size:?} for {right} {left} {back} {front}"
         );
         (at, size)
+    }
+
+    /// Parts anywhere in space come to stand on z = 0 in the rows their boxes give, each moved
+    /// without a turn; one without a box places none.
+    #[test]
+    fn parts_from_anywhere_stand_on_the_bed_in_their_rows() {
+        let of = |x: f64, y: f64, z: f64, w: f64, d: f64| Aabb3 {
+            min: Vec3::new(x, y, z),
+            max: Vec3::new(x + w, y + d, z + 7.0),
+        };
+        let boxes = [
+            of(1000.0, -700.0, 300.0, 30.0, 8.0),
+            of(0.0, 0.0, 0.0, 20.0, 10.0),
+            of(5.0, 5.0, -40.0, 6.0, 30.0),
+        ];
+        let by = on_the_bed(&boxes, 5.0).expect("boxes that can be laid out");
+        let there: Vec<Aabb3> = boxes.iter().zip(&by).map(|(b, by)| moved(b, *by)).collect();
+        let sizes: Vec<Vec2> = boxes.iter().map(footprint).collect();
+        let RowLayout { centres, size } = rows(&sizes, 5.0).expect("the same boxes from above");
+        for ((b, from), at) in there.iter().zip(&boxes).zip(&centres) {
+            assert!(
+                b.min.z.abs() < 1e-12 && (b.max.z - 7.0).abs() < 1e-9,
+                "{b:?}"
+            );
+            assert!(
+                (b.min.x + b.max.x - 2.0 * at.x).abs() < 1e-9,
+                "{b:?} {at:?}"
+            );
+            assert!(
+                (b.min.y + b.max.y - 2.0 * at.y).abs() < 1e-9,
+                "{b:?} {at:?}"
+            );
+            let (now, was) = (footprint(b), footprint(from));
+            assert!((now.x - was.x).abs() < 1e-9 && (now.y - was.y).abs() < 1e-9);
+        }
+        let whole = there.iter().fold(Aabb3::EMPTY, |all, b| all.union(b));
+        let reach = footprint(&whole);
+        assert!((reach.x - size.x).abs() < 1e-9 && (reach.y - size.y).abs() < 1e-9);
+        assert_eq!(on_the_bed(&[Aabb3::EMPTY], 5.0), None);
     }
 
     /// Four equal squares go two by two: a 2 x 2 square of 10 mm boxes and one 5 mm gap is

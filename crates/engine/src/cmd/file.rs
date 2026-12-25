@@ -5474,12 +5474,13 @@ fn export_laid(
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, how)?;
     let skipped = skipped_from_warnings(&laid.warnings);
+    let side_by_side = laid.side_by_side(&skipped);
     let reply = ExportResult {
         path: path.to_string(),
         bytes,
         format: format!("{format:?}"),
         print_faces: laid.bodies,
-        side_by_side: laid.side_by_side,
+        side_by_side,
         skipped,
         warnings: laid.warnings,
         ..ExportResult::default()
@@ -5499,13 +5500,15 @@ fn export_laid_to(
     how: print_face::ForPrint,
 ) -> Result<Value> {
     let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, how)?;
+    let skipped = skipped_from_warnings(&laid.warnings);
+    let side_by_side = laid.side_by_side(&skipped);
     let reply = SaveMeshResult {
         path: path.to_string(),
         bytes,
         format: format!("{format:?}"),
         print_faces: laid.bodies,
-        side_by_side: laid.side_by_side,
-        skipped: skipped_from_warnings(&laid.warnings),
+        side_by_side,
+        skipped,
         warnings: laid.warnings,
         delivery: SlicerDelivery::default(),
         param_warnings: Vec::new(),
@@ -6085,17 +6088,18 @@ fn export_face_solids(s: &Session, path: &str, bodies: &[String], quality: solid
     let laid = print_face::place_for_print(s, &mut state, bodies, &[], how);
     let (bytes, notes) = solidcraft_io::export_stl_face_solids(&state, bodies, quality)?;
     solidcraft_io::vfs::write(path, &bytes).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let mut warnings = laid.warnings;
-    warnings.extend(notes);
-    let skipped = skipped_from_warnings(&warnings);
+    let mut laid = laid;
+    laid.warnings.extend(notes);
+    let skipped = skipped_from_warnings(&laid.warnings);
+    let side_by_side = laid.side_by_side(&skipped);
     let reply = ExportResult {
         path: path.to_string(),
         bytes: bytes.len(),
         format: format!("{:?}", Format::STL_ASCII),
         print_faces: laid.bodies,
-        side_by_side: laid.side_by_side,
+        side_by_side,
         skipped,
-        warnings,
+        warnings: laid.warnings,
         ..ExportResult::default()
     };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
