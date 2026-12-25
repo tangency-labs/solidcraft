@@ -1571,30 +1571,30 @@ fn a_sheet_loft_between_bent_loops_about_one_plane_is_the_band_between_them() {
     use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
     let quad = |h: f64| {
         let c = [Vec3::new(-h, -h, 0.0), Vec3::new(h, -h, 4.0), Vec3::new(h, h, 0.0), Vec3::new(-h, h, 4.0)];
-        SpaceLoftSection::Space(PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![c[k], c[(k + 1) % 4]])).collect() })
+        PointPath { pieces: (0..4).map(|k| PointPiece::Polyline(vec![c[k], c[(k + 1) % 4]])).collect() }
     };
     // The outer one also drawn the other way round.
     let back = |h: f64| {
-        let SpaceLoftSection::Space(mut path) = quad(h) else { unreachable!() };
+        let mut path = quad(h);
         path.pieces.reverse();
         for piece in &mut path.pieces {
             if let PointPiece::Polyline(points) = piece {
                 points.reverse();
             }
         }
-        SpaceLoftSection::Space(path)
+        path
     };
     for outer in [quad(20.0), back(20.0)] {
-        let b = loft_sheet_space_with_rails(&[quad(10.0), outer], &[], RailFit::Scale).unwrap();
+        let b = loft_sheet_space_with_rails(&[quad(10.0), outer].map(SpaceLoftSection::Space), &[], RailFit::Scale).unwrap();
         assert_eq!(b.face_count(), 4);
         let m = measure(&b).unwrap();
-        assert!(close(m.area, 1214.677_14, 1e-6), "area {}", m.area);
+        assert!(close(m.area, 1_214.677_14, 1e-6), "area {}", m.area);
     }
     // Not one inside the next, seen square to the plane.
     let bent = |sections: &[SpaceLoftSection]| loft_sheet_space_with_rails(sections, &[], RailFit::Scale).unwrap_err().to_string();
-    let e = bent(&[quad(10.0), quad(20.0), quad(15.0)]);
+    let e = bent(&[quad(10.0), quad(20.0), quad(15.0)].map(SpaceLoftSection::Space));
     assert!(e.contains("sections 1 and 3 both lie inside section 2"), "{e}");
-    let e = bent(&[quad(10.0), quad(10.0)]);
+    let e = bent(&[quad(10.0), quad(10.0)].map(SpaceLoftSection::Space));
     assert!(e.contains("sections 1 and 2 cross, touch or lie beside each other"), "{e}");
 }
 
