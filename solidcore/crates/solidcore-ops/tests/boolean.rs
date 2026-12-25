@@ -21372,6 +21372,60 @@ fn coaxial_tori_cross_in_stored_circles() {
     }
 }
 
+/// solidcraft#29892: two rings about one axis (R 30000, tubes r₁ 8000 and r₂ 6000) a hair
+/// `g` = 2.1e-5 past touching, turned: what they share, their join and both cuts are right. By
+/// hand, the tubes' sections share a lens of chord c = 2 √(2 g r₁ r₂ / (r₁ + r₂)) and depth `g`,
+/// two parabolic segments of area 2/3 c g to a relative (c / r₂)², and the lens turned about the
+/// axis at the tubes' contact ρ is 2 π ρ times that (Pappus). At this turn the side of the thin
+/// band was read by a ray that slipped past its edges, and all four were refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn coaxial_tori_a_hair_past_touching_keep_their_lens() {
+    all_fixes();
+    session::set_thread_certify(false);
+    let axis = [
+        0.319_881_481_675_602_2,
+        0.135_593_309_422_090_75,
+        -0.937_704_800_094_884_1,
+    ];
+    let turn = solidcore_ops::affine::rotation([0.0; 3], axis, 1.486_439_303_548_522_2).unwrap();
+    let (major, r1, r2, g) = (30000.0_f64, 8000.0_f64, 6000.0_f64, 2.1e-5_f64);
+    let toward = 128.493_335_629_657_05_f64.to_radians();
+    let (up, out) = (det::sin(toward), det::cos(toward));
+    let apart = r1 + r2 - g;
+    let (ring, z) = (major + apart * out, apart * up);
+    let chord = 2.0 * (2.0 * g * r1 * r2 / (r1 + r2)).sqrt();
+    let lens = TAU * (major + r1 * out) * (2.0 / 3.0) * chord * g;
+    let (va, vb) = (TAU * PI * major * r1 * r1, TAU * PI * ring * r2 * r2);
+    let made = |major: f64, minor: f64, z: f64| {
+        let d = solidcore_ops::make_torus([0.0, 0.0, z], major, minor).unwrap();
+        d.transform(&turn).unwrap();
+        d
+    };
+    let mut failures = Vec::new();
+    // (a cut or a join is some 1e13 times the lens, so its volume shows the lens to a tenth only)
+    for (what, op, swap, want, near) in [
+        ("shared", BooleanOp::Intersect, false, lens, 1e-2),
+        ("first cut", BooleanOp::Subtract, false, va - lens, 0.1),
+        ("second cut", BooleanOp::Subtract, true, vb - lens, 0.1),
+        ("join", BooleanOp::Union, false, va + vb - lens, 0.1),
+    ] {
+        let (a, b) = (made(major, r1, 0.0), made(ring, r2, z));
+        let (a, b) = if swap { (b, a) } else { (a, b) };
+        match boolean(a, b, op) {
+            Ok(Some(d)) => {
+                let (got, report) = (volume(&d), d.check(CheckLevel::All).unwrap());
+                if (got - want).abs() > near * lens || report.failures != 0 {
+                    failures.push(format!("{what}: {got}, not {want}; {}", report.text));
+                }
+            }
+            Ok(None) => failures.push(format!("{what}: empty")),
+            Err(e) => failures.push(format!("{what}: {e}")),
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// solidcraft#29892: a shaft (radius r₁ to z 10, 8.1 to z 20) with two round grooves that overlap,
 /// shelled 0.5 inward with its top open. The grooves are tori about the shaft's axis, and so are
 /// their offsets, which cross in circles that start on the tori's seam and may run either way
