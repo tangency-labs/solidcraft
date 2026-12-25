@@ -81,6 +81,7 @@ const ON_THE_WINDOW: &[(&str, &str)] = &[
     ("design_notes.list", "lists records"),
     ("document.list", "lists the open designs, which a copy has not"),
     ("document.revision", "reads a counter"),
+    ("document.standards", "reads the records of tolerances, welds and drawings, no geometry computed"),
     ("engine.commands", "lists the commands"),
     ("engine.describe", "describes one command and its schemas"),
     ("explode.list", "lists records"),
