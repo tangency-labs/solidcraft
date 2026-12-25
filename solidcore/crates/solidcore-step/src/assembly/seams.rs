@@ -3785,7 +3785,7 @@ impl Assembly<'_> {
     }
 
     /// Where vertex `v` goes when it is moved round the surface to parameter `u` (in direction `d`), at its own height
-    /// and as far off the surface as it is. `None` when that is further than its reach ([`Self::reach`]), or the surface
+    /// and as far off the surface as it is. `None` when that is further than its reach ([`Self::within_reach`]), or the surface
     /// cannot place it, or an end of an edge at it would be over [`super::MAX_TOLERANCE`] away.
     fn at_angle(&self, v: u32, u: f64, d: usize, eval: &SurfaceEval) -> R<Option<Vec3>> {
         let p = self.vpoint(v)?;
@@ -3800,7 +3800,7 @@ impl Assembly<'_> {
             return Ok(Some(p));
         }
         let on = p + (is - was);
-        Ok((gap <= self.reach(v) && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
+        Ok((self.within_reach(v, gap) && self.farthest_end(v, on)? <= super::MAX_TOLERANCE).then_some(on))
     }
 
     /// How far `on` is from vertex `v` or from the end of an edge at it, at most.
@@ -3833,11 +3833,12 @@ impl Assembly<'_> {
         Ok(())
     }
 
-    /// How far vertex `v` may be moved round its circle (mm): the tolerance, or [`SHORT_PIECE`] where whole circles that
-    /// may start elsewhere are all that ends there, for they stay the same circles.
-    fn reach(&self, v: u32) -> f64 {
+    /// Vertex `v` may be moved `gap` (mm) round its circle: within the tolerance, or within [`SHORT_PIECE`] where whole
+    /// circles that may start elsewhere are all that ends there, for they stay the same circles.
+    fn within_reach(&self, v: u32, gap: f64) -> bool {
         let mut at_v = self.edges.iter().zip(0..).filter(|(x, _)| x.vertices.contains(&v));
-        if at_v.all(|(x, e)| x.vertices == [v, v] && self.may_start_elsewhere(e)) { self.tol.max(SHORT_PIECE) } else { self.tol }
+        // the edges are gone through only for a gap that needs it: a plate has a wall for each of its holes
+        gap <= self.tol || gap <= SHORT_PIECE && at_v.all(|(x, e)| x.vertices == [v, v] && self.may_start_elsewhere(e))
     }
 
     /// Edge `e` is a whole circle that no face's own pcurve follows, so it may start at any of its points.
@@ -3888,7 +3889,8 @@ impl Assembly<'_> {
         };
         let out = pa - ax.origin;
         let radius = (out - ax.z * out.dot(ax.z)).len();
-        Ok((wrap(ua - ub).abs() * radius <= self.reach(ends[0]).max(self.reach(ends[1]))).then_some(ends))
+        let gap = wrap(ua - ub).abs() * radius;
+        Ok(ends.iter().any(|v| self.within_reach(*v, gap)).then_some(ends))
     }
 
     /// Both loops of face `fi` go once round its axis, not round a torus's tube.
@@ -3924,8 +3926,8 @@ impl Assembly<'_> {
     /// are already. It is the angle of the ones a seam of the file ends at, which stay; else the quarter line of a
     /// wall's surface that one of them is nearest to, where that is within its reach, and else that vertex's own
     /// angle. Seated one wall at a time ([`Self::seat_on_ruling`]), a vertex between two walls would leave the first
-    /// one's seam for the second's. A run of walls with a vertex that is further than the tolerance from there is left
-    /// to that.
+    /// one's seam for the second's. A run of walls with a vertex that is out of reach of every angle tried is left to
+    /// that.
     fn align_wall_starts(&mut self) -> R<()> {
         self.seam_ends = self.seam_ends_as_written();
         let mut walls: Vec<(usize, [u32; 2])> = Vec::new();
@@ -3972,7 +3974,7 @@ impl Assembly<'_> {
     }
 
     /// Where the vertices of `run`, walls joined at them, go to be at one angle ([`Self::align_wall_starts`]); `None`
-    /// when they are, or no angle tried is within the tolerance of all of them.
+    /// when they are, or no angle tried is within reach of all of them.
     fn seats_at_one_angle(&self, run: &[(usize, [u32; 2])]) -> R<Option<BTreeMap<u32, Vec3>>> {
         let mut kept = BTreeMap::new();
         for v in run.iter().flat_map(|(_, ends)| ends).filter(|v| self.seam_ends.contains(v)) {
@@ -4006,7 +4008,7 @@ impl Assembly<'_> {
             return Ok(at_own);
         }
         if let Some(&(off, fi, v, quarter)) = starts.first()
-            && off <= self.reach(v)
+            && self.within_reach(v, off)
             && let Some(on) = self.at_angle(v, quarter, 0, &self.surface_of(fi)?)?
             && let Some(seats) = self.seated_along(run, BTreeMap::from([(v, on)]))?
         {
