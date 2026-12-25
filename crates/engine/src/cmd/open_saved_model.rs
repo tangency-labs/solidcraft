@@ -128,6 +128,18 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         }
         slides = false;
         if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1], &mut slides) {
+            // Or it is where a face that closes on itself closes: a hole's seam can stand anywhere
+            // round it, and carries its two ends along. Then the bodies are compared by what they
+            // are apart from their seams.
+            let or_seam = |x: &solidcraft_kernel::Body, split: Vec<usize>| [split, seam_ends(x)].concat();
+            let ends = (or_seam(a, split.0), or_seam(b, split.1));
+            if saved.is_closed()
+                && rebuilt.is_closed()
+                && moved_vertex(a, b, [&ends.0, &ends.1], &mut false).is_none()
+                && divided_otherwise(a, b).is_ok()
+            {
+                return None;
+            }
             return Some(with_volume(moved, saved, rebuilt));
         }
     }
@@ -452,6 +464,18 @@ fn split_vertices(body: &solidcraft_kernel::Body) -> Vec<usize> {
             [e, f] if e != f && faces(*e).is_some() && faces(*e) == faces(*f) => Some(v),
             _ => None,
         })
+        .collect()
+}
+
+/// The vertices of `body` a seam ends at: an edge with one face on both sides, along which a face
+/// that goes all the way round (a hole's wall) closes on itself.
+fn seam_ends(body: &solidcraft_kernel::Body) -> Vec<usize> {
+    let topology = body.topology();
+    (0..body.edge_count())
+        .filter(|e| topology.edge_face_pair(*e).is_some_and(|[f, g]| f == g))
+        .filter_map(|e| topology.edge_vertices(e))
+        .flatten()
+        .filter_map(|v| usize::try_from(v).ok())
         .collect()
 }
 

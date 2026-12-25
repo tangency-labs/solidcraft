@@ -237,6 +237,39 @@ fn a_face_beside_a_gentle_variable_round_is_pushed_in() {
     }
 }
 
+/// SolidCraft 0.72.0 saved `push-beside-variable-round-and-hole-0.72.0.sc`: a block 35.94 x 58.5 x
+/// 31.97 with a hole of radius 3 through it, its edge at the origin rounded from 1.551 to 4.86, and
+/// its bottom pulled 0.305 out. The hole's wall closes on itself along a seam. 0.72.0 left that where
+/// the hole had it, 35 degrees round, and this build puts it at 0. The shape is the same: it opens and
+/// rechecks with nothing said to have come out differently, and follows another radius of the round.
+///
+/// The bottom's outline is swept straight, so with k and A as in
+/// [`a_linear_variable_round_saved_by_0_67_1_is_rebuilt_on_its_cone`] the volume is
+/// (L W - 9 pi) (H + d) - A (r1^3 - r0^3) / (3 k) - d A r0^2.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form
+fn a_holes_seam_in_another_place_than_0_72_0_put_it_is_no_difference() {
+    let left = |r0: f64| {
+        let (l, w, h, r1, d) = (35.94, 58.5, 31.97, 4.86_f64, 0.305);
+        let k = (r1 - r0) / h;
+        let q = (1.0 + k * k) / 2.0;
+        let area = 1.0 / (1.0 - k * k) - q.sqrt() * q.sqrt().acos() * 2.0_f64.sqrt() / (1.0 - k * k).powf(1.5);
+        (l * w - 9.0 * std::f64::consts::PI) * (h + d) - area * (r1.powi(3) - r0.powi(3)) / (3.0 * k) - d * area * r0 * r0
+    };
+    let near = |got: f64, want: f64| ((got - want) / want).abs() < 1e-8;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/push-beside-variable-round-and-hole-0.72.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let got = volume(&mut opened);
+    assert!(near(got, left(1.551)), "{got} vs {}", left(1.551));
+    run(&mut opened, "timeline.edit", json!({"feature": "Fillet1", "set": {"radius": 1.5045}}));
+    let got = volume(&mut opened);
+    assert!(near(got, left(1.5045)), "{got} vs {}", left(1.5045));
+}
+
 /// SolidCraft 0.70.0 saved `offset-face-beside-variable-round-0.70.0.sc`: a block 31.83 x 41.82 x
 /// 31.88 with its edge at the origin rounded from 2.645 to 8.673 and its bottom moved 0.12 out by
 /// Offset Face. It opens and rechecks with nothing said to have come out differently, and follows
