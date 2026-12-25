@@ -1,7 +1,7 @@
 //! A fillet's radius law (`SmFilletLaw` and its kinds): constant, linear, B-spline, and the
 //! law of control radii (`radii`). The surface intersector names it.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use crate::blend::fillet_section::section::GN_SHORT_PIECES;
@@ -108,6 +108,32 @@ impl ProofWork {
     }
 }
 
+/// How a law fitted along its edge's length ([`FilletLaw::along_arc_length`]) goes on past the end
+/// of its fit (not upstream, solidcraft#38863), and whether one of a fillet's laws ran away there:
+/// every law of the fillet carries a clone.
+#[derive(Debug, Clone, Default)]
+pub struct PastFit {
+    straight: bool,
+    ran_away: Arc<AtomicBool>,
+}
+
+impl PastFit {
+    /// Straight on from the fit's end, in place of its last piece's polynomial.
+    #[must_use]
+    pub fn straight() -> Self {
+        Self {
+            straight: true,
+            ran_away: Arc::default(),
+        }
+    }
+
+    /// Whether the last piece's polynomial left the straight line for one of the laws.
+    #[must_use]
+    pub fn ran_away(&self) -> bool {
+        self.ran_away.load(Ordering::Relaxed)
+    }
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -135,13 +161,15 @@ pub struct FilletLaw {
     pub short_proof: bool,
     /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
     pub proof_work: Option<ProofWork>,
+    /// Not upstream: how the law goes on past its fit along the edge's length.
+    pub past_fit: PastFit,
 }
 
 impl FilletLaw {
     /// A law of `kind` with the default edge map `[0, 1]`, no arc length and no
     /// extended edge curve (`SmFilletLaw::SmFilletLaw`).
     #[must_use]
-    pub const fn new(kind: FilletLawKind) -> Self {
+    pub fn new(kind: FilletLawKind) -> Self {
         Self {
             kind,
             edge_map: Extent1d::from_raw(0.0, 1.0),
@@ -152,6 +180,7 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: false,
             proof_work: None,
+            past_fit: PastFit::default(),
         }
     }
 
@@ -166,6 +195,13 @@ impl FilletLaw {
     #[must_use]
     pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
         self.run_on = run_on;
+        self
+    }
+
+    /// This law going on past its fit as `past_fit` says, the whole fillet's.
+    #[must_use]
+    pub fn with_past_fit(mut self, past_fit: &PastFit) -> Self {
+        self.past_fit = past_fit.clone();
         self
     }
 
