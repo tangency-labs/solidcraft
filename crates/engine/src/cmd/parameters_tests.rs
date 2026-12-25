@@ -3067,6 +3067,46 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
 
+/// The JSON path of every negative zero in `v`.
+fn negative_zeros(v: &Value, at: &str, out: &mut Vec<String>) {
+    match v {
+        Value::Number(n) => {
+            if n.as_f64().is_some_and(|f| f == 0.0 && f.is_sign_negative()) {
+                out.push(at.to_string());
+            }
+        }
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| negative_zeros(x, &format!("{at}[{i}]"), out)),
+        Value::Object(m) => m.iter().for_each(|(k, x)| negative_zeros(x, &format!("{at}.{k}"), out)),
+        _ => {}
+    }
+}
+
+/// A value that works out to negative zero (`-0`, `0 * -3`, the negative of a zero parameter) is reported as 0, not
+/// `-0.0`, by the commands that report parameters and expressions, and in the exported table. Other values read as before.
+#[test]
+fn a_value_that_works_out_to_negative_zero_is_reported_as_zero() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "gap", "expression": "0 mm"}));
+    let mut found = Vec::new();
+    for expression in ["-0", "-0 mm", "0 * -3", "-(5 mm - 5 mm)", "-gap"] {
+        let reply = run(&mut s, "expr.evaluate", json!({"expression": expression}));
+        assert_eq!((reply["ok"].as_bool(), reply["value"].as_f64()), (Some(true), Some(0.0)), "{expression}: {reply}");
+        negative_zeros(&reply, expression, &mut found);
+    }
+    negative_zeros(&run(&mut s, "expr.evaluate", json!({"expression": "-0 deg", "kind": "angle"})), "-0 deg", &mut found);
+    negative_zeros(&run(&mut s, "parameters.add", json!({"name": "back", "expression": "-gap"})), "parameters.add", &mut found);
+    run(&mut s, "parameters.add", json!({"name": "turn", "expression": "-0 deg"}));
+    negative_zeros(&run(&mut s, "parameters.list", json!({})), "parameters.list", &mut found);
+    assert!(found.is_empty(), "negative zero in: {found:?}");
+    let exported = run(&mut s, "parameters.export", json!({}));
+    let text = exported["text"].as_str().unwrap_or_default();
+    assert!(text.lines().any(|l| l.starts_with("back,") && l.ends_with(",0,,false")), "{text}");
+    assert!(text.lines().any(|l| l.starts_with("turn,") && l.ends_with(",0,,false")), "{text}");
+    // Nothing else changes: a value that is not zero reads as it did, and the zero still adds up.
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-gap + 5 mm"}))["value"], json!(5.0));
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "-0.1 - 0.2"}))["value"], json!(-0.3));
+}
+
 /// #23248: a 10 x `E` rectangle with its two top corners rounded r 1. `E` from 3 to 2 would turn
 /// the rounds' corners over, and from 2 to 2.2 the sketch conflicts. Either change, one value or
 /// in `changes`, is refused with the values as they were, so the solid still matches `E`: the
