@@ -8306,6 +8306,48 @@ fn a_turned_groove_moves_down_past_the_height_of_its_ends() {
     }
 }
 
+/// solidcraft#39008: a ball's hollow (radius 21) in the end of a pin of radius 20, cut deeper
+/// past the height of the ball's centre over its rim. Two circles of the ball lie on the pin's
+/// side; at just twice that height the wrong one comes to lie on the old rim. With `z` the rim's
+/// height, V = pi 400 z less the ball's cap below the rim.
+#[test]
+fn a_pins_hollow_end_moves_down_past_its_rim() {
+    all_fixes();
+    let (h, r) = (20.0_f64, 21.0_f64);
+    let c = (r * r - h * h).sqrt();
+    let rim = 20.0 + 3.0 * c;
+    let cap = PI * (r - c) * (r - c) * (2.0 * r + c) / 3.0;
+    let hollow = |z: f64| PI * h * h * z - cap;
+    for step in [0.5, 1.05, 1.2, 1.5, 1.9, 2.0] {
+        let b = crate::boolean::boolean(
+            make_cylinder([0.0; 3], h, rim + 2.0).unwrap(),
+            make_sphere([0.0, 0.0, rim + c], r).unwrap(),
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(rel(volume(&b), hollow(rim)) < 1e-9);
+        let counts = b.counts().unwrap();
+        let o = order(&b);
+        // (off the pole and off the seam)
+        let face = through(&b, &o, [3.0, 2.0, rim + c - (r * r - 13.0).sqrt()]);
+        assert!(transform_face(
+            &b,
+            &o,
+            face,
+            [0.0, 0.0, -step * c],
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            0.0
+        )
+        .unwrap());
+        let (got, want) = (volume(&b), hollow(rim - step * c));
+        assert!(rel(got, want) < 1e-9, "{step} c: {got} vs {want}");
+        assert_eq!(b.counts().unwrap(), counts, "{step} c");
+        b.check_solid().unwrap();
+    }
+}
+
 /// The upper half of a cylinder's side (r 50, z 0 to 100, split at z = 50) moved out 4:
 /// the cylinder r 54 beside the cylinder r 50 never meets it, and the annulus at z = 50
 /// closes the step. V = 2500 pi 100 + (54² - 50²) pi 50 = 850743.291. The step is one face

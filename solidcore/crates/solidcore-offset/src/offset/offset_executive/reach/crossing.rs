@@ -136,33 +136,45 @@ pub(super) fn radical_rises_at(
     turn(up, plane, radical.normal(), sine)
 }
 
+/// How two surfaces cross at a meeting before a move, and which of them stay.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Sense {
+    /// The sign of `(grad a x grad b) . n`, `n` the normal of the section they are met in.
+    pub turn: bool,
+    /// Whether `a`, and whether `b`, stays where it is.
+    pub stays: [bool; 2],
+}
+
 /// The displacement from `p` of the crossing of `a`, `b` and the plane `normal . d = height`
-/// nearest `p` along the surface that holds `p` (the nearer of the two), of those where
-/// `(grad a x grad b) . normal` has the sign `sense`: taken on that surface's tangent line in
+/// nearest `p` along the surface that holds `p` (the one that stays, else the nearer of the
+/// two: where the moved surface's other crossing comes to lie on `p`, both hold it, and only
+/// the one that stays leads to the corner moved), of those where
+/// `(grad a x grad b) . normal` has the sign of `sense`: taken on that surface's tangent line in
 /// the plane, exact where the surface is ruled along it, a start for Newton's method elsewhere.
 pub(super) fn crossing_near(
     p: Vec3,
     (normal, height): (Vec3, f64),
     [a, b]: [&Implicit; 2],
-    sense: bool,
+    sense: Sense,
 ) -> Option<[f64; 3]> {
     let square = normal.length_squared();
     let base = p + normal * (height / square);
     let ((fa, ga), (fb, gb)) = (value_and_normal(a, base)?, value_and_normal(b, base)?);
     // the distances to first order
     let near = |f: f64, g: Vec3| f.abs() / g.length();
-    let (kept, other) = if near(fa, ga) <= near(fb, gb) {
-        (ga, b)
-    } else {
-        (gb, a)
+    let first = match sense.stays {
+        [true, false] => true,
+        [false, true] => false,
+        _ => near(fa, ga) <= near(fb, gb),
     };
+    let (kept, other) = if first { (ga, b) } else { (gb, a) };
     let along = normal.cross(kept).unitize().ok()?;
     let value = |s: f64| value_and_normal(other, base + along * s).map(|(f, _)| f);
     let mut best: Option<f64> = None;
     for s in line_roots(other, base, &value)? {
         let x = base + along * s;
         let ((_, ga), (_, gb)) = (value_and_normal(a, x)?, value_and_normal(b, x)?);
-        if turn(ga, gb, normal, 0.0) == Some(sense) && best.is_none_or(|b| s.abs() < b.abs()) {
+        if turn(ga, gb, normal, 0.0) == Some(sense.turn) && best.is_none_or(|b| s.abs() < b.abs()) {
             best = Some(s);
         }
     }
@@ -257,8 +269,13 @@ mod tests {
         };
         let sense = corner_turn(p, [Some(side), Some(round(0.0)), Some(plane_z())], 1e-3).unwrap();
         for up in [0.5, 0.9 * c, 1.1 * c, 2.0 * c, 5.0 * c] {
-            let near =
-                |sense| crossing_near(p, (Vec3::Z, 0.0), [&side, &round(up)], sense).unwrap();
+            let near = |turn| {
+                let sense = Sense {
+                    turn,
+                    stays: [true, false],
+                };
+                crossing_near(p, (Vec3::Z, 0.0), [&side, &round(up)], sense).unwrap()
+            };
             let [x, y, z] = near(sense);
             assert!(
                 (y - up).abs() < 1e-9 && x.abs() < 1e-9 && z == 0.0,
@@ -299,13 +316,59 @@ mod tests {
             origin: Vec3::ZERO,
             normal,
         };
-        let sense = corner_turn(p, [Some(side), Some(ring(0.0)), Some(across)], 1e-3).unwrap();
+        let turn = corner_turn(p, [Some(side), Some(ring(0.0)), Some(across)], 1e-3).unwrap();
+        let sense = Sense {
+            turn,
+            stays: [true, false],
+        };
         for up in [0.5, 1.1 * c, 2.0 * c, 5.0 * c] {
             let [x, y, z] = crossing_near(p, (normal, 0.0), [&side, &ring(up)], sense).unwrap();
             assert!(
                 (z - up).abs() < 1e-8 && x.abs() < 1e-9 && y.abs() < 1e-9,
                 "{up}: {x} {y} {z}"
             );
+        }
+    }
+
+    /// A groove cut by a ball in the end of a pin, moved by twice the height of its rim over the
+    /// ball's centre: the ball's other circle comes to lie on the old rim, so both surfaces hold
+    /// the old corner, and which is nearer is rounding. The pin stays, so its line is followed,
+    /// round the whole rim; the ball's leads to the far side of the pin.
+    #[test]
+    fn the_surface_that_stays_is_followed_where_both_hold_the_corner() {
+        let c = 41f64.sqrt();
+        let pin = Implicit::Cone {
+            origin: Vec3::ZERO,
+            axis: Vec3::Z,
+            radius: 20.0,
+            tan_angle: 0.0,
+        };
+        let ball = |up: f64| Implicit::Sphere {
+            centre: Vec3::new(0.0, 0.0, up - c),
+            radius: 21.0,
+        };
+        for i in 0..64 {
+            let half = f64::from(i) * 0.1 - 3.15;
+            let (sin, cos) = (
+                2.0 * half / (1.0 + half * half),
+                (1.0 - half * half) / (1.0 + half * half),
+            );
+            let p = Vec3::new(20.0 * cos, 20.0 * sin, 0.0);
+            let normal = Vec3::new(-sin, cos, 0.0);
+            let across = Implicit::Plane { origin: p, normal };
+            let turn = corner_turn(p, [Some(pin), Some(ball(0.0)), Some(across)], 1e-3).unwrap();
+            let up = 2.0 * c;
+            for (pair, turn, stays) in [
+                ([&pin, &ball(up)], turn, [true, false]),
+                ([&ball(up), &pin], !turn, [false, true]),
+            ] {
+                let sense = Sense { turn, stays };
+                let [x, y, z] = crossing_near(p, (normal, 0.0), pair, sense).unwrap();
+                assert!(
+                    (z - up).abs() < 1e-9 && x.abs() < 1e-9 && y.abs() < 1e-9,
+                    "{i}: {x} {y} {z}"
+                );
+            }
         }
     }
 }

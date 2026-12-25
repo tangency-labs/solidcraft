@@ -2266,6 +2266,9 @@ struct Trace {
     rises: Option<bool>,
 }
 
+/// A face's surface before a move, where it is told, and whether it stays there.
+type Stood = (Option<Implicit>, bool);
+
 impl Trace {
     /// The same line, its meeting with a quadric taken where the quadric's function rises along
     /// it or falls, as `rises` says.
@@ -3746,7 +3749,7 @@ fn quadric_pair_piece_turning(
     mid: (Dv, Dv),
     dt: Ivl,
     [a, b]: [&Implicit; 2],
-    turn: Option<bool>,
+    turn: Option<crossing::Sense>,
 ) -> Result<PieceBound> {
     let section = |at| quadric::Section::edge(at).turning(turn);
     let (over, mid) = (section(over), section(mid));
@@ -5588,6 +5591,17 @@ pub fn local_extension_reach_across(
                 None => None,
             };
             let own_first = own_face <= other_face;
+            // the sense of two of them, `own` the first or the second
+            let sense = |turn: Option<bool>, own_is_first: bool| {
+                turn.map(|turn| crossing::Sense {
+                    turn: turn == own_is_first,
+                    stays: if own_is_first {
+                        [!own_moved, !other_moved]
+                    } else {
+                        [!other_moved, !own_moved]
+                    },
+                })
+            };
             let (reach, apart, crosses) = match (&own, &other) {
                 (&Exact::Plane(a), &Exact::Plane(c)) => {
                     match plane_pair(a, c, tangent_sine, tolerance) {
@@ -5719,7 +5733,7 @@ pub fn local_extension_reach_across(
                         origin: plane.point,
                         normal: plane.raw,
                     };
-                    let flat_first = turn.map(|turn| turn == matches!(own, Exact::Plane(_)));
+                    let flat_first = sense(turn, matches!(own, Exact::Plane(_)));
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                         if plane_torus_root(mid, plane, torus).is_some() {
                             Ok(plane_torus_piece(over, mid, dt, plane, torus, tolerance))
@@ -5764,7 +5778,7 @@ pub fn local_extension_reach_across(
                         if q == r {
                             Ok(quadric_distance_piece(over.0, mid.0, dt, q))
                         } else {
-                            let turn = turn.map(|turn| turn == own_first);
+                            let turn = sense(turn, own_first);
                             quadric_pair_piece_turning(k, over, mid, dt, [q, r], turn)
                         }
                     };
@@ -5978,6 +5992,7 @@ pub fn local_extension_reach_across(
                                 }
                             } else {
                                 let piece = |over, mid, dt| {
+                                    let turn = sense(turn, true);
                                     quadric_pair_piece_turning(k, over, mid, dt, [a, c], turn)
                                 };
                                 match pieces(&piece, bounds, pair, surfaces.as_deref()) {
@@ -6645,18 +6660,28 @@ fn corner(
             if nets.is_empty() && planes.len() < 3 {
                 for (f, x) in [at.own, Some(*fc), Some(*fd)].into_iter().zip(three) {
                     let was = standing(b, f)?;
+                    let stays = !is_moved(f);
                     match x {
                         Exact::Plane(t) => {
-                            were_planes.push(was.map(|was| crossing::turned_as(was, t)));
+                            let was = was.map(|was| crossing::turned_as(was, t));
+                            were_planes.push((was, stays));
                         }
-                        Exact::Quadric(_) => were_quadrics.push(was),
-                        Exact::Torus(_) => were_tori.push(was),
+                        Exact::Quadric(_) => were_quadrics.push((was, stays)),
+                        Exact::Torus(_) => were_tori.push((was, stays)),
                         Exact::Net(_) => {}
                     }
                 }
             }
-            let was = |of: &[Option<Implicit>], i: usize| of.get(i).copied().flatten();
+            let stood = |of: &[Stood], i: usize| of.get(i).copied().unwrap_or((None, false));
+            let was = |of: &[Stood], i: usize| stood(of, i).0;
             let turn = |three| crossing::corner_turn(p, three, at.tangent_sine);
+            // of the first two in a section on the third
+            let sense = |[(a, first), (c, second), (e, _)]: [Stood; 3]| {
+                turn([a, c, e]).map(|turn| crossing::Sense {
+                    turn,
+                    stays: [first, second],
+                })
+            };
             let reach = match (planes.as_slice(), quadrics.as_slice(), nets.as_slice()) {
                 (&[x, y, z], [], []) => corner_of(x, y, z, at.tangent_sine)
                     .map(|meeting| corner_distance(p, meeting, [x, y, z])),
@@ -6668,10 +6693,10 @@ fn corner(
                         return Err(refuse());
                     };
                     let section =
-                        quadric::Section::corner(p, plane.point, plane.raw).turning(turn([
-                            was(&were_tori, 0),
-                            was(&were_quadrics, 0),
-                            was(&were_planes, 0),
+                        quadric::Section::corner(p, plane.point, plane.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_quadrics, 0),
+                            stood(&were_planes, 0),
                         ]));
                     match quadric::meet(k, t, q, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
@@ -6693,10 +6718,10 @@ fn corner(
                             origin: x.point,
                             normal: x.raw,
                         };
-                        let section = quadric::Section::corner(p, y.point, y.raw).turning(turn([
-                            was(&were_tori, 0),
-                            was(&were_planes, 0),
-                            was(&were_planes, 1),
+                        let section = quadric::Section::corner(p, y.point, y.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_planes, 0),
+                            stood(&were_planes, 1),
                         ]));
                         match quadric::meet(k, t, &flat, section, section, Ivl::from(0.0))? {
                             Some(meeting) => Some(meeting.distance.hi),
@@ -6711,10 +6736,10 @@ fn corner(
                         return Err(refuse());
                     };
                     let section =
-                        quadric::Section::corner(p, plane.point, plane.raw).turning(turn([
-                            was(&were_tori, 0),
-                            was(&were_tori, 1),
-                            was(&were_planes, 0),
+                        quadric::Section::corner(p, plane.point, plane.raw).turning(sense([
+                            stood(&were_tori, 0),
+                            stood(&were_tori, 1),
+                            stood(&were_planes, 0),
                         ]));
                     match quadric::meet(k, t, u, section, section, Ivl::from(0.0))? {
                         Some(meeting) => Some(meeting.distance.hi),
@@ -6952,10 +6977,13 @@ fn corner(
                                 } else {
                                     // no plane, or a skewed plane's meeting not decided: the
                                     // certificate, as the pair would go without the plane
-                                    let [first, second] = pair;
                                     let section =
                                         quadric::Section::corner(p, plane.point, plane.raw)
-                                            .turning(turn([first, second, was(&were_planes, 0)]));
+                                            .turning(sense([
+                                                stood(&were_quadrics, 0),
+                                                stood(&were_quadrics, 1),
+                                                stood(&were_planes, 0),
+                                            ]));
                                     let meeting =
                                         quadric::meet(k, a, c, section, section, Ivl::from(0.0))?;
                                     // (solidcraft#18252) none: the corner's own reason,

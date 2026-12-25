@@ -9,7 +9,7 @@
 //! section in the piece, followed by both cones' nappe checks. A tangent, separated or
 //! otherwise unproved meeting is refused. No recursion; the shared solvers have fixed caps.
 
-use super::crossing::crossing_near;
+use super::crossing::{crossing_near, Sense};
 use super::{mean_value, round_up, Di, Dv, Implicit, Ivl, Kernel, Result, Vec3, LOCAL_OP};
 use crate::geom::expansion as exact;
 use crate::geom::krawczyk::{inverse_of_columns3, krawczyk, newton};
@@ -954,7 +954,7 @@ pub(super) struct Section {
     third: Option<Implicit>,
     /// The sign of `(∇a × ∇b)·normal` at the meeting before the move, where it is told
     /// ([`super::crossing`]): the meeting looked for has it too.
-    turn: Option<bool>,
+    turn: Option<Sense>,
 }
 
 impl Section {
@@ -994,7 +994,7 @@ impl Section {
     }
 
     /// The same section, its meeting looked for where the two surfaces cross as `turn` says.
-    pub fn turning(self, turn: Option<bool>) -> Self {
+    pub fn turning(self, turn: Option<Sense>) -> Self {
         Self { turn, ..self }
     }
 
@@ -1062,7 +1062,7 @@ pub(super) fn meet(
                     let of = |row: [f64; 3]| row.get(i).copied().unwrap_or(f64::NAN);
                     Vec3::new(of(x), of(y), of(z))
                 });
-                (a.cross(b).dot(n) > 0.0) == turn
+                (a.cross(b).dot(n) > 0.0) == turn.turn
             }))
         };
         if !crosses(nearest)? {
