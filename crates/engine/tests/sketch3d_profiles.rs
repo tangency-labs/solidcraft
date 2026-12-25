@@ -433,7 +433,11 @@ fn last_says(s: &Session) -> (Option<String>, Option<String>) {
 
 /// A parameter that raises one corner of a loft's first section by b takes the loop from flat to
 /// bent and back, in one loft: its lower end's mean height rises by b/4, so the volume to the flat
-/// square 30 above is 400 · (30 − b/4). Made while the loop is flat, and while it is bent.
+/// square 30 above is 400 · (30 − b/4), but for a term in b³. The end is a height over the loop's
+/// mean plane, which leans by b√2/40, and the corners lie b/4 off that plane in turn: seen along
+/// its normal they are shifted by b²√2/160 of the 20 wide square, so the end's part off the plane,
+/// at most b/4 high, may come out by that share of itself: 400 · b/4 · b²√2/3200 < 0.05 b³. Made
+/// while the loop is flat, and while it is bent.
 #[test]
 fn a_parameter_bends_a_lofts_loop_and_flattens_it_again() {
     for start in [0.0, 2.0] {
@@ -446,7 +450,8 @@ fn a_parameter_bends_a_lofts_loop_and_flattens_it_again() {
         for b in [start, 2.0, 0.0, -1.0, 0.0, 0.5] {
             run(&mut s, "parameters.change", json!({ "name": "b", "expression": format!("{b} mm") }));
             assert_eq!(last_says(&s), (None, None), "made at {start}, b = {b}");
-            near_to(body_volume(&mut s, "B"), 400.0 * (30.0 - b / 4.0), 1e-6, &format!("made at {start}, b = {b}"));
+            let (got, want) = (body_volume(&mut s, "B"), 400.0 * (30.0 - b / 4.0));
+            assert!((got - want).abs() <= 1e-6 * want + 0.05 * (b * b * b).abs(), "made at {start}, b = {b}: {got} vs {want}");
             assert_eq!(body_faces(&mut s, "B"), (6, if b == 0.0 { 6 } else { 5 }), "made at {start}, b = {b}");
         }
     }

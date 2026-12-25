@@ -174,20 +174,30 @@ fn a_loft_that_would_pass_through_itself_is_refused() {
 
 /// An end that passes through the walls outside the sections' planes: from a 40 × 40 square of
 /// arcs, 8 up over two sides and 8 down over the others, to a flat 8 × 8 square 1 above its corners
-/// (sewn by hand a closed body of 661 mm³), and to one 3 above. Under a side that dips, the wall
-/// to the small square starts out flatter than the end over the loop: at the share v of the way
-/// up, over the middle of the side, it is at −8 (1 − v) + v, the end there about
-/// −8 (1 − 0.8 v)², higher by v (3.8 − 5.12 v). So the wall is under the end until v = 0.74, all
-/// of it below the first section's plane, where cuts between the two sections see nothing.
+/// (sewn by hand a closed body of 661 mm³), and to one 1.5 above. Under a side that dips, the wall
+/// to the small square rises 9 over its 16 in, 0.56 to 1, and the end over the loop starts out
+/// steeper, at 0.65 to 1 over the middle of the side. So the wall is under the end there for more
+/// than half its way up, by up to 0.4, all of it below the first section's plane, where cuts
+/// between the two sections see nothing.
+///
+/// To one 4 above, the wall rises 12 over the 16, stays above the end, and the loft is made. Over
+/// the plan of the walls the arcs raise two sides as much as they lower the other two, so the
+/// volume is the one between flat squares: 4/3 · (40² + 40 · 8 + 8²) = 7936/3.
 #[test]
 fn an_end_that_passes_through_the_walls_below_the_first_section_is_refused() {
-    for z in [1.0, 3.0] {
-        let crossed = loft(&[arched(20.0, 0.0, 8.0), square(4.0, z)]).map(|(b, _)| measure(&b).unwrap().volume).unwrap_err();
-        assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} above: {crossed:?}");
-        // The other way up, past the last section's plane.
-        let crossed = loft(&[square(4.0, -z), arched(20.0, 0.0, 8.0)]).map(|(b, _)| measure(&b).unwrap().volume);
-        let crossed = crossed.err().unwrap_or_else(|| panic!("{z} below: made"));
-        assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} below: {crossed:?}");
+    let both = |z: f64| [vec![arched(20.0, 0.0, 8.0), square(4.0, z)], vec![square(4.0, -z), arched(20.0, 0.0, 8.0)]];
+    for z in [1.0, 1.5] {
+        // The second the other way up, past the last section's plane.
+        for (sections, way) in both(z).into_iter().zip(["above", "below"]) {
+            let crossed = loft(&sections).map(|(b, _)| measure(&b).unwrap().volume);
+            let crossed = crossed.err().unwrap_or_else(|| panic!("{z} {way}: made"));
+            assert!(matches!(&crossed, KernelError::Failed(m) if m.contains("would pass through itself")), "{z} {way}: {crossed:?}");
+        }
+    }
+    for (sections, way) in both(4.0).into_iter().zip(["above", "below"]) {
+        let (b, _) = loft(&sections).unwrap_or_else(|e| panic!("4 {way}: {e}"));
+        let v = solid(&b, 6, 12, way);
+        assert!(close(v, 7936.0 / 3.0, 1e-6), "4 {way}: {v}");
     }
 }
 
@@ -218,7 +228,7 @@ fn a_loft_of_many_walls_and_sections_is_checked_in_bounded_time() {
             let plane = Plane { origin: Vec3::new(0.0, 0.0, z), x: Vec3::X, y: Vec3::Y };
             return SpaceLoftSection::Planar { plane, segs: (0..64).map(|k| Seg2::Line { a: corner(k), b: corner(k + 1) }).collect() };
         }
-        let p = |k: u32| Vec3::new(corner(k).x, corner(k).y, z + if k % 2 == 0 { a } else { -a });
+        let p = |k: u32| Vec3::new(corner(k).x, corner(k).y, z + if k.is_multiple_of(2) { a } else { -a });
         SpaceLoftSection::Space(PointPath { pieces: (0..64).map(|k| PointPiece::Polyline(vec![p(k), p(k + 1)])).collect() })
     };
     let heights: Vec<f64> = (0..10).map(|k| 10.0 * f64::from(k)).collect();
