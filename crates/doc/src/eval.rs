@@ -16008,7 +16008,7 @@ fn absorb_sheet_cuts(
     // is caught there.
     let drawn = after.cut_extents.get(&f.id).copied();
     for (i, absorbed) in crate::sheet_surface_cuts::absorb(before, after, f, weigh || !cuts, drawn.as_ref())? {
-        let (mut sk, built) = match absorbed {
+        let (mut sk, built, over) = match absorbed {
             crate::sheet_surface_cuts::Absorbed::Read(read) => *read,
             // An intersect keeps what lies in its tool and takes the rest: refused, it says what
             // the sheet can read back instead.
@@ -16038,6 +16038,13 @@ fn absorb_sheet_cuts(
                 continue;
             }
         };
+        // The part exists all the same: only its flat runs over itself.
+        for p in over {
+            append_warning(
+                warning,
+                format!("`{}`: the flat pattern overlaps itself where {} added material, at ({:.3}, {:.3}, {:.3})", sk.body, f.name, p.x, p.y, p.z),
+            );
+        }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
         // The sheet remembers where the cut's letters went.

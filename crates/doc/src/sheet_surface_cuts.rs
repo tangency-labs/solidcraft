@@ -1928,7 +1928,8 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<(SurfaceSheet, Body)>),
+    /// The sheet, its body, and where on it material the feature added overlaps the rest of the flat.
+    Read(Box<(SurfaceSheet, Body, Vec<Vec3>)>),
     Refused(String),
 }
 
@@ -1975,7 +1976,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+            Ok((cut, built, over)) => {
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -1984,7 +1985,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
+                    out.push((i, Absorbed::Read(Box::new((cut, built, over)))));
                 }
             }
             Err(e) => {
@@ -2050,7 +2051,7 @@ pub(crate) fn cut(
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
-) -> std::result::Result<(SurfaceSheet, Body), String> {
+) -> std::result::Result<(SurfaceSheet, Body, Vec<Vec3>), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
@@ -2066,7 +2067,7 @@ pub(crate) fn cut(
     if weigh || read.gave_back || unread {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
-    Ok((out, built))
+    Ok((out, built, read.over))
 }
 
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
@@ -2188,6 +2189,8 @@ struct Read {
     shadowed: bool,
     /// Whether the feature gave a panel material back (see [`given_back`]).
     gave_back: bool,
+    /// Where on the body what it gave back overlaps the rest of the flat.
+    over: Vec<Vec3>,
     claimed: BTreeSet<usize>,
     /// The stretches of bends its cuts across joints reach.
     stretches: Vec<Stretch>,
@@ -2739,6 +2742,7 @@ fn onto_panels(
                     let here = within(&qb, &slab, &sight, w, tol * 100.0, sag).map_err(|e| e.to_string())?;
                     fill_cuts(&mut out.sheet.cuts, &dev, p, &given.material, tol)?;
                     taken.gave_back = true;
+                    taken.over.extend(given.over);
                     (given.region, sight, given.origins, here)
                 }
                 None => (panel.region.clone(), sight, sk.panel_origins(p), here),
@@ -3072,6 +3076,8 @@ struct Given {
     region: Region2,
     origins: crate::sheet_surface::RegionOrigins,
     material: Vec<Region2>,
+    /// Where on the panel it lies on another piece of the sheet once both are laid flat.
+    over: Option<Vec3>,
 }
 
 /// Panel `p` of `sk` (laid out as `dev`) grown by the material `now` has in its slab that `was` had
@@ -3079,8 +3085,8 @@ struct Given {
 /// to the panel, in one of its holes, in a corner of its outline, or where a cut of the sheet's
 /// across a joint took it (a round or a chamfer in an inside corner). `here` are the walls read in
 /// the panel's region as it is. None where no wall lies in what the panel lacks, or where what is
-/// there is anything else (a recess, a piece apart from the panel, material on another piece of the
-/// flat or beside a bend past its tangent line): that is read, or refused, as before.
+/// there is anything else (a recess, a piece apart from the panel, material on one of the panel's own
+/// bends or beside one past its tangent line): that is read, or refused, as before.
 #[allow(clippy::too_many_arguments)]
 fn given_back(
     sk: &SurfaceSheet,
@@ -3139,16 +3145,32 @@ fn given_back(
     if area(&cut(&gained, &far)?) > slack || area(&cut(&far, &gained)?) > slack {
         return Ok(None);
     }
-    // The flat must have room for it, and it must fold with the panel alone.
+    // It must fold with the panel alone: it can't lie on the panel's own bends. Folded, what it lies
+    // on of the rest of the flat is somewhere else in space: the part builds, and the overlap is
+    // only said. Unfolded, that is metal in the same place.
     let flat: Vec<Region2> = gained.iter().map(|r| at.region(r)).collect();
     let pieces = crate::sheet_surface::pieces(dev, &[], &[], &mut FlatWork::new()).map_err(|e| e.to_string())?.geometry;
+    let mut over = None;
     for (piece, region) in &pieces {
         if *piece == Piece::Panel(p) || !flat.iter().any(|g| loop_box(&g.outer).inflated(near).meets(&loop_box(&region.outer))) {
             continue;
         }
         let one = std::slice::from_ref(region);
-        if area(&planar_regions_boolean(&flat, one, BoolOp::Intersect, tol).map_err(|e| e.to_string())?) > slack {
-            return Ok(None);
+        let own = matches!(*piece, Piece::Zone(z) | Piece::Tab(z, _) if dev.zones.get(z).is_some_and(|zone| zone.panels.contains(&p)));
+        let shared = planar_regions_boolean(&flat, one, BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
+        if area(&shared) > slack {
+            if own || sk.unfolded {
+                return Ok(None);
+            }
+            let largest = shared.iter().max_by(|a, b| a.area().total_cmp(&b.area()));
+            over = over.or(largest.map(|r| {
+                let x = at.inverse().point(r.interior_point());
+                frame.point(Vec3::new(x.x, x.y, 0.0))
+            }));
+            continue;
+        }
+        if !own && !sk.unfolded {
+            continue;
         }
         let (Piece::Zone(z) | Piece::Tab(z, _)) = *piece else { continue };
         let Some(zone) = dev.zones.get(z) else { continue };
@@ -3185,7 +3207,7 @@ fn given_back(
         &mut crate::sheet::FlatWork::new(),
     );
     Ok(match <[(Region2, crate::sheet_surface::RegionOrigins); 1]>::try_from(grown.geometry.into_iter().zip(grown.origins).collect::<Vec<_>>()) {
-        Ok([(region, origins)]) => Some(Given { region, origins, material: gained }),
+        Ok([(region, origins)]) => Some(Given { region, origins, material: gained, over }),
         Err(_) => None,
     })
 }

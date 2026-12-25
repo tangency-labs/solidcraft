@@ -509,6 +509,28 @@ fn a_tiny_chamfer_or_round_in_an_inside_corner_is_kept() {
     }
 }
 
+/// A flat that runs over itself doesn't stop an edit of the folded part: a corner filled where a
+/// flange lies once it is laid flat builds, with a note that says where (#37307).
+#[test]
+fn a_corner_filled_where_a_flange_lies_flat_builds_with_a_note() {
+    for (height, overlaps) in [(40.0, false), (45.0, true)] {
+        for (command, key, more) in [("solid.chamfer", "distance", 12.5 * T), ("solid.fillet", "radius", (1.0 - PI / 4.0) * 25.0 * T)] {
+            let case = format!("{command} beside a flange {height} high");
+            let mut s = plate();
+            engrave(&mut s, "Notch", T, [30.0, -10.0], [70.0, 40.0], T, true);
+            // From the notch's side, over the corner across from it once laid flat; torn at its ends,
+            // so that no bend relief takes the corner.
+            let flange = json!({"edges": [[30, 20, T]], "height": height, "start_setback": 3, "end_setback": 3, "bend_relief_shape": "tear"});
+            run(&mut s, "sheet.flange", flange);
+            let want = exact_volume(&s) + more;
+            let out = run(&mut s, command, json!({"edges": [[70, 40, 1]], key: 5, "tangent_chain": false}));
+            assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{case}: {} vs {want}", exact_volume(&s));
+            let warning = out["feature"].as_u64().and_then(|id| s.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+            assert_eq!(warning.contains("the flat pattern overlaps itself"), overlaps, "{case}: {warning}");
+        }
+    }
+}
+
 /// Beside the end of a bend, in a corner a cut of the flat left right on the bend's tangent line, a
 /// chamfer would fill in metal that neither the panel nor the bend can fold: refused with the
 /// reason, and the sheet stays as it was (#37307).
