@@ -347,7 +347,10 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
         log::debug!(target: "repair", "bad-gap repair not kept: no check of the body decided it");
         return Ok(GapRepairOutcome::Unchanged { refused: report.refused });
     };
-    let out = Body::from_record(repaired.record)?.with_color(body.color()).inherit_regularization_protection(body);
+    // The repair only removes faces: one that was not proved is no more proved now (#38550).
+    let was = body.unchecked_faces();
+    let unchecked = repaired.face_source.iter().enumerate().filter(|(_, source)| was.contains(source)).map(|(face, _)| face).collect();
+    let out = Body::from_smlib_record_unchecked(repaired.record, unchecked)?.with_color(body.color()).inherit_regularization_protection(body);
     if let Some(refused) = out.smlib_refusal() {
         log::debug!(target: "repair", "bad-gap repair not kept: SMLib refuses the repaired body: {}", refused.why);
         if report.refused.is_empty() {

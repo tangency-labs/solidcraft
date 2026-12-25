@@ -137,7 +137,9 @@ impl Kind {
         Some(match ext.as_str() {
             e if solidcraft_engine::io::DESIGN_EXTS.contains(&e) => Kind::Design,
             "step" | "stp" => Kind::Step,
-            "stl" | "3mf" | "obj" | "osd" | "glb" | "gltf" => Kind::Mesh,
+            _ if solidcraft_engine::io::formats::target_of(&format!("a.{ext}")) == Some(solidcraft_engine::io::formats::ImportTarget::Mesh) => {
+                Kind::Mesh
+            }
             _ => return None,
         })
     }
@@ -1407,6 +1409,15 @@ mod tests {
         assert_eq!(inner[0].count, 3, "dir1 counts its own two and the one in dir2");
         let deepest = list(&h.dir.join("part").join("dir1")).unwrap();
         assert_eq!(deepest.iter().find(|e| e.name == "dir2").unwrap().count, 1);
+    }
+
+    /// Every mesh format opened as one is a part, whatever its case; a scan is not.
+    #[test]
+    fn every_mesh_format_is_a_part() {
+        for name in ["a.stl", "a.3mf", "a.obj", "a.GLB", "a.gltf", "a.usdz"] {
+            assert_eq!(Kind::of(Path::new(name)), Some(Kind::Mesh), "{name}");
+        }
+        assert_eq!(Kind::of(Path::new("scan.ply")), None);
     }
 
     /// The count leaves out what the listing leaves out, treats `assembly.step/` as a folder, and
