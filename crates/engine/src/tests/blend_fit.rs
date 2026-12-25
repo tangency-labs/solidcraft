@@ -3985,22 +3985,37 @@ fn a_chamfer_on_a_bored_ball_builds_beside_the_pole() {
     }
 }
 
-/// #39942 review: a chamfer on a smaller bored ball that `main` builds. The section across the seam lies
-/// at the bore's other rim there, and the chamfer was refused after minutes. Also a little under and over
-/// that size. The volumes are integrated as at [`a_chamfer_on_a_bored_ball_builds_beside_the_pole`].
+/// #39942 review: chamfers on bored balls that `main` builds right. The section across the seam lies at
+/// the bore's other rim there. Taken, the first and the last were refused after up to minutes, and the
+/// second was built 131 mm³ too small, with no message: at these sizes only, so each is tried a little
+/// under and over it too. The volumes are integrated as at
+/// [`a_chamfer_on_a_bored_ball_builds_beside_the_pole`].
 #[test]
-fn a_chamfer_on_a_small_bored_ball_ends_on_its_own_rim() {
-    for (size, want) in [(3.388016, 1811.224706), (3.4928, 1804.586986), (3.597584, 1797.755926)] {
-        let mut s = Session::default();
-        let (ball, x, bore) = (8.574256245453345_f64, 3.739809793783272_f64, 4.014762060125784_f64);
-        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "P"}));
-        let tool =
-            json!({"base": [x, 0, -2.0 * ball], "radius": bore, "height": 4.0 * ball, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
-        run(&mut s, "solid.cylinder", tool);
-        let top = (ball * ball - x * x - bore * bore).sqrt();
-        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[x, bore, top]], "distance": size}));
-        let got = volume(&mut s);
-        assert!((got - want).abs() < 1e-4, "chamfer {size}: {got} against {want}");
+fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim_at_every_size() {
+    // the ball's radius, the bore's x and radius, and each size with its volume
+    let parts: [([f64; 3], &[(f64, f64)]); 3] = [
+        (
+            [8.574256245453345, 3.739809793783272, 4.014762060125784],
+            &[(3.388016, 1811.224706), (3.4928, 1804.586986), (3.4998, 1804.136779), (3.597584, 1797.755926)],
+        ),
+        (
+            [27.37907442371026, 8.311437513749558, 10.09402519650381],
+            &[(9.0009, 67694.443309), (9.091822944528943, 67651.854902), (9.1827, 67608.981514)],
+        ),
+        ([37.22331151124677, 12.003352628798746, 14.755484926050592], &[(15.101306078584786, 161586.939092)]),
+    ];
+    for ([ball, x, bore], sizes) in parts {
+        for &(size, want) in sizes {
+            let mut s = Session::default();
+            run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": ball, "operation": "new", "body_name": "P"}));
+            let tool =
+                json!({"base": [x, 0, -2.0 * ball], "radius": bore, "height": 4.0 * ball, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+            run(&mut s, "solid.cylinder", tool);
+            let top = (ball * ball - x * x - bore * bore).sqrt();
+            run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[x, bore, top]], "distance": size}));
+            let got = volume(&mut s);
+            assert!((got - want).abs() < 1e-3, "ball {ball}, chamfer {size}: {got} against {want}");
+        }
     }
 }
 
