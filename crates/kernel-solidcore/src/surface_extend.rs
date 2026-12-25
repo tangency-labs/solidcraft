@@ -48,7 +48,11 @@
 //! and the face that falls short moves its edge on, parallel across its surface, to meet it
 //! there, so both end on the one shared edge; faces that would part even so are refused with the
 //! reason. A face grown farther than the distance by that is grown alone like any other.
-//! Faces that shared no edge are not sewn, even where an extension reaches another. Up to a target, the face is extended
+//! Faces that shared no edge are not sewn, even where an extension reaches another. Faces that
+//! meet the rest only at vertices (a sheet stitched at a point, or held by the two ends of an
+//! edge two others share) are sewn back with them, so they keep those vertices, unless the
+//! extension moves one of the vertices where they meet: then they are sewn apart, as faces that
+//! share no edge are. Up to a target, the face is extended
 //! past it and trimmed back where the target meets it ([`crate::trim_keep`]: SMLib's exact
 //! intersection). The length it is extended is searched for ([`searched`]): first a little past
 //! the least length that can reach the target ([`first_length`]), lengthened where the target
@@ -504,9 +508,13 @@ fn continued(
     if let (Some(c), true) = (first, along.is_empty()) {
         return Err(crease(c.side, c.cont).into());
     }
+    // The vertices the extension moves: the ends of the edges the faces grow past, and the
+    // corners sides run on free past.
+    let ends = grow.values().flatten().filter_map(|e| r.edges.get(*e)).flat_map(|e| e.vertices);
+    let moved: BTreeSet<usize> = ends.chain(free.iter().map(|(_, _, at)| *at)).map(|v| v as usize).collect();
+    let groups = held_together(r, connected_faces(r), &moved);
     // The faces that do not grow first, in every group, so that a crease is refused before any
     // face is extended, naming the first in `grown`'s order that fails.
-    let groups = connected_faces(r);
     let mut rests = Vec::with_capacity(groups.len());
     for faces in &groups {
         let rest: Vec<(usize, bool)> = faces.iter().filter(|f| !grow.contains_key(f)).map(|f| (*f, false)).collect();
@@ -562,8 +570,8 @@ fn continued(
         pieces.extend(kept);
         shells.push(pieces);
     }
-    // Only faces that shared an edge are sewn together: an extension that reaches another part
-    // of the body leaves the two as they are, each face its own.
+    // Only faces that shared an edge or a vertex are sewn together: an extension that reaches
+    // another part of the body leaves the two as they are, each face its own.
     if !free.is_empty() {
         // A side running on free past a corner is longer than the edge it was sewn along: it is
         // split where the corner lies on it, then sewn.
@@ -957,6 +965,83 @@ fn connected_faces(r: &brep::Brep) -> Vec<Vec<usize>> {
         out.entry(g).or_default().push(f);
     }
     out.into_values().collect()
+}
+
+/// `groups` (faces of `r` joined by edges, [`connected_faces`]) that are sheets joined where they
+/// meet at a vertex alone (a sheet stitched at a point, or held by the two ends of an edge two
+/// others share), so that they are sewn back together and keep that vertex, one shell as the
+/// record has them. A group with such a vertex that
+/// `moved` holds (the extension moves it) joins no other: a side it lengthens would run on
+/// through the vertex, which no longer ends it, so it is sewn apart, as before. Groups that join
+/// none stay as they were; a joined group takes the place of the first of its groups, its faces
+/// in face order.
+fn held_together(r: &brep::Brep, groups: Vec<Vec<usize>>, moved: &BTreeSet<usize>) -> Vec<Vec<usize>> {
+    let mut group: Vec<Option<usize>> = vec![None; r.faces.len()];
+    for (g, faces) in groups.iter().enumerate() {
+        for f in faces {
+            if let Some(slot) = group.get_mut(*f) {
+                *slot = Some(g);
+            }
+        }
+    }
+    // The groups that are sheets (an edge of theirs bounds one face): closed groups that touch at
+    // a vertex are shells of their own, as the record keeps them.
+    let mut sheet = vec![false; groups.len()];
+    for u in r.edges.iter().filter_map(|e| if let [u] = e.uses.as_slice() { Some(u) } else { None }) {
+        if let Some(Some(g)) = group.get(u.face as usize)
+            && let Some(s) = sheet.get_mut(*g)
+        {
+            *s = true;
+        }
+    }
+    // The sheets at each vertex, by the edges that end there and the vertex loops on it.
+    let mut at: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); r.vertices.len()];
+    let ends = r.edges.iter().flat_map(|e| e.uses.iter().flat_map(|u| e.vertices.map(|v| (u.face as usize, v))));
+    let poles = r.faces.iter().enumerate().flat_map(|(f, face)| {
+        face.loops.iter().filter_map(move |l| match l {
+            brep::Loop::Vertex { vertex } => Some((f, *vertex)),
+            brep::Loop::Edges { .. } => None,
+        })
+    });
+    for (f, v) in ends.chain(poles) {
+        if let (Some(Some(g)), Some(here)) = (group.get(f), at.get_mut(v as usize))
+            && sheet.get(*g).copied().unwrap_or(false)
+        {
+            here.insert(*g);
+        }
+    }
+    let shared: Vec<(usize, &BTreeSet<usize>)> = at.iter().enumerate().filter(|(_, here)| here.len() > 1).collect();
+    let mut loose = BTreeSet::new();
+    for (v, here) in &shared {
+        if moved.contains(v) {
+            loose.extend(here.iter().copied());
+        }
+    }
+    let mut up: Vec<usize> = (0..groups.len()).collect();
+    for (_, here) in shared {
+        let mut tied = here.iter().filter(|g| !loose.contains(*g));
+        if let Some(&first) = tied.next() {
+            for &g in tied {
+                crate::surfaces::join(&mut up, first, g);
+            }
+        }
+    }
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let mut slot: BTreeMap<usize, usize> = BTreeMap::new();
+    for (g, faces) in groups.into_iter().enumerate() {
+        let root = crate::surfaces::root(&mut up, g);
+        match slot.get(&root).and_then(|k| out.get_mut(*k)) {
+            Some(joined) => {
+                joined.extend(faces);
+                joined.sort_unstable();
+            }
+            None => {
+                slot.insert(root, out.len());
+                out.push(faces);
+            }
+        }
+    }
+    out
 }
 
 /// A side that a growing face lengthens across a crease onto a face that does not grow: the side
@@ -3515,6 +3600,28 @@ mod tests {
         // The one edge that reaches the other face leaves two faces as well.
         let inner = extend_surface(&first, &[Vec3::new(-1.5, 0.0, 5.0)], &natural(1.5)).unwrap();
         assert_eq!((inner.face_count(), edges(&inner)), (2, 8));
+    }
+
+    /// Three walls 40 long and 20 high from the z axis, to (40, 0), (0, 40) and (-24, -32),
+    /// stitched (#40112): two of them share the edge on the axis, and the third is held only by
+    /// that edge's two vertices. One shell of 3 faces, 12 - 1 = 11 edges and 2 + 3 × 2 = 8
+    /// vertices. Each wall's free side extended 5 makes that wall 45 × 20: 900 + 2 × 800 = 2500
+    /// mm², and the walls stay one shell with the same edges and vertices. Sewn back apart from
+    /// the other two, the held wall had come back with two vertices of its own (10), a shell of
+    /// its own.
+    #[test]
+    fn walls_held_by_the_ends_of_a_line_stay_on_them_as_one_grows() {
+        let wall = |x: f64, y: f64| crate::extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) }]], 0.0, 20.0).unwrap();
+        let ends = [(40.0, 0.0), (0.0, 40.0), (-24.0, -32.0)];
+        let walls: Vec<Body> = ends.iter().map(|&(x, y)| wall(x, y)).collect();
+        let star = crate::stitch(&walls.iter().collect::<Vec<_>>(), 0.0).unwrap();
+        let shape = |b: &Body| (b.face_count(), edges(b), b.vertex_count(), b.shell_count());
+        assert_eq!(shape(&star), (3, 11, 8, 1));
+        for (x, y) in ends {
+            let grown = extend_surface(&star, &[Vec3::new(x, y, 10.0)], &natural(5.0)).unwrap();
+            assert_eq!(shape(&grown), (3, 11, 8, 1), "the wall to ({x}, {y})");
+            assert!(rel(area(&grown), 2500.0) < 1e-9, "the wall to ({x}, {y}): {}", area(&grown));
+        }
     }
 
     /// An extension cut back by its target keeps none of the lines its split cut along (they are
