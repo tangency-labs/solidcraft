@@ -6448,7 +6448,7 @@ mod typed_dimension_tests {
 
 #[cfg(test)]
 mod touch_gap_tests {
-    use super::{CurveKind, Partner, Sketch, Vec2, piece_bounds, touch_gap, turning_gap};
+    use super::{CurveKind, Partner, Seg2, Sketch, Vec2, piece_bounds, touch_gap, turning_gap};
     use cad_geom::det::DetMath;
     use solidcraft_geom::prelude::*;
 
@@ -6481,6 +6481,55 @@ mod touch_gap_tests {
                     assert!((skipping.abs() - whole.abs()).abs() < 1e-12, "periodic {periodic}, {k}: {skipping} {whole}");
                 }
             }
+        }
+    }
+
+    /// The same along conics of a weight below, at and above 1 and a spline of degree 5 (#39670).
+    #[test]
+    fn skipping_pieces_of_a_conic_or_a_high_degree_spline_finds_the_same_touch() {
+        for kind in ["flat conic", "parabola", "sharp conic", "degree 5"] {
+            let mut sk = Sketch::new();
+            let mut point = |x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+            let conic = |rho: f64, a: usize, apex: usize, b: usize| CurveKind::Conic { a, b, apex, rho };
+            let curve = if kind == "degree 5" {
+                let pts = (0..14).map(|i| point(f64::from(i) * 8.0 - 50.0, if i % 3 == 0 { 25.0 } else { -10.0 })).collect();
+                CurveKind::Spline { pts, control: true, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }
+            } else {
+                let rho = if kind == "flat conic" {
+                    0.2
+                } else if kind == "parabola" {
+                    0.5
+                } else {
+                    0.85
+                };
+                conic(rho, point(-40.0, 0.0), point(5.0, 60.0), point(40.0, -5.0))
+            };
+            let c = sk.add_curve(curve, None).unwrap();
+            let segs = sk.exact_segs(c).unwrap();
+            if kind == "degree 5" {
+                assert!(segs.iter().any(|seg| matches!(seg, Seg2::Bezier { n: 5, .. })), "{segs:?}");
+            } else {
+                assert!(segs.iter().all(|seg| matches!(seg, Seg2::Conic { .. })), "{kind}: {segs:?}");
+            }
+            let at = |i: usize, t: f64| segs.get(i).map(|seg| (seg.point_at(t), seg.derivative(t)));
+            let mut turned = 0;
+            for k in 0..300 {
+                let k = f64::from(k);
+                let from = Vec2::new(90.0 * (1.7 * k).det_sin(), 70.0 * (2.9 * k).det_cos());
+                let to = from + Vec2::new((0.37 * k).det_cos(), (0.37 * k).det_sin()) * 20.0;
+                for other in [Partner::Line(from, to), Partner::Round(from, 0.5 + 0.3 * k)] {
+                    let skipping = turning_gap(segs.len(), &at, &|i| piece_bounds(&segs[i], other), other).unwrap().turn;
+                    let whole = turning_gap(segs.len(), &at, &|_| (f64::INFINITY, true), other).unwrap().turn;
+                    let same = match (skipping, whole) {
+                        (Some(s), Some(w)) => (s.abs() - w.abs()).abs() < 1e-12,
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    assert!(same, "{kind}, {k}: {skipping:?} {whole:?}");
+                    turned += usize::from(whole.is_some());
+                }
+            }
+            assert!(turned > 50, "{kind}: the gap turned only {turned} times");
         }
     }
 
