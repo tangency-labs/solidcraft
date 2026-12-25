@@ -3084,7 +3084,7 @@ mod tests {
                 continue;
             }
             let new_trims: Vec<_> = cache
-                .snapshot(&b)
+                .snapshot(&k, &b)
                 .edgeuses()
                 .iter()
                 .filter_map(|(id, eu)| {

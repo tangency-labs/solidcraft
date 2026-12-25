@@ -2671,9 +2671,11 @@ impl CurveOnClassifyCache {
 
     /// The B-rep as the queries sharing this state have left it: a copy of `b` (sharing
     /// its surface caches) made on first use.
-    pub(crate) fn snapshot(&mut self, b: &Brep) -> &mut Brep {
-        self.snapshot
-            .get_or_insert_with(|| b.clone_sharing_surface_caches())
+    pub(crate) fn snapshot(&mut self, k: &Kernel, b: &Brep) -> &mut Brep {
+        self.snapshot.get_or_insert_with(|| {
+            k.work_counters.add_classification_snapshot();
+            b.clone_sharing_surface_caches()
+        })
     }
 
     /// Copy back what the classification's lazy queries left on its snapshot that

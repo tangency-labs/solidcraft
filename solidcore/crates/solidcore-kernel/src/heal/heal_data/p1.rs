@@ -1009,6 +1009,19 @@ mod tests {
     }
 
     #[test]
+    fn healing_a_trimmed_box_shares_one_classification_snapshot() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 3.0, 4.0, 5.0).unwrap();
+        k.work_counters.reset();
+        api_heal_brep(&mut k, Some(&mut b)).unwrap();
+        assert_eq!(b.face_list().len(), 6);
+        assert_eq!(k.work_counters.classification_snapshots(), 1);
+    }
+
+    #[test]
     fn heal_brep_and_api_entry_points() {
         let mut k = Kernel::default();
         let mut h: HealData<H> = HealData::new();
