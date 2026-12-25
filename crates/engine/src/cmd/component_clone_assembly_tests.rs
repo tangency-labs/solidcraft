@@ -26,6 +26,28 @@ fn secondary_construction_axis_clone_remaps_the_feature_identity() {
     assert!(origin(&source, &BTreeMap::from([(1, 101)]), &BTreeMap::new(), &BTreeMap::new(), &doc).is_none());
 }
 
+#[test]
+fn round_axis_clone_remaps_face_and_qualified_body() {
+    use solidcraft_doc::{construct::GeoRef, joints::AxisRef};
+
+    let source = JointOrigin::new(
+        1,
+        Snap::Axis {
+            axis: Box::new(AxisRef::geo(GeoRef::Face { at: Vec3::ZERO, name: Some("F10:side".into()), body: Some("SourceBody".into()) })),
+            pick: None,
+            x: None,
+        },
+    );
+    let doc = Document::default();
+    let occurrences = BTreeMap::from([(1, 101)]);
+    let features = BTreeMap::from([(10, 110)]);
+    let bodies = BTreeMap::from([("SourceBody".into(), "CopiedBody".into())]);
+    let copied = origin(&source, &occurrences, &features, &bodies, &doc).unwrap();
+    let Snap::Axis { axis, .. } = copied.snap else { panic!("expected axis") };
+    assert_eq!(*axis, AxisRef::geo(GeoRef::Face { at: Vec3::ZERO, name: Some("F110:side".into()), body: Some("CopiedBody".into()) }));
+    assert!(origin(&source, &occurrences, &features, &BTreeMap::new(), &doc).is_none());
+}
+
 fn joint(id: u64, a: u64, b: u64) -> Joint {
     Joint {
         id,

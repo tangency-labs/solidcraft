@@ -248,7 +248,12 @@ fn origin(
     bodies: &BTreeMap<String, String>,
     doc: &Document,
 ) -> Option<JointOrigin> {
-    fn datum_side(snap: &mut solidcraft_doc::joints::Snap, occurrences: &BTreeMap<u64, u64>, doc: &Document) -> Option<()> {
+    fn remap_snap(
+        snap: &mut solidcraft_doc::joints::Snap,
+        occurrences: &BTreeMap<u64, u64>,
+        bodies: &BTreeMap<String, String>,
+        doc: &Document,
+    ) -> Option<()> {
         let remap = |d: &mut solidcraft_doc::construct::DatumRef| -> Option<()> {
             // A datum side names an exact placement by its complete occurrence path. A path that
             // ends inside the copied tree is rewritten to the copy's own walk (the source's
@@ -263,13 +268,15 @@ fn origin(
                     remap(datum)?;
                 }
             }
-            solidcraft_doc::joints::Snap::Axis { axis, .. } => {
-                if let solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Datum { datum }) = axis.as_mut() {
-                    remap(datum)?;
-                }
-            }
+            solidcraft_doc::joints::Snap::Axis { axis, .. } => match axis.as_mut() {
+                solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Datum { datum }) => remap(datum)?,
+                solidcraft_doc::joints::AxisRef::Target(solidcraft_doc::joints::AxisTarget::Geo {
+                    geo: solidcraft_doc::construct::GeoRef::Face { body: Some(body), .. },
+                }) => *body = bodies.get::<str>(body.as_ref())?.into(),
+                _ => {}
+            },
             solidcraft_doc::joints::Snap::BetweenFaces { snap: Some(inner), .. } => {
-                datum_side(inner, occurrences, doc)?;
+                remap_snap(inner, occurrences, bodies, doc)?;
             }
             _ => {}
         }
@@ -278,7 +285,7 @@ fn origin(
     let mut out = origin.clone();
     out.occurrence = *occurrences.get(&origin.occurrence)?;
     out.inside = origin.inside.iter().map(|o| occurrences.get(o).copied()).collect::<Option<_>>()?;
-    datum_side(&mut out.snap, occurrences, doc)?;
+    remap_snap(&mut out.snap, occurrences, bodies, doc)?;
     if let Some(feature) = out.snap.secondary_axis_feature_mut() {
         *feature = *features.get(feature)?;
     }

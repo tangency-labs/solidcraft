@@ -49,6 +49,9 @@ fn schemas_and_the_key_check_agree() {
             "capture",
             "flip",
             "limits",
+            "match_planar_faces",
+            "match_round_faces",
+            "match_tangent_faces",
             "name",
             "offset",
             "offset_x",
@@ -687,6 +690,8 @@ fn the_schemas_take_what_the_handlers_read() {
             (full.clone(), true),
             (with(json!({"values": [1, "w"], "limits": [[0, 90], null], "flip": true, "offset": "w", "angle": 5, "name": "J", "quiet": true})), true),
             (with(json!({"value": 3})), true),
+            (with(json!({"match_tangent_faces": true})), true),
+            (with(json!({"match_tangent_faces": "true"})), false),
             (
                 json!({"type": "revolute", "a": {"edge": {"x": 0, "y": 0, "z": 0}, "z": {"x": 0, "y": 0, "z": 1}}, "b": {"point": {"x": 1, "y": 2, "z": 3}}}),
                 true,
