@@ -1162,11 +1162,13 @@ const COAXIAL_APART: f64 = std::f64::consts::PI / 180.0;
 /// cylinder that was found (a counterbore, a boss round it): that axis leaves only the radius, which every vertex
 /// gives. Groups with no surface or only doubtful on theirs, and small exact ones (at most COAXIAL_FACETS facets),
 /// whose every vertex lies at one distance from an exact cylinder's axis, joined to each other, become one cylinder on that axis when each facet faces across it, all one
-/// way, and their vertices lie on at least COAXIAL_LINES lines round it. The first group takes the rest, left empty
+/// way, none is a flat too coarse for a facet of it (supergroup::Chords), and their vertices lie on at least
+/// COAXIAL_LINES lines round it. The first group takes the rest, left empty
 /// for the caller to drop; groups that change type leave their supergroups (`supergroup` None). Returns how many
 /// cylinders were found.
 pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], watch: &Watch) -> usize {
     let tol = mesh.exact();
+    let chords = super::supergroup::Chords::of(mesh, groups);
     // the exact cylinders' axes, each once
     let mut axes: Vec<(V3, V3)> = Vec::new();
     for g in groups.iter() {
@@ -1236,7 +1238,9 @@ pub fn coaxial_cylinders(mesh: &Mesh, groups: &mut [Group], owner: &mut [i64], w
             let verts = corners(&tris);
             let (lo, hi) = verts.iter().map(|&v| norm(across(v))).fold((f64::INFINITY, 0.0f64), |(lo, hi), r| (lo.min(r), hi.max(r)));
             let s = Surface::Cylinder { axis, point, radius: 0.5 * (lo + hi) };
-            if !on_cylinder(mesh, &tris, &s, tol) {
+            // the flats of a square or a nut round the axis are faces of their own
+            let chords = chords.round(&s);
+            if !on_cylinder(mesh, &tris, &s, tol) || set.iter().any(|&h| chords.too_coarse(&groups[h])) {
                 continue;
             }
             let mut lines: Vec<V3> = Vec::new();
