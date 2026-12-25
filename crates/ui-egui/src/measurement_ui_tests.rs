@@ -294,10 +294,10 @@ fn a_corners_two_angles_switch_with_an_arc_on_the_chosen_side() {
     // The label drags away, and a double-click puts it back.
     let own = crate::scenario::rect_of("measure:label").unwrap();
     let from = own.left_top() + egui::vec2(6.0, 4.0);
-    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 120.0, "y1": from.y + 90.0, "steps": 6}));
+    h.call("ui.drag", json!({"x0": from.x, "y0": from.y, "x1": from.x - 120.0, "y1": from.y - 90.0, "steps": 6}));
     h.frames(2);
     let moved = crate::scenario::rect_of("measure:label").unwrap();
-    assert!((moved.min - own.min - egui::vec2(-120.0, 90.0)).length() < 1.0, "the label follows the pointer: {moved:?}");
+    assert!((moved.min - own.min - egui::vec2(-120.0, -90.0)).length() < 1.0, "the label follows the pointer: {moved:?}");
     h.call("ui.click", json!({"x": moved.center().x, "y": moved.center().y, "double": true}));
     h.frames(2);
     assert_eq!(crate::scenario::rect_of("measure:label").unwrap(), own);
