@@ -1576,6 +1576,24 @@ fn a_measured_cut_face_follows_the_sections_other_planes() {
     wait(&mut h, "Measure has the smaller face", |h| measured(h, 250.0));
 }
 
+/// The place a picked edge of a cut is kept at lies on that edge, also where the lines it is drawn
+/// with run further off it than the other rim is away (#6620): a ⌀100 mm tube, its wall 0.01 mm.
+#[test]
+fn a_picked_edge_of_a_thin_ring_is_kept_on_its_own_rim() {
+    let mut h = harness();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 50, "height": 20, "body_name": "Tube"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 49.99, "height": 20, "operation": "cut", "targets": ["Tube"]})).unwrap();
+    h.app.run("inspect.section", json!({"plane": "XY", "at": 10})).unwrap();
+    let on = solidcraft_engine::Sel::CutEdge { body: "Tube".into(), plane: 1, point: cad_values::Vec3::new(50.0, 0.0, 10.0) };
+    let face = h.app.session.cut_face(&on).expect("the ring");
+    let mesh = face.sheet().expect("its sheet").mesh();
+    assert!(mesh.edges.len() >= 2, "both rims");
+    for i in 0..mesh.edges.len() {
+        let (found, off) = face.edge_at(crate::cut_face::middle(&mesh, i)).expect("an edge");
+        assert!(off < 1e-6 && (found == i || mesh.circular_rim(i).contains(&found)), "{i}: {found}, {off} mm off");
+    }
+}
+
 /// While a preview shows a part somewhere else, its cut face is measured there (#6620), by the
 /// readout and by Measure, and back in its place after. A 60 x 40 x 25 mm block cut through its
 /// ⌀16 mm hole has a face of 22 x 25 mm; shown 12 mm further back the cut misses the hole and is

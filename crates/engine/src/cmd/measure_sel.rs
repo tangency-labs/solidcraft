@@ -12,7 +12,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Mesh, UnitVec3};
 
 use super::measure_shape::{Shape, Slot, add_round, centre};
-use crate::cut_face::StandIns;
+use crate::cut_face::{StandIns, is_stand_in};
 use crate::params::bad;
 use crate::schema::inspect::{
     MEASURE_ITEM_COUNT, MEASURE_MAX_ITEMS, MEASURE_TOO_MANY, MeasureKind, MeasureResult, Measured, MeasuredItems, Spacing, SpacingPattern,
@@ -516,7 +516,7 @@ fn describe_as(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel, measure:
         Sel::Edge { body, index, point } => {
             let b = st.body(body)?;
             let m = b.mesh();
-            let index = edge_index(&m, Some(*index), *point)?;
+            let index = if is_stand_in(body) { *index } else { edge_index(&m, Some(*index), *point)? };
             let pts = m.edges.get(index)?;
             let rim = m.circular_rim(index);
             if rim.len() > 1 {

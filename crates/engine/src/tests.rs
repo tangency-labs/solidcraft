@@ -5997,6 +5997,44 @@ fn the_edges_and_corners_of_a_cut_face_are_measured() {
     assert!(s.selection.is_empty(), "{:?}", s.selection);
 }
 
+/// The two rims of a thin ring keep apart (#6620). A ⌀100 mm tube with a 0.01 mm wall, cut across:
+/// its display lines run further off the circles than the wall is thick, so by them a point on one
+/// rim can be nearest to the other. The rim picked is measured all the same.
+#[test]
+fn a_thin_rings_cut_edges_are_not_mixed_up() {
+    let mut s = Session::default();
+    let round =
+        |radius: f64, operation: &str| json!({"base": [0, 0, 0], "radius": radius, "height": 20, "operation": operation, "body_name": "Tube"});
+    run(&mut s, "solid.cylinder", round(50.0, "new"));
+    let mut bore = round(49.99, "cut");
+    bore["targets"] = json!(["Tube"]);
+    run(&mut s, "solid.cylinder", bore);
+    run(&mut s, "inspect.section", json!({"plane": "XY", "at": 10}));
+    let on = |radius: f64, i: u32| {
+        let (sin, cos) = (f64::from(i) * 0.17 + 0.05).sin_cos();
+        Vec3::new(radius * cos, radius * sin, 10.0)
+    };
+    let pick = |point: Vec3| Sel::CutEdge { body: "Tube".into(), plane: 1, point };
+    let face = s.cut_face(&pick(on(50.0, 0))).expect("the ring");
+    let mesh = face.sheet().expect("its sheet").mesh();
+    let drawn = |at: Vec3| {
+        let off = |line: &[Vec3]| line.windows(2).map(|w| at.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        let line = mesh.edges.iter().min_by(|a, b| off(a).total_cmp(&off(b))).expect("a line");
+        line[0].x.hypot(line[0].y)
+    };
+    let mut mixed_up = 0;
+    for i in 0..36 {
+        for radius in [50.0, 49.99] {
+            let at = on(radius, i);
+            mixed_up += usize::from((drawn(at) - radius).abs() > 1e-3);
+            let r = s.measure_items(&[pick(at)]);
+            let measured = r["radius"].as_f64().unwrap_or(f64::NAN);
+            assert!((measured - radius).abs() < 1e-6, "at {at:?}: {r}");
+        }
+    }
+    assert!(mixed_up > 0, "the display lines tell the rims apart here: a poor test");
+}
+
 /// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
 /// (#6620): the next one to ask gets the face.
 #[test]

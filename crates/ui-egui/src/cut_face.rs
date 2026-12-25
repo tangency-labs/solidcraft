@@ -117,10 +117,13 @@ pub(crate) fn borders(app: &SolveApp, proj: &Proj, pos: Pos2, reach: f32) -> Vec
     out
 }
 
-/// The middle of an edge, the same for every piece of one circle: where a pick of it is kept.
-fn middle(mesh: &Mesh, edge: usize) -> Vec3 {
+/// The middle of an edge, the same for every piece of one circle: where a pick of it is kept. On a
+/// curved edge a point its line is drawn through: those lie on the edge, and the line between two
+/// of them can run nearer to the other rim of a thin ring.
+pub(crate) fn middle(mesh: &Mesh, edge: usize) -> Vec3 {
     let first = mesh.circular_rim(edge).into_iter().min().unwrap_or(edge);
-    mesh.edges.get(first).map(|line| polyline_mid(line)).unwrap_or_default()
+    let Some(line) = mesh.edges.get(first) else { return Vec3::default() };
+    if line.len() > 2 { line.get(line.len() / 2).copied().unwrap_or_default() } else { polyline_mid(line) }
 }
 
 /// The exact face of a picked cut face and the mesh it is drawn as, once both are made.

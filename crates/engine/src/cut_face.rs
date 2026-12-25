@@ -340,6 +340,15 @@ impl Session {
     }
 }
 
+/// How the sheets that stand for measured cut faces are named: as no body can be.
+const STAND_IN: &str = "\u{0}cut face ";
+
+/// Whether `body` is a sheet standing for a cut face. An edge of it was found on the exact curves
+/// ([`CutFace::edge_at`]) and is that one, whichever line of its display mesh runs nearest.
+pub(crate) fn is_stand_in(body: &str) -> bool {
+    body.starts_with(STAND_IN)
+}
+
 /// Cut faces among measured items: each stands in the model as a sheet body of its own, picked by
 /// its one face, an edge or a vertex, so it is measured as any flat face, edge or vertex is.
 pub(crate) struct StandIns {
@@ -357,8 +366,7 @@ impl StandIns {
         let Some((body, _, point)) = sel.cut() else { return Ok(sel) };
         let face = s.cut_face(&sel)?;
         let nothing = |what: &str| format!("the cut face of `{body}` has no {what} there");
-        // A name no body can have.
-        let name = |i: usize| format!("\u{0}cut face {i}");
+        let name = |i: usize| format!("{STAND_IN}{i}");
         let edge = matches!(sel, Sel::CutEdge { .. }).then(|| face.edge_at(point).ok_or_else(|| nothing("edge"))).transpose()?;
         let corner = matches!(sel, Sel::CutVertex { .. }).then(|| face.corner_at(point).ok_or_else(|| nothing("corner"))).transpose()?;
         let at = match self.faces.iter().position(|f| Arc::ptr_eq(f, &face)) {
