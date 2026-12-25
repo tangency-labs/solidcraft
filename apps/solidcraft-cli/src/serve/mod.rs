@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use http::{Head, HttpError, Response};
+use http::{Head, HttpError, Response, Timed};
 
 /// Where the server listens unless `--listen` says otherwise: this computer only.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8787";
@@ -29,7 +29,7 @@ pub const MIN_TOKEN: usize = 32;
 const MAX_TOKEN: usize = 1024;
 /// Connections served at once; more are told to come back.
 const MAX_CONNECTIONS: usize = 64;
-/// How long a client has for each read and write.
+/// How long a client has for each read and write, and for a whole request head.
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a refused token costs the caller.
 const REFUSAL_WAIT: Duration = Duration::from_millis(250);
@@ -50,6 +50,8 @@ struct Config {
     session_config: mcp::SessionConfig,
     allow_origins: Vec<String>,
     max_upload: u64,
+    /// [`IO_TIMEOUT`], shorter in a test.
+    read_wait: Duration,
     /// The design `--dir` named, relative to the folder: the browser app opens it at start.
     open: Option<String>,
 }
@@ -151,6 +153,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         site,
         allow_origins,
         max_upload,
+        read_wait: IO_TIMEOUT,
     });
     let listener = TcpListener::bind(listen).map_err(|e| format!("serve: could not listen on {listen}: {e}"))?;
     let local = listener.local_addr().map_err(|e| format!("serve: {e}"))?;
@@ -258,9 +261,9 @@ fn origin_allowed(config: &Config, head: &Head) -> bool {
 }
 
 fn connection(config: &Config, mut stream: TcpStream) {
-    let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
     let _ = stream.set_write_timeout(Some(IO_TIMEOUT));
-    let head = match http::read_head(&mut stream) {
+    let mut request = Timed::new(&stream, config.read_wait);
+    let head = match http::read_head(&mut request) {
         Ok(Some(head)) => head,
         Ok(None) => return,
         Err(e) => {
@@ -269,12 +272,12 @@ fn connection(config: &Config, mut stream: TcpStream) {
         }
     };
     let head_only = head.method == "HEAD";
-    let response = route(config, &head, &mut stream).unwrap_or_else(|e| Response::error(&e));
+    let response = route(config, &head, &mut request).unwrap_or_else(|e| Response::error(&e));
     let _ = response.write_to(&mut stream, head_only);
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
-fn route(config: &Config, head: &Head, stream: &mut TcpStream) -> Result<Response, HttpError> {
+fn route(config: &Config, head: &Head, request: &mut Timed) -> Result<Response, HttpError> {
     let path = head.path.as_str();
     let method = head.method.as_str();
     if path == "/api/v1/health" {
@@ -301,7 +304,7 @@ fn route(config: &Config, head: &Head, stream: &mut TcpStream) -> Result<Respons
     let session = head.header("mcp-session-id");
     match (method, path) {
         ("POST", "/mcp") => {
-            let body = head.read_body(stream, solidcraft_engine::MAX_LINE as u64)?;
+            let body = head.read_body(request.body(head, solidcraft_engine::MAX_LINE as u64), solidcraft_engine::MAX_LINE as u64)?;
             config.sessions.post(session, &body)
         }
         ("DELETE", "/mcp") => config.sessions.delete(session),
@@ -330,11 +333,78 @@ fn route(config: &Config, head: &Head, stream: &mut TcpStream) -> Result<Respons
             let rel = p.strip_prefix("/api/v1/files/").unwrap_or("");
             match method {
                 "GET" | "HEAD" => config.store.get(rel),
-                "PUT" => config.store.put(rel, head, stream, config.max_upload),
+                "PUT" => config.store.put(rel, head, request.body(head, config.max_upload), config.max_upload),
                 "DELETE" => config.store.delete(rel, head),
                 _ => Err(HttpError::new(405, "GET, PUT or DELETE")),
             }
         }
         _ => Err(HttpError::new(404, "no such API call (see docs/server-edition.md)")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// What a server that waits 300 ms answers a client that sends `pieces`, `gap` apart.
+    fn answer(config: &Config, pieces: &[&[u8]], gap: Duration) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        std::thread::scope(|s| {
+            let served = s.spawn(move || connection(config, stream));
+            for piece in pieces {
+                if served.is_finished() || client.write_all(piece).is_err() {
+                    break;
+                }
+                std::thread::sleep(gap);
+            }
+            let mut out = Vec::new();
+            let _ = client.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).lines().next().unwrap_or("").to_string()
+        })
+    }
+
+    #[test]
+    fn a_trickled_request_is_cut_off_but_a_slow_upload_gets_through() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-serve-slow-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session_config = mcp::SessionConfig {
+            scope: solidcraft_engine::io::vfs::PathScope::new([dir.clone()]),
+            options: solidcraft_mcp::Options::default(),
+            param_check: crate::parse_param_check("serve", &[]).unwrap(),
+            plugins: false,
+            idle: Duration::from_secs(60),
+            max_sessions: 1,
+            open: None,
+        };
+        let config = Config {
+            token_digest: Some(digest("the token")),
+            store: files::Store::new(&dir).unwrap(),
+            site: None,
+            sessions: mcp::Sessions::new(session_config.clone()),
+            session_config,
+            allow_origins: Vec::new(),
+            max_upload: 1 << 20,
+            read_wait: Duration::from_millis(300),
+            open: None,
+        };
+        let gap = Duration::from_millis(50);
+        let put =
+            |name: &str, len: usize| format!("PUT /api/v1/files/{name} HTTP/1.1\r\nAuthorization: Bearer the token\r\nContent-Length: {len}\r\n\r\n");
+        // One byte every 50 ms: no single read waits long, and the request would take 2 s.
+        let head: Vec<&[u8]> = b"GET /api/v1/health HTTP/1.1\r\nA: bcd\r\n\r\n".chunks(1).collect();
+        assert_eq!(answer(&config, &head, gap), "HTTP/1.1 408 Request Timeout");
+        let small = put("small.sc", 40);
+        let body: Vec<&[u8]> = std::iter::once(small.as_bytes()).chain([b"x".as_slice(); 40]).collect();
+        assert_eq!(answer(&config, &body, gap), "HTTP/1.1 408 Request Timeout");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "nothing of it is kept");
+        // 256 KiB in 0.8 s is over the slowest rate, so it may take longer than the 300 ms.
+        let (large, piece) = (put("large.sc", 16 * (16 << 10)), vec![b'x'; 16 << 10]);
+        let body: Vec<&[u8]> = std::iter::once(large.as_bytes()).chain([piece.as_slice(); 16]).collect();
+        assert_eq!(answer(&config, &body, gap), "HTTP/1.1 200 OK");
+        assert_eq!(std::fs::metadata(dir.join("large.sc")).unwrap().len(), 256 << 10);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

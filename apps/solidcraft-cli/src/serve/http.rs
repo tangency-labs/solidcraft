@@ -4,11 +4,47 @@
 //! ends), and nothing is read past what the head announced.
 
 use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
 
 /// The longest request head (request line and headers).
 pub const MAX_HEAD: usize = 16 << 10;
 /// The most headers a request may have.
 pub const MAX_HEADERS: usize = 64;
+/// The slowest upload waited for, in bytes a second: a body's time grows with its announced length.
+const MIN_BODY_RATE: u64 = 64 << 10;
+
+/// Reads a request from its connection until a deadline, however slowly the bytes trickle in.
+pub struct Timed<'a> {
+    stream: &'a TcpStream,
+    /// The longest wait for one read, and for a whole head.
+    wait: Duration,
+    until: Instant,
+}
+
+impl<'a> Timed<'a> {
+    pub fn new(stream: &'a TcpStream, wait: Duration) -> Self {
+        Timed { stream, wait, until: Instant::now() + wait }
+    }
+
+    /// Give the body of `head` a deadline of its own, by its length and at most by `max` bytes.
+    pub fn body(&mut self, head: &Head, max: u64) -> &mut Self {
+        let len = head.content_length().ok().flatten().unwrap_or(0).min(max);
+        self.until = Instant::now() + self.wait + Duration::from_secs(len / MIN_BODY_RATE);
+        self
+    }
+}
+
+impl Read for Timed<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left.min(self.wait)))?;
+        self.stream.read(buf)
+    }
+}
 
 /// A refusal, as a status and words for the client.
 #[derive(Debug)]
@@ -86,6 +122,9 @@ impl Head {
 }
 
 fn io_error(e: std::io::Error) -> HttpError {
+    if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+        return HttpError::new(408, "the request took too long to arrive");
+    }
     HttpError::new(500, format!("could not read or write: {e}"))
 }
 
@@ -104,9 +143,6 @@ pub fn read_head(stream: &mut impl Read) -> Result<Option<Head>, HttpError> {
             Ok(0) if buf.is_empty() => return Ok(None),
             Ok(0) => return Err(HttpError::new(400, "the connection closed in the request head")),
             Ok(n) => n,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
-                return Err(HttpError::new(408, "the request took too long to arrive"));
-            }
             Err(e) => return Err(io_error(e)),
         };
         buf.extend_from_slice(chunk.get(..n).unwrap_or(&[]));
