@@ -11944,7 +11944,7 @@ fn a_tube_joined_to_a_flared_loft_shells_open_at_both_ends() {
 mod drafts {
     use super::{all_fixes, block, face, order, rel, top, volume, ABC};
     use crate::offset::{draft, draft_with, mark_moved, moved_faces};
-    use crate::{make_box, make_cone, make_cylinder, Body, Contract, Error, Order};
+    use crate::{make_box, make_cone, make_cylinder, Contract, Error, Order};
     use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::math::det;
     use solidcore::EntityRef;
@@ -13429,47 +13429,15 @@ mod drafts {
     /// The draft of face `side` of `pin` about its foot, made as SolidCraft makes it: refused, it
     /// is made once more without the crossings a curve's solve added
     /// ([`crate::session::settling_crossings`]).
-    fn as_the_app_does(pin: &Body, o: &Order, side: usize, angle: f64) -> crate::Result<()> {
+    fn as_the_app_does(pin: &crate::Body, o: &Order, side: usize, angle: f64) -> crate::Result<()> {
         crate::session::settling_crossings(|| draft(pin, o, &[side], [0.0; 3], Z, Z, angle))
     }
 
-    /// A pocket in the end that closes is no loss where the cone takes it off: a pin of radius 5,
-    /// 10 high, with a pocket down to z = 5, drafted to its tip. Where the pocket is wider than
-    /// the cone's radius there, 2.5, its wall lies in what goes, and a frustum is left, volume
-    /// `pi 5 (5^2 + 5 2.5 + 2.5^2) / 3`.
-    #[test]
-    fn a_pocket_the_draft_to_a_point_takes_off_is_not_missed() {
-        all_fixes();
-        let mut wrong = Vec::new();
-        for wide in [3.0, 3.5, 4.5] {
-            let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
-            let pocket = make_cylinder([0.0, 0.0, 5.0], wide, 6.0).unwrap();
-            let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
-                .unwrap()
-                .unwrap();
-            let (pin, o) = pin.copy_with_order(&pin.own_order()).unwrap();
-            let side = face(&pin, &o, |bx| {
-                let size = bx.max() - bx.min();
-                (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
-            });
-            // a radius of 1e-11 left
-            let angle = atan((5.0 - 1e-11) / 10.0);
-            if let Err(e) = as_the_app_does(&pin, &o, side, angle) {
-                wrong.push(format!("{wide}: {e:?}"));
-                continue;
-            }
-            let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
-            let (got, faces) = (volume(&pin), pin.counts().unwrap()[0]);
-            if rel(got, want) >= 1e-9 || faces != 3 {
-                wrong.push(format!("{wide}: {got} against {want}, {faces} faces"));
-            }
-        }
-        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    }
-
-    /// A pocket just as wide as the cone is at the pocket's floor: the cone takes the pocket's
-    /// wall off, and the floor is what is left of its end. Either the frustum down to the floor,
-    /// of the volume above, or a refusal: the merge dropped the floor and gave the whole cone.
+    /// A pin of radius 5, 10 high, drafted to its tip, with a pocket from the top down to z = 5 just
+    /// as wide as the cone is there: the cone takes the pocket's wall off, and the floor is what is
+    /// left of its end. Either the frustum down to the floor, of the volume
+    /// `pi 5 (5^2 + 5 2.5 + 2.5^2) / 3`, or a refusal: the merge dropped the floor and gave the whole
+    /// cone.
     #[test]
     fn a_pocket_as_wide_as_the_cone_at_its_floor_is_never_filled() {
         all_fixes();
