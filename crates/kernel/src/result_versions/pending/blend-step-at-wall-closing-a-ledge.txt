@@ -1,0 +1,1 @@
+blend: a blend of a rim where a cylinder wall's foot closes the flat face beside it to a point at both ends is built as a step at the wall carried on, where it was refused, and the closing face's edge picked alone is built too (#18424)

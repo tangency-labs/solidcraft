@@ -150,7 +150,10 @@ and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
 cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
 line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
-because a smaller radius later does not bring the line back.
+because a smaller radius later does not bring the line back. Where the line ended at a corner, a
+construction line takes its place, and points held on the line stay held on it, unless holding them
+would stop the sketch from solving or move its geometry. The message names the kinds of constraint
+that were removed with the line.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -285,6 +288,16 @@ that names no parameter is the number it comes to. The same two commands refuse 
 not two numbers or expressions, a `height` or `angle` that is neither (or a `height` that is not positive) and an
 expression that cannot be worked out with a message, instead of drawing the text with a default; left out, they
 keep their defaults.
+
+To share a font across labels, create a text parameter called `LabelFont` and set its value to
+an installed font family such as `Liberation Sans`. Choose `=LabelFont` in **Edit Text** under
+**Font** for each label, or use `"font": "=LabelFont"` in `sketch.text` or `sketch.edit_text`.
+Changing the parameter updates the linked labels and keeps their individual sizes and styles.
+Choosing an unavailable family or a file path gives an error; rebuilding a design on a
+computer without that family keeps the outlines with a warning, while an empty value, a file
+path or a missing parameter gives an error. Choose a font directly to stop following the
+parameter. A name such as `=Fonts.ttf` refers to a parameter in the `Fonts` group. Use
+`./=Fonts.ttf` for a file with that name.
 
 Right-click a letter's filled interior or outline and choose **Edit Text**. You can also
 start **Edit Text** first and click the letter. All outlines belonging to that text are

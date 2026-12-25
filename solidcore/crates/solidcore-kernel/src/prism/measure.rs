@@ -40,6 +40,7 @@ use crate::eval::Frame;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec2};
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::NOW;
 use crate::query::api_queries::{brep_is_manifold_solid, face_get_boundary_loops, get_faces};
@@ -141,6 +142,18 @@ fn net_of(s: &Surface) -> Option<Net> {
     let SurfaceKind::BSpline(b) = s.kind() else {
         return None;
     };
+    net(b)
+}
+
+/// [`net_of`] of a spline surface, or of the one an extrusion is written as.
+fn net_of_extruded(s: &Surface) -> Option<Net> {
+    match s.kind() {
+        SurfaceKind::SurfOfExtrusion(x) => net(&x.base),
+        _ => net_of(s),
+    }
+}
+
+fn net(b: &BSplineSurface) -> Option<Net> {
     let nurb = b.gw_nurb()?;
     let rows = nurb
         .rows()
@@ -441,7 +454,8 @@ fn cap_loop(
 }
 
 /// Does the wall `surface` carry the cap boundary `cap` (read in the frame at level `level`)
-/// between the cap levels `levels`, its own heights `wall_levels`?
+/// between the cap levels `levels`, its own heights `wall_levels`? An extrusion is read where
+/// `extruded` ([`section_extruded`]).
 #[allow(clippy::too_many_arguments)]
 fn wall_supports_cap(
     k: &Kernel,
@@ -452,6 +466,7 @@ fn wall_supports_cap(
     frame: &Frame,
     levels: (f64, f64),
     tol: f64,
+    extruded: bool,
     work: &mut usize,
 ) -> Option<bool> {
     let spans = |ha: f64, hb: f64| {
@@ -497,7 +512,12 @@ fn wall_supports_cap(
         }
         return Some(on_circle(to_local(frame, o), radius));
     }
-    let (points, u_knots, v_knots) = net_of(surface)?;
+    let net = if extruded {
+        net_of_extruded(surface)
+    } else {
+        net_of(surface)
+    };
+    let (points, u_knots, v_knots) = net?;
     let (rows, cols) = (points.len(), points.first()?.len());
     *work = work.checked_sub(rows.checked_mul(cols)?.checked_mul(4)?)?;
     for transpose in [false, true] {
@@ -601,6 +621,7 @@ struct Certificate {
     volume: Interval,
     lo: f64,
     hi: f64,
+    lean: f64,
 }
 
 struct FaceInfo {
@@ -611,7 +632,7 @@ struct FaceInfo {
 type MaterialCheck = fn(&[CapLoop], f64, &mut usize) -> Option<()>;
 
 fn certificate(k: &Kernel, b: &Brep, size: f64, frame: &Frame, tol: f64) -> Option<Certificate> {
-    certificate_with_material(k, b, size, frame, tol, separated_material)
+    certificate_with_material(k, b, size, frame, tol, separated_material, false)
 }
 
 fn certificate_with_material(
@@ -621,6 +642,7 @@ fn certificate_with_material(
     frame: &Frame,
     tol: f64,
     material: MaterialCheck,
+    extruded: bool,
 ) -> Option<Certificate> {
     if !brep_is_manifold_solid(b).ok()? {
         return None;
@@ -723,6 +745,7 @@ fn certificate_with_material(
     let mut controls = 262_144usize;
     // the cap reading, the support reading and their <= 8 tol comparison, beside the walls'
     let mut corridor = tol * 16.0;
+    let mut lean: f64 = 0.0;
     let top_edges: BTreeSet<EdgeId> = face_edges(&faces.get(top.0)?.walk).collect();
     let bottom_edges: BTreeSet<EdgeId> = face_edges(&faces.get(bottom.0)?.walk).collect();
     for &wall in &walls {
@@ -732,6 +755,7 @@ fn certificate_with_material(
         if variation > tol * 8.0 {
             return None;
         }
+        lean = lean.max(variation / height_);
         corridor = corridor.max(tol * 16.0 + variation);
         if corridor > tol * 24.0 {
             return None;
@@ -756,6 +780,7 @@ fn certificate_with_material(
                     frame,
                     (bottom.1, top.1),
                     tol,
+                    extruded,
                     &mut work,
                 )? {
                     return None;
@@ -781,6 +806,7 @@ fn certificate_with_material(
             if delta.cross(d).length() > corridor || delta.dot(d).abs() < height_ - tol * 8.0 {
                 return None;
             }
+            lean = lean.max(delta.cross(d).length() / delta.dot(d).abs());
         }
         if upper == 0 || upper != lower_count {
             return None;
@@ -823,6 +849,7 @@ fn certificate_with_material(
         volume,
         lo: bottom.1,
         hi: top.1,
+        lean,
     })
 }
 
@@ -1089,6 +1116,11 @@ pub struct PrismSection {
     pub tolerance: f64,
     /// An enclosure of its volume.
     pub volume: Interval,
+    /// The most its walls are measured to run sideways for each unit of height: 0 for walls that
+    /// run exactly along the normal. [`Self::region`] is the top cap's, so a wall continued to
+    /// another level along its own direction is off the region there by this times the distance
+    /// from [`Self::hi`].
+    pub lean: f64,
 }
 
 /// A whole bound on how far face `f` of `b` strays across the direction `d`: the face lies
@@ -1801,14 +1833,22 @@ pub(crate) fn body_size(b: &Brep) -> Option<f64> {
 /// budget run out: never a guess.
 #[must_use]
 pub fn section(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
-    section_with_material(k, b, frame, separated_material)
+    section_with_material(k, b, frame, separated_material, false)
 }
 
 /// A uniform prism section with a simple line/arc outline for the paired-riser construction.
 /// This does not widen the shared section or equivalence certificate.
 #[must_use]
 pub fn section_for_paired_riser(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
-    section_with_material(k, b, frame, paired_riser_material)
+    section_with_material(k, b, frame, paired_riser_material, false)
+}
+
+/// [`section`], its curved walls read as extrusions too, as a drawn profile's arcs are extruded:
+/// [`section`] proves none of those a prism, and what is built from its answer (a shell's walls,
+/// a sheet's) is built another way where it does, so it goes on answering as it did.
+#[must_use]
+pub fn section_extruded(k: &Kernel, b: &Brep, frame: &Frame) -> Option<PrismSection> {
+    section_with_material(k, b, frame, separated_material, true)
 }
 
 fn section_with_material(
@@ -1816,6 +1856,7 @@ fn section_with_material(
     b: &Brep,
     frame: &Frame,
     material: MaterialCheck,
+    extruded: bool,
 ) -> Option<PrismSection> {
     if !super::profile::frame_is_orthonormal(frame) {
         return None;
@@ -1843,7 +1884,7 @@ fn section_with_material(
         x_axis: frame.x_axis,
         y_axis: frame.y_axis,
     };
-    let c = certificate_with_material(k, b, size, &local, tol, material)?;
+    let c = certificate_with_material(k, b, size, &local, tol, material, extruded)?;
     let shift = to_local(frame, origin);
     let level = height(frame, origin);
     let (o, _, _, _) = axes(frame);
@@ -1898,6 +1939,7 @@ fn section_with_material(
         },
         tolerance,
         volume: c.volume,
+        lean: c.lean,
     })
 }
 
