@@ -265,9 +265,14 @@ pub fn refuting_point(
         }
     }
     let mut near = std::collections::BTreeSet::new();
-    let result_too = result.map(|r| (r, &on_result));
-    for (body, at) in [(a, &by_a), (b, &by_b)].into_iter().chain(result_too) {
+    for (body, at) in [(a, &by_a), (b, &by_b)] {
         near.extend(not_clear(body, at, clear)?);
+    }
+    if let Some(result) = result {
+        on_result.retain(|(i, _)| !near.contains(i));
+        near.extend(not_clear(result, &on_result, clear)?);
+        on_result.retain(|(i, _)| !near.contains(i));
+        near.extend(between(result, &on_result, clear)?);
     }
     let clear_of_all = by_a.iter().chain(&by_b).filter(|(i, _)| !near.contains(i));
     Ok(clear_of_all.min_by_key(|(i, _)| *i).map(|(_, p)| *p))
@@ -288,6 +293,30 @@ fn not_clear(body: &Body, points: &[(usize, [f64; 3])], clear: f64) -> Result<Ve
             .filter(|(_, l)| !matches!(l, Ok(Located::InRegion { .. })));
         Ok(near.map(|((i, _), _)| *i).collect::<Vec<usize>>())
     })
+}
+
+/// The numbers of those of `points` with both material and void of `body` within `clear` of them,
+/// along the axes: its boundary runs there, though the kernel may place the point itself clear of
+/// it (the nearest point of a coil's wall is not always found).
+fn between(body: &Body, points: &[(usize, [f64; 3])], clear: f64) -> Result<Vec<usize>> {
+    if points.is_empty() || clear <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let beside = points.iter().flat_map(|(_, [x, y, z])| {
+        [-clear, clear]
+            .into_iter()
+            .flat_map(move |d| [[x + d, *y, *z], [*x, y + d, *z], [*x, *y, z + d]])
+    });
+    let placed = body.locate_points(&beside.collect::<Vec<_>>())?;
+    let both = |at: &[Result<PointLocation>]| {
+        let any = |l: PointLocation| at.iter().any(|p| p.as_ref().is_ok_and(|p| *p == l));
+        any(PointLocation::Inside) && any(PointLocation::Outside)
+    };
+    let sides = points.iter().zip(placed.chunks(6));
+    Ok(sides
+        .filter(|(_, at)| both(at))
+        .map(|((i, _), _)| *i)
+        .collect())
 }
 
 fn result(d: Done, empty: Result<Option<Body>>) -> Result<Option<Body>> {
@@ -1721,6 +1750,19 @@ mod tests {
         assert_eq!(refuted(&beside, 0.0), Some([1.0, 0.5, 0.5]));
         assert_eq!(refuted(&beside, 1e-3), None);
         assert_eq!(refuted(&deep, 1e-3), Some([1.0, 0.5, 0.5]));
+    }
+
+    /// #38396: a point of a cube's side has material and void beside it, one inside has not.
+    #[test]
+    fn a_boundary_runs_between_material_and_void() {
+        all_fixes();
+        let points = [
+            (3, [1.0, 0.5, 0.5]),
+            (5, [0.5, 0.5, 0.5]),
+            (8, [2.0, 0.5, 0.5]),
+        ];
+        assert_eq!(between(&cube([0.0; 3]), &points, 1e-3).unwrap(), [3]);
+        assert_eq!(between(&cube([0.0; 3]), &points, 0.0).unwrap(), [0usize; 0]);
     }
 
     /// A 50 x 50 x 10 plate and 25 pegs (radius 2, height 12 from z = 8) on a 10 mm grid: each
