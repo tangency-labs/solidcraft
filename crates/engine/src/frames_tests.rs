@@ -3742,6 +3742,226 @@ fn an_older_scale_about_a_construction_point_of_another_part_keeps_its_result() 
     assert!(is(along(&old), (-390.0, -270.0)), "another point: {:?}", along(&old));
 }
 
+/// Plate (40 x 30 x 10, from its part's origin) in PartPlate, and in PartPost a Post (10 x 10 x 20)
+/// from (60, 0, 0), a Pin (radius 4, 20 high) about (80, 5) and the point p1 of a sketch at (90, 5).
+/// Each part is turned a quarter turn about Z when told to and then moved along x. With the frame
+/// PartPost shows in; the root is active.
+fn plate_and_post(plate: (bool, f64), post: (bool, f64)) -> (Session, solidcraft_doc::Mat) {
+    let mut s = Session::default();
+    let place = |s: &mut Session, part: &str, (turned, x): (bool, f64)| {
+        if turned {
+            run(s, "occurrence.move", json!({"occurrence": part, "axis": [0, 0, 1], "angle": "90 deg", "space": "world", "capture": true}));
+        }
+        run(s, "occurrence.move", json!({"occurrence": part, "translate": [x, 0, 0], "space": "world", "capture": true}));
+    };
+    run(&mut s, "component.create", json!({"name": "PartPlate", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    place(&mut s, "PartPlate:1", plate);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "PartPost", "grounded": false}));
+    let size = json!({"length": 10, "width": 10, "height": 20, "corner": [60, 0, 0], "operation": "new", "body_name": "Post"});
+    run(&mut s, "solid.box", size);
+    run(&mut s, "solid.cylinder", json!({"base": [80, 5, 0], "radius": 4, "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Marks"}));
+    run(&mut s, "sketch.point", json!({"point": [90, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    place(&mut s, "PartPost:1", post);
+    let frame = s.active_component_frame();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    (s, frame)
+}
+
+/// Fails unless Plate fills `low` to `high` where it is shown.
+#[track_caller]
+fn plate_fills(s: &Session, low: [f64; 3], high: [f64; 3], what: &str) {
+    let v = |[x, y, z]: [f64; 3]| Vec3::new(x, y, z);
+    let got = world_bbox(s, "Plate");
+    assert!(near(got.0, v(low)) && near(got.1, v(high)), "{what}: {got:?}, want {low:?} to {high:?}");
+}
+
+/// Doubled about a point b, a body takes a point p to 2 p - b. The plate from (0, 0, 0) to
+/// (40, 30, 10) then runs from -b to (80, 60, 20) - b (#40625). The post stands where b is told
+/// here; its own coordinates, read before, are 100 mm off, and turned.
+///
+/// The Scale follows the post and the plate as they move, through Undo and Redo and after saving and
+/// opening.
+#[test]
+fn scale_about_a_corner_or_a_face_of_a_moved_part_is_about_where_it_is_shown() {
+    let scale = |s: &mut Session, about: Value| run(s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "about": about}));
+    // The post's corner, 60 + 100 along x.
+    let (mut s, _) = plate_and_post((false, 0.0), (false, 100.0));
+    scale(&mut s, json!({"vertex": [160, 0, 0]}));
+    let scaled = ([-160.0, 0.0, 0.0], [-80.0, 60.0, 20.0]);
+    plate_fills(&s, scaled.0, scaled.1, "the corner");
+    run(&mut s, "edit.undo", json!({}));
+    plate_fills(&s, [0.0; 3], [40.0, 30.0, 10.0], "undone");
+    run(&mut s, "edit.redo", json!({}));
+    plate_fills(&s, scaled.0, scaled.1, "done again");
+    // The post 30 further, so its corner at 190; back; then the plate 30 further, from 30 to 70:
+    // 2 * 30 - 160 to 2 * 70 - 160.
+    let along = |s: &mut Session, part: &str, x: i32| {
+        run(s, "occurrence.move", json!({"occurrence": part, "translate": [x, 0, 0], "capture": true}));
+    };
+    along(&mut s, "PartPost:1", 30);
+    plate_fills(&s, [-190.0, 0.0, 0.0], [-110.0, 60.0, 20.0], "the post moved again");
+    run(&mut s, "edit.undo", json!({}));
+    plate_fills(&s, scaled.0, scaled.1, "the post back");
+    along(&mut s, "PartPlate:1", 30);
+    plate_fills(&s, [-100.0, 0.0, 0.0], [-20.0, 60.0, 20.0], "the plate moved after");
+    let mut opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    plate_fills(&opened, [-100.0, 0.0, 0.0], [-20.0, 60.0, 20.0], "opened");
+    along(&mut opened, "PartPost:1", 30);
+    plate_fills(&opened, [-130.0, 0.0, 0.0], [-50.0, 60.0, 20.0], "opened, the post moved");
+
+    // The middle of the post's top, (65, 5, 20) + 100 along x.
+    let (mut s, _) = plate_and_post((false, 0.0), (false, 100.0));
+    scale(&mut s, json!({"face": [163, 4, 20]}));
+    plate_fills(&s, [-165.0, -5.0, -20.0], [-85.0, 55.0, 0.0], "the top");
+
+    // Turned a quarter turn, the corner (60, 0, 0) is at (0, 60, 0), and moved at (100, 60, 0).
+    let (mut s, _) = plate_and_post((false, 0.0), (true, 100.0));
+    scale(&mut s, json!({"vertex": [100, 60, 0]}));
+    plate_fills(&s, [-100.0, -60.0, 0.0], [-20.0, 0.0, 20.0], "the corner of the turned post");
+
+    // The plate moved and not the post: from 30 to 70 about the corner at 60, as the post was made.
+    let (mut s, _) = plate_and_post((false, 30.0), (false, 0.0));
+    scale(&mut s, json!({"vertex": [60, 0, 0]}));
+    plate_fills(&s, [0.0, 0.0, 0.0], [80.0, 60.0, 20.0], "the plate moved");
+}
+
+/// Every reference a Scale takes on another part is a point where that part is shown, whichever
+/// part is placed how and whichever is active (#40625): a corner, a flat face's middle, a round
+/// edge's centre, a round face's end, a sketch point, the middle of an edge, and a point given by
+/// its place, which is on no part. The plate's box, where it is shown, goes from p to 2 p - b.
+#[test]
+fn scale_takes_every_reference_on_another_part_where_it_is_shown() {
+    // How a reference is given, where it is picked and what it is about, in the post's own part.
+    let references = [
+        ("vertex", [60.0, 0.0, 0.0], [60.0, 0.0, 0.0]),
+        ("face", [63.0, 4.0, 20.0], [65.0, 5.0, 20.0]),
+        ("edge", [84.0, 5.0, 20.0], [80.0, 5.0, 20.0]),
+        ("face", [76.0, 5.0, 18.0], [80.0, 5.0, 20.0]),
+        ("middle", [62.0, 0.0, 0.0], [65.0, 0.0, 0.0]),
+        ("sketch", [0.0; 3], [90.0, 5.0, 0.0]),
+        ("point", [60.0, 0.0, 0.0], [60.0, 0.0, 0.0]),
+    ];
+    let placings = [((false, 0.0), (false, 100.0)), ((false, 30.0), (false, 0.0)), ((true, 30.0), (false, 100.0)), ((true, 30.0), (true, 100.0))];
+    for (plate, post) in placings {
+        for active in ["root", "PartPlate", "PartPost"] {
+            for (kind, [x, y, z], [bx, by, bz]) in references {
+                let what = format!("{kind} at {bx}, plate {plate:?}, post {post:?}, {active} active");
+                let (mut s, frame) = plate_and_post(plate, post);
+                let (low, high) = world_bbox(&s, "Plate");
+                run(&mut s, "component.activate", json!({"component": active}));
+                let about = match kind {
+                    "sketch" => json!({"sketch": "Marks", "point": "p1"}),
+                    "middle" => json!({"edge": shown(&frame, x, y, z), "snap": "middle"}),
+                    _ => json!({kind: shown(&frame, x, y, z)}),
+                };
+                run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "about": about}));
+                let b = solidcraft_doc::apply_point(&frame, Vec3::new(bx, by, bz));
+                let got = world_bbox(&s, "Plate");
+                assert!(near(got.0, low * 2.0 - b) && near(got.1, high * 2.0 - b), "{what}: {got:?}, about {b:?}");
+            }
+        }
+    }
+}
+
+/// `scale-about-a-moved-part-0.72.0.sc`: 0.72.0 scaled a plate by 2 about the corner (60, 0, 0) of a
+/// post whose part is moved 100 along x. The corner is shown at x = 160, and 0.72.0 read it at 60,
+/// so it saved the plate from -60 to 20. The design opens and rebuilds as it was saved (#40625), and
+/// keeps that when the Scale is edited with the same corner: tripled, from 0 - 2 * 60 to 120 - 2 * 60.
+/// The corner picked again is taken where it is shown: from 0 - 2 * 160.
+#[test]
+fn a_scale_about_a_moved_part_saved_by_0_72_0_opens_as_it_was_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scale-about-a-moved-part-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    s.refresh();
+    let saved = ([-60.0, 0.0, 0.0], [20.0, 60.0, 20.0]);
+    plate_fills(&s, saved.0, saved.1, "opened");
+    run(&mut s, "timeline.compute_all", json!({}));
+    plate_fills(&s, saved.0, saved.1, "computed again");
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    plate_fills(&again, saved.0, saved.1, "saved and opened again");
+    run(&mut again, "occurrence.move", json!({"occurrence": "Post part:1", "translate": [30, 0, 0], "capture": true}));
+    plate_fills(&again, saved.0, saved.1, "the post moved");
+    let kept = run(&mut s, "timeline.inspect", json!({"feature": "Scale1"}))["definition"]["about"]["at"].clone();
+    let redefine = |s: &mut Session, about: Value| {
+        let params = json!({"bodies": ["Plate"], "factor": 3, "about": about});
+        run(s, "timeline.redefine", json!({"feature": "Scale1", "command": "solid.scale", "params": params}));
+    };
+    redefine(&mut s, kept);
+    plate_fills(&s, [-120.0, 0.0, 0.0], [0.0, 90.0, 30.0], "edited with the same corner");
+    redefine(&mut s, json!({"vertex": [160, 0, 20]}));
+    plate_fills(&s, [-320.0, 0.0, -40.0], [-200.0, 90.0, -10.0], "another corner");
+}
+
+/// Replace Face puts a face onto the plane of a face of another part where that part is shown
+/// (#40625), whichever part is placed how and whichever is active: read in the target's own part,
+/// the plate's end at x = 40 went to 60, not to the post's face at 160.
+#[test]
+fn replace_face_goes_to_a_face_of_another_part_where_it_is_shown() {
+    let replace = |s: &mut Session, face: Value, target: [f64; 3]| {
+        run(s, "solid.replace_face", json!({"faces": [face], "target_face": target, "body": "Plate"}));
+    };
+    for active in ["root", "PartPlate", "PartPost"] {
+        // The plate's end onto the post's near side, at 60 + 100.
+        let (mut s, _) = plate_and_post((false, 0.0), (false, 100.0));
+        run(&mut s, "component.activate", json!({"component": active}));
+        replace(&mut s, json!([40, 15, 5]), [160.0, 5.0, 10.0]);
+        plate_fills(&s, [0.0; 3], [160.0, 30.0, 10.0], active);
+        run(&mut s, "edit.undo", json!({}));
+        plate_fills(&s, [0.0; 3], [40.0, 30.0, 10.0], active);
+        run(&mut s, "edit.redo", json!({}));
+        let opened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        plate_fills(&opened, [0.0; 3], [160.0, 30.0, 10.0], active);
+        // Turned a quarter turn, that side faces along y, at 60: the plate's side at y = 30 goes there.
+        let (mut s, _) = plate_and_post((false, 0.0), (true, 100.0));
+        run(&mut s, "component.activate", json!({"component": active}));
+        replace(&mut s, json!([20, 30, 5]), [95.0, 60.0, 10.0]);
+        plate_fills(&s, [0.0; 3], [40.0, 60.0, 10.0], active);
+        // The plate moved and not the post: from 10 to 50, its end goes to 60.
+        let (mut s, _) = plate_and_post((false, 10.0), (false, 0.0));
+        run(&mut s, "component.activate", json!({"component": active}));
+        replace(&mut s, json!([50, 15, 5]), [60.0, 5.0, 10.0]);
+        plate_fills(&s, [10.0, 0.0, 0.0], [60.0, 30.0, 10.0], active);
+    }
+    // The face given by its name.
+    let (mut s, _) = plate_and_post((false, 10.0), (false, 100.0));
+    let faces = run(&mut s, "model.faces", json!({"body": "Plate"}))["faces"].clone();
+    let end = faces.as_array().unwrap().iter().find(|f| f["plane_normal"][0].as_f64().is_some_and(|x| x > 0.5)).unwrap();
+    let name = end["name"].as_str().unwrap().to_string();
+    replace(&mut s, json!(name), [160.0, 5.0, 10.0]);
+    plate_fills(&s, [10.0, 0.0, 0.0], [160.0, 30.0, 10.0], "by name");
+}
+
+/// Two parts made alike, the twin moved 100 along x: a face or a corner of the one and the same of
+/// the other are at one point of their own parts. The plate's end goes from 40 to the twin's at 140,
+/// and doubled about the twin's corner (100, 0, 0) the plate runs from -100 to -20.
+#[test]
+fn a_face_or_a_corner_of_a_part_made_alike_is_the_one_picked() {
+    let twins = || {
+        let mut s = Session::default();
+        for body in ["Plate", "Twin"] {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": format!("Part{body}"), "grounded": false}));
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": body}));
+        }
+        run(&mut s, "occurrence.move", json!({"occurrence": "PartTwin:1", "translate": [100, 0, 0], "capture": true}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        s
+    };
+    let mut s = twins();
+    run(&mut s, "solid.replace_face", json!({"faces": [[40, 15, 5]], "target_face": [140, 15, 5]}));
+    plate_fills(&s, [0.0; 3], [140.0, 30.0, 10.0], "the twin's end");
+    let mut s = twins();
+    run(&mut s, "solid.scale", json!({"bodies": ["Plate"], "factor": 2, "about": {"vertex": [100, 0, 0]}}));
+    plate_fills(&s, [-100.0, 0.0, 0.0], [-20.0, 60.0, 20.0], "the twin's corner");
+}
+
 /// An extrude up to a point on another body, and a revolve up to one, in a part moved and turned
 /// in the assembly, with the part, the root or another component active, the moves captured or
 /// left pending: the point is picked where the target is shown, and the extent is as it is in the

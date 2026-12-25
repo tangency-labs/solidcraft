@@ -1069,7 +1069,7 @@ pub(crate) fn stands_on<'a>(doc: &Document, st: Option<&'a ModelState>, componen
         GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => return owner(*sketch),
         // A component's origin point, which is found as this feature's component sees it.
         GeoRef::Datum { .. } => return Some(StandsOn::Component(component)),
-        GeoRef::Vertex { at, edges } => vertex_body(st?, *at, edges.as_deref()),
+        GeoRef::Vertex { at, edges } => corner_body(st?, *at, edges.as_deref()),
         GeoRef::Edge { at, name } => supporting_edge(st?, *at, name).ok().map(|(body, _)| body),
         GeoRef::Face { at, name, body } => face_of(st?, *at, name, body).ok().map(|(body, ..)| body),
         GeoRef::Snap { of, kind: SnapAt::Middle, .. } if let GeoRef::Edge { at, name } = &**of => {
@@ -1082,8 +1082,9 @@ pub(crate) fn stands_on<'a>(doc: &Document, st: Option<&'a ModelState>, componen
 }
 
 /// The body with the corner that [`point`] finds for a vertex: the one with the edges named
-/// `edges`, else the one whose corner is nearest `at`.
-fn vertex_body<'a>(st: &'a ModelState, at: Vec3, edges: Option<&[String]>) -> Option<&'a ModelBody> {
+/// `edges`, else the one whose corner is nearest `at`. By name, because bodies of two parts can
+/// have a corner at the same point of their own parts, where [`vertex_body`] finds the first.
+fn corner_body<'a>(st: &'a ModelState, at: Vec3, edges: Option<&[String]>) -> Option<&'a ModelBody> {
     if let Some(names) = edges
         && named_vertex(st, at, names).is_some()
     {
