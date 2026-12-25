@@ -266,7 +266,6 @@ fn materials_carry_density_and_card_properties() {
 /// (#27576). An unqualified value of the same card keeps its typed kind.
 #[test]
 fn schema_3_values_for_one_form_or_thickness_export_as_other() {
-    let mut doc = box_doc("20 mm");
     let card = serde_json::json!({
         "schema_version": 3,
         "designation": "Test sheet",
@@ -279,20 +278,47 @@ fn schema_3_values_for_one_form_or_thickness_export_as_other() {
             {"data": {"kind": "bearing_yield_strength", "pa": 3.4e8, "edge_distance_ratio": 1.5}, "source_id": "s1"}
         ]
     });
+    let other = [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other];
+    assert_eq!(exported(&card).iter().collect::<Vec<_>>(), other);
+}
+
+/// A value schema 4 limits to a size, a temperature range or a place in a casting never exports as one
+/// that holds everywhere.
+#[test]
+fn schema_4_values_for_one_size_temperature_range_or_casting_area_export_as_other() {
+    let value = |conditions: serde_json::Value| serde_json::json!({"data": {"kind": "yield_strength", "pa": 2.4e8}, "source_id": "s1", "conditions": conditions});
+    for conditions in [
+        serde_json::json!({"diameter_max_m": 0.05}),
+        serde_json::json!({"area_max_m2": 0.01}),
+        serde_json::json!({"temperature_k": 293.15, "temperature_max_k": 373.15}),
+        serde_json::json!({"casting_class": "10"}),
+        serde_json::json!({"casting_location": "other_area"}),
+    ] {
+        let card = serde_json::json!({
+            "schema_version": 4,
+            "designation": "Test stock",
+            "family": "metal",
+            "sources": [{"id": "s1", "title": "Made up for a test", "kind": "illustrative", "license": null, "reference": null}],
+            "properties": [value(conditions.clone()), {"data": {"kind": "reduction_of_area", "ratio": 0.25}, "source_id": "s1"}]
+        });
+        assert_eq!(exported(&card), [Property::Other, Property::Other], "{conditions}");
+    }
+}
+
+/// The properties a design's material with `card` has in the snapshot.
+fn exported(card: &serde_json::Value) -> Vec<Property> {
+    let mut doc = box_doc("20 mm");
     doc.user_materials.push(UserMaterial {
         name: "Sheet X".into(),
         density: 2.7,
         origin: None,
         appearance: None,
-        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(&card).unwrap()),
+        physical_card: Some(solidcraft_doc::physical_material::ValidatedCard::from_value(card).unwrap()),
     });
     doc.materials.insert("Body1".into(), "Sheet X".into());
     let s = snap(&doc);
     let sheet = s.materials.iter().find(|m| m.name.as_str() == "Sheet X").unwrap();
-    assert_eq!(
-        sheet.properties.iter().map(|p| &p.property).collect::<Vec<_>>(),
-        [&Property::Density { kg_m3: 2700.0 }, &Property::Other, &Property::Other, &Property::Other]
-    );
+    sheet.properties.iter().map(|p| p.property.clone()).collect()
 }
 
 #[test]

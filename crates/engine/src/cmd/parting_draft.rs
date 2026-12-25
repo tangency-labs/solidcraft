@@ -34,9 +34,10 @@ pub static COMMANDS: &[CommandSpec] =
             "split?: bool (split the part into two bodies at the parting plane, one for each side; default false); ",
             "body_names?: [name on the normal's side, name on the other side] (with split; default `<body> (pos)`, `<body> (neg)`); ",
             "body? (default: the only body). ",
-            "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), rounds cut through ",
-            "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
-            "lean back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
+            "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), outside rounds the ",
+            "plane cuts through the middle (they already draw from the sand), holes and inside rounds it cuts through their axis or centre (left as drawn, the reply's `note` naming ",
+            "the features that may need a core), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
+            "have negative draft, leaning back toward the plane by more than 0.01° (undercuts), other holes and inside rounds that may need a core, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",
@@ -50,7 +51,7 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     let angle = req_expr(cmd, p, "angle")?;
     super::features::check_expr(s, &angle, Kind::Angle, cmd, "angle")?;
     // Angles evaluate to radians.
-    let degrees = s.doc.eval(&angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
+    let degrees = crate::cmd::features::typed_value(&s.doc, &angle, Kind::Angle).map_err(|e| bad(cmd, format!("angle: {e}")))?.to_degrees();
     if !(degrees.is_finite() && degrees > 0.0 && degrees < 45.0) {
         return Err(bad(cmd, "`angle` must be more than 0 deg and less than 45 deg"));
     }
@@ -113,6 +114,17 @@ fn parting_draft(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !notes.is_empty() && out.get("warning").is_none_or(Value::is_null) {
         out["warning"] = Value::String(notes.join("; "));
+    }
+    // Holes and inside rounds left as drawn through their axis may need a core: said as the
+    // History row says it, after any other note.
+    let core =
+        out.get("feature").and_then(Value::as_u64).and_then(|id| s.model.result(id)).and_then(solidcraft_doc::FeatureResult::parting_draft_note);
+    if let Some(core) = core {
+        let note = match out.get("note").and_then(Value::as_str).filter(|n| !n.is_empty()) {
+            Some(other) => format!("{other} {core}"),
+            None => core,
+        };
+        out["note"] = Value::String(note);
     }
     // What the feature did with each face.
     let faces = out

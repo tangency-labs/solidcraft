@@ -1,1 +1,0 @@
-exchange: A STEP solid with an edge spline that needs more than 4,096 control points to keep its shape comes in whole, where it was left out.

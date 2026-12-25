@@ -297,4 +297,36 @@ impl Body {
             )
         })
     }
+
+    /// A proved upper bound on the distance from `curve` over `interval` to the side of record
+    /// face `face`'s domain that the curve runs along
+    /// ([`solidcore::query::curve_surface_gap::curve_face_side_gap_bound`]); `None` when the
+    /// kernel does not enclose it. `floor` is as
+    /// [`curve_face_gap_bound`](Self::curve_face_gap_bound)'s. The body is only read.
+    ///
+    /// # Errors
+    /// As [`curve_face_gap_bound`](Self::curve_face_gap_bound).
+    pub fn curve_face_side_gap_bound(
+        &self,
+        order: &Order,
+        face: usize,
+        curve: &GapCurve,
+        interval: [f64; 2],
+        floor: f64,
+    ) -> Result<Option<f64>> {
+        let f = order::face(order, face)?;
+        if !(interval[0].is_finite()
+            && interval[1].is_finite()
+            && interval[0] < interval[1]
+            && floor.is_finite()
+            && floor >= 0.0)
+        {
+            return Err(Error::Argument);
+        }
+        read_body("curve_face_side_gap_bound", self, |k, b| {
+            solidcore::query::curve_surface_gap::curve_face_side_gap_bound(
+                k, b, f, &curve.0, interval, floor,
+            )
+        })
+    }
 }

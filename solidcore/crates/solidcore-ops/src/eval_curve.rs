@@ -93,4 +93,15 @@ impl ExactCurve {
             curvature: record_vec3(j.curvature),
         })
     }
+
+    /// The point and the derivatives up to `order` at `t` in the record parameter (element `k`
+    /// the `k`-th, [`CurveEval::derivatives`]); `None` past what the curve gives (a traced
+    /// intersection's first derivative, the fourth for any curve) or a value that is not finite.
+    /// At a spline's knot, `below` takes the span that ends there, else the one that starts there.
+    #[must_use]
+    pub fn derivatives(&self, t: f64, order: usize, below: bool) -> Option<Vec<Vec3>> {
+        self.0
+            .derivatives(t, order, below)
+            .map(|d| d.into_iter().map(record_vec3).collect())
+    }
 }

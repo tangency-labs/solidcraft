@@ -51,6 +51,84 @@ pub enum CornerRefusal {
     NotExact,
 }
 
+/// Where a drafted wall closes before the far end ([`Error::Corner`]), and what builds instead.
+/// Lengths are along the extrusion, from its start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WallClosing {
+    /// How far from the start it closes (mm).
+    pub depth: f64,
+    /// What closes there.
+    pub part: ClosingPart,
+    /// The size of that part of the profile.
+    pub size: Option<f64>,
+    /// A distance just short of the closing that was built with the same draft (mm).
+    pub distance: Option<f64>,
+    /// A draft just short of the closing that was built over the same distance (degrees from
+    /// straight, either way).
+    pub draft: Option<f64>,
+}
+
+/// The part of a drafted profile that closes ([`WallClosing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClosingPart {
+    /// A strip between two parallel lines: its size is its width.
+    Strip,
+    /// An arc: its size is its radius.
+    Arc,
+    /// Walls that meet otherwise, of no one size.
+    Other,
+}
+
+impl WallClosing {
+    /// The same closing measured from `by` mm further back along the extrusion's axis (`by` < 0:
+    /// from inside it), for a caller whose profile is not the section at the start: the wall
+    /// leans by `draft` radians through it. A closing at or behind the profile has no size there,
+    /// and no other draft is known to build, since each gives the start another section.
+    pub fn from_profile(self, by: f64, draft: f64) -> Option<Self> {
+        if by == 0.0 {
+            return Some(self);
+        }
+        let depth = self.depth + by;
+        (depth > 0.0).then(|| WallClosing {
+            depth,
+            part: self.part,
+            size: self.size.map(|_| closing_size(self.part, depth, draft)).filter(|_| self.part != ClosingPart::Other),
+            distance: self.distance.map(|d| d + by).filter(|d| *d > 0.0),
+            draft: None,
+        })
+    }
+}
+
+/// The size of the profile's `part` that a wall leaning `draft` radians closes `depth` mm on.
+pub(crate) fn closing_size(part: ClosingPart, depth: f64, draft: f64) -> f64 {
+    let offset = cad_geom::extrude::draft_offset(depth, draft);
+    if part == ClosingPart::Strip { 2.0 * offset } else { offset }
+}
+
+/// The clauses that follow "the draft closes the wall at a corner before the far end".
+impl std::fmt::Display for WallClosing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let depth = short(self.depth);
+        match (self.part, self.size) {
+            (ClosingPart::Strip, Some(w)) => write!(f, ": the profile is {} mm wide there, which closes {depth} mm from the start", short(w))?,
+            (ClosingPart::Arc, Some(r)) => write!(f, ": the arc there has a radius of {} mm, which closes {depth} mm from the start", short(r))?,
+            _ => write!(f, ": it closes {depth} mm from the start")?,
+        }
+        match (self.distance.map(short), self.draft.map(short)) {
+            (Some(d), Some(a)) => write!(f, "; a distance of {d} mm builds, and so does a taper within {a}° of straight"),
+            (Some(d), None) => write!(f, "; a distance of {d} mm builds"),
+            (None, Some(a)) => write!(f, "; a taper within {a}° of straight builds"),
+            (None, None) => Ok(()),
+        }
+    }
+}
+
+/// `x` to at most four decimals, without trailing zeros.
+fn short(x: f64) -> String {
+    let s = format!("{x:.4}");
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// How the profile is carried along a [`Brep::sweep`] path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepFrame {
@@ -211,6 +289,38 @@ impl Brep {
         tolerance: f64,
     ) -> Result<Vec<(Curve, [f64; 2])>> {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
+    /// [`Brep::project_curves`], each curve with the parameters inside its interval, in order,
+    /// where it turns back at the outline of the face's surface seen along `direction`: between
+    /// two of them it lies on the near side of the face or on the far one.
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_with_turns(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Curve, [f64; 2], Vec<f64>)>> {
+        core::sweep::project_curves_with_turns(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
+    /// [`Brep::project_curves`] with each piece on the face continued past the face's edges on
+    /// the face's surface extended, untrimmed, until the curve ends or the projection turns
+    /// round the surface's outline: per piece, the face's curves, their continuation (`None`
+    /// where it cannot be made) and whether the continuation stops short of the curve's end at
+    /// the extension's limit. None on the face is [`Error::Empty`].
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_past_face(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Vec<(Curve, [f64; 2])>, Option<(Curve, [f64; 2])>, bool)>> {
+        core::sweep::project_curves_past_face(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
     /// The section of the face nearest `face_point` by the plane through `plane_point` square to

@@ -72,8 +72,8 @@ pub(crate) fn holds_body(session: &solidcraft_engine::Session, body: &str) -> bo
     })
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub(crate) fn alignment_points(selection: &[Sel]) -> Option<[serde_json::Value; 2]> {
+/// Distinct point intents for the alignment command, without creating sketch points.
+pub(crate) fn alignment_points(selection: &[Sel]) -> Option<Vec<serde_json::Value>> {
     solidcraft_engine::sketch_selection::alignment_points(selection)
 }
 
@@ -170,6 +170,12 @@ pub struct SelInput {
     pub(crate) chain_seeds: Vec<(Sel, Option<Vec<Sel>>)>,
     /// The items as the chains last wrote them: a difference is a pick or a removal to follow.
     pub(crate) chain_written: Vec<Sel>,
+    /// The open-loop chain: an edge picked that bounds one
+    /// face (a sheet's boundary, or a hole's in it) brings the whole loop of such edges it lies on,
+    /// when that loop closes ([`crate::dialogs::Dialog::sync_input_chains`]). An edge of two faces,
+    /// or one on open edges that branch or end, stays the edge alone (and its Tangent Chain, when
+    /// that is on). Kept in the chains' own `chain_seeds`, so taking out a pick takes its loop out.
+    pub open_loops: bool,
     /// The input takes geometry from outside the sketch being edited, never that sketch's own
     /// curves and points (Project and Intersect: the command refuses them, "a sketch cannot
     /// project its own geometry"). A click on one falls through to what lies under it, such as
@@ -199,6 +205,7 @@ impl SelInput {
             chain: None,
             chain_seeds: Vec::new(),
             chain_written: Vec::new(),
+            open_loops: false,
             other_sketches: false,
             follows_control: false,
             vertices_only: false,
@@ -228,6 +235,18 @@ impl SelInput {
     pub fn chains(mut self) -> SelInput {
         self.chain = Some(false);
         self
+    }
+
+    /// This input with the open-loop chain (see [`SelInput::open_loops`]): a click on an open edge
+    /// takes its whole loop.
+    pub fn open_loops(mut self) -> SelInput {
+        self.open_loops = true;
+        self
+    }
+
+    /// Whether the chains rewrite this input's picks: Tangent Chain on, or the open-loop chain.
+    pub(crate) fn chained(&self) -> bool {
+        self.chain == Some(true) || self.open_loops
     }
 
     /// This input with a tooltip saying what it is for (see [`SelInput::tip`]).

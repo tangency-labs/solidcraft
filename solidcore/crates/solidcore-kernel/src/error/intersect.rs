@@ -68,9 +68,9 @@ pub enum IntersectFailure {
         /// The number of UV curves the drop gave.
         found: usize,
     },
-    /// The dropped UV curve could not be kept within its domain and distance
-    /// budget, including any alignment with the model interval. When the
-    /// boundary fix-up fails, its cause is chained. Class `failed`.
+    /// The boundary fix-up refused the dropped UV curve (an empty domain, a number not
+    /// finite, or a span's move not proved within the tolerance left: the fix-up's own
+    /// cause is chained), and the drop of the curve stops. Class `failed`.
     BoundaryFixRefused,
     /// An item of the face's trimmed surface cache (a vertex use or an edge use) has no
     /// handle, or no record among the boundary loops of the face given, so the cache and the

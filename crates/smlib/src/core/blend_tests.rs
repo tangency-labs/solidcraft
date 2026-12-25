@@ -1512,3 +1512,67 @@ fn knife_edge_chamfers_by_the_ball() {
         }
     }
 }
+
+/// PR #37330 / #36057: drafted trays rounded on the chamfer's upper edge chain through
+/// `solidcraft-smlib` (using `judged_as_kept` / `to_native_ordered`), covering the #36057
+/// tray plus all PR #37330 review regressions that built on main (0.69.0 / 0.70.0).
+#[test]
+fn issue_36057_drafted_trays_keep_main_builds_through_native_record() {
+    use super::sweep::extrude;
+    use crate::sweeps::{Curve, DraftCorner};
+    use cad_geom::det::DetMath;
+
+    solidcore_ops::session::certifying(false, || {
+        let rt = |b: Body| -> Body {
+            let made = crate::Brep::made_core(b);
+            let (rec, order) = made.to_native_ordered().unwrap();
+            let uncertified = made.unchecked_faces(&order).unwrap();
+            crate::Brep::from_record_unchecked(&rec, true, &uncertified).unwrap().body
+        };
+        for (hx, hy, h, draft_deg, upright_r, chamfer_d, round_r, expected_vol) in [
+            // #36057 original case:
+            (50.0f64, 35.0f64, 10.0f64, 2.0f64, 5.0f64, 2.0f64, 0.2f64, 69_727.277_860),
+            // PR #37330 review regressions (all three from set 1 + box from set 2):
+            (30.0, 30.0, 8.0, 2.0, 4.0, 1.5, 0.2, 28_700.832_358),
+            (50.0, 35.0, 10.0, 2.0, 8.0, 1.19, 0.4, 69_817.180_787),
+            (30.0, 30.0, 8.0, 0.8, 5.0, 1.5, 0.4, 28_478.344_198),
+            (20.0, 15.0, 15.0, 2.0, 4.0, 0.8, 0.36, 18_307.532_863),
+        ] {
+            let profile = [
+                Curve::Line { start: [-hx, -hy, 0.0], end: [hx, -hy, 0.0] },
+                Curve::Line { start: [hx, -hy, 0.0], end: [hx, hy, 0.0] },
+                Curve::Line { start: [hx, hy, 0.0], end: [-hx, hy, 0.0] },
+                Curve::Line { start: [-hx, hy, 0.0], end: [-hx, -hy, 0.0] },
+            ];
+            let draft = draft_deg.to_radians();
+            let tray = rt(extrude(&profile, [0.0, 0.0, 1.0], h, -draft, DraftCorner::Curvature, true).unwrap());
+            let dz_mid = (h * 0.5) * draft.det_tan();
+            let uprights = [
+                [hx + dz_mid, hy + dz_mid, h * 0.5],
+                [hx + dz_mid, -(hy + dz_mid), h * 0.5],
+                [-(hx + dz_mid), hy + dz_mid, h * 0.5],
+                [-(hx + dz_mid), -(hy + dz_mid), h * 0.5],
+            ];
+            let rounded = rt(blend(&tray, Blend::Round, &uprights, &[upright_r], TOL, &[], &[], Corners::Filled).unwrap());
+            let bottom_seed = solidcore_ops::pick::edges(&rounded, &[[0.0, -hy, 0.0]], TOL).unwrap().unwrap()[0];
+            let bottom_chain = solidcore_ops::tangent_chain(&rounded, None, &[bottom_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+            let chamfered =
+                rt(super::blend::blend_dropping_edges(&rounded, Blend::Chamfer, Turn::Mitre, &bottom_chain, &vec![chamfer_d; bottom_chain.len()])
+                    .unwrap()
+                    .0);
+            let top_y = -(hy + chamfer_d * draft.det_sin());
+            let top_z = chamfer_d * draft.det_cos();
+            let top_seed = solidcore_ops::pick::edges(&chamfered, &[[0.0, top_y, top_z]], TOL).unwrap().unwrap()[0];
+            let top_chain = solidcore_ops::tangent_chain(&chamfered, None, &[top_seed], &[], 5.0_f64.to_radians()).unwrap().members;
+            let done = super::blend::blend_dropping_edges(&chamfered, Blend::Round, Turn::Mitre, &top_chain, &vec![round_r; top_chain.len()])
+                .unwrap_or_else(|e| panic!("{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r} failed: {e:?}"))
+                .0;
+            let v = volume(&done, 1e-8).unwrap();
+            assert!(
+                (v - expected_vol).abs() < 1e-4,
+                "{hx}x{hy} h={h} d={draft_deg} R={upright_r} C={chamfer_d} r={round_r}: {v:.6} vs {expected_vol:.6}"
+            );
+            native(&to_arrays(&done).unwrap()).unwrap();
+        }
+    });
+}

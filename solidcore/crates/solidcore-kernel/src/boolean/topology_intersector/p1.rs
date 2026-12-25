@@ -1372,6 +1372,12 @@ pub struct TopologyIntersector<O> {
     /// (`coincident_line_edges`), as `(B-rep 1's edge, B-rep 2's edge, threshold)` where
     /// `threshold` is the exact `xsect_tol_3d_from_zones` that mated the pair.
     pub(super) coincident_line_edges: Vec<(O, O, f64)>,
+    /// Not upstream (#35699): the first failure of an edge definition that
+    /// [`TopologyIntersector::intersect_insert_relate`] left out and went on past (an
+    /// imprint that stopped before its first edit: [`ImprintOutcome::dropped`]), kept so
+    /// that a merge that fails later can name it as the cause
+    /// ([`TopologyIntersector::take_dropped_definition`]).
+    pub(super) dropped_definition: Option<SolidError>,
 }
 
 /// Not upstream: the tolerances vertex `v` and its edges need to cover the gaps between
@@ -1778,6 +1784,9 @@ pub struct ImprintOutcome<O> {
     /// `MakeEdgeInFace` that finds no vertex sector), which leaves the B-reps as they
     /// were, or a failing `GlueCoincidentBrepVertices`, which upstream goes on past.
     pub failure_edited: bool,
+    /// Not upstream (#35699): the first failure of an edge definition that edited nothing
+    /// and was left out (its curves deleted, the imprint going on), or `None`.
+    pub dropped: Option<SolidError>,
 }
 
 /// What [`TopologyIntersector::vertex_face_intersect`] returns.
@@ -1868,6 +1877,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             proto_topo_mgr: None,
             vertices_on_edges: Vec::new(),
             coincident_line_edges: Vec::new(),
+            dropped_definition: None,
         }
     }
 
@@ -2370,6 +2380,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
     }
 
+    /// Not upstream (#35699): the first edge definition failure the last
+    /// [`TopologyIntersector::intersect_insert_relate`] left out and went on past, taken out
+    /// of the intersector (`None` when every definition was imprinted or the imprint
+    /// refused).
+    pub fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.dropped_definition.take()
+    }
+
     /// `SetSubset(crSubsetGeometry)`: the subset of the other B-rep's geometry objects
     /// to intersect (a surface per face, a curve per edge, a vertex per vertex),
     /// replacing any previous subset; an empty list clears it. Always `SM_SUCCESS`.
@@ -2578,6 +2596,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let mut ret: Result<()> = Ok(());
         let mut deleted = Vec::new();
         let mut failure_edited = false;
+        let mut dropped = None;
 
         let this_brep = self.brep.ok_or(dangling("no B-rep"))?;
         let other_brep = self.other.ok_or(dangling("no other B-rep"))?;
@@ -2586,7 +2605,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let old_doing_boolean = k.context.doing_boolean();
         k.context.set_doing_boolean(true);
 
-        let result = self.imprint_body(k, brep, &mut ret, &mut deleted, &mut failure_edited);
+        let result = self.imprint_body(
+            k,
+            brep,
+            &mut ret,
+            &mut deleted,
+            &mut failure_edited,
+            &mut dropped,
+        );
 
         // SmTemporaryChangeValue destructors
         k.context.set_doing_boolean(old_doing_boolean);
@@ -2598,6 +2624,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted,
             status: ret,
             failure_edited,
+            dropped,
         })
     }
 
@@ -2610,6 +2637,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         ret: &mut Result<()>,
         deleted: &mut Vec<O>,
         failure_edited: &mut bool,
+        dropped: &mut Option<SolidError>,
     ) -> Result<()> {
         let mgr = self
             .proto_topo_mgr
@@ -2702,10 +2730,17 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             {
                 k.check_cancelled("boolean::topology_intersector::p1::imprint_intersections")?;
                 let (result, edited) = mgr.imprint_edge_definition_reporting_edits(k, brep, ed);
+                let left_out = match &result {
+                    Err(e) if !edited => Some(e.clone()),
+                    _ => None,
+                };
                 if record(result, ret)? {
                     jj += 1;
                 } else {
                     *failure_edited |= edited;
+                    if dropped.is_none() {
+                        *dropped = left_out;
+                    }
                     // Delete its curves, which would have been consumed if Imprint() had worked.
                     mgr.proto_edge_mut(pe)
                         .ok_or(dangling("proto edge is deleted"))?
@@ -5443,12 +5478,23 @@ pub fn intersect_wire_lamina_edges<O: ClassObject + SolutionObject + Ord>(
         });
         geometry.set_editing_enabled(brep2, old_edit)?;
 
-        let Some(solutions) = ignore_soft(solved)? else {
+        let Some(mut solutions) = ignore_soft(solved)? else {
             continue; // No intersections for this edge.
         };
         if solutions.is_empty() {
             continue; // No ints for this Edge.
         }
+
+        // Not upstream (solidcraft#31615): two open edges tangent at a shared end touch there
+        // and share no stretch.
+        super::edge_touch::touches_not_stretches(
+            k,
+            geometry,
+            curve,
+            &interval,
+            tolerance,
+            &mut solutions,
+        )?;
 
         // Construct first CurveClassification for all of pEdge.
         let mut crv_class1 = new_curve_classification(k, curve, &interval, None, tolerance)?;

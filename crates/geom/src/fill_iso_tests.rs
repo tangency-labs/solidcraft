@@ -415,6 +415,63 @@ fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
     }
 }
 
+/// The circle x² + y² = 20² lifted onto the cylinder x² + (z − R)² = R², as one closed cubic of
+/// Hermite spans (ends and end derivatives the curve's own), its knots tripled: forty even spans,
+/// four of them cut again 0.005 of a span from their start, as a fitted intersection curve's
+/// knots are uneven.
+fn hole_on_a_cylinder(radius: f64) -> IsoEdge {
+    let at = |a: f64| {
+        let (x, y) = (20.0 * a.det_cos(), 20.0 * a.det_sin());
+        let root = (radius * radius - x * x).sqrt();
+        (Vec3::new(x, y, radius - root), Vec3::new(-y, x, -x * y / root))
+    };
+    let h = std::f64::consts::TAU / 40.0;
+    let mut breaks: Vec<f64> = (0..=40).map(|i| f64::from(i) * h).chain((0..4).map(|q| (f64::from(q) * 10.0 + 5.005) * h)).collect();
+    breaks.sort_by(f64::total_cmp);
+    let mut points = vec![at(0.0).0];
+    let mut knots = vec![0.0; 4];
+    for w in breaks.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let ((p, dp), (q, dq)) = (at(a), at(b));
+        points.extend([p + dp * ((b - a) / 3.0), q - dq * ((b - a) / 3.0), q]);
+        knots.extend([b; 3]);
+    }
+    // The end knot once more, on the last break to the bit.
+    knots.extend(breaks.last().copied());
+    IsoEdge { degree: 3, knots, points, weights: None }
+}
+
+/// A round hole in a cylindrical sheet, filled G1 to the sheet, on an edge of many uneven knots:
+/// the control points only the fairing holds made the equations singular to rounding, and the
+/// patch was refused (#37152). R = (50² + 8²) / 16 = 160.25, a 100 wide arc rising 8. The hole's
+/// sag is R − √(R² − 20²) = 1.253: a flat cap would leave the cylinder by all of it, and the fill,
+/// tangent to the wall all round, stays within a tenth of it.
+#[test]
+fn a_g1_cap_of_a_hole_in_a_cylinder_on_many_knots_follows_the_wall() {
+    let radius = 160.25;
+    let edges = [hole_on_a_cylinder(radius)];
+    let wall = |p: Vec3| {
+        let normal = Vec3::new(p.x, 0.0, p.z - radius).normalized().unwrap();
+        let inward = Vec3::new(-p.x, -p.y, 0.0);
+        (normal, (inward - normal * inward.dot(normal)).normalized().unwrap())
+    };
+    let s = spec();
+    let fill = iso_fill(&edges, &mut beside_by(&edges, wall), &s).unwrap();
+    assert_eq!(fill.patches.len(), 5, "the ring and the inner patch");
+    assert!(fill.achieved.normal_excess <= s.angle_tol, "{:?}", fill.achieved);
+    assert!(!any_fold(&fill), "the cap folds");
+    let sag = radius - (radius * radius - 400.0).sqrt();
+    for (k, p) in fill.patches.iter().enumerate() {
+        for i in 0..=20 {
+            for j in 0..=20 {
+                let q = p.surface.eval(f64::from(i) / 20.0, f64::from(j) / 20.0).unwrap();
+                let off = (q.x.det_powi(2) + (q.z - radius).det_powi(2)).sqrt() - radius;
+                assert!(off.abs() < sag / 10.0, "patch {k} at ({i}, {j}): {off} off the cylinder");
+            }
+        }
+    }
+}
+
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
@@ -556,7 +613,7 @@ fn a_zero_unknown_g0_patch_measures_guides_before_accepting_the_initial_surface(
     let quilt = Quilt::new(&edges, &sides, false, &[Vec::new(), Vec::new()], 1).unwrap();
     assert_eq!(quilt.unknowns, 0);
     let points = [Vec3::new(5.0, 5.0, 3.0)];
-    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }).unwrap();
+    let (quilt, report, _) = solve(quilt, &[], &IsoSpec { points: &points, ..spec() }, 1.0).unwrap();
     assert!((report.point_deviation - 1.0).abs() < 1e-10, "an unsolved guide cannot be reported as zero error");
     assert!((quilt.patches[0].eval(0.5, 0.5, 0, 0).unwrap().z - 2.0).abs() < 1e-10);
     let fill = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &points, ..spec() }).unwrap();
@@ -586,6 +643,65 @@ fn a_crowned_fill_cannot_report_a_pre_crown_guide_measurement() {
         .collect::<Vec<_>>();
     let result = iso_fill(&edges, &mut |_, ts| Ok(vec![None; ts.len()]), &IsoSpec { points: &[Vec3::new(5.0, 5.0, 3.0)], crown: 0.05, ..spec() });
     assert!(matches!(result, Err(SplineError::Invalid(message)) if message.contains("crowned fill")));
+}
+
+/// The loop of the straight-sided polygon `corners` in the plane z = 0 (counterclockwise), and
+/// the plane beside it as neighbour to order `order`.
+fn flat_opening(corners: &[Vec3]) -> Vec<IsoEdge> {
+    let n = corners.len();
+    (0..n).map(|k| IsoEdge { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![corners[k], corners[(k + 1) % n]], weights: None }).collect()
+}
+
+/// A crowned fill about a centre is tangent across its spokes, as the fill without a crown is
+/// (#37458). The patches of five or six sides meet in the linear gluing `α ≠ 0`, so a rise that
+/// is level across a spoke and climbs along it makes a crease there, and Thicken refuses the
+/// face for it. The loop is flat, so without the crown the fill is the plane and all the angle
+/// measured is the crown's.
+#[test]
+fn a_crowned_fill_has_no_crease_across_its_spokes() {
+    let regular = |n: usize| -> Vec<Vec3> {
+        (0..n).map(|k| k as f64 * std::f64::consts::TAU / n as f64).map(|a| Vec3::new(8.0 * a.det_cos(), 8.0 * a.det_sin(), 0.0)).collect()
+    };
+    // The opening of the report, laid flat.
+    let uneven = [
+        [-6.653982622, 4.973687309],
+        [-6.808753074, -4.759614664],
+        [-1.207612608, -8.219167961],
+        [6.437741444, -5.250574757],
+        [7.795618861, 2.870779817],
+        [-0.410647015, 8.297253715],
+    ]
+    .map(|[x, y]| Vec3::new(x, y, 0.0));
+    for corners in [regular(5), regular(6), regular(7), uneven.to_vec()] {
+        let edges = flat_opening(&corners);
+        for order in 1..=2 {
+            for crown in [0.05, 0.2] {
+                let mut plane = |k: usize, ts: &[f64]| -> Result<Vec<Option<Across>>, String> {
+                    let along = (corners[(k + 1) % corners.len()] - corners[k]).normalized().unwrap();
+                    let jet = (order == 2).then(|| crate::linkage::Jet { order, forms: Default::default() });
+                    Ok(vec![Some(Across { normal: Vec3::Z, leave: Vec3::Z.cross(along), bend: None, jet }); ts.len()])
+                };
+                let fill = iso_fill(&edges, &mut plane, &IsoSpec { crown, ..spec() }).unwrap();
+                let a = fill.achieved;
+                let top = fill.inner[0].z;
+                let count = fill.patches[0].surface.count();
+                eprintln!(
+                    "{} sides G{order} crown {crown}: {:.4}° off ({:.4}° with the centre), top {top:.4}, points {count:?}, jumps {:?}",
+                    corners.len(),
+                    a.normal_deviation.to_degrees(),
+                    a.normal_deviation_all.to_degrees(),
+                    a.jumps
+                );
+                assert!(!any_fold(&fill), "{} sides G{order} crown {crown} folds", corners.len());
+                assert!(
+                    a.normal_deviation <= spec().angle_tol,
+                    "{} sides G{order} crown {crown}: a crease of {:.4}°",
+                    corners.len(),
+                    a.normal_deviation.to_degrees()
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -749,5 +865,49 @@ fn the_fairing_energy_looks_at_every_pair_that_overlaps() {
         let got: Vec<_> = energy_of(&patch, m).unwrap().into_iter().map(|(a, b, e)| (a, b, e.to_bits())).collect();
         assert_eq!(got, want, "order {m}");
         assert!(got.len() < (cu * cv).pow(2) && got.iter().any(|(a, b, _)| a != b));
+    }
+}
+
+/// Opposite sides of one patch with breaks 2·10⁻⁵ apart (#37171): the side's break moves onto the
+/// other's with the same control points, so each of its pieces keeps its shape, and the map says
+/// where it went. A simple knot, whose move would bend the curve, and a break farther than
+/// [`NEAR_BREAK`] stay.
+#[test]
+fn a_near_break_of_the_opposite_side_moves_onto_it_without_changing_the_points() {
+    // A quadratic of two pieces broken at `x`, the break `m` times over.
+    let curve = |x: f64, m: usize| {
+        let mut knots = vec![0.0; 3];
+        knots.extend(std::iter::repeat_n(x, m));
+        knots.extend([1.0; 3]);
+        let points = (0..3 + m).map(|i| HPoint::weighted(Vec3::new(i as f64, 0.0, 0.0), 1.0)).collect();
+        super::Curve { space: Space::new(2, knots).unwrap(), points }
+    };
+    let (moved, map) = aligned(&curve(0.5, 2), &curve(0.50002, 2)).unwrap();
+    assert_eq!(moved.space.knots(), &[0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0]);
+    assert_eq!(map, [[0.50002, 0.5]]);
+    let xs: Vec<f64> = moved.points.iter().map(|h| h.x).collect();
+    assert_eq!(xs, [0.0, 1.0, 2.0, 3.0, 4.0]);
+    // Half way along the first piece is half way along it still.
+    assert!((mapped(&map, 0.50002 / 2.0) - 0.25).abs() < 1e-15);
+    assert_eq!(mapped(&map, 1.0), 1.0);
+    // With a simple knot in each piece as well (0.25 and 0.8), those go along in proportion, and
+    // the curve is the same one all along: at every parameter the point it had before the move.
+    let knots = vec![0.0, 0.0, 0.0, 0.25, 0.5009, 0.5009, 0.8, 1.0, 1.0, 1.0];
+    let points = (0..7).map(|i| HPoint::weighted(Vec3::new(10.0 * f64::from(i), f64::from(i * i % 5), 0.0), 1.0)).collect();
+    let whole = super::Curve { space: Space::new(2, knots).unwrap(), points };
+    let (moved, map) = aligned(&curve(0.5, 2), &whole).unwrap();
+    assert_eq!(map.len(), 3);
+    assert!((moved.space.knots()[3] - 0.25 * 0.5 / 0.5009).abs() < 1e-15 && moved.space.knots()[4] == 0.5);
+    assert!((moved.space.knots()[6] - (0.5 + 0.5 * (0.8 - 0.5009) / 0.4991)).abs() < 1e-15);
+    for i in 0..=200 {
+        let t = f64::from(i) / 200.0;
+        let at = |c: &super::Curve, t: f64| c.space.eval(&c.points, t, 0).unwrap();
+        let (a, b) = (at(&whole, t), at(&moved, mapped(&map, t)));
+        assert!((a.x - b.x).abs() < 1e-12 && (a.y - b.y).abs() < 1e-12, "at {t}: {a:?} against {b:?}");
+    }
+    for (other, own) in [(curve(0.5, 2), curve(0.50002, 1)), (curve(0.5, 2), curve(0.502, 2))] {
+        let (kept, map) = aligned(&other, &own).unwrap();
+        assert_eq!(kept.space.knots(), own.space.knots());
+        assert!(map.is_empty());
     }
 }

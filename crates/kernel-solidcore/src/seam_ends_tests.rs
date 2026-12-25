@@ -1,8 +1,11 @@
 //! A seam that ends partway along a surface's edge, set apart, blended and rejoined
 //! ([`crate::seam_ends_set_apart`], [`crate::seam_ends_rejoined`]).
 use crate::*;
+use cad_geom::det::DetMath;
 use cad_geom::plane_geom::PlaneGeom;
-use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_geom::Vec3Geom;
+use solidcraft_kernel_api::FirstFace;
 use std::f64::consts::PI;
 
 fn rect(plane: &Plane, u0: f64, v0: f64, u1: f64, v1: f64) -> Body {
@@ -73,4 +76,78 @@ fn a_wall_running_on_past_its_floor_is_rounded() {
 #[test]
 fn a_seam_ending_on_open_edges_has_nothing_to_set_apart() {
     assert!(seam_ends_set_apart(&wall_on_floor(0.0, 20.0, 0.0, 20.0)).unwrap().is_none());
+}
+
+/// Whether `b` has a vertex at `p`.
+fn corner_at(b: &Body, p: Vec3) -> bool {
+    b.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6)
+}
+
+/// #38421: a floor (y 0..30) and the wall under its edge (z -10..0), cut by each other and sewn,
+/// lean alike halfway between their normals. A two-sided chamfer along that direction, off by its
+/// last digits, has its 3 along the surface sewn first and its 1.5 along the other, with `flip` the
+/// other way round, at whatever angle about x the two were drawn: also where the floor runs on past
+/// the wall's ends, so that they are set apart. The seam's own first face changes with that angle.
+#[test]
+fn a_tied_chamfer_has_its_first_distance_along_the_surface_sewn_first_however_it_was_drawn() {
+    let half = 0.5f64.sqrt();
+    for drawn in [0.0, -15.0, 30.0, -80.0, 45.0, 100.0, 180.0, 250.0] {
+        let (s, c) = (f64::to_radians(drawn).det_sin(), f64::to_radians(drawn).det_cos());
+        let at = |x: f64, y: f64, z: f64| Vec3::new(x, c * y - s * z, s * y + c * z);
+        let plane = |y: Vec3| Plane::new(Vec3::ZERO, Vec3::X, y).unwrap();
+        for past in [0.0, 5.0] {
+            // Each reaches 15 past the other; a wall that ends inside the floor does not cut it.
+            let over = if past > 0.0 { 0.0 } else { 15.0 };
+            let floor = rect(&plane(at(0.0, 1.0, 0.0)), -past, -over, 20.0 + past, 30.0);
+            let wall = rect(&plane(at(0.0, 0.0, 1.0)), 0.0, -10.0, 20.0, over);
+            let (floor, wall) = if past > 0.0 {
+                (floor, wall)
+            } else {
+                mutual_trim(&floor, &wall, TrimKeep::Side(at(10.0, 20.0, 0.0)), TrimKeep::Side(at(10.0, 0.0, -8.0)), false).unwrap()
+            };
+            for floor_first in [true, false] {
+                let sewn = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 0.0).unwrap();
+                let apart = seam_ends_set_apart(&sewn).unwrap();
+                assert_eq!(apart.is_some(), past > 0.0);
+                let body = apart.as_ref().map_or(&sewn, |a| &a.kept);
+                let seam = [Vec3::new(10.0, 0.0, 0.0)];
+                for (flip, off) in [false, true].into_iter().flat_map(|flip| [0.0, 3e-16, -3e-16].map(|off| (flip, off))) {
+                    let what = format!("drawn at {drawn}, {past} past, floor first {floor_first}, flip {flip}, {off:e} off");
+                    let first = FirstFace { along: Some(at(0.0, -half + off, half)), flip };
+                    let b =
+                        chamfer_sides_carrying_face(body, &seam, 3.0, ChamferSide::Distance(1.5), first).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let (on_floor, on_wall) = if floor_first == flip { (1.5, 3.0) } else { (3.0, 1.5) };
+                    assert!(corner_at(&b, at(0.0, on_floor, 0.0)) && corner_at(&b, at(0.0, 0.0, -on_wall)), "{what}");
+                }
+            }
+        }
+    }
+}
+
+/// #38421: along a seam across two faces of a wall (y = 0 and x = 20, on the floor z = 0) a tie goes
+/// with the rest of the seam. Sewn, the three face out of the corner they make: -z, -y and +x. Along
+/// (0, 1, 1) the floor and the front wall lean alike and the right wall more than the floor: the
+/// walls have the 3 on both edges, whichever was sewn first; along (0, -1, -1) the floor has. Along
+/// (-1, 1, 1) all three lean alike: the surface sewn first has it. `flip` swaps the two.
+#[test]
+fn a_tie_goes_with_the_rest_of_its_seam() {
+    let xy = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let line = |a, b| Seg2::Line { a, b };
+    let corner = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0)];
+    let wall = extrude_sheet(&xy, &[vec![line(corner[0], corner[1]), line(corner[1], corner[2])]], 0.0, 10.0).unwrap();
+    let floor = rect(&xy, 0.0, 0.0, 20.0, 20.0);
+    let seam = vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+    for floor_first in [true, false] {
+        let sewn = stitch(&if floor_first { [&floor, &wall] } else { [&wall, &floor] }, 0.0).unwrap();
+        for (along, floors) in [(Vec3::new(0.0, 1.0, 1.0), false), (Vec3::new(0.0, -1.0, -1.0), true), (Vec3::new(-1.0, 1.0, 1.0), floor_first)] {
+            for flip in [false, true] {
+                let what = format!("floor first {floor_first}, along {along:?}, flip {flip}");
+                let first = FirstFace { along: Some(along), flip };
+                assert_eq!(sewn_seam_changing_chamfer_side(&sewn, std::slice::from_ref(&seam), first).unwrap(), None, "{what}");
+                let b = chamfer_sides_carrying_face(&sewn, &seam, 3.0, ChamferSide::Distance(1.5), first).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let (on_floor, on_wall) = if floors == flip { (1.5, 3.0) } else { (3.0, 1.5) };
+                assert!(corner_at(&b, Vec3::new(20.0 - on_floor, on_floor, 0.0)) && corner_at(&b, Vec3::new(20.0, 0.0, on_wall)), "{what}");
+            }
+        }
+    }
 }

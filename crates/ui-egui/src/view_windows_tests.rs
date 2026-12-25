@@ -27,10 +27,18 @@ thread_local! {
     static SEARCH: RefCell<HashMap<egui::ViewportId, SearchBox>> = RefCell::default();
     /// The windows whose last frame drew the context menu.
     static MENU_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
+    /// The view windows whose last frame drew the open Search commands box.
+    static SEARCH_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
 }
 
 fn context_menu_area(ctx: &egui::Context) -> bool {
     crate::ui_kit::Menu::is_open(ctx, egui::Id::unique("sc_context_menu"))
+}
+
+/// Whether this window draws the open Search commands box; the closed field is on the layer behind.
+fn search_box_open(ctx: &egui::Context) -> bool {
+    let open = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("sc_sbox"));
+    ctx.memory(|m| m.areas().visible_layer_ids().contains(&open))
 }
 
 /// Where the current window's Search commands box is, and the top layer at its middle.
@@ -76,14 +84,15 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
             if let Some(found) = search_box(ui.ctx()) {
                 SEARCH.with(|s| s.borrow_mut().insert(id, found));
             }
-            let drawn = context_menu_area(ui.ctx());
-            MENU_IN.with(|m| {
-                let mut m = m.borrow_mut();
-                m.retain(|w| *w != id);
-                if drawn {
-                    m.push(id);
-                }
-            });
+            for (windows, drawn) in [(&MENU_IN, context_menu_area(ui.ctx())), (&SEARCH_IN, search_box_open(ui.ctx()))] {
+                windows.with(|m| {
+                    let mut m = m.borrow_mut();
+                    m.retain(|w| *w != id);
+                    if drawn {
+                        m.push(id);
+                    }
+                });
+            }
         });
         observe(id, &out.platform_output);
         out.textures_delta.clear();
@@ -684,4 +693,104 @@ fn the_search_field_is_on_top_and_clickable_in_every_window() {
             }
         }
     }
+}
+
+/// A view window hands its own rings over as the main window does (#31696 review): a face asked
+/// for while it was drawn (a refused-faces list's row in its dialog, Repair Part's face) is
+/// ringed in it after its next logic, the main window's rings untouched, and the ring goes once a
+/// drawing asks for nothing.
+#[test]
+fn a_view_window_rings_the_faces_its_own_drawing_asked_for() {
+    let (mut h, _children) = windows(1);
+    let ask = ("Body1".to_string(), 3, true);
+    {
+        let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+        child.refused_ring_next.push(ask.clone());
+        child.refused_ring_drawn = true;
+    }
+    frame(&mut h, Vec::new());
+    let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+    assert_eq!(child.refused_ring, vec![ask], "the view window rings what its drawing asked for");
+    assert!(h.app.viewport.refused_ring.is_empty(), "the main window's rings are its own");
+    frame(&mut h, Vec::new());
+    let child = crate::view_windows::host_viewport_mut(&mut h.app, 0).expect("the view window");
+    assert!(child.refused_ring.is_empty(), "its last drawing asked for nothing");
+}
+
+/// S opens Search commands only in the window that has the keyboard (#36860). A click or Esc in
+/// another window closes it, S there opens it there, and it closes with its window.
+#[test]
+fn the_search_key_opens_the_box_in_its_own_window_only() {
+    let (mut h, children) = windows(2);
+    let root = egui::ViewportId::ROOT;
+    let to = |h: &mut Harness, window: egui::ViewportId, events: Vec<egui::Event>| {
+        FOCUSED.with(|f| *f.borrow_mut() = (window != root).then_some(window));
+        frame(h, Vec::new());
+        if window == root {
+            frame(h, events);
+        } else {
+            send(window, events);
+            frame(h, Vec::new());
+        }
+        for _ in 0..20 {
+            frame(h, Vec::new());
+        }
+    };
+    let shown = |h: &Harness| {
+        let mut windows = SEARCH_IN.with(|m| m.borrow().clone());
+        if search_box_open(&h.ctx) {
+            windows.push(root);
+        }
+        windows
+    };
+    for window in [children[0], root, children[1]] {
+        to(&mut h, window, type_key(egui::Key::S, "s"));
+        assert!(h.app.ui.palette_open, "S opens the search in {window:?}");
+        assert_eq!(shown(&h), vec![window], "only in the window with the keyboard");
+        if window != root {
+            send(window, vec![egui::Event::Text("fil".into())]);
+        }
+        frame(&mut h, if window == root { vec![egui::Event::Text("fil".into())] } else { Vec::new() });
+        frame(&mut h, Vec::new());
+        assert_eq!(h.app.sbox.text, "fil", "its field has the keyboard in {window:?}");
+        to(&mut h, window, type_key(egui::Key::Escape, ""));
+        assert!(!h.app.ui.palette_open && shown(&h).is_empty(), "Esc closes it in {window:?}");
+    }
+    for closes in [click(egui::pos2(500.0, 400.0), egui::PointerButton::Primary), type_key(egui::Key::Escape, "")] {
+        to(&mut h, children[0], type_key(egui::Key::S, "s"));
+        assert_eq!(shown(&h), vec![children[0]]);
+        to(&mut h, children[1], closes);
+        assert!(!h.app.ui.palette_open && shown(&h).is_empty(), "input in another window closes it");
+    }
+    // S in another window moves the open box there.
+    to(&mut h, children[0], type_key(egui::Key::S, "s"));
+    to(&mut h, children[1], type_key(egui::Key::S, "s"));
+    assert_eq!(shown(&h), vec![children[1]], "S moves the open box");
+    to(&mut h, children[1], type_key(egui::Key::Escape, ""));
+
+    // In clean view the box takes Esc and a click first; the next Esc leaves clean view.
+    let ids = crate::documents::view_window_ids(&h.app);
+    let (tab, clean) = ids.into_iter().find(|(tab, id)| crate::view_windows::viewport_id(*tab, *id) == children[1]).unwrap();
+    h.app.run("tab.window.clean", json!({"window": clean, "on": true})).unwrap();
+    let is_clean = |h: &Harness| h.app.view_windows.clean.contains(&(tab, clean));
+    for (opened, closes) in [
+        (children[1], type_key(egui::Key::Escape, "")),
+        (children[0], type_key(egui::Key::Escape, "")),
+        (children[0], click(egui::pos2(500.0, 400.0), egui::PointerButton::Primary)),
+    ] {
+        to(&mut h, opened, type_key(egui::Key::S, "s"));
+        assert_eq!(shown(&h), vec![opened]);
+        to(&mut h, children[1], closes);
+        assert!(!h.app.ui.palette_open && is_clean(&h), "it closes the box opened in {opened:?} and clean view stays");
+    }
+    to(&mut h, children[1], type_key(egui::Key::Escape, ""));
+    assert!(!is_clean(&h), "Esc with no box open leaves clean view");
+
+    to(&mut h, children[0], type_key(egui::Key::S, "s"));
+    assert_eq!(shown(&h), vec![children[0]]);
+    let ids = crate::documents::view_window_ids(&h.app);
+    let (_, id) = ids.into_iter().find(|(tab, id)| crate::view_windows::viewport_id(*tab, *id) == children[0]).expect("the window is still open");
+    h.app.run("tab.window.close", json!({"window": id})).unwrap();
+    frame(&mut h, Vec::new());
+    assert!(!h.app.ui.palette_open, "it closes with its window: {:?} of {:?}", h.app.sbox.window, crate::documents::view_window_ids(&h.app));
 }

@@ -312,6 +312,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let c = str_(p, "type").and_then(Constraint::parse).ok_or_else(|| bad(cmd, CONSTRAINT_MESSAGE))?;
     let a = constraint_origin_param(s, p.get("a"), cmd)?;
     let b = constraint_origin_param(s, p.get("b"), cmd)?;
+    let picked = super::border_picks(s, p, Some(&a), Some(&b));
     // The numbers are read before the references are checked, in the order the contract reads them.
     for (key, angle) in [("offset", false), ("angle", true)] {
         if let Some(v) = p.get(key) {
@@ -359,5 +360,5 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     j.constraint = Some(c);
     j.center_faces = bool_(p, "center_faces") == Some(true);
-    add_joint(s, j, &q, cmd)
+    add_joint(s, j, &q, picked, cmd)
 }

@@ -61,7 +61,7 @@ fn build() -> String {
 /// computes the same numbers, so only caches of that source are its results. An update that left
 /// that source as it was (only the interface or the commands changed) reads the caches of the
 /// build before it; one that changed it (a kernel fix, the codec) evaluates the design again.
-fn evaluation() -> String {
+pub(super) fn evaluation() -> String {
     format!("{}/{}-{}", env!("SOLIDCRAFT_EVALUATION_SOURCE"), std::env::consts::ARCH, std::env::consts::OS)
 }
 
@@ -808,8 +808,7 @@ impl Encoded {
 /// A model cache's manifest as written: the model's records are written where they are, not
 /// copied into a JSON tree first (copying a large model's records took as long as writing them,
 /// and a cache too big for the file is written again for each try at fewer states). The fields
-/// are in the order a JSON object keeps its keys (sorted), so the manifest is the one a tree
-/// wrote, byte for byte.
+/// are in the order a JSON object keeps its keys (sorted).
 #[derive(serde::Serialize)]
 struct Manifest<'a> {
     app: &'a str,
@@ -819,11 +818,55 @@ struct Manifest<'a> {
     evaluation: String,
     format: &'a str,
     kernel: &'a str,
+    #[serde(serialize_with = "write_records")]
     model: &'a Value,
     payload: String,
     producer: &'a str,
     shares: Vec<usize>,
     slices: Vec<Value>,
+}
+
+/// Keep evaluation times available to SavedModel::thinned_without when choosing states.
+/// On disk the reader still expects a numeric time, but two runs of the same feature should
+/// write the same bytes (#33202). Only replace model.features[*].ms, without copying records.
+/// A cache that left states out (a feature without one that did not fail) keeps the times: which
+/// states it holds follows them already, and a design opened from it and saved again needs them
+/// to choose the same states. Without them the features evaluated while opening, the quick ones,
+/// outranked the ones taken from the file, and every other save dropped the slowest feature's
+/// state.
+fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::{Serialize, SerializeMap};
+
+    struct Feature<'a>(&'a Value);
+    impl Serialize for Feature<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let Some(fields) = self.0.as_object() else { return self.0.serialize(serializer) };
+            let zero = Value::from(0.0);
+            serializer.collect_map(fields.iter().map(|(key, value)| (key, if key == "ms" && value.is_number() { &zero } else { value })))
+        }
+    }
+
+    struct Features<'a>(&'a [Value]);
+    impl Serialize for Features<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(Feature))
+        }
+    }
+
+    let Some(fields) = records.as_object() else { return records.serialize(serializer) };
+    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
+        return records.serialize(serializer);
+    }
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    for (key, value) in fields {
+        if let ("features", Value::Array(features)) = (key.as_str(), value) {
+            map.serialize_entry(key, &Features(features))?;
+        } else {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
 }
 
 /// The final state of the model a design keeps, when this build's evaluation source computed it
@@ -1006,6 +1049,39 @@ pub fn import_store_identity() -> Option<String> {
         return None;
     }
     Some(json!([FORMAT, PRODUCER, kernel, evaluation()]).to_string())
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestIdentity {
+    app: Option<String>,
+    build: Option<String>,
+    evaluation: Option<String>,
+    format: Option<String>,
+    kernel: Option<String>,
+    producer: Option<String>,
+}
+
+/// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
+/// import-cache identity (format, producer, app version, build commit/target, evaluation source,
+/// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
+    };
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,

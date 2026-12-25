@@ -127,6 +127,8 @@ The design as a tree: document settings and units, named views, the
 origin, bodies, sketches, construction planes, canvases, joints and components. A component's
 radio button makes it the active component, and right-clicking any row gives that item's menu.
 Rows drag into groups and other components.
+**Move/Copy** in a body group's menu opens the command with every body in the group already picked,
+the groups inside it included.
 
 ### Showing and hiding
 

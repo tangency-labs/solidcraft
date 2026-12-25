@@ -53,7 +53,7 @@ struct Writer;
 impl FormatWriter for Writer {
     fn write(&self, what: &WriteRequest<'_>) -> Result<(Vec<u8>, Vec<String>)> {
         what.exact_only()?;
-        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.name, what.meta, None, None)?;
+        let (bytes, notes, _) = crate::export_step_bodies(&what.selected()?, what.name, what.meta, Default::default(), None, None)?;
         Ok((bytes, notes))
     }
 }

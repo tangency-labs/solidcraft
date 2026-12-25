@@ -1,0 +1,1 @@
+offset: extend cylinder wall strip classification to twice the intersection tolerance and check curve endpoints in boundary detection (#34643)

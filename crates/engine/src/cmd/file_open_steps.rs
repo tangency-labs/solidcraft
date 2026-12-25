@@ -50,6 +50,9 @@ pub struct OpenSteps {
     taken: Option<solidcraft_doc::SavedModel>,
     /// The model is one an earlier build kept here: rebuilt beside the window too.
     kept_stale: bool,
+    /// The file's own model where a kept one is taken: it says how the design's pieces were named
+    /// ([`super::super::piece_names`]). The kept one doesn't: the build that kept it may have guessed.
+    names: Option<solidcraft_doc::SavedModel>,
 }
 
 impl OpenSteps {
@@ -78,15 +81,18 @@ impl OpenSteps {
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true)
+            .map(|kept| kept.unless_doubled(&doc));
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
         // The file's cache from another build is neither taken, shown nor compared with a kept
         // model taken: it is read only otherwise (#29815).
-        if !reused {
+        // Or for the names it has the pieces of the design's joins under (#37253).
+        if !reused || doc.pieces_named_before {
             super::read_stale(&mut file.stale, &mut unread);
         }
+        let names = if reused { file.stale.take() } else { None };
         // Another build's saved model is taken as it is, as a window's `doc.open` takes it.
         let taken = !signed && saved.is_none() && file.stale.is_some() && super::stale_model_taken();
         let (saved, file_stale, taken) = if taken { (None, None, file.stale) } else { (saved, file.stale, None) };
@@ -116,7 +122,7 @@ impl OpenSteps {
         let linked_bodies = !std::mem::take(&mut doc.linked_bodies_left_out);
         // What `Session::opened` does before it evaluates.
         solidcraft_io::vfs::install_checks();
-        let visibility = std::mem::take(&mut doc.visibility);
+        let visibility = doc.take_visibility();
         let doc = Arc::new(doc);
         let marker = doc.marker;
         let stop = marker.unwrap_or(usize::MAX).min(doc.features.len());
@@ -154,6 +160,7 @@ impl OpenSteps {
             kept: kept.filter(|_| !reused),
             taken,
             kept_stale,
+            names,
         };
         Ok(Some(steps))
     }
@@ -233,7 +240,14 @@ impl OpenSteps {
         let opened = Session { linked_bodies: self.linked_bodies, ..Session::with_model(self.doc, self.visibility, self.model) }
             .located_with(Some(&self.path), self.checked.chain.clone());
         let keep = self.kept.filter(|_| evaluated).and_then(|kept| kept.prepare(&opened));
+        // The pieces a join of an older design split a body into, named as that design has them, as
+        // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
+        let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
+        if !rebuild && opened.doc.has_names_to_settle() {
+            let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
+            self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
+        }
         // Another build's model that could not be taken after all (another check mode): the
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
@@ -243,8 +257,11 @@ impl OpenSteps {
             keep.write(s);
         }
         if rebuild {
-            let saved = self.taken.filter(|m| !m.is_unchecked());
-            s.recheck = super::super::open_saved_model::Recheck::start(s.doc.clone(), saved, s.model.state(), s.validation());
+            use super::super::open_saved_model::Recheck;
+            s.recheck = match self.taken {
+                Some(saved) if !saved.is_unchecked() => Recheck::start(s.doc.clone(), Some(saved), s.model.state(), s.validation()),
+                taken => Recheck::start_named(s.doc.clone(), taken.or(self.names).map(Arc::new), s.model.state(), s.validation()),
+            };
         }
         Ok(reply)
     }

@@ -23,8 +23,8 @@
 //! So each committed row is main's with the fold removed and nothing else changed beyond
 //! the reported deviations, which stay within the drop's tolerance. The
 //! `blend.fillet_executive_p3` rows the fix moves (mass properties) are classified in
-//! `drop_clamped_sliver_moved_mass_rows.rs`. Both [`KEPT`] rows retain every span.
-//! gen0649 keeps every bit. gen1306 records a failed trace instead of a folded curve.
+//! `drop_clamped_sliver_moved_mass_rows.rs`. The rows in [`KEPT`] must keep main's
+//! values, and are checked bit for bit.
 //!
 //! `gen0119` left the moved rows with tangency-labs/solidcraft#22201: the drop's end span now
 //! starts with the curve's speed ahead of the knot, so the rule leaves out no span on gen0119,
@@ -55,7 +55,7 @@ const MAIN_LINES: [&str; 1] = [
     r#"{"case":"gen0812","deferred":null,"error":null,"ints":{},"topology":null,"values":{"rec":{"blocks":[[4180.699273288129,4190.577912346329,209689.88911730016]],"n":94}}}"#,
 ];
 
-/// Traces that must keep every span, as (case, main's values): gen1306, which an earlier,
+/// Rows that must keep main's result, as (case, main's values): gen1306, which an earlier,
 /// sampled version of the stretch test moved and the certified test does not; and
 /// gen0649, whose trace leaves its lead sliver out and then ends with a failure status,
 /// so the left-out span is added back before the failure is handled (`p3.rs`; without
@@ -265,10 +265,6 @@ fn one_span_removed(
 }
 
 fn this_branch(case: &str) -> Output {
-    run_case(case).1
-}
-
-fn run_case(case: &str) -> (serde_json::Value, Output) {
     let ctx = CaseContext {
         root: repo_root(),
         seeds: SEEDS,
@@ -283,8 +279,7 @@ fn run_case(case: &str) -> (serde_json::Value, Output) {
         .into_iter()
         .find(|c| c.name == case)
         .unwrap_or_else(|| panic!("no case {case}"));
-    let out = runner.run_rust(&c).unwrap();
-    (c.inputs, out)
+    runner.run_rust(&c).unwrap()
 }
 
 /// 1: main's values are main's lines, as the goldens compare them, and this branch's run
@@ -335,71 +330,11 @@ fn each_moved_row_is_mains_without_a_folded_end_span() {
     }
 }
 
-/// gen1306 must still keep all three spans. The third cannot be returned as a curve.
-/// Main clipped [K, K - (a, 0), K + (-b, d), K] to [K, K, K + (0, d), K] at the
-/// lower corner K. This has zero initial velocity and retraces 3 d t² (1 - t).
-fn check_refused_fold(input: &serde_json::Value, main: &[f64], ours: &[f64]) {
-    let old = decode(main);
-    assert_eq!(old.status, 0.);
-    assert_eq!(old.curves, old.record.curves);
-    let [c] = old.curves.as_slice() else {
-        panic!("expected one curve");
-    };
-    assert_eq!(c.degree, 3.);
-    assert_eq!(c.mults, [4., 3., 3., 4.]);
-    let [u, v, _, _] = old.record.domain();
-    assert_eq!(c.points.len(), 10);
-    assert_eq!(&c.points[6][..2], &[u, v]);
-    assert_eq!(c.points[6], c.points[7]);
-    assert_eq!(c.points[6], c.points[9]);
-    assert_eq!(c.points[8][0], u);
-    assert!(c.points[8][1] > v);
-
-    let err = f64::from(solidcore::error::SM_ERR);
-    assert_eq!(ours[..4], [err, 0., 0., 0.]);
-    let new = decode(ours);
-    let mut expected = old.record;
-    expected.head[0] = err;
-    expected.head[2] = 0.; // the flush never finished
-    expected.deviations = [0.; 2];
-    expected.curves.clear();
-    expected.knots.clone_from(&c.knots);
-    expected.polygon = c.points.iter().map(|p| p[..3].to_vec()).collect();
-
-    // Derive the three unclipped U handles from the input polyline. U has unit
-    // scale. At a domain side the walk carries the arriving velocity into the
-    // next span, with that span's own knot interval. The last handle uses the
-    // last segment's velocity. A negative U derivative at u_min leaves the box.
-    let curve = &input["curve"];
-    let plane = &input["surface"];
-    assert_eq!(curve["p"], 1);
-    assert_eq!(plane["kind"], "plane");
-    assert_eq!(plane["scale"][0], 1.);
-    let x: [f64; 3] = serde_json::from_value(plane["x"].clone()).unwrap();
-    let pts: [[f64; 4]; 4] = serde_json::from_value(curve["cpts"].clone()).unwrap();
-    let du = |i: usize| {
-        (0..3)
-            .map(|j| x[j] * (pts[i + 1][j] - pts[i][j]))
-            .sum::<f64>()
-    };
-    let ratio = (c.knots[3] - c.knots[2]) / (c.knots[2] - c.knots[1]);
-    let p = &new.record.polygon;
-    assert_eq!(p.len(), c.points.len());
-    assert!(p[5][0] > u && p[7][0] < u && p[8][0] < u);
-    for (i, dx) in [(5, -du(1)), (7, du(1) * ratio), (8, -du(2))] {
-        assert_eq!(c.points[i][0], u);
-        // The independent projection and the walk round at different stages.
-        // Allow one last bit at the knot, only in these three restored coordinates.
-        assert!(p[i][0].to_bits().abs_diff((u + dx / 3.).to_bits()) <= 1);
-        expected.polygon[i][0] = p[i][0];
-    }
-    assert_eq!(new.record, expected, "another part of the trace changed");
-}
-
-/// gen0649 checks the lead span added back before handling a failed trace.
-/// gen1306 keeps its tail span even when the final boundary repair fails.
+/// A trace that leaves a clamped sliver out but keeps main's result gives main's values
+/// bit for bit; gen0649 is the regression test of the lead span added back before a
+/// failed trace's status is handled.
 #[test]
-fn kept_rows_retain_every_span() {
+fn kept_rows_are_mains_bit_for_bit() {
     for ((case, main), line) in KEPT.iter().zip(KEPT_LINES) {
         let want: serde_json::Value = serde_json::from_str(line).unwrap();
         let mains = Output::new().values("rec", main.to_vec());
@@ -408,12 +343,8 @@ fn kept_rows_retain_every_span() {
             None,
             "{case}: main's values are not main's line"
         );
-        let (input, out) = run_case(case);
+        let out = this_branch(case);
         let ours = &out.values["rec"];
-        if *case == "gen1306" {
-            check_refused_fold(&input, main, ours);
-            continue;
-        }
         assert_eq!(ours.len(), main.len(), "{case}: a span was lost");
         for (i, (a, b)) in ours.iter().zip(main.iter()).enumerate() {
             assert!(a.to_bits() == b.to_bits(), "{case}[{i}]: {a} != {b}");

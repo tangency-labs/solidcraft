@@ -1,1 +1,0 @@
-offset: Offset Face and Transform Face carry a torus beside the moved face on round its tube, where it ran on as a cone (#36429)

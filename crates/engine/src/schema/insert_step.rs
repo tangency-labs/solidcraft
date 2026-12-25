@@ -476,7 +476,7 @@ pub struct StepInserted {
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.
-#[derive(Debug, Default, Serialize, JsonSchema)]
+#[derive(Debug, Default, Serialize, serde::Deserialize, JsonSchema)]
 pub struct PmiRead {
     /// The annotation plane they were put on; none when nothing came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]

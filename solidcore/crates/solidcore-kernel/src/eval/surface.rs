@@ -486,6 +486,12 @@ impl SurfaceEval {
     /// The parameters of `p`, a point within `accept` of the surface, from `near` when given
     /// (not unwrapped to it).
     pub fn project(&self, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
+        if let SurfaceEval::Eval(e @ EvalSurface::Nurbs(n), dom) = self {
+            // The spline's kept grid is over its own domain ([`uv::project`]).
+            if *dom == uv::domain(e) {
+                return uv::project_with(e, dom, n.starts(), p, near, accept);
+            }
+        }
         self.project_with(&uv::Starts::default(), p, near, accept)
     }
 
@@ -731,6 +737,25 @@ impl SurfaceEval {
     ) -> Result<f64, EvalError> {
         match self {
             SurfaceEval::Eval(e, _) => super::collapse::strip_shift_bound(e, d, along, across, o),
+            _ => Err(EvalError::Unevaluable(
+                "a shift bound of a surface that is not a spline".into(),
+            )),
+        }
+    }
+
+    /// A certified bound on how far the surface moves when a point of the strip `along` ×
+    /// `across` moves along `d` by at most `o` within it, taken on each knot span the strip
+    /// meets by itself ([`super::collapse::piece_shift_bound`]); a spline's only, any other
+    /// surface refused.
+    pub fn piece_shift_bound(
+        &self,
+        d: usize,
+        along: [f64; 2],
+        across: [f64; 2],
+        o: f64,
+    ) -> Result<f64, EvalError> {
+        match self {
+            SurfaceEval::Eval(e, _) => super::collapse::piece_shift_bound(e, d, along, across, o),
             _ => Err(EvalError::Unevaluable(
                 "a shift bound of a surface that is not a spline".into(),
             )),

@@ -1730,6 +1730,24 @@ impl Surface {
             && !update_domain.is_contained_by(&orig_domain, 0.0)
         {
             if let Some(fold) = self.continuation_fold(k, &update_domain)? {
+                // The margin runs into a fold that the face itself does not reach where the
+                // surface is a spline's continuation, or a spline's swept along a line: there the
+                // margin is cut back below. A sphere's continuation past a pole is the same: some
+                // ball parts join only with the pole on the merged face and some only without it,
+                // so an operation asks for it ([`Sphere::set_poles_in`]). Another surface keeps
+                // two faces: moves of a face beside a round or a chamfer, whose faces lie on
+                // tori and cones, were refused with one (solidcraft#38250).
+                let cut_back = match self.kind() {
+                    SurfaceKind::BSpline(_) | SurfaceKind::SurfOfExtrusion(_) => true,
+                    SurfaceKind::Sphere(s) => s.poles_in,
+                    _ => false,
+                };
+                if !cut_back {
+                    return Ok(CoverCoincident {
+                        fold: Some(fold),
+                        ..failure
+                    });
+                }
                 // Only drop the 2% sample-boundary pad on sides where the actual dropped points
                 // stayed inside `orig_domain` (so only the 2% pad pushed that side past
                 // `orig_domain` into a folding continuation, e.g. stacked extrusions sharing a

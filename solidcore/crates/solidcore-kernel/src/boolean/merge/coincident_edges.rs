@@ -41,9 +41,135 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::Result;
 use crate::geom::extent1d::Extent1d;
 use crate::math::Point3;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::query::faces_continue::outward_orientation;
+use crate::query::same_surface::{same_surface, Analytic};
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::topology_traverser::face_edges;
 use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
+
+/// Certified surface coincidence of two analytic faces (planes via [`same_surface`], quadrics via
+/// `same_analytic_surface`). Unlike [`crate::boolean::merge::p1::faces_coincide`], returns `false`
+/// when either surface is missing, their kinds differ, or the comparison is undecided.
+pub(crate) fn same_analytic_faces_coincide(
+    k: &crate::Kernel,
+    brep_a: &Brep,
+    fa: FaceId,
+    brep_b: &Brep,
+    fb: FaceId,
+) -> Result<bool> {
+    let (Some(sa), Some(sb)) = (
+        brep_a.face(fa)?.surface.as_ref(),
+        brep_b.face(fb)?.surface.as_ref(),
+    ) else {
+        return Ok(false);
+    };
+    let (tol, region) =
+        crate::query::face::p1::surface_comparison_extent(k, brep_a, fa, brep_b, fb)?;
+    let reach = region.size().length();
+    if !(tol.is_finite() && tol >= 0.0 && reach.is_finite() && reach > 0.0) {
+        return Ok(false);
+    }
+    match (sa.kind(), sb.kind()) {
+        (SurfaceKind::Plane(p), SurfaceKind::Plane(q)) => {
+            let (pp, qp) = (p.position(), q.position());
+            let np = pp.x_axis().cross(pp.y_axis());
+            let nq = qp.x_axis().cross(qp.y_axis());
+            match same_surface(
+                &Analytic::Plane {
+                    point: pp.origin(),
+                    normal: np,
+                },
+                &Analytic::Plane {
+                    point: qp.origin(),
+                    normal: nq,
+                },
+                tol,
+                &region,
+            ) {
+                Ok(yes) => Ok(yes),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(false),
+            }
+        }
+        _ => Ok(sa.same_analytic_surface(sb, tol, &region) == Some(true)),
+    }
+}
+
+/// Whether `fa` and `fb` in one B-rep are distinct back-to-back slit faces: coincident planar
+/// faces whose outward normals point in opposite directions.
+pub(crate) fn faces_back_to_back_coincident(
+    k: &crate::Kernel,
+    b: &Brep,
+    fa: FaceId,
+    fb: FaceId,
+) -> Result<bool> {
+    if fa == fb || !same_analytic_faces_coincide(k, b, fa, b, fb)? {
+        return Ok(false);
+    }
+    let (Some(sa), Some(sb)) = (b.face(fa)?.surface.as_ref(), b.face(fb)?.surface.as_ref()) else {
+        return Ok(false);
+    };
+    let (SurfaceKind::Plane(p), SurfaceKind::Plane(q)) = (sa.kind(), sb.kind()) else {
+        return Ok(false);
+    };
+    let (pp, qp) = (p.position(), q.position());
+    let np = pp.x_axis().cross(pp.y_axis());
+    let nq = qp.x_axis().cross(qp.y_axis());
+    let sign = |o: Option<OrientType>| match o {
+        Some(OrientType::Same) => Some(1.0),
+        Some(OrientType::Opposite) => Some(-1.0),
+        _ => None,
+    };
+    Ok(
+        match (
+            sign(outward_orientation(b, fa)?),
+            sign(outward_orientation(b, fb)?),
+        ) {
+            (Some(a), Some(c)) => np.dot(nq) * a * c < 0.0,
+            _ => false,
+        },
+    )
+}
+
+/// Whether `face` in `b` has a distinct back-to-back coincident planar sibling face in `b`.
+pub(crate) fn face_has_back_to_back_sibling(
+    k: &crate::Kernel,
+    b: &Brep,
+    face: FaceId,
+) -> Result<bool> {
+    if !matches!(
+        b.face(face)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    for &other in b.face_list() {
+        if other != face
+            && matches!(
+                b.face(other)?.surface.as_ref().map(Surface::kind),
+                Some(SurfaceKind::Plane(_))
+            )
+            && faces_back_to_back_coincident(k, b, face, other)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether `face` or `other_face` is one side of a zero-width slit in its own B-rep.
+fn beside_slit(
+    k: &crate::Kernel,
+    primary: &Brep,
+    face: FaceId,
+    other: &Brep,
+    other_face: FaceId,
+) -> Result<bool> {
+    Ok(face_has_back_to_back_sibling(k, primary, face)?
+        || face_has_back_to_back_sibling(k, other, other_face)?)
+}
 
 /// The two end vertices of an edge, `None` for an edge without both or a closed edge.
 fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
@@ -67,6 +193,30 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<(VertexId, VertexId)>> {
 ///
 /// Those of the topology walks and of [`Relations::relate_edges`].
 pub fn relate_coincident_edges(
+    primary: &mut Brep,
+    other: &mut Brep,
+    face: FaceId,
+    other_face: FaceId,
+    relations: &mut Relations,
+) -> Result<usize> {
+    relate_coincident_edges_with_kernel(
+        &crate::Kernel::default(),
+        primary,
+        other,
+        face,
+        other_face,
+        relations,
+    )
+}
+
+/// [`relate_coincident_edges`] using the caller's [`crate::Kernel`] settings for surface
+/// coincidence checks.
+///
+/// # Errors
+///
+/// Those of [`relate_coincident_edges`].
+pub(crate) fn relate_coincident_edges_with_kernel(
+    k: &crate::Kernel,
     primary: &mut Brep,
     other: &mut Brep,
     face: FaceId,
@@ -98,6 +248,20 @@ pub fn relate_coincident_edges(
             if other_edges.binary_search(&mate).is_ok() || !joins(ends(other, mate)?, (oa, oz)) {
                 continue;
             }
+            // Do not steal a mate that already borders a face of `other` coincident with `face`
+            // (e.g. two back-to-back slit faces sharing the same geometric edge).
+            let mut mate_coincident = false;
+            for mf in edge::faces(other, mate, None)? {
+                if same_analytic_faces_coincide(k, primary, face, other, mf)?
+                    && beside_slit(k, primary, face, other, other_face)?
+                {
+                    mate_coincident = true;
+                    break;
+                }
+            }
+            if mate_coincident {
+                continue;
+            }
         }
         let mut found = None;
         let mut count = 0;
@@ -113,6 +277,20 @@ pub fn relate_coincident_edges(
                     || !joins(ends(primary, mate)?, (a, z))
                     || !within(primary, pe, other, oe, (oa, oz))?
                 {
+                    continue;
+                }
+                // Do not steal `oe` from an edge `mate` whose own face is already coincident with
+                // `other_face` (prevents ping-pong across back-to-back slit faces).
+                let mut mate_coincident = false;
+                for mf in edge::faces(primary, mate, None)? {
+                    if same_analytic_faces_coincide(k, primary, mf, other, other_face)?
+                        && beside_slit(k, primary, face, other, other_face)?
+                    {
+                        mate_coincident = true;
+                        break;
+                    }
+                }
+                if mate_coincident {
                     continue;
                 }
             }

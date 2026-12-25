@@ -65,12 +65,21 @@ fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
+/// The most bytes a material name has: what a material library carries (`library.export`,
+/// `library.apply`).
+pub(super) const NAME_BYTES: usize = 128;
+
+/// `name` cut at a character to at most `max` bytes, without the space the cut may leave at its end.
+pub(super) fn cut_name(name: &str, max: usize) -> &str {
+    name.get(..name.floor_char_boundary(max)).unwrap_or(name).trim_end()
+}
+
 /// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
 pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    // What `library.export` and `library.apply` carry: no control characters, 128 bytes.
-    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+    // What `library.export` and `library.apply` carry: no control characters, `NAME_BYTES` bytes.
+    if name.is_empty() || name.len() > NAME_BYTES || name.chars().any(char::is_control) {
         return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
     if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {

@@ -502,7 +502,7 @@ pub fn lies_on_mesh(b: &ModelBody, at: Vec3) -> bool {
     let tol = crate::appearance::pick_tolerance(b);
     triangles.iter().any(|t| {
         let [a, bb, c] = t.map(|i| positions[i as usize]);
-        crate::appearance::closest_on_triangle(at, a, bb, c).dist(at) <= tol
+        cad_geom::simplify::closest_on_triangle(at, a, bb, c).dist(at) <= tol
     })
 }
 
@@ -709,30 +709,74 @@ pub(crate) fn shared_ends<E: AsRef<[Vec3]>>(ends: &[E]) -> Vec<Vec3> {
 }
 
 /// The record curves of a sketch curve, each with its interval, in drawing order: the curve
-/// itself, not its points.
+/// itself, not its points; a curve known only as points as its polyline ([`read_sketch_curve`]).
 fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve, [f64; 2])>> {
     let ss = st.sketch(sketch).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
+    read_sketch_curve(ss, curve).map(|(pieces, _)| pieces)
+}
+
+/// Why a sketch curve has no exact form ([`exact_sketch_curve`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotExact {
+    /// The sketch has no curve of that id.
+    Missing,
+    /// A brush stroke.
+    Brush,
+    /// Known only as points: a curve projected onto a face, an iso curve, a polyline.
+    Points,
+    /// A planar free-form curve with no exact form here (a degree above 9, or rational spans
+    /// other than conics).
+    Degree,
+    /// A traced intersection curve.
+    Intersection,
+}
+
+/// The exact record curves of curve `curve` of `ss` (a sketch already in the frame it is read in),
+/// each with its interval, in drawing order; or why it has none ([`NotExact`]), where
+/// [`sketch_curves`] would give its points instead.
+///
+/// # Errors
+/// A curve with no length, or with numbers that are not finite.
+pub(crate) fn exact_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<std::result::Result<Vec<(Curve, [f64; 2])>, NotExact>> {
+    if !ss.sketch.wires.iter().any(|wire| wire.id == curve) && ss.sketch.curve_index(curve).is_none() {
+        return Ok(Err(NotExact::Missing));
+    }
+    Ok(match read_sketch_curve(ss, curve)? {
+        (pieces, None) => Ok(pieces),
+        (_, Some(why)) => Err(why),
+    })
+}
+
+/// The record curves of curve `curve` of `ss`, each with its interval, in drawing order, and why
+/// they are not its exact form when they are not ([`NotExact`]): one reading of a sketch curve,
+/// which [`sketch_curves`] takes as it is and [`exact_sketch_curve`] only where it is exact.
+fn read_sketch_curve(ss: &crate::SolvedSketch, curve: &str) -> Result<(Vec<(Curve, [f64; 2])>, Option<NotExact>)> {
     if let Some(wire) = ss.sketch.wires.iter().find(|wire| wire.id == curve) {
+        // A brush stroke is ink, never a curve to follow exactly, whatever it is drawn through.
+        let brush = wire.ink_diameter.is_some().then_some(NotExact::Brush);
         // Evaluation has already mapped wires into this component's frame. Their coordinates
         // are independent of the sketch plane; applying it again would move the path twice.
         if let Some(arc) = &wire.arc {
             let sweep = solidcraft_sketch::arc_sweep(arc);
-            return Ok(vec![kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?]);
+            return Ok((vec![kernel::datum::arc_curve(arc.center, arc.normal, arc.radius, arc.start, sweep)?], brush));
         }
         if let Some(c) = wire.control_curve() {
-            return Ok(vec![(c.curve.clone(), c.interval)]);
+            return Ok((vec![(c.curve.clone(), c.interval)], brush));
         }
         if wire.fit.len() >= 3 {
             let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
             if let Some(spans) = kernel::piece_spans(&spline)? {
-                return Ok(kernel::datum::record_curves(&spans)?);
+                return Ok((kernel::datum::record_curves(&spans)?, brush));
             }
         }
         if let [a, b] = wire.fit.as_slice() {
-            return Ok(vec![(Curve::Line { start: (*a).into(), end: (*b).into() }, [0.0, 1.0])]);
+            return Ok((vec![(Curve::Line { start: (*a).into(), end: (*b).into() }, [0.0, 1.0])], brush));
         }
         if !wire.exact.is_empty() {
-            return Ok(wire.exact.iter().map(|c| (c.curve.clone(), c.interval)).collect());
+            let pieces: Vec<(Curve, [f64; 2])> = wire.exact.iter().map(|c| (c.curve.clone(), c.interval)).collect();
+            let traced = pieces.iter().any(|(c, _)| matches!(c, Curve::SurfaceIntersection { .. })).then_some(NotExact::Intersection);
+            let points = pieces.iter().any(|(c, _)| matches!(c, Curve::Polyline { .. })).then_some(NotExact::Points);
+            return Ok((pieces, brush.or(traced).or(points)));
         }
         if wire.pts.len() < 2 {
             return Err(bad(format!("curve `{curve}` has no length")));
@@ -740,17 +784,22 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
         // A polyline's parameter runs from 0 at its first point to its last point's index.
         let last = (wire.pts.len() - 1) as f64;
         let points = wire.pts.iter().map(|p| (*p).into()).collect();
-        return Ok(vec![(Curve::Polyline { points }, [0.0, last])]);
+        return Ok((vec![(Curve::Polyline { points }, [0.0, last])], Some(brush.unwrap_or(NotExact::Points))));
     }
     let ci = ss.sketch.curve_index(curve).ok_or_else(|| DocError::Unknown(format!("curve `{curve}`")))?;
+    // Lines, arcs and circles are exact from their analytic form; a free-form curve without an
+    // exact form here is read as its polyline segments.
     let pieces = ss.sketch.exact_pieces(ci);
+    let freeform = ss.sketch.curves.get(ci).is_some_and(|c| c.kind.is_freeform());
+    let why = (freeform && ss.sketch.exact_segs(ci).is_none()).then_some(NotExact::Degree);
     if pieces.is_empty() {
         return Err(bad(format!("curve `{curve}` has no length")));
     }
-    pieces
+    let curves = pieces
         .iter()
         .map(|s| kernel::sketch_record_curve(&ss.plane, s).ok_or_else(|| bad(format!("curve `{curve}` has numbers that are not finite"))))
-        .collect()
+        .collect::<Result<Vec<_>>>()?;
+    Ok((curves, why))
 }
 
 /// A sketch curve that is a straight line, as it is drawn now: (a point on it, unit direction).
@@ -1201,6 +1250,26 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
         GeoRef::SketchCurve { sketch, curve } => sketch_line(st, *sketch, curve).map(|(o, d)| (o, canonical_dir(d))),
         _ => model_axis(st, g),
     }
+}
+
+/// [`model_axis_in`] for a plane turned about `g`: a sketch line runs the way it is drawn, or the
+/// other way, as `along_line` says ([`PlaneRef::AtAngle`]).
+pub(crate) fn turning_axis_in(doc: &Document, st: &ModelState, g: &GeoRef, component: u64, along_line: Option<bool>) -> Result<(Vec3, Vec3)> {
+    match (g, along_line) {
+        (GeoRef::SketchCurve { sketch, curve }, Some(along)) => sketch_line(st, *sketch, curve).map(|(o, d)| (o, if along { d } else { -d })),
+        _ => model_axis_in(Some(doc), st, g, component),
+    }
+}
+
+/// Whether [`model_axis_in`] gives the sketch line `g` the way it is drawn, in the frame that
+/// `into` maps the state's coordinates into (`None`: the state's own): what a plane made now
+/// keeps as its `along_line` ([`PlaneRef::AtAngle`]). `None` for any other reference.
+pub fn runs_along_line(st: &ModelState, g: &GeoRef, into: Option<&crate::Mat>) -> Result<Option<bool>> {
+    let GeoRef::SketchCurve { sketch, curve } = g else { return Ok(None) };
+    let (_, drawn) = sketch_line(st, *sketch, curve)?;
+    let drawn = into.map_or(drawn, |m| crate::assembly::apply_vector(m, drawn));
+    // It gives the direction as it is, or reversed.
+    Ok(Some(canonical_dir(drawn) == drawn))
 }
 
 /// What a plane through the sketch line `line` alone is square to at 0 degrees (#17274): the plane
@@ -2478,6 +2547,26 @@ impl PlaneRef {
             pivot: None,
             through_axis: false,
             auto_base: false,
+            along_line: None,
+        }
+    }
+
+    /// A plane turned about a sketch line, keeping the way round it has now (`along_line` of
+    /// [`PlaneRef::AtAngle`]). Any other plane as it is.
+    #[must_use]
+    pub fn turning_along(mut self, along: Option<bool>) -> PlaneRef {
+        if let PlaneRef::AtAngle { along_line, .. } = &mut self {
+            *along_line = along;
+        }
+        self
+    }
+
+    /// The way round a plane turned about the sketch line `about` keeps ([`PlaneRef::turning_along`]);
+    /// `None` for one that keeps none, turns about something else, or is no such plane.
+    pub fn along_line(&self, about: &GeoRef) -> Option<bool> {
+        match self.unreversed().0 {
+            PlaneRef::AtAngle { line: Some(line), along_line, .. } if line.as_ref() == about => *along_line,
+            _ => None,
         }
     }
 

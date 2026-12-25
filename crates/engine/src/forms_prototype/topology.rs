@@ -3,6 +3,7 @@ use super::*;
 use solidcraft_feature_forms::{
     hierarchy::{AlignedLoop, Hierarchy},
     symmetry::Symmetry,
+    topology_tools::BridgeOptions,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -63,11 +64,12 @@ impl Form {
         let hierarchy = candidate.hierarchy.take().ok_or_else(|| error("missing qualified quad cap hierarchy"))?;
         self.adopt_hierarchy(hierarchy, true)
     }
-    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize]) -> Result<()> {
+    /// Bridge the two openings picked by `edges` or `vertices`. The opening whose first point has the
+    /// lower number is the first of `options`' pairing.
+    pub fn bridge_boundaries(&mut self, edges: &[[usize; 2]], vertices: &[usize], options: BridgeOptions) -> Result<()> {
         if self.hierarchy.as_ref().is_some_and(Hierarchy::has_quad_cap_history) {
             return Err(error("Bridge would replace the reserved or retired quad cap face slots"));
         }
-        let local = self.hierarchy.is_some();
         let (cage, remap) = if let Some(h) = &self.hierarchy {
             h.materialize().map_err(error)?
         } else {
@@ -106,8 +108,9 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        // The bridge only adds faces between kept points, so the materialized numbers stay.
-        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?, Some(&remap))
+        // The bridge only adds faces between kept points and puts its rings after them, so the
+        // materialized numbers stay.
+        self.adopt_base(cage.bridge_with([a, b], options).map_err(error)?, Some(&remap))
     }
 }
 

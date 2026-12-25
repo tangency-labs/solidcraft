@@ -1229,7 +1229,7 @@
     "measure.spacing_hint": "välj tre eller fler runda kanter eller hål",
     "measure.spacing_none": "{count} objekt, inte på samma linje eller cirkel",
     "measure.spacing_option": "Avstånd mellan flera hål",
-    "measure.spacing_pcd": "Delningscirkel Ø",
+    "measure.spacing_pcd": "Delningscirkel ⌀",
     "measure.spacing_row": "Rad med {count} hål",
     "measure.spacing_span": "Spännvidd",
     "measure.spacing_uneven": "Ojämnt avstånd",

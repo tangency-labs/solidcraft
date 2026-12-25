@@ -121,8 +121,8 @@ fn point_operand(sel: &Sel, active: Option<u64>) -> Option<Value> {
 }
 
 /// The parameters `command` takes from `selection` in `sketch` (the sketch being edited), or
-/// `None` when the selection is not exactly what it takes. An origin axis is taken only where
-/// [`params_for`] knows the sketch's plane.
+/// `None` when the selection is not exactly what it takes. An origin axis is always given as its
+/// reference, `{axis}`: only [`params_for`] knows the sketch's plane, to name its own `x` / `y`.
 pub fn constraint_params(command: &str, selection: &[Sel], sketch: Option<&Sketch>) -> Option<Value> {
     params_with_axes(command, selection, sketch, None, &|_| None)
 }
@@ -195,6 +195,9 @@ fn params_with_axes(
             let (a, b) = (curve_operand(a, active)?, curve_operand(b, active)?);
             (a != b).then(|| json!({"a": a, "b": b}))
         }
+        ("sketch.constraint.horizontal_vertical", _) if selection.len() >= 3 => {
+            alignment_points_in(selection, active).map(|points| json!({"points": points}))
+        }
         ("sketch.constraint.horizontal_vertical", [a]) => own_curve(a, active).map(|id| json!({"line": id})),
         // A point and a straight line (a circle's centre and a square's edge, #617): align the
         // point with the line, in the mode the line's own axis suggests. When the line is external,
@@ -238,8 +241,12 @@ fn params_with_axes(
                 .into_iter()
                 .map(|entity| match entity {
                     SketchPoint { id } => Some(json!(id)),
-                    // An origin axis along the sketch's own x or y: the symmetry line (#24334).
-                    Sel::Axis { name, .. } => axis_of(name).map(|axis| json!(axis)),
+                    // An origin axis: the sketch's own x or y (#24334), else its reference, which
+                    // the command projects into the sketch (#24314). A construction axis is not one,
+                    // though its feature may be called `X`.
+                    Sel::Axis { name, feature: None } => {
+                        axis_of(name).map(|axis| json!(axis)).or_else(|| matches!(name.as_str(), "X" | "Y" | "Z").then(|| json!({"axis": name})))
+                    }
                     s => own_curve(s, active).map(|id| json!(id)).or_else(|| external_ref(s, active).map(|(v, _)| v)),
                 })
                 .collect::<Option<Vec<_>>>()?;
@@ -321,8 +328,8 @@ fn kind(curves: &CurveIds<'_>, sel: &Sel, active: Option<u64>) -> Option<Kind> {
     match sel {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } => Some(Kind::Point),
         // An origin axis is a straight line of the sketch once projected: Coincident takes it
-        // with a point, and Symmetry as the symmetry line when it is the sketch's own x or y. The
-        // other constraints' own rules take no axis from a selection yet.
+        // with a point, and Symmetry as what the other two mirror about. The other constraints'
+        // own rules take no axis from a selection yet.
         Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => Some(Kind::Line),
         s => external_ref(s, active).map(|(_, is_curve)| if is_curve { Kind::ExternalCurve } else { Kind::Point }),
     }
@@ -480,24 +487,29 @@ fn own_spline_handle_line<'a>(selection: &'a [Sel], sketch: &Sketch, active: Opt
     }
 }
 
-/// Two distinct point intents for the alignment command, without creating sketch points.
-pub fn alignment_points(selection: &[Sel]) -> Option<[Value; 2]> {
+/// Distinct point intents for alignment, without creating sketch points.
+pub fn alignment_points(selection: &[Sel]) -> Option<Vec<Value>> {
     alignment_points_in(selection, None)
 }
 
-fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<[Value; 2]> {
-    let [a, b] = selection else { return None };
-    if !selection.iter().any(|s| is_own_entity(s, active)) {
+fn alignment_points_in(selection: &[Sel], active: Option<u64>) -> Option<Vec<Value>> {
+    if !(2..=MOST).contains(&selection.len()) || !selection.iter().any(|s| is_own_entity(s, active)) {
         return None;
     }
-    let point = |s: &Sel| match s {
-        Sel::SketchPoint { id } => Some(json!(id)),
-        Sel::SketchMidpoint { id } => Some(json!({"midpoint": id})),
-        // Horizontal/Vertical takes no origin axis yet: a selection with one isn't consumed.
-        s => point_operand(s, active),
-    };
-    let (a, b) = (point(a)?, point(b)?);
-    (a != b).then_some([a, b])
+    let mut points = Vec::with_capacity(selection.len());
+    for s in selection {
+        let point = match s {
+            Sel::SketchPoint { id } => json!(id),
+            Sel::SketchMidpoint { id } => json!({"midpoint": id}),
+            // Horizontal/Vertical takes no origin axis yet.
+            s => point_operand(s, active)?,
+        };
+        if points.contains(&point) {
+            return None;
+        }
+        points.push(point);
+    }
+    Some(points)
 }
 
 /// Coincident's two operands for a two-item selection: points and curves by id, a line's
@@ -552,7 +564,7 @@ enum SymmetryPick {
     Line,
     /// A circle or an arc: mirrored only.
     Round,
-    /// The sketch's own `x` / `y` axis: the symmetry line only.
+    /// The sketch's own `x` / `y` axis, or an origin axis `{axis}`: what the others mirror about only.
     Axis,
     /// A curve Symmetry doesn't mirror (a spline, an ellipse, a conic): no role.
     Other,
@@ -565,6 +577,10 @@ fn symmetry_pick<'a>(pick: &Value, sketch: Option<&Sketch>, other: &dyn Fn(u64) 
     use crate::sketch::CurveKind;
     if pick.get("vertex").is_some() || (pick.get("sketch").is_some() && pick.get("point").is_some()) {
         return SymmetryPick::Point;
+    }
+    // An origin axis the command projects first (#24314).
+    if pick.get("axis").is_some() {
+        return SymmetryPick::Axis;
     }
     let of_curve = |curve: &crate::sketch::Curve| match curve.kind {
         CurveKind::Line { .. } => SymmetryPick::Line,

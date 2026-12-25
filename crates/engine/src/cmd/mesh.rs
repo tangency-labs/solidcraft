@@ -203,7 +203,7 @@ fn length(s: &Session, p: &Value, k: &str, cmd: &str) -> Result<Option<f64>> {
             Some(_) => Err(bad(cmd, format!("`{k}` must be a length: a number or an expression such as \"2 mm\""))),
         };
     };
-    let v = s.doc.eval(&e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
+    let v = crate::cmd::features::typed_value(&s.doc, &e, Kind::Length).map_err(|err| bad(cmd, format!("{k}: {err}")))?;
     if v.is_finite() { Ok(Some(v)) } else { Err(bad(cmd, format!("`{k}` must be a finite length"))) }
 }
 

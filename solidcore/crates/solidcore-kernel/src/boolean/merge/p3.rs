@@ -657,6 +657,33 @@ where
     D::Operand: Copy,
     D::Surface: Ord,
 {
+    piecewise_merge_starting_with(
+        k,
+        driver,
+        skip_pairs,
+        &[],
+        use_existing_topology,
+        create_new_breps_for_faces,
+    )
+}
+
+/// (not upstream, solidcraft#35983) [`piecewise_merge`] with the surfaces `first` merged before
+/// the others, which follow in the other operand's order.
+///
+/// # Errors
+/// As [`piecewise_merge`].
+pub fn piecewise_merge_starting_with<D: PiecewiseAccess>(
+    k: &mut Kernel,
+    driver: &mut D,
+    skip_pairs: Option<&Relation<D::Surface, D::Surface>>,
+    first: &[D::Surface],
+    use_existing_topology: bool,
+    create_new_breps_for_faces: bool,
+) -> Result<Option<D::Operand>>
+where
+    D::Operand: Copy,
+    D::Surface: Ord,
+{
     let (final_result, original_other) = driver.operands();
     final_result.ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
     let original_other = original_other
@@ -667,10 +694,11 @@ where
     // half edited) ends the merge (SolidCraft change, tangency-labs/smlib af8db37;
     // upstream ignores its status).
     driver.intersect_insert_relate(k)?;
-    piecewise_merge_related(
+    merge_surfaces(
         k,
         driver,
         skip_pairs,
+        first,
         use_existing_topology,
         create_new_breps_for_faces,
     )
@@ -695,12 +723,38 @@ where
     D::Operand: Copy,
     D::Surface: Ord,
 {
+    merge_surfaces(
+        k,
+        driver,
+        skip_pairs,
+        &[],
+        use_existing_topology,
+        create_new_breps_for_faces,
+    )
+}
+
+/// The face-at-a-time merges of [`piecewise_merge_related`], the surfaces `first` before the
+/// others.
+fn merge_surfaces<D: PiecewiseAccess>(
+    k: &mut Kernel,
+    driver: &mut D,
+    skip_pairs: Option<&Relation<D::Surface, D::Surface>>,
+    first: &[D::Surface],
+    use_existing_topology: bool,
+    create_new_breps_for_faces: bool,
+) -> Result<Option<D::Operand>>
+where
+    D::Operand: Copy,
+    D::Surface: Ord,
+{
     let (final_result, original_other) = driver.operands();
     let final_result = final_result
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
     let original_other = original_other
         .ok_or_else(|| SolidError::boolean(OP, BooleanFailure::MergeWithoutOperands))?;
-    let surfaces = driver.surfaces(original_other)?;
+    let mut surfaces = driver.surfaces(original_other)?;
+    // (a stable sort: the others keep their order)
+    surfaces.sort_by_key(|s| !first.contains(s));
     driver.clear_relationships()?;
     if let Some(pairs) = skip_pairs {
         for &surface in &surfaces {

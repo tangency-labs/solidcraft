@@ -1,5 +1,6 @@
 //! Letters the kernel refuses to extrude because a curve of theirs is too tight, given a sharp
-//! corner there. A letter the kernel takes as the font draws it is never changed.
+//! corner there. A letter the kernel takes as the font draws it, whatever way it faces, is never
+//! changed.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -24,23 +25,29 @@ pub(crate) struct Cut {
     pub(crate) corner: TextCorner,
     /// The least distance between the ends of a stretch that is cut out, [`APART`] or more.
     apart: f64,
+    /// Whether a curve is cut wherever it is too tight in some direction, or only where it is so
+    /// in the letter upright.
+    any_way: bool,
 }
 
 impl Cut {
     /// The shortest cut.
     pub(crate) const fn shortest(corner: TextCorner) -> Self {
-        Self { corner, apart: APART }
+        Self { corner, apart: APART, any_way: false }
     }
 
-    /// The cuts to try, the least change first: each kind at the shortest length, then at four
+    /// The cuts to try, the least change first: those of the letter upright, then those of the
+    /// letter in any direction. In both each kind comes at the shortest length, then at four
     /// times that, for as long as the cut can stay within `noise` of the letter. A curve that
     /// hooks back across the line after it has its tight stretch past the crossing, so only a
     /// cut that starts before the crossing takes the crossing away.
     fn all(noise: f64) -> impl Iterator<Item = Self> {
-        std::iter::successors(Some(APART), |apart| Some(apart * 4.0))
-            .take_while(move |apart| *apart == APART || *apart <= noise)
-            .take(12)
-            .flat_map(|apart| [TextCorner::Pointed, TextCorner::Flat].map(|corner| Self { corner, apart }))
+        [false, true].into_iter().flat_map(move |any_way| {
+            std::iter::successors(Some(APART), |apart| Some(apart * 4.0))
+                .take_while(move |apart| *apart == APART || *apart <= noise)
+                .take(12)
+                .flat_map(move |apart| [TextCorner::Pointed, TextCorner::Flat].map(|corner| Self { corner, apart, any_way }))
+        })
     }
 }
 
@@ -48,28 +55,30 @@ impl Cut {
 /// the same wherever it stands. More letters than this start the store again.
 const KEPT: usize = 4096;
 
+/// The place in `contour` of the segment at `at` and of the two it meets. A font can end a contour a
+/// rounding error from where it began, and the line that closes it is no segment to the profile
+/// search, which joins its ends: it is passed over to the one behind it, and is beside too.
+fn beside(contour: &[Seg2], at: usize) -> Vec<usize> {
+    let count = contour.len();
+    let mut out = vec![at];
+    for step in [1, count.saturating_sub(1)] {
+        let mut next = at;
+        loop {
+            next = (next + step) % count;
+            out.push(next);
+            let joined = matches!(contour.get(next), Some(Seg2::Line { a, b }) if a.dist(*b) <= ENDPOINT_JOIN_TOL);
+            if !joined || next == at {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// The outline `loops` of one glyph with its too tight curves cut to corners that stay within
 /// `noise` of them; `None` where no curve is cut.
 pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
-    let (out, curves) = cut_curves(loops, noise, how);
-    (!curves.is_empty()).then_some(out)
-}
-
-/// [`cut`] of the glyph `turned` with the answer found for it `upright`: `None`, leaving the letter
-/// as drawn, unless the same curves, by contour and place in it, are cut in both. The boxes the cut
-/// is checked with turn with the letter, so a turned one can come out differently.
-pub(crate) fn cut_as(upright: &[Vec<Seg2>], turned: &[Vec<Seg2>], noise: f64, how: Cut) -> Option<Vec<Vec<Seg2>>> {
-    if !upright.iter().map(Vec::len).eq(turned.iter().map(Vec::len)) {
-        return None;
-    }
-    let (_, wanted) = cut_curves(upright, noise, how);
-    let (out, curves) = cut_curves(turned, noise, how);
-    (!curves.is_empty() && curves == wanted).then_some(out)
-}
-
-/// The outline with the cut made, and the curves it cut: each one's contour and place there.
-fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec<(usize, usize)>) {
-    let mut curves = Vec::new();
+    let mut changed = false;
     let mut out = Vec::with_capacity(loops.len());
     for (index, contour) in loops.iter().enumerate() {
         let mut others: Vec<Vec<Seg2>> = loops.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
@@ -79,16 +88,23 @@ fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec
             // A corner may not reach the rest of its own contour either; the two segments
             // beside the cubic meet it at its ends.
             let pieces = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
-                let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                let beside = beside(contour, at);
                 others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
-                let pieces = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], noise, how.apart, &others, how.corner);
+                let points = [p0, p1, p2, p3];
+                let pieces = if how.any_way {
+                    solidcraft_geom::cubic_widest_placement(points).and_then(|widest| {
+                        solidcraft_geom::cubic_cleanup_corners_for_diagonal(points, widest.diagonal, noise, how.apart, &others, how.corner)
+                    })
+                } else {
+                    solidcraft_geom::cubic_cleanup_corners(points, noise, how.apart, &others, how.corner)
+                };
                 others.pop();
                 pieces
             } else {
                 None
             };
             if let Some(pieces) = pieces {
-                curves.push((index, at));
+                changed = true;
                 cleaned.extend(pieces);
             } else {
                 cleaned.push(*segment);
@@ -96,7 +112,7 @@ fn cut_curves(loops: &[Vec<Seg2>], noise: f64, how: Cut) -> (Vec<Vec<Seg2>>, Vec
         }
         out.push(cleaned);
     }
-    (out, curves)
+    changed.then_some(out)
 }
 
 #[cfg(test)]
@@ -106,7 +122,8 @@ thread_local! {
 }
 
 /// The corners the glyph `loops`, `height` mm high, needs to extrude: `None` when the kernel
-/// takes it as it is, and when no corner helps. A cut outline is taken only when it extrudes to
+/// takes it as it is, and when no corner helps. The answer holds whatever way the letter is turned
+/// and its sketch plane leans ([`places`]). A cut outline is taken only when it extrudes to
 /// one body for each separate part of the glyph: a corner that passes a neighbouring curve would
 /// leave a loose sliver between the two.
 ///
@@ -135,25 +152,59 @@ pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result
 }
 
 fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cut>> {
-    let cuttable = [TextCorner::Pointed, TextCorner::Flat].iter().any(|corner| cut(loops, noise, Cut::shortest(*corner)).is_some());
-    if !cuttable || bodies(loops, height)?.is_some() {
+    let cuttable = [false, true].into_iter().any(|any_way| {
+        [TextCorner::Pointed, TextCorner::Flat].into_iter().any(|corner| cut(loops, noise, Cut { any_way, ..Cut::shortest(corner) }).is_some())
+    });
+    if !cuttable {
+        return Ok(None);
+    }
+    let places = places(loops);
+    if bodies_everywhere(loops, height, &places)?.is_some() {
         return Ok(None);
     }
     let parts = parts(loops);
+    let mut upright = None;
     for how in Cut::all(noise) {
-        if let Some(cut) = cut(loops, noise, how)
-            && bodies(&cut, height)? == Some(parts)
-        {
+        let Some(cut) = cut(loops, noise, how) else { continue };
+        if bodies_everywhere(&cut, height, &places)? == Some(parts) {
             return Ok(Some(how));
         }
+        if upright.is_none() && bodies(&cut, height, &Plane::XY)? == Some(parts) {
+            upright = Some(how);
+        }
     }
-    Ok(None)
+    // No cut holds in every direction: the first that holds for the letter upright, unless the
+    // letter needs none there.
+    if upright.is_some() && bodies(loops, height, &Plane::XY)?.is_none() { Ok(upright) } else { Ok(None) }
 }
 
-/// How many bodies the glyph extrudes to, its profiles found as a sketch's are; `None` when it
+/// The planes to ask the kernel about the glyph on: flat and upright, and for each curve that may be
+/// too tight the one its box is largest on. The smallest radius the kernel takes grows with that box,
+/// and nothing else about the letter changes with its direction.
+fn places(loops: &[Vec<Seg2>]) -> Vec<Plane> {
+    let widest = loops.iter().flatten().filter_map(|segment| {
+        let Seg2::Cubic { p0, p1, p2, p3 } = *segment else { return None };
+        solidcraft_geom::cubic_widest_placement([p0, p1, p2, p3])
+    });
+    std::iter::once(Plane::XY).chain(widest.map(|w| Plane { origin: Plane::XY.origin, x: w.x, y: w.y })).collect()
+}
+
+/// [`bodies`] on every one of `places`: `None` unless it is the same number on all of them.
+fn bodies_everywhere(loops: &[Vec<Seg2>], height: f64, places: &[Plane]) -> Result<Option<usize>> {
+    let mut found = None;
+    for place in places {
+        let Some(count) = bodies(loops, height, place)? else { return Ok(None) };
+        if *found.get_or_insert(count) != count {
+            return Ok(None);
+        }
+    }
+    Ok(found)
+}
+
+/// How many bodies the glyph on `place` extrudes to, its profiles found as a sketch's are; `None` when it
 /// has none, the kernel refuses them or a body fails the check a feature's result has to pass: a
 /// step may leave that check to the end of the feature, so it is made here.
-fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
+fn bodies(loops: &[Vec<Seg2>], height: f64, place: &Plane) -> Result<Option<usize>> {
     let geom: Vec<LinkGeom> = loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
     let source = LinkSource::Text {
         text: String::new(),
@@ -174,7 +225,7 @@ fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
     if regions.is_empty() {
         return Ok(None);
     }
-    let checked = solidcraft_kernel::extrude(&Plane::XY, &regions, 0.0, height).and_then(|bodies| {
+    let checked = solidcraft_kernel::extrude(place, &regions, 0.0, height).and_then(|bodies| {
         for body in &bodies {
             if solidcraft_kernel::failing_check(body)?.gate()?.is_some() {
                 return Ok(None);

@@ -349,7 +349,7 @@ fn folder_menu(app: &mut SolveApp, response: &egui::Response, folder: &Folder, v
                     .filter_map(|i| features.get(i))
                     .map(|f| json!({"type":"feature","id":f.id}))
                     .collect();
-                app.tree.picked_joints.clear();
+                crate::browser::let_go_of_picks(app);
                 app.tree.picked_timeline_groups.clear();
                 let _ = app.run("select.set", json!({"items":items}));
             }

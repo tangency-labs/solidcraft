@@ -259,8 +259,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         .enumerate()
         .map(|(i, c)| match c.kind {
             CurveKind::Circle { .. } | CurveKind::Ellipse { .. }
-                if c.link.is_none()
-                    && !c.fixed
+                if !c.fixed
+                    && (c.link.is_none() || sk.is_closed_group_text_curve(i))
                     && !hold.radii.contains(&i)
                     && !sk.offset_circle_follows_source(i)
                     && open.as_ref().is_none_or(|inside| inside.get(i).copied().unwrap_or(false)) =>
@@ -1028,8 +1028,7 @@ fn residuals(s: &State, k: &ConstraintKind, out: &mut Vec<f64>) {
                     let (p0, p1) = s.line(o);
                     poly.iter().map(|q| line_dist(*q, p0, p1)).collect()
                 } else if s.is_freeform(o) {
-                    let other = s.poly(o);
-                    poly.iter().map(|q| crate::curves::polyline_signed_dist(&other, *q)).collect()
+                    crate::curves::polyline_signed_dists(&s.poly(o), &poly)
                 } else {
                     let (cc, r) = s.round(o);
                     poly.iter().map(|q| q.dist(cc) - r).collect()
@@ -1386,11 +1385,13 @@ fn block_residuals(s: &State, b: &Block, out: &mut Vec<f64>) {
     }
 }
 
-/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]).
+/// Every (point, curve) pair of a point-on-curve constraint, sorted (for [`touch_point`]). A
+/// driven one holds nothing, so it is left out.
 pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -1411,6 +1412,8 @@ pub(crate) struct TouchIndex {
     /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
     /// constraint order.
     midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
+    /// Where a `Coincident` root is held: the position of a fixed point of its class.
+    held: std::collections::HashMap<usize, Vec2>,
 }
 
 impl TouchIndex {
@@ -1441,7 +1444,13 @@ impl TouchIndex {
                 on_curve_by_curve.entry(c).or_default().push(p);
             }
         }
-        Self { roots: parent, on_curve_by_curve, midpoints_by_line }
+        let mut held = std::collections::HashMap::new();
+        for ((point, root), fixed) in sk.points.iter().zip(&parent).zip(sk.fixed_points()) {
+            if fixed {
+                held.entry(*root).or_insert(point.pos);
+            }
+        }
+        Self { roots: parent, on_curve_by_curve, midpoints_by_line, held }
     }
 
     fn root(&self, p: usize) -> usize {
@@ -1455,10 +1464,16 @@ impl TouchIndex {
     fn midpoints(&self, c: usize) -> &[usize] {
         self.midpoints_by_line.get(&c).map_or(&[], Vec::as_slice)
     }
+
+    /// Where point `p` is held: fixed, or tied by `Coincident` to a fixed point.
+    fn held_at(&self, p: usize) -> Option<Vec2> {
+        self.held.get(&self.root(p)).copied()
+    }
 }
 
-/// A point where a tangency must happen: an end point shared by the two curves, or a line end
-/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]).
+/// A point where a tangency must happen: an end point shared by the two curves, a line end
+/// point constrained onto the round curve (`on_curve` from [`points_on_curves`]), one reached
+/// through `Coincident` constraints, or a point of one curve held on the other, fixed, curve.
 pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)], index: &mut Option<TouchIndex>) -> Option<usize> {
     let ConstraintKind::Tangent { a, b } = *k else { return None };
     let ends = |c: usize| sk.curves.get(c).and_then(|c| c.kind.ends()).map(|(p, q)| [p, q]);
@@ -1474,6 +1489,46 @@ pub(crate) fn touch_point(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, u
     }
     let index = index.get_or_insert_with(|| TouchIndex::build(sk, on_curve));
     contact_through_coincident(sk, a, b, ea, eb, index)
+        .or_else(|| contact_on_fixed_curve(sk, a, ea, b, index))
+        .or_else(|| contact_on_fixed_curve(sk, b, eb, a, index))
+}
+
+/// A point of curve `a` (an end in `ends`, a point-on-curve or a line's middle) that is held
+/// where it lies on the fixed curve `b`. The two curves then meet there, so a tangency can only
+/// touch there. Without this the distance form is left, and the touch point is its double root
+/// (see [`contact_through_coincident`]). Lines, circles and arcs only.
+fn contact_on_fixed_curve(sk: &Sketch, a: usize, ends: &[usize], b: usize, index: &TouchIndex) -> Option<usize> {
+    let plain =
+        |c: usize| matches!(sk.curves.get(c).map(|c| &c.kind), Some(CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. }));
+    if !plain(a) || !plain(b) {
+        return None;
+    }
+    let held = |p: usize| index.held_at(p);
+    // A held point lies on a fixed curve by the solver's own measure, as an earlier solve may have
+    // left it there: a data test on constants, not a search for a point that is merely near.
+    let on = |gap: f64| gap.abs() <= TOL;
+    let curve = sk.curves.get(b)?;
+    let lies: Box<dyn Fn(Vec2) -> bool> = match curve.kind {
+        CurveKind::Line { a: p, b: q } => {
+            let (p, q) = (held(p)?, held(q)?);
+            if p.dist(q) <= TOL {
+                return None;
+            }
+            Box::new(move |at| on(line_dist(at, p, q)))
+        }
+        CurveKind::Circle { c, r } if curve.fixed || curve.link.is_some() => {
+            let c = held(c)?;
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        CurveKind::Arc { c, a: p, b: q } => {
+            let (c, p, _) = (held(c)?, held(p)?, held(q)?);
+            let r = c.dist(p);
+            Box::new(move |at| on(at.dist(c) - r))
+        }
+        _ => return None,
+    };
+    let n = sk.points.len();
+    ends.iter().chain(index.on_curve(a)).chain(index.midpoints(a)).copied().find(|&p| p < n && held(p).is_some_and(&lies))
 }
 
 /// Whether curve `c` is a straight line.
@@ -3375,11 +3430,22 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
     }
     let to: Vec<Vec2> = sk.points.iter().map(|p| p.pos).collect();
     let from: Vec<Vec2> = stored.points.iter().map(|p| p.pos).collect();
-    let moving: Vec<usize> =
-        sk.points.iter().enumerate().filter(|(i, p)| (p.fixed || p.link.is_some()) && from.get(*i) != to.get(*i)).map(|(i, _)| i).collect();
+    let moving: Vec<usize> = sk
+        .points
+        .iter()
+        .enumerate()
+        .filter(|(i, p)| {
+            let locked = match p.link.as_deref() {
+                Some(_) => !sk.is_closed_group_text_point(*i),
+                None => p.fixed,
+            };
+            locked && from.get(*i) != to.get(*i)
+        })
+        .map(|(i, _)| i)
+        .collect();
     // Linked circles keep their radius as a constant: it is walked with the points.
-    let radius = |c: &crate::model::Curve| match c.kind {
-        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() => Some(r),
+    let radius = |i: usize, c: &crate::model::Curve| match c.kind {
+        CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if c.link.is_some() && !sk.is_closed_group_text_curve(i) => Some(r),
         _ => None,
     };
     let radii: Vec<(usize, f64, f64)> = sk
@@ -3387,7 +3453,7 @@ pub fn solve_after_link_move(sk: &mut Sketch, stored: &Sketch, old: &DrivingValu
         .iter()
         .zip(&stored.curves)
         .enumerate()
-        .filter_map(|(i, (c, s))| Some((i, radius(s)?, radius(c)?)))
+        .filter_map(|(i, (c, s))| Some((i, radius(i, s)?, radius(i, c)?)))
         .filter(|(_, a, b)| a != b)
         .collect();
     if moving.is_empty() && radii.is_empty() {
@@ -4716,6 +4782,10 @@ fn turn(before: &ArcSense, after: &ArcSense) -> Turn {
             Some((l, is != Some(was)))
         })
         .collect();
+    // With no line's sense to go by, nothing shows that the corner mirrored.
+    if lines.is_empty() {
+        return Turn::Kept;
+    }
     let (all, any) = (lines.iter().all(|(_, f)| *f), lines.iter().any(|(_, f)| *f));
     match (jump, any, all) {
         (false, false, _) if flip => Turn::Swap,
@@ -5727,7 +5797,7 @@ fn solve_inner(
     } else {
         None
     };
-    let status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
+    let mut status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
     if status == SolveStatus::Failed {
         for id in named {
             if !failing.contains(&id) {
@@ -5740,24 +5810,29 @@ fn solve_inner(
             failing.push(id.clone());
         }
     }
-    let use_x = if status == SolveStatus::Solved { &x } else { &x0 };
-    // Write back.
-    for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
-            p.pos = Vec2::new(use_x.get(v).copied().unwrap_or(p.pos.x), use_x.get(v + 1).copied().unwrap_or(p.pos.y));
+    let write_back = |sk: &mut Sketch, vals: &[f64]| {
+        for (i, p) in sk.points.iter_mut().enumerate() {
+            if let Some(v) = lay.pvar.get(i).copied().flatten() {
+                p.pos = Vec2::new(vals.get(v).copied().unwrap_or(p.pos.x), vals.get(v + 1).copied().unwrap_or(p.pos.y));
+            }
         }
-    }
-    for (i, c) in sk.curves.iter_mut().enumerate() {
-        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
-            *r = use_x.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+        for (i, c) in sk.curves.iter_mut().enumerate() {
+            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
+                *r = vals.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+            }
         }
-    }
+    };
+    write_back(sk, if status == SolveStatus::Solved { &x } else { &x0 });
     if status == SolveStatus::Solved
         && let Some(positions) = periodic_positions
     {
         for (point, position) in sk.points.iter_mut().zip(positions) {
             point.pos = position;
         }
+    }
+    if status == SolveStatus::Solved && !sk.sync_group_texts() {
+        status = SolveStatus::Failed;
+        write_back(sk, &x0);
     }
     if status == SolveStatus::Failed {
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {
@@ -6165,6 +6240,16 @@ mod lift_unit_tests {
 #[cfg(test)]
 mod touch_index_tests {
     use super::*;
+
+    /// An arc whose touch point ends no line has no sense to lose: a sweep that jumps by more
+    /// than half a turn (or by exactly half) is no mirrored corner.
+    #[test]
+    fn an_arc_with_no_line_sense_is_not_swapped() {
+        let arc = |sweep: f64| ArcSense { arc: 0, sweep, lines: vec![(1, 2, 0, None)] };
+        for (before, after) in [(5.8, 1.6), (4.0, 4.0 - std::f64::consts::PI)] {
+            assert!(matches!(turn(&arc(before), &arc(after)), Turn::Kept), "{before} -> {after}");
+        }
+    }
 
     /// Exact pre-optimization `touch_point` + `contact_through_coincident` reference logic.
     fn touch_point_reference(sk: &Sketch, k: &ConstraintKind, on_curve: &[(usize, usize)]) -> Option<usize> {

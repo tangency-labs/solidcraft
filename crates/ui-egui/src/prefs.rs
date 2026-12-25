@@ -967,6 +967,18 @@ pub enum SectionHatch {
     One,
 }
 
+/// How the 3D view lights and finishes opaque faces (Preferences: "3D look").
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewportLook {
+    /// Soft studio light, satin metal and light edge lines. Also what a value this version doesn't
+    /// know reads as (`lenient`).
+    #[default]
+    Studio,
+    /// As it was before: a dark room with hard-edged lights, satin plastic and full edge lines.
+    Classic,
+}
+
 /// What the interface calls the origin planes (Preferences › Interface). Only the names shown
 /// change: the planes' ids (`XY`, `XZ`, `YZ`), commands, scripts and saved designs keep theirs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -16577,11 +16589,11 @@ mod ambient_occlusion_tests {
         use solidcraft_viewport::UpAxis;
         let old: Prefs = serde_json::from_value(json!({"msaa": 4})).unwrap();
         assert!(!old.dark_parts_shading && !Prefs::default().dark_parts_shading);
-        assert_eq!(crate::viewport::sky_uniform(false, false, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
-        assert_eq!(crate::viewport::sky_uniform(true, false, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(true, false, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
-        assert_eq!(crate::viewport::sky_uniform(false, true, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
-        assert_eq!(crate::viewport::sky_uniform(true, true, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
+        assert_eq!(crate::viewport::sky_uniform(false, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 0.0], "off: shaded as before");
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(true, false, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(crate::viewport::sky_uniform(false, true, ViewportLook::Studio, UpAxis::Z), [0.0, 0.0, 1.0, 2.0], "material finish alone");
+        assert_eq!(crate::viewport::sky_uniform(true, true, ViewportLook::Studio, UpAxis::Y), [0.0, 1.0, 0.0, 3.0], "both");
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"open":"Graphics"}));
         super::reveal_preference(&mut h, "prefs:dark_parts_shading");
@@ -16600,6 +16612,7 @@ mod ambient_occlusion_tests {
 /// Manual edits are preserved and shown as Custom rather than claiming to match a preset.
 pub(crate) fn graphics_preset(prefs: &Prefs) -> &'static str {
     match (prefs.ambient_occlusion, prefs.display_quality.as_str(), prefs.supersampling, prefs.supersampling_adaptive) {
+        (true, "normal", 1.0, _) => "default",
         (false, "normal", 1.0, _) => "performance",
         (true, "fine", 2.0, true) => "quality",
         _ => "custom",
@@ -16774,12 +16787,26 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.preview_tint_new_faces && !h.app.preferences.cut_preview_tint);
             assert!(h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::One);
+            // The look sets ambient occlusion with it, which can still be changed on its own.
+            assert!(h.app.preferences.ambient_occlusion);
+            h.app.prefs_window.shell.filter = "3D look".into();
+            h.frames(5);
+            for (label, look, occlusion) in
+                [("Classic", ViewportLook::Classic, false), ("Clean studio", ViewportLook::Studio, true), ("Classic", ViewportLook::Classic, false)]
+            {
+                let handle = format!("dialog:3D look:{label}");
+                reveal_preference(&mut h, &handle);
+                h.step(&json!({"click":{"handle":handle}})).unwrap();
+                h.frames(2);
+                assert_eq!((h.app.preferences.viewport_look, h.app.preferences.ambient_occlusion), (look, occlusion), "{label}");
+            }
             h.call("ui.prefs", json!({"button":"apply"}));
             let applied = h.app.preferences.clone();
             h.call("ui.prefs", json!({"button":"defaults"}));
             assert!(h.app.preferences.preview_tint_new_faces && h.app.preferences.cut_preview_tint);
             assert!(!h.app.preferences.profile_operations);
             assert_eq!(h.app.preferences.section_hatch, SectionHatch::ByPart);
+            assert_eq!(h.app.preferences.viewport_look, ViewportLook::Studio);
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences, applied);
             h.call("ui.prefs", json!({"profile_operations":false}));
@@ -16925,8 +16952,11 @@ mod graphics_preset_tests {
     }
 
     #[test]
-    fn viewport_preset_popup_accepts_quality_and_performance() {
+    fn viewport_preset_popup_accepts_every_preset() {
         let mut h = crate::scenario::Harness::new();
+        assert_eq!(graphics_preset(&Prefs::default()), "default");
+        // Untouched settings of a version whose default had no ambient occlusion are the default too.
+        assert_eq!(graphics_preset(&lenient(&json!({"ambient_occlusion": false}))), "default");
         h.call("ui.inspect", json!({}));
         for handle in ["nav:view", "view:graphics_preset", "view:graphics_preset:quality"] {
             let pos = crate::scenario::handle_at(handle).unwrap();
@@ -16938,6 +16968,11 @@ mod graphics_preset_tests {
             h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
         }
         assert!(!h.app.preferences.ambient_occlusion);
+        for handle in ["view:graphics_preset", "view:graphics_preset:default"] {
+            let pos = crate::scenario::handle_at(handle).unwrap();
+            h.call("ui.click", json!({"x":pos.x,"y":pos.y}));
+        }
+        assert_eq!(graphics_preset(&h.app.preferences), "default");
     }
 
     #[test]
@@ -16989,7 +17024,7 @@ mod graphics_preset_tests {
         assert_eq!(graphics_preset(&restored.preferences), "quality");
         h.call("ui.prefs", json!({"open":"Graphics"}));
         h.call("ui.prefs", json!({"button":"defaults"}));
-        assert_eq!(graphics_preset(&h.app.preferences), "custom", "the defaults are Performance with ambient occlusion on");
+        assert_eq!(graphics_preset(&h.app.preferences), "default", "nobody who changed nothing reads Custom");
         h.call("ui.prefs", json!({"ambient_occlusion":false}));
         assert_eq!(graphics_preset(&h.app.preferences), "performance");
         h.call("ui.prefs", json!({"button":"ok"}));
@@ -17470,6 +17505,9 @@ mod settings_search_tests {
                     (_, Some(row)) => row,
                 };
                 assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                // The reselect-modifier drop-down is named by its choice, and a Mac names that choice
+                // "Cmd + modifiers": the same control as the listed "Ctrl + modifiers".
+                let name = if name == "Cmd + modifiers" { "Ctrl + modifiers" } else { name };
                 missing.insert((page, name.to_owned()));
             }
             // A build without usage statistics has only a note on the Privacy page.

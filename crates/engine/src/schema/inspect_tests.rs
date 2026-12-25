@@ -1309,6 +1309,23 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+/// `model.faces` lists a flat face's normal with plain zeros in the axes it does not run along.
+#[test]
+fn model_faces_plane_normals_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    run(&mut s, "solid.cylinder", json!({"radius":2, "height":10, "base":[5,5,0], "operation":"cut", "targets":["Block"]}));
+    let r = run(&mut s, "model.faces", json!({"body":"Block"}));
+    let mut signed = Vec::new();
+    for face in r["faces"].as_array().unwrap() {
+        let Some(n) = face["plane_normal"].as_array() else { continue };
+        if n.iter().any(|c| c.as_f64().is_some_and(|x| x == 0.0 && x.is_sign_negative())) {
+            signed.push(format!("{}: {}", face["name"], face["plane_normal"]));
+        }
+    }
+    assert!(signed.is_empty(), "negative zero in plane_normal: {signed:?}");
+}
+
 /// A flat face's outward normal has plain zeros in its other two slots: the reply never
 /// reads `-0.0`, which prints as a signed zero a client has to special-case.
 #[test]

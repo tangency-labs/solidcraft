@@ -1,0 +1,1 @@
+blend: a face moved by a blend beside a torus that stands past it keeps the lip round it, on a second move too, as Offset Face now does (#38230)

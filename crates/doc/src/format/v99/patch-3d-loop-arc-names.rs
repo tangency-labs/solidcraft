@@ -22,6 +22,11 @@
 //! have a chain of its own (the rim of a boss): those edges are added to its picks. Where they can't
 //! be (a radius that varies along the chain), the step is left asking for its edges.
 //!
+//! A boss or a notch on the side splits its edge, and Split Face splits the side too. A piece has a
+//! number or a list of neighbours in its name (`F3:blend(F2:face:0~57)|F3:inner(F2:face:0)~1`,
+//! `F3:blend(F2:face:0~57)#[F4:+x]|F3:inner(F2:face:0)`), and is kept to itself like a whole side. The chain did
+//! run on from one piece into the next where they touch: those pieces are added to the picks as well.
+//!
 //! Designs with no such patch, or no such pick, are left as they are. The last release warns about
 //! the newer format number and opens the design. It counts the short pieces, so a new number is another
 //! edge there: a pick may be lost, or a round may take one short piece of the arc.
@@ -290,6 +295,12 @@ fn bodies_of(bodies: Option<&Value>, body: Option<&Value>) -> Vec<String> {
     listed.chain(body).filter_map(Value::as_str).map(str::to_owned).collect()
 }
 
+/// The name of an edge or a face without what tells the pieces of a split one apart. A name that is
+/// a patch's own numbered edge (`F2:face:0~57`) is no piece: its number says which edge it is.
+fn unsplit(name: &str) -> String {
+    if name.contains('|') { crate::naming::strip_edge_piece(name) } else { crate::piece_names::strip_qualifiers(name) }
+}
+
 /// Whether `name`, holding the edge number of patch `F{id}` that `n` is, runs along the sheet's
 /// outline: the edge itself, the side a feature raised on it, or that side's edge with the sheet or
 /// its offset. Another edge of the side (a corner, the rim of a hole) has a chain of its own.
@@ -323,11 +334,12 @@ fn middle(line: &[Vec3]) -> Option<Vec3> {
     Some((*line.get(last / 2)? + *line.get(line.len() / 2)?) * 0.5)
 }
 
-/// The edges `feature` (`id` of `doc`) also blends by the tangent chains of its other picks: the point,
-/// name and reference of each. `None` when a pick is not found, or the kernel can't tell.
+/// The edges `feature` (`id` of `doc`) also blends by the tangent chains of its other picks, and the pieces
+/// its picks run on into where their edge is split: the point, name and reference of each. `None` when a pick is not found, or the kernel can't tell.
 fn others_chains(doc: &mut Document, feature: &Value, id: u64, short: &Short, worked: &mut Worked) -> Option<Vec<(Vec3, String, Value)>> {
     let (edges, faces) = (strings(feature, "edge_names"), strings(feature, "face_names"));
-    if short.edges.len() == edges.len() && short.faces.len() == faces.len() {
+    let split = |name: &String| unsplit(name) != *name;
+    if short.edges.len() == edges.len() && short.faces.len() == faces.len() && !edges.iter().chain(&faces).any(split) {
         return Some(Vec::new());
     }
     let place = doc.features.iter().position(|f| f.id == id)?;
@@ -350,12 +362,11 @@ fn chains_in(state: &ModelState, feature: &Value, short: &Short) -> Option<Vec<(
         let picked: Vec<usize> = (0..names.len()).filter(|&e| names.get(e).is_some_and(|n| edges.contains(n))).collect();
         let lines = body.body.edge_faces_and_points();
         let mut seeds = Vec::new();
+        let mut pieces = Vec::new();
         for (k, name) in edges.iter().enumerate() {
             if let Some(e) = picked.iter().copied().find(|&e| names.get(e) == Some(name)) {
                 edges_found += 1;
-                if !short.edges.contains(&k) {
-                    seeds.push(e);
-                }
+                if short.edges.contains(&k) { pieces.push(e) } else { seeds.push(e) }
             }
         }
         // A picked face stands for its boundary.
@@ -366,14 +377,35 @@ fn chains_in(state: &ModelState, feature: &Value, short: &Short) -> Option<Vec<(
             let boundary =
                 lines.iter().enumerate().filter(|(_, (of, _))| of.iter().any(|&g| usize::try_from(g).is_ok_and(|g| g == f))).map(|(e, _)| e);
             let boundary: Vec<usize> = boundary.collect();
-            if !short.faces.contains(&k) {
-                seeds.extend(&boundary);
+            if short.faces.contains(&k) {
+                pieces.extend(&boundary)
+            } else {
+                seeds.extend(&boundary)
             }
             taken.extend(boundary);
         }
+        // The edges each pick takes with it, one pick at a time.
+        let ends = |e: usize| lines.get(e).and_then(|(_, line)| Some([*line.first()?, *line.last()?]));
+        let touch = |a: usize, b: usize| ends(a).zip(ends(b)).is_some_and(|(a, b)| a.iter().any(|p| b.iter().any(|q| p.dist(*q) <= REACH)));
+        let sides: Vec<String> = if pieces.is_empty() { Vec::new() } else { names.iter().map(|n| unsplit(n)).collect() };
+        let run_on = |from: usize| {
+            let mut run = vec![from];
+            let mut next = 0;
+            while let Some(&e) = run.get(next) {
+                let more = (0..sides.len()).filter(|&m| sides.get(m) == sides.get(from) && !run.contains(&m) && touch(e, m));
+                let more: Vec<usize> = more.collect();
+                run.extend(more);
+                next += 1;
+            }
+            run
+        };
+        let mut chains = Vec::new();
         for e in seeds {
-            let at = middle(&lines.get(e)?.1)?;
-            for more in body.blend_chain(e, at) {
+            chains.push(body.blend_chain(e, middle(&lines.get(e)?.1)?));
+        }
+        chains.extend(pieces.into_iter().map(run_on));
+        for chain in chains {
+            for more in chain {
                 if taken.contains(&more) {
                     continue;
                 }
@@ -610,7 +642,8 @@ fn renumber(text: &str, applied: Option<&[String]>) -> crate::Result<Option<Stri
                 {
                     let short = |key: &str| -> Vec<usize> {
                         let stops = |name: &String| {
-                            matches!(numbered(name, &stem).as_slice(), [n] if along_outline(name, n, id)
+                            let name = unsplit(name);
+                            matches!(numbered(&name, &stem).as_slice(), [n] if along_outline(&name, n, id)
                             && now(n.maker.or(Some(own)), n.number).is_some_and(|now| now.runs_on))
                         };
                         strings(feature, key).iter().enumerate().filter(|(_, name)| stops(name)).map(|(k, _)| k).collect()

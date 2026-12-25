@@ -1218,6 +1218,10 @@ pub struct Sketch {
     /// joint deleted stays deleted.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wires_joined: bool,
+    /// Translation of this sketch from its construction plane, in the sketch component's
+    /// coordinates. A paste can request this independently of the plane's captured placement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plane_translation: Option<Vec3>,
     /// The plane the 2D geometry lies on, in the drawn 3D curves' component coordinates, as the
     /// document last resolved it (#10616): a 3D point on a 2D point or curve is placed through it.
     /// Not saved; set when the sketch's links are refreshed.
@@ -1253,6 +1257,7 @@ impl Sketch {
             wires,
             wire_constraints,
             wires_joined,
+            plane_translation: _, // Already included in the resolved frame.
             equations,
             counters: _,
             view: _,
@@ -1308,6 +1313,7 @@ impl Sketch {
             wires: Vec::new(),
             wire_constraints: Vec::new(),
             wires_joined: false,
+            plane_translation: None,
             frame: SketchFrame(None),
             equations: Vec::new(),
             counters: Default::default(),
@@ -1468,7 +1474,13 @@ impl Sketch {
     }
 
     pub(crate) fn check_pos(p: Vec2) -> Result<Vec2> {
-        if in_range(p) { Ok(p) } else { Err(SketchError::Invalid(format!("point {:?}", [p.x, p.y]))) }
+        if in_range(p) {
+            Ok(p)
+        } else if p.is_finite() {
+            Err(SketchError::Invalid(format!("the point {:?} is outside the range of a sketch (+-{MAX_COORD} mm)", [p.x, p.y])))
+        } else {
+            Err(SketchError::Invalid("a point of a sketch must have finite coordinates".into()))
+        }
     }
 
     /// Add a free point (or reuse an existing one within `merge_tol` of `p` when `merge_tol > 0`).
@@ -2264,10 +2276,13 @@ impl Sketch {
     }
 
     /// Is point `i` held in place: fixed, projected (linked), fixed by a Fix constraint or a
-    /// point of a fixed curve, or held there by a pierce.
+    /// point of a fixed curve, or held there by a pierce. Text points carried by a closed sketch
+    /// group follow the group's frame instead of being locked.
     pub fn point_locked(&self, i: usize) -> bool {
-        self.points.get(i).is_some_and(|p| p.fixed || p.link.is_some())
-            || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
+        self.points.get(i).is_some_and(|p| match p.link.as_deref() {
+            Some(_) => !self.is_closed_group_text_point(i),
+            None => p.fixed,
+        }) || self.constraints.iter().any(|c| c.kind == ConstraintKind::Fix { p: i })
             || self.constraints.iter().any(|c| matches!(&c.kind, ConstraintKind::Pierce { p, .. } if *p == i))
             || self.curves.iter().any(|c| c.fixed && c.kind.uses(i))
     }
@@ -2286,9 +2301,17 @@ impl Sketch {
     }
 
     /// [`Sketch::point_locked`] for every point at once: fixed, fixed by a constraint, a point of
-    /// a fixed curve, or linked.
+    /// a fixed curve, or linked (except text carried by a closed sketch group).
     pub fn fixed_points(&self) -> Vec<bool> {
-        let mut out: Vec<bool> = self.points.iter().map(|p| p.fixed || p.link.is_some()).collect();
+        let grouped_texts = self.closed_group_text_links();
+        let mut out: Vec<bool> = self
+            .points
+            .iter()
+            .map(|p| match p.link.as_deref() {
+                Some(l) => !grouped_texts.contains(l),
+                None => p.fixed,
+            })
+            .collect();
         let mut set = |i: usize| {
             if let Some(x) = out.get_mut(i) {
                 *x = true;
@@ -2584,10 +2607,11 @@ impl Sketch {
                 None => !locked.get(v).copied().unwrap_or(true),
                 Some(c) => {
                     open.as_ref().is_none_or(|inside| inside.get(c).copied().unwrap_or(false))
-                        && self
-                            .curves
-                            .get(c)
-                            .is_some_and(|x| matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. }) && x.link.is_none() && !x.fixed)
+                        && self.curves.get(c).is_some_and(|x| {
+                            matches!(x.kind, CurveKind::Circle { .. } | CurveKind::Ellipse { .. })
+                                && !x.fixed
+                                && (x.link.is_none() || self.is_closed_group_text_curve(c))
+                        })
                 }
             }
         };
@@ -2633,9 +2657,13 @@ impl Sketch {
         ((0..n).map(&mut coupled).collect(), (n..n + m).map(&mut coupled).collect())
     }
 
-    /// Is curve `c` held in place: fixed or projected (linked).
+    /// Is curve `c` held in place: fixed or projected (linked, except text carried by a closed
+    /// sketch group).
     pub fn curve_locked(&self, c: usize) -> bool {
-        self.curves.get(c).is_some_and(|c| c.fixed || c.link.is_some() || self.is_freeform_offset_output(&c.id))
+        self.curves.get(c).is_some_and(|cu| {
+            let locked = cu.fixed || (cu.link.is_some() && !self.is_closed_group_text_curve(c));
+            locked || self.is_freeform_offset_output(&cu.id)
+        })
     }
 
     /// Radius of a circle or arc.

@@ -16,7 +16,7 @@ use solidcraft_ui_egui::control_switch;
 
 /// Wakes the app's event loop for a control request: the window runner runs the app's logic pass
 /// for it at once, without waiting for the compositor's next frame (#743). The waker arrives when
-/// the event loop starts (eframe's `event_loop_ready` hook, or our own runner's `Waker`); until
+/// the event loop starts (the runner's `Waker`); until
 /// then the requests ride the usual `request_repaint` repaint.
 #[derive(Clone, Default)]
 pub struct Wake {
@@ -117,6 +117,7 @@ impl Protocol for SolidCraft {
             "plugin_tools": true,
             "screenshot_labels": ["bodies"],
             "screenshot_shown": solidcraft_engine::view::PICTURE_SHOWN_KEYS,
+            "screenshot_transparent": true,
             "joint_drive": true,
             "joint_pose": true,
             "assistant_bridge": true,
@@ -242,8 +243,19 @@ fn listen_on_listener(
     wake: Wake,
 ) -> Option<(u16, server::Stop)> {
     let port = listener.local_addr().ok()?.port();
+    // The token file goes out only once the listener serves: a client finds the app by that file,
+    // and a listener that never started must not be found (#33948).
+    let stop = match hub(ctx, wake).listen_stoppable(listener, token.clone(), tx, patient) {
+        Ok(stop) => stop,
+        Err(e) => {
+            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
+            return None;
+        }
+    };
+    // Only the app's own channel marks its files, so a client looking for the app never finds the
+    // chat's endpoint (`patient`).
     match APP.token_path(port) {
-        Some(path) => match APP.write_token_file(&path, &token) {
+        Some(path) => match APP.write_token_file(&path, &token, !patient) {
             Ok(()) => {
                 solidcraft_engine::note!("SolidCraft: control server listening on 127.0.0.1:{port} (token in {})", path.display());
                 if let Ok(mut files) = TOKEN_FILES.lock() {
@@ -262,13 +274,7 @@ fn listen_on_listener(
             )
         }
     }
-    match hub(ctx, wake).listen_stoppable(listener, token, tx, patient) {
-        Ok(stop) => Some((port, stop)),
-        Err(e) => {
-            solidcraft_engine::note!("SolidCraft: control server not started: {e}");
-            None
-        }
-    }
+    Some((port, stop))
 }
 
 #[cfg(test)]
@@ -359,6 +365,7 @@ mod tests {
         assert_eq!((&r["ok"], &r["result"]["param_check"]), (&json!(true), &json!(["off", "warn", "strict"])), "{r}");
         assert_eq!(r["result"]["screenshot_labels"], json!(["bodies"]), "{r}");
         assert_eq!(r["result"]["screenshot_shown"], json!(["isolate", "hide", "opacity"]), "{r}");
+        assert_eq!(r["result"]["screenshot_transparent"], true, "{r}");
         // The Assistant bridge's methods (#23624) are advertised, so a client need not probe them.
         assert_eq!(r["result"]["assistant_bridge"], true, "{r}");
         // The app's version (#25220), so a client can check it before it changes anything.

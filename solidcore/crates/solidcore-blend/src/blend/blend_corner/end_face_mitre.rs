@@ -12,7 +12,17 @@
 //! | [`end_face_ring`] | none: the ring's faces and side edge uses |
 //! | [`classify`] | none: whether the corner is this mitre, decided before it is built |
 //! | [`place_crease_end`] | none: Q, the common point of both rounds and F |
+//! | [`run_on_past_wall`] | none: whether the crease leaves a round before F, and where the other round then ends |
+//! | [`place_run_on`] | none: the crease's end where it leaves a round |
 //! | `FilletCorner::make_end_face_mitre_topology` (crate, `fillet_corner::topology::end_face_mitre`) | none |
+//!
+//! Where one round turns less than the other, its band is the narrower and the crease can
+//! leave it, over its rail on W, before it reaches F (a drafted hub's mid-plane crease and the
+//! corner edge above it). The other round then runs on alone: over W from the crease's end X to
+//! Q, now on the side edge between W and F, and over F from Q to its own rail's end B
+//! ([`run_on_past_wall`]). Built where every face at the vertex is a plane and the two rounds
+//! are cylinders of one radius; elsewhere that corner is refused
+//! ([`CornerStep::EndFaceMitreCreaseLeavesRound`]).
 //!
 //! Deviations: none (solidcore's own). It is the limit of the two Mitre turns of three
 //! edges that the same vertex makes when F's side edges are moved apart along the rounds'
@@ -20,6 +30,8 @@
 //! transversally; nothing is marched out of P, where the rounds touch. There is no
 //! recursion.
 
+use super::ball::BallSolvers;
+use super::support_ball::{rail_vertexuse, sections_through};
 use super::{
     bad_input, bad_setup, edge_use_without_edge, edge_without_curve, face_without_surface,
     missing_defect, solver_input, unbuildable,
@@ -27,25 +39,28 @@ use super::{
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::FilletCorner;
 use crate::blend::fillet_corner::topology::{find_side_edgeuse, same_convexity_edges};
-use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId};
+use crate::blend::fillet_exact::{BlendQuadric, QuadricKind};
+use crate::blend::fillet_geom::p1::{FilStatus, FilletBrep, FilletGeomId, FilletSolverId};
 use crate::blend::fillet_geom::p2::rails_cross_beside_vertex;
 use crate::blend::fillet_geom::p4::rail_crossing_nearest;
-use crate::blend::fillet_solver::p1::FilletSolver;
+use crate::blend::fillet_solver::p1::{FilletSolver, FilletSurfaceGeneratorType};
 use crate::curve::curve::Curve;
 use crate::error::blend::{
     BlendFailure, CornerInput, CornerShape, CornerStep, FilletSetUp, SolverFailure,
 };
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::math::{det, Point2, Point3, Vec3, EFF_ZERO};
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
+use crate::topology::face::p2 as face2;
 use crate::topology::{edge, Brep, EdgeuseId, FaceId, VertexId};
 use std::collections::BTreeMap;
 
@@ -79,12 +94,14 @@ pub(crate) struct EndFaceRing {
 /// What the corner built as this mitre keeps for its later steps
 /// ([`FilletCorner::end_face_mitre`]): its ring and, for each round, which of its rails is on
 /// its other face.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct EndFaceMitre {
     /// The ring.
     pub ring: EndFaceRing,
     /// Each round's rail on its other face (W, C): the rail that ends on its side edge.
     pub wall_rails: [usize; 2],
+    /// Where the crease leaves one round before F and the other runs on alone, if it does.
+    pub run_on: Option<RunOn>,
 }
 
 /// The typed refusal of the mitre at `step` ([`BlendFailure::CornerUnbuildable`]).
@@ -481,7 +498,10 @@ pub(crate) fn place_crease_end(
     corner: &FilletCorner,
     extended_surfaces: &BTreeMap<FaceId, Surface>,
 ) -> Result<Option<CornerStep>> {
-    let Some(EndFaceMitre { ring, wall_rails }) = corner.end_face_mitre else {
+    let Some(EndFaceMitre {
+        ring, wall_rails, ..
+    }) = corner.end_face_mitre
+    else {
         return Ok(None);
     };
     // Nothing shortens this corner's lists: its adjustment is skipped, the degeneracy check
@@ -602,6 +622,296 @@ pub(crate) fn place_crease_end(
     Ok(None)
 }
 
+/// Where the other round runs on past the wall W of the round the crease leaves
+/// ([`run_on_past_wall`]), in closed form.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct RunOn {
+    /// The round the crease leaves (0 or 1, in the ring's order).
+    pub left: usize,
+    /// X: where the crease leaves that round, on its rail on its other face.
+    pub crease_end: Point3,
+    /// The centre of that round's ball at X.
+    pub centre: Point3,
+    /// Q: where the other round's cylinder meets the side edge of the round left.
+    pub on_side_edge: Point3,
+    /// Q's parameter on that edge.
+    pub side_parameter: f64,
+    /// How far past the vertex the other round's cylinder must be traced along its edge to
+    /// hold Q: from the ball at the rails' crossing to Q, and the radius more.
+    pub reach: f64,
+}
+
+/// The unit normals of the corner's faces at `vertex`, each pointing to the side the four
+/// edges lie on: T's, the two walls' and F's.
+struct CornerPlanes {
+    common: Vec3,
+    walls: [Vec3; 2],
+    end: Vec3,
+}
+
+/// Where the crease of two cylinders of radius `r` leaves one of them before F, in closed
+/// form; `None` where it reaches F first, or no point is decided.
+///
+/// `apex` is the vertex, `blended` and `sides` the unit directions its edges leave it along
+/// (each round's side edge with its round), `side_lengths` the side edges' lengths.
+/// The two axes run along the blended edges through one point C, at `r` from T, W and C's
+/// planes. By the mirror that swaps the axes, the crease is in the plane through C square to
+/// `b0 - b1`, and it turns about both axes by one angle, from the rails' crossing on T. Round
+/// i's rail on its wall, `C - r n_i + s b_i`, is in that plane at
+/// `s = -r (n_i . b_j) / (1 - b_i . b_j)`; the crease leaves the round whose rail comes first,
+/// the one of the smaller turn. That is before F where the point is on the edges' side of F's
+/// plane. The other round then ends on the left round's side edge at Q, where the line from
+/// the vertex, which starts outside its cylinder, first enters it.
+fn run_on_of(
+    apex: Point3,
+    planes: &CornerPlanes,
+    blended: [Vec3; 2],
+    sides: [Vec3; 2],
+    side_lengths: [f64; 2],
+    r: f64,
+    tol: f64,
+) -> Option<RunOn> {
+    let CornerPlanes { common, walls, end } = planes;
+    let [w0, w1] = *walls;
+    let volume = common.dot(w0.cross(w1));
+    if volume.abs() <= EFF_ZERO {
+        return None;
+    }
+    let centre = apex + (w0.cross(w1) + w1.cross(*common) + common.cross(w0)) * (r / volume);
+    // the round of the smaller turn from T to its wall: the larger cosine
+    let left = usize::from(common.dot(w1) > common.dot(w0));
+    let ([bi, bj], n, side, length) = {
+        let ([b0, b1], [s0, s1], [l0, l1]) = (blended, sides, side_lengths);
+        if left == 0 {
+            ([b0, b1], w0, s0, l0)
+        } else {
+            ([b1, b0], w1, s1, l1)
+        }
+    };
+    let apart = 1.0 - bi.dot(bj);
+    if apart <= EFF_ZERO {
+        return None;
+    }
+    let ball = centre - bi * (r * n.dot(bj) / apart);
+    let crease_end = ball - n * r;
+    if (crease_end - apex).dot(*end) <= tol {
+        return None;
+    }
+    // apex + t side at r from the other round's axis: a t^2 + 2 b t + c = 0
+    let from_axis = |v: Vec3| v - bj * v.dot(bj);
+    let (o, d) = (from_axis(apex - centre), from_axis(side));
+    let (a, b, c) = (d.dot(d), o.dot(d), o.dot(o) - r * r);
+    let disc = b * b - a * c;
+    if a <= EFF_ZERO || b >= 0.0 || c <= 0.0 || disc <= 0.0 {
+        return None;
+    }
+    let t = c / (det::sqrt(disc) - b);
+    if t <= tol || t >= length - tol {
+        return None;
+    }
+    Some(RunOn {
+        left,
+        crease_end,
+        centre: ball,
+        on_side_edge: apex + side * t,
+        side_parameter: 0.0,
+        reach: (centre - (apex + side * t)).dot(bj).abs() + r,
+    })
+}
+
+/// The radius of a constant circular round, from its two offsets; `None` for any other blend.
+fn circular_radius(solver: &FilletSolver, tol: f64) -> Result<Option<f64>> {
+    let circular = solver
+        .fsg
+        .as_ref()
+        .is_some_and(|f| f.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular);
+    if !circular || solver.chamfer.is_some() {
+        return Ok(None);
+    }
+    let (Some(first), Some(second)) = (solver.surface(0)?, solver.surface(1)?) else {
+        return Ok(None);
+    };
+    let r = first.surface.offset_distance().abs();
+    let other = second.surface.offset_distance().abs();
+    Ok(((r - other).abs() <= tol && r > tol).then_some(r))
+}
+
+/// Whether the crease at the corner of `ring` leaves one round before F ([`run_on_of`]): the
+/// round left then ends at X, where its rail on its wall W meets the crease, and the other runs
+/// on alone, over W from X to Q on the side edge between W and F, and over F from Q to its own
+/// rail's end. No surface is added: the crease is the two cylinders' conic, and both ribs are
+/// the other cylinder's sections by W's and F's planes. `None` where the rounds (`solvers`, in
+/// the ring's order) are not of one constant radius between planes, the crease leaves neither,
+/// or the other round does not end on the side edge's span.
+///
+/// # Errors
+///
+/// Those of the lookups, the evaluations and the classification.
+pub(crate) fn run_on_past_wall(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: VertexId,
+    ring: &EndFaceRing,
+    solvers: [&FilletSolver; 2],
+    tol: f64,
+) -> Result<Option<RunOn>> {
+    let [s0, s1] = solvers;
+    let (Some(r), Some(r1)) = (circular_radius(s0, tol)?, circular_radius(s1, tol)?) else {
+        return Ok(None);
+    };
+    if (r - r1).abs() > tol {
+        return Ok(None);
+    }
+    let apex = target.vertex(vertex)?.point;
+    let [b0, b1] = ring.blended;
+    let blended = [
+        leaving(k, target, b0, vertex)?.unitize()?,
+        leaving(k, target, b1, vertex)?.unitize()?,
+    ];
+    let mut sides = [Vec3::default(); 2];
+    let mut side_lengths = [0.0_f64; 2];
+    for ((side, length), &eu) in sides
+        .iter_mut()
+        .zip(&mut side_lengths)
+        .zip(&ring.ring_sides)
+    {
+        *side = leaving(k, target, eu, vertex)?.unitize()?;
+        let e = eu1::edge(target, eu)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, eu))?;
+        let Some(far) = edge::other_vertex(target, e, Some(vertex))? else {
+            return Ok(None);
+        };
+        // between two planes the edge is a line
+        *length = target.vertex(far)?.point.distance(apex);
+    }
+    // each face's plane, its normal turned to the side the edges off it lie on
+    let ([d0, d1], [e0, e1]) = (blended, sides);
+    let [w0, w1] = ring.walls;
+    let mut normals = [Vec3::default(); 4];
+    for (normal, (face, across)) in normals.iter_mut().zip([
+        (ring.common, e0 + e1),
+        (w0, d1 + e1),
+        (w1, d0 + e0),
+        (ring.end_face, d0 + d1),
+    ]) {
+        let mid = face2::uv_domain(target, face)?.mid();
+        let surface =
+            face2::surface(target, face)?.ok_or_else(|| face_without_surface(OP_CLASSIFY, face))?;
+        let plane = BlendQuadric::from_surface(k, surface, mid, tol)?;
+        if plane.kind != QuadricKind::Plane {
+            return Ok(None);
+        }
+        *normal = if plane.dir.dot(across) < 0.0 {
+            -plane.dir
+        } else {
+            plane.dir
+        };
+    }
+    let [common, n0, n1, end] = normals;
+    let planes = CornerPlanes {
+        common,
+        walls: [n0, n1],
+        end,
+    };
+    let Some(run_on) = run_on_of(apex, &planes, blended, sides, side_lengths, r, tol) else {
+        return Ok(None);
+    };
+    let [side0, side1] = ring.sides;
+    let (wall, side) = if run_on.left == 0 {
+        (w0, side0)
+    } else {
+        (w1, side1)
+    };
+    if !inside_face(k, target, wall, run_on.crease_end)? {
+        return Ok(None);
+    }
+    let e = eu1::edge(target, side)?.ok_or_else(|| edge_use_without_edge(OP_CLASSIFY, side))?;
+    let dropped = edge::curve(target, e)?
+        .ok_or_else(|| edge_without_curve(OP_CLASSIFY, e))?
+        .drop_point(
+            k,
+            &edge::interval(target, e)?,
+            run_on.on_side_edge,
+            None,
+            tol,
+            None,
+            SolverOperation::Minimize,
+        )?;
+    Ok(dropped.success.then_some(RunOn {
+        side_parameter: dropped.parameter,
+        ..run_on
+    }))
+}
+
+/// Places X, the end of the crease that leaves a round before F ([`RunOn`]), on that round's
+/// rail once P is placed: the round's section there is the ball's at X, solved from its section
+/// at P. Returns the other round's solver with the length its trace must reach past the vertex
+/// ([`RunOn::reach`]); `None` at any other corner.
+///
+/// # Errors
+///
+/// [`BlendFailure::CornerInputInvalid`] for a corner whose P is not placed; those of the
+/// lookups and of the section's solve.
+pub(crate) fn place_run_on(
+    k: &Kernel,
+    pseudo: &mut FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn BallSolvers,
+) -> Result<Option<(FilletSolverId, f64)>> {
+    let Some(EndFaceMitre {
+        run_on: Some(run_on),
+        ..
+    }) = corner.end_face_mitre
+    else {
+        return Ok(None);
+    };
+    let (&[p, a, b, _], &[mitre, _, _]) = (corner.vertices.as_slice(), corner.edges.as_slice())
+    else {
+        return Err(SolidError::blend(
+            OP_PLACE,
+            BlendFailure::Defect {
+                why: "the mitre whose crease leaves a round does not have its four vertices and \
+                      three edges, though its topology makes them and no step before this one \
+                      removes one",
+            },
+        ));
+    };
+    let [g0, g1] = mitre_geoms(pseudo, mitre)?;
+    let (x, geom, other) = if run_on.left == 0 {
+        (a, g0, g1)
+    } else {
+        (b, g1, g0)
+    };
+    let runs_on = pseudo.geom(other)?.fillet_solver().ok_or_else(|| {
+        solver_input(
+            OP_PLACE,
+            SolverFailure::FilletGeomWithoutSolver { fillet_geom: other },
+            None,
+        )
+    })?;
+    if pseudo.fillet_vertex(x)?.is_processed() {
+        return Ok(Some((runs_on, run_on.reach)));
+    }
+    if !pseudo.fillet_vertex(p)?.is_processed() {
+        return Err(bad_input(
+            OP_PLACE,
+            CornerInput::VertexNotProcessed,
+            Some(EntityRef::Vertex(p)),
+        ));
+    }
+    let from = rail_vertexuse(pseudo, p, geom)?;
+    let at_p = pseudo.fillet_vertexuse(from)?.tsect_pnt().clone();
+    let to = rail_vertexuse(pseudo, x, geom)?;
+    pseudo.fillet_vertexuse_mut(to)?.set_tsect_pnt(&at_p);
+    let own = sections_through(k, pseudo, solvers, x, run_on.centre, corner.approx_tol_3d)?;
+    pseudo.set_vertex_point(x, run_on.crease_end)?;
+    let record = pseudo.fillet_vertex_mut(x)?;
+    if let Some(uv) = own {
+        record.set_original_uv(uv);
+    }
+    record.set_status(FilStatus::Processed);
+    Ok(Some((runs_on, run_on.reach)))
+}
+
 /// The fillet geometries of the mitre's two rounds: its primary edge use's and its mate's.
 fn mitre_geoms(pseudo: &FilletBrep, mitre: crate::topology::EdgeId) -> Result<[FilletGeomId; 2]> {
     let no_geom = |eu: Option<EdgeuseId>| {
@@ -693,6 +1003,63 @@ mod tests {
         let found =
             common_point(&k, &round0, &round1, &end, Point3::new(0.0, 0.0, 0.0), 1e-9).unwrap();
         assert!(found.is_none());
+    }
+
+    /// SolidCraft #35929: a hexagonal hub's corner at the origin, its sides drafted by 2
+    /// degrees both ways from z = 0, a round of 1 on the crease towards -x and one on the corner
+    /// edge above. X is on the crease round's lower plane at 1 from both axes, on the
+    /// body's side of the plane beyond it. Below the vertex by h the lower corner edge is at
+    /// y = -m h, m = tan 2 / cos 30, and the corner round's axis at y = m h - 1 / (cos 30 cos 2):
+    /// 1 apart, square to the axis, at h = (1 / (cos 30 cos 2) - sqrt(1 + m^2)) / (2 m). An edge
+    /// shorter than that has no Q.
+    #[test]
+    fn the_wider_round_runs_on_past_a_hubs_crease_to_the_edge_below() {
+        let (sin, cos) = det::sin_cos(crate::math::PI / 90.0);
+        let c = det::sqrt(0.75);
+        let m = sin / cos / c;
+        let slant = det::sqrt(1.0 + m * m);
+        let planes = CornerPlanes {
+            common: Vec3::new(0.5 * cos, -c * cos, -sin),
+            walls: [
+                Vec3::new(0.5 * cos, -c * cos, sin),
+                Vec3::new(-0.5 * cos, -c * cos, -sin),
+            ],
+            end: Vec3::new(-0.5 * cos, -c * cos, sin),
+        };
+        let crease = Vec3::new(-c, -0.5, 0.0);
+        let corner = Vec3::new(0.0, -m / slant, 1.0 / slant);
+        let sides = [
+            Vec3::new(0.0, -m / slant, -1.0 / slant),
+            Vec3::new(c, -0.5, 0.0),
+        ];
+        let apex = Point3::new(0.0, 0.0, 0.0);
+        let of = |length: f64| {
+            run_on_of(
+                apex,
+                &planes,
+                [crease, corner],
+                sides,
+                [length, 10.0],
+                1.0,
+                1e-6,
+            )
+        };
+        let h = (1.0 / (c * cos) - slant) / (2.0 * m);
+        let run_on = of(4.0).unwrap();
+        assert_eq!(run_on.left, 0);
+        assert!(
+            run_on.on_side_edge.distance(Point3::new(0.0, -m * h, -h)) < 1e-12,
+            "{run_on:?}"
+        );
+        let x = run_on.crease_end;
+        assert!(x.dot(planes.walls[0]).abs() < 1e-12, "{run_on:?}");
+        assert!(x.dot(planes.end) > 0.0, "{run_on:?}");
+        // the corner round's axis passes y = -1 / (cos 30 cos 2) at z = 0
+        let axis = Point3::new(0.0, -1.0 / (c * cos), 0.0);
+        assert!(((x - axis).cross(corner).length() - 1.0).abs() < 1e-12);
+        assert!(((x - run_on.centre).length() - 1.0).abs() < 1e-12);
+        assert!(run_on.reach > h);
+        assert!(of(h).is_none());
     }
 
     /// Only this construction's refusals are noted in its words.

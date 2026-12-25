@@ -388,7 +388,7 @@ fn browser_reuses_unchanged_rows_and_refreshes_live_state_and_replaced_documents
         h.app.tree.cache.as_ref().unwrap().occurrences.get([second].as_slice()).unwrap().folders[0].as_ref().unwrap().entries().next().unwrap();
     assert_eq!(entry.row_key.strip_prefix("b:"), Some(second_body.as_str()));
     assert!(entry.is_selected(&h.app));
-    assert!(!entry.is_visible(&h.app));
+    assert!(!entry.is_visible(&h.app, Some(&[second])));
     assert!(h.app.session.body_visible(&first_body));
     assert_eq!(row(&h), before, "selection or visibility rebuilt stable row data");
 

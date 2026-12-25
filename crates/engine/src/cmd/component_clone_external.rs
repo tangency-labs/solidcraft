@@ -94,7 +94,8 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
     }
 }
 
-fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
+/// The body a feature that edits one body at its picks names.
+pub(super) fn feature_body_field(kind: &FeatureKind) -> Option<&BodyName> {
     match kind {
         FeatureKind::Fillet { body, .. }
         | FeatureKind::Chamfer { body, .. }

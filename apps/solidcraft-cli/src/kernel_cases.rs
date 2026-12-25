@@ -731,7 +731,7 @@ fn check_construction(s: &solidcraft_engine::Session, want: &Value, tol: f64, c:
 }
 
 fn unsupported(e: &str) -> bool {
-    e.contains("not supported yet")
+    e.contains("not supported yet") || solidcraft_engine::kernel::blend_too_large(e)
 }
 
 /// A panic caught by the engine or the kernel guard.

@@ -106,8 +106,10 @@ pub struct ClipExternalEqual {
 /// A group whose members were all copied: a paste makes a new group of their copies.
 #[derive(Clone, Debug)]
 pub struct ClipGroup {
-    /// Its members, as indices into [`SketchClip::curves`].
+    /// Its non-text members, as indices into [`SketchClip::curves`].
     pub curves: Vec<usize>,
+    /// Its text members, as indices into [`SketchClip::texts`].
+    pub texts: Vec<usize>,
     /// Its axis, when that was copied too.
     pub axis: Option<usize>,
     pub scale: solidcraft_sketch::GroupScale,
@@ -138,6 +140,8 @@ pub struct SketchClip {
     /// Text sources (their outlines are made again on paste). A path, when kept, is the index of
     /// a clipboard curve.
     pub texts: Vec<(LinkSource, Option<usize>)>,
+    /// Construction flags in each text source's outline order.
+    pub text_construction: Vec<Vec<bool>>,
     /// The groups copied whole.
     pub groups: Vec<ClipGroup>,
     /// Lone points (not used by a copied curve), as indices into `points`.
@@ -358,10 +362,44 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
     // A group copied whole is copied as a group; one copied in part comes as plain geometry.
     let mut whole_groups = Vec::new();
     for b in &sk.groups {
-        let members: Option<Vec<usize>> = b.curves.iter().map(|c| sk.curve_index(c).and_then(|i| cmap.get(&i).copied())).collect();
-        if let Some(curves) = members.filter(|m| !m.is_empty()) {
+        let mut group_curves = Vec::new();
+        let mut group_texts = Vec::new();
+        let mut complete = !b.curves.is_empty();
+        for c in &b.curves {
+            let Some(i) = sk.curve_index(c) else {
+                complete = false;
+                break;
+            };
+            if let Some(t) = text_of(sk, i) {
+                if let Some(ti) = texts.iter().position(|x| x == t) {
+                    if !group_texts.contains(&ti) {
+                        group_texts.push(ti);
+                    }
+                } else {
+                    complete = false;
+                    break;
+                }
+            } else if let Some(&ci) = cmap.get(&i) {
+                group_curves.push(ci);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete && (!group_curves.is_empty() || !group_texts.is_empty()) {
             let axis = sk.curve_index(&b.axis).and_then(|i| cmap.get(&i).copied());
-            whole_groups.push((b, ClipGroup { curves, axis, scale: b.scale, name: b.name.clone(), held: Vec::new(), show_held: b.show_held }));
+            whole_groups.push((
+                b,
+                ClipGroup {
+                    curves: group_curves,
+                    texts: group_texts,
+                    axis,
+                    scale: b.scale,
+                    name: b.name.clone(),
+                    held: Vec::new(),
+                    show_held: b.show_held,
+                },
+            ));
         }
     }
     // What each group copied whole holds, an open group's as it will when it closes.
@@ -393,6 +431,16 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
             None => c.kind.clone(),
         };
         if !kind.remap(&|q| pmap.get(&q).copied(), &|k| cmap.get(&k).copied()) {
+            // Text is regenerated on paste, so its outline IDs have no clipboard mapping.
+            // In particular, Cut must fail before deleting a group that would lose a dimension.
+            if !texts.is_empty() && holds.values().any(|held| held.contains(&c.id)) {
+                let (points, curves) = c.kind.indices();
+                if points.iter().any(|&i| sk.points.get(i).and_then(|p| p.link.as_ref()).is_some_and(|id| texts.contains(id)))
+                    || curves.iter().any(|&i| sk.is_text_curve(i))
+                {
+                    return Err(bad(cmd, format!("cannot copy a group holding constraint `{}` on a text outline", c.id)));
+                }
+            }
             if !whole
                 && let ConstraintKind::Equal { a, b } = c.kind
                 && let Some(eq) = external_equal(&cmap, sk, a, b)
@@ -428,6 +476,7 @@ fn clip_of(doc: &Document, sk: &Sketch, id: u64, ids: &[String], whole: bool, cm
         if path.is_none() {
             style.path = None;
         }
+        clip.text_construction.push(sk.link_curves(t).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.construction)).collect());
         clip.texts.push((src, path));
     }
     // Bounds of everything copied, as drawn.
@@ -777,9 +826,40 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
             cons.push(sk.add_constraint(ConstraintKind::Equal { a, b }, None)?);
         }
     }
+    let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
+    let mut pasted_texts: Vec<Vec<String>> = Vec::with_capacity(clip.texts.len());
+    for (text_index, (src, path)) in clip.texts.iter().enumerate() {
+        let mut src = src.clone();
+        let LinkSource::Text { at, style, exprs, .. } = &mut src else {
+            pasted_texts.push(Vec::new());
+            continue;
+        };
+        style.path = path.and_then(|k| made.get(k)).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
+        *at += t;
+        // The copy sits where it was pasted: its place no longer follows the original's expressions.
+        exprs.x = None;
+        exprs.y = None;
+        let geom = sk.text_source_geometry(&src)?;
+        let link = sk.add_link(LinkKind::Text, src, &geom)?;
+        if let Some(flags) = clip.text_construction.get(text_index) {
+            for (index, construction) in sk.link_curves(&link).into_iter().zip(flags) {
+                if let Some(curve) = sk.curves.get_mut(index) {
+                    curve.construction = *construction;
+                }
+            }
+        }
+        let ids_for_text: Vec<String> = sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.id.clone())).collect();
+        curve_ids.extend(ids_for_text.iter().cloned());
+        pasted_texts.push(ids_for_text);
+    }
     for b in &clip.groups {
         let id_of = |k: &usize| made.get(*k).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
-        let members: Vec<String> = b.curves.iter().filter_map(id_of).collect();
+        let mut members: Vec<String> = b.curves.iter().filter_map(id_of).collect();
+        for &ti in &b.texts {
+            if let Some(tids) = pasted_texts.get(ti) {
+                members.extend(tids.iter().cloned());
+            }
+        }
         let group = match b.axis.as_ref().and_then(id_of) {
             Some(axis) => sk.make_group_on(&members, &axis, b.scale, b.name.clone())?,
             None => sk.make_group(&members, b.scale, None, b.name.clone())?,
@@ -789,19 +869,6 @@ fn paste_clip(sk: &mut Sketch, doc: &mut Document, clip: &SketchClip, t: Vec2, s
         if b.show_held {
             sk.set_group_show_held(&group.group, true)?;
         }
-    }
-    let mut curve_ids: Vec<String> = made.iter().filter_map(|i| sk.curves.get(*i).map(|c| c.id.clone())).collect();
-    for (src, path) in &clip.texts {
-        let mut src = src.clone();
-        let LinkSource::Text { at, style, exprs, .. } = &mut src else { continue };
-        style.path = path.and_then(|k| made.get(k)).and_then(|i| sk.curves.get(*i)).map(|c| c.id.clone());
-        *at += t;
-        // The copy sits where it was pasted: its place no longer follows the original's expressions.
-        exprs.x = None;
-        exprs.y = None;
-        let geom = sk.text_source_geometry(&src)?;
-        let link = sk.add_link(LinkKind::Text, src, &geom)?;
-        curve_ids.extend(sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.id.clone())));
     }
     let lone: Vec<String> = clip.lone.iter().filter_map(|n| pts.get(*n)).filter_map(|i| sk.points.get(*i).map(|q| q.id.clone())).collect();
     Ok((curve_ids, lone, cons, ids))

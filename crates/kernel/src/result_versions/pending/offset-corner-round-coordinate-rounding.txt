@@ -1,1 +1,0 @@
-offset: the check of an extruded arc or spline allows for the rounding of its coordinates, so a body with rounded or spline corners far from the origin is valid and no longer refused (#34254)

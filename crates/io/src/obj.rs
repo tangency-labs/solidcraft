@@ -1,9 +1,10 @@
 //! Wavefront OBJ import: polygon meshes (`v`, `f` with any of `v`, `v/vt`, `v//vn`, `v/vt/vn`,
 //! negative indices counting back), one mesh body per object (`o`, else group `g`). Polygons
-//! are split into fans, and the diagonals a split adds inside a face are recorded so the
-//! viewport keeps them out of the drawn edges. Authored corner normals and smoothing groups
-//! are retained. Texture coordinates and materials are not consumed. The file is
-//! untrusted: counts are capped and bad lines become warnings.
+//! are split into fans, or for a concave one into triangles inside its outline, and the
+//! diagonals a split adds inside a face are recorded so the viewport keeps them out of the drawn
+//! edges. Authored corner normals and smoothing groups are retained. Texture coordinates and
+//! materials are not consumed. The file is untrusted: counts are capped and bad lines become
+//! warnings.
 
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -53,6 +54,7 @@ fn index(token: &str, len: usize) -> Option<u32> {
     (0..len).contains(&value).then(|| u32::try_from(value).ok()).flatten()
 }
 
+use crate::polygon::beyond_a_fan;
 use crate::threemf::MeshObject;
 use crate::{IoError, Result};
 
@@ -77,7 +79,7 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    let mut lines = text.lines();
+    let mut lines = crate::text_lines(&text);
     while let Some(first) = lines.next() {
         let joined;
         let raw = if continues(first) {
@@ -167,11 +169,16 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                             return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                         }
                         if let Some((_, tris, diags)) = objects.last_mut() {
-                            for k in 1..p.len() - 1 {
-                                tris.push(Face { corners: [p[0], p[k], p[k + 1]], smoothing });
-                            }
-                            // The fan's diagonals: the sides it adds inside the polygon, from
-                            // its first corner to each corner the first triangle does not use.
+                            let split = if p.len() > 3 {
+                                let corners: Vec<Vec3> = p.iter().filter_map(|c| verts.get(c.vertex as usize).copied()).collect();
+                                beyond_a_fan(&corners)
+                            } else {
+                                None
+                            };
+                            // Each triangle as places in `p`: the split's, else the fan's.
+                            let places: Vec<[usize; 3]> = split.unwrap_or_else(|| (1..p.len() - 1).map(|k| [0, k, k + 1]).collect());
+                            tris.extend(places.iter().map(|t| Face { corners: t.map(|i| p[i]), smoothing }));
+                            // The split's diagonals: the sides it adds inside the polygon.
                             // A triangle face adds none. A pair that is a side of the polygon's
                             // own perimeter is the outline, not a split's side (a face listing
                             // its first corner again, as `f 1 2 3 1` does), so it is left out:
@@ -185,10 +192,12 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                                     }
                                 }
                             }
-                            for k in 2..p.len() - 1 {
-                                let (a, b) = (p[0].vertex, p[k].vertex);
-                                if a != b && !side.contains(&(a.min(b), a.max(b))) {
-                                    diags.push([a.min(b), a.max(b)]);
+                            // Two triangles share each diagonal: it is listed once.
+                            for &[i, j, k] in places.iter().filter(|_| p.len() > 3) {
+                                for (a, b) in [(p[i].vertex, p[j].vertex), (p[j].vertex, p[k].vertex), (p[k].vertex, p[i].vertex)] {
+                                    if a != b && side.insert((a.min(b), a.max(b))) {
+                                        diags.push([a.min(b), a.max(b)]);
+                                    }
                                 }
                             }
                         }
@@ -416,6 +425,54 @@ mod tests {
         }
     }
 
+    /// An L-shaped plate whose top and bottom are one six-sided face each, as a modeller writes
+    /// them, starting at any corner: 3 x 1 of volume in a closed body, not a notch filled in.
+    #[test]
+    fn a_concave_face_keeps_its_notch() {
+        let ell = [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)];
+        for start in 0..6 {
+            let mut src = String::new();
+            for z in [0, 1] {
+                for (x, y) in ell {
+                    src += &format!("v {x} {y} {z}\n");
+                }
+            }
+            let round = |k: usize| (start + k) % 6;
+            let face =
+                |corners: &mut dyn Iterator<Item = usize>| format!("f {}\n", corners.map(|c| (c + 1).to_string()).collect::<Vec<_>>().join(" "));
+            src += &face(&mut (0..6).rev().map(round));
+            src += &face(&mut (0..6).map(|k| round(k) + 6));
+            for k in 0..6 {
+                let next = (k + 1) % 6;
+                src += &face(&mut [k, next, next + 6, k + 6].into_iter());
+            }
+            let (objs, warnings) = read_obj(src.as_bytes(), "plate").unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            let plate = &objs[0];
+            assert_eq!(plate.triangles.len(), 2 * 4 + 6 * 2);
+            let area: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    0.5 * (b - a).cross(c - a).len()
+                })
+                .sum();
+            assert!((area - (2.0 * 3.0 + 8.0)).abs() < 1e-12, "corner {start}: area {area}");
+            // Three diagonals inside each L, one in each side.
+            assert_eq!(plate.fan_diagonals.len(), 2 * 3 + 6);
+            let volume: f64 = plate
+                .triangles
+                .iter()
+                .map(|t| {
+                    let [a, b, c] = t.map(|i| plate.positions[i as usize]);
+                    a.dot(b.cross(c)) / 6.0
+                })
+                .sum();
+            assert!((volume - 3.0).abs() < 1e-12, "corner {start}: volume {volume}");
+        }
+    }
+
     /// A file whose faces are all unreadable is not a file with no faces: the error says how many
     /// lines could not be read and why they can fail. A file with no face lines keeps its message.
     #[test]
@@ -480,5 +537,16 @@ mod tests {
             assert!(r.is_ok(), "{src:?}");
         }
         assert!(read_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nf 1 2 x", "x").unwrap().1.len() == 1);
+    }
+
+    #[test]
+    fn carriage_return_line_ends_read_like_line_feeds() {
+        let lf = "o Tri # note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 \\\n2 3\n";
+        for text in [lf.to_string(), lf.replace('\n', "\r\n"), lf.replace('\n', "\r")] {
+            let (objects, warnings) = read_obj(text.as_bytes(), "x").unwrap_or_else(|e| panic!("{text:?}: {e}"));
+            assert!(warnings.is_empty(), "{text:?}: {warnings:?}");
+            assert_eq!(objects.len(), 1, "{text:?}");
+            assert_eq!((objects[0].positions.len(), objects[0].triangles.len()), (3, 1), "{text:?}");
+        }
     }
 }

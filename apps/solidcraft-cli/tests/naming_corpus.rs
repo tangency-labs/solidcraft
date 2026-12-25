@@ -23,6 +23,9 @@
 // clippy.toml `allow-print-in-tests` covers only #[test] functions.
 #![allow(clippy::print_stderr)]
 
+#[path = "support/cli.rs"]
+mod cli_support;
+
 use solidcraft_engine::geom::prelude::*;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -82,7 +85,7 @@ fn designs() -> Vec<(String, Source)> {
 /// Builds a design. A design file (also a design saved as JSON) is opened, and a script is run. A
 /// `.sc` file (or one of an older extension) is opened whether it holds a container or JSON.
 fn load(source: &Source) -> Result<Session, String> {
-    let mut s = solidcraft_engine_app::session();
+    let mut s = crate::cli_support::session();
     let script = match source {
         Source::Sample(script) => script(),
         Source::File(path) if solidcraft_engine::io::is_design_container_path(path) => {
@@ -92,7 +95,7 @@ fn load(source: &Source) -> Result<Session, String> {
             return Ok(s);
         }
         Source::File(path) if path.file_name().is_some_and(|n| n == "recipe.json") => {
-            let out = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
+            let out = crate::cli_support::command().arg("recipe").arg(path).output().map_err(|e| e.to_string())?;
             if !out.status.success() {
                 return Err(format!("recipe: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
@@ -267,8 +270,17 @@ fn record_refs(out: &mut Vec<(String, bool)>, s: &Session, f: &Feature) {
     }
     // Edges a feature picks by point and stores by name.
     if f.edge_names.iter().any(|n| !n.is_empty()) {
+        // A fillet or chamfer reads a name `locate_edge` doesn't find in more ways (a wall that took
+        // another name since, #37119). Only an edge the pick lies on counts here: one that merely
+        // took the lost edge's place is still reported as gone.
+        let as_blended = |b: &ModelBody, k: usize| match &f.kind {
+            FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
+                solidcraft_engine::doc::blend_edge_by_name(b, f, edges, k).filter(|hit| hit.on_point)
+            }
+            _ => None,
+        };
         let edge = |out: &mut Vec<(String, bool)>, b: &ModelBody, k: usize, n: &str, p: Vec3| {
-            let (found, ok) = match naming::locate_edge(b, n, p) {
+            let (found, ok) = match naming::locate_edge(b, n, p).or_else(|e| as_blended(b, k).ok_or(e)) {
                 Ok(hit) => (
                     format!(
                         "{} edge {}{}",
@@ -758,11 +770,18 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 1] = [(
-    "regressions/fuzz_seed_158_shell",
-    "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
-    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
-)];
+const KNOWN: [(&str, &str, &str); 2] = [
+    (
+        "regressions/ball_pieces_join_3",
+        "does not load: step 28 (solid.combine): ",
+        "#37410: joining pieces of turned balls is refused in some cases; this one never built, and its own test takes the refusal (#38360)",
+    ),
+    (
+        "regressions/fuzz_seed_158_shell",
+        "does not load: step 8 (solid.shell): SMLib shell: operation: the offset is refused at face 7: a bridge across a gap",
+        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+    ),
+];
 
 /// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
 /// whose design is one of `designs` but whose problem is gone.

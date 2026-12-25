@@ -997,10 +997,77 @@ impl Brep {
 
 /// The write stamps of every field of a [`Brep`] ([`Brep::write_stamps`]): equal for
 /// two readings exactly when no field was mutably accessed or replaced between them.
+///
+/// Every field of a `Brep` shares one [`Origin`], so keeping it once avoids 34 `Arc`
+/// refcount updates per reading and drop while preserving exact field-by-field equality.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteStamps([Stamp; 34]);
+pub struct WriteStamps {
+    origin: Origin,
+    writes: [u64; 34],
+}
+
+/// Compact write stamps for the B-rep arenas that determine a face's loops, edges,
+/// vertices, UV trims, and tolerances (`faces`, `faceuses`, `loopuses`, `edgeuses`,
+/// `vertexuses`, `vertices`, `edges`), sharing one [`Origin`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FaceTopologyStamps {
+    origin: Origin,
+    faces: u64,
+    faceuses: u64,
+    loopuses: u64,
+    edgeuses: u64,
+    vertexuses: u64,
+    vertices: u64,
+    edges: u64,
+}
+
+impl FaceTopologyStamps {
+    /// Zero-allocation check against `b` (no `Arc` clone): `true` only when none of the
+    /// face/loop/edge/vertex arenas were mutably accessed since this snapshot.
+    #[must_use]
+    pub(crate) fn matches_all(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+            && b.faces.writes() == self.faces
+            && b.faceuses.writes() == self.faceuses
+            && b.loopuses.writes() == self.loopuses
+            && b.edgeuses.writes() == self.edgeuses
+            && b.vertexuses.writes() == self.vertexuses
+            && b.vertices.writes() == self.vertices
+            && b.edges.writes() == self.edges
+    }
+
+    /// Zero-allocation check against `b`'s boundary arenas (`faceuses`, `loopuses`,
+    /// `edgeuses`, `vertexuses`, `vertices`, `edges`), ignoring writes to `faces` (such as
+    /// temporary `clear_surface_owner` scopes).
+    #[must_use]
+    #[allow(dead_code)] // also used by Step 5's FaceBoundaryIndex
+    pub(crate) fn matches_boundary(&self, b: &Brep) -> bool {
+        b.faces.origin() == &self.origin
+            && b.faceuses.writes() == self.faceuses
+            && b.loopuses.writes() == self.loopuses
+            && b.edgeuses.writes() == self.edgeuses
+            && b.vertexuses.writes() == self.vertexuses
+            && b.vertices.writes() == self.vertices
+            && b.edges.writes() == self.edges
+    }
+}
 
 impl Brep {
+    /// (not upstream) Compact stamps for the face/loop/edge/vertex arenas (one `Arc` clone).
+    #[must_use]
+    pub(crate) fn face_topology_stamps(&self) -> FaceTopologyStamps {
+        FaceTopologyStamps {
+            origin: self.faces.origin().clone(),
+            faces: self.faces.writes(),
+            faceuses: self.faceuses.writes(),
+            loopuses: self.loopuses.writes(),
+            edgeuses: self.edgeuses.writes(),
+            vertexuses: self.vertexuses.writes(),
+            vertices: self.vertices.writes(),
+            edges: self.edges.writes(),
+        }
+    }
+
     /// Current arena write stamps covering every authoritative source of `Face::loops` and
     /// `Loop::{face, edges}` caches.
     fn face_cache_sync_stamps(&self) -> [Stamp; 5] {
@@ -1087,42 +1154,45 @@ impl Brep {
             geometry_writes,
             synced_face_caches,
         } = self;
-        WriteStamps([
-            shells.stamp(),
-            faces.stamp(),
-            loops.stamp(),
-            edges.stamp(),
-            vertices.stamp(),
-            regions.stamp(),
-            infinite_region.stamp(),
-            faceuses.stamp(),
-            loopuses.stamp(),
-            edgeuses.stamp(),
-            vertexuses.stamp(),
-            validate_only.stamp(),
-            tolerance.stamp(),
-            key.stamp(),
-            region_list_head.stamp(),
-            region_order.stamp(),
-            face_list.stamp(),
-            edge_list.stamp(),
-            vertex_list.stamp(),
-            editing_enabled.stamp(),
-            model_size_estimate.stamp(),
-            large_small_size_ratio.stamp(),
-            deleted_surfaces.stamp(),
-            surface_owner_cleared.stamp(),
-            naming.stamp(),
-            locked_bounding_box.stamp(),
-            notify_identity.stamp(),
-            progress_tag.stamp(),
-            removals.stamp(),
-            geometry_owner_keys.stamp(),
-            attributes.stamp(),
-            trim_cover_raises.stamp(),
-            geometry_writes.stamp(),
-            synced_face_caches.stamp(),
-        ])
+        WriteStamps {
+            origin: faces.origin().clone(),
+            writes: [
+                shells.writes(),
+                faces.writes(),
+                loops.writes(),
+                edges.writes(),
+                vertices.writes(),
+                regions.writes(),
+                infinite_region.writes(),
+                faceuses.writes(),
+                loopuses.writes(),
+                edgeuses.writes(),
+                vertexuses.writes(),
+                validate_only.writes(),
+                tolerance.writes(),
+                key.writes(),
+                region_list_head.writes(),
+                region_order.writes(),
+                face_list.writes(),
+                edge_list.writes(),
+                vertex_list.writes(),
+                editing_enabled.writes(),
+                model_size_estimate.writes(),
+                large_small_size_ratio.writes(),
+                deleted_surfaces.writes(),
+                surface_owner_cleared.writes(),
+                naming.writes(),
+                locked_bounding_box.writes(),
+                notify_identity.writes(),
+                progress_tag.writes(),
+                removals.writes(),
+                geometry_owner_keys.writes(),
+                attributes.writes(),
+                trim_cover_raises.writes(),
+                geometry_writes.writes(),
+                synced_face_caches.writes(),
+            ],
+        }
     }
 }
 
@@ -3079,6 +3149,36 @@ mod tests {
             )
             .unwrap();
         assert_eq!(again, surface_key);
+    }
+
+    #[test]
+    fn face_topology_stamps_track_face_and_boundary_writes() {
+        let mut k = crate::kernel::Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let stamps = b.face_topology_stamps();
+        assert!(stamps.matches_all(&b));
+        assert!(stamps.matches_boundary(&b));
+
+        // Writing a face invalidates matches_all but preserves matches_boundary.
+        let f = b.face_list()[0];
+        let _ = b.face_mut(f).unwrap();
+        assert!(!stamps.matches_all(&b));
+        assert!(stamps.matches_boundary(&b));
+
+        // Writing a vertex invalidates both.
+        let stamps2 = b.face_topology_stamps();
+        let v = b.vertex_list()[0];
+        let _ = b.vertex_mut(v).unwrap();
+        assert!(!stamps2.matches_all(&b));
+        assert!(!stamps2.matches_boundary(&b));
+
+        // A copy has a distinct origin and never matches.
+        let copy = b.clone_standing_for_self().unwrap();
+        let stamps3 = b.face_topology_stamps();
+        assert!(!stamps3.matches_all(&copy));
+        assert!(!stamps3.matches_boundary(&copy));
     }
 
     /// `remove_listed` leaves an owning list as `retain(|&x| x != id)` does, whatever the

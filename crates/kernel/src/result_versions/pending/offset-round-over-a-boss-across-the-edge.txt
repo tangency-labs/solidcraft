@@ -1,0 +1,1 @@
+offset: a round reaching over a boss that stands across the wall's edge, its rail ending in the gap the boss leaves in that edge, is built where it was refused (#36045)

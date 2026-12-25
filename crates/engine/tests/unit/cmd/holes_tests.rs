@@ -791,13 +791,47 @@ fn a_counterbore_as_deep_as_a_through_hole_builds_the_wide_hole_at_every_size() 
             }
         }
     }
-    // The floor lies 2e-5 mm above the exit in both, clear of the bodies' tolerance.
-    for (scale, short) in [(0.01, 0.002), (1.0, 0.00002)] {
+    // The floor lies 2e-5 mm above the exit in each, clear of the bodies' tolerance, and the ring
+    // under it stays: at 1000 times the size it was cut through, the floor taken to lie on the
+    // exit face (#38449). Its volume is too small to tell there, its two faces are not.
+    for (scale, short) in [(0.01, 0.002), (1.0, 0.00002), (1000.0, 0.00000002)] {
         let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - short) * scale}));
         s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
-        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let volume = m["total"]["volume_mm3"].as_f64().unwrap();
         let want = (60_000.0 - 1600.0 * pi + (64.0 - 25.0) * pi * short) * scale * scale * scale;
         assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}: {volume}, not {want}");
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 2}), "scale {scale}: {m}");
+        let area = m["total"]["area_mm2"].as_f64().unwrap();
+        let want = (9800.0 + 350.0 * pi - 6.0 * pi * short) * scale * scale;
+        assert!((area - want).abs() <= 1e-9 * want, "scale {scale}: area {area}, not {want}");
+    }
+}
+
+/// A blind hole keeps the floor it leaves above the far face, at every size of part: one 2e-5
+/// mm thick, clear of the bodies' tolerance, and one 0.01 mm thick under a block 25000 deep. A
+/// floor thinner than a millionth of the part was drilled through (#38450). A hole as deep as the
+/// block still comes out through it.
+#[test]
+fn a_blind_hole_keeps_a_thin_floor_at_every_size() {
+    let pi = std::f64::consts::PI;
+    for scale in [0.01, 1.0, 1000.0] {
+        for floor in [0.00002, 0.001, 0.01] {
+            let (mut s, p) = scaled_block(scale, json!({"type": "simple", "depth": 25.0 * scale - floor}));
+            s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}, floor {floor}: {e}"));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 7, "cylinder": 1}), "scale {scale}, floor {floor}: {m}");
+            let area = m["total"]["area_mm2"].as_f64().unwrap();
+            let want = (9800.0 + 250.0 * pi) * scale * scale - 10.0 * pi * scale * floor;
+            assert!((area - want).abs() <= 1e-9 * want, "scale {scale}, floor {floor}: area {area}, not {want}");
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            let want = 60_000.0 * scale * scale * scale - 25.0 * pi * scale * scale * (25.0 * scale - floor);
+            assert!((volume - want).abs() <= 1e-10 * want, "scale {scale}, floor {floor}: {volume}, not {want}");
+        }
+        let (mut s, p) = scaled_block(scale, json!({"type": "simple", "depth": 25.0 * scale}));
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}, as deep as the block: {e}"));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale}, as deep as the block: {m}");
     }
 }
 
@@ -1064,4 +1098,50 @@ fn a_modelled_thread_in_a_shackle_bore_builds_on_the_app_stack() {
         .expect("spawn a thread with an 8 MiB stack")
         .join()
         .expect("the shackle script panicked on an 8 MiB stack");
+}
+
+/// Two bores with one counterbore, narrowest diameter and depth, told apart by their middle
+/// steps (#37750). The plate is z = 0 to 12 and the holes are entered on top, so a cut from
+/// z = a to b lies at depths 12 − b to 12 − a. All have Ø16 over z = 9..12 (depth 0..3). The
+/// left one has Ø10 over z = 4..9 (depth 3..8) and Ø6 below (8..12); the right one Ø14 over
+/// z = 7..9 (depth 3..5) and Ø6 below (5..12).
+#[test]
+fn bores_that_differ_only_in_a_middle_step_are_grouped_apart() {
+    let plate_with = |middle: Value| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 30, "height": 12, "corner": [0, 0, 0], "body_name": "Plate"}));
+        let cut = |s: &mut Session, base: [f64; 3], d: f64, h: f64| {
+            run(s, "solid.cylinder", json!({"base": base, "diameter": d, "height": h, "operation": "cut", "targets": ["Plate"]}));
+        };
+        cut(&mut s, [20.0, 15.0, 0.0], 6.0, 12.0);
+        cut(&mut s, [20.0, 15.0, 4.0], 10.0, 8.0);
+        cut(&mut s, [20.0, 15.0, 9.0], 16.0, 3.0);
+        cut(&mut s, [60.0, 15.0, 0.0], 6.0, 12.0);
+        let z = middle[0].as_f64().unwrap_or_default();
+        cut(&mut s, [60.0, 15.0, z], middle[1].as_f64().unwrap_or_default(), 12.0 - z);
+        cut(&mut s, [60.0, 15.0, 9.0], 16.0, 3.0);
+        run(&mut s, "inspect.holes", json!({}))
+    };
+    let step = |from: f64, to: f64, d: f64| json!({"kind": "cylinder", "from": from, "to": to, "diameter": d});
+
+    let r = plate_with(json!([7.0, 14.0]));
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(2), "{r}");
+    let left = at(&r, 20.0, 15.0);
+    assert_eq!(left["stages"], json!([step(0.0, 3.0, 16.0), step(3.0, 8.0, 10.0), step(8.0, 12.0, 6.0)]), "{r}");
+    let right = at(&r, 60.0, 15.0);
+    assert_eq!(right["stages"], json!([step(0.0, 3.0, 16.0), step(3.0, 5.0, 14.0), step(5.0, 12.0, 6.0)]), "{r}");
+    assert_eq!(r["groups"][0]["stages"], left["stages"], "{r}");
+    assert_eq!(r["groups"][1]["stages"], right["stages"], "{r}");
+
+    // The same middle step on both: one specification.
+    let r = plate_with(json!([4.0, 10.0]));
+    assert_eq!(r["groups"].as_array().map(Vec::len), Some(1), "{r}");
+    assert_eq!(r["groups"][0]["quantity"], 2, "{r}");
+
+    // A plain counterbored hole is described by its counterbore: no stages.
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 4}));
+    let r = run(&mut s, "inspect.holes", json!({}));
+    assert!(at(&r, 30.0, 20.0).get("stages").is_none() && r["groups"][0].get("stages").is_none(), "{r}");
 }

@@ -1022,9 +1022,9 @@ pub struct MoveParams {
     /// unchanged. Default: true. Not used with `copy`.
     #[serde(default)]
     pub rotate_constraints: Option<bool>,
-    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines
-    /// and fit-point splines (or their copies) become drawn 3D curves that far off the plane.
-    /// Default: 0.
+    /// How far along the sketch's normal, in mm, within 1 km: in a 3D sketch the moved lines,
+    /// arcs, circles and fit-point splines (or their copies) become drawn 3D curves that far off
+    /// the plane, a circle staying one exact circle. Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
     /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
@@ -1328,8 +1328,9 @@ pub struct CircularPatternParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "PointOrId")]
     pub center: Option<PointOrId>,
-    /// How many, the original included: a whole number from 2 to 500 or a unitless expression
-    /// (kept as an expression). Left out only with `pattern`.
+    /// How many, the original included: a whole number from 1 to 500 (1 keeps the original alone,
+    /// with no copy) or a unitless expression that works out to a whole number from 2 to 500 (kept
+    /// as an expression). Left out only with `pattern`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "count_schema")]
     pub count: Option<Value>,
@@ -1757,8 +1758,11 @@ pub struct ExtendResult {
 pub struct UsedUpLine {
     /// The line that was removed.
     pub line: String,
-    /// The construction line left where it was, which the arc stays tangent to. Left out when the
-    /// arc runs on into a curve that was already tangent to the line at its far end.
+    /// The construction line left where it was, which the arc stays tangent to. Constraints that
+    /// set the line's direction or held a point on it are now on this one; those holding points
+    /// are in `released` instead when they would stop the sketch from solving or move its geometry.
+    /// Left out when the arc runs on into a curve that was already tangent to the line at its far
+    /// end: every constraint left on the line then goes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub construction: Option<String>,
 }
