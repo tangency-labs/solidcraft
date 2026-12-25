@@ -74,7 +74,7 @@ twice each.
 | | 190 parts, 570 bodies, before | after | 400 holes, before | after |
 |---|---:|---:|---:|---:|
 | Runs | 5 | 5 | 3 | 3 |
-| `mesh_plan`, summed over threads | 8.0 s | 2.1 s | | |
+| `mesh_plan`, summed over threads | 7.8 s (7.3–9.5) | 2.3 s (2.0–2.4) | | |
 | Reading (`parse`) | 5.87 s (5.79–6.00) | 6.40 s (6.12–7.45) | 0.81 s (0.81–0.83) | 0.97 s (0.94–0.99) |
 | Meshes and display plans | 2.13 s (2.08–2.73) | 0.40 s (0.35–0.46) | 0.68 s (0.67–0.68) | 0.09 s (0.07–0.09) |
 | Until all is shown | 8.03 s (7.96–8.81) | 6.82 s (6.58–7.99) | 1.50 s (1.50–1.53) | 1.08 s (1.03–1.09) |
