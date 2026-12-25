@@ -70,6 +70,10 @@ impl Tip {
     }
 }
 
+/// A side of a surface's box: the place on it of a share along it, that a step into the box;
+/// whether the way in is along u; and the way's sign.
+type Side = (fn(f64, f64) -> (f64, f64), bool, f64);
+
 /// The tip `surface` has at `point`, a corner of a face of it over `domain`: a side of `domain`
 /// lies in that one point within `tolerance`, and the surface leaves it along a cone. `None`
 /// where there is no such side, or the surface is flat there.
@@ -84,9 +88,7 @@ pub(super) fn tip_of_face(
     point: Point3,
     tolerance: f64,
 ) -> Result<Option<Tip>> {
-    // each side of the box: the place on it of the share `t`, that a step `s` into the box, and
-    // whether the way in is along u
-    let sides: [(fn(f64, f64) -> (f64, f64), bool, f64); 4] = [
+    let sides: [Side; 4] = [
         (|t, s| (t, s), false, 1.0),
         (|t, s| (t, 1.0 - s), false, -1.0),
         (|t, s| (s, t), true, 1.0),
@@ -98,8 +100,8 @@ pub(super) fn tip_of_face(
         for (tangent, share) in tangents.iter_mut().zip([0.125, 0.375, 0.625, 0.875]) {
             let uv = at(place(share, 0.0));
             let p = surface.evaluate_point(k, uv)?;
-            // (also a point that is not a number)
-            if !(p.distance(point) <= tolerance) {
+            let away = p.distance(point);
+            if away.is_nan() || away > tolerance {
                 continue 'sides;
             }
             let d = surface.evaluate(k, uv, 1, 1, EvaluateFlags::default())?;
@@ -151,7 +153,7 @@ mod tests {
         let mut s =
             SurfOfRevolution::new(k, line, Point3::ZERO, Vec3::X, Vec3::Y, domain, false).unwrap();
         s.make_nurb(k).unwrap();
-        let mut s = Surface::from(s);
+        let s = Surface::from(s);
         let domain = s.natural_uv_domain_with_nurb(k).unwrap();
         (s, domain)
     }
