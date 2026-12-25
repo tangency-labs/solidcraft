@@ -205,7 +205,7 @@ fn a_shared_part_that_leaves_out_a_thin_bore_is_an_overlap() {
             // By its measures alone too, but not all of the smaller solid: its centre lies in the bore.
             assert_eq!(by_measures(part.volume, part.centroid, a, b), None, "{what}");
             assert!(by_measures(all, part.centroid, a, b).is_some(), "{what}: the whole of it");
-            assert_eq!(first_overlap(&[a, b]).unwrap(), Some([0, 1]), "{what}");
+            assert_eq!(first_overlap(&[a, b], 0.0).unwrap(), Some([0, 1]), "{what}");
         }
     }
 }
@@ -272,15 +272,55 @@ fn the_first_solids_that_share_material_are_found() {
         ("a rod through it", rod(15.0, 4.0), true),
         ("a ball inside", sphere(v(15.0, 10.0, 5.0), 3.0).unwrap(), true),
     ] {
-        assert_eq!(first_overlap(&[&a, &b]).unwrap(), share.then_some([0, 1]), "{what}");
-        assert_eq!(first_overlap(&[&b, &a]).unwrap(), share.then_some([0, 1]), "{what}, swapped");
+        assert_eq!(first_overlap(&[&a, &b], 0.0).unwrap(), share.then_some([0, 1]), "{what}");
+        assert_eq!(first_overlap(&[&b, &a], 0.0).unwrap(), share.then_some([0, 1]), "{what}, swapped");
     }
     let far = block(200.0, 0.0, 30.0);
-    assert_eq!(first_overlap(&[&far, &a, &block(30.0, 0.0, 30.0), &rod(15.0, 4.0)]).unwrap(), Some([1, 3]));
+    assert_eq!(first_overlap(&[&far, &a, &block(30.0, 0.0, 30.0), &rod(15.0, 4.0)], 0.0).unwrap(), Some([1, 3]));
     // A body in two pieces counts as one, by its place in the list, whichever piece is met.
     let two = crate::join_apart(&[a.clone(), far.clone()]).unwrap().unwrap();
-    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0), &rod(215.0, 4.0)]).unwrap(), Some([0, 2]));
-    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)]).unwrap(), None);
+    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0), &rod(215.0, 4.0)], 0.0).unwrap(), Some([0, 2]));
+    assert_eq!(first_overlap(&[&two, &block(30.0, 0.0, 30.0)], 0.0).unwrap(), None);
+}
+
+/// Solids into each other by so little that a stitch still gives the right volume only touch, whether
+/// compared before or as pieces of one body. A post of radius 4, 20 long, sunk d into a plate of
+/// 6000 mm³ shares 16π d, 0.05 mm³ for 0.001, and a hundred-thousandth of the two is 0.07. A wire of
+/// radius 0.01 through the plate shares 0.003, but 5 deep; a sheet 0.001 thick in it 0.05, 5 deep. A
+/// ball of radius 3 sunk d shares π d² (3 - d/3); a corner of a cube 0.05 into the plate's 0.05³.
+#[test]
+fn solids_into_each_other_by_a_hair_only_touch() {
+    let up = v(0.0, 0.0, 1.0);
+    let plate = box_solid(v(0.0, 0.0, 0.0), v(30.0, 20.0, 10.0)).unwrap();
+    let post = |d: f64| cylinder(v(15.0, 10.0, 10.0 - d), up, 4.0, 20.0).unwrap();
+    let ball = |d: f64| sphere(v(15.0, 10.0, 13.0 - d), 3.0).unwrap();
+    let cube = |x: f64, y: f64, z: f64| box_solid(v(x, y, z), v(x + 10.0, y + 10.0, z + 10.0)).unwrap();
+    let wire = cylinder(v(15.0, 10.0, -5.0), up, 0.01, 20.0).unwrap();
+    let sheet = box_solid(v(5.0, 5.0, 5.0), v(15.0, 10.0, 5.001)).unwrap();
+    for (what, b, tol, share) in [
+        ("a post 0.0001 in", post(1e-4), 0.0, false),
+        ("a post 0.0001 in, tolerance 0.01", post(1e-4), 0.01, false),
+        ("a post 0.001 in: 0.05 mm³", post(1e-3), 0.0, false),
+        ("a post 0.001 in, tolerance 0.0005", post(1e-3), 5e-4, false),
+        ("a post 0.001 in, tolerance 0.01", post(1e-3), 0.01, false),
+        ("a post 0.002 in: 0.1 mm³", post(0.002), 0.0, true),
+        ("a post 0.002 in, tolerance 0.01", post(0.002), 0.01, true),
+        ("a post 0.05 in, tolerance 0.1: 2.5 mm³", post(0.05), 0.1, true),
+        ("a ball 0.003 in", ball(0.003), 0.0, false),
+        ("a ball 0.02 in", ball(0.02), 0.0, true),
+        ("a ball 0.02 in, tolerance 0.1", ball(0.02), 0.1, false),
+        ("a corner 0.05 in", cube(29.95, 19.95, 9.95), 0.0, true),
+        ("a corner 0.05 in, tolerance 0.1", cube(29.95, 19.95, 9.95), 0.1, false),
+        ("a face 0.05 in, tolerance 0.1: 5 mm³", cube(29.95, 5.0, 0.0), 0.1, true),
+        ("a wire through it", wire.clone(), 0.0, true),
+        ("a wire through it, tolerance 0.1", wire, 0.1, true),
+        ("a sheet in it, tolerance 0.1", sheet, 0.1, true),
+    ] {
+        assert_eq!(first_overlap(&[&plate, &b], tol).unwrap(), share.then_some([0, 1]), "{what}");
+        assert_eq!(first_overlap(&[&b, &plate], tol).unwrap(), share.then_some([0, 1]), "{what}, swapped");
+        let sewn = crate::stitch(&[&plate, &b], 0.0).unwrap();
+        assert_eq!(pieces_overlap(&sewn, tol).unwrap(), share, "{what}, sewn");
+    }
 }
 
 /// A stitched hollow solid's record lists its void's shell as a region of its own. Its pieces are
@@ -302,10 +342,10 @@ fn the_pieces_of_a_stitched_hollow_solid_keep_their_voids() {
             pieces_with_voids(&sewn).unwrap_or_else(|e| panic!("{what}: {e}")).iter().map(|p| crate::measure_mass(p).unwrap().volume).collect();
         got.sort_by(f64::total_cmp);
         assert!(got.len() == 2 && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-6 * w), "{what}: {got:?} against {want:?}");
-        assert!(!pieces_overlap(&sewn).unwrap(), "{what}");
+        assert!(!pieces_overlap(&sewn, 0.0).unwrap(), "{what}");
         if what == "a box" {
-            assert_eq!(first_overlap(&[&sewn, &cube(12.0, 2.0)]).unwrap(), None);
-            assert_eq!(first_overlap(&[&sewn, &cube(24.0, 2.0)]).unwrap(), Some([0, 1]));
+            assert_eq!(first_overlap(&[&sewn, &cube(12.0, 2.0)], 0.0).unwrap(), None);
+            assert_eq!(first_overlap(&[&sewn, &cube(24.0, 2.0)], 0.0).unwrap(), Some([0, 1]));
         }
     }
 }

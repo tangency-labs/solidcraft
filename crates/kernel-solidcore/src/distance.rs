@@ -858,13 +858,13 @@ pub fn interiors_disjoint(a: &Body, b: &Body) -> Option<bool> {
 /// fails on pieces that touch; where its pieces can't be told, it is compared whole. The pieces of
 /// one body are not compared with each other.
 ///
-/// Bodies that touch share no material, nor do ones into each other by no more than a stitch takes
-/// for one place (a millionth of their size, or their own tolerance where that is wider).
+/// Bodies that touch share no material, nor do ones into each other by so little that sewing them at
+/// `tol` (0: none given) still gives a body of the right volume ([`only_touch`]).
 ///
 /// # Errors
 ///
 /// The watch's or the caller's stop.
-pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
+pub fn first_overlap(bodies: &[&Body], tol: f64) -> Result<Option<[usize; 2]>> {
     let (mut pieces, mut of) = (Vec::new(), Vec::new());
     for (at, body) in bodies.iter().enumerate().filter(|(_, b)| !b.is_mesh() && !b.is_surface()) {
         let own = solid_pieces(body)?.unwrap_or_else(|| vec![(*body).clone()]);
@@ -878,7 +878,7 @@ pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
         .collect();
     pairs.sort_by_key(|&(at, ..)| at);
     for (at, a, b) in pairs {
-        if share_material(a, b)? {
+        if share_material(a, b, tol)? {
             return Ok(Some(at));
         }
     }
@@ -886,16 +886,17 @@ pub fn first_overlap(bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
 }
 
 /// Whether two pieces of `body` share material: a solid closed inside another's by a stitch of
-/// loose faces. `false` too where it could not be worked out, as for [`first_overlap`].
+/// loose faces at `tol`. `false` too where they only touch or it could not be worked out, as for
+/// [`first_overlap`].
 ///
 /// # Errors
 ///
 /// The watch's or the caller's stop.
-pub fn pieces_overlap(body: &Body) -> Result<bool> {
+pub fn pieces_overlap(body: &Body, tol: f64) -> Result<bool> {
     let Some(pieces) = solid_pieces(body)? else { return Ok(false) };
     for [i, j] in crate::ops::overlapping_piece_pairs(&pieces) {
         if let (Some(a), Some(b)) = (pieces.get(i), pieces.get(j))
-            && share_material(a, b)?
+            && share_material(a, b, tol)?
         {
             return Ok(true);
         }
@@ -980,20 +981,65 @@ fn stop(e: &KernelError) -> bool {
     crate::watch::stopped() || matches!(e, KernelError::Stopped(_))
 }
 
-/// Whether two solids share material ([`first_overlap`]).
-fn share_material(a: &Body, b: &Body) -> Result<bool> {
+/// The most material two solids that touch share, as a share of their volumes together: a stitch
+/// counts it twice, so its volume is wrong by as much.
+const TOUCH_SHARE: f64 = 1e-5;
+
+/// How far (mm) two solids that touch may be into each other whatever the tolerance.
+const TOUCH_DEPTH: f64 = 0.01;
+
+/// Whether two solids sharing the material `shared`, measured as `part`, only touch: they are into
+/// each other by no more than a stitch takes for one place anyway (a millionth of their size, or
+/// their own tolerance where that is wider), or by no more than [`TOUCH_DEPTH`] or `tol` and so
+/// little that the sewn body has the right volume. Parts of an import are often that far off.
+///
+/// The volume alone can't tell: a thin wire right through a plate shares little with it. Nor can how
+/// thick the shared part is: that wire's is as thin as the wire. So no point of it may be deeper
+/// under the skin of either solid.
+fn only_touch(part: &crate::MassMeasure, shared: &Body, (a, b): (&Body, &Body), tol: f64) -> Result<bool> {
+    let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
+    // A thin part's area is twice its face's, so it is `2 volume / area` thick.
+    if 2.0 * part.volume <= one_place * part.area {
+        return Ok(true);
+    }
+    let depth = if tol.is_finite() { tol.max(TOUCH_DEPTH) } else { TOUCH_DEPTH };
+    let (Ok(ma), Ok(mb)) = (crate::measure_mass(a), crate::measure_mass(b)) else { return Ok(false) };
+    if part.volume > TOUCH_SHARE * (ma.volume.abs() + mb.volume.abs()) {
+        return Ok(false);
+    }
+    for solid in [a, b] {
+        match deepest(shared, solid) {
+            // As deep as that, to rounding, is within it.
+            Ok(Some(d)) if d > depth * (1.0 + 1e-6) + 1e-9 => return Ok(false),
+            Err(e) if stop(&e) => return Err(e),
+            Err(e) => log::debug!("overlap: how deep two solids are into each other could not be measured: {e}"),
+            Ok(_) => {}
+        }
+    }
+    Ok(true)
+}
+
+/// How deep `shared`, material of `solid`, lies under its skin: the greatest exact distance to its
+/// faces from a corner of `shared` or a point taken on its faces. `None` where none is found.
+fn deepest(shared: &Body, solid: &Body) -> Result<Option<f64>> {
+    let mut points: Vec<[f64; 3]> = shared.record().vertices.iter().map(|v| Vec3::from(v.point).into()).collect();
+    points.extend(shared.area_samples(shared.size().max(1e-6) / 8.0, 64)?.points.iter().map(|p| p.point));
+    let faces: Vec<usize> = (0..solid.face_count()).collect();
+    Ok(solid.closest_to_points(&faces, &points)?.into_iter().flatten().map(|c| c.distance).reduce(f64::max))
+}
+
+/// Whether two solids share material when sewn at `tol` ([`first_overlap`]).
+fn share_material(a: &Body, b: &Body, tol: f64) -> Result<bool> {
     let disjoint = interiors_disjoint(a, b);
     if disjoint == Some(true) {
         return Ok(false);
     }
     // The certificate leaves most curved overlaps open: the part the two share decides. The boolean
     // can fail or misread a pair in one order of the two only (#31908), so the other is tried too.
-    let one_place = (1e-6 * a.size().max(b.size()) + 1e-6).max(a.tolerance()).max(b.tolerance());
     for (first, second) in [(a, b), (b, a)] {
         let shared = crate::validating(crate::Validation::EachStep, || crate::boolean(first, second, crate::BoolOp::Intersect)).0;
         match shared.and_then(|part| part.map(|p| crate::measure_mass(&p).map(|m| (m, p))).transpose()) {
-            // A thin part's area is twice its face's, so it is `2 volume / area` thick.
-            Ok(Some((part, body))) if 2.0 * part.volume > one_place * part.area => match misread(&part, &body, a, b) {
+            Ok(Some((part, body))) if !only_touch(&part, &body, (a, b), tol)? => match misread(&part, &body, a, b) {
                 None => return Ok(true),
                 Some(why) => log::debug!("overlap: {why}"),
             },

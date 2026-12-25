@@ -2124,7 +2124,7 @@ pub fn overlap_witness(_a: &DistanceShape, _b: &DistanceShape) -> Result<Option<
 ///
 /// # Errors
 /// Always, in the stub build: it measures no body.
-pub fn first_overlap(_bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
+pub fn first_overlap(_bodies: &[&Body], _tol: f64) -> Result<Option<[usize; 2]>> {
     refused("an overlap between bodies")
 }
 
@@ -2132,7 +2132,7 @@ pub fn first_overlap(_bodies: &[&Body]) -> Result<Option<[usize; 2]>> {
 ///
 /// # Errors
 /// Always, in the stub build: it measures no body.
-pub fn pieces_overlap(_body: &Body) -> Result<bool> {
+pub fn pieces_overlap(_body: &Body, _tol: f64) -> Result<bool> {
     refused("an overlap between a body's pieces")
 }
 
