@@ -159,6 +159,23 @@ fn rounding(chain: &Chain, inputs: &[Input]) -> f64 {
     32.0 * f64::EPSILON * steps * reach
 }
 
+/// Which inputs turn the whole chain about its start and do nothing else. No distance from the
+/// start depends on them, which rounded slopes cannot show: a search would divide them in vain.
+fn idle(chain: &Chain, measure: Measure, inputs: usize) -> Vec<bool> {
+    let mut idle = vec![measure == Measure::Distance; inputs];
+    let mut leading = true;
+    for link in chain.links() {
+        leading &= matches!(link, Link::Turn { .. });
+        if let Link::Turn { input, .. } | Link::Shift { input, .. } = *link
+            && !leading
+            && let Some(idle) = idle.get_mut(input)
+        {
+            *idle = false;
+        }
+    }
+    idle
+}
+
 /// The chain's result over `inputs`, one for each input the chain has, with `lower <= upper`. A
 /// turn takes an angle and a shift a length; the caller sees to it.
 ///
@@ -182,7 +199,18 @@ pub fn evaluate(
     if measure == Measure::Distance && nominal <= rounding {
         return Err(ChainError::NoDirection);
     }
-    let ranges: Vec<Ivl> = taken.iter().map(Enclosed::range).collect();
+    let idle = idle(chain, measure, inputs.len());
+    let ranges: Vec<Ivl> = taken
+        .iter()
+        .zip(&idle)
+        .map(|(input, idle)| {
+            if *idle {
+                Ivl::from(input.nominal)
+            } else {
+                input.range()
+            }
+        })
+        .collect();
     let search = Search {
         gap: rounding,
         work,

@@ -30,6 +30,14 @@ pub struct Closing {
     pub influences: Vec<Influence>,
 }
 
+impl Closing {
+    /// Whether the worst case is known to within rounding on both sides.
+    #[must_use]
+    pub fn is_exact(&self) -> bool {
+        self.range.max - self.reached.max <= self.rounding && self.reached.min - self.range.min <= self.rounding
+    }
+}
+
 /// What one variable adds to a closing dimension.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Influence {

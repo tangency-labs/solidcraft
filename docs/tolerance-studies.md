@@ -40,6 +40,47 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 - **`nominal_outside`** says that the nominal value is past the limit too, so tighter tolerances alone
   cannot meet the requirement.
 
+## Chains in a plane or in space
+
+An equation of the kind `chain` is a run of links. A `shift` moves along an axis by a length, a `turn`
+turns about an axis by an angle, and each is given in the frame the link before it leaves. A flat chain
+needs no axes: a shift goes along x and a turn is about z. An angle is a variable with `"unit": "deg"`.
+
+A 100 mm link that turns by ±1°:
+
+```json
+{
+  "variables": [
+    {"name": "Turn", "nominal": 0, "tolerance": 1, "unit": "deg"},
+    {"name": "Link", "nominal": 100}
+  ],
+  "closing_dimensions": [
+    {
+      "name": "x",
+      "equation": {
+        "kind": "chain",
+        "links": [{"kind": "turn", "variable": "Turn"}, {"kind": "shift", "variable": "Link"}],
+        "measure": {"kind": "along", "direction": [1, 0, 0]}
+      },
+      "requirement": {"max": 99.99}
+    }
+  ]
+}
+```
+
+x is 99.985 mm at both limits of the angle and 100 mm at 0° between them, so the requirement is
+violated. `at_max` gives the angle where that happens.
+
+- **`measure`** is what is read at the end: `{"kind": "distance"}` from the start, or the coordinate
+  `along` a direction of the frame the chain starts in. A chain that ends on its start at nominal size
+  has no distance to read; measure it along a direction.
+- **`sensitivity`** to an angle is in mm per radian. In a chain, `to_min` and `to_max` are what a
+  variable does alone, so they need not add up to the whole way.
+- **`undecided`** lists the limits that are neither proved kept nor shown passed. The worst case of a
+  chain is searched for, and a request may cost only so much work. Such a limit counts as not met:
+  `satisfied` is false. `reached` then says how far the closing dimension is known to go, while `min`
+  and `max` are never passed. Smaller tolerances or fewer variables make the search shorter.
+
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.
 

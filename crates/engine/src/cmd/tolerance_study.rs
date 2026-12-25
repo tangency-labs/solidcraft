@@ -9,15 +9,17 @@ use std::collections::BTreeMap;
 
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::{
-    self, Cause, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Requirement, Study,
-    StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
+    self, Cause, Chain, ClosingDimension, ClosingResult, Equation, Limit, Limits, Linear, Link, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES, Measure,
+    Motion, Place, Requirement, Study, StudyRefusal, Term, Undecided, Unit, Variable, Violation,
+    equation::{MAX_LINKS, MAX_TERMS},
 };
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
-    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyRequirement, StudyRequirementLimit,
-    StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyLinkInput, StudyMeasureInput, StudyReached,
+    StudyRequirement, StudyRequirementLimit, StudyUndecided, StudyUnit, StudyVariableInput, StudyVariableLimit, StudyViolation, ToleranceStudyParams,
+    ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -37,8 +39,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
-     → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}]}]",
+    "variables: [{name, nominal, unit?: mm|deg (default mm), tolerance?: ± | plus?/minus?: with sign (default 0)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]} | {kind: chain, links: [{kind: shift, variable: a length, axis?: [x,y,z] (default x)} | {kind: turn, variable: an angle, axis?: (default z)}] (1..=256, each in the frame the one before leaves), measure: {kind: distance} | {kind: along, direction: [x,y,z]}}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it; a limit that is not proved kept is undecided and not met. A variable in several terms or links is one dimension. Refusals name the row. \
+     → satisfied, closing_dimensions: [{name, nominal, min, max, reached?: {min, max}, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper|inside, size, shift}]}], undecided: [{limit, required, reached, proved}], contributions: [{variable, sensitivity: mm per mm or per radian, to_min, to_max, at_min, at_max}]}]",
 )];
 
 fn refused(why: StudyRefusal) -> EngineError {
@@ -54,7 +56,23 @@ fn variable(index: usize, input: &StudyVariableInput) -> Result<Variable> {
         (Some(_), ..) => return Err(refused("give `tolerance` or `plus`/`minus`, not both")),
         (None, plus, minus) => Limits { lower: minus.unwrap_or(0.0), upper: plus.unwrap_or(0.0) },
     };
-    Ok(Variable::new(name, input.nominal, limits))
+    let mut variable = Variable::new(name, input.nominal, limits);
+    variable.unit = match input.unit {
+        StudyUnit::Mm => Unit::Millimetre,
+        StudyUnit::Deg => Unit::Degree,
+    };
+    Ok(variable)
+}
+
+/// A link with its variable looked up by name.
+fn link(index: usize, input: &StudyLinkInput, by_name: &BTreeMap<&str, usize>, row: &str) -> Result<Link> {
+    let (motion, name, axis) = match input {
+        StudyLinkInput::Shift { variable, axis } => (Motion::Shift, variable.trim(), axis.unwrap_or([1.0, 0.0, 0.0])),
+        StudyLinkInput::Turn { variable, axis } => (Motion::Turn, variable.trim(), axis.unwrap_or([0.0, 0.0, 1.0])),
+    };
+    let &variable =
+        by_name.get(name).ok_or_else(|| bad(CMD, format!("{row}: links[{index}]: the study has no variable `{}`", study::shown(name))))?;
+    Ok(Link { motion, variable, axis })
 }
 
 /// The equation with its variables looked up by name. `row` names the closing dimension.
@@ -72,6 +90,17 @@ fn equation(input: &StudyEquationInput, by_name: &BTreeMap<&str, usize>, row: &s
                 found.push(Term { variable, coefficient: term.coefficient.unwrap_or(1.0) });
             }
             Ok(Equation::Linear(Linear { terms: found }))
+        }
+        StudyEquationInput::Chain { links, measure } => {
+            if links.len() > MAX_LINKS {
+                return Err(bad(CMD, format!("{row}: `links` accepts at most {MAX_LINKS} items")));
+            }
+            let links = links.iter().enumerate().map(|(i, l)| link(i, l, by_name, row)).collect::<Result<_>>()?;
+            let measure = match *measure {
+                StudyMeasureInput::Distance {} => Measure::Distance,
+                StudyMeasureInput::Along { direction } => Measure::Along(direction),
+            };
+            Ok(Equation::Chain(Chain { links, measure }))
         }
     }
 }
@@ -91,20 +120,29 @@ fn cause(cause: &Cause, variables: &[Variable]) -> Option<StudyCause> {
     Some(StudyCause {
         variable: variable.name.clone(),
         at: match cause.at {
-            Limit::Lower => StudyVariableLimit::Lower,
-            Limit::Upper => StudyVariableLimit::Upper,
+            Place::At(Limit::Lower) => StudyVariableLimit::Lower,
+            Place::At(Limit::Upper) => StudyVariableLimit::Upper,
+            Place::Inside(_) => StudyVariableLimit::Inside,
         },
-        size: variable.at(cause.at),
+        size: variable.size(cause.at),
         shift: cause.shift,
     })
 }
 
+fn requirement_limit(limit: Limit) -> StudyRequirementLimit {
+    match limit {
+        Limit::Lower => StudyRequirementLimit::Min,
+        Limit::Upper => StudyRequirementLimit::Max,
+    }
+}
+
+fn undecided(open: &Undecided) -> StudyUndecided {
+    StudyUndecided { limit: requirement_limit(open.limit), required: open.required, reached: open.reached, proved: open.proved }
+}
+
 fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
     StudyViolation {
-        limit: match v.limit {
-            Limit::Lower => StudyRequirementLimit::Min,
-            Limit::Upper => StudyRequirementLimit::Max,
-        },
+        limit: requirement_limit(v.limit),
         required: v.required,
         actual: v.actual,
         by: v.by,
@@ -114,24 +152,29 @@ fn violation(v: &Violation, variables: &[Variable]) -> StudyViolation {
 }
 
 fn report(dimension: &ClosingDimension, result: &ClosingResult, variables: &[Variable]) -> StudyClosingReport {
-    let ClosingResult { closing, violations } = result;
+    let ClosingResult { closing, violations, undecided: open } = result;
     StudyClosingReport {
         name: dimension.name.clone(),
         nominal: closing.nominal,
         min: closing.range.min,
         max: closing.range.max,
+        reached: (!closing.is_exact()).then_some(StudyReached { min: closing.reached.min, max: closing.reached.max }),
         requirement: dimension.requirement.map(|r| StudyRequirement { min: r.min, max: r.max }),
-        satisfied: dimension.requirement.map(|_| violations.is_empty()),
+        satisfied: dimension.requirement.map(|_| result.satisfied()),
         violations: violations.iter().map(|v| violation(v, variables)).collect(),
+        undecided: open.iter().map(undecided).collect(),
         contributions: closing
             .influences
             .iter()
             .filter_map(|i| {
+                let variable = variables.get(i.variable)?;
                 Some(StudyContribution {
-                    variable: variables.get(i.variable)?.name.clone(),
+                    variable: variable.name.clone(),
                     sensitivity: i.sensitivity,
                     to_min: i.to_min,
                     to_max: i.to_max,
+                    at_min: variable.size(i.min_at),
+                    at_max: variable.size(i.max_at),
                 })
             })
             .collect(),
@@ -156,7 +199,7 @@ fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
     let study = Study { variables, closing_dimensions };
     let results = study::evaluate(&study).map_err(refused)?;
     let reply = ToleranceStudyReply {
-        satisfied: results.iter().all(|r| r.violations.is_empty()),
+        satisfied: results.iter().all(ClosingResult::satisfied),
         closing_dimensions: study.closing_dimensions.iter().zip(&results).map(|(d, r)| report(d, r, &study.variables)).collect(),
         param_warnings: Vec::new(),
     };

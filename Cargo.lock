@@ -7167,6 +7167,7 @@ name = "solidcraft-feature-tolerance"
 version = "0.72.0"
 dependencies = [
  "cad-geom",
+ "cad-values",
  "thiserror 2.0.21",
 ]
 

@@ -38,3 +38,24 @@ fn tolerance_study_replies_with_its_schema() {
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &misspelt).is_err());
 }
+
+/// A chain's own fields, with a limit it cannot prove, keep to the schema as well.
+#[test]
+fn a_chain_replies_with_its_schema() {
+    let schema = output_schema_for::<ToleranceStudyReply>();
+    let schema = schema.as_value();
+    let turns: Vec<Value> =
+        (0..24).flat_map(|_| [json!({"kind": "turn", "variable": "Turn"}), json!({"kind": "shift", "variable": "Arm", "axis": [1, 0, 0]})]).collect();
+    let request = json!({
+        "variables": [{"name": "Arm", "nominal": 10, "tolerance": 0.1}, {"name": "Turn", "nominal": 0, "tolerance": 2, "unit": "deg"}],
+        "closing_dimensions": [
+            {"name": "Reach", "equation": {"kind": "chain", "links": turns, "measure": {"kind": "distance"}}, "requirement": {"max": 242.4}},
+            {"name": "x", "equation": {"kind": "chain", "links": turns, "measure": {"kind": "along", "direction": [1, 0, 0]}}}
+        ]
+    });
+    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request).unwrap();
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    let mut misspelt = request;
+    misspelt["closing_dimensions"][0]["equation"]["measure"] = json!({"kind": "distance", "direction": [1, 0, 0]});
+    assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &misspelt).is_err());
+}

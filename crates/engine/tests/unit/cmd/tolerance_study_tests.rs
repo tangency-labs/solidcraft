@@ -93,7 +93,10 @@ fn a_study_holds_several_closing_dimensions() {
     assert!(depth.get("satisfied").is_none() && depth.get("requirement").is_none(), "{depth:#}");
     assert_eq!((&lid["nominal"], &lid["min"], &lid["max"]), (&json!(2.0), &json!(1.75), &json!(1.875)));
     assert_eq!(lid["satisfied"], true);
-    assert_eq!(lid["contributions"][0], json!({"variable": "Housing", "sensitivity": 0.0, "to_min": 0.0, "to_max": 0.0}));
+    assert_eq!(
+        lid["contributions"][0],
+        json!({"variable": "Housing", "sensitivity": 0.0, "to_min": 0.0, "to_max": 0.0, "at_min": 30.0, "at_max": 30.5})
+    );
 }
 
 #[test]
@@ -145,4 +148,99 @@ fn a_refused_study_names_the_row_and_the_reason() {
     // A misspelt limit is refused in every check mode: ignored, it would pass for a met requirement.
     let e = refusal(&with("/closing_dimensions/0/requirement", json!({"min": 0, "maximum": 1})));
     assert!(e.contains("maximum"), "{e}");
+}
+
+/// Closing dimensions read at the end of one chain, as `(name, measure, requirement)`.
+fn chain(variables: Value, links: &Value, read: &[(&str, Value, Value)]) -> Value {
+    let dimensions: Vec<Value> = read
+        .iter()
+        .map(|(name, measure, requirement)| json!({"name": name, "equation": {"kind": "chain", "links": links, "measure": measure}, "requirement": requirement}))
+        .collect();
+    json!({"variables": variables, "closing_dimensions": dimensions})
+}
+
+/// 3 mm, then 4 mm at a relative 90°, both along the default axes (#36601): (3, 4), 5 mm away, and
+/// 0.6 mm/mm, -2.4 mm/rad and 0.8 mm/mm. The same bend about y instead leaves the plane: (3, 0, -4).
+#[test]
+fn a_chain_with_a_right_angle_ends_at_three_and_four() {
+    let variables = json!([{"name": "First", "nominal": 3}, {"name": "Bend", "nominal": 90, "unit": "deg"}, {"name": "Second", "nominal": 4}]);
+    let along = |direction: Value| json!({"kind": "along", "direction": direction});
+    let read = [
+        ("x", along(json!([1, 0, 0])), json!(null)),
+        ("y", along(json!([0, 1, 0])), json!(null)),
+        ("z", along(json!([0, 0, 1])), json!(null)),
+        ("Reach", json!({"kind": "distance"}), json!({"max": 5})),
+    ];
+    for (axis, end) in [(json!(null), [3.0, 4.0, 0.0, 5.0]), (json!([0, 2, 0]), [3.0, 0.0, -4.0, 5.0])] {
+        let links = json!([{"kind": "shift", "variable": "First"}, {"kind": "turn", "variable": "Bend", "axis": axis}, {"kind": "shift", "variable": "Second"}]);
+        let r = run(&chain(variables.clone(), &links, &read));
+        assert_eq!(r["satisfied"], true, "{r:#}");
+        for (d, want) in r["closing_dimensions"].as_array().unwrap().iter().zip(end) {
+            near(&d["nominal"], want);
+        }
+        for (c, want) in r["closing_dimensions"][3]["contributions"].as_array().unwrap().iter().zip([0.6, -2.4, 0.8]) {
+            near(&c["sensitivity"], want);
+        }
+    }
+}
+
+/// 100 mm turning by ±1° (#36601): x = 100 cos a is highest at 0°, between the limits, and
+/// y = 100 sin a runs to ±1.7452406437 mm at them.
+#[test]
+fn a_turning_link_reports_the_extreme_between_its_limits() {
+    let variables = json!([{"name": "Turn", "nominal": 0, "tolerance": 1, "unit": "deg"}, {"name": "Link", "nominal": 100}]);
+    let links = json!([{"kind": "turn", "variable": "Turn"}, {"kind": "shift", "variable": "Link"}]);
+    let along = |direction: Value| json!({"kind": "along", "direction": direction});
+    let read = [("x", along(json!([1, 0, 0])), json!({"max": 99.99})), ("y", along(json!([0, 1, 0])), json!({"min": -1.745, "max": 1.746}))];
+    let r = run(&chain(variables, &links, &read));
+    let (x, y) = (&r["closing_dimensions"][0], &r["closing_dimensions"][1]);
+    let close = |v: &Value, want: f64| assert!((v.as_f64().unwrap() - want).abs() < 1e-11, "{v} is not {want}");
+    close(&x["max"], 100.0);
+    close(&x["min"], 99.984_769_515_639_12);
+    assert_eq!((&x["contributions"][0]["at_max"], &x["satisfied"]), (&json!(0.0), &json!(false)));
+    close(&x["violations"][0]["by"], 0.01);
+    close(&y["min"], -1.745_240_643_728_351);
+    close(&y["max"], 1.745_240_643_728_351);
+    let [low] = y["violations"].as_array().unwrap().as_slice() else { panic!("{y:#}") };
+    let cause = &low["causes"][0];
+    assert_eq!((&cause["variable"], &cause["at"], &cause["size"]), (&json!("Turn"), &json!("lower"), &json!(-1.0)));
+    assert!(x.get("reached").is_none() && y.get("reached").is_none(), "{r:#}");
+}
+
+/// 24 arms of 10 mm, each turned by 0° ±60° against the one before, reach 240 mm when straight. That
+/// a limit just past 240 holds would take more work than a request may cost, so it stays open.
+#[test]
+fn a_limit_the_search_cannot_settle_is_undecided() {
+    let (mut variables, mut links) = (vec![json!({"name": "Arm", "nominal": 10})], Vec::new());
+    for i in 0..24 {
+        variables.push(json!({"name": format!("Turn {i}"), "nominal": 0, "tolerance": 60, "unit": "deg"}));
+        links.push(json!({"kind": "turn", "variable": format!("Turn {i}")}));
+        links.push(json!({"kind": "shift", "variable": "Arm"}));
+    }
+    let read = [("x", json!({"kind": "along", "direction": [1, 0, 0]}), json!({"max": 240.000_001}))];
+    let r = run(&chain(json!(variables), &json!(links), &read));
+    let d = &r["closing_dimensions"][0];
+    assert_eq!((&r["satisfied"], &d["satisfied"], &d["violations"]), (&json!(false), &json!(false), &json!([])), "{d:#}");
+    let open = &d["undecided"][0];
+    assert_eq!((&open["limit"], &open["proved"], &open["reached"]), (&json!("max"), &d["max"], &d["reached"]["max"]));
+    assert!(open["reached"].as_f64().unwrap() <= 240.0 + 1e-9 && open["proved"].as_f64().unwrap() > 240.000_001, "{open}");
+}
+
+#[test]
+fn a_refused_chain_names_the_link() {
+    let variables = json!([{"name": "Arm", "nominal": 3}, {"name": "Bend", "nominal": 90, "unit": "deg"}]);
+    let distance = json!({"kind": "distance"});
+    for (link, why) in [
+        (json!({"kind": "turn", "variable": "Bent"}), "links[1]: the study has no variable `Bent`"),
+        (json!({"kind": "shift", "variable": "Bend"}), "links[1]: a shift takes a length, but the variable is an angle"),
+        (json!({"kind": "turn", "variable": "Arm"}), "links[1]: a turn takes an angle, but the variable is a length"),
+        (json!({"kind": "shift", "variable": "Arm", "axis": [0, 0, 0]}), "links[1]: `axis` must be finite and have a length"),
+    ] {
+        let links = json!([{"kind": "shift", "variable": "Arm"}, link]);
+        let said = refusal(&chain(variables.clone(), &links, &[("End", distance.clone(), json!(null))]));
+        assert_eq!(said, format!("closing_dimensions[0] (`End`): {why}"));
+    }
+    let long = json!(vec![json!({"kind": "shift", "variable": "Arm"}); 257]);
+    let said = refusal(&chain(variables, &long, &[("End", distance, json!(null))]));
+    assert_eq!(said, "closing_dimensions[0] (`End`): `links` accepts at most 256 items");
 }
