@@ -420,6 +420,20 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
         FilletOverflowScope
     }
 }
+
+/// The overflow this thread's fillets take now ([`fillet_overflow_scope`]). Each thread has its
+/// own, so a caller that blends on other threads ([`map_on_threads`]) holds this one there.
+#[must_use]
+pub fn fillet_overflow() -> FilletOverflow {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_overflow()
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        FilletOverflow::RollPast
+    }
+}
 pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
 /// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
 pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
