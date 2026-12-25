@@ -658,6 +658,14 @@ struct Mapper<'a> {
 }
 
 impl Mapper<'_> {
+    /// `body` when the pick `v` is on that body, not nearer another one.
+    fn if_under<'b>(&self, v: &Value, body: Option<&'b str>) -> Option<&'b str> {
+        let (body, p) = (body?, crate::params::vec3(v)?);
+        let mut under = Vec::new();
+        frame_at(self.s, self.world, &self.f, p, None, Some(&mut under))?;
+        under.iter().any(|name| name == body).then_some(body)
+    }
+
     /// A picked world point as the command is to see it: in the frame of the body under it (the
     /// body named, when one is; the active component's frame when none is there), or in the
     /// sketch's frame for `Here`. `None` when `v` is not a point or stays as it is.
@@ -2547,6 +2555,8 @@ fn map_local_with_input(
                     }
                     local
                 }
+                // The target face can be on another body than the faces that `body` names (#40625).
+                Pick if id == "solid.replace_face" && *k == "target_face" => m.pick(v, m.if_under(v, body.as_deref())),
                 Pick => m.pick(v, body.as_deref()),
                 Picks
                     if let Some(bodies) = split_face_bodies

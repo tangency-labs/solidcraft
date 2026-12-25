@@ -3905,10 +3905,11 @@ fn scale_about_a_corner_or_a_face_of_a_moved_part_is_about_where_it_is_shown() {
     scale(&mut s, json!({"vertex": [100, 60, 0]}));
     plate_fills(&s, [-100.0, -60.0, 0.0], [-20.0, 0.0, 20.0], "the corner of the turned post");
 
-    // The plate moved and not the post: from 30 to 70 about the corner at 60, as the post was made.
-    let (mut s, _) = plate_and_post((false, 30.0), (false, 0.0));
+    // The plate moved and not the post: from 10 to 50 about the corner at 60, 2 * 10 - 60 to
+    // 2 * 50 - 60.
+    let (mut s, _) = plate_and_post((false, 10.0), (false, 0.0));
     scale(&mut s, json!({"vertex": [60, 0, 0]}));
-    plate_fills(&s, [0.0, 0.0, 0.0], [80.0, 60.0, 20.0], "the plate moved");
+    plate_fills(&s, [-40.0, 0.0, 0.0], [40.0, 60.0, 20.0], "the plate moved");
 }
 
 /// Every reference a Scale takes on another part is a point where that part is shown, whichever
@@ -3927,7 +3928,7 @@ fn scale_takes_every_reference_on_another_part_where_it_is_shown() {
         ("sketch", [0.0; 3], [90.0, 5.0, 0.0]),
         ("point", [60.0, 0.0, 0.0], [60.0, 0.0, 0.0]),
     ];
-    let placings = [((false, 0.0), (false, 100.0)), ((false, 30.0), (false, 0.0)), ((true, 30.0), (false, 100.0)), ((true, 30.0), (true, 100.0))];
+    let placings = [((false, 0.0), (false, 100.0)), ((false, 10.0), (false, 0.0)), ((true, 30.0), (false, 100.0)), ((true, 30.0), (true, 100.0))];
     for (plate, post) in placings {
         for active in ["root", "PartPlate", "PartPost"] {
             for (kind, [x, y, z], [bx, by, bz]) in references {
@@ -3993,8 +3994,12 @@ fn a_scale_about_a_moved_part_saved_by_0_72_0_opens_as_it_was_saved() {
 #[test]
 fn replace_face_goes_to_a_face_of_another_part_where_it_is_shown() {
     let replace = |s: &mut Session, face: Value, target: [f64; 3]| {
-        run(s, "solid.replace_face", json!({"faces": [face], "target_face": target, "body": "Plate"}));
+        run(s, "solid.replace_face", json!({"faces": [face], "target_face": target}));
     };
+    // The body named, as an edit of the feature names it, is the faces' and not the target's.
+    let (mut s, _) = plate_and_post((false, 0.0), (false, 100.0));
+    run(&mut s, "solid.replace_face", json!({"faces": [[40, 15, 5]], "target_face": [160, 5, 10], "body": "Plate"}));
+    plate_fills(&s, [0.0; 3], [160.0, 30.0, 10.0], "the body named");
     for active in ["root", "PartPlate", "PartPost"] {
         // The plate's end onto the post's near side, at 60 + 100.
         let (mut s, _) = plate_and_post((false, 0.0), (false, 100.0));

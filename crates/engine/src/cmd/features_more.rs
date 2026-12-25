@@ -802,8 +802,11 @@ fn replace_face(s: &mut Session, p: &Value) -> Result<Value> {
         Some(tp) => {
             // The same point as a picked face's when the two parts are made alike and placed apart.
             let nth = refs.iter().zip(&faces).filter(|(given, at)| !given.is_string() && **at == tp).count();
-            let on = super::face::body_under_pick(s, tp, nth);
-            let n = super::face::face_normal_in(s, tp, on.as_deref()).ok_or_else(|| bad(cmd, "the target face must be planar"))?;
+            let n = match super::face::body_under_pick(s, tp, nth) {
+                Some(body) => super::face::face_normal_in(s, tp, Some(&body)),
+                None => super::face::face_normal(s, tp),
+            };
+            let n = n.ok_or_else(|| bad(cmd, "the target face must be planar"))?;
             let mut plane = face_plane(None, Some((tp, n))).ok_or_else(|| bad(cmd, "the target face's plane"))?;
             // Seen in the target's part, and kept as the replaced faces' part has it (#40625).
             if let (Some(from), Some(to)) = (crate::frames::picked_frame_nth(tp, nth), super::face::faces_frame(s, p, refs, &faces))
