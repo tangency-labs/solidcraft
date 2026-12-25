@@ -2674,7 +2674,9 @@ impl PlaneRef {
     /// The way round a plane turned about the sketch line `about` keeps ([`PlaneRef::turning_along`]);
     /// `None` for one that keeps none, turns about something else, or is no such plane.
     pub fn along_line(&self, about: &GeoRef) -> Option<bool> {
-        match self.unreversed().0 {
+        // An attachment moves the plane it holds, which keeps its own way round.
+        let support = if let PlaneRef::Attached { base, .. } = self { base.as_ref() } else { self };
+        match support.unreversed().0 {
             PlaneRef::AtAngle { line: Some(line), along_line, .. } if line.as_ref() == about => *along_line,
             _ => None,
         }

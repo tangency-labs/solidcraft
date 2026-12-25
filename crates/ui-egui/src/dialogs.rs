@@ -15032,7 +15032,7 @@ pub(crate) fn turning_dir(app: &SolveApp, d: &Dialog, sel: &Sel, drawn: Vec3) ->
     use solidcraft_engine::doc::construct::GeoRef;
     let kept = || {
         let FeatureKind::ConstructionPlane { plane } = &app.session.doc.feature(d.editing?.0)?.kind else { return None };
-        let PlaneRef::AtAngle { line: Some(line), .. } = plane.unreversed().0 else { return None };
+        let PlaneRef::AtAngle { line: Some(line), .. } = attachment::support(plane).unreversed().0 else { return None };
         let GeoRef::SketchCurve { sketch, curve } = line.as_ref() else { return None };
         (crate::selection::curve_pick(curve, *sketch, app.session.active_sketch) == *sel).then(|| plane.along_line(line)).flatten()
     };
