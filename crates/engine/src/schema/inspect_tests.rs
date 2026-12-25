@@ -399,7 +399,7 @@ fn describe_returns_both_schemas() {
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
+    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "body", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "entry", "material"]);
@@ -427,6 +427,10 @@ fn strict_keeps_todays_errors_of_the_inspect_commands() {
         ("inspect.measure", json!({"bodies": 5})),
         ("inspect.measure", json!({"bodies": [5]})),
         ("inspect.measure", json!({"bodies": ["Nope"]})),
+        ("inspect.measure", json!({"body": 5})),
+        ("inspect.measure", json!({"body": ["Block"]})),
+        ("inspect.measure", json!({"body": "Nope"})),
+        ("inspect.measure", json!({"body": "Block", "bodies": ["Block"]})),
         ("inspect.measure", json!({"items": null})),
         ("inspect.measure", json!({"items": "x"})),
         ("inspect.measure", json!({"items": {}})),
@@ -955,6 +959,15 @@ fn measure_replies_match_its_schema() {
     for p in [json!({"bodies": ["Block"]}), json!({"bodies": "Shaft", "names_only": false}), json!({"bodies": null})] {
         matches::<MeasureResult>(id, &run(&mut s, id, p), false);
     }
+    // #40224: `body` measures that body alone, as `bodies` with its one name does. The block is
+    // 10 × 20 × 30.
+    let one = run(&mut s, id, json!({"body": "Block", "bodies": null}));
+    matches::<MeasureResult>(id, &one, false);
+    assert_eq!(one, run(&mut s, id, json!({"bodies": ["Block"]})));
+    assert_eq!(one["body_count"], 1, "{one}");
+    assert!((one["total"]["volume_mm3"].as_f64().unwrap_or_default() - 6000.0).abs() < 1e-6, "{one}");
+    assert_eq!(run(&mut s, id, json!({"body": "Block", "count_only": true})), json!({"body_count": 1}));
+    assert_eq!(run(&mut s, id, json!({"body": null}))["body_count"], 3);
     let names = run(&mut s, id, json!({"names_only": true}));
     assert_eq!(names["bodies"][0], json!({"name": "Block", "definition": "Block"}), "{names}");
     matches::<MeasureResult>(id, &names, false);

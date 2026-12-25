@@ -760,6 +760,23 @@ fn body_names_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({"anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": params::MAX_STRING_LIST}, {"type": "null"}]})
 }
 
+/// `inspect.measure`'s `body`: one name, with the handler's message for anything else.
+fn body_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::String(name) => Ok(Some(name)),
+        v => Err(D::Error::custom(whole(measure_body_not_a_name(&v)))),
+    }
+}
+
+/// What `inspect.measure` says of a `body` that is not a name.
+pub(crate) fn measure_body_not_a_name(v: &Value) -> String {
+    format!("`body` must be a body's name; it is {}", params::json_brief(v))
+}
+
+/// What `inspect.measure` says of `body` and `bodies` together.
+pub(crate) const MEASURE_BODY_AND_BODIES: &str = "give `body` or `bodies`, not both";
+
 /// `inspect.measure` counts and pages bodies, not `items`.
 pub(crate) const MEASURE_ITEMS_NO_PAGING: &str = "`count_only`, `limit` and `offset` cannot be combined with `items`";
 
@@ -1391,6 +1408,10 @@ pub struct MeasureKeys {
     #[serde(default, deserialize_with = "body_names", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "body_names_schema")]
     pub bodies: Option<Vec<String>>,
+    /// One body to measure, by name, instead of `bodies` (both together are refused). Not read
+    /// with `items`.
+    #[serde(default, deserialize_with = "body_name", skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// Give each body's name and its definition's and measure nothing. Default: false. Not read
     /// with `items`.
     #[serde(default)]
@@ -1461,6 +1482,7 @@ impl<'de> Deserialize<'de> for MeasureParams {
             }
             return Ok(MeasureParams(MeasureKeys {
                 bodies: None,
+                body: None,
                 names_only: None,
                 count_only: None,
                 limit: None,
@@ -1469,6 +1491,9 @@ impl<'de> Deserialize<'de> for MeasureParams {
                 mode: None,
                 items: Some(list.clone()),
             }));
+        }
+        if ["body", "bodies"].iter().all(|k| value.get(k).is_some_and(|v| !v.is_null())) {
+            return Err(D::Error::custom(whole(MEASURE_BODY_AND_BODIES)));
         }
         serde_path_to_error::deserialize(&value).map(MeasureParams).map_err(|e| D::Error::custom(located(&e)))
     }
