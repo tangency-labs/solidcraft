@@ -3034,6 +3034,13 @@ impl Dialog {
             && (matches!(self.kind, Kind::Move { .. }) || (matches!(self.kind, Kind::Construct { .. }) && inp.accept & selection::VERTICES != 0))
     }
 
+    /// Does the active input take sketch points, but not the origin of a finished sketch, which
+    /// isn't drawn? The view then doesn't offer that origin either, so a point drawn on it can be
+    /// picked (#40483).
+    pub(crate) fn leaves_out_sketch_origins(&self) -> bool {
+        self.active == 0 && matches!(self.kind, Kind::Loft { .. })
+    }
+
     /// Does the active input pick component occurrences rather than bodies?
     pub(crate) fn takes_components(&self) -> bool {
         self.active == 0
@@ -3268,8 +3275,7 @@ impl Dialog {
         // Finished sketches do not draw their origin. Do not let that invisible
         // hit steal a loft section pick from the face or profile behind it.
         // Explicit sketch points (including circle centres) remain apex picks.
-        if self.active == 0
-            && matches!(self.kind, Kind::Loft { .. })
+        if self.leaves_out_sketch_origins()
             && let Hit::SketchPoint { sketch, id, .. } = h
             && id == "origin"
             && s.active_sketch != Some(*sketch)

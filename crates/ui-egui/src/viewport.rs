@@ -7964,6 +7964,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let accept = app.dialog.as_ref().and_then(|d| d.active_input()).map_or(0, |i| i.accept);
     let wants_points = accept & crate::selection::POINTS != 0;
     let move_points = accept == crate::dialogs_move::PLACEMENT_POINTS;
+    let no_origins = app.dialog.as_ref().is_some_and(|d| d.leaves_out_sketch_origins());
     let wire_nodes = picking_3d_curve_points(app);
     // An input that takes only points of other sketches (Project, #13246) is offered those and
     // not the active sketch's own, which it can't take.
@@ -8045,8 +8046,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let locked_points = ss.sketch.locked_points();
         for (index, (p, locked)) in ss.sketch.points.iter().zip(locked_points.iter().copied()).enumerate() {
-            // A finished sketch does not draw its own origin point.
-            if (move_points && p.id == "origin")
+            // A finished sketch does not draw its own origin point. Offered to an input that
+            // refuses it, it would take the place of a point drawn on it.
+            if (p.id == "origin" && (move_points || (no_origins && !active)))
                 || (!visible.takes(p) && !selected_handles.contains(&index))
                 || shown.as_ref().is_some_and(|f| !f.takes(p))
             {
