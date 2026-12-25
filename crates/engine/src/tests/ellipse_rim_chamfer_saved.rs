@@ -43,9 +43,10 @@ fn rounded_ellipse_plate(thick: f64, r: f64) -> f64 {
 }
 
 /// #39533: a flat sheet cut by an ellipse, thickened, with a round all along one rim. The wall was
-/// ruled between two rims that ran at different paces, so it was creased along the joints of the
-/// fitted ellipse, and the round's definition covered a strip at each crease twice: the 1 mm round
-/// measured 742.8152 mm3, not 742.8109 (5.8e-6 of it), and the 0.5 mm one was 4.6e-7 off.
+/// ruled between two fits of the ellipse with joints at slightly different places, which the ruling
+/// moved onto each other, so the wall was creased along them and the round's definition covered a
+/// strip at each crease twice: the 1 mm round measured 742.8152 mm3, not 742.8109 (5.8e-6 of it),
+/// and the 0.5 mm one was 4.6e-7 off.
 #[test]
 fn a_round_along_an_ellipse_cut_plate_takes_off_what_it_should() {
     for r in [0.5, 1.0] {

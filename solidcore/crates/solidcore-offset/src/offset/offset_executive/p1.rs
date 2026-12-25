@@ -4286,7 +4286,7 @@ impl OffsetExecutive {
                             uv_tol,
                         )?;
                         // Not upstream (solidcraft#39533): the edges a sheet's side walls
-                        // are ruled between run at one pace on a flat face.
+                        // are ruled between have the same knots on a flat face.
                         if self.create_offset_solid() {
                             translate_flat_rim(
                                 kernel.kernel(),
@@ -4419,18 +4419,23 @@ fn keep_source_tolerances(
 /// (Not upstream, solidcraft#39533.) Gives `offset_edge` of `result`, the offset of the open
 /// edge `original_edge` of the flat face `face`, the original's own curve, moved with the
 /// plane: the offset of a plane is the plane moved along its normal, and so is every curve on
-/// it. The curve the offset face was made with is lifted from the face's UV trim curve, which
-/// lies along the edge's own but need not run at its pace: a rim cut along a fitted ellipse
-/// changes its pace at the fit's joints, its UV trim does not, and points at one parameter lay
-/// 0.01 apart. A side wall is ruled between the two edges at one parameter
-/// ([`OffsetExecutive::build_side_wall_of_edgeuse`]), so it was creased along each joint
-/// between its two ends (by 5e-4 rad there), smooth as both edges are, and a round along it
-/// had two contacts on either side of a crease and covered the strip between them twice.
-/// Moved as it is, the edge makes the wall the exact extrusion of the rim.
+/// it. The curve the offset face was made with is fitted anew to the face's UV trim curve lifted
+/// onto the offset plane. It runs at the original's pace (1e-5 apart at one parameter on an
+/// ellipse of half axes 12 and 4), but its joints lie at other parameters. A side wall is ruled
+/// between the two edges ([`OffsetExecutive::build_side_wall_of_edgeuse`]), and the ruled surface
+/// takes joints of the two within a thousandth of the parameter range for one, moved to their
+/// average (`make_compatible_knot_tol`). That changes each edge's pace from joint to joint, up to
+/// 0.006 there, so the wall was creased along its joints, smooth as both edges are, and a round
+/// along it had two contacts on either side of a crease and covered the strip between them twice.
+/// With the original's own joints on both edges none moves, and the wall is the exact extrusion
+/// of the rim.
 ///
-/// Only a B-spline runs at a pace of its own; a line's or a conic's lifted copy is its moved
-/// copy. An offset edge that is a piece of the original, or runs the other way, keeps the
-/// curve it has: its interval, ends or start tangent are not the original's.
+/// Only a B-spline has joints of its own: a line's or a conic's ends are its only ones, which
+/// every fit shares. An offset edge that is a piece of the original, or runs the other way, keeps
+/// the curve it has: its interval, ends or start tangent are not the original's. Where a rim
+/// crosses a crease between two flat faces, its offset is lengthened or cut back at the crease
+/// after this (`close_loop_gaps`), so the two edges differ in range and that stretch of wall can
+/// still be creased.
 ///
 /// # Errors
 ///
