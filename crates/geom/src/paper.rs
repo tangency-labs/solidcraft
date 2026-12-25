@@ -69,6 +69,7 @@ use cad_values::{Region2, Seg2, Vec2};
 
 pub mod annotate;
 pub mod clip;
+pub mod compare;
 pub mod cubic_pieces;
 pub mod grid;
 pub mod line;

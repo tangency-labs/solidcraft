@@ -16,6 +16,7 @@
 //! cost is bounded by [`Work`]: past it the answer is [`TooDetailed`], never a long wait.
 
 use std::collections::{BTreeMap, HashMap};
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2};
 
@@ -54,7 +55,7 @@ const MOST_ALIKE: usize = 8;
 /// The most moves tried.
 const MOST_MOVES: usize = 3;
 /// How far from straight on two curves may meet and still be one line: 1 degree.
-const STRAIGHT_ON: f64 = std::f64::consts::PI / 180.0;
+const STRAIGHT_ON: f64 = PI / 180.0;
 
 impl Work {
     /// `steps` of it.
@@ -167,25 +168,209 @@ pub fn best_aligned(
     Ok(best)
 }
 
-/// Three points of a run of text on its baseline: its start, its middle and its end, `reach` along
-/// the baseline from `origin` at `angle`.
-pub fn baseline(origin: Vec2, angle: f64, reach: f64) -> [Vec2; 3] {
-    let along = Vec2::from_angle(angle) * reach;
-    [origin, origin + along * 0.5, origin + along]
+/// Where a run of text stands: its baseline, from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Baseline {
+    /// Where the text starts.
+    pub start: Vec2,
+    /// Where it ends.
+    pub end: Vec2,
 }
 
-/// How a text moved from `old` to `new` ([`baseline`]): the least of its start's, its middle's and
-/// its end's moves, as a text that grew keeps the one it is aligned by.
-pub fn text_move(old: &[Vec2; 3], new: &[Vec2; 3]) -> Vec2 {
-    let moves = old.iter().zip(new).map(|(a, b)| *b - *a);
-    moves
+impl Baseline {
+    /// The baseline that reaches `reach` from `origin` at `angle`.
+    pub fn new(origin: Vec2, angle: f64, reach: f64) -> Baseline {
+        Baseline {
+            start: origin,
+            end: origin + Vec2::from_angle(angle) * reach,
+        }
+    }
+
+    /// Its middle.
+    pub fn middle(&self) -> Vec2 {
+        self.start.lerp(self.end, 0.5)
+    }
+
+    /// Moved by `by`.
+    pub fn shifted(&self, by: Vec2) -> Baseline {
+        Baseline {
+            start: self.start + by,
+            end: self.end + by,
+        }
+    }
+
+    /// How the text moved to `new`: the least of its start's, its middle's and its end's moves, as a
+    /// text that grew keeps the one it is aligned by.
+    pub fn move_to(&self, new: &Baseline) -> Vec2 {
+        [
+            new.start - self.start,
+            new.middle() - self.middle(),
+            new.end - self.end,
+        ]
+        .into_iter()
         .min_by(|a, b| a.len2().total_cmp(&b.len2()))
         .unwrap_or(Vec2::ZERO)
+    }
+
+    /// Whether `new` starts and ends within `tol` of it.
+    pub fn is_at(&self, new: &Baseline, tol: f64) -> bool {
+        self.start.dist(new.start) <= tol && self.end.dist(new.end) <= tol
+    }
+
+    /// How far on from its end `next` starts, when `next` runs on along the same line: at most `most`
+    /// from it, either way.
+    pub fn gap_to(&self, next: &Baseline, most: f64) -> Option<f64> {
+        let along = (self.end - self.start).normalized()?;
+        let to = next.start - self.end;
+        let gap = to.dot(along);
+        let level = |p: Vec2| along.cross(p).abs() <= EPS.max(most * 1e-3);
+        (gap.abs() <= most && level(to) && level(next.end - next.start)).then_some(gap)
+    }
+}
+
+/// Pairs of a point of `old` and one of `new` at most `reach` apart, by place in each: each point in
+/// one pair at most, the closest pairs first.
+pub fn nearest_pairs(
+    old: &[Vec2],
+    new: &[Vec2],
+    reach: f64,
+    work: &mut Work,
+) -> Result<Vec<(usize, usize)>, TooDetailed> {
+    let cell = reach.max(LEAST_CELL_MM);
+    let mut there: HashMap<Cell, Vec<(usize, Vec2)>> = HashMap::new();
+    for (at, p) in new.iter().enumerate() {
+        there.entry(cell_of(*p, cell)).or_default().push((at, *p));
+    }
+    let mut close = Vec::new();
+    for (at, p) in old.iter().enumerate() {
+        for c in around(cell_of(*p, cell)) {
+            work.spend(1)?;
+            for (other, q) in there.get(&c).into_iter().flatten() {
+                work.spend(1)?;
+                let apart = p.dist(*q);
+                if apart <= reach {
+                    close.push((apart, at, *other));
+                }
+            }
+        }
+    }
+    close.sort_by(|a, b| a.0.total_cmp(&b.0).then((a.1, a.2).cmp(&(b.1, b.2))));
+    let (mut used, mut taken) = (vec![false; old.len()], vec![false; new.len()]);
+    let mut pairs = Vec::new();
+    for (_, a, b) in close {
+        if let (Some(used), Some(taken)) = (used.get_mut(a), taken.get_mut(b))
+            && !*used
+            && !*taken
+        {
+            (*used, *taken) = (true, true);
+            pairs.push((a, b));
+        }
+    }
+    Ok(pairs)
+}
+
+/// `lines` with the gaps cut into them closed, as a centre line runs on behind the text it is cut
+/// for: the straight pieces along one line as one, from the first end to the last, and the arcs of
+/// one circle as one arc round all but the widest gap, or as the whole circle when that gap is less
+/// than a quarter of it.
+pub fn without_gaps(
+    lines: &[DrawnLine],
+    tol: f64,
+    work: &mut Work,
+) -> Result<Vec<DrawnLine>, TooDetailed> {
+    let mut out: Vec<DrawnLine> = Vec::new();
+    for line in lines {
+        let mut whole = *line;
+        // Each line it goes on from is taken in, and what they make together looked for again.
+        let mut at = 0;
+        while let Some(other) = out.get(at) {
+            work.spend(PAIR_STEPS)?;
+            match one_line(other, &whole, tol) {
+                Some(both) => {
+                    whole.seg = both;
+                    out.swap_remove(at);
+                    at = 0;
+                }
+                None => at += 1,
+            }
+        }
+        out.push(whole);
+    }
+    for line in &mut out {
+        if let Seg2::Arc { sweep, .. } = &mut line.seg
+            && TAU - sweep.abs() < FRAC_PI_2
+        {
+            *sweep = TAU;
+        }
+    }
+    Ok(out)
+}
+
+/// The one line or arc that `a` and `b`, drawn alike, are pieces of, with what is between them.
+fn one_line(a: &DrawnLine, b: &DrawnLine, tol: f64) -> Option<Seg2> {
+    if a.style != b.style {
+        return None;
+    }
+    match (a.seg, b.seg) {
+        (Seg2::Line { a: p, b: q }, Seg2::Line { a: r, b: s }) => {
+            let ends = [p, q, r, s];
+            let (long, from) = if p.dist(q) >= r.dist(s) {
+                (q - p, p)
+            } else {
+                (s - r, r)
+            };
+            let along = long.normalized()?;
+            if ends.iter().any(|end| along.cross(*end - from).abs() > tol) {
+                return None;
+            }
+            let by = |p: &&Vec2, q: &&Vec2| along.dot(**p).total_cmp(&along.dot(**q));
+            Some(Seg2::Line {
+                a: *ends.iter().min_by(by)?,
+                b: *ends.iter().max_by(by)?,
+            })
+        }
+        (
+            Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep,
+            },
+            Seg2::Arc {
+                center: other,
+                radius: other_radius,
+                start: from,
+                sweep: turn,
+            },
+        ) if center.dist(other) <= tol && (radius - other_radius).abs() <= tol => {
+            // Both turning anticlockwise, the second one's start and end counted from the first's.
+            let (start, sweep) = (start + sweep.min(0.0), sweep.abs());
+            let (from, turn) = (from + turn.min(0.0), turn.abs());
+            let ahead = (from - start).rem_euclid(TAU);
+            // Round from the first on to the second's end, or from the second on to the first's.
+            let on = sweep.max(ahead + turn);
+            let back = turn.max(TAU - ahead + sweep);
+            let (start, sweep) = if on <= back {
+                (start, on)
+            } else {
+                (from, back)
+            };
+            Some(Seg2::Arc {
+                center,
+                radius,
+                start,
+                sweep: sweep.min(TAU),
+            })
+        }
+        _ => None,
+    }
 }
 
 /// A straight piece or an arc of a set: a line of it, or one chord of a line that is another curve.
 struct Piece {
     seg: Seg2,
+    /// The box round it, grown by the tolerance: what is outside isn't within that of it.
+    near: Aabb2,
     /// The place of its line in the set.
     line: usize,
     style: u32,
@@ -201,7 +386,8 @@ impl Pieces {
     fn of(lines: &[DrawnLine], tol: f64, work: &mut Work) -> Result<Pieces, TooDetailed> {
         let mut list = Vec::with_capacity(lines.len());
         for (line, DrawnLine { seg, style }) in lines.iter().enumerate() {
-            let piece = |seg| Piece {
+            let piece = |seg: Seg2| Piece {
+                near: seg.bounds().inflated(tol + EPS),
                 seg,
                 line,
                 style: *style,
@@ -323,7 +509,7 @@ impl Side {
         // Which piece last met each piece of the other set, so it is met once.
         let mut met = vec![usize::MAX; others.list.len()];
         for (at, piece) in pieces.list.iter().enumerate() {
-            let mut near = Vec::new();
+            let (mut near, bounds) = (Vec::new(), piece.seg.bounds());
             for c in boxes(&piece.seg, cell).flat_map(|b| cells(&b.inflated(tol), cell)) {
                 work.spend(1)?;
                 for other in grid.in_cell(c) {
@@ -332,7 +518,9 @@ impl Side {
                         && *last != at
                     {
                         *last = at;
-                        near.push(there);
+                        if there.near.meets(&bounds) {
+                            near.push(there);
+                        }
                     }
                 }
             }
@@ -509,7 +697,7 @@ fn at_angles(seg: &Seg2, angle: f64, cos: f64) -> Vec<f64> {
     let half = det::acos(cos);
     let turned = |at: f64| (at - start) * sweep.signum();
     [angle - half, angle + half]
-        .map(|at| turned(at).rem_euclid(std::f64::consts::TAU) / sweep.abs())
+        .map(|at| turned(at).rem_euclid(TAU) / sweep.abs())
         .to_vec()
 }
 
@@ -681,7 +869,6 @@ fn likely_moves(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::f64::consts::{PI, TAU};
 
     const TOL: f64 = 0.02;
 
@@ -947,6 +1134,23 @@ mod tests {
         );
     }
 
+    /// Hatching: 249 lines closer together than they are long, one of them longer than it was. Those
+    /// whose boxes don't meet cost a step, so a sheet full of it stays within a command's work.
+    #[test]
+    fn dense_hatching_costs_a_step_a_pair() {
+        let hatch = |by: f64| -> Vec<DrawnLine> {
+            let long = |k: usize| if k == 7 { 15.0 + by } else { 15.0 };
+            (0..249)
+                .map(|k| (long(k), 0.08 * k as f64))
+                .map(|(x, y)| line((0.0, y), (x, y)))
+                .collect()
+        };
+        let mut work = work();
+        let (by, found) = best_aligned(&hatch(0.0), &hatch(0.5), TOL, &mut work).unwrap();
+        assert_eq!((by, found.removed, found.added), (Vec2::ZERO, 0, 1));
+        assert!(work.left() > 9_000_000, "{work:?}");
+    }
+
     #[test]
     fn nothing_against_something_is_all_of_it() {
         assert_eq!(counts(&[], &[]), (0, 0, 0));
@@ -959,18 +1163,91 @@ mod tests {
 
     #[test]
     fn a_text_that_grew_keeps_the_end_it_is_aligned_by() {
-        let old = baseline(Vec2::new(10.0, 5.0), 0.0, 8.0);
-        for (origin, reach) in [(10.0, 20.0), (4.0, 20.0), (-2.0, 20.0)] {
+        let old = Baseline::new(Vec2::new(10.0, 5.0), 0.0, 8.0);
+        for origin in [10.0, 4.0, -2.0] {
             // From its start, about its middle and up to its end.
-            assert_eq!(
-                text_move(&old, &baseline(Vec2::new(origin, 5.0), 0.0, reach)),
-                Vec2::ZERO
-            );
+            let new = Baseline::new(Vec2::new(origin, 5.0), 0.0, 20.0);
+            assert_eq!(old.move_to(&new), Vec2::ZERO);
+            assert!(!old.is_at(&new, TOL));
         }
-        let up = text_move(&old, &baseline(Vec2::new(10.0, 10.0), 0.0, 20.0));
-        assert_eq!(up, Vec2::new(0.0, 5.0));
+        let up = Baseline::new(Vec2::new(10.0, 10.0), 0.0, 20.0);
+        assert_eq!(old.move_to(&up), Vec2::new(0.0, 5.0));
         // Upwards, its end is above its start.
-        let end = baseline(Vec2::ZERO, PI / 2.0, 3.0)[2];
-        assert!(end.dist(Vec2::new(0.0, 3.0)) < 1e-12);
+        let up = Baseline::new(Vec2::ZERO, FRAC_PI_2, 3.0);
+        assert!(up.end.dist(Vec2::new(0.0, 3.0)) < 1e-12);
+    }
+
+    #[test]
+    fn a_run_goes_on_along_the_line_of_the_one_before() {
+        let first = Baseline::new(Vec2::new(10.0, 5.0), 0.3, 8.0);
+        let next = Baseline::new(first.start + Vec2::from_angle(0.3) * 8.5, 0.3, 4.0);
+        assert!((first.gap_to(&next, 1.0).unwrap() - 0.5).abs() < 1e-12);
+        assert_eq!(first.gap_to(&next, 0.4), None);
+        assert_eq!(first.gap_to(&next.shifted(Vec2::new(0.0, 1.0)), 2.0), None);
+        assert_eq!(
+            first.gap_to(&Baseline::new(next.start, 0.4, 4.0), 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn points_pair_with_the_nearest_within_reach() {
+        let p = |x: f64| Vec2::new(x, 1.0);
+        // 10 is nearest to 11, so 8 takes what is left within reach of it, and 40 nothing.
+        let pairs = |reach| {
+            nearest_pairs(
+                &[p(8.0), p(10.0), p(40.0)],
+                &[p(11.0), p(4.5), p(50.0)],
+                reach,
+                &mut work(),
+            )
+            .unwrap()
+        };
+        assert_eq!(pairs(4.0), [(1, 0), (0, 1)]);
+        assert_eq!(pairs(2.0), [(1, 0)]);
+        assert_eq!(pairs(20.0), [(1, 0), (0, 1), (2, 2)]);
+    }
+
+    #[test]
+    fn a_centre_line_runs_on_behind_what_it_is_cut_for() {
+        let whole = |lines: &[DrawnLine]| without_gaps(lines, TOL, &mut work()).unwrap();
+        // A cross cut twice along one arm: its two lines again.
+        let cross = [
+            line((0.0, -5.0), (0.0, 5.0)),
+            line((-5.0, 0.0), (-2.0, 0.0)),
+            line((3.0, 0.0), (5.0, 0.0)),
+            line((2.5, 0.0), (-1.0, 0.0)),
+        ];
+        assert_eq!(whole(&cross), [cross[0], line((-5.0, 0.0), (5.0, 0.0))]);
+        // Beside each other, or of another style, they stay two.
+        let two = [
+            cross[1],
+            line((3.0, 0.1), (5.0, 0.1)),
+            DrawnLine {
+                style: 1,
+                ..cross[2]
+            },
+        ];
+        assert_eq!(whole(&two), two);
+        // A pitch circle cut in three places is the circle, a half of one cut once is the half.
+        let round = |start, sweep| arc((1.0, 2.0), 20.0, start, sweep);
+        let sweep = |lines: &[DrawnLine]| match whole(lines).as_slice() {
+            [
+                DrawnLine {
+                    seg: Seg2::Arc { start, sweep, .. },
+                    ..
+                },
+            ] => (*start, *sweep),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(
+            sweep(&[round(0.1, 1.9), round(6.2, -2.0), round(2.1, 2.0)]).1,
+            TAU
+        );
+        let (start, turn) = sweep(&[round(PI, -1.5), round(0.0, 1.5)]);
+        assert!(
+            start.abs() < 1e-12 && (turn - PI).abs() < 1e-12,
+            "{start} {turn}"
+        );
     }
 }
