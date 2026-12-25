@@ -1,4 +1,3 @@
-use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 
 use super::{RoundSet, delete_rounds, rounds_up_to};
