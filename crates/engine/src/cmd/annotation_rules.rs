@@ -13,12 +13,12 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
-use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
+use cad_geom::affine::{PARALLEL_ANGLE, directions_parallel, distance_along, line_plane_angle_deg, lines_angle_deg, on_body_tolerance};
 use cad_geom::axis_geom::direction_in_plane;
 use cad_geom::loop_lines::{foot, parallel};
 use cad_geom::vector::direction_between;
 use solidcraft_doc::annotations::{AnnotationPlane, ModelControls};
-use solidcraft_doc::drawing::dimension::{EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
+use solidcraft_doc::drawing::dimension::{EdgePick, EdgePoints, ModelEdge, ModelFace, Reference, ReferencePart, ReferenceShape};
 use solidcraft_doc::{Document, Mat};
 use solidcraft_geom::gdt::{Characteristic, Standard, ZoneShape};
 use solidcraft_geom::{PlaneGeom, Vec2Geom};
@@ -87,7 +87,12 @@ pub(crate) enum Shape {
 #[derive(Clone, Debug, PartialEq)]
 enum Place {
     Model(ReferencePart),
-    Dimension(u64, String),
+    Dimension {
+        plane: u64,
+        constraint: String,
+        /// What it measures on the model ([`measured`]), empty where that isn't told.
+        measured: Vec<ReferencePart>,
+    },
 }
 
 /// A datum feature a frame names, or could name.
@@ -180,9 +185,14 @@ pub(super) fn fix(kind: CheckKind) -> String {
 impl Element {
     const UNKNOWN: Element = Element { shape: Shape::Unknown, place: None };
 
-    /// The same face, edge or dimension as `other`.
+    /// The same face, edge or dimension as `other`, or another dimension of the same wall, round edge
+    /// or pair of flat faces, on this plane or another.
     fn is(&self, other: &Element) -> bool {
-        self.place.is_some() && self.place == other.place
+        match (&self.place, &other.place) {
+            (Some(Place::Dimension { measured: a, .. }), Some(Place::Dimension { measured: b, .. })) if !a.is_empty() && a == b => true,
+            (Some(a), Some(b)) => a == b,
+            _ => false,
+        }
     }
 
     /// The one direction it has: a flat element's normal (`true`), a straight or round one's axis
@@ -409,7 +419,10 @@ pub(crate) fn element(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, cont
         ModelControls::Face { face, .. } => found(Reference::Face(face)).unwrap_or(Element::UNKNOWN),
         ModelControls::Edge { edge, .. } => found(Reference::Edge(edge)).unwrap_or(Element::UNKNOWN),
         ModelControls::Dimension { constraint } => {
-            Element { shape: size(s, plane, now, constraint).unwrap_or(Shape::Unknown), place: Some(Place::Dimension(plane.id, constraint.clone())) }
+            let shape = size(s, plane, now, constraint);
+            let measured = shape.and_then(|_| measured(s, plane, now, constraint)).unwrap_or_default();
+            let place = Place::Dimension { plane: plane.id, constraint: constraint.clone(), measured };
+            Element { shape: shape.unwrap_or(Shape::Unknown), place: Some(place) }
         }
     }
 }
@@ -462,16 +475,51 @@ fn size(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) 
         ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => {
             Some(Shape::Diameter(round_axis(s, &shown, plane, sketch, &frame, c)))
         }
-        ConstraintKind::LinearDiameter { p, l, .. } => Some(Shape::Diameter(centre_line_axis(s, &shown, plane, sketch, &frame, p, l))),
+        ConstraintKind::LinearDiameter { p, l, .. } => {
+            Some(Shape::Diameter(about_centre_line(s, &shown, plane, sketch, &frame, p, l).map(|(_, axis)| axis)))
+        }
         _ => {
-            let Span { along, ends, .. } = span(s, &shown, plane, sketch, kind, &frame)?;
+            let (along, [(first, _), _]) = width(s, &shown, plane, sketch, kind, &frame)?;
             // Through the part, not straight from the plane: the faces and axes it is judged against are
             // where the design has the part, and it can be shown turned from there.
-            let [first, _] = &ends;
-            let way = solidcraft_doc::apply_vector(&first.placed, solidcraft_doc::apply_vector(&first.own, along));
-            ends.iter().all(|end| ends_on_a_flat_face(s, end, along)).then_some(Shape::Width(way))
+            Some(Shape::Width(solidcraft_doc::apply_vector(&first.placed, solidcraft_doc::apply_vector(&first.own, along))))
         }
     }
+}
+
+/// What the size `constraint` of `plane` measures on the model, the same from every plane: the wall or
+/// the round edge that has the diameter ([`solidcraft_doc::Document::round_part`]), or the two flat faces
+/// of a width in one order. They are found by the names of what was picked, and the number has to be the
+/// one the model has there. `None` where that isn't one wall, one edge or one face at each end.
+fn measured(s: &Session, plane: &AnnotationPlane, now: &PlaneNow, constraint: &str) -> Option<Vec<ReferencePart>> {
+    let sketch = &now.sketch;
+    let kind = &sketch.constraints.iter().find(|c| c.id == constraint)?.kind;
+    let (shown, frame) = shown_on(s, plane)?;
+    let (round, radius) = match *kind {
+        ConstraintKind::Radius { c, value } => (round_curve(s, sketch, c)?, value),
+        ConstraintKind::Diameter { c, value } => (round_curve(s, sketch, c)?, value / 2.0),
+        ConstraintKind::LinearDiameter { p, l, value } => (about_centre_line(s, &shown, plane, sketch, &frame, p, l)?.0, value / 2.0),
+        _ => return faces_apart(s, width(s, &shown, plane, sketch, kind, &frame)?, kind.value()?.abs()),
+    };
+    s.doc.round_part(&s.model, round.reference(), radius.abs()).map(|part| vec![part])
+}
+
+/// The flat faces at the two ends of a width, as [`width`] gives them, in one order whichever end comes
+/// first. `None` where an end is on more than one, or they aren't `apart` from each other.
+fn faces_apart(s: &Session, (along, ends): (Vec3, [(End<'_>, Vec<usize>); 2]), apart: f64) -> Option<Vec<ReferencePart>> {
+    let state = s.model.state();
+    let [one, other] = ends.map(|(end, faces)| {
+        let [index] = *faces.as_slice() else { return None };
+        let face = s.doc.face_reference(&s.model, &EdgePick::Index { body: end.body.to_owned(), index }, link_path(end.link)).ok()?;
+        let (part, _) = s.doc.reference_shape(&s.model, Reference::Face(&face))?;
+        let at = solidcraft_doc::apply_point(&solidcraft_doc::mat_inverse(&end.own)?, end.at);
+        Some((part, at, on_body_tolerance(state.body(end.body)?.body.size())))
+    });
+    let ((one, from, reach), (other, to, other_reach)) = (one?, other?);
+    let mut faces = vec![one, other];
+    faces.sort_unstable();
+    let found = distance_along(from.into(), along.into(), to.into()).abs();
+    ((found - apart).abs() <= reach.max(other_reach)).then_some(faces)
 }
 
 /// The design with each part where it is shown, also after a move that isn't captured yet, and
@@ -518,11 +566,42 @@ fn round_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &S
     }
 }
 
-/// The axis, in the design's frame, of the round face or edge that point `p` of `plane`'s sketch is
-/// projected from, where line `l` there shows that axis: what a diameter from `p` about `l` is round
-/// about. An axis that leans out of the plane is shown by its shadow there, and one square to the plane
-/// by no line. `None` where the line lies elsewhere, or nothing round is at the point.
-fn centre_line_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &Sketch, frame: &Plane, p: usize, l: usize) -> Option<Vec3> {
+/// A face or an edge of the model that a diameter is on, by its name there.
+enum Round {
+    Face(ModelFace),
+    Edge(ModelEdge),
+}
+
+impl Round {
+    fn reference(&self) -> Reference<'_> {
+        match self {
+            Round::Face(face) => Reference::Face(face),
+            Round::Edge(edge) => Reference::Edge(edge),
+        }
+    }
+}
+
+/// The edge of the model that curve `c` of `sketch` shows, or the face it is in the outline of where the
+/// link has no name for the edge.
+fn round_curve(s: &Session, sketch: &Sketch, c: usize) -> Option<Round> {
+    let link = sketch.link(sketch.curves.get(c)?.link.as_deref()?)?;
+    let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
+    model_edge(s, sketch, link, body, c).map(Round::Edge).or_else(|| model_face(s, link, body).map(Round::Face))
+}
+
+/// The round face or edge that point `p` of `plane`'s sketch is projected from, with its axis in the
+/// design's frame, where line `l` there shows that axis: what a diameter from `p` about `l` is on and
+/// round about. An axis that leans out of the plane is shown by its shadow there, and one square to the
+/// plane by no line. `None` where the line lies elsewhere, or nothing round is at the point.
+fn about_centre_line(
+    s: &Session,
+    shown: &Document,
+    plane: &AnnotationPlane,
+    sketch: &Sketch,
+    frame: &Plane,
+    p: usize,
+    l: usize,
+) -> Option<(Round, Vec3)> {
     let (a, b) = super::sketch::line_pts(sketch, l)?;
     let link = sketch.link(sketch.points.get(p)?.link.as_deref()?)?;
     let (LinkSource::Edge { body, .. } | LinkSource::Face { body, .. }) = &link.source else { return None };
@@ -530,20 +609,24 @@ fn centre_line_axis(s: &Session, shown: &Document, plane: &AnnotationPlane, sket
     let seen = into_plane(s, shown, plane, link, body)?;
     let reach = on_body_tolerance(s.model.state().body(body)?.body.size());
     let along = direction_between(frame.to_world(a).into(), frame.to_world(b).into())?;
-    let drawn = |(at, axis): &(Vec3, Vec3)| {
-        let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, *at)));
-        let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, *axis));
+    let drawn = |at: Vec3, axis: Vec3| {
+        let at = frame.to_local(solidcraft_doc::apply_point(&seen, solidcraft_doc::apply_point(&own, at)));
+        let axis = solidcraft_doc::apply_vector(&seen, solidcraft_doc::apply_vector(&own, axis));
         let shadow = direction_in_plane(frame, axis).map(|way| frame.dir_to_world(way));
         shadow.is_some_and(|way| directions_parallel(way.into(), along, PARALLEL_ANGLE))
             && foot(at, [a, b]).is_some_and(|foot| foot.dist(at) <= reach)
     };
-    let of_face = model_face(s, link, body).and_then(|face| s.doc.exact_axis(&s.model, Reference::Face(&face)));
-    let of_edge = |curve: usize| s.doc.exact_axis(&s.model, Reference::Edge(&model_edge(s, sketch, link, body, curve)?));
-    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find(drawn).map(|(_, axis)| axis)
+    let of_edge = |curve: usize| model_edge(s, sketch, link, body, curve).map(Round::Edge);
+    let of_face = model_face(s, link, body).map(Round::Face);
+    of_face.into_iter().chain(ending_at(sketch, link, p).filter_map(of_edge)).find_map(|round| {
+        let (at, axis) = s.doc.exact_axis(&s.model, round.reference())?;
+        drawn(at, axis).then_some((round, axis))
+    })
 }
 
 /// One end of a distance: a point of a body in the body's own place, where the kernel reads it.
 pub(super) struct End<'a> {
+    link: &'a Link,
     pub body: &'a str,
     /// The way there from the frame the plane's sketch is projected in, its component's.
     pub own: Mat,
@@ -570,6 +653,24 @@ pub(super) struct Span<'a> {
 enum Taken {
     Point(usize),
     Line(usize),
+}
+
+/// The way the distance `kind` runs, in the frame [`Span`] gives it in, and each of its two ends with
+/// the flat faces square to that way there. `None` when an end is on no such face.
+fn width<'a>(
+    s: &Session,
+    shown: &Document,
+    plane: &AnnotationPlane,
+    sketch: &'a Sketch,
+    kind: &ConstraintKind,
+    frame: &Plane,
+) -> Option<(Vec3, [(End<'a>, Vec<usize>); 2])> {
+    let Span { along, ends, .. } = span(s, shown, plane, sketch, kind, frame)?;
+    let ends = ends.map(|end| {
+        let faces = flat_faces_at(s, &end, along);
+        (end, faces)
+    });
+    ends.iter().all(|(_, faces)| !faces.is_empty()).then_some((along, ends))
 }
 
 /// The occurrences the part `link` was picked on is placed through: empty for a link that reads its
@@ -679,7 +780,7 @@ fn end<'a>(s: &Session, shown: &Document, plane: &AnnotationPlane, sketch: &'a S
             None => solidcraft_doc::apply_point(&own, *at),
         }),
     };
-    Some(End { body, own, placed: placed(s, link, body)?, at })
+    Some(End { link, body, own, placed: placed(s, link, body)?, at })
 }
 
 /// The curves of `link` in `sketch` with an end at point `p`.
@@ -719,14 +820,13 @@ fn model_edge(s: &Session, sketch: &Sketch, link: &Link, body: &str, curve: usiz
     Some(ModelEdge { body: body.to_owned(), origin_feature, name: name.clone(), path: link_path(link).to_vec() })
 }
 
-/// Whether a flat face square to `along`, a direction of the frame [`End::own`] starts from, passes
-/// through `end`.
-fn ends_on_a_flat_face(s: &Session, end: &End<'_>, along: Vec3) -> bool {
+/// The flat faces at `end` that are square to `along`, a direction of the frame [`End::own`] starts
+/// from.
+fn flat_faces_at(s: &Session, end: &End<'_>, along: Vec3) -> Vec<usize> {
     let state = s.model.state();
-    let Some(b) = state.body(end.body) else { return false };
+    let Some(b) = state.body(end.body) else { return Vec::new() };
     let way = solidcraft_doc::apply_vector(&end.own, along);
+    let square = |f: &usize| b.body.planar_face(*f).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE));
     let faces = solidcraft_kernel::query::Query::of(&b.body).faces_at(end.at, on_body_tolerance(b.body.size()));
-    faces
-        .iter()
-        .any(|(_, face)| b.body.planar_face(*face).is_some_and(|plane| directions_parallel(plane.normal().into(), way.into(), PARALLEL_ANGLE)))
+    faces.into_iter().map(|(_, face)| face).filter(square).collect()
 }
