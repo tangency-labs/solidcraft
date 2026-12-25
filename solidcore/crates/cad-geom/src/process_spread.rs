@@ -98,7 +98,7 @@ impl Draws {
     }
 
     /// Where a column's sequence starts: a mixed place, so columns and seeds don't run in step.
-    fn start(&self, column: u32) -> u64 {
+    fn start(self, column: u32) -> u64 {
         mix(mix(self.seed.wrapping_add(GOLDEN))
             .wrapping_add(GOLDEN.wrapping_mul(u64::from(column) + 1)))
     }
