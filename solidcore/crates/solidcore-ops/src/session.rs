@@ -49,8 +49,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use solidcore::blend::fillet_section::definition::StationMemo;
 use solidcore::kernel::{
-    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, Kernel, KernelOptions,
-    NodeEnds, UpstreamFixes,
+    AddedCrossings, CancelToken, ContactReading, ContactReadings, Dip, FarPlanes, Kernel,
+    KernelOptions, NodeEnds, UpstreamFixes,
 };
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped};
 use solidcore::topology::proto_topology::p1::CopyBrepMap;
@@ -305,7 +305,12 @@ fn settled<T>(
     attempt: &mut impl FnMut() -> T,
     stands: &impl Fn(&T) -> bool,
 ) -> (T, Option<bool>) {
-    let by = |reading| ContactReadings::by(reading).with_crossings(crossings);
+    let far_planes = CONTACTS.with(|c| c.borrow().far_planes().clone());
+    let by = |reading| {
+        ContactReadings::by(reading)
+            .with_crossings(crossings)
+            .with_far_planes(&far_planes)
+    };
     let mut readings = by(ContactReading::Exact);
     let mut first = reading_contacts(readings.clone(), &mut *attempt);
     if readings.gave_exact() {
@@ -327,12 +332,17 @@ fn settled<T>(
 /// ([`solidcore::kernel::NodeEnds`], tangency-labs/solidcraft#36869). Which answer is returned,
 /// and what `stands` is to be, are as for [`settling_contacts`].
 pub fn settling_node_ends<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
-    let crossings = CONTACTS.with(|c| c.borrow().crossings().clone());
-    let readings = ContactReadings::default().with_crossings(&crossings);
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    let as_own = |readings: ContactReadings| {
+        readings
+            .with_crossings(own.crossings())
+            .with_far_planes(own.far_planes())
+    };
+    let readings = as_own(ContactReadings::default());
     let first = reading_contacts(readings.clone(), &mut attempt);
     let paired = readings
         .turned_a_pair()
-        .then(|| ContactReadings::drawing(NodeEnds::Paired).with_crossings(&crossings));
+        .then(|| as_own(ContactReadings::drawing(NodeEnds::Paired)));
     settling(first, paired.into_iter().collect(), attempt, stands).0
 }
 
@@ -456,6 +466,43 @@ pub fn settling_latitudes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T)
         if stands(&answer) {
             return answer;
         }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// `attempt`, an operation whose booleans may be refused at a finer tolerance than the bodies' own.
+/// Two parallel planes a hair apart whose faces are far from each other are no thin piece, yet
+/// the booleans count them when they choose their tolerance. Most bodies combine there and some
+/// only at their own tolerance, so where such planes were met and the first answer does not stand
+/// (`stands`), the operation runs once more with them left out
+/// ([`solidcore::kernel::FarPlanes`]). The second answer is returned only where it stands, and
+/// else the first, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is asked of an answer only where such planes were met. It is to be `true` for
+/// stopped work, which is then passed on and not tried again.
+pub fn settling_far_planes<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let own = CONTACTS.with(|c| c.borrow().clone());
+    if own.far_planes().left_out() {
+        return attempt();
+    }
+    let watched = FarPlanes::default();
+    let first = reading_contacts(own.clone().with_far_planes(&watched), &mut attempt);
+    if !watched.any_met() {
+        return first;
+    }
+    // (an attempt this one is part of met them too)
+    own.far_planes().note_met();
+    if stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    let leaving_out = own.with_far_planes(&FarPlanes::leaving_out());
+    let second = reading_contacts(leaving_out, &mut attempt);
+    if stands(&second) {
+        return second;
     }
     DETAIL.with(|d| d.replace(words));
     CODE.with(|c| c.set(code));

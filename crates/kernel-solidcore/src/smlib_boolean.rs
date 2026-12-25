@@ -146,10 +146,15 @@ mod smlib {
     /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
     /// spherical face and the first answer fails `passes`: every latitude taken from the distance
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
-    /// ([`solidcore_ops::session::settling_latitudes`]).
+    /// ([`solidcore_ops::session::settling_latitudes`]). All of that is done once more at the
+    /// bodies' own tolerances where it still fails and parallel planes of far faces gave a finer one
+    /// ([`solidcore_ops::session::settling_far_planes`], #39015). Where that fails too, the first
+    /// answer is the one returned.
     fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
         let mut attempt = attempt;
-        if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
+        let ball = operands.iter().any(|b| has_ball_face(b));
+        let once = || if ball { solidcore_ops::session::settling_latitudes(&mut attempt, &passes) } else { attempt() };
+        solidcore_ops::session::settling_far_planes(once, &passes)
     }
 
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check

@@ -180,6 +180,46 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     crossings: AddedCrossings,
+    far_planes: FarPlanes,
+}
+
+/// Whether two parallel planes a hair apart, of faces that are far from each other, are left out of
+/// the features a boolean's tolerance is to resolve (`boolean::operand_tolerances`, not upstream),
+/// and whether some such pair was met. They bound no thin piece, but most operations stand at the
+/// finer tolerance they give, so they count at first; an operation refused then is done again with
+/// them left out, at the operands' own tolerances. A clone notes into the same record.
+#[derive(Clone, Debug, Default)]
+pub struct FarPlanes {
+    left_out: bool,
+    met: Arc<AtomicBool>,
+}
+
+impl FarPlanes {
+    /// Such planes are left out.
+    #[must_use]
+    pub fn leaving_out() -> Self {
+        Self {
+            left_out: true,
+            ..Self::default()
+        }
+    }
+
+    /// Whether such planes are left out.
+    #[must_use]
+    pub const fn left_out(&self) -> bool {
+        self.left_out
+    }
+
+    /// Notes that some such pair was met.
+    pub fn note_met(&self) {
+        self.met.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether some such pair was met.
+    #[must_use]
+    pub fn any_met(&self) -> bool {
+        self.met.load(Ordering::Relaxed)
+    }
 }
 
 /// The crossings of a plane that a curve's solve left out and that are read from the curve's
@@ -276,6 +316,21 @@ impl ContactReadings {
             crossings: crossings.clone(),
             ..self
         }
+    }
+
+    /// These readings, counting far planes or not as `far_planes` says and noting those met there.
+    #[must_use]
+    pub fn with_far_planes(self, far_planes: &FarPlanes) -> Self {
+        Self {
+            far_planes: far_planes.clone(),
+            ..self
+        }
+    }
+
+    /// What these do with parallel planes a hair apart of faces far from each other.
+    #[must_use]
+    pub const fn far_planes(&self) -> &FarPlanes {
+        &self.far_planes
     }
 
     /// What these do with the crossings a curve's solve left out.
