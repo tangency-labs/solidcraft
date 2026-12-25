@@ -36,6 +36,35 @@ fn a_two_distance_rim_chamfer_saved_by_0_67_0_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #37260: `chamfer-rim-on-cylinder-and-cone-0.69.0.sc`, saved by SolidCraft 0.69.0, is a
+/// cylinder of radius 5 and height 6 under a cone falling from 5 to 2.5 over 4 (625 pi / 3),
+/// the rim between them, two arcs, chamfered 0.25 up the cone and 0.00125 down the cylinder.
+/// 0.69.0 cut 4.19 times too much, and saved 654.4876648034586 mm3.
+///
+/// With `L = sqrt(22.25)` the chamfer takes the triangle (5, 6), (5, 5.99875),
+/// (5 - 0.625 / L, 6 + 1 / L) of radius and height turned about the axis: its area is
+/// 1.25 * 0.25 * 0.00125 / L and its centre's radius 5 - 0.625 / (3 L), which leaves
+/// 654.4958908 mm3. The design opens as saved, the note says Body1 came out differently, and
+/// Undo shows the right chamfer.
+#[test]
+fn a_short_setback_on_a_cylinder_and_cone_rim_saved_by_0_69_0_says_it_came_out_differently() {
+    let l = 22.25_f64.sqrt();
+    let taken = 2.0 * std::f64::consts::PI * (5.0 - 0.625 / (3.0 * l)) * (1.25 * 0.25 * 0.00125 / l);
+    let rebuilt = 625.0 * std::f64::consts::PI / 3.0 - taken;
+    let saved = 654.4876648034586;
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-rim-on-cylinder-and-cone-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-5, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// #37260: `chamfer-small-angle-on-cone-0.69.0.sc`, saved by SolidCraft 0.69.0, is a frustum of
 /// radius 6 falling to 3 over 4 up (84 pi), its top rim chamfered 1 along the top at 0.1 degrees.
 /// 0.69.0 cut too far down the cone, and saved 263.8586330721433 mm3.
@@ -134,6 +163,29 @@ fn a_variable_round_on_an_arc_saved_by_0_67_1_says_it_came_out_differently() {
     assert!((volume(&mut opened) - now).abs() < 1e-9, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
 
+/// #38536: `fillet-spline-end-knot-too-many-0.69.0.sc`, saved by SolidCraft 0.69.0, is a 40 x 20
+/// x 10 box P with one 40 mm top edge rounded by a spline radius: control radii 3, 2, 2, 1 on the
+/// knots 0 0 0 1 1 1, so degree 1, which needs each end knot twice. With three of each, the 3 and
+/// the 1 have no effect, and the radius is 2 all along: the round takes (1 - pi/4) 2^2 of each
+/// section, 160 - 40 pi mm3 of the 8000. 0.69.0 read the radius as running from 3 to 1, and saved
+/// 7962.832987241531 mm3. The design opens as saved, the note says P came out differently, and
+/// Undo shows the round its law describes.
+#[test]
+fn a_spline_radius_with_an_end_knot_too_many_saved_by_0_69_0_says_it_came_out_differently() {
+    let saved = 7962.832987241531;
+    let rebuilt = 8000.0 - 160.0 + 40.0 * std::f64::consts::PI;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-spline-end-knot-too-many-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "rebuilt: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// `chamfers-run-on-past-a-step-refused-0.69.0.sc`, saved by the 0.69.0 release CLI (#12979): an
 /// upright of height 10 on the outline (0, 0), (10, 0), (10, 20), (0, 10), and a 10 x 10 block of
 /// height 10 under it, their body chamfered 2 (`Bevels`) along the upright edge of each at x = 0.
@@ -160,6 +212,33 @@ fn chamfers_running_on_past_a_step_refused_by_0_69_0_build_when_opened() {
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - bevelled).abs() < 1e-6, "rebuilt: {} vs {bevelled}", volume(&mut opened));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// `variable-round-over-hole-refused-0.69.0.sc`, saved by the 0.69.0 release CLI (#29652): a
+/// 60 x 40 x 25 block with an upright hole 10 deep, its left top edge rounded 1.5 at the ends and
+/// 3 half way. The hole was made with radius 0.5, clear of the round, and then with radius 2,
+/// where the round runs over its rim 2 from the edge. 0.69.0 refused the round there.
+///
+/// The block with its hole holds 60 * 40 * 25 - 40 pi. The round takes 44.982999 off a whole
+/// block, of which 0.085826 lies in the hole: its balls' union, integrated in solidcore-ops'
+/// `a_variable_round_with_a_corner_in_its_law_runs_over_a_hole`. The design opens as saved, the
+/// note says that the block came out differently, and Undo shows it with its round.
+#[test]
+fn a_variable_round_over_a_hole_refused_by_0_69_0_builds_when_opened() {
+    let whole = 60_000.0 - 40.0 * PI;
+    let removed = 44.982_999 - 0.085_826;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/variable-round-over-hole-refused-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "shown as 0.69.0 saved it: {}", volume(&mut opened));
+    assert!(opened.model.results.iter().any(|r| r.error.is_some()), "0.69.0 refused the round");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Part came out differently"), "{said}");
+    assert!((volume(&mut opened) - whole).abs() < 1e-6, "kept as saved: {}", volume(&mut opened));
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let took = whole - volume(&mut opened);
+    assert!((took - removed).abs() < 1e-4 * removed, "the round took {took}, not {removed}");
 }
 
 /// The design of `chamfered-hole-cones-0.67.1.sc`: a 40 x 40 x 10 plate with an upright hole of

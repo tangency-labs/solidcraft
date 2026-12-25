@@ -570,7 +570,7 @@ fn finish(host: &mut impl ToolBody, state: &mut WeldPanelState) {
     if !finished(state.weld_type) {
         return;
     }
-    group_titled(host, "face", "Finish", |sink| {
+    group_titled(host, "face", tr!("ui.design_properties.finish"), |sink| {
         let chosen = finish_choice(sink, state, "face_profile", tr!("ui.weld.section.face"));
         // the chosen finish by name under the icons, and what blended toes are
         render(sink, [Field::hint("face_chosen", tr(chosen))]);

@@ -159,6 +159,23 @@ pub(crate) fn imported_box() -> Session {
     Session::new(doc)
 }
 
+/// Inserts a 10 × 20 × 30 mm mesh box as body `name` of the active component, from an STL file.
+pub(crate) fn insert_mesh_box(s: &mut Session, name: &str) {
+    let dir = std::env::temp_dir().join(format!("solidcraft-insert-mesh-box-{}-{:?}", std::process::id(), std::thread::current().id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("box.stl");
+    let mut source = Session::default();
+    source.execute("solid.box", &serde_json::json!({"length": 10, "width": 20, "height": 30})).unwrap();
+    source.execute("file.export", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let before: std::collections::BTreeSet<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    s.execute("file.insert_mesh", &serde_json::json!({"path": stl.to_string_lossy()})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let made = s.model.state().bodies.iter().find(|b| b.body.is_mesh() && !before.contains(&b.name)).map(|b| b.name.clone()).unwrap();
+    if made != name {
+        s.execute("body.rename", &serde_json::json!({"body": made, "name": name})).unwrap();
+    }
+}
+
 /// A closed box with planar grids dense enough to have interior collapsible edges.
 pub(crate) fn subdivided_box() -> Session {
     let mut s = imported_box();
