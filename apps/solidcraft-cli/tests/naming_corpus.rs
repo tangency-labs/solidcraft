@@ -772,11 +772,18 @@ const UNSTABLE: [(&str, &str); 1] = [(
 /// printed, not failed on. Any other problem fails the test, of these designs too, and so does a
 /// line here whose problem is gone. It is kept here and not in `tests/KNOWN_FAILING_TESTS`, which
 /// lists whole tests: there, one design that fails hid every design that failed after it.
-const KNOWN: [(&str, &str, &str); 1] = [(
-    "regressions/fuzz_seed_158_shell",
-    "does not load: step 8 (solid.shell): ",
-    "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
-)];
+const KNOWN: [(&str, &str, &str); 2] = [
+    (
+        "regressions/fuzz_seed_158_shell",
+        "does not load: step 8 (solid.shell): ",
+        "#24551: two cylinders cross under the open face, and the gap in the offset's loops there cannot be bridged (solidcore#3454); never built",
+    ),
+    (
+        "fixtures/delete-face-ring-curved-wall-refused-0.70.0",
+        "stored names that find nothing, in features that build:\n  ref Delete (6) face 1 `F5:blend(F2:+z|F2:-y)` -> gone",
+        "the wall that round ends on was made a cylinder after the round was picked, so the round has another name now; Delete Face finds it by its point (#14206), and `the_floor_rounds_0_70_0_refused_beside_a_curved_wall_come_off_when_rebuilt` checks the volume",
+    ),
+];
 
 /// Of `problems` (design, what is wrong), those `known` does not list, then the lines of `known`
 /// whose design is one of `designs` but whose problem is gone.
