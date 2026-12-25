@@ -44241,7 +44241,8 @@ fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> R
         let first: Vec<&SketchCut> = std::iter::once(cut).chain(cuts.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, c)| c)).collect();
         let (others, made) = cut_in_order(mb, input, &first)?;
         if made.first() != Some(&true) {
-            return Err(DocError::Invalid(format!("the sketch curves do not all cut `{}` through, each in turn", mb.name)));
+            let all = if cuts.len() > 1 { "all " } else { "" };
+            return Err(DocError::Invalid(format!("the sketch curves do not {all}cut `{}` through", mb.name)));
         }
         // More pieces that way: it was missed, not already made (circles that all touch in one point).
         if others.len() > pieces.len() {
