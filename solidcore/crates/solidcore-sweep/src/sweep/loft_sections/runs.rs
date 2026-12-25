@@ -488,6 +488,54 @@ fn length(c: &Chain) -> f64 {
     total
 }
 
+/// A run's curve, to measure along.
+pub(super) struct Measured {
+    chain: Chain,
+    /// Its first knot.
+    from: f64,
+}
+
+impl Measured {
+    /// `None` for a curve that is not a valid run's.
+    pub(super) fn new(c: &SectionCurve) -> Option<Self> {
+        Some(Self {
+            chain: chain_of(c).ok()?,
+            from: *c.knots.first()?,
+        })
+    }
+
+    /// Its whole length.
+    pub(super) fn total(&self) -> f64 {
+        length(&self.chain)
+    }
+
+    /// Its length from its start to its parameter `t`.
+    pub(super) fn to(&self, t: f64) -> f64 {
+        let mut spans = Vec::new();
+        let mut at = self.from;
+        for (s, w) in self.chain.spans.iter().zip(&self.chain.widths) {
+            let share = (t - at) / w;
+            if share >= 1.0 {
+                spans.push(s.clone());
+            } else {
+                if share > 0.0 {
+                    spans.push(split(s, share).0);
+                }
+                break;
+            }
+            at += w;
+        }
+        length(&Chain {
+            degree: self.chain.degree,
+            spans,
+            widths: Vec::new(),
+            pieces: Vec::new(),
+            given: None,
+            joined: true,
+        })
+    }
+}
+
 /// A Bézier span's speed at `t` (on its own width 1), from the legs of de Casteljau's
 /// construction on the homogeneous points: the sub-span after `t` leaves its start with
 /// `p (w1 / w0) (P1 - P0) / (1 - t)`, the one before arrives with `p (w[p-1] / w[p]) (P[p] -

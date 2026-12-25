@@ -231,39 +231,23 @@ pub(super) fn nearest_on_curve(c: &NCurve, p: Vec3) -> Option<(f64, f64)> {
     d.is_finite().then_some((t, d))
 }
 
-/// The place `found` (parameter and gap) of `p` on a curve whose points are `point_at` over
-/// [`from`, `to`], or the other place where the curve passes `p` as near, within `within` of it,
-/// going more nearly along `along`: a curve that crosses itself is at one point twice, and only
-/// its direction there tells which pass is meant (either way round, as a section can be turned).
-/// `found` where no other place goes clearly nearer that way.
-pub(super) fn same_pass(
+/// The places a curve, whose points are `point_at` over [`from`, `to`], passes `p` at (parameter and
+/// gap): `found`, the nearest, then each other one as near or within `within` of it. A curve that
+/// crosses itself, or ends where it starts, is at one point twice.
+pub(super) fn passes(
     found: (f64, f64),
     (from, to): (f64, f64),
     spans: usize,
     p: Vec3,
-    along: Option<Vec3>,
     within: f64,
     point_at: impl Fn(f64) -> Option<Vec3>,
-) -> (f64, f64) {
-    /// How much nearer to `along` (the cosine between them) another place must go.
-    const CLEARLY: f64 = 1e-6;
-    let Some(along) = along.and_then(|a| a.unitize().ok()) else {
-        return found;
-    };
+) -> Vec<(f64, f64)> {
     let gap = |t: f64| point_at(t).map_or(f64::INFINITY, |q| (q - p).length());
-    // The share of the direction at `t`, by the points a little either side, along `along`.
-    let share = |t: f64| {
-        let h = (to - from) * 1e-6;
-        let (a, b) = (point_at((t - h).max(from)), point_at((t + h).min(to)));
-        a.zip(b)
-            .and_then(|(a, b)| (b - a).unitize().ok())
-            .map_or(0.0, |d| d.dot(along).abs())
-    };
     let count = 32 * spans.max(1);
     let step = (to - from) / count as f64;
     let at = |i: usize| (from + step * i as f64).min(to);
     let gaps: Vec<f64> = (0..=count).map(|i| gap(at(i))).collect();
-    let mut best = (found, share(found.0));
+    let mut out = vec![found];
     for (i, d) in gaps.iter().enumerate() {
         let before = i.checked_sub(1).and_then(|j| gaps.get(j));
         let after = gaps.get(i + 1);
@@ -281,12 +265,12 @@ pub(super) fn same_pass(
             }
         }
         let t = 0.5 * (lo + hi);
-        let (d, s) = (gap(t), share(t));
-        if d <= found.1.max(within) && s > best.1 + CLEARLY {
-            best = ((t, d), s);
+        let d = gap(t);
+        if d <= found.1.max(within) {
+            out.push((t, d));
         }
     }
-    best.0
+    out
 }
 
 /// The points the loft's skin pairs with `point` on section `section`: one on every section as
