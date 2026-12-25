@@ -2733,6 +2733,22 @@ fn the_provenance_line_stands_above_a_revision_table_in_its_corner() {
         assert!(!along.overlaps(&block), "the line {along:?} runs into the title block {block:?}");
     }
     assert!(along.max.y <= space.max.y, "the line {along:?} stays inside the drawing space {space:?}");
+
+    // A table as tall as the sheet leaves no room above it: the line stays in its corner, on the
+    // paper, and the export says it is stamped (the review on #40461).
+    let table_id = s.drawing("test").unwrap().tables[0].id;
+    run(&mut s, "drawing.table.edit", json!({"table": ids::encode(table_id), "set": {"row_height_mm": 1000.0}}));
+    let d = s.drawing("test").unwrap().clone();
+    let mut drawn = vec![drawn_sheet(&mut s, &d, sheet).unwrap()];
+    let table = drawn[0].objects.iter().find(|o| o.kind == ObjectKind::RevisionTable).map(|o| o.bounds_mm).expect("the revision table is drawn");
+    assert!(table.max.y > space.max.y, "the table {table:?} runs past the drawing space {space:?}");
+    stamp_sheets(&s, &d, &[sheet], &mut drawn).unwrap();
+    let group = drawn[0].scene.groups.iter().find(|g| g.kind == ObjectKind::Provenance).expect("the line is drawn");
+    let origins: Vec<Vec2> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.origin) } else { None }).collect();
+    assert!(!origins.is_empty(), "{group:?}");
+    for origin in origins {
+        assert!(space.contains(origin) && origin.y < space.min.y + 3.0, "the line at {origin:?} stays in the corner of {space:?}");
+    }
 }
 
 /// The provenance stamp (owner request 2026-12-04): a drawing PDF is stamped unless asked not to,
