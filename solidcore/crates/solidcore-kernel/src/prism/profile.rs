@@ -525,7 +525,7 @@ impl Seg2 {
             // Include the span ends: a crossing there can differ by roundoff in the chosen coordinate.
             let mut roots = vec![0.0, 1.0];
             let mut work = 128;
-            crate::query::tangent_edge::bernstein_roots(
+            solidcore_nurbs::bernstein::bernstein_roots(
                 &controls.map(|v| coord(v) - coord(p)),
                 0.0,
                 1.0,
@@ -540,7 +540,7 @@ impl Seg2 {
                     coord(p3) - coord(p2),
                 ];
                 let mut work = 128;
-                crate::query::tangent_edge::bernstein_roots(
+                solidcore_nurbs::bernstein::bernstein_roots(
                     &derivative,
                     0.0,
                     1.0,
