@@ -11430,7 +11430,10 @@ mod tests {
     fn features_on_an_end_that_is_a_step_wall_in_the_new_linked_step_file_are_named() {
         let chamfer = ("solid.chamfer", json!({"edges": [[40, 12, 0]], "distance": 2, "name": "OnTheEnd"}));
         let draft = ("solid.draft", json!({"faces": [[40, 12, 5]], "neutral": "XY", "angle": "3 deg", "name": "OnTheEnd"}));
-        for (command, params) in [chamfer, draft] {
+        // The upright edge of the end is an edge of the step's wall too, so a round stays there.
+        let fillet = ("solid.fillet", json!({"edges": [[40, 0, 5]], "radius": 2, "name": "OnTheEnd"}));
+        let offset = ("solid.offset_face", json!({"faces": [[40, 12, 5]], "distance": 1, "name": "OnTheEnd"}));
+        for (command, params) in [chamfer, draft, fillet, offset] {
             let (dir, step) = step_dir("step");
             write_step(&step, &|p| step_box(p, 40.0));
             let mut s = Session::default();
