@@ -8,7 +8,7 @@ use std::f64::consts::{PI, TAU};
 use cad_values::{Seg2, Vec2, Vec3};
 
 use super::geom::{Curve, Frame, Kind, Surf, wrap};
-use super::trim::{Ring, Ruling, Trim, edge_distance, holds, holds_with};
+use super::trim::{Ring, Ruling, Trim, edge_distance, holds, holds_with, reach};
 use super::{Cell, Curved, Edge, Face, Given, GivenCurve, GivenFace, Piece, Vertex};
 use crate::analytic::Analytic;
 use crate::det::DetMath;
@@ -631,17 +631,16 @@ fn domain(face: &mut Face, edges: &[Edge], scale: f64) -> Option<([f64; 2], [f64
             (lo[0] <= hi[0] && lo[1] <= hi[1]).then_some((lo, hi))?
         }
         Trim::Ruled { rings, rulings } => {
-            let levels = rings
-                .iter()
-                .map(|r| r.level)
-                .chain(rulings.iter().flat_map(|r| [r.lo, r.hi]));
-            let (mut lo, hi) = levels.fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-                (a.min(x), b.max(x))
-            });
+            let [mut lo, hi] = reach(rings, rulings);
             if let Kind::Cone { .. } = face.surf.kind {
-                let near_apex = face.surf.point(0.37, 1e-6 * hi.max(1e-3));
-                face.apex =
-                    holds(edges, scale, face, near_apex) == Some(true) || lo <= 1e-9 * scale;
+                // Points next to the apex are told by the path from them alone, not by the face's
+                // ends, which this settles; where one's path passes the end of an edge, the next.
+                face.apex = true;
+                let near_apex = |th: f64| face.surf.point(th, 1e-6 * hi.max(1e-3));
+                face.apex = lo <= 1e-9 * scale
+                    || [0.37, 2.41, 4.53]
+                        .iter()
+                        .find_map(|th| holds(edges, scale, face, near_apex(*th)))?;
                 if face.apex {
                     lo = 0.0;
                 }

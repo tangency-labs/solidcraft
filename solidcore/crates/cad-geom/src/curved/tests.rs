@@ -1,7 +1,9 @@
 //! Parts described in plain numbers, against gaps worked out by hand. The parts a kernel makes, and
 //! placements against its solids, are in the application's `feature-contact` tests.
+use super::geom::Frame;
 use super::*;
 use crate::det::DetMath;
+use crate::prelude::*;
 
 pub(super) const TOUCH: f64 = 2e-5;
 type Mat = [[f64; 4]; 4];
@@ -327,5 +329,290 @@ fn a_ring_nearly_as_near_along_a_stretch_is_searched() {
             gap <= 0.2 + off * s + 1e-14 && gap > 0.2 - 1e-6,
             "{off:e}: {gap}"
         );
+    }
+}
+
+/// Half of a solid turned about z, the half where y is above 0. `at` are the corners (radius and
+/// height) of its section, turning left, and `round` the centre of each side that is an arc (its
+/// shorter one) and not straight. Face `k` is turned by the side from corner `k` to the next; the two flat
+/// ones where the solid is cut in half come last.
+fn half_turned(at: &[[f64; 2]], round: &[Option<[f64; 2]>]) -> Curved {
+    let n = at.len();
+    let side = |k: usize| (at[k], at[(k + 1) % n], round[k]);
+    // How far the arc from `a` to `b` about `c` turns, to the left above 0.
+    let turn = |a: [f64; 2], b: [f64; 2], c: [f64; 2]| {
+        let (u, v) = ([a[0] - c[0], a[1] - c[1]], [b[0] - c[0], b[1] - c[1]]);
+        (u[0] * v[1] - u[1] * v[0]).det_atan2(u[0] * v[0] + u[1] * v[1])
+    };
+    let reach = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).det_hypot(a[1] - c[1]);
+    let axis = [0.0, 0.0, 1.0];
+    let surface = |k: usize| match side(k) {
+        (a, _, Some([0.0, z])) => Analytic::Sphere {
+            center: [0.0, 0.0, z],
+            radius: reach(a, [0.0, z]),
+        },
+        (a, _, Some([major, z])) => Analytic::Torus {
+            axis,
+            center: [0.0, 0.0, z],
+            major,
+            minor: reach(a, [major, z]),
+        },
+        ([r, _], [s, _], None) if r == s => Analytic::Cylinder {
+            axis,
+            point: [0.0; 3],
+            radius: r,
+        },
+        ([r, z], [s, w], None) if z != w => {
+            let slope = (w - z) / (s - r);
+            Analytic::Cone {
+                axis: [0.0, 0.0, slope.signum()],
+                apex: [0.0, 0.0, z - r * slope],
+                half_angle: (1.0 / slope.abs()).det_atan2(1.0),
+            }
+        }
+        ([_, z], ..) => Analytic::Plane {
+            origin: [0.0, 0.0, z],
+            normal: axis,
+        },
+    };
+    let points: Vec<Vec3> = [1.0, -1.0]
+        .iter()
+        .flat_map(|x| at.iter().map(move |[r, z]| Vec3::new(x * r, 0.0, *z)))
+        .collect();
+    // The arcs the corners turn along, then the sides of the section at either end of them.
+    let mut edges: Vec<GivenEdge> = (0..n)
+        .map(|k| GivenEdge {
+            curve: GivenCurve::Circle {
+                center: Vec3::Z * at[k][1],
+                axis: Vec3::Z,
+                start: points[k],
+                radius: at[k][0],
+                span: std::f64::consts::PI,
+            },
+            faces: [(k + n - 1) % n, k],
+            ends: [k, n + k],
+        })
+        .collect();
+    for (i, x) in [1.0, -1.0].into_iter().enumerate() {
+        for k in 0..n {
+            let curve = match side(k) {
+                (_, _, None) => GivenCurve::Line,
+                (a, b, Some(c)) => GivenCurve::Circle {
+                    center: Vec3::new(x * c[0], 0.0, c[1]),
+                    axis: Vec3::Y * (-x * turn(a, b, c).signum()),
+                    start: points[i * n + k],
+                    radius: reach(a, c),
+                    span: turn(a, b, c).abs(),
+                },
+            };
+            edges.push(GivenEdge {
+                curve,
+                faces: [k, n + i],
+                ends: [i * n + k, i * n + (k + 1) % n],
+            });
+        }
+    }
+    let mut faces: Vec<GivenFace> = (0..n)
+        .map(|k| {
+            let (one, other, next) = ((n + k) as u32, (2 * n + k) as u32, ((k + 1) % n) as u32);
+            GivenFace {
+                surface: surface(k),
+                loops: vec![vec![
+                    (one, false),
+                    (k as u32, true),
+                    (other, true),
+                    (next, false),
+                ]],
+            }
+        })
+        .collect();
+    let cut = Analytic::Plane {
+        origin: [0.0; 3],
+        normal: [0.0, -1.0, 0.0],
+    };
+    let ends: [Vec<(u32, bool)>; 2] = [
+        (0..n).map(|k| ((n + k) as u32, true)).collect(),
+        (0..n).rev().map(|k| ((2 * n + k) as u32, false)).collect(),
+    ];
+    faces.extend(ends.map(|lp| GivenFace {
+        surface: cut,
+        loops: vec![lp],
+    }));
+    let section = |p: Vec3| [p.x.det_hypot(p.y), p.z];
+    Curved::new(&Given {
+        size: 20.0,
+        points: &points,
+        edges: &edges,
+        faces: &faces,
+        outward: &|f, p| {
+            if f >= n {
+                return Some(-Vec3::Y);
+            }
+            let ([r, z], (a, b, c)) = (section(p), side(f));
+            // To the right of the way the side runs.
+            let [u, w] = match c {
+                None => [b[1] - a[1], a[0] - b[0]],
+                Some(c) => [r - c[0], z - c[1]].map(|d| d * turn(a, b, c)),
+            };
+            Vec3::new(p.x / r * u, p.y / r * u, w).normalized()
+        },
+        on_face: &|f, p, _| {
+            let (a, b, c) = side(f);
+            let (c, q) = (c?, section(p));
+            let (all, part) = (turn(a, b, c), turn(a, q, c));
+            Some(p.y > 0.0 && part * all > 0.0 && part.abs() < all.abs())
+        },
+    })
+    .unwrap()
+}
+
+/// The section of a block 8 high round a hole of radius 2.931 with a chamfer of 1.992 at its top.
+const COUNTERSINK: [[f64; 2]; 5] = [
+    [2.931, 0.0],
+    [10.0, 0.0],
+    [10.0, 8.0],
+    [4.923, 8.0],
+    [2.931, 6.008],
+];
+
+/// A cone over a countersink cut in half, on its axis, its rims starting in the plane of the cut. It is
+/// steeper than the countersink, so it comes down on the edge where that ends and the hole starts,
+/// and with `left` to go that edge is `left` times the sine of its half-angle from its side. On the way
+/// its lower rim, narrower than the hole, passes through the countersink's surface drawn on into the
+/// hole, 0.496 before: that is not part of the block.
+#[test]
+fn a_cone_in_a_countersink_cut_in_half_is_as_near_as_its_edge() {
+    let block = half_turned(&COUNTERSINK, &[None; 5]);
+    let ([low, top], height) = ([2.014, 4.669], 4.091);
+    let slope = (top - low) / height;
+    let cone = turned(
+        Analytic::Cone {
+            axis: [0.0, 0.0, 1.0],
+            apex: [0.0, 0.0, -low / slope],
+            half_angle: slope.det_atan2(1.0),
+        },
+        [[0.0, low], [height, top]],
+    );
+    let [hole, edge] = COUNTERSINK[4];
+    let rests = edge - (hole - low) / slope;
+    assert!((25.979 - rests - 21.384).abs() < 5e-4, "{rests}");
+    let sine = slope / 1f64.det_hypot(slope);
+    // Where the rim is on the surface drawn on: a chamfer goes down 1 for each 1 in.
+    let drawn_on = edge - (hole - low) - rests;
+    assert!((drawn_on - 0.496).abs() < 5e-4, "{drawn_on}");
+    for left in [0.7, drawn_on, 0.4, 0.1, 0.01] {
+        clear(&block, &cone, [0.0, 0.0, rests + left], left * sine);
+    }
+}
+
+/// Points of a face's surface past its ends, in line with the straight edges or arcs where it is cut
+/// in half: none is on the face, whatever the surface.
+#[test]
+fn a_surface_past_the_end_of_its_face_is_off_it() {
+    // The hole's wall, and what is between it and the top: a cone, a sphere, a torus.
+    let cup = [
+        COUNTERSINK[0],
+        COUNTERSINK[1],
+        COUNTERSINK[2],
+        [24f64.sqrt(), 8.0],
+        [2.931, 9.0 - (25.0 - 2.931 * 2.931f64).sqrt()],
+    ];
+    let rounded = [
+        COUNTERSINK[0],
+        COUNTERSINK[1],
+        COUNTERSINK[2],
+        [4.931, 8.0],
+        [2.931, 6.0],
+    ];
+    for (at, centre) in [
+        (COUNTERSINK, None),
+        (cup, Some([0.0, 9.0])),
+        (rounded, Some([4.931, 6.0])),
+    ] {
+        let half = half_turned(&at, &[None, None, None, centre, None]);
+        let (a, b) = (at[3], at[4]);
+        // The section's side from the top to the wall, `t` of the way along.
+        let along = |t: f64| match centre {
+            None => [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t],
+            Some(c) => {
+                let angle = |p: [f64; 2]| (p[1] - c[1]).det_atan2(p[0] - c[0]);
+                let (from, to) = (angle(a), angle(b));
+                // The shorter way round.
+                let by = (to - from + 3.0 * std::f64::consts::PI).rem_euclid(std::f64::consts::TAU);
+                let (s, co) = (from + (by - std::f64::consts::PI) * t).det_sin_cos();
+                let r = (a[0] - c[0]).det_hypot(a[1] - c[1]);
+                [c[0] + r * co, c[1] + r * s]
+            }
+        };
+        let wall = |z: f64| (4, [2.931, z], z > 0.0 && z < b[1]);
+        let points = [-0.3, 0.5, 1.3].map(|t| (3, along(t), t > 0.0 && t < 1.0));
+        for (f, [r, z], on) in points.into_iter().chain([wall(-1.0), wall(3.0), wall(7.0)]) {
+            let told = |x: f64, y: f64| {
+                let p = Vec3::new(x * r, y * r, z);
+                trim::holds(&half.edges, half.scale, &half.faces[f], p)
+            };
+            for x in [1.0, -1.0] {
+                // On the face the point is on its edge there: the edges decide.
+                let want = (!on).then_some(false);
+                assert_eq!(told(x, 0.0), want, "{centre:?}: face {f} at {r}, {z}");
+            }
+            assert_eq!(told(0.6, 0.8), Some(on), "{centre:?}: face {f} at {r}, {z}");
+        }
+    }
+}
+
+/// A cone up to its apex, its rim two arcs that meet at any angle: the apex is its nearest point to
+/// one straight behind it.
+#[test]
+fn a_cone_holds_its_apex_wherever_its_rims_arcs_meet() {
+    let surface = Analytic::Cone {
+        axis: [0.0, 0.0, 1.0],
+        apex: [0.0; 3],
+        half_angle: std::f64::consts::FRAC_PI_4,
+    };
+    let frame = Frame::new(Vec3::ZERO, Vec3::Z).unwrap();
+    for th in [0.0, 0.37, 1.0, 2.41, 4.53] {
+        let points = [0.0, 2.0].map(|by| frame.radial(th + by) * 2.0 + Vec3::Z * 2.0);
+        let arc = |i: usize, span: f64| GivenEdge {
+            curve: GivenCurve::Circle {
+                center: Vec3::Z * 2.0,
+                axis: Vec3::Z,
+                start: points[i],
+                radius: 2.0,
+                span,
+            },
+            faces: [0, 1],
+            ends: [i, 1 - i],
+        };
+        let disc = Analytic::Plane {
+            origin: [0.0, 0.0, 2.0],
+            normal: [0.0, 0.0, 1.0],
+        };
+        let cone = Curved::new(&Given {
+            size: 4.0,
+            points: &points,
+            edges: &[arc(0, 2.0), arc(1, std::f64::consts::TAU - 2.0)],
+            faces: &[
+                GivenFace {
+                    surface,
+                    loops: vec![vec![(1, false), (0, false)]],
+                },
+                GivenFace {
+                    surface: disc,
+                    loops: vec![vec![(0, true), (1, true)]],
+                },
+            ],
+            outward: &|f, p| {
+                Some(if f == 0 {
+                    Vec3::from(surface.unit_normal(p.into()))
+                } else {
+                    Vec3::Z
+                })
+            },
+            on_face: &|_, _, _| None,
+        })
+        .unwrap();
+        let away = cone.signed_distance(-Vec3::Z).unwrap();
+        assert!((away - 1.0).abs() < 1e-12, "arcs meeting at {th}: {away}");
     }
 }

@@ -2387,6 +2387,40 @@ fn a_countersunk_plate_stops_on_the_head_from_a_sample_that_touches() {
     assert_eq!(drive(&mut s, json!(-1)), (value, true), "a second drive stays");
 }
 
+/// A cone lowered into a countersink cut in half through its axis, the cone's seam in the plane of the
+/// cut: 1.992 deep and as wide, over a hole of radius 2.931, its lower edge at 8 - 1.992 = 6.008. The
+/// cone's radius grows by (4.669 - 2.014) / 4.091 for each 1 up, less than the countersink's 1, so it
+/// meets that edge, where it is 2.931 wide, after 25.979 - 6.008 + (2.931 - 2.014) / 0.649 = 21.384.
+/// The gap square to its side is the rest of the way times the sine of its half-angle.
+#[test]
+fn a_cone_stops_in_a_countersink_cut_in_half_and_stays() {
+    let mut s = Session::default();
+    part(
+        &mut s,
+        "Block",
+        &[
+            ("solid.box", json!({"length": 30, "width": 30, "height": 8, "corner": [-15, -15, 0]})),
+            ("solid.cylinder", json!({"radius": 2.931, "height": 8, "base": [0, 0, 0], "operation": "cut"})),
+            ("solid.chamfer", json!({"edges": [[2.931, 0, 8]], "distance": 1.992})),
+            ("solid.box", json!({"length": 30, "width": 15, "height": 8, "corner": [-15, -15, 0], "operation": "cut"})),
+        ],
+    );
+    let cone = json!({"base": [0, 0, 25.979], "axis": [0, 0, 1], "radius": 2.014, "top_radius": 4.669, "height": 4.091});
+    part(&mut s, "Cone", &[("solid.cone", cone)]);
+    jointed(&mut s, "slider", [0.0, 0.0, 1.0], "Block", "Cone");
+    let band = touch(&s);
+    let slope = (4.669 - 2.014) / 4.091;
+    let travel = 25.979 - 6.008 + (2.931 - 2.014) / slope;
+    assert!((travel - 21.384_f64).abs() < 5e-4, "{travel}");
+    let (value, stopped) = drive(&mut s, json!(-21.5));
+    let bands = (value + travel) * slope / 1_f64.det_hypot(slope) / band;
+    assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    assert_eq!(decided(&s), ["curved"], "clear on the faces where it rests");
+    let overlaps = run(&mut s, "inspect.clearance", json!({}));
+    assert!(overlaps["overlaps"].as_array().unwrap().is_empty(), "{overlaps}");
+    assert_eq!(drive(&mut s, json!(-21.5)), (value, true), "a second drive stays");
+}
+
 /// A ball of radius 4 lowered into a cup of radius 5 whose centre is 10 below the ball's: it seats when
 /// the centres are 5 - 4 = 1 apart, after 11.
 #[test]

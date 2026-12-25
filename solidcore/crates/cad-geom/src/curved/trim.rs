@@ -61,6 +61,17 @@ pub(crate) enum Trim {
     Whole,
 }
 
+/// The lowest and the highest level the edges of a cylinder's or cone's face come to.
+pub(crate) fn reach(rings: &[Ring], rulings: &[Ruling]) -> [f64; 2] {
+    rings
+        .iter()
+        .map(|r| r.level)
+        .chain(rulings.iter().flat_map(|r| [r.lo, r.hi]))
+        .fold([f64::INFINITY, f64::NEG_INFINITY], |[lo, hi], x| {
+            [lo.min(x), hi.max(x)]
+        })
+}
+
 /// The distance from `p` to the nearest edge of `face` (seams left out).
 pub(crate) fn edge_distance(edges: &[Edge], face: &Face, p: Vec3) -> f64 {
     face.bounds
@@ -96,19 +107,14 @@ pub(crate) fn holds_with(scale: f64, face: &Face, p: Vec3, edges: f64) -> Option
                 Kind::Cone { half } => at.abs() * half.det_sin(),
                 _ => 1.0,
             };
-            // A cylinder's face lies between its lowest and highest rings (its straight edges end
-            // on them): a point past them is off it, whichever way it is turned. (The path up
-            // would otherwise stop at the end of a ring at the point's turn: a point on the line
-            // of a straight edge where it meets a tangent face, as at a rounded box's corners.)
-            if matches!(s.kind, Kind::Cylinder { .. }) && !rings.is_empty() {
-                let (lo, hi) = rings
-                    .iter()
-                    .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), r| {
-                        (lo.min(r.level), hi.max(r.level))
-                    });
-                if level < lo - near || level > hi + near {
-                    return Some(false);
-                }
+            // The face lies between its lowest and highest edges, or, where a cone's holds its
+            // apex, from there up: a point past them is off it, whichever way it is turned. (The
+            // path up would otherwise stop at the end of a ring at the point's turn: a point on
+            // the line of a straight edge, as at a rounded box's corners, or in the plane a
+            // countersink is cut in half by.)
+            let [lo, hi] = reach(rings, rulings);
+            if (level < lo - near && !face.apex) || level > hi + near {
+                return Some(false);
             }
             let mut odd = false;
             // Rings the path passes at an end of: at each level as many must end there as start
