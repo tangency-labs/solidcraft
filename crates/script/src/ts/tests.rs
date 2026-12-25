@@ -68,6 +68,26 @@ fn cad() -> (TsRuntime, Arc<AtomicU64>) {
     (rt(p), calls)
 }
 
+/// A number JSON cannot hold is refused at the call, also when it is boxed (`new Number(NaN)`, which
+/// JSON writes as null after the check has passed it by) and when the profile has a function named
+/// `isFinite` (which replaces the global the check once called, and so called itself).
+#[test]
+fn a_non_finite_number_is_refused_boxed_or_with_a_host_function_named_is_finite() {
+    let r = rt(TsProfile::new(limits())
+        .function("sink", |_, args| Ok(Json::Array(args.to_vec())))
+        .function("isFinite", |_, args| Ok(Json::Array(args.to_vec()))));
+    let refused = |src: &str| match error(&r, src) {
+        ScriptError::Runtime { message, .. } => message,
+        other => panic!("{src}: {other:?}"),
+    };
+    assert!(refused("sink({ a: new Number(NaN) })").contains("sink: `a` is NaN"));
+    assert!(refused("sink({ a: new Number(-Infinity) })").contains("sink: `a` is -Infinity"));
+    assert!(refused("sink({ a: NaN })").contains("sink: `a` is NaN"));
+    // Finite numbers, boxed or not, still go through as numbers, and the host's own `isFinite` is reached once.
+    assert_eq!(value(&r, "sink({ a: new Number(7), b: 1.5 })"), json!([{"a": 7, "b": 1.5}]));
+    assert_eq!(value(&r, "isFinite(5)"), json!([5]));
+}
+
 #[test]
 fn types_are_blanked_and_the_last_expression_is_the_value() {
     let r = plain();
@@ -286,6 +306,67 @@ fn a_host_function_knows_the_script_line_that_called_it() {
     // Through a prelude function, the script's own call site.
     assert_eq!(value(&r, "\n\nviaPrelude()"), json!([3, 1]));
     assert_eq!(value(&r, "atLoad"), Json::Null);
+}
+
+#[test]
+fn stripping_optional_markers_skips_spaces_and_comments() {
+    let r = plain();
+    for src in [
+        "function f(x ?) { return x } f(7)",
+        "function f(x? /*c*/: number) { return x } f(7)",
+        "class C { x ?; y ? /*c*/: number = 7 } new C().y",
+        "class C { f /* ? */ ? /*c*/() { return 7 } } new C().f()",
+        "class C { ['x'] ?; ['f'] ?() { return 7 } } new C().f()",
+    ] {
+        assert_eq!(value(&r, src), json!(7));
+    }
+}
+
+#[test]
+fn stripping_this_takes_the_comma_after_a_comment() {
+    let r = plain();
+    assert_eq!(value(&r, "function f(this: void /*,*/, n: number) { return n } f(7)"), json!(7));
+    assert_eq!(value(&r, "function f(this: void // ,\n, n: number) { return n } f(7)"), json!(7));
+}
+
+#[test]
+fn stripping_type_specifiers_keeps_the_value_and_its_offset() {
+    // Scripts do not load modules. Check a mixed export in the stripped source.
+    let src = "const b = 7; export { type A /*,*/, b };";
+    let js = strip(src).unwrap();
+    assert_eq!(js.split_whitespace().collect::<String>(), "constb=7;export{b};");
+    assert_eq!(js.rfind("b };"), src.rfind("b };"));
+    assert_eq!(value(&plain(), "import {type A /*,*/, type B} from 'm'; 7"), json!(7));
+    assert!(strip("import {type A /*,*/, b} from 'm'").unwrap_err().message.contains("can't import"));
+}
+
+#[test]
+fn stripping_a_multiline_return_type_keeps_the_arrow_and_body_in_place() {
+    let r = plain();
+    for br in ["\n", "\r", "\r\n", "\u{2028}", "\u{2029}"] {
+        let src = format!("const f = (x: number):{br} number => x + 1; f(6)");
+        let js = strip(&src).unwrap();
+        assert_eq!(js.find(br), src.find(br));
+        assert_eq!(js.find("=> x + 1"), src.find("=> x + 1"));
+        assert_eq!(value(&r, &src), json!(7));
+    }
+    assert_eq!(value(&r, "const f = () /*\n*/: number => 7; f()"), json!(7));
+    // There is room for ')' and one three-byte space in the two UTF-16 units of 'éé'.
+    let wide = "const f = ():\néé=>7; f()";
+    let js = strip(wide).unwrap();
+    assert_eq!(js.find("=>7"), wide.find("=>7"));
+    assert_eq!(js.encode_utf16().count(), wide.encode_utf16().count());
+    assert_eq!(value(&r, wide), json!(7));
+    // A single wide character leaves no room for padding in UTF-16. QuickJS counts bytes.
+    let profile = TsProfile::new(limits()).function("where", |call, _| Ok(json!(call.position.map(|(l, c)| [l, c]))));
+    let src = "const f = ():\n数=>where(); f()";
+    assert_eq!(value(&rt(profile), src), json!([2, 6]));
+}
+
+#[test]
+fn stripping_implements_ignores_the_word_in_comments() {
+    let src = "class C /* implements */ implements /* implements */ I {} new C() instanceof C";
+    assert_eq!(value(&plain(), src), json!(true));
 }
 
 #[test]

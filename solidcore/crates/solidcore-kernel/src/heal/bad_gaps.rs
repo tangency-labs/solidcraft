@@ -1020,10 +1020,13 @@ fn prepare_copied_edge_trims(k: &Kernel, b: &mut Brep, candidate: EdgeId) -> Res
             return Ok(false);
         }
         // The candidate's trims enter the tightening proof below. A neighbour
-        // keeps its width, so prove that its new trims would raise nothing.
+        // keeps its width, so prove that the width covers its new trims. An
+        // imported edge's width is often twice its gap exactly: half of it would
+        // miss the proved gap by rounding, and only where the trims were not made
+        // before (#38238).
         if e != candidate
             && built_trim
-            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width / 2.0)?.is_none()
+            && crate::query::api_queries::edge_trim_gap_bound(k, b, e, width)?.is_none()
         {
             return Ok(false);
         }
@@ -1254,6 +1257,7 @@ pub(super) fn tighten_wide_edges(
     b: &mut Brep,
     candidates: impl IntoIterator<Item = EdgeId>,
 ) -> Result<(usize, usize)> {
+    use super::tolerance_defects::{try_width, WidthTarget};
     let limit = LARGE_SMALL_SIZE_RATIO * b.tolerance();
     let mut ends = BTreeMap::new();
     let mut tightened_edges = 0;
@@ -1301,9 +1305,7 @@ pub(super) fn tighten_wide_edges(
         let needed = needed.max(gap);
         if needed < limit {
             let faces = edge::faces(b, e, None)?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &[e], |b| {
-                edge::set_tolerance(b, e, needed, false, false)
-            })? {
+            if try_width(k, b, &faces, &[e], WidthTarget::Edge(e), needed)? {
                 ends.extend(proved);
                 tightened_edges += 1;
             }
@@ -1323,10 +1325,7 @@ pub(super) fn tighten_wide_edges(
         if needed < limit && trim_ends_within(k, b, v, needed)? {
             let edges = vertex::edges(b, v, None)?;
             let faces = super::tolerance_defects::affected_faces(b, &edges, &[v])?;
-            if super::tolerance_defects::try_non_regressing_local(k, b, &faces, &edges, |b| {
-                vertex::set_tolerance(b, v, needed, false, false)?;
-                super::tolerance_defects::reset_vertex_gap_caches(b, v)
-            })? {
+            if try_width(k, b, &faces, &edges, WidthTarget::Vertex(v), needed)? {
                 tightened_vertices += 1;
             }
         }

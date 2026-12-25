@@ -8,10 +8,17 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
-// Only caches with drafted walls need a reader that understands them. A reader
-// that sees the old format could turn the difference into permanent base features.
+// Only caches with drafted or separate walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features. A design
+// with both names both, so a reader that knows only one of them evaluates it again.
 fn model_format(records: &Value) -> &'static str {
-    if records.get("rib_draft_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/10+rib-draft" } else { FORMAT }
+    let has = |key: &str| records.get(key).and_then(Value::as_u64) == Some(1);
+    match (has("rib_draft_records"), has("rib_new_body_records")) {
+        (true, true) => "solidcraft-model-cache/10+rib-draft+rib-new-body",
+        (true, false) => "solidcraft-model-cache/10+rib-draft",
+        (false, true) => "solidcraft-model-cache/10+rib-new-body",
+        (false, false) => FORMAT,
+    }
 }
 
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
@@ -29,6 +36,13 @@ const MIN_MANIFEST: usize = 32 << 20;
 /// large keeps its model cache (#20724). Still bounded by that limit, never unbounded.
 pub(super) fn max_manifest() -> usize {
     MIN_MANIFEST.max(max_design() / 8)
+}
+
+/// The most text a kept model's records can take: a model with more is never kept, so a caller
+/// that keeps a copy only to open faster need not make one
+/// ([`solidcraft_doc::Model::final_sketches_fit`]).
+pub fn max_model_records() -> usize {
+    max_manifest()
 }
 
 /// The build that wrote a cache (recorded; earlier builds read only their own caches). A program
@@ -794,8 +808,7 @@ impl Encoded {
 /// A model cache's manifest as written: the model's records are written where they are, not
 /// copied into a JSON tree first (copying a large model's records took as long as writing them,
 /// and a cache too big for the file is written again for each try at fewer states). The fields
-/// are in the order a JSON object keeps its keys (sorted), so the manifest is the one a tree
-/// wrote, byte for byte.
+/// are in the order a JSON object keeps its keys (sorted).
 #[derive(serde::Serialize)]
 struct Manifest<'a> {
     app: &'a str,
@@ -805,11 +818,55 @@ struct Manifest<'a> {
     evaluation: String,
     format: &'a str,
     kernel: &'a str,
+    #[serde(serialize_with = "write_records")]
     model: &'a Value,
     payload: String,
     producer: &'a str,
     shares: Vec<usize>,
     slices: Vec<Value>,
+}
+
+/// Keep evaluation times available to SavedModel::thinned_without when choosing states.
+/// On disk the reader still expects a numeric time, but two runs of the same feature should
+/// write the same bytes (#33202). Only replace model.features[*].ms, without copying records.
+/// A cache that left states out (a feature without one that did not fail) keeps the times: which
+/// states it holds follows them already, and a design opened from it and saved again needs them
+/// to choose the same states. Without them the features evaluated while opening, the quick ones,
+/// outranked the ones taken from the file, and every other save dropped the slowest feature's
+/// state.
+fn write_records<S: serde::Serializer>(records: &Value, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+    use serde::ser::{Serialize, SerializeMap};
+
+    struct Feature<'a>(&'a Value);
+    impl Serialize for Feature<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            let Some(fields) = self.0.as_object() else { return self.0.serialize(serializer) };
+            let zero = Value::from(0.0);
+            serializer.collect_map(fields.iter().map(|(key, value)| (key, if key == "ms" && value.is_number() { &zero } else { value })))
+        }
+    }
+
+    struct Features<'a>(&'a [Value]);
+    impl Serialize for Features<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+            serializer.collect_seq(self.0.iter().map(Feature))
+        }
+    }
+
+    let Some(fields) = records.as_object() else { return records.serialize(serializer) };
+    let left_out = |feature: &Value| feature.get("state").is_none() && feature.get("errored").and_then(Value::as_bool) != Some(true);
+    if fields.get("features").and_then(Value::as_array).is_some_and(|features| features.iter().any(left_out)) {
+        return records.serialize(serializer);
+    }
+    let mut map = serializer.serialize_map(Some(fields.len()))?;
+    for (key, value) in fields {
+        if let ("features", Value::Array(features)) = (key.as_str(), value) {
+            map.serialize_entry(key, &Features(features))?;
+        } else {
+            map.serialize_entry(key, value)?;
+        }
+    }
+    map.end()
 }
 
 /// The final state of the model a design keeps, when this build's evaluation source computed it
@@ -986,7 +1043,7 @@ thread_local! {
 /// Who computes the converted STEP imports this build keeps ([`super::ImportCache`]'s
 /// [`solidcraft_kernel::ImportStore`]): the model cache's key, but the document. `None` when this
 /// build trusts no cache (its source could not be hashed) or its kernel keeps none.
-pub(super) fn import_store_identity() -> Option<String> {
+pub fn import_store_identity() -> Option<String> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     if !source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source"))) {
         return None;

@@ -483,4 +483,98 @@ fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
     assert!((r["items"][1]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
     assert!(r["items"][1].get("note").is_none(), "{r}");
     assert_eq!(r["min_radius"], r["items"][1]["min_radius"]);
+    assert_eq!(r["unmeasured"], 1, "the smallest radius leaves the refused face out and says so: {r}");
+}
+
+/// A sphere reads its own radius wherever it stands. Its surface's partials vanish at its poles,
+/// and the curvature worked out there was rounding noise that the search climbed into: a sphere
+/// of radius 10 centred at (100, 0, 0) read 0.85, one at (0, 0, 50) read 0.15.
+#[test]
+fn a_sphere_reads_its_radius_wherever_it_stands() {
+    for (center, radius) in [([0, 0, 0], 10), ([100, 0, 0], 10), ([0, 0, 50], 10), ([100, 100, 100], 10), ([100, 100, 100], 3)] {
+        let mut s = Session::default();
+        s.execute("solid.sphere", &json!({"radius": radius, "center": center})).unwrap();
+        let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+        let read = r["min_radius"].as_f64().unwrap();
+        assert!((read - f64::from(radius)).abs() <= f64::from(radius) * 1e-9, "sphere of radius {radius} at {center:?}: {r}");
+    }
+}
+
+/// The same for a dome, a sphere cut through its centre, whose pole stays in the face's trims, and
+/// for a sphere in an inch design: the radius is reported in mm.
+#[test]
+fn a_dome_and_an_inch_sphere_read_their_radius() {
+    let mut s = Session::default();
+    s.execute("solid.sphere", &json!({"radius": 10, "center": [100, 0, 50], "body_name": "Ball"})).unwrap();
+    s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "corner": [80, -20, 30], "operation": "cut", "body": "Ball"})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 10.0).abs() <= 1e-8, "dome: {r}");
+
+    let mut s = Session::default();
+    s.execute("document.units", &json!({"units": "in"})).unwrap();
+    s.execute("solid.sphere", &json!({"radius": 1, "center": [100, 0, 0]})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({})).unwrap();
+    assert!((r["min_radius"].as_f64().unwrap() - 25.4).abs() <= 25.4e-9, "1 in sphere: {r}");
+}
+
+/// Two bends in one profile, a control point spline of 64 unit knot spans with its points 2 mm
+/// apart along x: one point 2 mm off the line bends it at `2 · 2 / 2² = 1` per mm, one 4/3 mm off
+/// at 2/3 per mm, each at its own top and less everywhere else (a cubic's second derivative is
+/// linear between its knots). The extruded side reads the tighter one, 1 mm, where it is (#36107):
+/// a search from the sharpest of 32 even stations alone read 1.5 mm.
+#[test]
+fn a_face_with_two_bends_reads_the_tighter() {
+    let mut s = Session::default();
+    let y = |i: usize| {
+        if i == 22 {
+            2.0
+        } else if i == 45 {
+            4.0 / 3.0
+        } else {
+            0.0
+        }
+    };
+    // The end points of a clamped cubic closer together keep its speed even: x = 2 u.
+    let x = |i: usize| match i {
+        0 => 0.0,
+        1 => 2.0 / 3.0,
+        65 => 128.0 - 2.0 / 3.0,
+        66 => 128.0,
+        i => 2.0 * (i as f64 - 1.0),
+    };
+    let points: Vec<[f64; 2]> = (0..67).map(|i| [x(i), y(i)]).collect();
+    let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.spline.control_point", &json!({"points": points})).unwrap();
+    s.execute("sketch.line", &json!({"points": [[128, 0], [128, -10], [0, -10], [0, 0]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 20})).unwrap();
+    let r = s.execute("inspect.minimum_radius", &json!({"faces": [[64, 0, 10]]})).unwrap();
+    assert!(r["min_radius"].as_f64().is_some_and(|x| (x - 1.0).abs() < 1e-6), "{r}");
+    // The top: two thirds of the control point's height, at its x.
+    let at = r["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!((at[0] - 42.0).abs() < 1e-3 && (at[1] - 4.0 / 3.0).abs() < 1e-3, "{r}");
+}
+
+/// The inside wall of a shelled part, 1 mm in from its spline side, reads the side's radius less
+/// that 1 mm (#36576): an offset by `d` along the normal takes a radius of `r` to `r - d`, so the
+/// inner wall is read against the outer one. A design builds with "Certify geometry" off, whose
+/// stated bound for the wall's net a proof refuses; the reading does not depend on that bound.
+#[test]
+fn the_inside_wall_of_a_shelled_spline_part_reads_its_radius() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "A"})).unwrap();
+    let points = json!([[0, 0], [20, 6], [40, -3], [45, 20], [20, 30], [-5, 20]]);
+    s.execute("sketch.spline.fit_point", &json!({"points": points, "periodic": true})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let whole = solidcraft_kernel::rigor::following_designs(|| {
+        s.execute("solid.extrude", &json!({"distance": 10})).unwrap();
+        s.execute("solid.shell", &json!({"faces": [[20, 15, 10]], "thickness": 1})).unwrap();
+        s.execute("inspect.minimum_radius", &json!({})).unwrap()
+    });
+    let radius = |r: &serde_json::Value| r["min_radius"].as_f64().unwrap_or_else(|| panic!("no radius: {r}"));
+    let outer = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -3, 5]]})).unwrap();
+    let inner = s.execute("inspect.minimum_radius", &json!({"faces": [[40, -2, 5]]})).unwrap();
+    assert!((radius(&inner) - (radius(&outer) - 1.0)).abs() < 1e-6, "inner {inner}, outer {outer}");
+    assert!((radius(&whole) - radius(&inner)).abs() < 1e-9, "the body's tightest bend is on the inner wall: {whole}");
+    assert!(whole.get("unmeasured").is_none(), "every face was read: {whole}");
 }

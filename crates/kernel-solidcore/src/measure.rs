@@ -85,6 +85,7 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
             notes: Vec::new(),
         });
     }
+    let mut form = None;
     let (volume, area, centroid) = {
         // Held while integrating so callers on other threads wait for this measurement instead of
         // duplicating SMLib work on clones of the same body.
@@ -92,7 +93,9 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
         if let Some(cached) = slot.values {
             cached
         } else {
-            *slot = integrate(b)?;
+            let (kept, read) = integrate(b)?;
+            form = Some(read);
+            *slot = kept;
             slot.values.ok_or_else(|| crate::KernelError::Failed("SMLib mass properties gave no values".into()))?
         }
     };
@@ -102,20 +105,23 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
     {
         *vslot = Some((0, volume));
     }
-    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds()?, measured_by: "smlib", notes: Vec::new() })
+    Ok(MassMeasure { volume, area, centroid, bbox: b.exact_bounds_on(form.as_deref())?, measured_by: "smlib", notes: Vec::new() })
 }
 
 /// SMLib's integration of `b`: its `(volume, area, centroid)`, and its inertia about the centroid
 /// for [`measure_inertia`] when the volume is positive and the tensor finite. The caller holds
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
-/// either waits for this one instead of integrating again.
-fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m =
-        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
+/// either waits for this one instead of integrating again. With it the form it read, for the box.
+fn integrate(b: &Body) -> Result<(crate::body::MassKept, std::sync::Arc<solidcraft_smlib::Brep>)> {
+    let (m, form) = crate::guard("SMLib mass properties", || {
+        let form = b.measured_form()?;
+        let m = form.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e))?;
+        Ok((m, form))
+    })?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
-    Ok(crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia })
+    Ok((crate::body::MassKept { values: Some((m.volume, m.area, Vec3::new(x, y, z))), inertia }, form))
 }
 
 /// The inertia tensor of `b` about its centre of mass at unit density (mm⁵; world axes, row by
@@ -138,7 +144,7 @@ pub fn measure_inertia(b: &Body) -> Result<Option<[[f64; 3]; 3]>> {
         return Ok(slot.inertia);
     }
     // Not integrated yet, or its values seeded from a saved cache that keeps no inertia.
-    *slot = integrate(b)?;
+    *slot = integrate(b)?.0;
     slot.inertia
         .map(Some)
         .ok_or_else(|| crate::KernelError::Failed("the body has no inertia: it has no material, or its integration is not finite".into()))
@@ -248,18 +254,19 @@ pub fn levels_along_direction(b: &Body, at: Vec3, dir: Vec3) -> Result<[f64; 2]>
 /// How far `b`'s exact box reaches along `plane`'s normal from it, `[low, high]`: never less than the body's own
 /// reach ([`levels_along`]), and only the box's corners to read.
 pub fn box_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 2]> {
+    Ok(corner_levels(b, plane)?.iter().fold([f64::INFINITY, f64::NEG_INFINITY], |[low, high], &level| [low.min(level), high.max(level)]))
+}
+
+/// The heights of the eight corners of `b`'s exact box over `plane`, along its normal.
+pub(crate) fn corner_levels(b: &Body, plane: &solidcore_record::Plane) -> Result<[f64; 8]> {
     let bb = b.exact_bounds()?;
-    let mut span = [f64::INFINITY, f64::NEG_INFINITY];
-    for k in 0..8 {
-        let c = Vec3::new(
+    Ok(std::array::from_fn(|k| {
+        plane.height(Vec3::new(
             if k & 1 == 0 { bb.min.x } else { bb.max.x },
             if k & 2 == 0 { bb.min.y } else { bb.max.y },
             if k & 4 == 0 { bb.min.z } else { bb.max.z },
-        );
-        let level = plane.height(c);
-        span = [span[0].min(level), span[1].max(level)];
-    }
-    Ok(span)
+        ))
+    }))
 }
 
 /// Whether some of `b` lies more than `tol` past `plane` (along its normal), when its box or its vertices tell:
@@ -1127,5 +1134,38 @@ mod tests {
         let rows = rows_of_copies(3, 4);
         let joined = crate::union_apart(&rows[..15]).unwrap().expect("rows apart");
         assert_eq!(joined.lumps().map_or(0, |l| l.len()), 15);
+    }
+
+    /// #35280: `merged_topology` (which feeds `inspect.measure` top-level counts and `face_types`)
+    /// must not drop small real features or weld their distinct vertices because the rest of the
+    /// body is large. Repro 1: a 0.05 mm cube boss on a 60000 x 40000 x 25000 mm block must count
+    /// 11 faces (plane: 11), 24 edges, 16 vertices. Repro 2: a 30 mm square lofted to a 0.00004 mm
+    /// square 20 mm above it must count 6 faces (plane: 6), 12 edges, 8 vertices.
+    #[test]
+    fn small_features_on_large_parts_keep_their_merged_topology_counts() {
+        use solidcore_record::{Loop2, Plane, Vec2};
+
+        // Repro 1: 0.05 mm boss on a 60 m block vs on a 60 mm block.
+        for (len, wid, ht, bx, by) in [(60_000.0, 40_000.0, 25_000.0, 30_000.0, 20_000.0), (60.0, 40.0, 25.0, 30.0, 20.0)] {
+            let base = crate::box_solid(Vec3::ZERO, Vec3::new(len, wid, ht)).unwrap();
+            let boss = crate::box_solid(Vec3::new(bx, by, ht), Vec3::new(bx + 0.05, by + 0.05, ht + 0.05)).unwrap();
+            let joined = crate::boolean(&base, &boss, crate::BoolOp::Union).unwrap().unwrap();
+            let m = measure(&joined).unwrap();
+            assert_eq!((m.faces, m.edges, m.vertices), (11, 24, 16), "raw counts at scale {len}");
+            assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (11, 24, 16), "merged counts at scale {len}: {:?}", m.merged);
+            assert_eq!(m.merged.face_types.get("plane").copied(), Some(11), "plane count at scale {len}: {:?}", m.merged.face_types);
+        }
+
+        // Repro 2: 30 mm square lofted to a 0.00004 mm square 20 mm above it.
+        let square =
+            |x0: f64, y0: f64, x1: f64, y1: f64| Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]);
+        let xy = Plane::named("XY").unwrap();
+        let bot = (xy, square(0.0, 0.0, 30.0, 30.0));
+        let top = (Plane { origin: Vec3::new(0.0, 0.0, 20.0), ..xy }, square(14.99998, 14.99998, 15.00002, 15.00002));
+        let frustum = crate::loft(&[bot, top]).unwrap();
+        let m = measure(&frustum).unwrap();
+        assert_eq!((m.faces, m.edges, m.vertices), (6, 12, 8), "raw loft counts");
+        assert_eq!((m.merged.faces, m.merged.edges, m.merged.vertices), (6, 12, 8), "merged loft counts: {:?}", m.merged);
+        assert_eq!(m.merged.face_types.get("plane").copied(), Some(6), "loft plane count: {:?}", m.merged.face_types);
     }
 }
