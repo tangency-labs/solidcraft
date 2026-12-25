@@ -127,7 +127,9 @@ pub use stub::process::{
 pub use stub::query;
 /// The stub build's checks of a feature's results, under the solidcore build's names.
 #[cfg(not(feature = "solidcore"))]
-pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
+pub use stub::validation::{
+    KeptCheck, NotedFolds, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, noted_folds, validating, validating_recorded,
+};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
@@ -148,8 +150,9 @@ pub mod axes;
 mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
-    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
-    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain, fillet_variable_spline_chains,
+    chamfer_vertices, fillet_chord, fillet_chord_removing, fillet_g2, fillet_g2_corners, fillet_g2_corners_removing,
+    fillet_g2_with_g2_corners_removing, fillet_radii, fillet_tapered, fillet_two_distances, fillet_variable, fillet_variable_points,
+    fillet_variable_spline, fillet_variable_spline_chain, fillet_variable_spline_chains,
 };
 #[cfg(feature = "solidcore")]
 mod closest;
@@ -269,6 +272,8 @@ pub use solidcraft_kernel_api::op_values::{
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint, SpaceLoftSection,
     Straight, StraightBy, SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
+/// Which side of a curve an offset on a face goes to.
+pub use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
 pub use solidcraft_kernel_api::validation::{Recorded, Validation};
@@ -473,7 +478,7 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, fill_closed_shells,
-    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
+    morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch, unstitch_edges,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;

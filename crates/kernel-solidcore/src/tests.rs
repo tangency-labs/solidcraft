@@ -651,6 +651,93 @@ fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #38866: a radius far wider than a strip builds (the round cuts across the strip beside its far
+/// corner and leaves a sliver), and a reduced fillet took it: 20.36 on a 32 x 7 x 5 strip, which
+/// left 0.0002 of its 1120 mm³. It now takes the largest radius whose rounds stay on both faces
+/// beside their edges, the size of the search's grid next under the narrower one (0.01 apart for
+/// these radii), and each round takes its whole section, (1 − π/4) r², off along its edge. A radius
+/// asked for itself is no reduced one, and is built as it was.
+#[test]
+fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_sliver() {
+    // as a design's evaluation builds a reduced fillet
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+    let strip = |l: f64, w: f64, h: f64| box_solid(Vec3::ZERO, Vec3::new(l, w, h)).unwrap();
+    let section = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let plain = strip(32.0, 7.0, 5.0);
+    let edge = Vec3::new(8.0, 0.0, 5.0);
+    let sliver = measure(&fillet(&plain, &[edge], 20.36).unwrap()).unwrap().volume;
+    assert!(sliver > 0.0 && sliver < 1e-3, "asked for itself: {sliver}");
+
+    // bored through its end, clear of the round: 6 - 0.8 from the front
+    let bore = cylinder(Vec3::new(32.0, 6.0, -1.0), Vec3::Z, 0.8, 7.0).unwrap();
+    let bored = boolean(&plain, &bore, BoolOp::Cut).unwrap().unwrap();
+    // a wider block at its end, the fronts in one plane
+    let wide = box_solid(Vec3::new(32.0, 0.0, 0.0), Vec3::new(37.0, 8.0, 3.5)).unwrap();
+    let stepped = boolean(&strip(32.0, 4.0, 3.5), &wide, BoolOp::Union).unwrap().unwrap();
+    // both edges of the top, 7 wide: a round has half of it
+    let top = [edge, Vec3::new(8.0, 7.0, 5.0)];
+    for (name, body, edges, asked, largest, length) in [
+        ("plain", &plain, &[edge][..], 40.0, 4.99, 32.0),
+        ("standing", &strip(32.0, 5.0, 7.0), &[Vec3::new(8.0, 0.0, 7.0)][..], 40.0, 4.99, 32.0),
+        ("bored", &bored, &[edge][..], 40.0, 4.99, 32.0),
+        ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.5)][..], 30.0, 3.49, 37.0),
+        ("both top edges", &plain, &top[..], 40.0, 3.49, 64.0),
+    ] {
+        let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
+        for hint in [None, named] {
+            let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, hint).unwrap().unwrap();
+            assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}, {hint:?}: {radii:?}");
+            assert!(rounded.validity().is_empty(), "{name}: {:?}", rounded.validity());
+            let want = measure(body).unwrap().volume - section(largest) * length;
+            let got = measure(&rounded).unwrap().volume;
+            assert!(rel(got, want) < 1e-9, "{name}, {hint:?}: {got} vs {want}");
+        }
+    }
+}
+
+/// A reduced round that runs off one face beside its edge and stays on the other, that is just as
+/// wide as its faces, or that covers narrow facets on a thick body, leaves a part to use and keeps
+/// its size (#38866).
+#[test]
+fn a_reduced_round_that_still_touches_a_face_keeps_its_size() {
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+    // The area under a circle of radius r between the heights a and b over its centre.
+    let under = |r: f64, a: f64, b: f64| {
+        let f = |u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).det_asin());
+        f(b) - f(a)
+    };
+    // A strip 4 wide and 3 high that ends in a taller block (5 x 4 x 7): the round of 4 runs past the
+    // foot of the front, its centre 1 under it, and takes the top to its far edge.
+    let strip = box_solid(Vec3::ZERO, Vec3::new(32.0, 4.0, 3.0)).unwrap();
+    let block = box_solid(Vec3::new(32.0, 0.0, 0.0), Vec3::new(37.0, 4.0, 7.0)).unwrap();
+    let stepped = boolean(&strip, &block, BoolOp::Union).unwrap().unwrap();
+    // The four top edges of a square plate 20 wide and 5 high: the rounds of 10 meet in a point over
+    // its middle, and at the height u over their centres leave a square 2 sqrt(100 - u²) wide.
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0)).unwrap();
+    let rim = [Vec3::new(10.0, 0.0, 5.0), Vec3::new(10.0, 20.0, 5.0), Vec3::new(0.0, 10.0, 5.0), Vec3::new(20.0, 10.0, 5.0)];
+    let dome = 4.0 * (100.0 * 5.0 - (1000.0 - 125.0) / 3.0);
+    // A block 10 x 10 and 50 high whose upright corner is cut by two narrow facets that meet at
+    // (9.7, 9.7), the cosine of the angle between their normals 0.42 / 0.58. The round of 82.3 runs
+    // from corner to corner of the block, its centre on the diagonal, `c` beyond both sides.
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.0), (9.7, 9.7), (9.0, 10.0), (0.0, 10.0)];
+    let outline = Region2 { outer: Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+    let faceted = extrude(&Plane::XY, &[outline], 0.0, 50.0).unwrap().pop().unwrap();
+    let half_cos = (0.5_f64 * (1.0 + 0.42 / 0.58)).sqrt();
+    let c = 82.3 / half_cos / 2f64.sqrt() - 9.7;
+    let covered = 50.0 * (under(82.3, c, c + 10.0) - 10.0 * c);
+    for (name, body, edges, asked, largest, want) in [
+        ("facets", &faceted, &[Vec3::new(9.7, 9.7, 10.0)][..], 200.0, 82.3, covered),
+        ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.0)][..], 10.0, 4.0, 140.0 + 32.0 * under(4.0, 1.0, 4.0)),
+        ("plate", &plate, &rim[..], 40.0, 10.0, dome),
+    ] {
+        let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
+        let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, named).unwrap().unwrap();
+        assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}: {radii:?}");
+        let got = measure(&rounded).unwrap().volume;
+        assert!(rel(got, want) < 1e-6, "{name}: {got} vs {want}");
+    }
+}
+
 /// Edges that share no face get their own largest radius: a 2 mm fin's top edge takes at most
 /// its thickness, while a corner of the block it stands on, far from it, keeps the 4 asked for.
 /// Edges that limit each other (the post's four, sharing faces) still share one.
@@ -6227,6 +6314,12 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    // A drafted plane that would tip past square to the pull names the largest angle that fits (#29743).
+    let tipped = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftLeansPastSquare { largest: 0.5 }));
+    assert!(tipped.to_string().contains("a draft angle of at most 28.6478° keeps it below"), "{tipped}");
+    // Rounded toward zero, so a limit just under 85° is not shown as 85°, which is past it.
+    let just_under = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftBeyondHinge { largest: 85f64.to_radians() - 1e-12 }));
+    assert!(just_under.to_string().contains("the face can turn by at most 84.9999°"), "{just_under}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }
