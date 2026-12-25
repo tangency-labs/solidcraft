@@ -441,7 +441,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     if e.is_some() {
         keep_dimension_start(s, &name);
     }
-    let settled = e.is_some() || renamed.is_some();
+    let settled = e.is_some() || renamed.is_some() || !switched.is_empty();
     if settled {
         s.settle_value_edit(&solved)?;
     }

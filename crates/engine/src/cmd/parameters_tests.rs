@@ -2962,8 +2962,13 @@ fn tags_only_parameters_change_skips_value_settlement() {
     run(&mut s, "solid.box", json!({"length": "W", "width": 10, "height": 5}));
     let expr_change = run(&mut s, "parameters.change", json!({"name": "W", "expression": "25 mm"}));
     assert!(expr_change["recomputed"].as_u64().unwrap_or(0) > 0);
+    let prev_recomputed = s.model.last_recomputed;
+    assert!(prev_recomputed > 0);
+    s.evaluations = 0;
 
     let tags_only = run(&mut s, "parameters.change", json!({"name": "W", "tags": ["Critical"]}));
+    assert_eq!(s.evaluations, 0, "tags-only parameters.change must not run model evaluation");
+    assert_eq!(s.model.last_recomputed, prev_recomputed, "tags-only parameters.change must not run settle_value_edit");
     assert_eq!(tags_only["recomputed"], json!(0));
     assert_eq!(tags_only["restored"], json!(0));
     assert_eq!(s.doc.parameter_tags.get("W"), &["Critical"]);

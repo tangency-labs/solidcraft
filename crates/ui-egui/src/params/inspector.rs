@@ -58,6 +58,7 @@ pub(in crate::params_dialog) fn show(
 
                 // Card header: subtle formula/error indicator (only when non-literal), bold name, star, close.
                 let badge_info = expression_badge(row);
+                let mut closed_now = false;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_6;
                     if let Some((badge, is_error)) = badge_info {
@@ -92,6 +93,7 @@ pub(in crate::params_dialog) fn show(
                             d.workbench.clear_tag_draft();
                             d.workbench.inspected = None;
                             d.redesign.selected.clear();
+                            closed_now = true;
                         }
                         let star_glyph = if row.favorite { "★" } else { "☆" };
                         let star = ui_kit::compact_toggle(ui, star_glyph, "Favourite", true, row.favorite);
@@ -105,6 +107,9 @@ pub(in crate::params_dialog) fn show(
                         }
                     });
                 });
+                if closed_now {
+                    return;
+                }
 
                 ui_kit::divider(ui, "inspector_head");
                 let body_h = (size.y - outer_y - inner_pad * 2.0 - t.control_height - t.space_12).max(t.space_24);

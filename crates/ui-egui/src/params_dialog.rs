@@ -7506,6 +7506,7 @@ mod tests {
         h.app.preferences.parameters_apply_live = true;
         {
             let d = h.app.params.as_mut().unwrap();
+            d.redesign.selected.insert("wide".into());
             d.workbench.inspector_enabled = true;
             d.workbench.inspected = Some("wide".into());
             d.editing.insert("wide".into(), "33 mm".into());
@@ -7517,6 +7518,7 @@ mod tests {
         h.app.preferences.parameters_apply_live = false;
         {
             let d = h.app.params.as_mut().unwrap();
+            d.redesign.selected.insert("wide".into());
             d.workbench.inspector_enabled = true;
             d.workbench.inspected = Some("wide".into());
             d.editing.insert("wide".into(), "44 mm".into());
