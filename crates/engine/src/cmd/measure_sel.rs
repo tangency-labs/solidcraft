@@ -228,6 +228,7 @@ fn freeform_curve(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Op
     match ss.sketch.curves.get(ss.sketch.curve_index(id)?)?.kind {
         CurveKind::Line { .. } | CurveKind::Circle { .. } | CurveKind::Arc { .. } => None,
         CurveKind::Ellipse { .. } => Some("ellipse"),
+        CurveKind::EllipticalArc { .. } => Some("elliptical arc"),
         CurveKind::Spline { .. } => Some("spline"),
         CurveKind::Conic { .. } => Some("conic"),
     }
@@ -279,7 +280,7 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str, measure: bool) -> O
             return Some(Item { geo: Geo::Points(pts), dir: None, json, shape: Shape::Other, slot: None, exact });
         }
         // The length of the curve itself, not of the polyline drawn for it (#30971).
-        CurveKind::Spline { .. } | CurveKind::Conic { .. } if measure => {
+        CurveKind::EllipticalArc { .. } | CurveKind::Spline { .. } | CurveKind::Conic { .. } if measure => {
             let length = super::sketch::exact_curve_length(sk, index)?;
             let pts: Vec<Vec3> = sk.polyline(index).into_iter().map(|p| ss.plane.to_world(p)).collect();
             let json = json!({"type": "sketch_curve", "id": id, "length_mm": length});

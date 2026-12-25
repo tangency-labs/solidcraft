@@ -37,6 +37,7 @@ pub(super) fn block_constraint(b: &Block) -> Option<usize> {
         Block::User(ci, _) | Block::TangentAt(ci, _, _) => Some(*ci),
         Block::Closure { .. }
         | Block::Arc { .. }
+        | Block::EllipticalArc { .. }
         | Block::Frame { .. }
         | Block::FrameLength { .. }
         | Block::FrameRadius { .. }

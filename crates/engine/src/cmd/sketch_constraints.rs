@@ -107,6 +107,7 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let (id, info) = edit(s, p, cmd, true, |sk, _| {
         let a = curve(sk, p.get("a"), cmd)?;
         let b = curve(sk, p.get("b"), cmd)?;
+        refuse_straight_end(sk, a, b, cmd)?;
         before = Some(dof_now(sk));
         // When a curve meets a projected curve at coinciding endpoints (different point indices),
         // tie the endpoints with Coincident so the joint stays attached while solving G2.
@@ -123,6 +124,29 @@ fn c_smooth(s: &mut Session, p: &Value) -> Result<Value> {
     let by = redundancy(s, p, cmd, before, &info, residual, &id)?;
     let (redundant, determined_by) = redundant_part(p, cmd, by)?;
     reply(cmd, ConstraintAdded { constraint: id, sketch: info, redundant, determined_by, created: None, param_warnings: Vec::new() })
+}
+
+/// A fit point spline without tangent handles has no curvature at its ends, so it can never match an
+/// arc or a trimmed ellipse there: the solver would have to flatten the ellipse to a line. With
+/// tangent handles its end can bend.
+fn refuse_straight_end(sk: &Sketch, a: usize, b: usize, cmd: &str) -> Result<()> {
+    let kind = |c: usize| sk.curves.get(c).map(|c| &c.kind);
+    for (spline, round) in [(a, b), (b, a)] {
+        if matches!(kind(spline), Some(CurveKind::Spline { control: false, periodic: false, handles, .. }) if handles.is_empty())
+            && matches!(kind(round), Some(CurveKind::Arc { .. } | CurveKind::EllipticalArc { .. }))
+        {
+            let id = |c: usize| sk.curves.get(c).map(|c| c.id.as_str()).unwrap_or_default();
+            return Err(bad(
+                cmd,
+                format!(
+                    "`{}` has no curvature at its ends, so it cannot match the curvature of `{}`. Add tangent handles to `{0}` first (sketch.spline.handles)",
+                    id(spline),
+                    id(round)
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A command's reply as JSON: they build their replies from the types their output schemas

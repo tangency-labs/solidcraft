@@ -644,7 +644,7 @@ fn liftable(sk: &solidcraft_sketch::Sketch, c: &solidcraft_sketch::Curve, cmd: &
         CurveKind::Spline { .. } => "a control-point or closed spline",
         // A whole circle leaves the plane as one exact circle (`lift`); its centre alone cannot.
         CurveKind::Circle { .. } => return Err(bad(cmd, format!("`{}` is a circle: move the whole circle to take it off the sketch plane", c.id))),
-        CurveKind::Ellipse { .. } => "an ellipse",
+        CurveKind::Ellipse { .. } | CurveKind::EllipticalArc { .. } => "an ellipse",
         CurveKind::Conic { .. } => "a conic",
     };
     Err(bad(cmd, format!("`{}` is {what}: only lines, arcs, circles, fit-point splines and lone points can leave the sketch plane", c.id)))

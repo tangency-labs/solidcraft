@@ -5,8 +5,8 @@
 //! stays the conic it was (the rest of the same rational quadratic, its apex moved). A control
 //! point spline keeps its degree, its knots and its weights past the cut: the cut parameter is
 //! inserted as a knot until the spline splits there, and the cut-away part goes. A fit point
-//! spline is first made the control point spline it is, exactly, and cut the same way. Each side
-//! keeps its id.
+//! spline is first made the control point spline it is, exactly, and cut the same way. An
+//! elliptical arc stays on its ellipse: only its end at the corner moves. Each side keeps its id.
 
 use serde_json::Value;
 use solidcraft_geom::bspline::{self, HPoint};
@@ -172,14 +172,17 @@ pub(super) fn chamfer_freeform_corner(sk: &mut Sketch, p: &Value, da: f64, db: f
     sk.curve_index(&chamfer_id).map(Some).ok_or_else(|| bad(cmd, "the chamfer line is gone"))
 }
 
-/// Whether `p` names a corner of two curves with ends, lines, arcs, conics or open splines, at
-/// least one of them not a line: the corners [`chamfer_freeform_corner`] cuts.
+/// Whether `p` names a corner of two curves with ends, lines, arcs, elliptical arcs, conics or
+/// open splines, at least one of them not a line: the corners [`chamfer_freeform_corner`] cuts.
 pub(super) fn curved_corner(sk: &Sketch, p: &Value) -> bool {
     let Some((ca, cb, _)) = sides(sk, p) else { return false };
     let curved = |c: usize| {
-        sk.curves
-            .get(c)
-            .is_some_and(|c| matches!(c.kind, CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }))
+        sk.curves.get(c).is_some_and(|c| {
+            matches!(
+                c.kind,
+                CurveKind::Arc { .. } | CurveKind::EllipticalArc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. }
+            )
+        })
     };
     let line = |c: usize| sk.curves.get(c).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. }));
     (curved(ca) || curved(cb)) && [ca, cb].into_iter().all(|c| curved(c) || line(c))
@@ -329,11 +332,25 @@ fn refuse_arc_extent(sk: &Sketch, sides: [usize; 2], cmd: &str) -> Result<()> {
 
 /// A constraint on free-form side `c` itself would change its meaning once the side is cut
 /// short: a point held on it or along it, a tangency that can touch anywhere along it, a length.
-/// Only a tangency or smoothness at the side's far end, which stays, is kept.
+/// Only a tangency or smoothness at the side's far end, which stays, is kept. An elliptical arc
+/// is cut back on its own ellipse, so what holds the ellipse (a point on it, its size, its
+/// centre) is kept too.
 fn refuse_curve_holds(sk: &Sketch, c: usize, q: usize, cmd: &str) -> Result<()> {
     let far = ends(sk, c).map(|(a, b)| if a == q { b } else { a });
+    let elliptical = matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::EllipticalArc { .. }));
     for k in &sk.constraints {
         if !k.kind.indices().1.contains(&c) {
+            continue;
+        }
+        let holds_ellipse = matches!(
+            k.kind,
+            ConstraintKind::PointOnCurve { .. }
+                | ConstraintKind::Equal { .. }
+                | ConstraintKind::Concentric { .. }
+                | ConstraintKind::Radius { .. }
+                | ConstraintKind::Diameter { .. }
+        );
+        if elliptical && holds_ellipse {
             continue;
         }
         if let ConstraintKind::Tangent { a, b } | ConstraintKind::Smooth { a, b } = k.kind {
@@ -398,8 +415,11 @@ pub(super) fn held_by(sk: &Sketch, p: usize, own: &[usize]) -> Option<String> {
 
 /// A corner that `keep_corner` would keep as a virtual sharp corner is refused here: a point
 /// held on a conic or spline is held on the curve as it is, with no extension past its end, so
-/// the corner could not stay on both sides' extensions.
-fn refuse_kept_corner(sk: &Sketch, q: usize, own: [usize; 2], cmd: &str) -> Result<()> {
+/// the corner could not stay on both sides' extensions. A point on curve that holds the corner on a
+/// side it ends (a trim leaves one where a line already ended on the curve) holds nothing more, so
+/// it goes first.
+fn refuse_kept_corner(sk: &mut Sketch, q: usize, own: [usize; 2], cmd: &str) -> Result<()> {
+    sk.constraints.retain(|k| !matches!(k.kind, ConstraintKind::PointOnCurve { p, c } if p == q && own.contains(&c)));
     let why = if q == 0 {
         Some("it is the origin".to_string())
     } else {
@@ -564,6 +584,13 @@ fn cut_back(sk: &mut Sketch, c: usize, side: &Side, u: f64, q: usize, n: usize, 
         CurveKind::Line { .. } | CurveKind::Arc { .. } => {
             if let Some(cu) = sk.curves.get_mut(c) {
                 cu.kind.map_points(&|i| if i == q { n } else { i });
+            }
+            Ok(Vec::new())
+        }
+        // Not `map_points`: the centre and the axis stay, even where the corner is the axis's end.
+        CurveKind::EllipticalArc { .. } => {
+            if let Some(CurveKind::EllipticalArc { a, b, .. }) = sk.curves.get_mut(c).map(|x| &mut x.kind) {
+                *(if side.at_start { a } else { b }) = n;
             }
             Ok(Vec::new())
         }

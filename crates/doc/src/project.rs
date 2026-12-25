@@ -5134,6 +5134,24 @@ fn project_sketch_curve(sk: &Sketch, from: &Plane, ci: usize, to: &Plane) -> Res
             }
             _ => Vec::new(),
         },
+        Some(CurveKind::EllipticalArc { .. }) => match sk.curve_link_geom(ci) {
+            Some(LinkGeom::Spline { pts, degree, nurbs, .. }) => {
+                let metadata = nurbs.as_ref().map(|n| (n.knots.as_slice(), n.weights.as_slice()));
+                projection_links(
+                    solidcraft_kernel::projection::project_control(
+                        from,
+                        to,
+                        &pts,
+                        usize::from(degree),
+                        metadata,
+                        edge_on,
+                        solidcraft_sketch::MAX_COORD,
+                    )
+                    .map_err(|e| DocError::Invalid(e.to_string()))?,
+                )?
+            }
+            _ => Vec::new(),
+        },
         // Free-form curves in a parallel plane map exactly through their defining points.
         Some(CurveKind::Ellipse { c, m, r }) if parallel => match (sk.point(*c), sk.point(*m)) {
             (Some(c), Some(m)) => vec![LinkGeom::Ellipse { c: map(c), major: map(m), minor: *r }],
@@ -8203,6 +8221,19 @@ mod exact_loop_tests {
 mod projection_cache_tests {
     use super::*;
     use std::collections::BTreeSet;
+
+    #[test]
+    fn elliptical_arc_edge_on_projection_is_a_line() {
+        let mut sk = Sketch::new();
+        let c = sk.add_point(Vec2::ZERO, None).unwrap();
+        let m = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let a = sk.add_point(Vec2::new(10.0, 0.0), None).unwrap();
+        let b = sk.add_point(Vec2::new(0.0, 5.0), None).unwrap();
+        let arc = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 5.0, a, b }, None).unwrap();
+        // XZ removes the y coordinate: this quarter projects onto x in [0, 10].
+        let out = project_sketch_curve(&sk, &Plane::XY, arc, &Plane::XZ).unwrap();
+        assert!(matches!(out.as_slice(), [LinkGeom::Line(_, _)]), "{out:?}");
+    }
 
     thread_local! {
         pub(super) static FAIL_EXACT_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
