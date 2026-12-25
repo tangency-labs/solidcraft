@@ -7481,8 +7481,22 @@ fn a_used_up_or_dropped_checkpoint_says_why() {
     run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": first + 1}));
 }
 
-/// #40380: a checkpoint a window tool holds takes no place of the 16, and neither ordinary nor
-/// internal ones taken while the tool is open push it out. Held ones are no more than 16 either.
+/// #40374: the copy a batch is evaluated ahead on takes the batch's own checkpoint beside the kept
+/// ones its steps go back to, however many those are.
+#[test]
+fn a_batch_evaluated_ahead_keeps_every_checkpoint_it_goes_back_to() {
+    let mut s = Session::default();
+    let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
+    let commands: Vec<(String, Value)> = kept.iter().map(|id| ("edit.restore_checkpoint".to_string(), json!({"checkpoint": id}))).collect();
+    let ahead = s.ahead_for_batch(&commands, true, 0);
+    let taken: Vec<u64> = ahead.0.checkpoints.iter().map(|c| c.id).collect();
+    assert_eq!(taken[..kept.len()], kept[..]);
+    assert_eq!(taken.last().copied(), ahead.1, "and its own");
+    assert_eq!(taken.len(), kept.len() + 1);
+}
+
+/// #40374: a held checkpoint is pushed out by no ordinary or internal one taken after it, and takes
+/// no place of theirs. Held ones are bounded too: one left behind goes once 16 later ones were held.
 #[test]
 fn a_held_checkpoint_is_pushed_out_by_no_other() {
     let mut s = Session::default();
@@ -7497,11 +7511,12 @@ fn a_held_checkpoint_is_pushed_out_by_no_other() {
     }
     assert!(has(&s, held));
     assert_eq!(s.checkpoints.len(), 2 * MAX_CHECKPOINTS + 1);
-    for _ in 0..MAX_CHECKPOINTS {
+    for i in 1..=MAX_CHECKPOINTS {
+        assert!(has(&s, held), "{i}");
         let id = s.internal_checkpoint();
         s.hold_checkpoint(id);
     }
-    assert!(!has(&s, held), "the oldest held one goes past 16");
+    assert!(!has(&s, held));
     assert_eq!(s.checkpoints.iter().filter(|c| c.held).count(), MAX_CHECKPOINTS);
 }
 

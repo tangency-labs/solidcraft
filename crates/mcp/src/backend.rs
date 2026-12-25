@@ -180,6 +180,9 @@ pub trait Backend {
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
         self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
     }
+    /// Keep checkpoint `id`, which a tool goes back to, from being pushed out by those taken while it
+    /// runs. Only a session in this process can: an app holds the start of the batches it runs.
+    fn hold_checkpoint(&mut self, _id: u64) {}
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
     fn save_camera(&mut self) -> Option<Value> {
@@ -512,6 +515,9 @@ impl Backend for Headless {
     }
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
         Some(self.session.internal_checkpoint())
+    }
+    fn hold_checkpoint(&mut self, id: u64) {
+        self.session.hold_checkpoint(id);
     }
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({

@@ -2303,7 +2303,7 @@ pub(crate) struct Checkpoint {
     redo_watch: Option<RedoWatch>,
     pub section: SectionState,
     pub internal: bool,
-    /// A window tool goes back to it for as long as it is open ([`Session::hold_checkpoint`]).
+    /// What a batch or a tool goes back to while it runs ([`Session::hold_checkpoint`]).
     held: bool,
 }
 
@@ -7191,9 +7191,9 @@ impl Session {
         }
     }
 
-    /// Checkpoint `id` is a window tool's, which may stay open while an agent takes any number of
-    /// checkpoints, internal ones too: none of them pushes it out (#40380). The tool drops it when
-    /// it ends; only the last [`MAX_CHECKPOINTS`] held ones are kept.
+    /// Checkpoint `id` is what a batch or a tool goes back to: none taken while it runs, internal
+    /// ones included, pushes it out (#40374). It drops it when it ends. One left behind goes once
+    /// [`MAX_CHECKPOINTS`] later ones were held.
     pub fn hold_checkpoint(&mut self, id: u64) {
         if let Some(c) = self.checkpoints.iter_mut().find(|c| c.id == id) {
             c.held = true;
@@ -8919,7 +8919,10 @@ impl Session {
         let mut ahead = self.ahead_for(commands);
         ahead.0.next_checkpoint = self.next_checkpoint;
         if rollback {
-            ahead.1 = Some(ahead.0.checkpoint());
+            // An internal one, as the batch's own: it pushes out none of those `commands` go back to.
+            let own = ahead.0.internal_checkpoint();
+            ahead.0.hold_checkpoint(own);
+            ahead.1 = Some(own);
         }
         for _ in 0..taken {
             ahead.0.checkpoint();

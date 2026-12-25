@@ -1436,6 +1436,10 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.take_internal_checkpoint()
     }
 
+    fn hold_checkpoint(&mut self, id: u64) {
+        self.inner.hold_checkpoint(id);
+    }
+
     fn save_camera(&mut self) -> Option<Value> {
         self.inner.save_camera()
     }
@@ -3353,6 +3357,30 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
+/// Take the checkpoint a tool itself goes back to: an internal one, so it takes no place of the 16
+/// checkpoints the caller can keep and pushes none of them out (#40374). `edit.checkpoint`'s reply.
+/// `steps`: those that run before it goes back; none of them pushes it out either.
+fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
+    // In an app it can't be held apart from the steps' own internal ones: with enough of them to
+    // push it out, an ordinary one, as such a batch always took.
+    let internal = |step: &&Value| {
+        let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
+        id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
+    };
+    if !b.in_process() && steps.iter().filter(internal).count() >= 16 {
+        return exec(b, "edit.checkpoint", json!({}));
+    }
+    let taken = match exec(b, "edit.checkpoint", json!({"internal": true})) {
+        // An older app that checks parameters strictly does not know the key and took none.
+        Err(e) if e.contains("`internal`") => exec(b, "edit.checkpoint", json!({})),
+        taken => taken,
+    };
+    if let Some(id) = taken.as_ref().ok().and_then(|v| v["checkpoint"].as_u64()) {
+        b.hold_checkpoint(id);
+    }
+    taken
+}
+
 /// How a failed batch goes back to where it started.
 pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
@@ -3364,8 +3392,9 @@ pub(crate) enum Undo {
 }
 
 impl Undo {
-    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
-        match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
+    /// `steps`: those of the batch, where they are known before it runs.
+    pub(crate) fn begin(b: &mut dyn Backend, steps: &[Value]) -> Undo {
+        match own_checkpoint(b, steps).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
         }
@@ -3955,7 +3984,7 @@ fn batch_run(
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
     let dry_checkpoint = if dry_run {
-        match exec(b, "edit.checkpoint", json!({})) {
+        match own_checkpoint(b, steps) {
             Ok(v) => match v["checkpoint"].as_u64() {
                 Some(id) => Some(id),
                 None => {
@@ -4089,7 +4118,7 @@ fn batch_run(
         }
         return preflight_refusal(refusal, steps, rollback, dry_run);
     }
-    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b) } else { Undo::None };
+    let start = if dry_checkpoint.is_none() && rollback { Undo::begin(b, steps) } else { Undo::None };
     // Every feature's error before the first step, to name the features the batch leaves failing.
     // (An app that runs the whole batch names them itself.) Not when a step opens, starts or
     // switches to another design: feature ids say nothing across designs.
@@ -4655,7 +4684,7 @@ fn check_parameters(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) 
     if let Err(e) = known_parameters(b, &changes) {
         return text_result(&Value::String(e), true, opts);
     }
-    let Some(id) = exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) else {
+    let Some(id) = own_checkpoint(b, &[]).ok().and_then(|v| v["checkpoint"].as_u64()) else {
         let e = "check_parameters: this app has no edit.checkpoint to put the design back with; use set_parameter and measure, and set the values back yourself";
         return text_result(&json!(e), true, opts);
     };
