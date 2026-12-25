@@ -535,18 +535,18 @@ fn sweep_placed_reports_the_motions() {
 /// 1e-5 off the first line. Every section square to x is the disc, so V = π · 20.
 #[test]
 fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
-    let (placed, ends, faces, size) = timed("nearly collinear", || {
+    let (placed, ends, got, size) = timed("nearly collinear", || {
         let disc = [circle([0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 1.0)];
         let path = [line([0.0; 3], [10.0, 0.0, 0.0]), line([10.0, 0.0, 0.0], [20.0, 1e-5, 0.0])];
         let (b, placed) = sweep_placed(&disc, &path, SweepFrame::Follow, true).unwrap();
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
         let ends: Vec<[f64; 3]> = rec.vertices.iter().map(|v| v.point).collect();
-        (placed, ends, counts(&b).unwrap()[0], volume(&b, 1e-8).unwrap())
+        (placed, ends, counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
     });
     assert!(near(placed[2].t, [20.0, 1e-5, 0.0]), "{placed:?}");
     // the body itself: the end cap's seam vertex is the disc's, (0, 1, 0), carried
     assert!(ends.iter().any(|p| near(*p, [20.0, 1.0 + 1e-5, 0.0])), "{ends:?}");
-    assert_eq!(faces, 3);
+    assert_eq!(got, [3, 3, 2], "one wall with its seam, two caps");
     assert!(rel(size, 20.0 * PI) < 1e-9, "{size}");
 }
 
@@ -556,13 +556,14 @@ fn a_sweep_along_two_nearly_collinear_lines_ends_where_its_path_does() {
 /// and all of it.
 #[test]
 fn a_line_into_an_arc_sweeps_a_cylinder_and_a_torus() {
-    let (placed, got, size) = timed("line into arc", || {
+    let (placed, got, topology, size) = timed("line into arc", || {
         let Op::Sweep(profile, path, frame, cap) = case("sweep_along_a_bent_path").op else { panic!() };
         let (b, placed) = sweep_placed(&profile, &path, frame, cap).unwrap();
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap();
-        (placed, kinds(&rec), volume(&b, 1e-8).unwrap())
+        (placed, kinds(&rec), counts(&b).unwrap(), volume(&b, 1e-8).unwrap())
     });
     assert_eq!(got, BTreeMap::from([("cylinder".to_owned(), 1), ("plane".to_owned(), 2), ("torus".to_owned(), 1)]));
+    assert_eq!(topology, [4, 5, 3], "three circles and two seams, a corner on each circle");
     assert!(rel(size, PI * (10.0 + 10.0 * FRAC_PI_2)) < 1e-9, "{size}");
     // turned by `a` about z through (10, 10, 0), after the move of 10 along x
     let turned = |a: f64| {

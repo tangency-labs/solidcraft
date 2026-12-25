@@ -1433,9 +1433,10 @@ fn exact_open_sweep(
     Ok(swept.map(|b| ExactOpen::Swept(b, placed.map(|t| Affine::of(&t)), route)))
 }
 
-/// `profile` swept along `path` when [`sweep_placed`] sweeps it exactly along an open path: a
-/// path that is one line, and with [`SweepFrame::Follow`] arcs about one axis or lines and arcs
-/// end to end, each leaving in the direction the one before arrives in. Then the solid (with
+/// `profile` swept along `path` when [`sweep_placed`] sweeps it exactly from the path's start to
+/// its end: a path that is one line, and with [`SweepFrame::Follow`] arcs about one axis (a whole
+/// turn at most) or an open run of lines and arcs end to end, each leaving in the direction the
+/// one before arrives in. Then the solid (with
 /// `cap`; else the sheet) under `contract`, with the motions that placed the profile at the
 /// start, half way and the end. `None` for any other path, and for one the kernel leaves
 /// undecided. For a caller with a sweep of its own along the other paths, as
