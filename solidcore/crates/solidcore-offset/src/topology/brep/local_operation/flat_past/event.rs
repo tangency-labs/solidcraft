@@ -28,19 +28,19 @@
 //! section widens up to its axis or centre and narrows past it, so the outline is looked at
 //! where each wall turns and at the new plane.
 //!
-//! **Where it declines** (no event: the general move builds, or refuses and says why). The
-//! faces are not on one plane, or face two ways. Inward: a face beside them rises from them (a
-//! pocket's floor: its walls bound the move, not the body's end); a plane face at the faces
-//! beside them (one of them, or one with an edge on one) lies in the new plane (a square hole's
-//! far side: nothing of it is left behind, but the layer ends on it); or a part of the body
-//! joined to the far side of a face they lie wholly behind reaches the layer (a flat on a bolt's
-//! head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
+//! **Where it declines** (no event: the general move builds, or refuses and says why). The faces
+//! are not on one plane, or face two ways, or run into a round tangentially (a blend on their
+//! edge: the general move carries it, the layer would take it along). Inward: a face beside them
+//! rises from them (a pocket's floor: its walls bound the move, not the body's end); a plane face
+//! at the faces beside them (one of them, or one with an edge on one) lies in the new plane (a
+//! square hole's far side: nothing of it is left behind, but the layer ends on it); or a part of
+//! the body joined to the far side of a face they lie wholly behind reaches the layer (a flat on
+//! a bolt's head alone, moved in past the top of the shaft: the shaft is not behind the flat, and
 //! stays), or something stands out of the walls in the layer (a rod on a side, [`stands_out`]),
 //! or a round at the foot of what stands on one reaches into it ([`round_in_layer`]).
-//! Outward: a wall of another kind, or one askew to the plane, a round the faces run
-//! into tangentially (a blend on their edge), two walls that touch at a corner, sides that only
-//! touch at the new plane, though one closes there, or a side that closes there between two that
-//! run on as one line or circle (a groove's axis under the side of a boss).
+//! Outward: a wall of another kind, or one askew to the plane, two walls that touch at a corner,
+//! sides that only touch at the new plane, though one closes there, or a side that closes there
+//! between two that run on as one line or circle (a groove's axis under the side of a boss).
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the searches are bounded by the
 //! edges of the faces beside the moved ones and, outward, by the pairs of the outline's sides.
@@ -115,6 +115,9 @@ pub fn flat_event(
         return Ok(None);
     };
     let depth = distance.abs();
+    if !m.adds && runs_into_round(k, b, &m)? {
+        return Ok(None);
+    }
     if !room {
         let out = !m.adds && stands_out(k, b, &m, depth)?;
         return Ok((!out).then_some(FlatEvent::NoRoom));
@@ -124,6 +127,23 @@ pub fn flat_event(
     } else {
         behind(k, b, &m, depth)
     }
+}
+
+/// Whether the moved faces run into a face beside them tangentially: a blend on their edge. The
+/// blend's surface can miss the tangent plane by more than the rounding [`convex`] allows, and
+/// then its edge counts as convex there.
+fn runs_into_round(k: &Kernel, b: &mut Brep, m: &Moved<'_>) -> Result<bool> {
+    for &f in m.picked {
+        for e in face4::edges(b, f, None, false, None)? {
+            let faces = edge::faces(b, e, None)?;
+            if faces.iter().any(|g| !m.picked.contains(g))
+                && edge::is_tangent_edge(k, b, e, ANG_TOL_DEG, false)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The least and the greatest of the heights of edge `e` over the point `from` the way `along`,
@@ -319,11 +339,11 @@ fn round_in_layer(
 
 /// Whether something stands out of the body in the layer (a rod on a wall): it is not behind
 /// the moved faces, though it is one piece with what is. The body itself goes down from the
-/// moved faces over convex edges ([`goes_down`], `own`: a chamfer, the wall below it). What is joined to it at an edge that is not convex stands out
-/// where it is the first of the body met from the old plane down; under a bolt's head, or in a
-/// groove, the body is met first. But what ends before the new plane between two walls that face
-/// each other (a rung between two legs, a slot's floor) has nothing left to stand on: it goes
-/// with the layer.
+/// moved faces over convex edges ([`goes_down`], `own`: a chamfer, the wall below it). What is
+/// joined to it at an edge that is not convex stands out where it is the first of the body met
+/// from the old plane down; under a bolt's head, or in a groove, the body is met first. But what
+/// ends before the new plane between two walls that face each other (a rung between two legs, a
+/// slot's floor) has nothing left to stand on: it goes with the layer.
 fn stands_out(k: &Kernel, b: &mut Brep, m: &Moved<'_>, depth: f64) -> Result<bool> {
     let mut own = m.beside.clone();
     let mut next = 0;
