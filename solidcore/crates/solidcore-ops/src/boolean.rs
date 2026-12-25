@@ -265,7 +265,11 @@ pub fn refuting_point(
 /// than the skins a boolean may drop or keep within its tolerances.
 const UNCUT_DEPTH: f64 = 5e-4;
 
-/// How far into the tool from such a point [`uncut_at`] looks again.
+/// How far into the tool from such a point [`uncut_at`] looks again: twice [`UNCUT_DEPTH`], so that
+/// the second point lies outside the band about the tool's wall in which the first is taken to be on
+/// it. What was left in is so found only where it is thicker than this, measured from the wall. A
+/// body whose own tolerance is coarser is located by that, and may then have nothing found in it,
+/// but is never refused for it.
 const UNCUT_INWARD: f64 = 1e-3;
 
 /// A point of the boundary of `tool` that lies inside the material of `body` and of `result`, the
@@ -304,6 +308,8 @@ pub fn uncut_at(body: &Body, tool: &Body, result: &Body) -> Result<Option<[f64; 
             if !matches!(on_tool.as_slice(), [Ok(Located::OnBoundary)]) {
                 continue;
             }
+            // The one of the two that is in the tool's material: next to an edge of the tool, or in a
+            // tool thinner than the step, it may be neither, and this point then counts for nothing.
             // (none where the surface has no normal)
             let beside = read_locked(tool, |t| p.beside(k, t, UNCUT_INWARD));
             for q in beside.ok().flatten().into_iter().flatten() {
