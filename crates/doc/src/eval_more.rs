@@ -3573,14 +3573,14 @@ pub(super) fn surface_prism_cut(
         if !takes_part(f, targets, mb) {
             continue;
         }
-        // Built again from the sheet, the body would lose the faces it keeps.
-        if sk.own_faces {
-            return Ok(Vec::new());
-        }
         let body_box = exact_box(&mb.body);
         let reaching: Vec<_> = spans.iter().filter(|s| !boxes_apart(&s.4, &body_box)).collect();
         if reaching.is_empty() {
             continue;
+        }
+        // Built again from the sheet, the body would lose the faces it keeps.
+        if sk.own_faces {
+            return Ok(Vec::new());
         }
         let Some((panels, boxes)) = sk.pieces_in_space() else { return Ok(Vec::new()) };
         let t = sk.thickness;
@@ -3797,14 +3797,14 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
         if !takes_part(f, &[], mb) {
             continue;
         }
-        // Built again from the sheet, the body would lose the faces it keeps.
-        if sk.own_faces {
-            return Ok(Vec::new());
-        }
         let body_box = exact_box(&mb.body);
         let reaching: Vec<_> = drills.iter().filter(|d| !boxes_apart(&d.4, &body_box)).collect();
         if reaching.is_empty() {
             continue;
+        }
+        // Built again from the sheet, the body would lose the faces it keeps.
+        if sk.own_faces {
+            return Ok(Vec::new());
         }
         let Some((panels, boxes)) = sk.pieces_in_space() else { return Ok(Vec::new()) };
         let t = sk.thickness;

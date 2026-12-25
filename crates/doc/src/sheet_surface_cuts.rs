@@ -1966,12 +1966,20 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
         }
         // An end face moved across a bend stays one face, as it was picked: built again from the
         // sheet, the end is in pieces, one per panel and bend, and later picks of it are lost. The
-        // sheet takes the change in, and the body keeps its faces, through later cuts too. Always
-        // weighed: nothing else ties that body to its sheet. A rounded corner of the outline is no bend:
+        // sheet takes the change in, and the body keeps its faces, through later cuts too. It must
+        // weigh what the sheet's does, a shadow's cut too (a hole at a slant opens the flat wider
+        // than the body): the body isn't built from the sheet here. A rounded corner of the outline is no bend:
         // the sheet takes a side moved beside it, and so it does where the move extended only such a
         // corner, beside a bend that it cut shorter.
         let own_faces = sk.own_faces || moved_a_bends_end(sk, &was.body, &now.body);
-        match cut(sk, &was.body, &now.body, weigh || own_faces, drawn) {
+        let check = if own_faces {
+            Check::Same
+        } else if weigh {
+            Check::Weighed
+        } else {
+            Check::Read
+        };
+        match cut(sk, &was.body, &now.body, check, drawn) {
             Ok((mut cut, built)) => {
                 let built = if own_faces {
                     cut.own_faces = true;
@@ -2044,16 +2052,27 @@ fn moved_a_bends_end(sk: &SurfaceSheet, was: &Body, now: &Body) -> bool {
     })
 }
 
+/// How far [`cut`] checks what it read against the cut body.
+#[derive(Clone, Copy)]
+pub(crate) enum Check {
+    /// By where the cut's faces lie.
+    Read,
+    /// The body built again weighs what the cut body does, or less where a shadow was cut.
+    Weighed,
+    /// The body built again weighs what the cut body does, which is kept in its place.
+    Same,
+}
+
 /// The sheet `sk` with what was cut from its body, `was` before and `now` after, read onto its
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
-/// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
+/// of the flat it was read in. Weighed (`check`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
 /// that made the cut, if one did, gives its pockets their depths.
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
-    weigh: bool,
+    check: Check,
     drawn: Option<&Drawn>,
 ) -> std::result::Result<(SurfaceSheet, Body), String> {
     let walls = made(was, now, tolerance(was));
@@ -2064,8 +2083,10 @@ pub(crate) fn cut(
     }
     let built = out.build().map_err(|e| e.to_string())?;
     kept_bends(&read.stretches, now, &built, &out.regions)?;
-    if weigh {
-        weighed(sk, &out, &built, now, read.shadowed)?;
+    match check {
+        Check::Read => {}
+        Check::Weighed => weighed(sk, &out, &built, now, read.shadowed)?,
+        Check::Same => weighed(sk, &out, &built, now, false)?,
     }
     Ok((out, built))
 }

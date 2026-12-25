@@ -105,3 +105,85 @@ fn an_end_moved_out_is_still_refused_by_the_flat_pattern() {
     near(volume(&mut p.s), p.volume * 82.0 / 80.0, "volume");
     assert!(p.s.execute("sheet.flat_pattern", &json!({})).is_err());
 }
+
+/// The first body's volume, its reach along x and its flat's area.
+fn sizes(s: &mut Session) -> [f64; 3] {
+    let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+    [body["volume_mm3"].as_f64().unwrap(), body["bbox"]["max"][0].as_f64().unwrap(), flat_area(s)]
+}
+
+/// A 100 x 60 x 2.5 sheet with a flange on one long side, its end moved in by `d` or drawn there, the
+/// corner at that end rounded, and a flange on the other long side: the part is the same.
+#[test]
+fn a_flange_past_a_rounded_corner_of_the_moved_end_stops_at_the_end() {
+    for d in [2.0, 12.5] {
+        let x = 100.0 - d;
+        let part = |drawn: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [drawn, 60]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[40, 0, 2.5]], "height": 15}));
+            if drawn > x {
+                run(&mut s, "solid.offset_face", json!({"distance": x - drawn, "faces": [[drawn, 30, 1.25]]}));
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[x, 60, 1.25]], "radius": 3}));
+            run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[40, 60, 2.5]], "height": 15}));
+            sizes(&mut s)
+        };
+        let (moved, drawn) = (part(100.0), part(x));
+        for (what, (got, want)) in ["volume", "reach", "flat"].into_iter().zip(moved.into_iter().zip(drawn)) {
+            near(got, want, &format!("{what}, moved {d}"));
+        }
+        near(moved[1], x, "reach");
+    }
+}
+
+/// A hole at a slant opens the flat wider than the body the move left: the hole builds, and the flat pattern names it.
+#[test]
+fn a_slanted_hole_after_the_move_is_named_by_the_flat_pattern() {
+    let (mut p, _) = moved(-1.0);
+    let before = volume(&mut p.s);
+    let said = run(&mut p.s, "solid.hole", json!({"position": [40, 25, 2.5], "direction": [0.5, 0, -1], "diameter": 6}));
+    assert!(said["warning"].as_str().unwrap_or_default().contains("is sheet metal: its flat pattern"), "{said}");
+    // A slanted drill takes its section over the cosine of its slant from the sheet.
+    let taken = std::f64::consts::PI * 9.0 * 1.25f64.sqrt() * 2.5;
+    near(volume(&mut p.s), before - taken, "volume");
+    let e = p.s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("Hole") && !e.contains("Offset"), "{e}");
+}
+
+/// A cut in one sheet is read as it is without a moved end in the sheet before it: the cut one's
+/// sheet comes out the same to the last digit, and the moved one keeps its end.
+#[test]
+fn a_cut_in_another_sheet_is_read_as_without_the_move() {
+    let part = |square: bool, moves: bool| {
+        let (mut p, _) = moved(-1.0);
+        let s = &mut p.s;
+        if !moves {
+            run(s, "edit.undo", json!({}));
+        }
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Second"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 200], "p1": [80, 250]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"sketch": "Second"}));
+        run(s, "sheet.flange", json!({"type": "edge", "edges": [[40, 200, 2.5]], "height": 15}));
+        if square {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+            run(s, "sketch.rectangle.two_point", json!({"p0": [30, 220], "p1": [40, 230]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "solid.extrude", json!({"sketch": "Square", "distance": 10, "direction": "symmetric", "operation": "cut"}));
+        } else {
+            run(s, "solid.hole", json!({"position": [40, 225, 2.5], "diameter": 6}));
+        }
+        let state = s.model.state();
+        let sheets: Vec<_> = state.surface_sheets.iter().collect();
+        assert_eq!(sheets.len(), 2);
+        assert_eq!((sheets[0].own_faces, sheets[1].own_faces), (moves, false));
+        serde_json::to_string(sheets[1]).unwrap()
+    };
+    for square in [false, true] {
+        assert_eq!(part(square, true), part(square, false), "square: {square}");
+    }
+}
