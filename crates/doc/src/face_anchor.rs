@@ -530,7 +530,7 @@ impl Document {
                         let names = crate::naming::face_names(new);
                         let mut named = (0..names.len()).filter(|&index| names.get(index) == Some(&name));
                         let (Some(index), None) = (named.next(), named.next()) else { return Err(missing()) };
-                        let found = match doc.flat_face_target(new, index) {
+                        let found = match crate::merged_side_names::target_on_a_line(doc, after(), new, index) {
                             Ok(found) => found,
                             // A sketch needs a flat face; a face's appearance does not.
                             Err(_) if point.is_none() => doc.strong_face_target(new, index, target.point)?,

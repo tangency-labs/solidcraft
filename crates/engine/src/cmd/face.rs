@@ -506,7 +506,8 @@ pub(super) fn sketch_of_faces(s: &mut Session, points: &[Vec3], cmd: &str, face_
         return Err(bad(cmd, "faces exceed the 1024-face limit"));
     }
     let state = s.model.state();
-    let mut picked = Vec::new();
+    // Each face: its index, a point inside it and where it was picked.
+    let mut picked: Vec<(usize, Vec3, Vec3)> = Vec::new();
     let mut common: Option<(String, cad_values::Plane)> = None;
     for &point in points {
         if !point.is_finite() {
