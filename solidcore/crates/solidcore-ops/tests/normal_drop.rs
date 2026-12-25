@@ -500,10 +500,10 @@ fn a_line_just_beside_a_cylinders_axis_drops_round_its_wall() {
     assert!(built >= 2, "only {built} of 4 built");
 }
 
-/// A line square to the wall, right through the axis, has a point on each side for feet: there is
+/// A line square to the wall, right through the axis (or the middle of a torus's tube), has a point on each side for feet: there is
 /// no curve to give, and it is refused rather than drawn across.
 #[test]
-fn a_line_square_to_a_cylinder_through_its_axis_is_refused() {
+fn a_line_square_to_a_round_wall_through_its_axis_is_refused() {
     let can = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
     let (_, order) = can.to_record().unwrap();
     let wall = face(&can, &order, None);
@@ -515,6 +515,15 @@ fn a_line_square_to_a_cylinder_through_its_axis_is_refused() {
         let made = drop_path(&can, &order, wall, &[line], 5e-5);
         assert!(!matches!(made, Ok(DroppedPath::Whole(_))), "{y}: {made:?}");
     }
+    let ring = make_torus([0.0; 3], 30.0, 10.0).unwrap();
+    let (_, order) = ring.to_record().unwrap();
+    let wall = face(&ring, &order, None);
+    let line = Curve::Line {
+        start: [37.8, 0.0, 10.4],
+        end: [25.8, 0.0, -5.6],
+    };
+    let made = drop_path(&ring, &order, wall, &[line], 5e-5);
+    assert!(!matches!(made, Ok(DroppedPath::Whole(_))), "{made:?}");
 }
 
 /// The point of the torus round the z axis nearest `p`: `minor` from the nearest point of the
@@ -536,7 +545,7 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
         let ring = make_torus([0.0; 3], major, minor).unwrap();
         let (_, order) = ring.to_record().unwrap();
         let wall = face(&ring, &order, None);
-        for d in [[0.48, 0.6, 0.64], [0.8, 0.6, 0.0], [0.6, 0.0, 0.8]] {
+        for d in [[0.48, 0.6, 0.64], [0.8, 0.6, 0.0], [0.48, -0.64, 0.6]] {
             let on = |s: f64| [major + s * d[0], s * d[1], s * d[2]];
             let (start, end) = (1.3 * minor, -0.7 * minor);
             let line = Curve::Line {
