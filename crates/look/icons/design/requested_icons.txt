@@ -225,6 +225,7 @@ joint	false
 joint_folder	false
 joint_origin	false
 kofi	false
+level_view	false
 library	false
 line	false
 line_mid	false
