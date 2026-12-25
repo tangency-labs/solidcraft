@@ -595,7 +595,8 @@ pub struct Raised {
     /// distance deep.
     pub lid_depth: [f64; 2],
     /// Whether the face ends before the round's contact line ([`CarriedFace::contact`]) somewhere
-    /// along the edge: the round itself rolls on over what the face ends at there.
+    /// along the edge: the round itself rolls on over what the face ends at there. Not where only a
+    /// hole that cuts the face's straight end does ([`without_bites`]).
     pub short: bool,
     /// Whether it ends so far before it that a round kept over the face alone would end in a ledge
     /// higher than [`LEDGE`] of its radius.
@@ -762,7 +763,12 @@ pub fn raised(k: &Kernel, b: &mut Brep, c: &CarriedFace, picked: EdgeId) -> Resu
     for (i, &count) in loops.edge_counts.iter().enumerate() {
         let rim: Vec<(EdgeId, OrientType)> = uses.by_ref().take(count).collect();
         if i == 0 {
-            let outline = foot_outline(k, b, c, &rim)?;
+            let mut sides = Vec::new();
+            for &side in &rim {
+                let side = foot_outline(k, b, c, &[side])?;
+                sides.push(side.segs.iter().map(|s| s.point_at(0.0)).collect());
+            }
+            let outline = without_bites(&sides, b.tolerance().max(MIN_SECTION_TOL));
             let [contact, level] = c.contact;
             out.short = ends_short(c, &outline, contact);
             out.ledge = level > 0.0 && ends_short(c, &outline, level);
@@ -1015,14 +1021,70 @@ fn foot_outline(
             points.push(Point2::new(d.dot(c.along), d.dot(c.across)));
         }
     }
+    Ok(polygon_through(&points))
+}
+
+/// The polygon through `points`.
+fn polygon_through(points: &[Point2]) -> Loop2 {
     let next = points.iter().skip(1).chain(points.first());
-    Ok(Loop2 {
-        segs: points
-            .iter()
-            .zip(next)
-            .map(|(&a, &b)| Seg2::Line { a, b })
-            .collect(),
-    })
+    let segs = points.iter().zip(next);
+    Loop2 {
+        segs: segs.map(|(&a, &b)| Seg2::Line { a, b }).collect(),
+    }
+}
+
+/// The outer loop `sides` of a face (the points along each edge, without its end), as a polygon with
+/// what a hole bites out of a straight side put back: curved edges between two pieces of one line,
+/// within `tol`, are that line. A countersink that opens over the end of a wall is a hole in the wall
+/// like any other. The wall itself is as long as its straight end, and with it a blend that stays
+/// below that end does not roll on over it.
+fn without_bites(sides: &[Vec<Point2>], tol: f64) -> Loop2 {
+    let starts = || sides.iter().filter_map(|s| s.first().copied());
+    let ends = starts().skip(1).chain(starts().take(1));
+    let off = |(a, b): (Point2, Point2), p: Point2| {
+        let (x, y) = (b.x - a.x, b.y - a.y);
+        let long = crate::math::det::hypot(x, y);
+        (((p.x - a.x) * y - (p.y - a.y) * x) / long).abs() <= tol
+    };
+    // each edge with the line of its ends where it is straight
+    let edges: Vec<(&Vec<Point2>, Option<(Point2, Point2)>)> = sides
+        .iter()
+        .filter(|s| !s.is_empty())
+        .zip(starts().zip(ends))
+        .map(|(side, line)| (side, side.iter().all(|&p| off(line, p)).then_some(line)))
+        .collect();
+    let Some(first) = edges.iter().position(|(_, line)| line.is_some()) else {
+        return polygon_through(&sides.concat());
+    };
+    let along = |(a, b): (Point2, Point2)| (b.x - a.x, b.y - a.y);
+    let one_line = |a: (Point2, Point2), b: (Point2, Point2)| {
+        let ((ax, ay), (bx, by)) = (along(a), along(b));
+        let (long, short) = if ax * ax + ay * ay >= bx * bx + by * by {
+            (a, b)
+        } else {
+            (b, a)
+        };
+        ax * bx + ay * by > 0.0 && off(long, short.0) && off(long, short.1)
+    };
+    let mut out: Vec<Point2> = Vec::new();
+    let mut curved: Vec<Point2> = Vec::new();
+    let mut before = None;
+    // from one straight edge round to the same one again
+    for (i, (side, line)) in (0..=edges.len()).zip(edges.iter().cycle().skip(first)) {
+        let Some(line) = *line else {
+            curved.extend(side.iter());
+            continue;
+        };
+        if before.is_none_or(|last| !one_line(last, line)) {
+            out.append(&mut curved);
+        }
+        curved.clear();
+        if i < edges.len() {
+            out.extend(side.iter());
+        }
+        before = Some(line);
+    }
+    polygon_through(&out)
 }
 
 /// A closed loop of concave edges round a boss's foot on a flat face, and the slab that carries
@@ -1473,6 +1535,85 @@ mod tests {
             assert_eq!(ends_short(&c, &polygon(&whole), reach), plain, "{reach}");
             assert_eq!(ends_short(&c, &polygon(&notched), reach), cut, "{reach}");
         }
+    }
+
+    /// A wall 32 long and 6 high. A countersink of radius 2 about (10, 5) cuts its top where it is
+    /// `sqrt(4 - 1)` to either side, and reaches down to 3. The outline without it is the plain
+    /// rectangle, wherever the loop starts, so a contact line at 4 stays on the wall and one at 7
+    /// does not. A round top (one curved edge between the upright sides) and a square notch are no
+    /// bite and stay.
+    #[test]
+    fn a_hole_that_cuts_a_wall_s_top_does_not_shorten_the_wall() {
+        let p = Point2::new;
+        let line = |a: Point2, b: Point2| -> Vec<Point2> {
+            let at = |i: usize| i as f64 / FOOT_SAMPLES as f64;
+            let on = |t: f64| p(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t);
+            (0..FOOT_SAMPLES).map(|i| on(at(i))).collect()
+        };
+        let half = 3.0_f64.sqrt();
+        let turn = crate::math::det::atan2(1.0, half);
+        let bite: Vec<Point2> = (0..FOOT_SAMPLES)
+            .map(|i| {
+                let t = turn - (PI + 2.0 * turn) * i as f64 / FOOT_SAMPLES as f64;
+                p(
+                    10.0 + 2.0 * crate::math::det::cos(t),
+                    5.0 + 2.0 * crate::math::det::sin(t),
+                )
+            })
+            .collect();
+        let mut sides = vec![
+            line(p(0.0, 0.0), p(32.0, 0.0)),
+            line(p(32.0, 0.0), p(32.0, 6.0)),
+            line(p(32.0, 6.0), p(10.0 + half, 6.0)),
+            bite,
+            line(p(10.0 - half, 6.0), p(0.0, 6.0)),
+            line(p(0.0, 6.0), p(0.0, 0.0)),
+        ];
+        let area = |sides: &[Vec<Point2>]| {
+            let outline = without_bites(sides, 1e-6);
+            let twice = outline.segs.iter().map(|s| {
+                let (a, b) = (s.point_at(0.0), s.point_at(1.0));
+                a.x * b.y - b.x * a.y
+            });
+            0.5 * twice.sum::<f64>()
+        };
+        for _ in 0..sides.len() {
+            assert!((area(&sides) - 32.0 * 6.0).abs() < 1e-9);
+            sides.rotate_left(1);
+        }
+        let round_top: Vec<Point2> = (0..FOOT_SAMPLES)
+            .map(|i| {
+                let t = PI * i as f64 / FOOT_SAMPLES as f64;
+                p(
+                    16.0 + 16.0 * crate::math::det::cos(t),
+                    6.0 - 3.0 * crate::math::det::sin(t),
+                )
+            })
+            .collect();
+        let sagging = [
+            line(p(0.0, 0.0), p(32.0, 0.0)),
+            line(p(32.0, 0.0), p(32.0, 6.0)),
+            round_top,
+            line(p(0.0, 6.0), p(0.0, 0.0)),
+        ];
+        assert!(area(&sagging) < 32.0 * 6.0 - 70.0);
+        let corners = [
+            (0.0, 0.0),
+            (32.0, 0.0),
+            (32.0, 6.0),
+            (17.0, 6.0),
+            (17.0, 4.0),
+            (15.0, 4.0),
+            (15.0, 6.0),
+            (0.0, 6.0),
+        ];
+        let next = corners.iter().skip(1).chain(corners.first());
+        let square: Vec<Vec<Point2>> = corners
+            .iter()
+            .zip(next)
+            .map(|(a, b)| line(p(a.0, a.1), p(b.0, b.1)))
+            .collect();
+        assert!((area(&square) - (32.0 * 6.0 - 4.0)).abs() < 1e-9);
     }
 
     /// A round of radius 2 on a floor against an upright post of radius 3, its edge where their
