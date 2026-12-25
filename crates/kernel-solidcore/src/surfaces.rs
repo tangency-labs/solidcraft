@@ -1955,12 +1955,10 @@ fn refused_where_sheets_meet(at: Vec3, why: &str) -> KernelError {
     ))
 }
 
-/// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
-/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
-/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
-/// edge, where a sheet itself comes back to meet it.
-fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
-    let r = body.record();
+/// The sheet each face of `r` belongs to, by a number the faces of one sheet share: faces are in
+/// one sheet when they are joined across edges two faces share. Two sheets can still touch, at a
+/// vertex or along free edges that Stitch left apart.
+pub(crate) fn sheet_of_each_face(r: &Brep) -> Vec<usize> {
     let mut parent: Vec<usize> = (0..r.faces.len()).collect();
     for edge in &r.edges {
         if let [x, y] = edge.uses.as_slice() {
@@ -1970,12 +1968,65 @@ fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness
             }
         }
     }
-    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| root(&mut parent, o) == root(&mut parent, m.face))) {
+    (0..r.faces.len()).map(|f| root(&mut parent, f)).collect()
+}
+
+/// The refusal of [`thicken`] where the walls of the sheets `turned` of `body` (numbered as in
+/// `sheet_of`, [`sheet_of_each_face`]) come out inside out against the other sheets' (#39232). It
+/// names the seam left open between them: the point inside a free edge of one side that lies
+/// nearest a free edge of the other.
+///
+/// # Errors
+/// [`Body::closest_to_point`]'s.
+pub(crate) fn refused_at_an_open_seam(body: &Body, sheet_of: &[usize], turned: &BTreeSet<usize>) -> Result<KernelError> {
+    let r = body.record();
+    let (mut inside_out, mut others) = (Vec::new(), Vec::new());
+    for (e, edge) in r.edges.iter().enumerate() {
+        if let [u] = edge.uses.as_slice()
+            && let Some(sheet) = sheet_of.get(u.face as usize)
+        {
+            let side = if turned.contains(sheet) { &mut inside_out } else { &mut others };
+            side.push(e);
+        }
+    }
+    let mut nearest: Option<(f64, Vec3)> = None;
+    // Both ways round: where one side's edge runs on past the seam, its own points can miss it.
+    for (side, across) in [(&inside_out, &others), (&others, &inside_out)] {
+        if across.is_empty() {
+            continue;
+        }
+        for edge in side.iter().filter_map(|&e| r.edges.get(e)) {
+            let points = crate::heal::curve_points(edge.parameters(), edge.interval);
+            for &p in points.iter().skip(1).take(3) {
+                if let Some(c) = body.closest_to_point(&[], across, a3(p))?
+                    && nearest.is_none_or(|(d, _)| c.distance < d)
+                {
+                    nearest = Some((c.distance, p));
+                }
+            }
+        }
+    }
+    let mm = crate::blend::trimmed_mm;
+    let through = nearest.map_or_else(String::new, |(_, p)| format!(" through ({}, {}, {}) mm", mm(p.x), mm(p.y), mm(p.z)));
+    Ok(invalid(format!(
+        "thicken: the surface is still open along a seam{through}, and the sheets on its two sides face different ways, so their walls do not \
+         make one solid: close the seam with Stitch at a larger tolerance, or turn the sheets to one side with Reverse Normal first"
+    )))
+}
+
+/// [`thicken`] of a body with [`meetings`]: SMLib's thicken of the whole body can leave a wall out
+/// there, or turn one inside out, and say nothing (#37023), so each sheet (the faces joined across
+/// edges two faces share) is thickened on its own and the walls are united. Refused, naming the
+/// edge, where a sheet itself comes back to meet it.
+fn thicken_sheet_by_sheet(body: &Body, meetings: &[Meeting], at: Vec3, thickness: f64, symmetric: bool) -> Result<Body> {
+    let r = body.record();
+    let sheet_of = sheet_of_each_face(r);
+    if let Some(m) = meetings.iter().find(|m| m.others.iter().any(|&o| sheet_of.get(o) == sheet_of.get(m.face))) {
         return Err(refused_where_sheets_meet(m.at, "a sheet that comes back to the place"));
     }
     let mut sheets: std::collections::BTreeMap<usize, Vec<(usize, bool)>> = std::collections::BTreeMap::new();
-    for f in 0..r.faces.len() {
-        sheets.entry(root(&mut parent, f)).or_default().push((f, false));
+    for (f, &sheet) in sheet_of.iter().enumerate() {
+        sheets.entry(sheet).or_default().push((f, false));
     }
     let mut made: Option<Body> = None;
     for picked in sheets.values() {

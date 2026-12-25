@@ -732,6 +732,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'
 /// normals, or half each way when `symmetric`. Open sheets grow side walls along their rim;
 /// closed single-shell sheets become hollow two-shell solids.
+/// A result in which one sheet's wall is inside out is refused ([`refuse_walls_inside_out`]).
 pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness.abs() > 1e-9) {
         return Err(KernelError::Invalid("thickness must be non-zero".into()));
@@ -743,10 +744,73 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     let step = if symmetric { thickness.abs() / 2.0 } else { thickness.abs() };
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
+    if let Some(h) = &h {
+        refuse_walls_inside_out(&r, b, h)?;
+    }
     // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
     let h = if symmetric { h.map(|h| behind_keeps_source(&r, b, h, step)) } else { h };
     Ok(r.with_checked_history(h, &record::counts(&[b])))
+}
+
+/// Refuses `result`, the thickened surface `b`, where one sheet's wall is inside out. `h` is its
+/// history with the moved skins marked ([`with_offsets`]).
+///
+/// SMLib agrees the sides of faces across the edges they share, so one sheet's wall is turned as a
+/// whole. Two sheets of `b` share no edge: they can face different ways, and where a seam between
+/// them is open by less than SMLib merges, their walls stand on opposite sides of it and are sewn
+/// into one shell that crosses itself there. That shell is closed and passes the check, but one
+/// wall in it is inside out and is taken away from the other's volume (#39232).
+fn refuse_walls_inside_out(result: &Body, b: &Body, h: &History) -> Result<()> {
+    let sheet_of = crate::surfaces::sheet_of_each_face(b.record());
+    if sheet_of.iter().all(|s| Some(s) == sheet_of.first()) {
+        return Ok(());
+    }
+    let turned: BTreeSet<usize> = match skins_facing_in(result, b, h) {
+        Ok(faces) => faces.iter().filter_map(|&f| sheet_of.get(f).copied()).collect(),
+        Err(e) if crate::smlib_boolean::stopped(&e) => return Err(e),
+        // A skin that can't be measured says nothing against the wall.
+        Err(_) => return Ok(()),
+    };
+    if turned.is_empty() { Ok(()) } else { Err(crate::surfaces::refused_at_an_open_seam(b, &sheet_of, &turned)?) }
+}
+
+/// The faces of `b` whose moved skin in `result` faces its source face, where the outside of a wall
+/// faces away from it.
+fn skins_facing_in(result: &Body, b: &Body, h: &History) -> Result<Vec<usize>> {
+    let bounds = b.exact_bounds()?;
+    let Some(centre) = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z])) else {
+        return Ok(Vec::new());
+    };
+    let skins = h.faces.iter().enumerate().filter_map(|(i, f)| match f.origins[..] {
+        [FaceOrigin::Offset { operand: 0, face }] => Some((i, face)),
+        _ => None,
+    });
+    // From a point of the source face to the skin's nearest, and back to the source face's nearest
+    // to that: the two then lie across the wall from each other, also where a skin is trimmed short
+    // of the first point's own.
+    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) = skins.map(|(i, face)| ((i, face), (face, centre))).unzip();
+    let starts = b.closest_on_faces(&asked)?;
+    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) =
+        skins.into_iter().zip(starts).filter_map(|((i, face), c)| Some(((i, face), (i, c?.to)))).unzip();
+    let ends = result.closest_on_faces(&asked)?;
+    let (skins, asked): (Vec<(usize, usize)>, Vec<(usize, [f64; 3])>) =
+        skins.into_iter().zip(ends).filter_map(|((i, face), c)| Some(((i, face), (face, c?.to)))).unzip();
+    let feet = b.closest_on_faces(&asked)?;
+    let mut facing_in = Vec::new();
+    for (((i, face), (_, end)), foot) in skins.into_iter().zip(asked).zip(feet) {
+        let Some(foot) = foot else { continue };
+        let out = match result.face_normal_at(i, Vec3::from(end)) {
+            Ok(Some(n)) => n,
+            // (no normal there: a pole, an apex)
+            Ok(None) | Err(KernelError::Invalid(_)) => continue,
+            Err(e) => return Err(e),
+        };
+        if solidcore_ops::affine::distance_along(foot.to, [out.x, out.y, out.z], end) < 0.0 {
+            facing_in.push(face);
+        }
+    }
+    Ok(facing_in)
 }
 
 /// `h`, a symmetric thicken's history (both skins offsets of their source face), with the skin
