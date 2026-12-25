@@ -1,0 +1,118 @@
+use super::*;
+use solidcraft_derive::json;
+
+/// A step 40 long: its floor 20 deep at z 10, its wall 12 up at y -10. A hole 3 wide and 2.7 deep
+/// through the floor starts 3.8 from the wall, across the far side of a blend 4 wide, so the blend
+/// is built with the floor carried on past it.
+fn step(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, -30, 0], "length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "S"}));
+    run(s, "solid.box", json!({"corner": [0, -10, 10], "length": 40, "width": 10, "height": 12, "operation": "join"}));
+    run(s, "solid.box", json!({"corner": [25, -16.5, 6], "length": 3, "width": 2.7, "height": 40, "operation": "cut"}));
+}
+
+/// What the chamfer of 4 adds to [`step`]: `4^2 / 2` over 40, less what stands over the hole's 0.2
+/// inside it.
+const CHAMFER: f64 = 320.0 - 3.0 * 0.2 * 0.2 / 2.0;
+
+/// How high over the floor the chamfer stands on a line that leaves the floor `off` from the wall
+/// and runs `lean` towards it for each unit up: `t = 4 - (off - lean t)`.
+fn height_on(off: f64, lean: f64) -> f64 {
+    (4.0 - off) / (1.0 - lean)
+}
+
+/// A cylinder of `radius` cut through the whole part along (0, `lean`, 1), through the floor at
+/// (`x`, -10 - `off`, 10).
+fn slanted(s: &mut Session, [x, off, lean]: [f64; 3], radius: f64) {
+    let base = [x, -10.0 - off - 30.0 * lean, -20.0];
+    run(s, "solid.cylinder", json!({"radius": radius, "height": 200, "base": base, "axis": [0, lean, 1], "operation": "cut"}));
+}
+
+fn chamfered(s: &mut Session) -> f64 {
+    let before = volume(s);
+    run(s, "solid.chamfer", json!({"edges": [[3, -10, 10]], "distance": 4}));
+    volume(s) - before
+}
+
+/// A hole through the floor at an angle stays open through a chamfer over it along its own way.
+/// The part of it in the chamfer is a cylinder between two planes: its section square to its axis
+/// times the axis' length between them. Up to 0.72.0 the opening went straight up from the hole's
+/// mouth, with no message. The same with a short pin beside the hole, which the chamfer covers.
+#[test]
+fn a_chamfer_leaves_a_hole_at_an_angle_open_along_its_own_way() {
+    for (off, lean, radius, pin) in [(2.0, 0.3, 0.4, false), (2.2, -0.5, 0.5, false), (1.8, 0.2, 0.3, true), (2.0, -0.3, 0.4, true)] {
+        let mut s = Session::default();
+        step(&mut s);
+        let mut covered = 0.0;
+        if pin {
+            run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 2.5, "base": [18, -11.1, 9], "axis": [0, 0, 1], "operation": "join"}));
+            covered = PI * 0.25 * 1.5;
+        }
+        slanted(&mut s, [8.0, off, lean], radius);
+        let open = PI * radius * radius * height_on(off, lean) * (1.0 + lean * lean).sqrt();
+        let (added, want) = (chamfered(&mut s), CHAMFER - covered - open);
+        assert!((added - want).abs() < 1e-5, "{off} {lean} {radius} {pin}: {added} against {want}");
+    }
+}
+
+/// The same through a short pin: its bore runs on through the chamfer at its angle, and no shaft as
+/// wide as the pin is left above it.
+#[test]
+fn a_chamfer_over_a_pin_leaves_its_bore_at_an_angle_open() {
+    let mut s = Session::default();
+    step(&mut s);
+    run(&mut s, "solid.cylinder", json!({"radius": 0.7, "height": 2.2, "base": [10, -11.5, 9], "axis": [0, 0, 1], "operation": "join"}));
+    slanted(&mut s, [10.0, 1.5, 0.1], 0.25);
+    // the pin stands 1.2 over the floor, its bore through its top
+    let along = (1.0 + 0.1_f64 * 0.1).sqrt();
+    let covered = PI * (0.49 * 1.2 - 0.0625 * 1.2 * along);
+    let open = PI * 0.0625 * height_on(1.5, 0.1) * along;
+    let (added, want) = (chamfered(&mut s), CHAMFER - covered - open);
+    assert!((added - want).abs() < 1e-5, "{added} against {want}");
+}
+
+/// A slot with flat walls at an angle, 6 long. In the chamfer its section is what the walls, which
+/// start 1 and 2 from the step's wall and run 0.4 away from it for each unit up, cut from the
+/// chamfer's triangle: each cuts off a triangle of base `b` and height `b / 1.4`, `b` = 3 and 2.
+#[test]
+fn a_chamfer_leaves_a_slot_at_an_angle_open_along_its_own_way() {
+    let mut s = Session::default();
+    step(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [6, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Q"}));
+    let at = |off: f64, z: f64| [-10.0 - off - 0.4 * (z - 10.0), z];
+    run(&mut s, "sketch.line", json!({"points": [at(2.0, -2.0), at(1.0, -2.0), at(1.0, 30.0), at(2.0, 30.0)], "closed": true}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Q", "distance": 6, "operation": "cut"}));
+    let (added, want) = (chamfered(&mut s), CHAMFER - 6.0 * (9.0 - 4.0) / 2.8);
+    assert!((added - want).abs() < 1e-5, "{added} against {want}");
+}
+
+/// The part of `a_bore_at_an_angle_to_the_wall_takes_nothing_out_of_the_chamfer`, a tube whose tip
+/// runs into a wall that leans over it, in three sizes. The first was refused up to 0.72.0, the
+/// others came out 0.695 and 0.971 mm³ too small with no message. Each is the chamfer made first
+/// and the tube and holes after it.
+#[test]
+fn a_chamfer_over_a_tube_into_a_leaning_wall_is_whole_in_every_size() {
+    for size in [1.0, 1.25, 1.5] {
+        let made = [false, true].map(|chamfer_first| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+            run(&mut s, "sketch.line", json!({"points": [[-30, 0], [0, 0], [0, 22], [-14.2, 22], [-10, 10], [-30, 10]], "closed": true}));
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 40, "body_name": "B"}));
+            let chamfer = json!({"edges": [[3, -10, 10]], "distance": 2.793});
+            if chamfer_first {
+                run(&mut s, "solid.chamfer", chamfer.clone());
+            }
+            for (radius, height, base, operation) in [
+                (0.306 * size, 1.6272, [13.8278, -10.4703, 9.0], "join"),
+                (0.153 * size, 49.74912, [13.8278, -10.4703, 10.25088], "cut"),
+                (0.933, 60.0, [29.8551, -13.6731, -5.0], "cut"),
+            ] {
+                run(&mut s, "solid.cylinder", json!({"radius": radius, "height": height, "base": base, "axis": [0, 0, 1], "operation": operation}));
+            }
+            if !chamfer_first {
+                run(&mut s, "solid.chamfer", chamfer);
+            }
+            volume(&mut s)
+        });
+        assert!((made[0] - made[1]).abs() < 1e-5, "{size}: {made:?}");
+    }
+}
