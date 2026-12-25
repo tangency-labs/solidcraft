@@ -276,11 +276,19 @@ fn refusal(d: &Dialog) -> Option<&'static str> {
 }
 
 /// A click that picked nothing on a cut face, in a window that waits for a face or an edge of the
-/// model: say why the cut isn't one.
+/// model: say why the cut isn't one. A click beside the cut takes that back.
 pub(crate) fn refuse_click(app: &SolveApp, d: &mut Dialog, proj: &Proj, at: Pos2) {
     if let Some(why) = refusal(d).filter(|_| crate::view_pick::section_cap_point(app, proj, at).is_some()) {
         d.pick_refused = Some(why);
+    } else {
+        d.pick_refused = d.pick_refused.filter(|why| !refused(why));
     }
+}
+
+/// Whether the note `why` is about something of a cut. It stays while a value field has the
+/// keyboard, as the first one has from the start in many windows.
+pub(crate) fn refused(why: &str) -> bool {
+    why == NO_MODEL_FACE || why == NO_MODEL_EDGE
 }
 
 /// A window opened with something of a cut selected that it can't take says so.

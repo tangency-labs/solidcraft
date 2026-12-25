@@ -1488,7 +1488,9 @@ fn a_cut_face_is_measured_but_is_no_face_of_the_body() {
     h.step(&json!({"click": {"world": [5, 20, 5]}})).unwrap();
     assert_eq!(cut_faces(&h).len(), 1);
     h.app.start("solid.shell");
+    h.frames(3);
     assert_eq!(refused(&h), Some("cut_face.no_model_face"));
+    assert!(crate::scenario::rect_of("dialog:pick_refused").is_some(), "it is read under the form, though the thickness has the keyboard");
 }
 
 /// Once the pointer was on a cut face, its edges and corners are clicked as a body's are, and
@@ -1511,6 +1513,7 @@ fn the_edges_and_corners_of_a_cut_are_clicked_and_measured() {
 
     // It is no edge of the body.
     h.app.start("solid.fillet");
+    h.frames(3);
     let d = h.app.dialog.as_ref().expect("Fillet");
     assert_eq!((d.pick_refused, d.inputs[0].items.len()), (Some("cut_edge.no_model_edge"), 0));
     crate::dialogs::cancel(&mut h.app);

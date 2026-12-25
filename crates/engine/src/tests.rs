@@ -5951,7 +5951,7 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(back.dist(Vec3::Y) < 2e-6, "{back:?}");
 
     // It is no face of the body: deleting it is refused with the reason, and nothing changed.
-    let e = s.execute("edit.delete", &json!({})).unwrap_err().to_string();
+    let e = s.execute("selection.delete", &json!({"items": s.selection})).unwrap_err().to_string();
     assert!(e.contains("belongs to the Section Analysis"), "{e}");
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
@@ -5990,7 +5990,7 @@ fn the_edges_and_corners_of_a_cut_face_are_measured() {
     // They are selected and let go as cut faces are, and are no edge of the body.
     run(&mut s, "select.set", json!({"items": [on("cut_edge", [11.0, 20.0, 0.0]), corners[0]]}));
     assert_eq!(s.selection.len(), 2);
-    let e = s.execute("edit.delete", &json!({})).unwrap_err().to_string();
+    let e = s.execute("selection.delete", &json!({"items": s.selection})).unwrap_err().to_string();
     assert!(e.contains("belongs to the Section Analysis"), "{e}");
     run(&mut s, "inspect.section", json!({"hide": 1}));
     assert!(s.selection.is_empty(), "{:?}", s.selection);
