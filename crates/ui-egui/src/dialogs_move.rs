@@ -37,6 +37,9 @@ pub const POINT_TO_POSITION: usize = 4;
 const POINTS: crate::selection::Accept = VERTICES | FACES | EDGES | ORIGIN | SNAP_POINTS;
 /// The From, To and Point inputs also take sketch points (2D and 3D) and construction points (#14473).
 pub(crate) const PLACEMENT_POINTS: crate::selection::Accept = POINTS | crate::selection::POINTS | EXTERNAL_POINTS | CONSTRUCTION_POINTS;
+/// From, To and Point take a component and a named joint origin too, picked by their rows in the
+/// Browser: each stands for its origin (#39314).
+pub(crate) const ORIGIN_POINTS: crate::selection::Accept = PLACEMENT_POINTS | crate::selection::OCCURRENCES | crate::selection::JOINT_ORIGINS;
 
 /// What Move/Copy moves, one kind at a time (the Object row). More kinds can follow these.
 pub const OBJECTS: [&str; 2] = ["Components", "Bodies"];
@@ -62,11 +65,11 @@ pub fn inputs(mode: usize) -> Vec<SelInput> {
             v.push(SelInput::new("Pivot", PLACEMENT_POINTS, false));
         }
         POINT_TO_POINT => {
-            v.push(SelInput::new("From", PLACEMENT_POINTS, false));
+            v.push(SelInput::new("From", ORIGIN_POINTS, false));
             // Several To points make a copy at each (#22900), several on one face too.
-            v.push(SelInput::new("To", PLACEMENT_POINTS, true).places());
+            v.push(SelInput::new("To", ORIGIN_POINTS, true).places());
         }
-        POINT_TO_POSITION => v.push(SelInput::new("Point", PLACEMENT_POINTS, false)),
+        POINT_TO_POSITION => v.push(SelInput::new("Point", ORIGIN_POINTS, false)),
         _ => {}
     }
     v
@@ -1300,6 +1303,14 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
         Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
             .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
+        // The origin a field for a frame reads from the same pick. On a component being moved it
+        // goes with the move made so far, as the component's own origin point does.
+        Sel::Occurrence { .. } | Sel::JointOrigin { .. } => {
+            let field = d.inputs.iter().skip(1).find(|i| i.items.contains(s))?;
+            let [.., [x, y, z, _]] = crate::pick_frame::world(app, field, s)?;
+            let moved = crate::pick_frame::owner(&app.session, s).is_some_and(|path| placements(d).iter().any(|m| path.starts_with(m)));
+            Some(carried(d, moved, Vec3::new(x, y, z)))
+        }
         _ => None,
     }
 }

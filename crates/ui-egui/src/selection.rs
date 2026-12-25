@@ -267,6 +267,13 @@ impl SelInput {
         self.purpose == Purpose::Frame
     }
 
+    /// Is this one of Move/Copy's point fields that take sketch and construction points besides
+    /// faces and edges (Rotate's Pivot, From, To, Point)? They are still built by hand, so their
+    /// kinds tell.
+    pub(crate) fn is_move_point(&self) -> bool {
+        matches!(self.accept, crate::dialogs_move::PLACEMENT_POINTS | crate::dialogs_move::ORIGIN_POINTS)
+    }
+
     /// Is this a field for an axis ([`SelInput::axis`])?
     pub fn is_axis(&self) -> bool {
         self.purpose == Purpose::Axis

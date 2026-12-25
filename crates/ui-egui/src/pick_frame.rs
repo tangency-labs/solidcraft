@@ -8,7 +8,7 @@ use crate::dialogs_align::is_circle;
 use crate::dialogs_assembly as assembly;
 use crate::selection::{Accept, SelInput, point_value as pt};
 use serde_json::{Value, json};
-use solidcraft_engine::doc::Mat;
+use solidcraft_engine::doc::{Mat, joints};
 use solidcraft_engine::{Sel, Session};
 
 /// Is the active field one for a frame?
@@ -16,10 +16,11 @@ pub(crate) fn picking(d: &Dialog) -> bool {
     d.active_input().is_some_and(SelInput::is_frame)
 }
 
-/// Is the active field one for a frame that takes picks of `kind`? For the picks only such a
-/// field takes from the Browser: a component's row, a named joint origin's.
+/// Is the active field one for a frame, or one of Move/Copy's points, that takes picks of `kind`?
+/// For the picks only such a field takes from the Browser: a component's row, a named joint
+/// origin's.
 pub(crate) fn takes(d: &Dialog, kind: Accept) -> bool {
-    d.active_input().is_some_and(|i| i.is_frame() && i.accept & kind != 0)
+    d.active_input().is_some_and(|i| (i.is_frame() || i.is_move_point()) && i.accept & kind != 0)
 }
 
 /// The placement a pick belongs to, where the pick itself says it. Kept until after the moving
@@ -46,6 +47,14 @@ pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
 fn placement(m: Mat) -> Value {
     let v = |[x, y, z, _]: [f64; 4]| [x, y, z];
     json!({"occurrence":0,"frame":{"origin":v(m[3]),"x":v(m[0]),"z":v(m[2])}})
+}
+
+/// The frame `pick` stands for in the field `input`, in the world as it is shown: what a command
+/// makes of [`reference`].
+pub(crate) fn world(app: &SolveApp, input: &SelInput, pick: &Sel) -> Option<Mat> {
+    let s = &app.session;
+    let origin = s.joint_origin_for_alignment(&reference(app, input, pick).ok()?).ok()?;
+    joints::resolve_for_align(&s.placed_document(), &s.model.state(), &origin, true).ok()
 }
 
 /// The frame `pick` stands for in the field `input`, as the joint origin parameter a command
