@@ -6319,6 +6319,26 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
     }
 }
 
+/// Every box crosses every other box, like the slots of a circular cut through the centre
+/// of a disc (#40521). No two tools can be grouped.
+#[test]
+fn split_apart_stops_when_crossing_tools_cannot_be_grouped() {
+    let tools: Vec<_> = (0..24)
+        .map(|i| {
+            let x = f64::from(i);
+            kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 30.0, 4.0, 4.0)).unwrap()
+        })
+        .collect();
+    // Eight tools fit the pair budget. Six unions with the first tool leave at most one isolated tool.
+    let (split, small) = measure(|| super::split_apart(&tools[..8]));
+    assert!(split.is_none());
+    assert!(small.apart_unions <= 6, "{} unions", small.apart_unions);
+    // For 24 tools the boxes alone exceed the budget (276 pairs against a limit of 192).
+    let (split, dense) = measure(|| super::split_apart(&tools));
+    assert!(split.is_none());
+    assert_eq!(dense.apart_unions, 0);
+}
+
 /// A tool of two pieces whose second piece crosses another tool is not apart from it, though
 /// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
 /// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
