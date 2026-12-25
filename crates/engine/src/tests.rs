@@ -1819,6 +1819,60 @@ fn a_spoked_wheel_saved_by_0_69_0_keeps_the_names_it_was_saved_with() {
     assert!((wheel - HUB).abs() < 1e-3 && hub > 8285.0, "rebuilt: Wheel {wheel}, Wheel (1) {hub}");
 }
 
+/// #39228: three cylinders whose whole rim has a smooth variable round, saved by SolidCraft 0.71.0.
+/// This version's check finds a gap of a few thousandths of a millimetre at the round's edge and
+/// refuses to build it. Each still opens with its round, says that it was kept as it was saved, and
+/// is the same when it is saved and opened again.
+#[test]
+fn a_smooth_rim_round_an_earlier_version_built_stays_as_saved() {
+    let shape = |s: &Session| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.bodies[0].body;
+        (body.face_count(), solidcraft_kernel::measure(body).unwrap().volume)
+    };
+    // The saved bodies' volumes, as 0.71.0 measures them.
+    for (file, volume) in [
+        ("smooth-rim-round-issue-0.71.0.sc", 40_488.575_231_447_65),
+        ("smooth-rim-round-573-0.71.0.sc", 4_186.086_178_648_481),
+        ("smooth-rim-round-589-0.71.0.sc", 4_674.375_405_075_381),
+    ] {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let said = s.settle_recheck(true).join(" ");
+        let same = |(faces, now): (usize, f64)| faces == 4 && (now - volume).abs() < 1e-6 * volume;
+        assert!(same(shape(&s)), "{file}: {:?}, {said}", shape(&s));
+        assert!(said.contains("The body as it was saved is kept"), "{file}: {said}");
+        assert!(!said.contains("could not be kept"), "{file}: {said}");
+
+        let dir = std::env::temp_dir().join(format!("solidcraft-rim-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let again = dir.join(file);
+        run(&mut s, "file.save_as", json!({"path": again}));
+        let mut s = Session::default();
+        run(&mut s, "doc.open", json!({"path": again}));
+        s.settle_recheck(true);
+        assert!(same(shape(&s)), "{file}, saved and opened again: {:?}", shape(&s));
+        // The kept body can be worked on. A round of 0.2 mm on its bottom rim takes the corner beside
+        // the quarter circle, (1 - pi/4) r^2, round the axis at its centroid, (10 - 3 pi) / (12 - 3 pi) r
+        // inside the wall.
+        let max = solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap().bbox.max;
+        let (radius, height, pi) = (max.x, max.z, std::f64::consts::PI);
+        run(&mut s, "solid.fillet", json!({"body": "B", "radius": 0.2, "edges": [[0, radius, 0]]}));
+        let inside = (10.0 - 3.0 * pi) / (12.0 - 3.0 * pi) * 0.2;
+        let volume = volume - (1.0 - pi / 4.0) * 0.04 * 2.0 * pi * (radius - inside);
+        let (_, now) = shape(&s);
+        assert!((now - volume).abs() < 1e-6 * volume, "{file}, rounded: {now}, want {volume}");
+        // A hole of 1 mm radius along its axis, through its whole height.
+        run(&mut s, "solid.cylinder", json!({"radius": 1.0, "height": height + 2.0, "base": [0, 0, -1], "operation": "cut"}));
+        let drilled = volume - pi * height;
+        let (_, now) = shape(&s);
+        assert!((now - drilled).abs() < 1e-6 * volume, "{file}, drilled: {now}, want {drilled}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
 /// body, named by `body_name`: the part of the target inside the tool, not the whole tool. A
 /// 40 × 20 × 10 plate, a 10 × 10 square half over its end cut 10 deep: 5 × 10 × 10 = 500 mm³ is
@@ -2568,6 +2622,7 @@ mod short_pin_under_a_blend;
 mod small_chamfer_on_a_steep_flat_saved;
 mod solid_sweep_saved;
 mod sphere_lens;
+mod spindle_torus_flag_saved;
 mod spiral_join;
 mod spline_corner_side_saved;
 mod split_openings_shelled_saved;
@@ -2584,6 +2639,7 @@ mod thickened_loft_steps_saved;
 mod thickened_slot_cover_saved;
 mod thin_lens_saved;
 mod thin_lofts_join_refused_saved;
+mod thin_slab_kept_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod torus_seam_touched_saved;
@@ -2657,6 +2713,8 @@ fn fillet_the_edges_between_two_overlapping_cylinders() {
     let (v, expect) = (volume(&mut s), (profile + round_gap(c1, r1, c2, r2, q, 13.0)) * 10.0);
     assert!(rel(v, expect) < 2e-4, "{v} vs {expect}");
 }
+
+mod letter_raised_off_the_body_saved;
 
 /// #16613: a hook on a post of radius 34: an arc of radius 23 about (45, 0) from the post's
 /// circle round to it again, with an opening of radius 11 about the same centre, which touches the
@@ -11717,6 +11775,30 @@ fn shell_faces_picked_on_two_bodies_name_both_bodies() {
     assert!(rel(volume(&mut s), want) < 1e-6, "{} vs {want}", volume(&mut s));
 }
 
+/// #38184: a loft through two closed splines, a connector putting its seam at their start, shells
+/// with its top open, as the same loft does with its seam elsewhere. The volume is integrated apart
+/// from the kernel: the ruled wall P - t n over t <= z <= h bounds the cavity (2521.401571), taken
+/// from the loft's 4900.211660 (see solidcore's
+/// `a_loft_of_closed_splines_shells_wherever_its_seam_starts`).
+#[test]
+fn shell_loft_of_closed_splines_with_a_connector_at_their_start() {
+    let mut s = Session::default();
+    let sections = [
+        ("S0", 0.0, json!([[21.77, 10.46], [0, 18.81], [-21.3, 10.23], [-20.78, -8.72], [0, -17.28], [20.3, -8.52]])),
+        ("S1", 7.4, json!([[14.08, 6.49], [0, 13.74], [-15.34, 7.07], [-14.05, -3.7], [0, -7.86], [15.31, -4.03]])),
+    ];
+    for (name, z, points) in sections {
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": z, "name": name}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "periodic": true}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let start = json!({"curve": "s1", "at": 0.0});
+    run(&mut s, "solid.loft", json!({"sections": [{"sketch": "S0"}, {"sketch": "S1"}], "connectors": [[start, start]]}));
+    run(&mut s, "solid.shell", json!({"faces": [[0.23, 1.95, 7.4]], "thickness": 1.56}));
+    let (got, want) = (volume(&mut s), 2_378.810_089);
+    assert!(rel(got, want) < 1e-6, "{got} vs {want}");
+}
+
 /// #25895: shelling a slot-to-circle loft must not fail with a cusp or collapsed control
 /// polygon on the bottom edge of the offset loft faces.
 #[test]
@@ -15792,6 +15874,35 @@ fn spline_fillet_takes_over_a_taper() {
     let mut bad = spline;
     bad["knots"] = json!([0, 1]);
     assert!(s.execute("solid.fillet", &bad).is_err());
+}
+
+/// #38536: six control radii and nine knots make a spline radius of degree 2, which needs each
+/// end knot three times. Given four times, the first and the last control radius have no effect,
+/// and the round is the shorter law's. On a square step a radius r fills (1 - pi/4) r^2 of each
+/// section, which along the 24.486 mm edge comes to 13.1016 mm3 for this law (summed over
+/// 20000 stations). The round is the envelope of its balls, a little less where the radius
+/// changes, so 13.05 within 0.1: read with the outermost radii instead (2.35, 2.417, 0.9, 2.351)
+/// the same sum is 19.38.
+#[test]
+fn a_spline_radius_with_an_end_knot_too_many_gives_the_round_it_describes() {
+    let added = |radii: &[f64], knots: &[f64]| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-12.243, -60, 0], "length": 24.486, "width": 120, "height": 10, "body_name": "P"}));
+        run(&mut s, "solid.box", json!({"corner": [-12.243, 0, 10], "length": 24.486, "width": 60, "height": 30, "operation": "join"}));
+        let step = volume(&mut s);
+        let (first, rest) = radii.split_first().unwrap();
+        let round = json!({"edges": [[0, 0, 10]], "body": "P", "radius": first, "tangent_chain": false, "type": "spline", "start": [-12.243, 0, 10], "radii": rest, "knots": knots});
+        run(&mut s, "solid.fillet", round);
+        volume(&mut s) - step
+    };
+    let short = added(&[0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    assert!((short - 13.05).abs() < 0.1, "the ordinary law: {short}");
+    let both = added(&[2.35, 0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    let start = added(&[2.35, 0.6, 2.417, 0.9, 2.081], &[0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0]);
+    let end = added(&[0.6, 2.417, 0.9, 2.081, 2.351], &[0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]);
+    for (which, v) in [("both ends", both), ("the start", start), ("the end", end)] {
+        assert!((v - short).abs() < 1e-6, "a knot too many at {which}: {v} vs {short}");
+    }
 }
 
 #[test]
