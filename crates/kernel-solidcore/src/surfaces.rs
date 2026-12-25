@@ -2144,6 +2144,11 @@ struct RunsOn {
 /// sewn to one half and the other half loose. A face runs on from another where its free edges
 /// cover the whole of the shared edge, it lies past that edge, and the two walls `step` thick end
 /// there in one place: their normals, `step` long, differ by no more than the tolerance.
+///
+/// Only where the mitre between the two sewn walls puts nothing beside the walls themselves. A
+/// third face that leans back over the one it is sewn to stands on the far side of its plate on a
+/// line alone, and the mitre is what joins the two; and past a face that runs on by less than
+/// `step`, the mitred corner sticks out. Those two stay sewn.
 fn running_on(body: &Body, meetings: &[Meeting], step: f64) -> Result<Vec<RunsOn>> {
     let r = body.record();
     let tol = r.edges.iter().map(|e| e.tolerance).fold(r.tolerance.max(1e-6), f64::max);
@@ -2189,15 +2194,32 @@ fn running_on(body: &Body, meetings: &[Meeting], step: f64) -> Result<Vec<RunsOn
                 }
             }
             let Some(there) = there else { continue };
-            for u in [x, y] {
+            // An edge of the face past the shared one, and nearer to it than the walls are thick.
+            let mut short = false;
+            for k in (0..r.edges.len()).filter(|&k| r.edges.get(k).is_some_and(|o| o.uses.iter().any(|u| u.face as usize == m.face))) {
+                let mut nearest = f64::INFINITY;
+                for &p in points.iter().skip(1).take(3) {
+                    nearest = body.closest_to_point(&[], &[k], a3(p))?.map_or(nearest, |c| nearest.min(c.distance));
+                }
+                short = short || (nearest > tol && nearest < step - tol);
+            }
+            if short {
+                continue;
+            }
+            for (u, third) in [(x, y), (y, x)] {
                 let from = u.face as usize;
+                let normal = |face: usize, p: Vec3| body.face_normal_at(face, p).ok().flatten();
                 // Two faces that face one way lie on the two sides of a line where their
                 // boundaries run along it opposite ways.
                 let mut runs_on = walk(e, u, middle).is_some_and(|w| crate::angle_between_deg(a3(w), a3(there)) > 90.0);
                 for &p in points.iter().skip(1).take(3) {
                     runs_on = runs_on
-                        && match (body.face_normal_at(from, p).ok().flatten(), body.face_normal_at(m.face, p).ok().flatten()) {
-                            (Some(a), Some(z)) => a.dist(z) * step <= tol,
+                        && match (normal(from, p), normal(m.face, p), normal(third.face as usize, p)) {
+                            // (sewn faces face one way, so the normals of two that lean together
+                            // are more than a right angle apart)
+                            (Some(a), Some(z), Some(n)) => {
+                                a.dist(z) * step <= tol && (crate::angle_between_deg(a3(a), a3(n)) - 90.0).to_radians() * step <= tol
+                            }
                             _ => false,
                         };
                 }
@@ -8118,6 +8140,38 @@ mod tests {
             assert!(rel(both, 7462.59375) < 1e-9, "{both}");
         }
         assert!(to_the_rib > 0, "no order sewed the rib to the plate");
+    }
+
+    /// Two halves of a plate, 40 and `d` by 50, and a rib 20 high sewn to the first along the edge
+    /// between them, thickened by 1 to one side (#39196). The mitre between the first half's wall and
+    /// the rib's holds material no wall does, so the two stay sewn:
+    ///
+    /// The rib leans back over the first half, 3 in 5 (d = 30). On the side away from it the rib's
+    /// wall stands on the plate's along a line, and the mitre fills the wedge between them, a right
+    /// triangle of legs 1 and 3/4: (40 + 30 + 20 + 3/8)·50 = 4518.75. On the rib's side the two walls
+    /// lose a triangle of legs 1 and 2 each at the mitre: (90 − 2)·50 = 4400.
+    ///
+    /// The rib stands square and the plate runs on by d = 1/2 only. On the side away from the rib
+    /// the mitred corner, a unit square, holds the second half's wall: (40 + 1 + 20)·50 = 3050. On
+    /// the rib's side the two share a unit square: (60.5 − 1)·50 = 2975.
+    #[test]
+    fn thicken_keeps_the_mitre_of_a_rib_where_the_plate_does_not_hold_it() {
+        let sheet = |plane: Plane, [x0, x1]: [f64; 2], height: f64| {
+            let r = Region2 {
+                outer: Loop2::polygon(&[Vec2::new(x0, 0.0), Vec2::new(x1, 0.0), Vec2::new(x1, height), Vec2::new(x0, height)]),
+                holes: vec![],
+            };
+            patch_region(&plane, &r).unwrap()
+        };
+        for (d, up, want) in [(30.0, Vec3::new(-0.6, 0.0, 0.8), [4400.0, 4518.75]), (0.5, Vec3::Z, [2975.0, 3050.0])] {
+            let (a, half) = (sheet(Plane::XY, [-40.0, 0.0], 50.0), sheet(Plane::XY, [0.0, d], 50.0));
+            let rib = sheet(Plane { origin: Vec3::ZERO, x: Vec3::Y, y: up }, [0.0, 50.0], 20.0);
+            let s = stitch(&[&half, &a, &rib], 1e-3).unwrap();
+            // Which two Stitch sews follows the order: here the rib and the first half.
+            let mut sides = [1.0, -1.0].map(|t| measure(&thicken(&s, t, false).unwrap()).unwrap().volume);
+            sides.sort_by(f64::total_cmp);
+            assert!(sides.iter().zip(want).all(|(&v, w)| rel(v, w) < 1e-9), "{d}: {sides:?} vs {want:?}");
+        }
     }
 
     /// A 100 × 80 floor and a 100 × 50 web standing on its middle, thickened by 3 half each way
