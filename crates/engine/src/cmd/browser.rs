@@ -5296,7 +5296,10 @@ mod tests {
     /// instead of building a 17 mm G1 dome (+46% volume).
     #[test]
     fn repair_part_closes_slightly_arched_top_on_planar_walls_without_dome() {
-        for rise in [0.000_015_f64, 0.001, 0.01] {
+        // Expected volumes derived from 8000 + 20 * (r^2 * asin(20 / r) - 20 * (r - rise)),
+        // r = (20^2 + rise^2) / (2 * rise).
+        let cases: [(f64, f64); 3] = [(0.000_015, 8_000.008_000_731_468), (0.001, 8_000.533_333_327_621), (0.01, 8_005.333_333_599_847)];
+        for (rise, want) in cases {
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
             run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [40, 0], [40, 10]], "infer": false}));
@@ -5311,9 +5314,6 @@ mod tests {
             assert_eq!(done["modelling"], json!(true), "rise={rise}: {v}");
             assert_eq!(done["holes"][0]["continuity"], json!("g0"), "rise={rise}: {v}");
             assert_eq!(done["holes"][0]["patched"], json!(true), "rise={rise}: {v}");
-            let h = 20.0_f64;
-            let r = (h * h + rise * rise) / (2.0 * rise);
-            let want = 40.0 * 20.0 * 10.0 + 20.0 * (r * r * cad_geom::det::asin(h / r) - h * (r - rise));
             let got = done["volume"].as_f64().unwrap();
             assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
         }

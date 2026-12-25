@@ -1164,20 +1164,25 @@ mod tests {
     fn a_slightly_off_flat_rim_on_planar_walls_closes_without_a_dome() {
         use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
         let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
-        for rise in [0.000_01_f64, 0.000_015, 0.001, 0.01, 0.5] {
-            let h = 20.0_f64;
-            let r = (h * h + rise * rise) / (2.0 * rise);
-            let cy = 10.0 + rise - r;
-            let a_start = (10.0 - cy).det_atan2(40.0 - h);
-            let a_end = (10.0 - cy).det_atan2(0.0 - h);
-            let sweep = a_end - a_start;
+        // Independently derived circular-arc fixtures for chord 40 (h = 20) over a 40 × 20 × 10 mm
+        // block: `(rise, cy, radius, a_start, sweep, want_volume)` where
+        // `r = (h^2 + rise^2) / (2 rise)`, `cy = 10 + rise - r`, and
+        // `V = 8000 + 20 * (r^2 * asin(h / r) - h * (r - rise))`.
+        let arches: [(f64, f64, f64, f64, f64, f64); 5] = [
+            (0.000_01, -19_999_989.999_995, 20_000_000.000_005, 1.570_795_326_794_896_6, 2.000_000_000_057_511_3e-6, 8_000.005_334_615_707),
+            (0.000_015, -13_333_323.333_325_833, 13_333_333.333_340_833, 1.570_794_826_794_896_6, 2.999_999_999_975_244_7e-6, 8_000.008_000_731_468),
+            (0.001, -199_989.999_5, 200_000.000_5, 1.570_696_326_794_98, 0.000_199_999_999_833_222_47, 8_000.533_333_327_621),
+            (0.01, -19_989.995, 20_000.004_999_999_997, 1.569_796_326_878_23, 0.001_999_999_833_333_321_3, 8_005.333_333_599_847),
+            (0.5, -389.75, 400.25, 1.520_806_739_557_056_4, 0.099_979_174_475_680_61, 8_266.699_997_024_425),
+        ];
+        for (rise, cy, r, a_start, sweep, want) in arches {
             let region = Region2 {
                 outer: Loop2 {
                     segs: vec![
                         Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(0.0, 0.0) },
                         Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
                         Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 10.0) },
-                        Seg2::Arc { center: Vec2::new(h, cy), radius: r, start: a_start, sweep },
+                        Seg2::Arc { center: Vec2::new(20.0, cy), radius: r, start: a_start, sweep },
                     ],
                 },
                 holes: Vec::new(),
@@ -1190,10 +1195,6 @@ mod tests {
             assert!(report.closed && report.modelling && report.check.is_none(), "rise={rise}: {report:?}");
             assert_eq!(report.holes.len(), 1, "rise={rise}: {report:?}");
             assert_eq!(report.holes[0].continuity, Continuity::G0, "rise={rise}: {report:?}");
-            // Closed-form volume of 40×20×10 block plus circular segment of chord 40, sagitta `rise`,
-            // extruded by 20: V = 8000 + 20 * (r^2 * asin(h/r) - h * (r - rise)).
-            let theta = (h / r).det_asin();
-            let want = 40.0 * 20.0 * 10.0 + 20.0 * (r * r * theta - h * (r - rise));
             let got = measure(&fixed).unwrap().volume;
             assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
             let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
@@ -1201,8 +1202,10 @@ mod tests {
             assert!((mesh_z_max - (10.0 + rise)).abs() < 0.02, "rise={rise}: mesh z_max={mesh_z_max:.6}, expected ~{}", 10.0 + rise);
         }
 
-        // Twisted 25 × 18 × 10 block: 4 upright planar walls whose top edges slope in opposite
-        // directions (corners at z = 10.0, 10.001, 10.0, 9.999 -> bilinear saddle volume 4500.0).
+        // Nonplanar twisted 25 × 18 × 10 block: 4 upright planar walls whose top corners form a
+        // true saddle at z = (10.0, 10.001, 10.0, 10.001) (alternating sum -0.002 mm != 0, so the
+        // four corners lie ±0.0005 mm off their mean plane z = 10.0005, well past edge tolerance).
+        // Exact bilinear saddle volume: 25 * 18 * (10.0 + 10.001 + 10.0 + 10.001) / 4 = 4500.225.
         let base = Plane::XY;
         let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
         let back = Plane { origin: Vec3::new(0.0, 18.0, 0.0), x: Vec3::X, y: Vec3::Z };
@@ -1214,15 +1217,20 @@ mod tests {
         };
         let f_bot = quad(&base, [[0.0, 0.0], [25.0, 0.0], [25.0, 18.0], [0.0, 18.0]]);
         let f_front = quad(&front, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.001], [0.0, 10.0]]);
-        let f_back = quad(&back, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.0], [0.0, 9.999]]);
-        let f_left = quad(&left, [[0.0, 0.0], [18.0, 0.0], [18.0, 9.999], [0.0, 10.0]]);
+        let f_back = quad(&back, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.0], [0.0, 10.001]]);
+        let f_left = quad(&left, [[0.0, 0.0], [18.0, 0.0], [18.0, 10.001], [0.0, 10.0]]);
         let f_right = quad(&right, [[0.0, 0.0], [18.0, 0.0], [18.0, 10.0], [0.0, 10.001]]);
         let open = stitch(&[&f_bot, &f_front, &f_back, &f_left, &f_right], 1e-6).unwrap();
         let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
         assert!(report.closed && report.modelling && report.check.is_none(), "twisted: {report:?}");
         assert_eq!(report.holes.len(), 1, "twisted: {report:?}");
         assert_eq!(report.holes[0].continuity, Continuity::G0, "twisted: {report:?}");
-        let want = 25.0 * 18.0 * (10.0 + 10.001 + 10.0 + 9.999) / 4.0;
+        // Verify the repaired top face is genuinely nonplanar (B-spline saddle, not a Plane).
+        assert!(
+            fixed.record().faces.iter().any(|f| !matches!(f.surface, b::Surface::Plane { .. } | b::Surface::PlaneThrough { .. })),
+            "twisted rim must produce a nonplanar patch surface"
+        );
+        let want = 4_500.225_f64;
         let got = measure(&fixed).unwrap().volume;
         assert!((got - want).abs() < 1e-3 * want, "twisted: got {got:.6}, want {want:.6}");
         let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
