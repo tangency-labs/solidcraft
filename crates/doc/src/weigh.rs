@@ -5,8 +5,27 @@ use cad_values::Vec3;
 use solidcraft_geom::{MassProperties, inertia};
 use solidcraft_kernel as kernel;
 
-use crate::eval::{append_warning, joined_into};
-use crate::{BodyName, DocError, Document, Feature, ModelBody, ModelState, Result};
+use crate::eval::{append_warning, joined_bodies, joined_into};
+use crate::{BodyName, DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
+
+impl FeatureKind {
+    /// The bodies this step weighs together, by name: none for a step not placed by the mass.
+    pub fn weighed_bodies(&self) -> &[BodyName] {
+        match self {
+            FeatureKind::ConstructionPoint { def } => def.bodies(),
+            FeatureKind::ConstructionAxis { def, .. } => def.bodies(),
+            _ => &[],
+        }
+    }
+
+    pub fn weighed_bodies_mut(&mut self) -> &mut [BodyName] {
+        match self {
+            FeatureKind::ConstructionPoint { def } => def.bodies_mut(),
+            FeatureKind::ConstructionAxis { def, .. } => def.bodies_mut(),
+            _ => &mut [],
+        }
+    }
+}
 
 /// Principal moments this close (a share of the largest) count as equal: a round mesh body's
 /// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
@@ -101,6 +120,56 @@ pub fn measure_body(b: &ModelBody, definitions: Option<&ModelState>, measured: M
     Ok(m)
 }
 
+/// Which body of the model a step starts from one of the names it weighs is.
+pub(crate) struct Chosen {
+    /// The body there, by its own name.
+    pub own: String,
+    /// Its name as the step's component sees it: a further placement's is `Block (Part:2)`.
+    pub seen: String,
+    /// The one chosen is gone: an earlier Combine joined it into this one.
+    pub joined: bool,
+}
+
+/// The bodies of `st`, the model step `f` starts from, that `names` choose, in their order. A
+/// step of the root finds a further placement's body by the name the world gives it. A body that
+/// an earlier Combine joined into another is that body now, at the placement chosen. `None` for
+/// one that is not there.
+pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[BodyName]) -> Vec<Option<Chosen>> {
+    // The placed copies have names of their own in the root alone, and are worked out for a name
+    // that is no body's own.
+    let placed = if f.component == 0 && !doc.occurrences.is_empty() && names.iter().any(|name| st.body(&name.0).is_none()) {
+        doc.body_frames_with_source(st)
+    } else {
+        Vec::new()
+    };
+    let world = std::cell::LazyCell::new(|| crate::WorldNames::new(doc, st));
+    let find = |name: &str| {
+        if st.body(name).is_some() {
+            return Some(Chosen { own: name.to_string(), seen: name.to_string(), joined: false });
+        }
+        let spelled = || {
+            let mut same = placed.iter().filter(|(_, own, _, path, _)| world.is_spelling(name, own, path));
+            same.next().filter(|_| same.next().is_none())
+        };
+        if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
+            return Some(Chosen { own: own.clone(), seen: seen.clone(), joined: false });
+        }
+        if let Some(base) = joined_into(doc, st, f, name) {
+            return Some(Chosen { own: base.to_string(), seen: base.to_string(), joined: true });
+        }
+        if placed.is_empty() {
+            return None;
+        }
+        // The name a joined body had at the placement where the body it is part of is now.
+        let joined = joined_bodies(doc, st, f);
+        placed.iter().find_map(|(seen, own, component, path, _)| {
+            let here = |(lost, base): &(&str, &str)| base == own && world.name(lost, *component, path) == name;
+            joined.iter().any(here).then(|| Chosen { own: own.clone(), seen: seen.clone(), joined: true })
+        })
+    };
+    names.iter().map(|name| find(&name.0)).collect()
+}
+
 /// The sheet `b` is, with the placement that takes it from its definition in `state` to `b`, where
 /// it has perforation fields.
 fn perforated_sheet<'a>(b: &ModelBody, state: &'a ModelState) -> Result<Option<(&'a crate::SurfaceSheet, crate::Mat)>> {
@@ -155,19 +224,15 @@ impl<'a> Weighed<'a> {
         warning: &mut Option<String>,
     ) -> Result<Self> {
         let mut found: Vec<&ModelBody> = Vec::new();
-        for BodyName(name) in names {
-            let b = match placed.body(name) {
-                Some(b) => b,
-                None => {
-                    let joined = joined_into(doc, st, f, name).and_then(|base| placed.body(base)).ok_or_else(|| {
-                        DocError::Invalid(format!(
-                            "`{name}` is not among the bodies at this step (it was deleted, or is made later in the timeline): edit the step and choose its bodies again"
-                        ))
-                    })?;
-                    append_warning(warning, format!("`{name}` is part of `{}` now", joined.name));
-                    joined
-                }
-            };
+        for (name, chosen) in names.iter().zip(chosen(doc, st, f, names)) {
+            let (b, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.joined))).ok_or_else(|| {
+                DocError::Invalid(format!(
+                    "`{name}` is not among the bodies at this step (it was deleted, or is made later in the timeline): edit the step and choose its bodies again"
+                ))
+            })?;
+            if joined {
+                append_warning(warning, format!("`{name}` is part of `{}` now", b.name));
+            }
             if !found.iter().any(|x| x.name == b.name) {
                 found.push(b);
             }
