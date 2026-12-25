@@ -1082,6 +1082,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (`fillets/19691-chamfer-notch-beside-a-spline-s-seam-0-4-by-0-2`,
   `fillets/23648-cone-rim-notched-beside-its-seam-r0-1`, and #19689's half torus in
   solidcore-ops' `tests/blend.rs`).
+- **A split of one surface that ends at the chain.** Two faces on one surface with an edge
+  between them (a wall a file or an earlier cut left in pieces) are one face to the blend. Where
+  two picks share a vertex and every other edge there is such a split, solidcore-ops takes the
+  splits out on a copy, and the vertex with them, so the blend passes it as one edge
+  (`without_splits_at_picks`). A vertex where another edge of the body ends keeps its splits, and
+  with them the split's other end: it is a corner, and which corner depends on its edges. Not so
+  where the vertex's two picks run on into each other. The blend joins there and makes no corner,
+  so a split that runs from it goes with its other end. Kept, it would cut the pick there in two,
+  and the piece can be shorter than the corner beside it takes (a rib's back in pieces over its
+  foot rounds: the plate's edge has a piece as long as the foot round is wide, and the ball of
+  that corner rests past it; solidcore-ops' `tests/blend.rs`,
+  `rounds_take_a_short_edge_whole_beside_a_split_of_the_rib_s_back`).
 - **Setback** [44, 43]. Each blend stops at a setback distance from the vertex. The hole has 2n
   sides: n profile curves (the blends' end sections) alternating with n spring curves on the faces.
   Plain trimlines that simply meet give poor shapes for unequal radii, edges far from 90° and
