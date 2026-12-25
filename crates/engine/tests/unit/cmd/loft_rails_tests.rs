@@ -891,10 +891,11 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "its rails changed, its walls are flat: {}, wanted {flat}", area(&mut s));
 }
 
-/// An L slid along its own first leg in a surface loft (#32998): `A` and `B`, 10 apart, on the
-/// XY plane, `A3` and `B3` the same drawn in 3D sketches, `Up` one lifted 5 past `B`, `Turned` the
-/// first turned about its leg, here 5 long, its end from (10, 10, 0) to (10, 8, 6), and `R`, the straight rails
-/// through the ends of `A` and `B` and from that end of `A` to `Turned`'s.
+/// An L slid along its own first leg in a surface loft (#32998): `A` and `B`, 10 apart, on the XY
+/// plane, `Off0.01` and `Off0.0001` like `B` that far beside the line, `A3` and `B3` the first two
+/// drawn in 3D sketches, `Up` one lifted 5 past `B`, `Turned` the first turned about its leg, here
+/// 5 long, its end from (10, 10, 0) to (10, 8, 6), and `R`, the straight rails through the ends of
+/// `A` and `B` and from that end of `A` to `Turned`'s.
 fn slid_sketches(s: &mut Session) {
     let ell = |x: f64| json!([[x, 0], [x + 10.0, 0], [x + 10.0, 10]]);
     let turned = json!([[5, 0], [10, 0], [10, 10]]);
@@ -903,6 +904,8 @@ fn slid_sketches(s: &mut Session) {
         ("B", ell(10.0), 0, [0.0, 1.0, 0.0]),
         ("Up", ell(20.0), 5, [0.0, 1.0, 0.0]),
         ("Turned", turned, 0, [0.0, 0.8, 0.6]),
+        ("Off0.01", json!([[10, 0.01], [20, 0.01], [20, 10.01]]), 0, [0.0, 1.0, 0.0]),
+        ("Off0.0001", json!([[10, 0.0001], [20, 0.0001], [20, 10.0001]]), 0, [0.0, 1.0, 0.0]),
     ] {
         run(s, "sketch.create", json!({"name": name, "plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": y_dir}}));
         run(s, "sketch.line", json!({"points": points, "infer": false}));
@@ -973,9 +976,6 @@ fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out(
     // Beside the line: both strips, 10 by 10 and 10 by the offset (to 1e-6 of the area).
     for off in [0.01, 0.0001] {
         let name = format!("Off{off}");
-        run(&mut s, "sketch.create", json!({"name": name, "plane": "XY"}));
-        run(&mut s, "sketch.line", json!({"points": [[10, off], [20, off], [20, 10.0 + off]], "infer": false}));
-        run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.loft", json!({"sections": [flat("A"), flat(&name)], "body_name": format!("By{off}")}));
         let area = measure(&s, &format!("By{off}")).area;
         assert!((area - (100.0 + 10.0 * off)).abs() < 1e-6 * area, "{off} beside the line: {area}");
@@ -996,8 +996,9 @@ fn a_surface_loft_whose_section_slides_along_its_own_line_leaves_that_strip_out(
 }
 
 /// Three sections of which the first two slide along a leg and the third lies off its line: the
-/// skin bends off the line there, so both strips have an area and a face, as they had. Two sections on one straight line leave no strip at all, and
-/// the loft says so instead of "status 1001"; nothing is added.
+/// skin bends off the line there, so both strips have an area and a face, as they had. Two sections
+/// on one straight line leave no strip at all, and the loft says so instead of "status 1001";
+/// nothing is added.
 #[test]
 fn a_surface_loft_with_no_strip_left_says_so() {
     let mut s = crate::session();
