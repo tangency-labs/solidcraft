@@ -1088,6 +1088,13 @@ fn agent_builds_box_fillet_hole() {
     if renders() {
         tool(&mut s, "screenshot", json!({"path": shot.to_string_lossy(), "width": 64, "height": 64}));
         assert!(std::fs::metadata(&shot).unwrap().len() > 100);
+        // `transparent: true` leaves the background out, as `solidcraft-cli snapshot --transparent`:
+        // some pixels are clear, where the ordinary picture has none.
+        let clear = dir.join("shot-transparent.png");
+        tool(&mut s, "screenshot", json!({"path": clear.to_string_lossy(), "width": 64, "height": 64, "transparent": true}));
+        let least_alpha = |path: &std::path::Path| image::open(path).unwrap().into_rgba8().pixels().map(|p| p[3]).min().unwrap();
+        assert_eq!(least_alpha(&clear), 0, "a transparent picture has clear pixels");
+        assert_eq!(least_alpha(&shot), 255, "the ordinary picture has its backdrop everywhere");
     }
     let design = dir.join("part.solidcraft");
     tool(&mut s, "save", json!({"path": design.to_string_lossy()}));
@@ -4144,6 +4151,10 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             use crate::Backend;
             let hide = json!({"hide": ["Shell"], "path": path});
             assert_eq!(remote.call("ui.render", hide).unwrap_err(), crate::backend::PICTURE_SHOWN_NOT_ADVERTISED);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            // Nor a transparent background.
+            let clear = json!({"transparent": true, "path": path});
+            assert_eq!(remote.call("ui.render", clear).unwrap_err(), crate::backend::TRANSPARENT_NOT_ADVERTISED);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
         }
     }
@@ -8082,6 +8093,21 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
+    // A client names the skill it has chosen in `context.arguments` (MCP 2025-06-18).
+    let files_of = |s: &mut Server, chosen: Value| {
+        let template = json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"});
+        let params = json!({"ref": template, "argument": {"name": "file", "value": ""}, "context": {"arguments": chosen}});
+        call(s, 1, "completion/complete", params)["result"]["completion"]["values"].clone()
+    };
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking"})), json!(["SKILL.md", "reference/check-loop.md", "reference/porting.md"]));
+    assert_eq!(files_of(&mut s, json!({"skill": "no-such-skill"})), json!([]));
+    // A `/` in the value stays part of the skill's name.
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking/no-such"})), json!([]));
+    // Nothing usable chosen: every skill's files, as without `context`.
+    for chosen in [json!({"skill": 5}), json!({"skill": ""}), json!({"file": "SKILL.md"})] {
+        assert_eq!(files_of(&mut s, chosen.clone()), json!(all_files), "{chosen}");
+    }
+
     // ref/prompt argument completions
     let edit_targets = complete(&mut s, json!({"type": "ref/prompt", "name": "edit-design"}), "target", "Br");
     assert_eq!(edit_targets, ["Bracket"]);
@@ -8248,6 +8274,36 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
     let after = tool(&mut s, "inspect_design", json!({"measure": false, "sketches": false}));
     assert_eq!(after["undo"], before["undo"], "{after}");
     assert_eq!(after["params"], before["params"], "{after}");
+}
+
+#[test]
+fn batch_dry_run_refuses_commands_that_write_part_files() {
+    let mut s = server();
+    let dir = tempfile::tempdir_in(solidcraft_engine::io::vfs::temp_dir()).unwrap();
+    for (command, params) in [
+        ("component.create", json!({"name": "Plate"})),
+        ("solid.box", json!({"length": 10, "width": 10, "height": 10, "operation": "new"})),
+        ("component.activate.parent", json!({})),
+        ("file.save_as", json!({"path": dir.path().join("Demo.sc").to_string_lossy()})),
+    ] {
+        tool(&mut s, "execute", json!({"command": command, "params": params}));
+    }
+    let explicit = dir.path().join("Saved.scprt");
+    for (command, params) in [
+        ("component.save_part", json!({"component": "Plate", "path": explicit.to_string_lossy()})),
+        ("component.save_part", json!({"component": "Plate"})),
+        ("component.split_all", json!({})),
+    ] {
+        let step = json!({"command": command, "params": params});
+        let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [step]}));
+        for path in [&explicit, &dir.path().join("Plate.scprt")] {
+            assert!(!path.exists(), "dry_run wrote {} for {command}", path.display());
+        }
+        assert_eq!(r["result"]["isError"], true, "{command}: {r}");
+        let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        let err = body["failed"]["error"].as_str().unwrap();
+        assert!(err.contains(command) && err.contains("dry_run"), "{command}: {err}");
+    }
 }
 
 #[test]

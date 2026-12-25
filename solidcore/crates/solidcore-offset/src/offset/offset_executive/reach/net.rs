@@ -85,6 +85,9 @@ use crate::surface::surface::{Surface, SurfaceKind};
 /// every meeting is proved by its Krawczyk box).
 const GUESS_GRID: u32 = 8;
 
+/// The most boxes [`Net::runs_one_way`] cuts a net's parameters into in one direction.
+const ONE_WAY_BOXES: usize = 1024;
+
 /// The most pieces [`rows_coincide`] proves two boundary rows one over before it gives up.
 const ROW_PIECES: usize = 4096;
 
@@ -236,6 +239,8 @@ pub(super) struct Net {
     /// edge (a thread's flank winds many turns: its stations are thousands, and on every
     /// piece of every edge they were enclosed again).
     stations: std::sync::OnceLock<Vec<((f64, f64), Vec3)>>,
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    kept_round: bool,
 }
 
 /// The homogeneous lines `H + s (H_u + μ H)` the executive continues the rows by past a u
@@ -320,6 +325,35 @@ impl Net {
             return Ok(None);
         }
         Self::of_bare(k, surface, tolerance, true)
+    }
+
+    /// The net of a round that a local operation keeps where it is and whose definition is live
+    /// (a rolling ball's under a radius law, a curvature-continuous one), `None` for any other
+    /// surface: the executive extends the round by its net (`p1::extension_of`),
+    /// so the net is the surface the neighbours' new surfaces meet (solidcraft#39536: a variable
+    /// round split at a corner of its law, the part's end moved).
+    ///
+    /// # Errors
+    ///
+    /// As [`Net::of`].
+    pub(super) fn of_kept_round(
+        k: &Kernel,
+        surface: &Surface,
+        tolerance: f64,
+    ) -> Result<Option<Self>> {
+        let SurfaceKind::ProceduralBlend(round) = surface.kind() else {
+            return Ok(None);
+        };
+        let net = Self::of_bare(k, &Surface::from(round.net.clone()), tolerance, true)?;
+        Ok(net.map(|net| Self {
+            kept_round: true,
+            ..net
+        }))
+    }
+
+    /// Whether this is the net of a round that stays ([`Net::of_kept_round`]).
+    pub(super) fn is_kept_round(&self) -> bool {
+        self.kept_round
     }
 
     /// [`Net::of`] for a surface that is no offset surface. A swept wall's definition
@@ -427,6 +461,7 @@ impl Net {
             offset: None,
             nurb,
             stations: std::sync::OnceLock::new(),
+            kept_round: false,
         }))
     }
 
@@ -1157,7 +1192,7 @@ impl Net {
     /// # Errors
     ///
     /// A cancel, or those of the derivation that stop the operation.
-    fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
+    pub(super) fn turned_about(&self, k: &Kernel) -> Result<Option<(Vec3, Vec3)>> {
         if self.axis.is_some() {
             return Ok(self.axis);
         }
@@ -1440,6 +1475,64 @@ impl Net {
             rho: square.sqrt() + Ivl::new(-dr, dr),
             h: h + Ivl::new(-dh, dh),
         }))
+    }
+
+    /// Whether the net is proved to rise, or to fall, along `normal` all the way in one of its
+    /// parameter directions: each of its lines in that direction then meets a plane across `normal`
+    /// at most once, on the net and on its straight continuation. The partial's sign is enclosed over
+    /// boxes, each halved both ways where it is not decided, at most [`ONE_WAY_BOXES`] of them.
+    ///
+    /// # Errors
+    ///
+    /// A cancel.
+    #[allow(clippy::many_single_char_names)] // a box of the parameters and its middle
+    pub(super) fn runs_one_way(&self, normal: Vec3) -> Result<bool> {
+        let [(u0, u1), (v0, v1)] = self.range;
+        for along_u in [true, false] {
+            // which way it runs: as at the middle of the first box
+            let mut way: Option<f64> = None;
+            let mut boxes = vec![[u0, u1, v0, v1]];
+            let mut seen = 0_usize;
+            let proved = loop {
+                let Some([a, b, c, d]) = boxes.pop() else {
+                    break true;
+                };
+                seen += 1;
+                let (u, v) = (0.5 * (a + b), 0.5 * (c + d));
+                // a middle that runs the other way, or level (round the axis, along an extrusion's
+                // outline), is no proof: the boxes need not be used up on it
+                let Some((about, su, sv)) = self.at(u, v)? else {
+                    break false;
+                };
+                let slope = (if along_u { su } else { sv }).dot(normal);
+                let way = *way.get_or_insert_with(|| slope.signum());
+                let runs_on = slope * way > 0.0;
+                if !runs_on {
+                    break false;
+                }
+                let decided = self
+                    .jet_as(Ivl::new(a, b), Ivl::new(c, d), Form::Lines, Some(about))?
+                    .map(|jet| dot(if along_u { jet.su } else { jet.sv }, point(normal)))
+                    .is_some_and(|rate| {
+                        if way > 0.0 {
+                            rate.lo > 0.0
+                        } else {
+                            rate.hi < 0.0
+                        }
+                    });
+                if decided {
+                    continue;
+                }
+                if seen + boxes.len() + 4 > ONE_WAY_BOXES {
+                    break false;
+                }
+                boxes.extend([[a, u, c, v], [u, b, c, v], [a, u, v, d], [u, b, v, d]]);
+            };
+            if proved {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Whether the net is taken offset from its stored control net.
@@ -2412,12 +2505,14 @@ fn intersect3(a: I3, b: I3) -> I3 {
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
-/// `guess` (falling back to the grid when Newton fails or jumps to a far branch).
+/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere or
+/// jumps to a far branch).
 fn solve_line_root(
     net: &Net,
     mx0: Vec3,
     mu: Vec3,
     guess: &Cell<Option<[f64; 3]>>,
+    near: bool,
 ) -> Result<Option<LineRoot>> {
     let at = |y: [f64; 3]| -> Result<Linearised<3>> {
         let [a, b, tau] = y;
@@ -2459,7 +2554,7 @@ fn solve_line_root(
     };
     let mut root = newton(start, &at, &inverse_of_columns3)?;
     // (a start carried from a distant piece that leads nowhere is no start to carry on either)
-    if let (Some(y), true) = (root, carried.is_some()) {
+    if let (Some(y), true) = (root, near && carried.is_some()) {
         if !meets(y)? {
             root = None;
         }
@@ -2474,7 +2569,7 @@ fn solve_line_root(
     // converge to a far crossing (on an open net, one of its extension). When `|tau|` jumps far
     // past the carried root's, also try Newton from the nearest point on the net and keep the
     // nearer crossing.
-    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried, root) {
+    if let (Some([_, _, tau_g]), Some([_, _, tau_r])) = (carried.filter(|_| near), root) {
         if tau_r.abs() > tau_g.abs() * 2.0 + 1e-3 {
             let near_uv = if net.offset.is_some() {
                 net.foot(mx0, None)?.map(|[a, b]| (a, b))
@@ -2528,7 +2623,7 @@ pub(super) fn line_meets(
 ) -> Result<Option<Ivl>> {
     let (x0, u) = line;
     let (mx0, mu) = mid;
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, net.is_closed())? else {
         return Ok(None);
     };
     let value = |y: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
@@ -2565,7 +2660,7 @@ pub(super) fn line_meets_piece(
     guess: &Cell<Option<[f64; 3]>>,
 ) -> Result<Option<(Ivl, Option<Ivl>)>> {
     let (mx0, mu) = (piece.mid_x0, piece.mid_u);
-    let Some((root, c)) = solve_line_root(net, mx0, mu, guess)? else {
+    let Some((root, c)) = solve_line_root(net, mx0, mu, guess, true)? else {
         return Ok(None);
     };
     let [a_m, b_m, tau_m] = root;

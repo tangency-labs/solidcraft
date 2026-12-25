@@ -94,11 +94,11 @@ fn a_view_that_is_not_one_of_the_five_keeps_the_handlers_message() {
 #[test]
 fn the_check_words_its_own_result_view_refusals() {
     for (id, params, today, checked) in [
-        ("render.result.view", json!({}), "missing field `view`", "`view` is required"),
+        ("render.result.view", json!({}), "`view` is required", "`view` is required"),
         ("render.result.view", json!({"view": "model", "nope": 1}), "unknown field `nope`", "unknown key `nope`"),
-        ("render.result.view", json!({"view": 5}), "invalid type: integer `5`, expected a string", "`view` must be text"),
-        ("render.result.view", json!({"view": null}), "invalid type: null, expected a string", "`view` must be text"),
-        ("render.result.view", json!([]), "invalid length 0, expected struct ResultViewParams with 1 element", "parameters must be an object"),
+        ("render.result.view", json!({"view": 5}), "`view` must be text (got 5)", "`view` must be text"),
+        ("render.result.view", json!({"view": null}), "`view` must be text (got null)", "`view` must be text"),
+        ("render.result.view", json!([]), "parameters must be an object", "parameters must be an object"),
         ("render.result.close", json!({"view": "model"}), "expected no parameters", "unknown key `view`"),
     ] {
         let off = view_refusal(ParamCheck::Off, id, params.clone());
@@ -240,17 +240,17 @@ fn a_size_outside_the_range_keeps_the_handlers_message() {
 #[test]
 fn the_check_words_its_own_refusals() {
     for (params, today, checked) in [
-        (json!({}), "missing field `width`", "`width` is required"),
-        (json!({"width": 1920}), "missing field `height`", "`height` is required"),
+        (json!({}), "`width` is required", "`width` is required"),
+        (json!({"width": 1920}), "`height` is required", "`height` is required"),
         (json!({"width": 1920, "height": 1080, "nope": 1}), "unknown field `nope`", "unknown key `nope`"),
+        (json!({"width": 1920, "height": 1080, "custom": "yes"}), "`custom` must be true or false (got \"yes\")", "`custom` must be true or false"),
         (
-            json!({"width": 1920, "height": 1080, "custom": "yes"}),
-            "invalid type: string \"yes\", expected a boolean",
-            "`custom` must be true or false",
+            json!({"width": 1920.5, "height": 1080}),
+            "`width` must be a whole number, 0 or more (got 1920.5)",
+            "`width` must be a whole number, 0 or more",
         ),
-        (json!({"width": 1920.5, "height": 1080}), "invalid type: floating point", "`width` must be u32"),
-        (json!({"width": -1, "height": 1080}), "invalid value: integer `-1`, expected u32", "`width`: invalid value: integer `-1`, expected u32"),
-        (json!([]), "invalid length 0, expected struct OutputSize", "parameters must be an object"),
+        (json!({"width": -1, "height": 1080}), "`width` must be a whole number, 0 or more (got -1)", "`width` must be a whole number, 0 or more"),
+        (json!([]), "parameters must be an object", "parameters must be an object"),
     ] {
         let off = refusal(ParamCheck::Off, &params);
         assert!(off.contains(today), "{params} with the check off: {off}");

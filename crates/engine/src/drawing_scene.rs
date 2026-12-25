@@ -214,6 +214,9 @@ pub struct ViewState {
     /// The records its lines count toward the sheet's [`MAX_RECORDS`], when it has lines: whether
     /// they are on the sheet or were refused at that limit.
     pub records: Option<usize>,
+    /// What a drawn view leaves out, and why: the holes of a flat pattern view's perforations, when they
+    /// don't all fit on its sheet beside everything else ([`Assembly::add_holes`]).
+    pub left_out: Option<String>,
 }
 
 /// One body's hatching in a section view (#13046).
@@ -706,18 +709,18 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
     // model source compete for a model pick, even when a decoration is painted over that edge.
-    let pickable = || group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
     let point = point_mm - centre;
     // Section edges belong to the cut solid, not necessarily the original model.
     let prefer_hidden = prefer_hidden && entry.view.cut.is_none();
     let hidden = if prefer_hidden {
         // A dashed model stroke has one continuous path, including its gaps.
-        let dashed = pickable().filter(|(_, item)| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+        let pickable = group.items.iter().enumerate().filter(|(at, _)| owners.items.get(*at).is_some_and(Option::is_some));
+        let dashed = pickable.filter(|(_, item)| matches!(item, Item::Stroke { pattern: Some(_), .. }));
         nearest_indexed_stroke(dashed, point, band_mm)
     } else {
         None
     };
-    let Some((at, distance_mm)) = hidden.or_else(|| nearest_indexed_stroke(pickable(), point, band_mm)) else { return Ok(None) };
+    let Some((at, distance_mm)) = hidden.or_else(|| owners.nearest(&group.items, point, band_mm)) else { return Ok(None) };
     let Some((shown, source)) = owners.items.get(at).copied().flatten() else { return Ok(None) };
     let Some(Item::Stroke { path, .. }) = group.items.get(at) else { return Ok(None) };
     let (shown, source, distance_mm, path) = if prefer_hidden
@@ -730,7 +733,57 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let Some(body) = owners.bodies.get(shown).cloned() else { return Ok(None) };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+    let under = match source {
+        Source::Silhouette { face } => edge_under_outline(s, entry, &body, face, &shifted(&path, Vec2::ZERO - centre), point, draw),
+        Source::Edge { .. } => None,
+    };
+    // Only a tangent edge is left undrawn under an outline: a drawn edge covers it.
+    let source = under.map_or(source, |edge| Source::Edge { edge, tangent: true });
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+}
+
+/// How near on paper, in mm, a model edge lies to a torus's outline to run along it.
+const OUTLINE_EDGE_MM: f64 = 1e-3;
+
+/// The edge a torus's straight outline runs along at `point`, where it meets the face beside it.
+/// A view that hides tangent edges draws only the outline there, and the pick is the edge all the
+/// same (#37684): a height is measured from it, and the torus's radius from its curved outline.
+/// `outline` is its stroke and `point` the pointer, both on paper from the view's centre. The edges
+/// are placed by the frame `entry`'s lines were drawn through, so they lie where the sheet shows the
+/// outline. None where the outline stands alone, and while the pointer only moves (`click` false)
+/// over a view whose copy of the design takes an evaluation to make.
+fn edge_under_outline(s: &Session, entry: &Entry, body: &Shown, face: usize, outline: &[Seg2], point: Vec2, click: bool) -> Option<usize> {
+    use solidcraft_feature_drawing::view_break;
+    let seg = outline.iter().min_by(|x, y| x.distance_to(point).total_cmp(&y.distance_to(point)))?;
+    let Seg2::Line { a, b } = *seg else { return None };
+    let at = seg.point_at(seg.closest_param(point));
+    let frame = entry.drawn.frame?;
+    let breaks = entry.view.breaks.as_ref().map(|b| b.map(entry.view.scale.value)).transpose().ok()?;
+    let mut sessions = ViewSessions::new(s);
+    // Such a copy is not made as the pointer moves (`Choice::evaluates`): the hover shades the
+    // same stroke either way.
+    if !click && sessions.choice(&entry.view).evaluates() {
+        return None;
+    }
+    let from = sessions.of(&entry.view).ok()?;
+    let mut left = view_break::MAX_CUT_WORK;
+    for (edge, points) in from.doc.torus_face_edges(&from.model, &body.body, face, &body.path) {
+        let paper: Vec<Vec2> = points.into_iter().map(|p| frame.to_paper(p)).collect();
+        let mut drawn: Vec<Seg2> = paper.iter().zip(paper.iter().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect();
+        if let Some(breaks) = &breaks {
+            let Ok(cut) = view_break::stroke(&frame, breaks, &drawn, OUTLINE_EDGE_MM, &mut left) else { continue };
+            drawn = cut.runs.into_iter().flatten().collect();
+        }
+        // A stretch of the edge through the point and along the outline, not one that only crosses it.
+        let lies = |seg: &Seg2| {
+            let ends = [seg.point_at(0.0), seg.point_at(1.0)];
+            seg.distance_to(at) <= OUTLINE_EDGE_MM && cad_geom::circle_points::on_line(a, b, &ends, OUTLINE_EDGE_MM)
+        };
+        if drawn.iter().any(lies) {
+            return Some(edge);
+        }
+    }
+    None
 }
 
 /// A place of a flat pattern view's flat under a point (#19754): a straight edge, a bend line or a
@@ -1512,6 +1565,16 @@ struct Drawn {
     chord_mm: Option<f64>,
     /// The fonts its group's text uses: a flat pattern view's bend notes'.
     fonts: Vec<Font>,
+    /// The holes of a flat pattern view's perforations, apart from `group`: they join the sheet last.
+    holes: Holes,
+}
+
+/// A flat pattern view's perforation holes: how many its flat has, and a circle for each, centred on the
+/// view as its lines are. No circles when they are too many to fit beside the view's own lines.
+#[derive(Clone, Debug, Default)]
+struct Holes {
+    count: usize,
+    circles: Option<Arc<Group>>,
 }
 
 impl Drawn {
@@ -1548,9 +1611,70 @@ struct Owners {
     bodies: Vec<Shown>,
     items: Vec<Option<(usize, Source)>>,
     covered_edges: Vec<(usize, Source, Seg2)>,
+    /// Built on the first pick, in view-local millimetres. A move keeps this group and its
+    /// owners together. Drawing new lines replaces both, including this index.
+    picks: std::sync::OnceLock<Option<solidcraft_geom::Bvh>>,
 }
 
 impl Owners {
+    /// The tree only rules out runs of strokes. Measure the remaining pieces exactly as in a
+    /// scan, resolving ties by paint order even when the tree visits a later run first.
+    fn nearest(&self, items: &[Item], point: Vec2, band: f64) -> Option<(usize, f64)> {
+        let mut best: Option<(usize, f64)> = None;
+        self.pick_runs(items, point, band, |first, count| {
+            let Some(rest) = items.get(first..) else { return };
+            let pickable = rest.iter().take(count).enumerate().filter_map(|(i, item)| {
+                let at = first + i;
+                self.items.get(at)?.as_ref().map(|_| (at, item))
+            });
+            if let Some((at, d)) = nearest_indexed_stroke(pickable, point, band)
+                && best.is_none_or(|(before, near)| d < near || (d == near && at > before))
+            {
+                best = Some((at, d));
+            }
+        });
+        best
+    }
+
+    /// Visit candidate runs by start and length. Keep small views on the scan and bound the
+    /// index to 32K boxes per picked view, grouping consecutive items on very large drawings.
+    fn pick_runs(&self, items: &[Item], point: Vec2, band: f64, mut visit: impl FnMut(usize, usize)) {
+        if items.len() < 256 {
+            return visit(0, items.len());
+        }
+        let run = items.len().div_ceil(32_768);
+        let Some(tree) = self.picks.get_or_init(|| self.pick_tree(items, run)) else {
+            return visit(0, items.len());
+        };
+        // Grow the boxes, as the scan does, so the inclusive test rounds the same way. The
+        // zoom-dependent pick band is never baked into the index.
+        let p = point.extend(0.0);
+        tree.visit(|bounds| bounds.inflated(band).contains(p), |i| visit(i as usize * run, run));
+    }
+
+    /// Empty runs have no model lines. If any bounds or allocation fail, keep using the scan.
+    fn pick_tree(&self, items: &[Item], run: usize) -> Option<solidcraft_geom::Bvh> {
+        use solidcraft_geom::{Aabb3, Bvh};
+        let mut boxes = Vec::new();
+        boxes.try_reserve_exact(items.len().div_ceil(run)).ok()?;
+        for (chunk, owners) in items.chunks(run).zip(self.items.chunks(run)) {
+            let mut bounds = Aabb3::EMPTY;
+            for (item, owner) in chunk.iter().zip(owners) {
+                let (Item::Stroke { path, .. }, Some(_)) = (item, owner) else { continue };
+                for seg in path {
+                    let b = seg.bounds();
+                    if b.is_empty() || !b.min.is_finite() || !b.max.is_finite() {
+                        return None;
+                    }
+                    bounds.add(b.min.extend(0.0));
+                    bounds.add(b.max.extend(0.0));
+                }
+            }
+            boxes.push(bounds);
+        }
+        Bvh::try_new(&boxes).ok()
+    }
+
     /// The nearest exact edge behind the ordinary pick. Do not swap a body's front and
     /// rear rims or reach past the selected stroke to another edge nearby.
     fn covered_under(&self, front: usize, point: Vec2, band: f64, distance: f64) -> Option<(usize, Source, Seg2, f64)> {
@@ -1781,6 +1905,7 @@ fn draw(
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     let styles = Styles::from(&view.view);
     let lines_only = |style: VisualStyle| matches!(style, VisualStyle::Visible | VisualStyle::VisibleHidden);
@@ -1934,7 +2059,7 @@ fn draw(
             } else {
                 Vec::new()
             };
-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges }));
+            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, covered_edges, picks: Default::default() }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
@@ -1948,6 +2073,7 @@ fn draw(
                 hatches,
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
+                holes: Holes::default(),
             }
         }
         Err(e) => none(Status::Failed(reason(e))),
@@ -2278,6 +2404,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
+        holes: Holes::default(),
     };
     if let Some(why) = crate::drawing_view::not_drawable_flat(view) {
         return none(Status::Failed(why.into()));
@@ -2302,6 +2429,15 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
     if group.records() > MAX_RECORDS {
         return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
     }
+    // Its perforations' holes (#38911), which join the sheet after everything else on it.
+    let holes = match crate::cmd::flat_perforation(s, Some(&of.body), CMD) {
+        Ok(holes) => holes,
+        Err(e) => return none(Status::Failed(reason(e))),
+    };
+    let circles = (!holes.is_empty() && crate::drawing_view::holes_fit(group.records(), holes.len())).then(|| {
+        let items = crate::drawing_view::hole_items(&holes, of, view.rotation, &frame, view.line_group.value);
+        Arc::new(Group { object: id, kind: ObjectKind::View, items })
+    });
     Drawn {
         group: Some(Arc::new(group)),
         status: Status::Drawn,
@@ -2315,6 +2451,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
+        holes: Holes { count: holes.len(), circles },
     }
 }
 
@@ -2967,6 +3104,9 @@ struct Assembly {
     objects: Vec<(u8, SheetObject)>,
     /// The frame and centre of each view whose lines are in the scene.
     placed: BTreeMap<u64, (ViewFrame, Vec2)>,
+    /// The centre and the perforation holes of each view in the scene that has some, until
+    /// [`Assembly::add_holes`].
+    holes: BTreeMap<u64, (Vec2, Holes)>,
     dimensions: Vec<DimensionState>,
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
@@ -3368,9 +3508,40 @@ impl Assembly {
         }
     }
 
-    /// The scene with its groups in paint order, checked whole, and its objects in the same order.
+    /// Adds the holes of the flat pattern views' perforations (#38911), once everything else is on the
+    /// sheet, so they never cost it anything else: view by view from the top of the sheet down, each
+    /// view's after its own lines, all of them where they fit and none where they don't, which it says.
+    fn add_holes(&mut self) {
+        let mut waiting = std::mem::take(&mut self.holes);
+        for (_, group) in self.groups.iter_mut().filter(|(_, group)| group.kind == ObjectKind::View) {
+            let Some((centre, holes)) = waiting.remove(&group.object) else { continue };
+            let Some(state) = self.states.iter_mut().find(|state| state.view == group.object) else { continue };
+            let circles = holes.circles.filter(|_| crate::drawing_view::holes_fit(self.records, holes.count));
+            let Some(circles) = circles else {
+                state.left_out = Some(crate::drawing_view::holes_left_out(holes.count));
+                continue;
+            };
+            // Checked alone, as each group is before it joins.
+            self.alone.groups.push(moved(&circles, centre));
+            let checked = self.alone.validate();
+            let joined = self.alone.groups.pop();
+            match checked {
+                Ok(()) => {
+                    group.items.extend(joined.into_iter().flat_map(|one| one.items));
+                    let more = holes.count.saturating_mul(crate::drawing_view::HOLE_RECORDS);
+                    self.records = self.records.saturating_add(more);
+                    state.records = state.records.map(|own| own.saturating_add(more));
+                }
+                Err(e) => state.left_out = Some(format!("its perforation holes are left out: {e}")),
+            }
+        }
+    }
+
+    /// The scene with its groups in paint order, checked whole, and its objects in the same order. The
+    /// views' perforation holes join here, the last of all ([`Assembly::add_holes`]).
     #[allow(clippy::type_complexity)]
-    fn finish(self) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<DimensionState>, Vec<NoteState>, Vec<BalloonState>)> {
+    fn finish(mut self) -> Result<(Scene, Vec<ViewState>, Vec<SheetObject>, Vec<DimensionState>, Vec<NoteState>, Vec<BalloonState>)> {
+        self.add_holes();
         let mut scene = self.scene;
         scene.groups = in_paint_order(self.groups);
         scene.validate().map_err(|e| bad(CMD, e.to_string()))?;
@@ -3405,7 +3576,8 @@ fn projection_symbol_line_group(record: &Sheet, drawing_group: LineGroup) -> Opt
 /// in `projection` and its cells' text as [`block_text`] set it, which its band puts on top
 /// ([`Assembly::finish`]). A view that would take the scene past a paper scene's limits is left out
 /// and says why, and the views after it are still drawn when they fit. The views' labels join after
-/// their annotations ([`Assembly::add_labels`]), so each keeps clear of them.
+/// their annotations ([`Assembly::add_labels`]), so each keeps clear of them. A flat pattern view joins
+/// without its perforations' holes, which [`Assembly::finish`] adds.
 fn assemble<D: Borrow<Drawn>>(
     record: &Sheet,
     projection: Projection,
@@ -3464,6 +3636,7 @@ fn assemble<D: Borrow<Drawn>>(
         beside,
         objects,
         placed,
+        holes: BTreeMap::new(),
         dimensions,
         notes,
         balloons,
@@ -3505,6 +3678,9 @@ fn assemble<D: Borrow<Drawn>>(
                     if let Some(frame) = drawn.frame {
                         assembly.placed.insert(view, (frame, centre));
                     }
+                    if drawn.holes.count > 0 {
+                        assembly.holes.insert(view, (centre, drawn.holes.clone()));
+                    }
                 }
                 Err(LeftOut::TooManyRecords) => {
                     // The counts show that the sheet is full, not that this view alone is too big.
@@ -3531,10 +3707,12 @@ fn assemble<D: Borrow<Drawn>>(
             label: None,
             hatches: drawn.hatches.clone(),
             records,
+            left_out: None,
         });
         // What tells two views at one centre apart without their ids: what they drew.
         let bounds = lines.map_or([0.0; 4], |b| [b.min.y, b.min.x, b.max.y, b.max.x]);
-        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, |n| n as f64)];
+        let count = |n: usize| n as f64;
+        let key = [centre.y, centre.x, bounds[0], bounds[1], bounds[2], bounds[3], records.map_or(0.0, count), count(drawn.holes.count)];
         joined.push(ViewRun { key, groups: assembly.groups.len() - groups_before, objects: assembly.objects.len() - objects_before });
     }
     paint_by_position(&mut assembly.groups, &mut assembly.objects, (first_group, first_object), &joined);
@@ -3544,7 +3722,7 @@ fn assemble<D: Borrow<Drawn>>(
 /// One view's place in the paint order: its centre and what it drew (see [`paint_by_position`]),
 /// and how many groups and objects it added to the sheet.
 struct ViewRun {
-    key: [f64; 7],
+    key: [f64; 8],
     groups: usize,
     objects: usize,
 }
