@@ -919,8 +919,6 @@ flat and a hole is followed in steps, and so is a leaning flat that leaves the h
 that runs smoothly into the flats beside it does not count: it reaches no further round.
 An inward corner counts too: a notch, a slot or a hole with flat walls is cut from the piece as one
 block, and ends where the plane has left it.
-A flat between two others that leans out can also end first: where its edge closes to the point
-the three flats have in common, the two others meet on the plane from there on.
 
 **Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
 line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
