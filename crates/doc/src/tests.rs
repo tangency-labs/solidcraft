@@ -3811,6 +3811,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 copy: true,
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
                 copy_frames: Vec::new(),
             },
             None,
@@ -7530,6 +7531,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 copy: false,
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
                 copy_frames: Vec::new(),
             },
             Some("MoveAbout"),
@@ -9776,6 +9778,7 @@ pub(crate) mod copy_lineage {
             copy,
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
             copy_frames: Vec::new(),
         }
     }
@@ -10718,4 +10721,13 @@ fn a_copy_of_a_knife_chamfer_saved_before_is_by_the_ball() {
     let volumes: Vec<f64> = m.state().bodies.iter().map(|b| measure(&b.body).unwrap().volume).collect();
     assert_eq!(volumes.len(), 2);
     assert!(volumes.iter().all(|v| rel(*v, want) < 1e-8), "{volumes:?}, not {want}");
+}
+
+/// A spreadsheet's "CSV (Macintosh)" ends each line in a carriage return alone: the whole file
+/// read as one header line, so the import reported success and added nothing.
+#[test]
+fn parameters_import_from_a_csv_saved_on_a_mac() {
+    let mut doc = Document::default();
+    let names = doc.import_params("name,unit,expression,comment\rwidth,mm,12 mm,\rheight,mm,width * 2,\r").unwrap();
+    assert_eq!(names, ["width", "height"]);
 }

@@ -1,4 +1,4 @@
-//! T-7759: a turned sphere-seam pass ([`pass_turning_corner_seams`]) that builds and is then
+//! T-7759: a turned sphere-seam pass ([`pass_turning_sphere_seams_first`]) that builds and is then
 //! discarded leaves nothing behind for the pass that runs after it: that pass gives what it gives
 //! with no turned pass tried at all (the pass as before T-7759), to the last bit, and the blend
 //! reports the same faces as made ([`Blended::made`], read from the kernel's face log, which
