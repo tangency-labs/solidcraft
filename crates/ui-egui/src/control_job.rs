@@ -185,6 +185,7 @@ const READ_ON_A_COPY: &[&str] = &[
     // Compiles the package's component to check it: tens of seconds for a large importer.
     "plugin.check",
     "inspect.measure",
+    "tolerance.study.simulate",
     "document.inspect",
     "inspect.clearance",
     "inspect.free_occurrences",

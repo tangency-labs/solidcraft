@@ -247,6 +247,7 @@ pub mod tab_views;
 pub mod tab_windows;
 pub mod terminals;
 pub mod timeline_clipboard;
+pub mod tolerance_simulation;
 pub mod tolerance_stack;
 pub mod tolerance_study;
 pub mod ui_prefs;

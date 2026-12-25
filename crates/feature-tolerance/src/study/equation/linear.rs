@@ -2,7 +2,7 @@
 
 use cad_geom::linear_range::{self, Input, linear_range};
 
-use super::EquationKind;
+use super::{EquationKind, Unbuilt};
 use crate::study::{Closing, ClosingRefusal, Influence, Limit, Range, Variable};
 
 /// Most terms of one equation.
@@ -59,5 +59,15 @@ impl EquationKind for Linear {
                 })
                 .collect(),
         })
+    }
+    /// A sum always has a value, so parts always go together: a gap below 0 is a requirement's to
+    /// judge.
+    fn value(&self, sizes: &[f64]) -> Result<f64, Unbuilt> {
+        let sum = self.terms.iter().try_fold(0.0, |sum, t| Some(sum + t.coefficient * sizes.get(t.variable)?));
+        sum.filter(|value| value.is_finite()).ok_or(Unbuilt::Unsolved)
+    }
+
+    fn steps(&self) -> usize {
+        self.terms.len()
     }
 }

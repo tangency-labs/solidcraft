@@ -537,6 +537,7 @@ mod sweep_clearance;
 mod tab_layouts;
 mod tab_views;
 pub(crate) mod threads;
+mod tolerance_simulation;
 mod tolerance_stack;
 mod tolerance_study;
 mod vertex_chamfer;
@@ -1058,6 +1059,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(socket_reach::COMMANDS.iter());
     v.extend(sweep_clearance::COMMANDS.iter());
     v.extend(terminals::COMMANDS.iter());
+    v.extend(tolerance_simulation::COMMANDS.iter());
     v.extend(tolerance_stack::COMMANDS.iter());
     v.extend(tolerance_study::COMMANDS.iter());
     v.extend(motion::COMMANDS.iter());

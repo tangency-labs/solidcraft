@@ -8,7 +8,7 @@
 //!
 //! How a dimension comes out of production is a [`Process`], kept apart from its limits: limits say
 //! what a drawing allows, a process what is made. Where processes are known, a result also has a
-//! [`ClosingSpread`]. The worst case and the requirement check never read a process.
+//! [`ClosingSpread`], and [`simulation`] can draw parts and count how assemblies end. The worst case and the requirement check never read a process.
 //!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
@@ -34,11 +34,12 @@ mod limits;
 mod process;
 mod refusal;
 mod requirement;
+pub mod simulation;
 mod spread;
 mod variable;
 
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
-pub use equation::{Equation, EquationKind, Linear, Term};
+pub use equation::{Equation, EquationKind, Linear, Term, Unbuilt};
 pub use limits::{Limit, Limits, Range};
 pub use process::{NormalSpread, Process, ProcessRefusal, Shape, Spread};
 pub use refusal::{ClosingRefusal, StudyRefusal, VariableRefusal, row, shown};

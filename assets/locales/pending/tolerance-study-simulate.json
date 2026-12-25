@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.tolerance.study.simulate": "Simulate Tolerance Study"
+  },
+  "ar": {
+    "cmd.tolerance.study.simulate": "محاكاة دراسة التفاوتات"
+  },
+  "de": {
+    "cmd.tolerance.study.simulate": "Toleranzstudie simulieren"
+  },
+  "he": {
+    "cmd.tolerance.study.simulate": "הדמיית מחקר סיבולות"
+  },
+  "ja": {
+    "cmd.tolerance.study.simulate": "公差スタディをシミュレーション"
+  },
+  "ko": {
+    "cmd.tolerance.study.simulate": "공차 스터디 시뮬레이션"
+  },
+  "vi": {
+    "cmd.tolerance.study.simulate": "Mô phỏng nghiên cứu dung sai"
+  },
+  "zh": {
+    "cmd.tolerance.study.simulate": "模拟公差研究"
+  }
+}
