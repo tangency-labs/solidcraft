@@ -4998,12 +4998,43 @@ fn extend_dialog_goes_back_to_the_surfaces_bounds() {
     edit_last(&mut h);
     choose_in(&mut h, "Extent Type", "ui.distance");
     assert!(row_shown("Distance") && row_shown("Type") && row_shown("Continuity"));
+    assert_eq!(extend_values(&h).0, "10 mm", "it starts as in a new window, not at the 0 mm saved for none");
     type_extend(&mut h, "5 mm", "0 deg");
     let sent = extend_sent(&h);
     assert!(sent["up_to"].is_null() && sent["distance"] == "5 mm", "{sent}");
     choose_in(&mut h, "Extent Type", "ui.to_object");
     assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err(), "the dropped bounds are no target");
     assert_picks_placed();
+}
+
+/// A distance a script saved beside `up_to: "bounds"`, which the extension doesn't use, stays with
+/// Back to Bounds: OK leaves the feature as it was, also after a look at the other extents.
+/// Distance shows and sends that value; To Object and Each Other send none.
+#[test]
+fn extend_dialog_keeps_a_distance_saved_beside_the_bounds() {
+    let mut h = half_cylinder_cut();
+    h.app.run("surface.extend", json!({"body":"Sheet","edges":[[0,10,10]],"up_to":"bounds","distance":"7 mm"})).unwrap();
+    h.frames(4);
+    let saved = last_extend(&h);
+    assert_eq!((&saved["up_to"], &saved["distance"]), (&json!("bounds"), &json!("7 mm")), "{saved}");
+    edit_last(&mut h);
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "OK without a change keeps the feature");
+
+    edit_last(&mut h);
+    choose_in(&mut h, "Extent Type", "ui.distance");
+    let sent = extend_sent(&h);
+    assert!(sent["up_to"].is_null() && sent["distance"] == "7 mm", "{sent}");
+    type_extend(&mut h, "5 mm", "0 deg");
+    assert_eq!(extend_sent(&h)["distance"], "5 mm", "the value typed wins");
+    choose_in(&mut h, "Extent Type", "ui.extend_each_other");
+    assert!(extend_sent(&h).get("distance").is_none());
+    choose_in(&mut h, "Extent Type", "ui.to_object");
+    extend_to(&mut h, Sel::Plane { name: "XY".into(), feature: None });
+    assert!(extend_sent(&h).get("distance").is_none());
+    choose_in(&mut h, "Extent Type", "ui.extend_bounds");
+    press_ok(&mut h);
+    assert_eq!(last_extend(&h), saved, "back on Back to Bounds, it is as it was saved");
 }
 
 /// Each Other shows Continuity and no Type: it only continues the two faces. A Type chosen for a
