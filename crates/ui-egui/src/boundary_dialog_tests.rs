@@ -160,7 +160,7 @@ fn curves_that_meet_are_one_chain() {
     h.app.run("sketch.line", json!({"points":[[10,0],[10,8]],"ids":["d"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let sketch = h.app.session.doc.find_feature("Net").unwrap().id;
-    let k = Surf::Boundary { continuity: Continuity::G0, join: false, curves: Vec::new() };
+    let k = Surf::Boundary { continuity: Continuity::G0, crown: 0.0, join: false, curves: Vec::new() };
     let (_, mut inputs) = crate::dialogs_surface::start(&h.app, "surface.boundary").unwrap();
     inputs[0].items = ["a2", "b", "a1"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
     inputs[1].items = ["c", "d"].iter().map(|id| Sel::SketchCurve { id: (*id).into(), sketch: None }).collect();
@@ -342,7 +342,7 @@ fn the_continuity_row_leaves_a_curve_its_own() {
     let (_, mut inputs) = crate::dialogs_surface::start(&h.app, "surface.boundary").unwrap();
     inputs[0].items = vec![a.clone(), b.clone()];
     let u = |global: Continuity, curves: &[CurveSetting]| -> Vec<Value> {
-        let k = Surf::Boundary { continuity: global, join: false, curves: curves.to_vec() };
+        let k = Surf::Boundary { continuity: global, crown: 0.0, join: false, curves: curves.to_vec() };
         let p = &crate::dialogs_surface::commands(&h.app, &k, &inputs, &Map::new()).unwrap()[0].1;
         p["u"].as_array().unwrap().iter().map(|c| json!([c.get("continuity"), c.get("strength")])).collect()
     };
