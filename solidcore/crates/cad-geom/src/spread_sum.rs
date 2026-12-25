@@ -130,6 +130,18 @@ impl SpreadSum {
         (squares > 0.0).then(|| 1.0 / squares)
     }
 
+    /// Whether the sum can get below `limit`. Always, when a varying part has no ends.
+    #[must_use]
+    pub fn gets_below(&self, limit: f64) -> bool {
+        self.reach.is_none_or(|(low, _)| low < limit)
+    }
+
+    /// Whether the sum can get above `limit`. Always, when a varying part has no ends.
+    #[must_use]
+    pub fn gets_above(&self, limit: f64) -> bool {
+        self.reach.is_none_or(|(_, high)| high > limit)
+    }
+
     /// The probability of a sum below `limit` at the lowest mean. When every varying part is normal
     /// it is the most there can be, whatever the parts known only by their limits do. NaN for a NaN
     /// limit.
@@ -244,6 +256,24 @@ mod tests {
         // A normal value beside it has no end, so neither has the sum.
         let s = spread_sum(1.0, &[part, normal(0.0, 0.01)], 3.0).unwrap();
         assert!(s.min < 0.7 && s.below(0.7) > 0.0);
+    }
+
+    /// 1 ±0.3 ends at 0.7 and 1.3, and 0.1 further out when its mean may move by that.
+    #[test]
+    fn a_sum_gets_no_further_than_its_ends() {
+        let part = |ends| Part::Varying {
+            shift: 0.0,
+            sigma: 0.1,
+            ends,
+        };
+        let s = spread_sum(1.0, &[part(Some((-0.3, 0.3)))], 3.0).unwrap();
+        assert!(!s.gets_below(0.7) && s.gets_below(0.701));
+        assert!(!s.gets_above(1.3) && s.gets_above(1.299));
+        let s = s.drifting(0.1).unwrap();
+        assert!(!s.gets_below(0.599) && s.gets_below(0.601));
+        assert!(!s.gets_above(1.401) && s.gets_above(1.399));
+        let s = spread_sum(1.0, &[part(None)], 3.0).unwrap();
+        assert!(s.gets_below(-1e300) && s.gets_above(1e300));
     }
 
     /// A gap of 0.4 with sigma 1/12 whose mean moves by 0.35: 0.05 to 0.75. Below 0 is 0.6 sigma from

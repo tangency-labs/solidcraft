@@ -3,6 +3,7 @@
 use cad_geom::process_spread::ProcessKind;
 use cad_geom::spread_sum::{Part, spread_sum};
 
+use super::rounding::Rounding;
 use super::shared_effect::Shared;
 use super::{Closing, ClosingRefusal, Range, Requirement, Variable};
 
@@ -87,6 +88,8 @@ impl ClosingSpread {
         let mut limits_only = Vec::new();
         let mut all_normal = true;
         let mut drift = 0.0;
+        // What each size is added up from, as the prediction takes it: from its nominal size, by its drift.
+        let mut addends = vec![0.0; variables.len()];
         for influence in &closing.influences {
             let Some(variable) = variables.get(influence.variable) else { continue };
             // As `x` in `x - x + y`.
@@ -102,6 +105,10 @@ impl ClosingSpread {
             // One that cancels moves nothing, also where its distance from nominal is past a double.
             let moved = |size: f64| if cancels { 0.0 } else { influence.sensitivity * (size - variable.nominal) };
             drift += (influence.sensitivity * spread.drift).abs();
+            if let Some(addends) = addends.get_mut(influence.variable) {
+                let furthest = spread.ends.map_or(spread.mean.abs(), |ends| ends.min.abs().max(ends.max.abs()));
+                *addends = furthest + variable.nominal.abs() + spread.drift;
+            }
             all_normal &= cancels || spread.kind == ProcessKind::Normal;
             varying.push((parts.len(), influence.variable));
             let ends = spread.ends.map(|ends| {
@@ -120,8 +127,12 @@ impl ClosingSpread {
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
             let room = |limit: f64| closing.rounding + limit.abs() * f64::EPSILON;
-            let lower = requirement.min.map(|min| min - room(min));
-            let upper = requirement.max.map(|max| max + room(max));
+            // Where the sum ends within rounding of a limit, all of it meets the limit. Without ends some of
+            // it is past any limit, and how much hangs on the spread, not on the last digits.
+            let rounding = Rounding::of(closing, |_| if drift > 0.0 { 2 } else { 1 }).at(&addends);
+            let end = |limit: f64| rounding + limit.abs() * f64::EPSILON;
+            let lower = requirement.min.filter(|min| sum.gets_below(min - end(*min))).map(|min| min - room(min));
+            let upper = requirement.max.filter(|max| sum.gets_above(max + end(*max))).map(|max| max + room(max));
             FailureRates {
                 below: lower.map_or(0.0, |limit| sum.below(limit)),
                 above: upper.map_or(0.0, |limit| sum.above(limit)),

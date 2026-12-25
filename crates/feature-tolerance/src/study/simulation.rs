@@ -12,6 +12,7 @@ use cad_geom::scatter::{mean_and_std_dev, quantile};
 pub use cad_geom::trial_counts::{FailureLimits, RateRange, TrialCounts};
 use thiserror::Error;
 
+use super::rounding::Rounding;
 use super::shared_effect::Shared;
 use super::{Closing, ClosingRefusal, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, effect, row};
 
@@ -164,7 +165,9 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         return Err(SimulationRefusal::TooMuchWork { most });
     }
 
-    let roundings: Vec<_> = closings.iter().map(|closing| Rounding::of(closing, &causes)).collect();
+    // A size is its mean plus its own part plus one of each shared effect.
+    let shared = |variable: usize| causes.iter().filter(|cause| cause.moves.iter().any(|(moved, _)| *moved == variable)).count();
+    let roundings: Vec<_> = closings.iter().map(|closing| Rounding::of(closing, |variable| 1 + shared(variable))).collect();
     let result = run(plan, &drawn, &causes, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|parts, attempts| {
         for (((attempt, dimension), closing), rounding) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings).zip(&roundings) {
             *attempt = match dimension.equation.value(closing, &parts.sizes) {
@@ -246,44 +249,6 @@ fn causes(study: &Study, drawn: &[Drawn]) -> Result<Vec<Cause>, SimulationRefusa
         causes.push(Cause { column, moves });
     }
     Ok(causes)
-}
-
-/// How far rounding may put a closing dimension of drawn parts from the exact one, for the decimals
-/// typed in and the random values and own standard deviations as they are.
-///
-/// [`Closing::rounding`] covers what grows with the fixed length and with the nominal sizes and limits,
-/// and no process: a mean may be far from both. This adds what grows with the drawn sizes. With
-/// `u = 2^-53`, to first order, take a size whose addends (its mean, its own part and those of its `k`
-/// shared effects) come to `a` in absolute values, and a sensitivity of `s` that is off by at most `r`:
-///
-/// - The mean is off by at most `2 u a` and `4 u` times the nominal size and the limit. The latter is
-///   in `Closing::rounding`, which has at least `20 u` for them.
-/// - An own part takes one rounding, a shared one four: `std_dev` and `factor` as stored and two
-///   products. Together with the mean that is at most `4 u a`, and the `1 + k` sums add `(1 + k) u a`.
-/// - The product with `s` and the sums over `n` variables add `(1 + n) u |s| a`, and `r` adds `r a`.
-///
-/// So each variable adds at most `(r + (n + k + 6) u |s|) a`. An equation that is not a sum is taken as
-/// straight near nominal, by its sensitivities.
-struct Rounding {
-    closing: f64,
-    /// Each variable that moves the dimension, with how much it adds for each mm of its addends.
-    drawn: Vec<(usize, f64)>,
-}
-
-impl Rounding {
-    fn of(closing: &Closing, causes: &[Cause]) -> Self {
-        let moving = || closing.influences.iter().filter(|i| i.sensitivity != 0.0);
-        let count = moving().count();
-        let drawn = moving().map(|i| {
-            let shared = causes.iter().filter(|cause| cause.moves.iter().any(|(variable, _)| *variable == i.variable)).count();
-            (i.variable, i.sensitivity_rounding + (count + shared + 6) as f64 * 0.5 * f64::EPSILON * i.sensitivity.abs())
-        });
-        Self { closing: closing.rounding, drawn: drawn.collect() }
-    }
-
-    fn at(&self, addends: &[f64]) -> f64 {
-        self.drawn.iter().filter_map(|(variable, by)| Some(by * addends.get(*variable)?)).fold(self.closing, |sum, by| sum + by)
-    }
 }
 
 /// Reaching a limit meets it, also where rounding puts the value a hair past it. `rounding` is asked

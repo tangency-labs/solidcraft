@@ -102,6 +102,32 @@ fn a_drift_moves_the_ends_of_a_part_that_does_not_vary() {
     assert_eq!((failures.below, failures.above, failures.outside), (0.0, 0.0, 0.0));
 }
 
+/// Parts of exactly 30 and 29.6 for nominal sizes of 0 ±0.1, the first with a drift: the gap is 0.4 on paper
+/// and 1.4e-15 less in doubles, give or take the drift. That meets a limit there, on either side. 1e-13 past
+/// it is more than the `10 * 2^-53 * 59.7`, 6.6e-14, that rounding may do, and none meets it.
+#[test]
+fn a_prediction_reaches_a_limit_as_the_parts_are_made() {
+    let failures = |drift, insert: f64, requirement| {
+        let mut study = gap([drift, Drift::None]);
+        for (variable, mean_offset) in study.variables.iter_mut().zip([30.0, insert]) {
+            (variable.nominal, variable.limits) = (0.0, Limits::symmetric(0.1));
+            variable.process = Process::Normal { mean_offset, width: NormalWidth::StdDev(0.0) };
+        }
+        study.closing_dimensions[0].requirement = Some(requirement);
+        let failures = result(&study).spread.unwrap().failures.unwrap();
+        (failures.below, failures.above, failures.outside)
+    };
+    for (drift, low, high) in [(Drift::None, 0.4, 0.4), (Drift::Limit(0.1), 0.3, 0.5)] {
+        let (min, max) = (Requirement { min: Some(low), max: None }, Requirement { min: None, max: Some(high) });
+        let both = Requirement { min: Some(low), max: Some(high) };
+        for requirement in [min, max, both] {
+            assert_eq!(failures(drift, 29.6, requirement), (0.0, 0.0, 0.0), "{drift:?} {requirement:?}");
+        }
+        assert_eq!(failures(drift, 29.6 + 1e-13, min), (1.0, 0.0, 1.0), "{drift:?}");
+        assert_eq!(failures(drift, 29.6 - 1e-13, max), (0.0, 1.0, 1.0), "{drift:?}");
+    }
+}
+
 /// `share 0.7 + (1 - share) 0.5`: 0.5, 0.6 and 0.7. The worst case, 0.7, stays. With all of the housing's
 /// 0.3 as drift and none of the insert's 0.4 it is 0.3 + 0.4.
 #[test]

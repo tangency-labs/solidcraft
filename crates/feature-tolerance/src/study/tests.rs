@@ -378,6 +378,22 @@ fn a_bounded_process_never_leaves_its_ends() {
     assert_eq!(spread.failures.unwrap().outside, 0.0);
 }
 
+/// Sorted to 30..30.2, for a nominal size of 0, less a part of exactly 29.6: 0.4 to 0.6. A limit at either
+/// end is met by all of it, and one 1e-13 inside is not.
+#[test]
+fn a_bounded_process_ends_where_it_is_made() {
+    let failures = |insert, min, max| {
+        let mut variables = vec![Variable::new("Housing", 0.0, Limits::symmetric(0.1)), Variable::new("Insert", 0.0, Limits::symmetric(0.1))];
+        variables[0].process = Process::Bounded { shape: BoundedShape::Uniform, lower: 30.0, upper: 30.2 };
+        variables[1].process = Process::Normal { mean_offset: insert, width: NormalWidth::StdDev(0.0) };
+        only(&study(variables, &[1.0, -1.0], Some(Requirement { min: Some(min), max: Some(max) }))).spread.unwrap().failures.unwrap()
+    };
+    let at_ends = failures(29.6, 0.4, 0.6);
+    assert_eq!((at_ends.below, at_ends.above, at_ends.outside), (0.0, 0.0, 0.0));
+    assert!(failures(29.6 + 1e-13, 0.4, 0.6).below > 0.04);
+    assert!(failures(29.6 - 1e-13, 0.4, 0.6).above > 0.04);
+}
+
 /// The limits of these shapes are their ends, so there is no level to choose or to refuse.
 #[test]
 fn only_a_normal_shape_reads_the_sigma_level() {
