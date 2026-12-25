@@ -611,6 +611,33 @@ pub struct StepFeature {
     pub import: std::sync::Arc<solidcraft_kernel::StepImport>,
 }
 
+/// Whether a text file's lines end in a carriage return alone, as classic Mac OS wrote them. The
+/// file's first line end decides, so a file with line feeds reads as it always has.
+pub(crate) fn carriage_return_ends_lines(bytes: &[u8]) -> bool {
+    let first = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+    first.is_some_and(|at| bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// The lines of `bytes` without their line ends, as [`str::lines`] splits them; in a classic Mac
+/// file a carriage return alone ends a line too. A carriage return and line feed is one line end.
+pub(crate) fn byte_lines(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    let mac = carriage_return_ends_lines(bytes);
+    bytes.split_inclusive(|b| *b == b'\n').flat_map(move |piece| {
+        let line = match piece.strip_suffix(b"\n") {
+            Some(line) => line.strip_suffix(b"\r").unwrap_or(line),
+            // The file's last line, which may end in a carriage return and no line feed.
+            None if mac => piece.strip_suffix(b"\r").unwrap_or(piece),
+            None => piece,
+        };
+        line.split(move |b| mac && *b == b'\r')
+    })
+}
+
+/// [`byte_lines`] of a text. The cuts are at ASCII bytes, so every line is text too.
+pub(crate) fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+    byte_lines(text.as_bytes()).map(|line| std::str::from_utf8(line).unwrap_or_default())
+}
+
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
 /// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
