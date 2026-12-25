@@ -1935,6 +1935,14 @@ fn c2_edge_end_section(
     // section altogether.
     let on_edge = st.edge_curve.evaluate_point(cx.k, end_param)?;
     let pnt = pnt - tangent * ((pnt - on_edge).dot(tangent) / tangent.length_squared());
+    // Not upstream (#39718): the edge's end on each base surface, on the edge use's side of a
+    // seam the extended domains run past
+    let mut near = [None; 2];
+    if on_extended {
+        for (rail, slot) in near.iter_mut().enumerate() {
+            *slot = c2_edge_use_end(ops.solver(), cx, rail, end_param)?;
+        }
+    }
     let mut end_tsect = TsectPnt::new();
     match super::p3::find_fillet_tsect_pnt_in(
         ops,
@@ -1947,6 +1955,7 @@ fn c2_edge_end_section(
         &mut end_tsect,
         on_extended.then_some(&domain1),
         on_extended.then_some(&domain2),
+        near,
     ) {
         Ok(()) => {}
         // A seed of a trace with no point is a section on the faces themselves: where the
@@ -1968,6 +1977,32 @@ fn c2_edge_end_section(
     }
     end_tsect.curve_parameter = -BIG_DOUBLE;
     Ok(Some(st.store.alloc(end_tsect)))
+}
+
+/// The UV point of the solver's edge use `rail` at the edge parameter `t`, on its trim curve
+/// (#39718); `None` where the rail has rolled onto another face, whose parameters these are not,
+/// and for an edge use without a trim curve (it is not made here).
+///
+/// # Errors
+///
+/// Those of the edge use lookups and of evaluating the trim curve.
+fn c2_edge_use_end(
+    solver: &FilletSolver,
+    cx: &Cx<'_>,
+    rail: usize,
+    t: f64,
+) -> Result<Option<Point2>> {
+    if solver.rolled_faces.get(rail).copied().flatten().is_some() {
+        return Ok(None);
+    }
+    let Some(edge_use) = solver.edgeuse(rail)? else {
+        return Ok(None);
+    };
+    let Some(trim) = eu::uv_trim_curve(cx.target, edge_use)?.0 else {
+        return Ok(None);
+    };
+    let at = trim.evaluate_point(cx.k, t)?;
+    Ok(Some(Point2::new(at.x, at.y)))
 }
 
 /// Not the fork's (#2406): whether the corner at the edge's end (`at_end`, else its start)

@@ -1,0 +1,1 @@
+blend: a round or chamfer whose edge ends a little before the seam of a revolved or closed spline face builds, where it was refused (#39718)

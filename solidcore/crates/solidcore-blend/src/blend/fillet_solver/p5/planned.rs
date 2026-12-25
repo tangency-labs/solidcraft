@@ -381,6 +381,7 @@ impl Recovery<'_> {
             &mut tsect,
             Some(&domain0),
             Some(&domain1),
+            [None; 2],
         )?;
         tsect.curve_parameter = -crate::math::BIG_DOUBLE;
         Ok(tsect)
