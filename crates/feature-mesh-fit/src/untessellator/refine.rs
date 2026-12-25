@@ -18,7 +18,7 @@ use super::surface::{Kind, Surface};
 use super::watch::Watch;
 use cad_geom::bands::{self, RunKind, chord, half_step, half_turn, rise, turn_rising_alike, two_circles};
 use cad_geom::det::DetMath;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 /// How many facets deep a group gives back from its boundary.
 const LAYERS: usize = 2;
@@ -1213,12 +1213,8 @@ pub fn round_beside_bands(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64
 fn round_end(g: &Group, mesh: &Mesh) -> Option<(V3, V3)> {
     let Surface::Plane { normal, .. } = g.fit?.surface else { return None };
     let same = same_circle(mesh);
-    let mut corners: Vec<V3> = Vec::new();
-    for p in facets(&g.tris, mesh).flatten() {
-        if !corners.iter().any(|&q| norm(sub(p, q)) <= same) {
-            corners.push(p);
-        }
-    }
+    let mut seen = HashSet::new();
+    let mut corners: Vec<V3> = facets(&g.tris, mesh).flatten().filter(|&p| seen.insert(exact_key(p))).collect();
     let middle_of = |of: &[V3]| scale(of.iter().fold([0.0; 3], |sum, &p| add(sum, p)), 1.0 / of.len() as f64);
     let middle = middle_of(&corners);
     // the centre it may be cut into triangles from is not on the circle
@@ -1246,9 +1242,10 @@ const SQUARE: f64 = 1.0 - 1e-6;
 /// empty, and those read again leave their supergroup. Returns how many ends' rows were read again. `owner` follows.
 pub fn parted_rows(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> usize {
     let ends: Vec<(usize, (V3, V3))> = groups.iter().enumerate().filter_map(|(gi, g)| Some((gi, round_end(g, mesh)?))).collect();
+    let round: BTreeSet<usize> = ends.iter().map(|&(gi, _)| gi).collect();
     let mut read = 0;
     for (end, line) in ends {
-        let Some((members, faces)) = whole_rows(mesh, groups, owner, end, line) else { continue };
+        let Some((members, faces)) = whole_rows(mesh, groups, owner, &round, end, line) else { continue };
         for &h in &members {
             groups[h].tris.clear();
             groups[h].supergroup = None;
@@ -1262,19 +1259,27 @@ pub fn parted_rows(mesh: &Mesh, groups: &mut Vec<Group>, owner: &mut [i64]) -> u
     read
 }
 
-/// The groups that rows from the flat face `end` on, round `line`, are parted among, and the faces those rows are.
-fn whole_rows(mesh: &Mesh, groups: &[Group], owner: &[i64], end: usize, line: (V3, V3)) -> Option<(Vec<usize>, Vec<Band>)> {
+/// The groups that rows from the flat face `end` on, round `line`, are parted among, and the faces those rows are. Rows
+/// lead from one end to one other: facets that lead on to more of the round ends `round` (pins on a domed plate) are none,
+/// and are followed no further, or every pin would be followed over the whole plate.
+fn whole_rows(mesh: &Mesh, groups: &[Group], owner: &[i64], round: &BTreeSet<usize>, end: usize, line: (V3, V3)) -> Option<(Vec<usize>, Vec<Band>)> {
     let (origin, axis) = line;
     let (tol, same) = (mesh.exact(), same_circle(mesh));
     let square = |t: usize| dot(mesh.normals[t], axis).abs() >= SQUARE;
-    let mut seen: BTreeSet<usize> = groups[end].tris.iter().copied().collect();
+    let mut seen: HashSet<usize> = groups[end].tris.iter().copied().collect();
     let mut tris: Vec<usize> = Vec::new();
-    let mut to_visit: Vec<usize> = groups[end].tris.clone();
-    while let Some(t) = to_visit.pop() {
+    let mut to_visit: VecDeque<usize> = groups[end].tris.iter().copied().collect();
+    let mut other_end = None;
+    while let Some(t) = to_visit.pop_front() {
         for e in &mesh.adjacency[t] {
-            if !square(e.neighbor) && seen.insert(e.neighbor) {
+            if square(e.neighbor) {
+                let led_to = usize::try_from(owner[e.neighbor]).ok().filter(|h| *h != end && round.contains(h));
+                if led_to.is_some_and(|h| *other_end.get_or_insert(h) != h) {
+                    return None;
+                }
+            } else if seen.insert(e.neighbor) {
                 tris.push(e.neighbor);
-                to_visit.push(e.neighbor);
+                to_visit.push_back(e.neighbor);
             }
         }
     }
@@ -3640,6 +3645,24 @@ mod tests {
             assert!(owned(&groups, &owner));
             assert_eq!(groups[2].typed_by, "test");
             assert!(read == 0 || worst_distance(&groups[0].tris, &mesh, &groups[0].fit.unwrap().surface, 1.0) < 1e-6);
+        }
+    }
+
+    /// Facets that lead from one round end to one other are a turned part's rows, and those that lead to two others are
+    /// not: here the other end is one group, then two that both count as round ends.
+    #[test]
+    fn rows_that_lead_to_two_other_ends_are_left() {
+        let mesh = turned_64(&[(0.0, 1.0), (0.0, 4.7586), (4.5257, 3.3832), (11.664, 2.9059)], true);
+        let cone = |from: (f64, f64), to: (f64, f64)| Surface::of(bands::straight_surface([from, to], [0.0; 3], [0.0, 0.0, 1.0], 1e-6));
+        let (first, second) = (cone((0.0, 4.7586), (4.5257, 3.3832)), cone((4.5257, 3.3832), (11.664, 2.9059)));
+        let flat = |z: f64| Surface::Plane { origin: [0.0, 0.0, z], normal: [0.0, 0.0, 1.0] };
+        let sides = [(128..188, first), (188..256, first), (256..384, second), (384..448, flat(11.664))];
+        for (other_end, read) in [(vec![(0..128, flat(0.0))], true), (vec![(0..64, flat(0.0)), (64..128, flat(0.0))], false)] {
+            let (others, end) = (other_end.len(), other_end.len() + 3);
+            let (groups, owner) = painted_on(&mesh, other_end.into_iter().chain(sides.clone()).collect());
+            let line = round_end(&groups[end], &mesh).unwrap();
+            let round: BTreeSet<usize> = (0..others).chain([end]).collect();
+            assert_eq!(whole_rows(&mesh, &groups, &owner, &round, end, line).is_some(), read);
         }
     }
 
