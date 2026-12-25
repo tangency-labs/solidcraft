@@ -1767,16 +1767,13 @@ pub fn section_segments(m: &solidcraft_geom::Mesh, o: Vec3, n: Vec3) -> Vec<(Vec
 pub fn section_middle(s: &Session, plane: &SectionPlane) -> Option<Vec3> {
     let on = Plane::from_normal(plane.origin, plane.normal)?;
     let state = s.world_state().ok()?;
-    let mut span: Option<(Vec2, Vec2)> = None;
+    let mut cut: Vec<[f64; 3]> = Vec::new();
     for (_, body) in visible_body_meshes(s, &state) {
-        for (a, b) in section_segments(&body.mesh(), plane.origin, plane.normal) {
-            for p in [on.to_local(a), on.to_local(b)] {
-                let (lo, hi) = span.unwrap_or((p, p));
-                span = Some((Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
-            }
-        }
+        let lines = section_segments(&body.mesh(), plane.origin, plane.normal);
+        cut.extend(lines.into_iter().flat_map(|(a, b)| [on.to_local(a), on.to_local(b)]).map(|p| [p.x, p.y, 0.0]));
     }
-    span.map(|(lo, hi)| on.to_world(Vec2::new((lo.x + hi.x) / 2.0, (lo.y + hi.y) / 2.0))).filter(|p| p.is_finite())
+    let [x, y, _] = solidcraft_kernel::points::point_bounds_center(cut)?;
+    Some(on.to_world(Vec2::new(x, y))).filter(|p| p.is_finite())
 }
 
 /// The part of a cut outline segment `a`–`b` of plane `own` (from [`section_segments`]) that

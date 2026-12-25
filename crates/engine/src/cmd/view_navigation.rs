@@ -386,8 +386,9 @@ fn normal_to(s: &mut Session, p: &Value) -> Result<Value> {
     // A section hides its normal's side, so its cut is seen from there. A plane that cuts nothing
     // keeps the view where it looked, on the plane.
     let faced = section.map(|c| {
-        let middle = crate::view::section_middle(s, &c).unwrap_or_else(|| cam.target - c.normal * c.normal.dot(cam.target - c.origin));
-        (middle, c.normal)
+        let at = |v: cad_values::Vec3| [v.x, v.y, v.z];
+        let off = solidcraft_kernel::affine::distance_along(at(c.origin), at(c.normal), at(cam.target));
+        (crate::view::section_middle(s, &c).unwrap_or(cam.target - c.normal * off), c.normal)
     });
     let (point, normal) = faced.or(picked).ok_or_else(|| bad(cmd, NORMAL_TO_NEEDS))?;
     // Promoted from viewport::look_at_selection: asking again from the normal side flips it.
