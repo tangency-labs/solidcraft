@@ -1027,6 +1027,42 @@ place of a body whose faces cross. "About the same axis" holds to the body's tol
 extent; a shell of another kind, or one holding a face the same call drafts, is left to the local
 operation's check.
 
+**A flat that passes the end of a face beside it** (`flat_past.rs`, `flat_past/event.rs`, both in
+`topology/brep/local_operation/`). The local operation keeps every face beside a moved one, so it
+has no body to give where one of them ends on the way: a flat along a bolt moved out past the
+thinner shaft, which is simply round again there. Whether a plane face moved along its normal passes
+such an event is decided on the shape before either construction is begun (`flat_event`). Inward it
+is read off the body: the room test finds the layer behind the face not filled, an edge of a face
+beside it begins, ends or turns in the layer or on the new plane, or the cylinder or sphere beside
+it ends there. Not where the face runs into one beside it tangentially (a round on one of its edges
+or on a piece of one, also at the foot of a leg on it or at the rim of a hole; the local operation
+carries or refuses it), where a face beside it rises from it (a pocket's floor), where a plane face at
+the faces beside it (one of them, or one with an edge on one) already lies in the new plane, nor
+where a part of the body that is not behind the face reaches into the layer (a flat on a bolt's head
+alone, past the top of the shaft; a rod or an arm that stands out of a side), which the local
+operation leaves standing. A part stands out where a line from the old plane down meets it before
+the body it stands on; one that ends before the new plane between two walls that face each other (a
+rung between two legs, a slot's floor) has nothing left to stand on and goes with the layer. Outward
+it is read off the outline of the face on the surfaces beside it, whose sections are lines and
+circles: a surface ends, two of them no longer meet, a side has no length left, two sides cross or a
+loop of the face is no longer inside the other. Not where a surface beside it is of another kind or
+askew to the plane, is a round the face runs into tangentially (a blend on its edge or the inside of
+a bend, which the local operation carries), where two surfaces only touch at a corner or at the
+new plane, where at a wall that rises from the face, from their corner up to and including the new
+plane, a face begins that lies on none of its edges (a creased top, the far half of a creased wall,
+a round at its end: the local operation moves the face past it or refuses), or where a side closes
+between a valley and an outside corner (the two sides beside it meet, which the local operation
+builds). With an event the move is built by Booleans with the layer between the two planes
+(`offset_flat_past_neighbours`): inward the body's own part of it is taken away, outward its cells
+on the whole surfaces beside the face are added, each piece of a part or a cell on its own (a region
+of it: two that touch only along an edge, a hole's top on the new plane, are two). Without one the
+local operation builds it. The local operation is not tried after the Booleans, nor they after it: a
+move the chosen one cannot build is refused, with the Booleans' own error where they fail, else
+naming the distance at which the surface beside it ends where that is the event
+(`OffsetRefusal::PastSide`). (Inside the Booleans, the body's own part is tried before the cells of
+the layer; and a whole cylinder wall moved as a ring, #27064, still gives way to the local operation
+where the ring fails once built.)
+
 A bore's wall can be cut into arcs by round holes that stand on its rim, parallel to it. While the
 moved wall still crosses the holes, the local operation trims them to it. Moved past them, it meets
 them nowhere: the edges between them vanish, and the local operation, which keeps every edge, is
