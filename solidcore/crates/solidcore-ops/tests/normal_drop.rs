@@ -384,6 +384,13 @@ fn at(c: &Curve, t: f64) -> [f64; 3] {
     [d[p][0] / d[p][3], d[p][1] / d[p][3], d[p][2] / d[p][3]]
 }
 
+/// How far `a` is from `b`.
+#[allow(clippy::disallowed_methods)] // the tests' own measure, not ops geometry
+fn apart(a: [f64; 3], b: [f64; 3]) -> f64 {
+    let square = |x: usize| (a[x] - b[x]) * (a[x] - b[x]);
+    (square(0) + square(1) + square(2)).sqrt()
+}
+
 /// `made` with each curve once: one right on a seam comes from either side of it.
 fn once(made: &[(Curve, [f64; 2])]) -> Vec<&(Curve, [f64; 2])> {
     let mut out: Vec<&(Curve, [f64; 2])> = Vec::new();
@@ -411,14 +418,11 @@ fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64;
         for i in 0..=2000 {
             let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
             assert!(
-                ((q[0] * q[0] + q[1] * q[1]).sqrt() - r).abs() < 5e-4,
+                (apart([q[0], q[1], 0.0], [0.0; 3]) - r).abs() < 5e-4,
                 "off the wall: {q:?}"
             );
             if let Some(l) = last {
-                sum += (0..3)
-                    .map(|x| (q[x] - l[x]) * (q[x] - l[x]))
-                    .sum::<f64>()
-                    .sqrt();
+                sum += apart(q, l);
             }
             last = Some(q);
             look(q);
@@ -516,11 +520,10 @@ fn a_line_square_to_a_cylinder_through_its_axis_is_refused() {
 /// The point of the torus round the z axis nearest `p`: `minor` from the nearest point of the
 /// circle its tube runs along.
 fn foot_on_torus(p: [f64; 3], major: f64, minor: f64) -> [f64; 3] {
-    let out = major / (p[0] * p[0] + p[1] * p[1]).sqrt();
+    let out = major / apart([p[0], p[1], 0.0], [0.0; 3]);
     let c = [p[0] * out, p[1] * out, 0.0];
-    let d: [f64; 3] = std::array::from_fn(|x| p[x] - c[x]);
-    let far = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-    std::array::from_fn(|x| c[x] + d[x] * minor / far)
+    let far = apart(p, c);
+    std::array::from_fn(|x| c[x] + (p[x] - c[x]) * minor / far)
 }
 
 /// A line that crosses the middle of a torus's tube at a slant has its feet on both sides of the
@@ -543,12 +546,6 @@ fn a_line_through_the_middle_of_a_toruss_tube_drops_no_further_than_its_feet() {
             let DroppedPath::Whole(made) = drop_path(&ring, &order, wall, &[line], 5e-5).unwrap()
             else {
                 panic!("{major} {d:?} is refused")
-            };
-            let apart = |a: [f64; 3], b: [f64; 3]| {
-                (0..3)
-                    .map(|x| (a[x] - b[x]) * (a[x] - b[x]))
-                    .sum::<f64>()
-                    .sqrt()
             };
             let mut want = 0.0;
             for side in [start, end] {
