@@ -1,0 +1,1 @@
+boolean: coincident curved faces take a boundary edge by the certified projection again, and as in 0.70.0 where it is not proved (#35013)

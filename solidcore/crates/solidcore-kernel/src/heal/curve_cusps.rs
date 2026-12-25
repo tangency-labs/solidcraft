@@ -779,7 +779,6 @@ fn try_reparameterize_edge_cusp(
             };
             let saved = save_uv_trims(b, e)?;
             let mut new_trims = Vec::new();
-            let mut was_valid = Vec::new();
             let mut orig_gaps = Vec::new();
             let old_ends = edge_ends(k, b, e)?;
             let orig_eval = prepared_curve_for_eval(k, &orig_curve)?;
@@ -796,19 +795,6 @@ fn try_reparameterize_edge_cusp(
                 else {
                     return Ok(false);
                 };
-                let prev_ok = match trim.kind() {
-                    CurveKind::BSpline(bs) => {
-                        let (ok, list) = check_bspline(
-                            k,
-                            bs,
-                            ObjectKey(u64::from(holder.index())),
-                            Some(&surface),
-                            Some(&old_ends),
-                        )?;
-                        !has_any_failure(ok, &list)
-                    }
-                    _ => true,
-                };
                 let og = trim_same_parameter_gap_bound_within(
                     k,
                     &surface,
@@ -824,7 +810,6 @@ fn try_reparameterize_edge_cusp(
                     return Ok(false);
                 };
                 new_trims.push((holder, surface, reparam_trim));
-                was_valid.push(prev_ok);
                 orig_gaps.push(og);
             }
 
@@ -862,8 +847,8 @@ fn try_reparameterize_edge_cusp(
 
             let new_eval = prepared_curve_for_eval(k, &new_3d)?;
             let mut target_cleared = target_holder.is_none();
-            for ((&(holder, ref surface, ref reparam_trim), &prev_ok), &og) in
-                new_trims.iter().zip(was_valid.iter()).zip(orig_gaps.iter())
+            for ((&(holder, ref surface, ref reparam_trim), (_, trim)), &og) in
+                new_trims.iter().zip(&saved).zip(&orig_gaps)
             {
                 let allowed = match og {
                     Some(g) if g.is_finite() && g > edge_tol => g,
@@ -896,8 +881,24 @@ fn try_reparameterize_edge_cusp(
                     }
                     _ => true,
                 };
-                if prev_ok && !trim_ok {
-                    return Ok(false);
+                // A trim that fails now fails the edge only where it passed before.
+                if !trim_ok {
+                    let was_ok = match trim.kind() {
+                        CurveKind::BSpline(bs) => {
+                            let (ok, list) = check_bspline(
+                                k,
+                                bs,
+                                ObjectKey(u64::from(holder.index())),
+                                Some(surface),
+                                Some(&old_ends),
+                            )?;
+                            !has_any_failure(ok, &list)
+                        }
+                        _ => true,
+                    };
+                    if was_ok {
+                        return Ok(false);
+                    }
                 }
                 if target_holder == Some(holder) && trim_ok {
                     target_cleared = true;

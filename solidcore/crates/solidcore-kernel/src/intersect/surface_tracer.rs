@@ -1732,11 +1732,11 @@ where
                     continue;
                 }
 
-                // Add a copy of this solution curve to r3DCurves.
+                // A failed drop must not leave a 3D curve for the duplicate
+                // check to find on retry.
                 // (`new SmBSplineCurve(*pNewBSC)`: a plain B-spline copy)
                 let result = crate::surface::surface_cache::p1::copy_as_bspline(new_bsc)?;
                 let result_ivl = result.natural_interval();
-                out.curves_3d.push(result.clone());
 
                 // we know this is a boundary iso-curve:
                 let (dist_to_surf, deviation, mut uv_curves) = surface_drop_curve(
@@ -1762,7 +1762,7 @@ where
                     ));
                 }
 
-                // set other outputs
+                out.curves_3d.push(result);
                 out.max_drop_dists.push(dist_to_surf);
                 out.deviations.push(deviation);
             }

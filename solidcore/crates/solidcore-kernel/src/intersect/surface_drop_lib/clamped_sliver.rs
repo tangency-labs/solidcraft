@@ -80,7 +80,7 @@
 //! the knots of either; the derivative enclosures hold both one-sided derivatives at a
 //! knot, so the form holds on every piece. The farthest point of the enclosure, rounded up,
 //! bounds the gap over the piece; a piece whose bound exceeds the tolerance is bisected
-//! (an explicit stack, at most [`MAX_ENCLOSURE_PIECES`] pieces). A surface or curve
+//! (an explicit queue, at most [`MAX_ENCLOSURE_PIECES`] pieces). A surface or curve
 //! kind with no enclosure (a procedural surface, any other curve), a box that is not
 //! proved, or a proof that needs more pieces keeps the sliver: a first span is added
 //! back ahead of its neighbour, and a last span is added as before, so the curve is the
@@ -96,7 +96,7 @@
 //! trace's measure against the drop points.
 //!
 //! Deviations: not upstream (above). The centred enclosure bisects with an explicit
-//! stack (no recursion) and gives up past [`MAX_ENCLOSURE_PIECES`] pieces, keeping the
+//! queue (no recursion) and gives up past [`MAX_ENCLOSURE_PIECES`] pieces, keeping the
 //! sliver.
 
 use core::cmp::Ordering;
@@ -112,13 +112,69 @@ use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p1::is_dog_leg;
 use crate::geom::tol::is_zero;
-use crate::geom::vector2d::Point2;
+use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::Vec3;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::partials_over;
 use crate::surface::surface::p2::{Surface, SurfaceKind};
 
 use super::p1::DropPt;
+
+/// The closest point on a bounded plane stays at its corner exactly
+/// when the displacement to the curve has a nonpositive dot product
+/// with both inward axes. Bound each dot product over the entire span
+/// using the derivative and the end it increases towards. Equal dropped
+/// endpoints alone do not rule out an excursion back onto the face.
+pub(super) fn stays_at_corner(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    start: &DropPt,
+    end: &DropPt,
+) -> bool {
+    let uv = start.uv_pd[0];
+    let (a, b) = (domain.min(), domain.max());
+    if uv != end.uv_pd[0]
+        || !(uv.x == a.x || uv.x == b.x)
+        || !(uv.y == a.y || uv.y == b.y)
+        || !matches!(surface.kind(), SurfaceKind::Plane(_))
+        || start.t.partial_cmp(&end.t) != Some(Ordering::Less)
+    {
+        return false;
+    }
+    let Some([corner, du, dv]) =
+        SurfaceNet::of(k, surface).and_then(|plane| plane.partials(uv.x.into(), uv.y.into()))
+    else {
+        return false;
+    };
+    let Some(c) = CurveNet::of(curve, start.t, end.t) else {
+        return false;
+    };
+    let Some(tangent) = c.derivative(Ivl::new(start.t, end.t)) else {
+        return false;
+    };
+    let behind = |axis: IV3, lower: bool| {
+        let inward = |v: IV3| {
+            let d = v.x * axis.x + v.y * axis.y + v.z * axis.z;
+            if lower {
+                d
+            } else {
+                Ivl::new(-d.hi, -d.lo)
+            }
+        };
+        let slope = inward(tangent);
+        let at = if slope.lo >= 0. {
+            c.point(end.t.into())
+        } else if slope.hi <= 0. {
+            c.point(start.t.into())
+        } else {
+            c.point(Ivl::new(start.t, end.t))
+        };
+        at.is_some_and(|p| inward(sub3(p, corner)).hi < 0.)
+    };
+    behind(du, uv.x == a.x) && behind(dv, uv.y == a.y)
+}
 
 /// Whether the span from `start` to `end` is a clamped sliver (module docs): its polygon
 /// leaves `uv_domain`, clamped into it spans at most `uv_tol_x` by `uv_tol_y`, and the curve piece
@@ -237,6 +293,31 @@ pub(crate) fn restored_pole(end: &DropPt, saved: &DropPt) -> Option<bool> {
     }
 }
 
+/// Refine a boundary span before moving its controls if the trace
+/// samples missed an excursion. Once the clamped polygon fits in
+/// the UV tolerance box, leave an ordinary projection to the bounded
+/// fix-up. Subdivision can keep a tangent pointing out of the domain
+/// even after the whole span has collapsed. A trim with one budget may
+/// also need a contained control hull for its gap enclosure. This
+/// guides subdivision only. The final movement and containment checks
+/// still apply, including at the short-span floor.
+pub(super) fn refine_boundary_span(
+    start: &DropPt,
+    end: &DropPt,
+    domain: &Extent2d,
+    uv_tol: Vec2,
+    combined_error: bool,
+) -> bool {
+    let Some(points) = polygon(start, end, end.t - start.t) else {
+        return false;
+    };
+    let [_, b, c, _] = points;
+    (!domain.contains_point(b, 0.) || !domain.contains_point(c, 0.))
+        && (combined_error
+            || (!clamped_box_within(domain, points, uv_tol.x, uv_tol.y)
+                && !super::boundary_moves::span_inside(points.map(Into::into), domain)))
+}
+
 /// The Bezier polygon `sm_AddToCurve` makes of the span from `start` to `end`, before its
 /// clamp, made the same way; `None` for a span of no length.
 fn polygon(start: &DropPt, end: &DropPt, scale: f64) -> Option<[Point2; 4]> {
@@ -346,6 +427,12 @@ pub(crate) struct Span {
 /// regression test needs 3359 at its tolerance; past the cap the sliver is kept.
 pub(crate) const MAX_ENCLOSURE_PIECES: usize = 1 << 13;
 
+/// The most pieces [`span_exceeds_budget`] encloses: the first six levels of the
+/// bisection. The gap is then known at the 63 inner points spaced by 1/64 of the span.
+/// Each piece takes the same time, and a tight tolerance on a curved rim needs thousands
+/// of them to prove a fit. An excursion narrower than that spacing can stay unseen.
+const MAX_SEARCH_PIECES: usize = (1 << 6) - 1;
+
 /// The operation [`gap_within`] names when it is cancelled.
 const GAP_OP: &str = "intersect::surface_drop_lib::clamped_sliver::gap_within";
 
@@ -454,31 +541,20 @@ impl SurfaceNet {
         if surface.procedural_definition().is_some() {
             return None;
         }
-        match surface.kind() {
-            SurfaceKind::Plane(plane) => {
-                let (su, sv) = (plane.uv_scale().x, plane.uv_scale().y);
-                Some(Self::Plane {
-                    o: plane.position().origin(),
-                    x: plane.position().x_axis(),
-                    y: plane.position().y_axis(),
-                    scale: (su, sv),
-                })
-            }
-            SurfaceKind::BSpline(b) => Nurbs::of(b).ok().and_then(Self::continuous),
-            SurfaceKind::Cone(_)
-            | SurfaceKind::Sphere(_)
-            | SurfaceKind::Torus(_)
-            | SurfaceKind::SurfOfRevolution(_) => surface
-                .analytic_base_with_nurb(k)
-                .ok()
-                .and_then(|b| Nurbs::of(b).ok())
-                .and_then(Self::continuous),
-            SurfaceKind::SurfOfExtrusion(_) => surface
-                .extrusion_base_with_nurb(k)
-                .ok()
-                .and_then(|b| Nurbs::of(&b).ok())
-                .and_then(Self::continuous),
-            _ => None,
+        if let SurfaceKind::Plane(plane) = surface.kind() {
+            let (su, sv) = (plane.uv_scale().x, plane.uv_scale().y);
+            Some(Self::Plane {
+                o: plane.position().origin(),
+                x: plane.position().x_axis(),
+                y: plane.position().y_axis(),
+                scale: (su, sv),
+            })
+        } else {
+            use crate::surface::surface::exact_pieces::{
+                exact_nurbs_surface, exact_nurbs_surface_data,
+            };
+            let b = exact_nurbs_surface(k, surface).ok()??;
+            Self::continuous(exact_nurbs_surface_data(&b).ok()?)
         }
     }
 
@@ -532,18 +608,25 @@ enum CurveNet<'a> {
 }
 
 impl<'a> CurveNet<'a> {
-    /// The enclosure of `curve`: a line, or a B-spline whose interior knots repeat at most
-    /// its degree times (so it is continuous, as the centred form needs); `None` for any
-    /// other.
-    fn of(curve: &'a Curve) -> Option<Self> {
-        match curve.kind() {
-            CurveKind::BSpline(b) => NurbsCurve::of(b)
-                .ok()
-                .filter(|cn| interior_knots_continuous(&cn.u, cn.p, cn.n))
-                .map(Self::Net),
-            CurveKind::Line(line) => Some(Self::Line(line)),
-            _ => None,
-        }
+    /// Enclose the same parameters the evaluator uses. An ellipse uses
+    /// its rational spline in this parameterization. Read its stored
+    /// homogeneous controls and knots without grouping or rescaling.
+    fn of(curve: &'a Curve, from: f64, to: f64) -> Option<Self> {
+        use crate::surface::surface::exact_pieces::exact_nurbs_curve_data;
+        let spline = match curve.kind() {
+            CurveKind::BSpline(b) => b,
+            CurveKind::Ellipse(e) => e.base(),
+            CurveKind::Line(line) => return Some(Self::Line(line)),
+            _ => return None,
+        };
+        let (cn, range, ..) = exact_nurbs_curve_data(spline, false).ok()?;
+        (range.min() <= from
+            && from < to
+            && to <= range.max()
+            && cn.u.first() == cn.u.get(cn.p)
+            && cn.u.last() == cn.u.get(cn.n)
+            && interior_knots_continuous(&cn.u, cn.p, cn.n))
+        .then_some(Self::Net(cn))
     }
 
     /// The point at every parameter of `t`, enclosed.
@@ -612,7 +695,10 @@ impl<'a> CurveNet<'a> {
 /// points: the knots `p + 1 .. n`) repeats more than `p` times, so the B-spline is
 /// continuous across every knot. `false` for a knot vector of the wrong length.
 fn interior_knots_continuous(knots: &[f64], p: usize, n: usize) -> bool {
-    if knots.len() != n + p + 1 {
+    if knots.len() != n + p + 1
+        || knots.iter().any(|t| !t.is_finite())
+        || knots.windows(2).any(|w| matches!(w, [a,b] if a>b))
+    {
         return false;
     }
     let Some(interior) = knots.get(p + 1..n) else {
@@ -662,21 +748,19 @@ fn norm_up(a: IV3) -> f64 {
     round_up(round_up(round_up(round_up(x * x) + round_up(y * y)) + round_up(z * z)).sqrt())
 }
 
-/// The cubic Bezier `polygon` and its derivative at every parameter of `tau`, enclosed:
-/// de Casteljau's construction and the derivative's quadratic Bernstein form in rounded
-/// interval arithmetic.
+/// Enclose the cubic and its derivative in powers of `tau`. Form the
+/// differences before multiplying by an interval. Otherwise the four
+/// Bernstein weights can sum to a wide interval, so even translating a
+/// small UV span away from zero can exhaust the gap proof's piece limit.
 fn bezier(polygon: [Point2; 4], tau: Ivl) -> ([Ivl; 2], [Ivl; 2]) {
-    let one = Ivl::from(1.0);
-    let s = one - tau;
     let coord = |c: [f64; 4]| {
         let [p0, p1, p2, p3] = c.map(Ivl::from);
-        let three = Ivl::from(3.0);
-        let point = s * s * s * p0
-            + three * s * s * tau * p1
-            + three * s * tau * tau * p2
-            + tau * tau * tau * p3;
         let (d0, d1, d2) = (p1 - p0, p2 - p1, p3 - p2);
-        let deriv = three * (s * s * d0 + Ivl::from(2.0) * s * tau * d1 + tau * tau * d2);
+        let second = d1 - d0;
+        let third = (d2 - d1) - second;
+        let three = Ivl::from(3.0);
+        let point = p0 + tau * (three * d0 + tau * (three * second + tau * third));
+        let deriv = three * (d0 + tau * (Ivl::from(2.0) * second + tau * third));
         (point, deriv)
     };
     let (u, du) = coord(polygon.map(|p| p.x));
@@ -713,7 +797,61 @@ pub(crate) fn gap_within(
     to: f64,
     tol_3d: f64,
 ) -> Result<bool> {
-    Ok(gap_bound(k, surface, curve, uv_domain, polygon, from, to, tol_3d)?.is_some())
+    Ok(
+        gap_bound(k, surface, curve, uv_domain, polygon, from, to, tol_3d)?
+            .upper()
+            .is_some(),
+    )
+}
+
+/// An inconclusive enclosure cannot certify a fit or prove it needs a split.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum SpanGap {
+    /// An upper bound over the whole span.
+    Within(f64),
+    /// A point proved farther than the spatial tolerance.
+    Outside,
+    /// No enclosure for this data or within the piece budget.
+    Unknown,
+}
+
+impl SpanGap {
+    pub(super) fn upper(self) -> Option<f64> {
+        match self {
+            Self::Within(gap) => Some(gap),
+            _ => None,
+        }
+    }
+}
+
+/// A boundary intersection has one spatial budget. Even if all quarter
+/// checks pass, the normal offset and lateral error can peak together
+/// between them. Only a proved violation calls for a smaller step here, so the search
+/// stops after [`MAX_SEARCH_PIECES`]: finishing the proof of a fit would change nothing.
+pub(super) fn span_exceeds_budget(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    start: &DropPt,
+    end: &DropPt,
+    tol: f64,
+) -> Result<bool> {
+    let Some(points) = polygon_in_domain(domain, start, end, end.t - start.t) else {
+        return Ok(false);
+    };
+    let range = (start.t, end.t);
+    let gap = enclose_gap(
+        k,
+        surface,
+        curve,
+        domain,
+        points,
+        range,
+        tol,
+        MAX_SEARCH_PIECES,
+    )?;
+    Ok(gap == SpanGap::Outside)
 }
 
 /// The largest proved gap across the pieces of a span, if every piece is within
@@ -728,29 +866,54 @@ pub(super) fn gap_bound(
     from: f64,
     to: f64,
     tol_3d: f64,
-) -> Result<Option<f64>> {
+) -> Result<SpanGap> {
+    let range = (from, to);
+    enclose_gap(
+        k,
+        surface,
+        curve,
+        uv_domain,
+        polygon,
+        range,
+        tol_3d,
+        MAX_ENCLOSURE_PIECES,
+    )
+}
+
+/// The enclosure of [`gap_bound`], given up as [`SpanGap::Unknown`] past `max_pieces`.
+#[allow(clippy::too_many_arguments)] // the geometry, the polygon, the range and the limits
+fn enclose_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    uv_domain: &Extent2d,
+    polygon: [Point2; 4],
+    (from, to): (f64, f64),
+    tol_3d: f64,
+    max_pieces: usize,
+) -> Result<SpanGap> {
     if from.partial_cmp(&to) != Some(Ordering::Less)
         || !from.is_finite()
         || !to.is_finite()
         || tol_3d.partial_cmp(&0.0) != Some(Ordering::Greater)
     {
-        return Ok(None);
+        return Ok(SpanGap::Unknown);
     }
     if !polygon.iter().all(|p| p.x.is_finite() && p.y.is_finite()) {
-        return Ok(None);
+        return Ok(SpanGap::Unknown);
     }
     let Some(net) = SurfaceNet::of(k, surface) else {
-        return Ok(None);
+        return Ok(SpanGap::Unknown);
     };
-    let Some(cn) = CurveNet::of(curve) else {
-        return Ok(None);
+    let Some(cn) = CurveNet::of(curve, from, to) else {
+        return Ok(SpanGap::Unknown);
     };
     let (d_lo, d_hi) = (uv_domain.min(), uv_domain.max());
     let length = Ivl::from(to) - Ivl::from(from);
     // the gap D(tau) = S(q(tau)) - C(from + tau (to - from)) over a piece [a, b] of the
     // Bezier parameter lies in D(m) + D'([a, b]) ([a, b] - m), m = (a + b) / 2 (the mean
     // value form; D is continuous and piecewise smooth across the knots of either)
-    let gap_over = |a: f64, b: f64| -> Option<f64> {
+    let gap_over = |a: f64, b: f64| -> Option<(f64, f64)> {
         let piece = Ivl::new(a, b);
         let m = 0.5 * (a + b);
         let ([u, v], [du, dv]) = bezier(polygon, piece);
@@ -765,38 +928,46 @@ pub(super) fn gap_bound(
         let tm = cut(Ivl::from(from) + Ivl::from(m) * length, from, to)?;
         let cm = cn.point(tm)?;
         let offset = piece - Ivl::from(m);
-        let gap = add3(sub3(sm, cm), scale3(slope, offset));
-        let bound = norm_up(gap);
-        bound.is_finite().then_some(bound)
+        let centre = sub3(sm, cm);
+        let bound = norm_up(add3(centre, scale3(slope, offset)));
+        let lower = super::boundary_moves::norm_down(centre);
+        bound.is_finite().then_some((lower, bound))
     };
-    let mut stack = vec![(0.0_f64, 1.0_f64)];
+    // Visit siblings before descending. An endpoint exactly at the
+    // tolerance can use up the piece budget without ever resolving,
+    // hiding a proved violation in another part of the span.
+    let mut todo = std::collections::VecDeque::from([(0.0_f64, 1.0_f64)]);
     let mut pieces = 0usize;
     let mut max_gap = 0.0_f64;
-    while let Some((a, b)) = stack.pop() {
+    while let Some((a, b)) = todo.pop_front() {
         k.check_cancelled(GAP_OP)?;
         pieces += 1;
-        if pieces > MAX_ENCLOSURE_PIECES {
-            return Ok(None);
+        if pieces > max_pieces {
+            return Ok(SpanGap::Unknown);
         }
-        if let Some(gap) = gap_over(a, b).filter(|&g| g <= tol_3d) {
-            max_gap = max_gap.max(gap);
-            continue;
+        if let Some((lower, upper)) = gap_over(a, b) {
+            if lower > tol_3d {
+                return Ok(SpanGap::Outside);
+            }
+            if upper <= tol_3d {
+                max_gap = max_gap.max(upper);
+                continue;
+            }
         }
         let mid = 0.5 * (a + b);
         if !(a < mid && mid < b) {
-            return Ok(None);
+            return Ok(SpanGap::Unknown);
         }
-        stack.push((mid, b));
-        stack.push((a, mid));
+        todo.push_back((a, mid));
+        todo.push_back((mid, b));
     }
-    Ok(Some(max_gap))
+    Ok(SpanGap::Within(max_gap))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::curve::line::{BoundedLineOptions, Line};
-    use crate::geom::vector2d::Vec2;
 
     fn unit() -> Extent2d {
         Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0)
@@ -807,6 +978,44 @@ mod tests {
         d.uv_pd = [uv, tan];
         d.on_pole = Some(false);
         d
+    }
+
+    #[test]
+    fn refine_a_span_that_leaves_the_domain_between_samples() {
+        // The cubic y controls are .002, -.01, .02, .2. All three
+        // quarter samples are inside but y(.1) is negative.
+        let mut a = pt(0., Point2::new(0., 0.002), Vec2::new(1., -0.036));
+        let b = pt(1., Point2::new(1., 0.2), Vec2::new(1., 0.54));
+        let p = polygon(&a, &b, 1.).unwrap();
+        let y = |t: f64| bezier(p, t.into()).0[1];
+        assert!([0.25, 0.5, 0.75].into_iter().all(|t| y(t).lo > 0.));
+        assert!(y(0.1).hi < 0.);
+        assert!(refine_boundary_span(&a, &b, &unit(), Vec2::ZERO, false));
+        let box_tol = Vec2::new(1., 0.2);
+        assert!(!refine_boundary_span(&a, &b, &unit(), box_tol, false));
+        assert!(refine_boundary_span(&a, &b, &unit(), box_tol, true));
+        // A negative control alone does not force an ordinary drop to
+        // refine. Only the combined gap proof needs the whole hull.
+        a.uv_pd[1].y = -0.009;
+        assert!(!refine_boundary_span(&a, &b, &unit(), Vec2::ZERO, false));
+        assert!(refine_boundary_span(&a, &b, &unit(), Vec2::ZERO, true));
+        a.uv_pd[1].y = 0.;
+        assert!(!refine_boundary_span(&a, &b, &unit(), Vec2::ZERO, true));
+    }
+
+    #[test]
+    fn translating_a_linear_span_keeps_its_interval_tight() {
+        // The variation here is 3/8 in both coordinates even far from
+        // the origin. A large constant must not inflate the derivative.
+        for base in [0., 1024., -1024.] {
+            let p = [0., 1., 2., 3.].map(|t| Point2::new(base + t, base - t));
+            let ([x, y], [dx, dy]) = bezier(p, Ivl::new(0.25, 0.375));
+            assert!(x.lo <= base + 0.75 && base + 1.125 <= x.hi);
+            assert!(y.lo <= base - 1.125 && base - 0.75 <= y.hi);
+            assert!(x.hi - x.lo < 0.376 && y.hi - y.lo < 0.376);
+            assert!(dx.lo <= 3. && 3. <= dx.hi && dy.lo <= -3. && -3. <= dy.hi);
+            assert!(dx.hi - dx.lo < 1e-10 && dy.hi - dy.lo < 1e-10);
+        }
     }
 
     /// The line `t len X` over `[0, 1]`: speed `len`.
@@ -1125,6 +1334,161 @@ mod tests {
         // no interior knot, and a knot vector of the wrong length
         assert!(interior_knots_continuous(&[0.0, 0.0, 1.0, 1.0], 1, 2));
         assert!(!interior_knots_continuous(&[0.0, 0.0, 1.0], 1, 2));
+    }
+
+    #[test]
+    fn the_gap_can_peak_between_passing_quarter_checks() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let tol = 1e-4;
+        let start = pt(0., Point2::new(0.25, 0.25), Vec2::new(0.5, 0.));
+        let end = pt(1., Point2::new(0.75, 0.25), Vec2::new(0.5, 0.));
+        // At a normal offset of 3/4 of the budget, the lateral
+        // allowance is sqrt(7)/4. A single Bernstein pole gives
+        // 20 t²(1-t)³, at most 5/8 at the quarters but 0.6912 at 2/5.
+        for (height, outside) in [(2., true), (1.8, false)] {
+            let poles = (0..=5)
+                .map(|i| {
+                    let v = if i == 2 { height * tol } else { 0. };
+                    CPoint::new(0.25 + 0.1 * f64::from(i), 0.25 + v, 0.75 * tol, 1.)
+                })
+                .collect::<Vec<_>>();
+            let knots = [[0.; 6], [1.; 6]].concat();
+            let c = Curve::from(BSplineCurve::from_data(3, 5, 11, 5, &poles, &knots).unwrap());
+            let acc = start
+                .test_span_accuracy(&k, &plane, &unit(), &c, &end, tol, 1e-9, 1e-9, true)
+                .unwrap();
+            assert!(
+                acc.passes
+                    && crate::math::det::hypot(acc.max_drop_to_surf, acc.max_approx_dev) < tol
+            );
+            let d = c
+                .evaluate_point(&k, 0.4)
+                .unwrap()
+                .distance(Vec3::new(0.45, 0.25, 0.));
+            assert_eq!(d > tol, outside);
+            assert_eq!(
+                span_exceeds_budget(&k, &plane, &c, &unit(), &start, &end, tol).unwrap(),
+                outside
+            );
+            assert_eq!(
+                gap_within(
+                    &k,
+                    &plane,
+                    &c,
+                    &unit(),
+                    polygon(&start, &end, 1.).unwrap(),
+                    0.,
+                    1.,
+                    tol
+                )
+                .unwrap(),
+                !outside
+            );
+        }
+    }
+
+    #[test]
+    fn the_search_for_a_violation_stops_before_a_long_proof_of_a_fit() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let tol = 1e-5;
+        let start = pt(0., Point2::new(0.25, 0.25), Vec2::new(0.5, 0.5));
+        let end = pt(1., Point2::new(0.75, 0.25), Vec2::new(0.5, -0.5));
+        let q = polygon(&start, &end, 1.).unwrap();
+        let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+        // The curve is the span's own image, lifted off the plane. Its bend makes the
+        // boxes wide, so the fit takes many pieces to prove although the gap is constant.
+        for (lift, outside) in [(0., false), (0.5, false), (1.001, true)] {
+            let poles = q.map(|p| CPoint::new(p.x, p.y, lift * tol, 1.));
+            let c = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
+            let within =
+                |pieces| enclose_gap(&k, &plane, &c, &unit(), q, (0., 1.), tol, pieces).unwrap();
+            let full = within(MAX_ENCLOSURE_PIECES);
+            if outside {
+                assert_eq!(full, SpanGap::Outside);
+                assert_eq!(within(MAX_SEARCH_PIECES), SpanGap::Outside);
+            } else {
+                assert!(full.upper().is_some_and(|g| g <= tol), "{full:?}");
+                assert_eq!(within(4 * MAX_SEARCH_PIECES), SpanGap::Unknown);
+            }
+            assert_eq!(
+                span_exceeds_budget(&k, &plane, &c, &unit(), &start, &end, tol).unwrap(),
+                outside
+            );
+        }
+    }
+
+    #[test]
+    fn an_endpoint_at_the_limit_cannot_hide_a_later_excursion() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let k = Kernel::default();
+        let plane = unit_plane();
+        let tol = 1e-4;
+        let start = pt(0., Point2::new(0.25, 0.25), Vec2::new(0.5, 0.));
+        let end = pt(1., Point2::new(0.75, 0.25), Vec2::new(0.5, 0.));
+        // z/tol = 1 + t (2^-16 - (t - 3/8)^2). All three quarters
+        // and the 20 equally spaced checks pass. At t = 0 outward
+        // rounding overlaps the limit. At 3/8 the excess is 3/2^19.
+        let a = 1. / 65_536. - 9. / 64.;
+        let poles = [1., 1. + a / 3., 1.25 + 2. * a / 3., 0.75 + a]
+            .into_iter()
+            .zip([0., 1. / 3., 2. / 3., 1.])
+            .map(|(z, t)| CPoint::new(0.25 + 0.5 * t, 0.25, z * tol, 1.))
+            .collect::<Vec<_>>();
+        let knots = [0., 0., 0., 0., 1., 1., 1., 1.];
+        let c = Curve::from(BSplineCurve::from_data(3, 3, 7, 3, &poles, &knots).unwrap());
+        for t in (0..20).map(|i| f64::from(i) / 19.).chain([0.25, 0.5, 0.75]) {
+            assert!(c.evaluate_point(&k, t).unwrap().z <= tol);
+        }
+        assert!(c.evaluate_point(&k, 0.375).unwrap().z > tol);
+        assert!(span_exceeds_budget(&k, &plane, &c, &unit(), &start, &end, tol).unwrap());
+    }
+
+    #[test]
+    fn two_distinct_surface_knots_do_not_make_a_jump() {
+        use crate::geom::certified::next_up;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        let u = [0., 0., 0.5, next_up(0.5), 1., 1.];
+        let v = [0., 0., 1., 1.];
+        let poles =
+            [0., 0.25, 0.75, 1.].map(|x| [0., 1.].map(|y| CPoint::new(x, y, 0., 1.)).to_vec());
+        // A borrowed net retains the caller's knots. The owned
+        // constructor would already have combined the two middle ones.
+        let mut raw = crate::nurbs::nurbs_srf::allocate_nurb_surface(3, 1, 1, 1, 5, 3).unwrap();
+        raw.u_knots_mut().copy_from_slice(&u);
+        raw.v_knots_mut().copy_from_slice(&v);
+        for (i, row) in poles.iter().enumerate() {
+            for (j, &point) in row.iter().enumerate() {
+                *raw.cpt_mut(i, j).unwrap() = point;
+            }
+        }
+        let patch = Surface::from(BSplineSurface::from_nurb(raw, true));
+        let Some(SurfaceNet::Net(net)) = SurfaceNet::of(&Kernel::default(), &patch) else {
+            panic!("a continuous bilinear surface");
+        };
+        assert_eq!(net.u, u);
+
+        // A one-ULP move in u traverses half a unit of the patch.
+        // A bound on the grouped knots only sees the slow outer spans.
+        let k = Kernel::default();
+        let speed = super::super::boundary_moves::MoveBound::of(&k, &patch, 0.01)
+            .unwrap()
+            .speed_over([u[2], u[3]], [0.5, 0.5]);
+        let at = |t| patch.evaluate_point(&k, Point2::new(t, 0.5)).unwrap();
+        let gap = at(u[2]).distance(at(u[3]));
+        assert_eq!(gap, 0.5);
+        if let Some((du, _)) = speed {
+            assert!(du * (u[3] - u[2]) >= gap, "{du}");
+        }
     }
 
     /// The enclosure gives up past its piece budget instead of looping: a tolerance far
