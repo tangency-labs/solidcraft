@@ -32,7 +32,7 @@ use super::check::whole;
 use super::config::NameList;
 use super::joints::JointOriginArg;
 use super::types::{AngleExpr, FeatureCommon, PlaneParam, Point3, SketchRef, StringList, feature_common};
-use crate::cmd::{MAX_SKETCH_ID, SNAP_KINDS, SidePoint, SketchFrameId, axes_mask, sketch_frame_id, sketch_key};
+use crate::cmd::{CONSTRUCT_FRAME, MAX_SKETCH_ID, SNAP_KINDS, SidePoint, SketchFrameId, axes_mask, construct_frame_key, sketch_frame_id, sketch_key};
 use crate::params::{self, MAX_STRING_LIST};
 
 /// The handler's message for `bodies` left out, `null` or empty.
@@ -83,8 +83,8 @@ impl JsonSchema for SidePointSchema {
     }
 }
 
-/// A frame of an Align side: a joint origin as `joint.create` takes one, or `{sketch, point|curve}`.
-/// Only for the schema; [`AlignParams`] reads it with [`frame_problem`].
+/// A frame of an Align side: a joint origin as `joint.create` takes one, `{sketch, point|curve}` or
+/// `{construct_point}`. Only for the schema; [`AlignParams`] reads it with [`frame_problem`].
 struct FrameSchema;
 
 impl JsonSchema for FrameSchema {
@@ -96,7 +96,7 @@ impl JsonSchema for FrameSchema {
         let origin = generator.subschema_for::<JointOriginArg>();
         let id = json!({"type": "string", "minLength": 1, "maxLength": MAX_SKETCH_ID});
         json_schema!({
-            "description": "A frame that is found again whenever the design changes, so the bodies follow it: a sketch point, or the centre of a sketch circle, arc or ellipse, as {\"sketch\", \"point\" | \"curve\"} (z along the sketch's normal); or a joint origin as joint.create takes one: {face | circle | edge | point: [x, y, z]}, a face's name, or the name of a joint origin. On the bodies' own component, which must hold all of them and be placed once.",
+            "description": "A frame that is found again whenever the design changes, so the bodies follow it: a sketch point, or the centre of a sketch circle, arc or ellipse, as {\"sketch\", \"point\" | \"curve\"} (z along the sketch's normal); a construction point as {\"construct_point\"} (z along its component's Z); or a joint origin as joint.create takes one: {face | circle | edge | point: [x, y, z]}, a face's name, or the name of a joint origin. On the bodies' own component, which must hold all of them and be placed once.",
             "anyOf": [
                 {
                     "type": "object",
@@ -111,7 +111,13 @@ impl JsonSchema for FrameSchema {
                         {"required": ["curve"], "not": {"required": ["point"]}}
                     ]
                 },
-                {"allOf": [origin], "not": {"type": "object", "required": ["sketch"]}}
+                {
+                    "type": "object",
+                    "properties": {"construct_point": {"description": "A construction point's id or name.", "type": "string", "minLength": 1}},
+                    "required": ["construct_point"],
+                    "not": {"required": ["sketch"]}
+                },
+                {"allOf": [origin], "not": {"type": "object", "anyOf": [{"required": ["sketch"]}, {"required": ["construct_point"]}]}}
             ]
         })
     }
@@ -276,6 +282,9 @@ fn frame_problem(v: &Value, key: &str) -> Option<String> {
             Some(SketchFrameId::Point(_) | SketchFrameId::Curve(_)) => None,
             None => Some(whole(format!("`{key}`: a sketch frame takes `point` or `curve` (an id of 1 to {MAX_SKETCH_ID} characters)"))),
         };
+    }
+    if v.get("construct_point").is_some() {
+        return construct_frame_key(v).is_none().then(|| whole(format!("`{key}`: {CONSTRUCT_FRAME}")));
     }
     // A joint origin, which the handler reads as `joint.create` reads one.
     JointOriginArg::deserialize(v).err().map(|e| e.to_string())

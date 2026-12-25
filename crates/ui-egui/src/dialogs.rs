@@ -271,9 +271,9 @@ const PROJECT_GEOMETRY: Accept = EDGES
 /// What Intersect cuts with the sketch plane, picked one by one: faces, model edges and the
 /// curves of other sketches (#10484); an edge or a sketch line gives the points where it crosses.
 const INTERSECT_GEOMETRY: Accept = EDGES | FACES | selection::SKETCH_LINES;
-/// What Align's From and To pick: model geometry, planes and the origin, and sketch points and
-/// circles (a frame the bodies follow, #6257).
-const ALIGN_PICKS: Accept = FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN | selection::POINTS | CURVES;
+/// What Align's From and To pick: faces, edges, planes and the points of the model (#39319). The
+/// snap points come on top, except in the Assemble Mode tab.
+const ALIGN_PICKS: Accept = FACES | EDGES | PLANES | (selection::POINT_PICKS & !selection::SNAP_POINTS);
 const HOLE_TYPES: [&str; 3] = ["simple", "counterbore", "countersink"];
 const HOLE_LABELS: [&str; 3] = ["Simple", "Counterbore", "Countersink"];
 
@@ -1819,8 +1819,8 @@ impl Dialog {
                 // Anything selected first becomes the Components pick, as for Align from the model.
                 let picked = !s.selection.is_empty();
                 let objects_tip = crate::dialogs_align::objects_tip(components);
-                // Bodies also take sketch points and circles: a frame the bodies follow (#6257).
-                let picks = if components { FACES | EDGES | selection::VERTICES | PLANES | selection::ORIGIN } else { ALIGN_PICKS };
+                // Bodies also take sketch circles: a frame the bodies follow (#6257).
+                let picks = if components { ALIGN_PICKS } else { ALIGN_PICKS | CURVES };
                 // From the Assemble Mode tab the picks are the model's own faces, edges and corners,
                 // so a click on a face takes the face (flush and facing), not a snap point near it.
                 let picks = if id == "occurrence.align" { picks } else { picks | selection::SNAP_POINTS };
@@ -6032,15 +6032,26 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
     };
     let mut paths = occurrence_paths(s, sels(d, 0));
     let matching = crate::dialogs_align::frames::enabled(d);
-    if matching
-        && paths.is_empty()
-        && let Some(path) = sels(d, 1).first().and_then(|pick| crate::pick_frame::owner(s, pick))
+    // The placement of a pick on no body: a frame's, or a sketch or construction point's.
+    let owner = |i: usize| {
+        let pick = sels(d, i).first()?;
+        let point = matches!(pick, Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } | Sel::ConstructionPoint { feature: Some(_), .. });
+        crate::pick_frame::owner(s, pick).filter(|_| matching || point)
+    };
+    let mut on_point = None;
+    if paths.is_empty()
+        && let Some(path) = owner(1)
         && !path.is_empty()
     {
-        paths.push(path);
+        if matching {
+            paths.push(path);
+        } else {
+            // A point moves what a face of its part moves.
+            on_point = s.doc.body_frames(&s.model.state()).into_iter().find(|(_, _, at, _)| *at == path).map(|(body, ..)| body);
+        }
     }
     if paths.is_empty() {
-        let body = body_of(1).ok_or("select components first")?;
+        let body = body_of(1).or(on_point).ok_or("select components first")?;
         // In Assemble mode the placement a drag on it moves, under the Drag choice: on
         // Subassembly or Local joint a part inside a free subassembly, not the subassembly.
         let path = if s.assembling() {
@@ -6050,8 +6061,7 @@ pub(crate) fn align_components(app: &SolveApp, d: &Dialog) -> Result<Vec<Vec<u64
         };
         paths.push(path.ok_or_else(|| tr!("ui.align_faces_not_a_part").to_string())?);
     }
-    if matching
-        && let Some(path) = sels(d, 2).first().and_then(|pick| crate::pick_frame::owner(s, pick))
+    if let Some(path) = owner(2)
         && paths.iter().any(|m| path.starts_with(m))
     {
         return Err(tr!("ui.align_faces_same_part").into());
@@ -7974,7 +7984,7 @@ pub(crate) fn plane_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Op
 
 /// The point a construction point pick stands for: the picked feature's by its id when the pick
 /// carries one (#28984), else by name.
-fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
+pub(crate) fn point_of_pick(s: &Session, name: &str, feature: Option<u64>) -> Option<Vec3> {
     let Some(id) = feature else { return point_by_name(s, name) };
     crate::open_meshing::session_world(s).construct.iter().find(|c| c.feature == id).and_then(|c| match &c.geom {
         solidcraft_engine::doc::construct::ConstructGeom::Point(p) => Some(*p),

@@ -2,7 +2,7 @@
 //! frame from a component or datum needs no more clicks than ordinary Align.
 use super::{Dialog, Kind, Mat, Sel, SolveApp, Value, Vec3, json, sels};
 use crate::dialogs_assembly as assembly;
-use crate::selection::{AXES, CONSTRUCTION_POINTS, EDGES, JOINT_ORIGINS, OCCURRENCES, SKETCH_LINES, SelInput};
+use crate::selection::{AXES, EDGES, JOINT_ORIGINS, OCCURRENCES, SKETCH_LINES, SelInput};
 use crate::viewport::Proj;
 use cad_geom::vec_geom::Vec2Geom as _;
 use solidcraft_theme::Tokens;
@@ -29,9 +29,9 @@ pub(crate) fn configure(d: &mut Dialog, on: bool) {
     // The kinds only an oriented side takes. Bodies follow a frame on their own component, so
     // they take no component.
     let components = matches!(d.kind, Kind::Align { components: true, .. });
-    let oriented = AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | if components { OCCURRENCES } else { 0 };
+    let oriented = AXES | JOINT_ORIGINS | if components { OCCURRENCES } else { 0 };
     for i in d.inputs.iter_mut().skip(1).take(2) {
-        let plain = i.accept & !(AXES | CONSTRUCTION_POINTS | JOINT_ORIGINS | OCCURRENCES);
+        let plain = i.accept & !(AXES | JOINT_ORIGINS | OCCURRENCES);
         if on != i.is_frame() {
             let side = if on { SelInput::frame(i.label) } else { SelInput::new(i.label, plain, false) };
             *i = SelInput { items: std::mem::take(&mut i.items), from_face: std::mem::take(&mut i.from_face), ..side };
@@ -65,13 +65,28 @@ fn reference(app: &SolveApp, d: &Dialog, i: usize) -> Result<Value, String> {
     Ok(origin)
 }
 
-pub(super) fn command(app: &SolveApp, d: &Dialog, mut p: Value, components: bool, angle: &str) -> Result<(&'static str, Value), String> {
+pub(super) fn command(
+    app: &SolveApp,
+    d: &Dialog,
+    mut p: Value,
+    components: bool,
+    moved: &[String],
+    angle: &str,
+) -> Result<(&'static str, Value), String> {
     let allowed = axes(d);
     if !allowed.contains(&true) {
         return Err(tr!("align.enable_axis").into());
     }
-    p["from_frame"] = reference(app, d, 1)?;
-    p["to_frame"] = reference(app, d, 2)?;
+    for (i, key) in [(1, "from_frame"), (2, "to_frame")] {
+        let fixed = reference(app, d, i)?;
+        // Bodies follow a construction point, as they follow a sketch point.
+        p[key] = match sels(d, i).first() {
+            Some(pick @ Sel::ConstructionPoint { .. }) if !components && super::follows_point(&app.session, pick, moved) => {
+                super::construct_ref(app, pick)?
+            }
+            _ => fixed,
+        };
+    }
     p["match_axes"] = json!(allowed);
     if allowed[3..].contains(&true) && !angle.trim().is_empty() {
         p["angle"] = json!(angle.trim());

@@ -6107,7 +6107,7 @@ fn fields_of_one_purpose_take_the_same_picks() {
     /// with its purpose's constructor (`SelInput::axis`, `SelInput::point`, `SelInput::frame`)
     /// instead of adding it here. Living Hinge's Anchor takes fewer kinds until its command keeps
     /// the point picked. Align's sides take no component for bodies, which follow a frame on their
-    /// own component only, and no sketch point for components.
+    /// own component only, and no snap point in the Assemble Mode tab.
     const EXCEPTIONS: [&str; 6] = [
         "construct.plane.axis_point: Axis",
         "occurrence.align, frames: From",
