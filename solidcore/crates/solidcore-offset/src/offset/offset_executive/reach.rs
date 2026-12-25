@@ -59,6 +59,7 @@ use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::TorusForm;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
 use crate::surface::implicit::{self, AnalyticSupport, Implicit};
+use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use crate::surface::recognise::analytic_of;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -246,12 +247,41 @@ pub fn extension_reach(
     Ok(met.then_some(reach))
 }
 
+/// Replaces a [`SurfaceKind::ProceduralBlend`] (directly, or as the base of one or more
+/// [`OffsetSurface`]s) with its B-spline net, keeping every enclosing offset distance
+/// intact. Returns `None` when `base` is neither a procedural blend nor an offset of one.
+///
+/// A procedural blend's offset margin runs past where its definition holds (a round's
+/// supports end with the face, and across its section the certified bound grows fast);
+/// the net continued ruled gives the margin at any distance, as for every other spline
+/// face (#17373, #40033).
+fn blend_as_net(k: &Kernel, base: &Surface) -> Result<Option<Surface>> {
+    let mut distances = Vec::new();
+    let mut cur = base;
+    let net = loop {
+        match cur.kind() {
+            SurfaceKind::ProceduralBlend(pb) => break Surface::from(pb.net.clone()),
+            SurfaceKind::OffsetSurface(o) => {
+                distances.push(o.offset_distance());
+                cur = o.base_surface();
+            }
+            _ => return Ok(None),
+        }
+    };
+    let mut wrapped = net;
+    for d in distances.into_iter().rev() {
+        wrapped = Surface::from(OffsetSurface::new(k, d, wrapped, true, SS_UNKNOWN)?);
+    }
+    Ok(Some(wrapped))
+}
+
 /// `base` extended on every side by `margin` as the executive extends a face's surface
 /// (`get_create_extended_surface`, the one construction both use): ruled, keeping its
 /// parameters; an extension meets its distance at the middle of each side, and a margin is
 /// needed at every station of it (#2908), so where the rows narrow along a side it is
 /// asked again, scaled by the shortest length across (Ruled: the lengths at a station grow
-/// together). A margin of 0 is `base` itself.
+/// together). A procedural blend (or an offset of one) is extended as its net. A margin
+/// of 0 is `base` itself.
 ///
 /// # Errors
 ///
@@ -261,6 +291,8 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
     if margin == 0.0 {
         return Ok(base.clone());
     }
+    let unwrapped = blend_as_net(k, base)?;
+    let base = unwrapped.as_ref().unwrap_or(base);
     let extend = |asked: f64| {
         base.extended_sides_keeping_parameters(
             k,
@@ -314,7 +346,12 @@ pub(super) fn carried_on_by_margin(
     margin: f64,
     round: bool,
 ) -> Result<Surface> {
-    if margin == 0.0 || !round {
+    if margin == 0.0 {
+        return Ok(base.clone());
+    }
+    let unwrapped = blend_as_net(k, base)?;
+    let base = unwrapped.as_ref().unwrap_or(base);
+    if !round {
         return extended_by_margin(k, base, margin);
     }
     let Some(torus) = as_torus(k, base)? else {

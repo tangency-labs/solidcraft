@@ -1,0 +1,1 @@
+offset: extend an offset of a procedural blend from its B-spline net

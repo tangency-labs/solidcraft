@@ -254,3 +254,43 @@ fn a_wall_never_follows_the_wrong_one_of_two_crossings() {
         assert!((got - 670.3364).abs() < 0.01, "{got} mm³");
     }
 }
+
+/// Regression for #40033: shelling a box whose variable-radius fillet is tangent to a cylindrical
+/// hole at its lowest point used to stall inside procedural-blend spine extension because the
+/// fillet's offset is an `OffsetSurface` wrapping a `ProceduralBlend`, which bypassed the
+/// blend-as-net margin extension. With the net unwrap applied through enclosing offset surfaces,
+/// the exact 1.68 mm shell refuses cleanly at the separated corner instead of hanging, and
+/// thinner shells on the same part build valid closed solids.
+#[test]
+fn shell_on_hole_through_variable_fillet_lowest_point_finishes_cleanly() {
+    let build_part = |smooth: bool| {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 40, "height": 25, "operation": "new", "body_name": "A"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 20.0, 25]], "radius": 2.5, "type": "variable", "radius2": 3.45, "start": [0, 0, 25], "mid": [[0.61331, 2.48]], "smooth": smooth, "body": "A"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [6.170019642283769, 24.532400000000003, 16.03137168167801], "radius": 3.6900196422837697, "height": 13.968628318321988, "axis": [0, 0, 1], "operation": "cut", "targets": ["A"]}),
+        );
+        s
+    };
+
+    // Exact #40033 replay: finishes with a clear refusal instead of stalling.
+    let mut s = build_part(false);
+    let err = s.execute("solid.shell", &json!({"body": "A", "faces": [], "thickness": 1.68})).unwrap_err().to_string();
+    assert!(err.contains("no longer meet"), "unexpected refusal: {err}");
+
+    // Thinner shells on the exact same body (both piecewise-linear and smooth variable fillets)
+    // build valid closed hollow solids with physically consistent wall volumes.
+    for (smooth, thickness, lo_vol, hi_vol) in [(false, 0.4, 3000.0, 4500.0), (true, 0.84, 7000.0, 9000.0)] {
+        let mut s = build_part(smooth);
+        run(&mut s, "solid.shell", json!({"body": "A", "faces": [], "thickness": thickness}));
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let vol = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!(vol > lo_vol && vol < hi_vol, "smooth={smooth} t={thickness}: vol={vol}");
+    }
+}
