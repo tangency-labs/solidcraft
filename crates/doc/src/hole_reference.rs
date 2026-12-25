@@ -98,9 +98,12 @@ pub enum LineRef<'a> {
     /// One of the design's axes: through the origin (`through`), along `along`, both where the
     /// placement resolving it puts them (moved with the body when a seed is taken back, #34880
     /// review).
+    /// `positive` points into the positive side of the design's three axes, carried alike: a
+    /// hole on the axis itself has no side of its own, and its distance grows there.
     Axis {
         through: Vec3,
         along: Vec3,
+        positive: Vec3,
     },
 }
 
@@ -116,7 +119,8 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
 
 /// [`reference_frame`] from references that may also be the design's axes (#33236). An axis's
 /// line is the axis taken onto the face's plane; its distance grows toward the side of it the
-/// hole is on, as for an edge the face does not border. [`ReferenceFrame::edges`] lists the
+/// hole is on, as for an edge the face does not border; from a hole on the axis (a distance of 0),
+/// toward the positive side of the design. [`ReferenceFrame::edges`] lists the
 /// edges found, in order, without the axes.
 pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool) -> Result<ReferenceFrame> {
     reference_frame_in(st, at, dir, refs, exact, &[])
@@ -134,7 +138,7 @@ pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef]
     let dir: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     let finite = |r: &LineRef| match r {
         LineRef::Edge(p, _) => p.is_finite(),
-        LineRef::Axis { through, along } => through.is_finite() && along.is_finite(),
+        LineRef::Axis { through, along, positive } => through.is_finite() && along.is_finite() && positive.is_finite(),
     };
     if !at.is_finite() || !refs.iter().all(finite) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
@@ -171,13 +175,17 @@ pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef]
                 let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| hole_side(mid, across));
                 ReferenceLine { point: mid, along, toward: across * side }
             }
-            (LineRef::Axis { through, along: axis }, None) => {
+            (LineRef::Axis { through, along: axis, positive }, None) => {
                 // The axis taken onto the face's plane: its part along the face, through the
                 // origin's foot on the plane.
                 let square = || DocError::Invalid(format!("reference {} is an axis square to the face: pick an axis along it", k + 1));
                 let l = hole_lines::axis_on_plane((*through).into(), (*axis).into(), o3, n3).ok_or_else(square)?;
                 let (point, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
-                ReferenceLine { point, along, toward: across * hole_side(point, across) }
+                // On the axis no side is saved: the positive one, however the face lies, so that a
+                // distance raised from 0 moves the hole the same way each time (#34880 review).
+                // Pinned by `a_hole_on_an_axis_leaves_it_toward_the_positive_side`.
+                let side = hole_lines::side_of_or(at.into(), l.point, l.across, (*positive).into(), (size * 1e-9).max(1e-9));
+                ReferenceLine { point, along, toward: across * side }
             }
             (LineRef::Edge(..), None) => return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1))),
         };
@@ -446,7 +454,10 @@ pub fn line_refs<'a>(references: &[crate::HoleReference], names: &'a [String], c
         .iter()
         .enumerate()
         .map(|(i, r)| match r.datum.and_then(crate::HoleDatum::axis) {
-            Some(axis) => LineRef::Axis { through: datum_origin(carry), along: carry.map_or(axis, |m| crate::apply_vector(m, axis)) },
+            Some(axis) => {
+                let turned = |v: Vec3| carry.map_or(v, |m| crate::apply_vector(m, v));
+                LineRef::Axis { through: datum_origin(carry), along: turned(axis), positive: turned(Vec3::new(1.0, 1.0, 1.0)) }
+            }
             None => LineRef::Edge(r.edge.0, names.get(i).map(String::as_str)),
         })
         .collect()
@@ -598,23 +609,37 @@ fn nearest_with_edges<'a>(near: &[Near<'a>], picks: &[Pick]) -> Option<(&'a Mode
 fn body_of_edges<'a>(st: &'a ModelState, at: Vec3, picks: &[Pick], scope: &[String]) -> Result<Option<&'a ModelBody>> {
     let mut near = bodies_near(st, at, |b| in_scope(scope, &b.name))?;
     let cut = nearest_with_edges(&near, picks);
+    // How far a body's edges pass from the picks without a name, at most.
+    let gap = |b: &ModelBody| {
+        let unnamed = picks.iter().filter(|(_, name)| name.is_none_or(str::is_empty));
+        let far = |&(p, _): &Pick| b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)).ok().flatten().map_or(f64::INFINITY, |(_, d)| d);
+        unnamed.map(far).fold(0.0, f64::max)
+    };
+    let mut closer_than = None;
     if let Some((b, HasEdges::AtPoints)) = cut {
         // A pick without a name is found within a reach that can span a thin body: the edge is
         // the cut body's only where no other body has one closer to the pick.
-        let gap = |b: &ModelBody| {
-            let unnamed = picks.iter().filter(|(_, name)| name.is_none_or(str::is_empty));
-            let far = |&(p, _): &Pick| b.body.nearest_edge(p, (b.body.size() * 1e-4).max(1e-6)).ok().flatten().map_or(f64::INFINITY, |(_, d)| d);
-            unnamed.map(far).fold(0.0, f64::max)
-        };
         let most = gap(b) - (b.body.size() * 1e-4).max(1e-6);
         if most <= 0.0 || !st.bodies.iter().any(|o| !o.body.is_mesh() && gap(o) < most) {
             return Ok(Some(b));
         }
+        closer_than = Some(most);
     }
     let by_name = matches!(cut, Some((_, HasEdges::ByName)));
     near.extend(bodies_near(st, at, |b| !in_scope(scope, &b.name) && (!by_name || has_edges(b, picks) == HasEdges::AtPoints))?);
     // in the design's order, which decides between bodies that are alike in all else
     near.sort_by_key(|(i, _, _)| *i);
+    // Of the bodies nearest at `at`, those with an edge closer to the picks come first: the cut
+    // body has one within reach too, and would be taken again as the first that has any (#34880
+    // review). Pinned by `a_reference_edge_beside_an_axis_is_the_closer_bodys`.
+    if let Some(gap_of_cut) = closer_than {
+        let nearest = near.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
+        let closer: Vec<Near> =
+            near.iter().copied().filter(|(_, d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6) && gap(b) < gap_of_cut).collect();
+        if let Some((b, HasEdges::AtPoints)) = nearest_with_edges(&closer, picks) {
+            return Ok(Some(b));
+        }
+    }
     let found = match nearest_with_edges(&near, picks) {
         Some((_, has)) if by_name && has != HasEdges::AtPoints => cut,
         any => any,

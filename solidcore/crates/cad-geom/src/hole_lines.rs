@@ -71,7 +71,7 @@ pub fn edge_on_plane(
 /// The design axis through `through` along `axis` taken onto the plane through `origin` with unit
 /// `normal`: its part along the plane, through the foot of `through`. `None` where the axis is
 /// square to the plane (its part along the plane is not a direction the axis has), or an input
-/// is not finite.
+/// is not finite. The length of `axis` does not matter.
 #[must_use]
 pub fn axis_on_plane(
     through: [f64; 3],
@@ -82,6 +82,7 @@ pub fn axis_on_plane(
     if ![through, axis, origin, normal].into_iter().all(finite) {
         return None;
     }
+    let axis = unit(axis)?;
     let along = unit(sub(axis, scaled(normal, dot(axis, normal))))?;
     if dot(along, axis).abs() <= 1e-6 {
         return None;
@@ -102,6 +103,23 @@ pub fn side_of(at: [f64; 3], point: [f64; 3], across: [f64; 3]) -> f64 {
         -1.0
     } else {
         1.0
+    }
+}
+
+/// [`side_of`] for a line that `at` may lie on: there, within `tol` of it, the side `positive`
+/// points to (the one `across` points to where it points to neither).
+#[must_use]
+pub fn side_of_or(
+    at: [f64; 3],
+    point: [f64; 3],
+    across: [f64; 3],
+    positive: [f64; 3],
+    tol: f64,
+) -> f64 {
+    if dot(sub(at, point), across).abs() > tol {
+        side_of(at, point, across)
+    } else {
+        side_of(positive, [0.0; 3], across)
     }
 }
 
@@ -167,6 +185,33 @@ mod tests {
             (x.point, x.along, x.across),
             ([0.0, 0.0, 10.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0])
         );
+    }
+
+    /// The length of an axis' direction does not matter: along X at 1e-8 and at 1e8 it lies on a
+    /// face as at 1, and one 1e-7 off the normal is square to the face at each of the three.
+    #[test]
+    fn an_axis_of_any_length_lies_on_the_face_or_is_square_to_it() {
+        let (o, n) = ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0]);
+        for by in [1e-8, 1.0, 1e8] {
+            let l = axis_on_plane([0.0; 3], [by, 0.0, 0.0], o, n).unwrap();
+            assert_eq!(l.along, [1.0, 0.0, 0.0], "{by}");
+            assert!(
+                axis_on_plane([0.0; 3], [1e-7 * by, 0.0, by], o, n).is_none(),
+                "{by}"
+            );
+        }
+    }
+
+    /// A point on a line takes the side the positive direction points to, whichever way `across`
+    /// runs; one off the line keeps its own.
+    #[test]
+    fn a_point_on_the_line_takes_the_positive_side() {
+        let all = [1.0; 3];
+        for across in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]] {
+            let side = |x: f64| side_of_or([x, 5.0, 0.0], [0.0; 3], across, all, 1e-9) * across[0];
+            assert_eq!((side(0.0), side(-1e-12)), (1.0, 1.0), "{across:?}");
+            assert_eq!((side(3.0), side(-3.0)), (1.0, -1.0), "{across:?}");
+        }
     }
 
     /// Two edges along X and Y cross; two along X do not; a drill turned over differs from itself.

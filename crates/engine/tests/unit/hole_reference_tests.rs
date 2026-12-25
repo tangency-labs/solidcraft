@@ -2297,6 +2297,50 @@ fn a_reference_edge_on_a_thin_sheet_is_not_taken_from_the_body_under_it() {
     }
 }
 
+/// #34880 review: the edge of a pick beside an axis is that of the body it lies on, though the
+/// cut body has another within reach of it. C is let into A's top, set in by 0.4 mm, their tops at
+/// z = 10 alike. The cylinder cuts A, 9.6 mm from C's edge at x = 0.4 and 10 mm from the X axis:
+/// about (10, 10). Taken from A's own edge at x = 0 it stood at x = 9.6.
+#[test]
+fn a_reference_edge_beside_an_axis_is_the_closer_bodys() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0.4, 0.4, 5], "operation": "new", "body_name": "C"}));
+    let references = json!([{"edge": [0.4, 15, 10], "distance": 9.6}, {"axis": "x", "distance": 10}]);
+    let cylinder =
+        json!({"base": [10, 10, 10], "axis": [0, 0, -1], "radius": 2, "height": 3, "operation": "cut", "targets": ["A"], "references": references});
+    run(&mut s, "solid.cylinder", cylinder);
+    body_bored_at(&s, "A", [10.0, 10.0, 9.0], 2.0);
+    let c = volume_of(&s, "C");
+    assert!((c - 6000.0).abs() < 1e-6, "C is left whole: {c}");
+}
+
+/// #34880 review: a hole on an axis leaves it toward the design's positive side when its distance
+/// is raised, on the top of a plate about the origin and on its underside. `gap` = 0 puts the hole on
+/// the Y axis, 7 mm from the X axis on the side it was picked; `gap` = 12 mm takes it to x = 12. A
+/// hole put off the axis keeps its own side, also through 0: from x = -5 to -12. On the top the
+/// first went to x = -12.
+#[test]
+fn a_hole_on_an_axis_leaves_it_toward_the_positive_side() {
+    for (z, down) in [(10.0, -1.0), (0.0, 1.0)] {
+        for (x, d, want) in [(0.0, "0 mm", 12.0), (-5.0, "5 mm", -12.0)] {
+            let mut s = Session::default();
+            run(&mut s, "parameters.add", json!({"name": "gap", "expression": d}));
+            run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "A"}));
+            let references = json!([{"axis": "y", "distance": "gap"}, {"axis": "x", "distance": 7}]);
+            run(&mut s, "solid.hole", json!({"position": [x, 8, z], "direction": [0, 0, down], "diameter": 4, "depth": 4, "references": references}));
+            let mid = z + down;
+            body_bored_at(&s, "A", [x, 7.0, mid], 2.0);
+            if x < 0.0 {
+                run(&mut s, "parameters.change", json!({"name": "gap", "expression": "0 mm"}));
+                body_bored_at(&s, "A", [0.0, 7.0, mid], 2.0);
+            }
+            run(&mut s, "parameters.change", json!({"name": "gap", "expression": "12 mm"}));
+            body_bored_at(&s, "A", [want, 7.0, mid], 2.0);
+        }
+    }
+}
+
 /// #34880 review: the same for whatever else takes references, each as 0.70.0 builds it on
 /// [`block_on_plate`]: a hole and a cone that cut A from B's edges, a cylinder on B joined to A,
 /// upwards (a lump of A's own) and down through A, and a cylinder that names no body where B is

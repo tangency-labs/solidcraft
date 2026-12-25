@@ -919,6 +919,36 @@ fn a_reference_edge_without_its_name_is_found_where_its_part_is_shown() {
     }
 }
 
+/// #34880 review: a kept edge without its name is looked up where its part is shown on every
+/// change, too. The cylinder stands `gap` = 5 mm in from the right edge (x = 50) of a plate moved
+/// 100 mm along +x, and on the X axis. Opened with the edge's name gone, the marker is at x = 145;
+/// `gap` set to 12 mm meanwhile takes it to 138. The edge's point, in the part's frame once it
+/// was found where it was saved, was looked up in the world, and the marker stayed.
+#[test]
+fn a_kept_edge_without_its_name_follows_a_parameter_on_a_moved_part() {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name": "gap", "expression": "5 mm"})).unwrap();
+    h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 50, "width": 40, "height": 10, "body_name": "Top"})).unwrap();
+    let refs = json!([{"edge": [50, 20, 10], "distance": "gap"}, {"axis": "x", "distance": 20}]);
+    h.app
+        .run("solid.cylinder", json!({"base": [45, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": refs}))
+        .unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let occurrence = h.app.session.doc.occurrences[0].id;
+    h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [100, 0, 0]})).unwrap();
+    let f = std::sync::Arc::make_mut(&mut h.app.session.doc).features.iter_mut().find(|f| f.id == id).unwrap();
+    f.edge_names.clear();
+    h.settle();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+    h.frames(4);
+    let at = |h: &Harness| h.app.dialog.as_ref().and_then(crate::hole_refs::place).unwrap();
+    assert!((at(&h).x - 145.0).abs() < 1e-6, "opened 5 mm in from the edge: {:?}", at(&h));
+    h.app.run("parameters.change", json!({"name": "gap", "expression": "12 mm"})).unwrap();
+    h.frames(4);
+    assert!((at(&h).x - 138.0).abs() < 1e-6 && (at(&h).y - 20.0).abs() < 1e-6, "the marker follows gap: {:?}", at(&h));
+}
+
 /// #34880 review: the Hole dialog measures its references on the bodies the hole cuts, as
 /// evaluation does, not on another body over the same place. Plate B (100 x 60 x 10) and plate A
 /// (100 x 40 x 10, made first) lie in the same place, their front edges and tops in one. A hole

@@ -78,6 +78,10 @@ pub struct Refs {
     /// finds each edge by its name, not by the point saved for it, which a parameter change may
     /// have moved off the edge (#34880 review).
     kept_names: Vec<String>,
+    /// Where each kept reference's edge is shown in the world. `kept` holds the point to send,
+    /// which for an edge found nowhere is the saved one, in its component's frame ([`as_saved`]):
+    /// looked up from there, the edge would not be found again (#34880 review).
+    kept_world: Vec<Vec3>,
     /// What decided the drill when `kept_at` was found ([`drill_input`]): a direction edit with
     /// the placement and the design unchanged changes the face and frame the references are
     /// measured on, so the marker is placed again (#34880 review).
@@ -877,8 +881,24 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     let names = kept_names(refs, refs.kept.len());
     let frame = datum_world(s, component_of(s, d), &refs.kept);
     let scope = origin_scope(s, d);
-    let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref(), &scope);
+    let (sent, world) = (refs.kept.clone(), refs.kept_world.clone());
+    let mut looked_up = sent.clone();
+    for (r, at) in looked_up.iter_mut().zip(&world) {
+        r.edge.0 = *at;
+    }
+    let kept = references_now(s, p, Some(dir), &looked_up, &names, frame.as_ref(), &scope);
     let shown = p;
+    // What OK sends of `found`: an edge still where it was is sent as before. Pinned by
+    // `a_kept_edge_without_its_name_follows_a_parameter_on_a_moved_part`.
+    let keep = |refs: &mut Refs, mut found: Vec<HoleReference>| {
+        refs.kept_world = found.iter().map(|r| r.edge.0).collect();
+        for ((r, was), sent) in found.iter_mut().zip(&world).zip(&sent) {
+            if r.edge.0 == *was {
+                r.edge = sent.edge;
+            }
+        }
+        refs.kept = found;
+    };
     if unmoved {
         // the marker taken onto the face where it is now, as opening the editor takes it
         // (`hole_start`): a parameter that moved the face would leave it at the old height,
@@ -894,7 +914,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
             set_place(d, q);
         }
         if let Some(refs) = refs_mut(d) {
-            refs.kept = kept;
+            keep(refs, kept);
             // the point the marker shows: unplaced, it stays where it was, and the next sync
             // tries the placement again rather than measuring a new offset from it (#34880 review)
             refs.kept_at = now.or(Some(shown));
@@ -923,7 +943,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         }
     }
     if let Some(refs) = refs_mut(d) {
-        refs.kept = kept;
+        keep(refs, kept);
         refs.kept_at = Some(p);
         refs.kept_revision = Some(s.revision);
         refs.kept_drill = drill;
@@ -997,10 +1017,12 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, f: &solidcraft_engine::doc::F
         if let Some(p) = now {
             set_place(d, p);
         }
+        let world = found.iter().map(|r| r.edge.0).collect();
         let kept = as_saved(f, found, &shown, references);
         let drill = drill_input(d);
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
+            refs.kept_world = world;
             refs.kept_at = now.or(at);
             refs.kept_revision = now.map(|_| s.revision);
             refs.kept_drill = drill;
