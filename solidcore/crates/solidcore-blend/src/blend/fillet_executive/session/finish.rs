@@ -57,7 +57,7 @@ use crate::geom::tol::approx_tol3d;
 use crate::kernel::Kernel;
 use crate::surface::procedural_blend::NetScope;
 use crate::topology::brep::{p1, p3};
-use crate::topology::{Brep, BrepId, EdgeId};
+use crate::topology::{Brep, BrepId, EdgeId, VertexId};
 use std::collections::BTreeSet;
 
 /// (#29989) the session's lists of bands that cross past their ends, meet at free ends and
@@ -191,7 +191,7 @@ pub(crate) struct OpenInput {
     kept: Option<SolidError>,
 }
 
-type InputEdge = (Vec<Option<crate::topology::VertexId>>, usize);
+type InputEdge = (Vec<Option<VertexId>>, usize);
 
 /// A lamina edge's curve, the interval between its vertices and its tolerance.
 type BoundaryPiece = (
@@ -802,7 +802,21 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
                 .into_iter()
                 .filter(|v| !vertices_before.contains(v))
                 .collect();
-            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)
+            crate::boolean::merge::p1::place_vertices_on_face_corners(k, target, &vertices, env)?;
+            // (#33644) and, once they stand where they stay, they and the vertices their edges
+            // lead to cover their own distances from their edges' ends and their faces: an edge
+            // joined there was measured where its own curve ends
+            let mut joined: BTreeSet<VertexId> = BTreeSet::new();
+            for &v in &vertices {
+                joined.insert(v);
+                for e in crate::topology::vertex::edges(target, v, None)? {
+                    joined.extend(crate::topology::edge::other_vertex(target, e, Some(v))?);
+                }
+            }
+            for v in joined {
+                crate::topology::vertex::cover_ends_and_faces(k, target, v)?;
+            }
+            Ok(())
         });
         let cleared = self.clear_deleted_edges(&before);
         result.and(cleared)

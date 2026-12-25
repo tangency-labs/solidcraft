@@ -1,6 +1,6 @@
 # Building and running
 
-Use Rust and Cargo 1.95 or newer, as declared in the workspace manifest. Check
+Use Rust and Cargo 1.98 or newer, as declared in the workspace manifest. Check
 which tools your shell will run with `rustc --version` and `cargo --version`.
 If Cargo reports that resolver `3` is invalid, it is too old to read the
 workspace manifest. When using rustup on Linux or macOS, check that

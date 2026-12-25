@@ -1041,6 +1041,83 @@ fn open_cylinder() -> (Body, Order, Record, usize, usize) {
     (wall, o, r, circle, seam)
 }
 
+/// The closed cubic spline at height `z` through `n` points spaced evenly round the circle of
+/// radius `r` about z, the first at `first` steps of 2 pi / n.
+///
+/// With t = 2 pi / n, a uniform cubic B-spline is (P0 + 4 P1 + P2) / 6 at the knot of its control
+/// point P1, so control points t apart on a circle of radius 6 r / (4 + 2 cos t) meet the
+/// points. Clamped at its two ends, its control points are its start, (2 P0 + P1) / 3, P1 to
+/// P(n-1), (P(n-1) + 2 Pn) / 3 and its end.
+#[allow(clippy::disallowed_methods)] // the test's construction, not ops computing geometry
+fn spline_ring(r: f64, n: u32, first: f64, z: f64) -> Curve {
+    let step = 2.0 * PI / f64::from(n);
+    let c = 6.0 * r / (4.0 + 2.0 * det::cos(step));
+    let control = |i: u32| {
+        let a = (f64::from(i % n) + first) * step;
+        [c * det::cos(a), c * det::sin(a)]
+    };
+    let mix = |parts: &[(f64, u32)]| {
+        let mut p = [0.0, 0.0, z, 1.0];
+        for &(w, i) in parts {
+            let q = control(i);
+            p[0] += w * q[0];
+            p[1] += w * q[1];
+        }
+        p
+    };
+    let (third, sixth) = (1.0 / 3.0, 1.0 / 6.0);
+    let end = mix(&[(sixth, n - 1), (4.0 * sixth, 0), (sixth, 1)]);
+    let mut points = vec![end, mix(&[(2.0 * third, 0), (third, 1)])];
+    points.extend((1..n).map(|i| mix(&[(1.0, i)])));
+    points.push(mix(&[(third, n - 1), (2.0 * third, 0)]));
+    points.push(end);
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..n).map(f64::from));
+    knots.extend([f64::from(n); 4]);
+    Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }
+}
+
+/// #36885: a spline ring through 17 or 33 points (the last on the first) at the height d on a
+/// tube of radius R = 20 and height h = 20 cuts it in two there, also at 0.035 R and 0.04 R from
+/// its edge, and from a start on the wall's seam or half a step beside it. The ring lies a little
+/// inside the wall between its points, but at the height d throughout, and drops along the
+/// wall's normals, which are level. So the areas are 2 pi R d and 2 pi R (h - d), each within
+/// the tolerance's band along the cut, 2 pi R times the tolerance, twice for the fit's two ends.
+#[test]
+fn a_spline_ring_close_to_a_tubes_edge_cuts_the_tube_in_two() {
+    let (r, h) = (20.0, 20.0);
+    let solid = make_cylinder([0.0; 3], r, h).unwrap();
+    let (_, order) = solid.to_record().unwrap();
+    let caps: Vec<usize> = (0..order.faces.len())
+        .filter(|&f| solid.face_plane_normal(&order, f).unwrap().is_some())
+        .collect();
+    let wall = remove_faces(&solid, &order, &caps).unwrap();
+    let round = 2.0 * PI * r;
+    let bound = 2.0 * round * TOL;
+    for n in [16, 32] {
+        for first in [0.0, 0.5] {
+            for d in [0.035 * r, 0.04 * r] {
+                let what = format!("{n} spans from {first} at {d}");
+                let chain = [vec![spline_ring(r, n, first, d)]];
+                // points of the wall opposite the seam, below and above the ring
+                let (below, above) = ([-r, 0.0, d / 2.0], [-r, 0.0, (d + h) / 2.0]);
+                let both = trim_by_dropped_curves(&wall, &chain, &[below, above], TOL).unwrap();
+                assert_eq!(both.counts().unwrap()[0], 2, "{what}: two faces");
+                for (point, want) in [(below, round * d), (above, round * (h - d))] {
+                    let kept = trim_by_dropped_curves(&wall, &chain, &[point], TOL).unwrap();
+                    assert_eq!(kept.counts().unwrap()[0], 1, "{what}: one face");
+                    let got = area(&kept);
+                    assert!((got - want).abs() < bound, "{what}: {got} against {want}");
+                }
+            }
+        }
+    }
+}
+
 /// Record edge `e`'s parameter at fraction `f` of its interval.
 fn param(r: &Record, e: usize, f: f64) -> f64 {
     let [lo, hi] = r.edges[e].interval;

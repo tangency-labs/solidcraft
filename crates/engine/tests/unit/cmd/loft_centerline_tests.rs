@@ -7,6 +7,7 @@
 
 use std::f64::consts::PI;
 
+use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
 use solidcraft_geom::Vec3Geom;
@@ -75,6 +76,49 @@ fn circles_lofted_along_a_quarter_circle_make_a_quarter_torus() {
     }
     let reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert!((volume(&reopened, "Elbow") - built).abs() < 1e-9 * want);
+}
+
+/// A centerline drawn in a 3D sketch is followed as its curves are, not as the lines between
+/// their display points. A line is the same loft as the same line drawn in 2D. An arc through the
+/// middles of the sections is the quarter torus of the first test, `250 pi^2` (the chords between
+/// its display points are corners, which the loft refuses).
+#[test]
+fn a_loft_along_a_3d_line_or_arc_centerline_builds_as_along_the_same_curve_in_2d() {
+    let mut s = setup();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Line2"}));
+    run(&mut s, "sketch.line", json!({"points": [[20, 0], [0, 20]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat", json!({"centerline": {"sketch": "Line2", "curves": ["l"]}})).unwrap();
+    run(&mut s, "sketch.create3d", json!({"name": "Line3"}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [0, 20, 0]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Flat3", json!({"centerline": {"sketch": "Line3", "curves": [line]}})).unwrap();
+    let (flat, flat3) = (volume(&s, "Flat"), volume(&s, "Flat3"));
+    assert!((flat3 - flat).abs() < 1e-9 * flat, "volume {flat3} vs {flat}");
+
+    let h = 20.0 * std::f64::consts::FRAC_1_SQRT_2;
+    run(&mut s, "sketch.create3d", json!({"name": "Arc3"}));
+    let arc =
+        run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, h, 0], "end": [0, 20, 0]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    loft(&mut s, ["Start", "End"], "Elbow3", json!({"centerline": {"sketch": "Arc3", "curves": [arc]}})).unwrap();
+    let want = 250.0 * PI * PI;
+    let built = volume(&s, "Elbow3");
+    assert!((built - want).abs() < 1e-3 * want, "volume {built} vs {want}");
+}
+
+/// A spline of a 3D sketch as the centerline is refused as it was, for the corners between the
+/// lines of its display points. The loft takes lines and arcs only, and the exact spline reached
+/// it as a spline, which it refused with another message.
+#[test]
+fn a_loft_along_a_3d_spline_centerline_is_refused_for_its_corners_as_before() {
+    let mut s = setup();
+    let points: Vec<[f64; 3]> = (0..=8).map(|i| f64::from(i) * PI / 16.0).map(|a| [20.0 * a.det_cos(), 20.0 * a.det_sin(), 0.0]).collect();
+    run(&mut s, "sketch.create3d", json!({"name": "Spline3"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": points}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let e = loft(&mut s, ["Start", "End"], "Elbow", json!({"centerline": {"sketch": "Spline3", "curves": [spline]}})).unwrap_err();
+    assert!(e.contains("a centerline with a corner"), "{e}");
 }
 
 /// A U bend: `Start` and `Far` are drawn on one plane, and the centerline is the half circle

@@ -402,6 +402,196 @@ fn a_closed_nonprismatic_mesh_converts_to_a_faceted_solid() {
     }
 }
 
+/// A closed 30 x 20 x 10 mm box whose edge `y = 0, z = 10` the top splits at x = 6 and 12 and the
+/// front at x = 18 and 24, the sides joined by four zero-area facets. It converts to the box, 6000
+/// mm3 and six planes, with Repair mesh first and without (#38555).
+#[test]
+fn a_box_with_a_strip_of_zero_area_facets_converts_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut doc = Document::default();
+        // The eight corners, then x = 6, 12, 18 and 24 along the split edge.
+        let positions = vec![
+            0., 0., 0., 30., 0., 0., 30., 20., 0., 0., 20., 0., 0., 0., 10., 30., 0., 10., 30., 20., 10., 0., 20., 10., 6., 0., 10., 12., 0., 10.,
+            18., 0., 10., 24., 0., 10.,
+        ];
+        let triangles = vec![
+            0, 3, 2, 0, 2, 1, 4, 6, 7, 1, 2, 6, 1, 6, 5, 2, 3, 7, 2, 7, 6, 3, 0, 4, 3, 4, 7, 0, 1, 5, 0, 5, 11, 0, 11, 10, 0, 10, 4, 6, 4, 8, 6, 8,
+            9, 6, 9, 5, 4, 10, 8, 8, 10, 11, 8, 11, 9, 9, 11, 5,
+        ];
+        doc.add_feature(
+            FeatureKind::MeshImport {
+                file: "strip-box.stl".into(),
+                meshes: vec![MeshData {
+                    name: "Mesh".into(),
+                    positions: positions.into(),
+                    triangles: triangles.into(),
+                    color: None,
+                    corner_normals: Default::default(),
+                    fan_diagonals: Default::default(),
+                }],
+            },
+            None,
+        )
+        .unwrap();
+        let mut s = Session::new(doc);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh(), "repair {repair}");
+        assert!(solid.validity().is_empty(), "repair {repair}");
+        let measurement = solidcraft_kernel::measure(solid).unwrap();
+        assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "repair {repair}");
+        assert!((measurement.volume - 6000.).abs() < 1e-6, "repair {repair}: {}", measurement.volume);
+    }
+}
+
+/// A mesh body "Mesh" of `facets`, each given by its corners, as an STL file of them reads: the
+/// coordinates to single precision, and the corners numbered where they first come.
+fn mesh_of_facets(facets: &[[[f64; 3]; 3]]) -> Session {
+    let mut corners: Vec<[f64; 3]> = Vec::new();
+    let mut triangles = Vec::new();
+    for corner in facets.iter().flatten().map(|corner| corner.map(|c| f64::from(c as f32))) {
+        let at = corners.iter().position(|c| *c == corner).unwrap_or_else(|| {
+            corners.push(corner);
+            corners.len() - 1
+        });
+        triangles.push(u32::try_from(at).unwrap());
+    }
+    let mut doc = Document::default();
+    doc.add_feature(
+        FeatureKind::MeshImport {
+            file: "public-safe-facets.stl".into(),
+            meshes: vec![MeshData {
+                name: "Mesh".into(),
+                positions: corners.into_iter().flatten().collect(),
+                triangles: triangles.into(),
+                color: None,
+                corner_normals: Default::default(),
+                fan_diagonals: Default::default(),
+            }],
+        },
+        Some("Imported mesh"),
+    )
+    .unwrap();
+    Session::new(doc)
+}
+
+/// A closed 30 x 20 x 10 mm box whose edge `y = 20, z = 10` the top splits at x = 4.35, 13.8,
+/// 16.95 and 27.45 and the back at x = 4.35, 4.8 and 13.5: the two sides share the split point at
+/// 4.35, so the stretch from 0 to it has four facets, two of them of no area. The repair takes the
+/// two with area off it and fills the hole with a notch, the tetrahedron of that stretch,
+/// `(15, 10, 10)` and `(30, 20, 0)`. The order of the facets matters.
+const BOX_THE_REPAIR_NOTCHES: [[[f64; 3]; 3]; 28] = [
+    [[13.8, 20., 10.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 10.], [13.5, 20., 10.], [4.8, 20., 10.]],
+    [[30., 20., 0.], [0., 20., 0.], [0., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 0.], [30., 0., 10.]],
+    [[15., 10., 10.], [13.8, 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [13.5, 20., 10.], [30., 20., 10.]],
+    [[16.95, 20., 10.], [0., 20., 10.], [13.8, 20., 10.]],
+    [[0., 20., 0.], [0., 0., 10.], [0., 20., 10.]],
+    [[27.45, 20., 10.], [0., 20., 10.], [16.95, 20., 10.]],
+    [[15., 10., 10.], [0., 20., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [16.95, 20., 10.], [13.8, 20., 10.]],
+    [[15., 10., 10.], [30., 20., 10.], [27.45, 20., 10.]],
+    [[15., 10., 10.], [0., 0., 10.], [30., 0., 10.]],
+    [[15., 10., 10.], [30., 0., 10.], [30., 20., 10.]],
+    [[0., 0., 0.], [30., 0., 10.], [0., 0., 10.]],
+    [[30., 0., 0.], [30., 20., 0.], [30., 20., 10.]],
+    [[0., 0., 0.], [0., 20., 0.], [30., 20., 0.]],
+    [[30., 20., 0.], [0., 20., 10.], [4.35, 20., 10.]],
+    [[30., 20., 0.], [4.8, 20., 10.], [13.5, 20., 10.]],
+    [[27.45, 20., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[0., 20., 0.], [0., 0., 0.], [0., 0., 10.]],
+    [[15., 10., 10.], [4.35, 20., 10.], [0., 20., 10.]],
+    [[15., 10., 10.], [27.45, 20., 10.], [16.95, 20., 10.]],
+    [[30., 20., 10.], [4.8, 20., 10.], [27.45, 20., 10.]],
+    [[30., 20., 0.], [4.35, 20., 10.], [4.8, 20., 10.]],
+    [[27.45, 20., 10.], [4.8, 20., 10.], [4.35, 20., 10.]],
+    [[0., 0., 0.], [30., 20., 0.], [30., 0., 0.]],
+];
+
+/// The solid "Mesh" of `s` is the closed 30 x 20 x 10 mm box: 6000 mm3 on six planes.
+fn assert_box_of_6000(s: &Session, case: &str) {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{case}: {:?}", s.model.results);
+    let state = s.model.state();
+    let solid = &state.body("Mesh").unwrap().body;
+    assert!(!solid.is_mesh(), "{case}");
+    assert!(solid.validity().is_empty(), "{case}");
+    assert_eq!(solid.face_count(), 6, "{case}");
+    let measurement = solidcraft_kernel::measure(solid).unwrap();
+    assert_eq!(measurement.merged.face_types.get("plane"), Some(&6), "{case}");
+    assert!((measurement.volume - 6000.).abs() < 1e-6, "{case}: {}", measurement.volume);
+}
+
+/// #38555: the repair cuts a notch of 1/3 x (4.35 x 10 / 2) x 10 = 72.5 mm3 into this box and the
+/// repaired mesh is refused for its open edges, so the mesh is converted as it was given: the
+/// whole box, 30 x 20 x 10 = 6000 mm3, as without the repair, never 5927.5 mm3 on nine faces.
+/// Reopened, the saved step gives the same.
+#[test]
+fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
+    for repair in [false, true] {
+        let mut s = mesh_of_facets(&BOX_THE_REPAIR_NOTCHES);
+        run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": repair}));
+        assert_box_of_6000(&s, &format!("repair {repair}"));
+        let cold = Session::new(Document::from_json(&s.doc.to_json()).unwrap());
+        assert_box_of_6000(&cold, &format!("repair {repair}, reopened"));
+    }
+}
+
+/// The repaired mesh is still the one converted where it converts: a 30 x 20 x 10 mm box, 6000 mm3
+/// on six planes, whose edge `y = 0, z = 10` the top splits at x = 10 and the front at x = 20, with
+/// two facets of no area between them and a facet of its bottom given twice. As given it is
+/// refused for the doubled facet, so only the repaired mesh can give the box.
+#[test]
+fn a_repaired_mesh_that_converts_is_the_one_converted() {
+    let [a, b, c, d] = [[0., 0., 0.], [30., 0., 0.], [30., 20., 0.], [0., 20., 0.]];
+    let [e, f, g, h] = [[0., 0., 10.], [30., 0., 10.], [30., 20., 10.], [0., 20., 10.]];
+    let (top, front) = ([10., 0., 10.], [20., 0., 10.]);
+    let facets = [
+        [a, d, c],
+        [a, c, b],
+        [e, g, h],
+        [g, e, top],
+        [g, top, f],
+        [b, c, g],
+        [b, g, f],
+        [c, d, h],
+        [c, h, g],
+        [d, a, e],
+        [d, e, h],
+        [a, b, f],
+        [a, f, front],
+        [a, front, e],
+        [e, front, top],
+        [top, front, f],
+        [a, c, b],
+    ];
+    let mut s = mesh_of_facets(&facets);
+    assert!(s.execute("mesh.convert", &json!({"body": "Mesh"})).is_err(), "the doubled facet is refused as given");
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "repair": true}));
+    assert_box_of_6000(&s, "repaired");
+}
+
+/// The box the repair notches, with a facet of its bottom given twice. The repair drops the second
+/// copy, which leaves that box, so the repaired mesh is refused for its open edges; the mesh as
+/// given is refused too, for the three edges of the doubled facet, which three facets share. The
+/// refusal is the repaired mesh's: it counts open edges, and the given mesh has none.
+#[test]
+fn a_mesh_refused_repaired_and_as_given_keeps_the_repaired_refusal() {
+    let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+    facets.push(facets[27]);
+    let mut s = mesh_of_facets(&facets);
+    let before = s.doc.to_json();
+    let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "repair": true})).unwrap_err().to_string();
+    assert!(refused.contains("mesh must be closed") && refused.contains("open edges"), "{refused}");
+    assert!(!refused.contains("found 0 open edges"), "{refused}");
+    assert_eq!(s.doc.to_json(), before, "a refused conversion leaves the design as it was");
+    let as_given = s.execute("mesh.convert", &json!({"body": "Mesh"})).unwrap_err().to_string();
+    assert!(as_given.contains("found 0 open edges, 3 non-manifold edges"), "{as_given}");
+}
+
 /// A 10 x 20 x 30 mm box mesh with its top missing, one side facet given twice and a stray
 /// facet beside it: what downloaded STL files often look like (#22922).
 fn damaged_box() -> Session {
@@ -828,6 +1018,167 @@ fn reconstruct_keeps_each_balls_side_of_the_rim_two_balls_share() {
         let got = volume(&mut s);
         assert!((got - exact).abs() < (mesh - exact).abs(), "{case}: {got} against {exact}, the mesh {mesh}");
     }
+}
+
+/// `n` points round z at `radius` and height `z`, the first along x.
+#[cfg(feature = "mesh-convert")]
+fn ring(n: usize, radius: f64, z: f64) -> Vec<[f64; 3]> {
+    (0..n)
+        .map(|i| {
+            let (sin, cos) = (std::f64::consts::TAU * i as f64 / n as f64).det_sin_cos();
+            [radius * cos, radius * sin, z]
+        })
+        .collect()
+}
+
+/// The facets of the side between two rings of as many points, facing out, or in for a hole.
+#[cfg(feature = "mesh-convert")]
+fn side(low: &[[f64; 3]], high: &[[f64; 3]], hole: bool) -> Vec<[[f64; 3]; 3]> {
+    let n = low.len();
+    let quads = (0..n).map(|i| (i, (i + 1) % n));
+    let facets = quads.flat_map(|(i, j)| [[low[i], low[j], high[j]], [low[i], high[j], high[i]]]);
+    facets.map(|[a, b, c]| if hole { [a, c, b] } else { [a, b, c] }).collect()
+}
+
+/// The facets of the flat face between two rings at one height, or inside `outer` alone, facing up or down.
+#[cfg(feature = "mesh-convert")]
+fn flat(outer: &[[f64; 3]], inner: &[[f64; 3]], up: bool) -> Vec<[[f64; 3]; 3]> {
+    let (n, m) = (outer.len(), inner.len());
+    let (mut i, mut j) = (0, 0);
+    let mut facets = Vec::new();
+    while i < n || j < m {
+        // on along the ring that is behind
+        if j < m && (i == n || (j + 1) * n <= (i + 1) * m) {
+            facets.push([outer[i % n], inner[(j + 1) % m], inner[j]]);
+            j += 1;
+        } else {
+            let from = inner.get(j % m.max(1)).copied().unwrap_or([0.0, 0.0, outer[0][2]]);
+            facets.push([outer[i], outer[(i + 1) % n], from]);
+            i += 1;
+        }
+    }
+    facets.into_iter().map(|[a, b, c]| if up { [a, b, c] } else { [a, c, b] }).collect()
+}
+
+/// The solid Reconstruct makes of `facets` at 0.05 mm: its planes, its cylinders, all its faces and its volume. It is
+/// valid, and nothing is said.
+#[cfg(feature = "mesh-convert")]
+fn reconstructed(facets: &[[[f64; 3]; 3]], case: &str) -> (usize, usize, usize, f64) {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    let mut triangles: Vec<u32> = Vec::new();
+    for p in facets.iter().flatten() {
+        let at = points.iter().position(|q| q == p).unwrap_or(points.len());
+        if at == points.len() {
+            points.push(*p);
+        }
+        triangles.push(at as u32);
+    }
+    let mesh = MeshData {
+        name: "Mesh".into(),
+        positions: points.concat().into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    let mut doc = Document::default();
+    doc.add_feature(FeatureKind::MeshImport { file: "part.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "method": "reconstruct", "tolerance": "0.05 mm"}));
+    assert_no_errors(&s);
+    let notes: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
+    assert!(notes.is_empty(), "{case}: {notes:?}");
+    let faces = {
+        let state = s.model.state();
+        let solid = &state.body("Mesh").unwrap().body;
+        assert!(!solid.is_mesh() && solid.validity().is_empty(), "{case}");
+        solidcraft_kernel::measure(solid).unwrap().merged.face_types
+    };
+    let of = |kind: &str| faces.get(kind).copied().unwrap_or(0);
+    (of("plane"), of("cylinder"), faces.values().sum(), volume(&mut s))
+}
+
+/// #39246: the corners of a nut's flats are on a cylinder about its bore, which was made of them: a washer. The same
+/// of a square plate under a round shaft, and of a hexagon socket in a round body.
+///
+/// A regular prism of `k` flats, `r` from its axis to its corners, has an end of `k r² sin(2π / k) / 2`.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_keeps_the_flats_round_a_bore_or_a_shaft() {
+    let prism = |k: usize, r: f64| 0.5 * k as f64 * r * r * (std::f64::consts::TAU / k as f64).det_sin_cos().0;
+    let circle = |r: f64| PI * r * r;
+    for k in [3, 4, 6, 8] {
+        // corners 10 from the axis, 8 high, and a bore or a shaft (12 high) of radius 4 in 24 steps
+        let (low, high) = (ring(k, 10.0, 0.0), ring(k, 10.0, 8.0));
+        let (bore, top) = (ring(24, 4.0, 0.0), ring(24, 4.0, 8.0));
+        let nut = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&nut, &format!("nut of {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 2, 1, k + 3), "nut of {k}");
+        let exact = (prism(k, 10.0) - circle(4.0)) * 8.0;
+        assert!((got - exact).abs() < 0.01, "nut of {k}: {got} against {exact}");
+
+        let end = ring(24, 4.0, 20.0);
+        let shaft = [side(&low, &high, false), flat(&low, &[], false), flat(&high, &top, true), side(&top, &end, false), flat(&end, &[], true)];
+        let (planes, cylinders, faces, got) = reconstructed(&shaft.concat(), &format!("shaft on {k}"));
+        assert_eq!((planes, cylinders, faces), (k + 3, 1, k + 4), "shaft on {k}");
+        let exact = prism(k, 10.0) * 8.0 + circle(4.0) * 12.0;
+        assert!((got - exact).abs() < 0.01, "shaft on {k}: {got} against {exact}");
+    }
+    // a square plate 10 thick under a shaft with a chamfer at its end, which is one patch with the shaft for a while:
+    // no cylinder tells yet how finely the part is meshed, only its circles do
+    let (low, high) = (ring(4, 18.76 * 2f64.sqrt(), 0.0), ring(4, 18.76 * 2f64.sqrt(), 10.0));
+    let [foot, rim, end] = [(14.4317, 10.0), (14.4317, 69.2775), (12.5507, 71.1585)].map(|(r, z)| ring(32, r, z));
+    let sides = [side(&low, &high, false), side(&foot, &rim, false), side(&rim, &end, false)].concat();
+    let part = [sides, flat(&low, &[], false), flat(&high, &foot, true), flat(&end, &[], true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&part, "chamfered shaft on a plate");
+    assert_eq!((planes, cylinders, faces), (7, 1, 9), "chamfered shaft on a plate");
+    let (r, q) = (14.4317, 12.5507);
+    let exact = 4.0 * 18.76 * 18.76 * 10.0 + circle(r) * 59.2775 + PI * 1.881 * (r * r + r * q + q * q) / 3.0;
+    assert!((got - exact).abs() < 0.5, "chamfered shaft on a plate: {got} against {exact}");
+    let (low, high) = (ring(48, 10.0, 0.0), ring(48, 10.0, 8.0));
+    let (socket, top) = (ring(6, 4.0, 0.0), ring(6, 4.0, 8.0));
+    let body = [side(&low, &high, false), side(&socket, &top, true), flat(&low, &socket, false), flat(&high, &top, true)].concat();
+    let (planes, cylinders, faces, got) = reconstructed(&body, "socket");
+    assert_eq!((planes, cylinders, faces), (8, 1, 9), "socket");
+    let exact = (circle(10.0) - prism(6, 4.0)) * 8.0;
+    assert!((got - exact).abs() < 0.01, "socket: {got} against {exact}");
+}
+
+/// A washer meshed coarsely is still a washer: 12 steps round both its circles, or one chord height for both, which
+/// gives the smaller one fewer steps (0.137 mm at 24 of radius 16, 0.152 at 8 of radius 2), or a least chord length, as
+/// OpenSCAD's own settings have it (12 degrees, 2 mm): 30 steps of radius 14.4, 3.01 mm each, and 8 of radius 2.5, 1.91
+/// mm each, which stand 0.190 mm off where the outer ones stand 0.079 off.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn reconstruct_reads_a_coarse_washer_as_round() {
+    for (n, outer, m, inner) in [(12, 10.0, 12, 4.0), (24, 16.0, 8, 2.0), (30, 14.4, 8, 2.5)] {
+        let (low, high) = (ring(n, outer, 0.0), ring(n, outer, 8.0));
+        let (bore, top) = (ring(m, inner, 0.0), ring(m, inner, 8.0));
+        let washer = [side(&low, &high, false), side(&bore, &top, true), flat(&low, &bore, false), flat(&high, &top, true)].concat();
+        let (planes, cylinders, faces, got) = reconstructed(&washer, &format!("{n} and {m} steps"));
+        assert_eq!((planes, cylinders, faces), (2, 2, 4), "{n} and {m} steps");
+        let exact = PI * (outer * outer - inner * inner) * 8.0;
+        assert!((got - exact).abs() < 0.01, "{n} and {m} steps: {got} against {exact}");
+    }
+}
+
+/// `reconstruct-nut-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the hexagon nut above converted
+/// with Reconstruct. 0.70.0 made it a washer, `π (10² - 4²) 8` = 2111.15 mm³ where the nut has 1676.34. Opened, it is
+/// shown as saved and said to come out differently; undo shows the rebuild, with its flats.
+#[test]
+fn a_nut_0_70_0_converted_to_a_washer_says_so_when_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/reconstruct-nut-0.70.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "as saved: {got}");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let got = volume(&mut s);
+    assert!((got - 2111.15).abs() < 0.01, "kept: {got}");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - 1676.34).abs() < 0.01, "rebuilt: {got}");
 }
 
 /// `reconstruct-two-balls-0.70.0.sc`, saved by SolidCraft 0.70.0 (`solidcraft-cli run --save`): the STL of balls of

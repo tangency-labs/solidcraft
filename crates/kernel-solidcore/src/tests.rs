@@ -651,6 +651,93 @@ fn reduced_rounds_of_a_thin_tube_start_from_the_size_the_refusal_names() {
     assert!(b.validity().is_empty(), "{:?}", b.validity());
 }
 
+/// #38866: a radius far wider than a strip builds (the round cuts across the strip beside its far
+/// corner and leaves a sliver), and a reduced fillet took it: 20.36 on a 32 x 7 x 5 strip, which
+/// left 0.0002 of its 1120 mm³. It now takes the largest radius whose rounds stay on both faces
+/// beside their edges, the size of the search's grid next under the narrower one (0.01 apart for
+/// these radii), and each round takes its whole section, (1 − π/4) r², off along its edge. A radius
+/// asked for itself is no reduced one, and is built as it was.
+#[test]
+fn a_reduced_round_stays_on_the_faces_beside_its_edge_where_the_widest_leaves_a_sliver() {
+    // as a design's evaluation builds a reduced fillet
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+    let strip = |l: f64, w: f64, h: f64| box_solid(Vec3::ZERO, Vec3::new(l, w, h)).unwrap();
+    let section = |r: f64| (1.0 - PI / 4.0) * r * r;
+    let plain = strip(32.0, 7.0, 5.0);
+    let edge = Vec3::new(8.0, 0.0, 5.0);
+    let sliver = measure(&fillet(&plain, &[edge], 20.36).unwrap()).unwrap().volume;
+    assert!(sliver > 0.0 && sliver < 1e-3, "asked for itself: {sliver}");
+
+    // bored through its end, clear of the round: 6 - 0.8 from the front
+    let bore = cylinder(Vec3::new(32.0, 6.0, -1.0), Vec3::Z, 0.8, 7.0).unwrap();
+    let bored = boolean(&plain, &bore, BoolOp::Cut).unwrap().unwrap();
+    // a wider block at its end, the fronts in one plane
+    let wide = box_solid(Vec3::new(32.0, 0.0, 0.0), Vec3::new(37.0, 8.0, 3.5)).unwrap();
+    let stepped = boolean(&strip(32.0, 4.0, 3.5), &wide, BoolOp::Union).unwrap().unwrap();
+    // both edges of the top, 7 wide: a round has half of it
+    let top = [edge, Vec3::new(8.0, 7.0, 5.0)];
+    for (name, body, edges, asked, largest, length) in [
+        ("plain", &plain, &[edge][..], 40.0, 4.99, 32.0),
+        ("standing", &strip(32.0, 5.0, 7.0), &[Vec3::new(8.0, 0.0, 7.0)][..], 40.0, 4.99, 32.0),
+        ("bored", &bored, &[edge][..], 40.0, 4.99, 32.0),
+        ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.5)][..], 30.0, 3.49, 37.0),
+        ("both top edges", &plain, &top[..], 40.0, 3.49, 64.0),
+    ] {
+        let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
+        for hint in [None, named] {
+            let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, hint).unwrap().unwrap();
+            assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}, {hint:?}: {radii:?}");
+            assert!(rounded.validity().is_empty(), "{name}: {:?}", rounded.validity());
+            let want = measure(body).unwrap().volume - section(largest) * length;
+            let got = measure(&rounded).unwrap().volume;
+            assert!(rel(got, want) < 1e-9, "{name}, {hint:?}: {got} vs {want}");
+        }
+    }
+}
+
+/// A reduced round that runs off one face beside its edge and stays on the other, that is just as
+/// wide as its faces, or that covers narrow facets on a thick body, leaves a part to use and keeps
+/// its size (#38866).
+#[test]
+fn a_reduced_round_that_still_touches_a_face_keeps_its_size() {
+    let _overflow = fillet_overflow_scope(FilletOverflow::RollPast);
+    // The area under a circle of radius r between the heights a and b over its centre.
+    let under = |r: f64, a: f64, b: f64| {
+        let f = |u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).det_asin());
+        f(b) - f(a)
+    };
+    // A strip 4 wide and 3 high that ends in a taller block (5 x 4 x 7): the round of 4 runs past the
+    // foot of the front, its centre 1 under it, and takes the top to its far edge.
+    let strip = box_solid(Vec3::ZERO, Vec3::new(32.0, 4.0, 3.0)).unwrap();
+    let block = box_solid(Vec3::new(32.0, 0.0, 0.0), Vec3::new(37.0, 4.0, 7.0)).unwrap();
+    let stepped = boolean(&strip, &block, BoolOp::Union).unwrap().unwrap();
+    // The four top edges of a square plate 20 wide and 5 high: the rounds of 10 meet in a point over
+    // its middle, and at the height u over their centres leave a square 2 sqrt(100 - u²) wide.
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 5.0)).unwrap();
+    let rim = [Vec3::new(10.0, 0.0, 5.0), Vec3::new(10.0, 20.0, 5.0), Vec3::new(0.0, 10.0, 5.0), Vec3::new(20.0, 10.0, 5.0)];
+    let dome = 4.0 * (100.0 * 5.0 - (1000.0 - 125.0) / 3.0);
+    // A block 10 x 10 and 50 high whose upright corner is cut by two narrow facets that meet at
+    // (9.7, 9.7), the cosine of the angle between their normals 0.42 / 0.58. The round of 82.3 runs
+    // from corner to corner of the block, its centre on the diagonal, `c` beyond both sides.
+    let corners = [(0.0, 0.0), (10.0, 0.0), (10.0, 9.0), (9.7, 9.7), (9.0, 10.0), (0.0, 10.0)];
+    let outline = Region2 { outer: Loop2::polygon(&corners.map(|(x, y)| Vec2::new(x, y))), holes: vec![] };
+    let faceted = extrude(&Plane::XY, &[outline], 0.0, 50.0).unwrap().pop().unwrap();
+    let half_cos = (0.5_f64 * (1.0 + 0.42 / 0.58)).sqrt();
+    let c = 82.3 / half_cos / 2f64.sqrt() - 9.7;
+    let covered = 50.0 * (under(82.3, c, c + 10.0) - 10.0 * c);
+    for (name, body, edges, asked, largest, want) in [
+        ("facets", &faceted, &[Vec3::new(9.7, 9.7, 10.0)][..], 200.0, 82.3, covered),
+        ("stepped", &stepped, &[Vec3::new(8.0, 0.0, 3.0)][..], 10.0, 4.0, 140.0 + 32.0 * under(4.0, 1.0, 4.0)),
+        ("plate", &plate, &rim[..], 40.0, 10.0, dome),
+    ] {
+        let named = fillet(body, edges, asked).err().and_then(|e| named_fit(&e.to_string()));
+        let (radii, rounded) = fillet_max_each(body, edges, asked, FilletTurn::Mitre, named).unwrap().unwrap();
+        assert!(radii.iter().all(|r| (r - largest).abs() < 1e-9), "{name}: {radii:?}");
+        let got = measure(&rounded).unwrap().volume;
+        assert!(rel(got, want) < 1e-6, "{name}: {got} vs {want}");
+    }
+}
+
 /// Edges that share no face get their own largest radius: a 2 mm fin's top edge takes at most
 /// its thickness, while a corner of the block it stands on, far from it, keeps the 4 asked for.
 /// Edges that limit each other (the post's four, sharing faces) still share one.
@@ -4082,6 +4169,109 @@ fn half_space_part_skips_half_box_sweep_when_wholly_on_one_side() {
     assert_eq!(cut_builds, 1, "crossing cut still builds half_box once");
 }
 
+/// The volumes of both halves of `body` at `plane`, 0 for none: [`half_space`] and [`half_space_part`] must agree,
+/// and every half pass the full check.
+fn half_volumes(body: &Body, plane: &Plane) -> [f64; 2] {
+    [true, false].map(|positive| {
+        let volume = |half: Option<Body>| {
+            half.map_or(0.0, |half| {
+                assert_eq!(half.validity(), Vec::<String>::new());
+                half.volume_at(0.0).unwrap()
+            })
+        };
+        let full = volume(half_space(body, plane, positive).unwrap().0);
+        assert_eq!(volume(half_space_part(body, plane, positive).unwrap()), full);
+        full
+    })
+}
+
+/// A plane 2e-5 inside a face of a 60 x 40 x 25 m block, twice the distance at which two faces touch, cuts a slab
+/// off: a billionth of the block's size, 7.6e-5, is no measure of what the kernel can hold. The slab is the face's
+/// area times 2e-5, near the origin and 200 m from it, at both ends of an axis and with the plane facing either way.
+/// A plane as far outside the face, or nearer it than the kernel tells apart, leaves the block whole.
+#[test]
+fn a_plane_a_hair_inside_a_large_block_cuts_a_slab_off() {
+    let d = Vec3::new(6e4, 4e4, 2.5e4);
+    let whole = 6e13;
+    for at in [Vec3::ZERO, Vec3::new(1e5, -2e5, 5e4)] {
+        let block = box_solid(at, at + d).unwrap();
+        for (axis, area) in [(Vec3::X, 1e9), (Vec3::Z, 2.4e9)] {
+            let ends = [at, at + axis * axis.dot(d)];
+            for (end, inward) in [(ends[0], axis), (ends[1], -axis)] {
+                for facing in [1.0, -1.0] {
+                    let cut = |depth: f64| {
+                        let plane = Plane::from_normal(end + inward * depth, inward * facing).unwrap();
+                        let [towards, away] = half_volumes(&block, &plane);
+                        if at == Vec3::ZERO {
+                            // the box sized from the body cuts the same slab
+                            let sized = half_space_body_sized(&block, &plane, true).unwrap().0.map_or(0.0, |half| half.volume_at(0.0).unwrap());
+                            assert!((sized - towards).abs() <= 1e-5 * towards, "{axis:?} {facing} {depth}: {sized}");
+                        }
+                        // the slab lies on the side the plane faces when it faces out of the block
+                        if facing < 0.0 { [towards, away] } else { [away, towards] }
+                    };
+                    for depth in [2e-5, 7.6e-5] {
+                        let [slab, rest] = cut(depth);
+                        assert!((slab / (area * depth) - 1.0).abs() < 1e-5, "{axis:?} {facing} {depth}: {slab}");
+                        assert!((rest + slab - whole).abs() < 1e-9 * whole, "{axis:?} {facing} {depth}: {rest}");
+                    }
+                    for depth in [0.0, 5e-6, -2e-5] {
+                        assert_eq!(cut(depth), [0.0, whole], "{axis:?} {facing} {depth}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// A split of a 60 m block 2e-5 inside its top, stopped at the kernel's checks: at a spread of them, and at every one
+/// of the last hundred, where the second half is checked and its volume measured. The slab is never given as nothing
+/// because the work was stopped.
+#[test]
+fn a_thin_slab_split_stopped_anywhere_says_so() {
+    let d = Vec3::new(6e4, 4e4, 2.5e4);
+    let plane = Plane::from_normal(Vec3::new(0.0, 0.0, d.z - 2e-5), Vec3::Z).unwrap();
+    let split = |polls: u64| {
+        let block = box_solid(Vec3::ZERO, d).unwrap();
+        let (half, spent) = crate::within_polls(polls, || half_space_part(&block, &plane, true));
+        match half {
+            Ok(half) => {
+                let volume = half.unwrap_or_else(|| panic!("check {polls}: the split left nothing")).volume_at(0.0).unwrap();
+                assert!((volume / 48000.0 - 1.0).abs() < 1e-5, "check {polls}: {volume}");
+            }
+            Err(e) => assert!(spent, "check {polls}: {e}"),
+        }
+        spent
+    };
+    // the first number of checks the split is done within
+    let (mut stopped, mut done) = (0, 1);
+    while split(done) {
+        (stopped, done) = (done, 2 * done);
+    }
+    while done - stopped > 1 {
+        let middle = stopped + (done - stopped) / 2;
+        if split(middle) { stopped = middle } else { done = middle }
+    }
+    assert!(done > 100, "{done}");
+    for polls in (1..done).step_by((done / 20).max(1) as usize).chain(done - 100..done) {
+        assert!(split(polls), "done within {polls} checks, and not within {stopped}");
+    }
+}
+
+/// A plane that leans by a billionth of a radian, as a computed one can, runs out through the top of a 60 m block: it
+/// leaves a wedge that thins out to nothing, which no boolean can hold. The block stays whole, as with a plane that
+/// touches it, and is not refused.
+#[test]
+fn a_plane_leaning_by_rounding_leaves_a_large_block_whole() {
+    let d = Vec3::new(6e4, 4e4, 2.5e4);
+    let block = box_solid(Vec3::ZERO, d).unwrap();
+    for lean in [1e-9, -1e-9] {
+        // through the middle of the top, 3e-5 past it at one end and 3e-5 short of it at the other
+        let plane = Plane::from_normal(Vec3::new(3e4, 2e4, d.z), Vec3::new(lean, 0.0, 1.0)).unwrap();
+        assert_eq!(half_volumes(&block, &plane), [0.0, 6e13], "{lean}");
+    }
+}
+
 #[test]
 fn half_space_part_refuses_non_finite_plane_like_half_space() {
     let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
@@ -6124,6 +6314,12 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
     assert!(!shell.to_string().contains("a smaller distance may work"), "{shell}");
     let draft = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftConeCloses));
     assert!(draft.to_string().contains("a drafted cone would close within the face"), "{draft}");
+    // A drafted plane that would tip past square to the pull names the largest angle that fits (#29743).
+    let tipped = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftLeansPastSquare { largest: 0.5 }));
+    assert!(tipped.to_string().contains("a draft angle of at most 28.6478° keeps it below"), "{tipped}");
+    // Rounded toward zero, so a limit just under 85° is not shown as 85°, which is past it.
+    let just_under = crate::offset_backend::refused("draft", None, refusal(OffsetRefusal::DraftBeyondHinge { largest: 85f64.to_radians() - 1e-12 }));
+    assert!(just_under.to_string().contains("the face can turn by at most 84.9999°"), "{just_under}");
     let no_room = crate::offset_backend::refused("offset faces", None, SmError::NoRoom);
     assert!(no_room.to_string().contains("the face may move in too far"), "{no_room}");
 }
@@ -6834,6 +7030,34 @@ fn bench_nurbs_heavy_ops() {
             std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
         }
     }
+}
+
+/// #33132: a deterministic `ops_body_unkept_read` conversion refusal must settle the body's ops
+/// cell and produce a `complete()` `RunningOn` table so callers cache it instead of repeating the
+/// conversion on every hover, while a transient cancellation (`Stop`) still leaves the table
+/// incomplete so a later hover retries.
+#[test]
+fn running_on_settles_a_deterministic_ops_conversion_refusal_and_keeps_cancellation_incomplete() {
+    let ball = sphere(Vec3::ZERO, 12.0).unwrap();
+    let rod = cylinder(Vec3::new(0.0, 0.0, -20.0), Vec3::Z, 5.0, 40.0).unwrap();
+    let cut = boolean(&ball, &rod, BoolOp::Cut).unwrap().unwrap();
+
+    // Deterministic conversion refusal (edge tolerance past solidcore-ops' limit): RunningOn::of
+    // settles the refusal on the body's ops cell and returns a complete table.
+    let mut rec = cut.try_record().unwrap().clone();
+    rec.edges[0].tolerance = 2.0;
+    let refused = Body::from_record(rec).unwrap();
+    assert!(!refused.ops_settled(), "ops cell starts unsettled");
+    let table = RunningOn::of(&refused);
+    assert!(table.complete(), "a deterministic ops conversion refusal must produce a complete table");
+    assert!(refused.ops_settled(), "the deterministic refusal must be remembered on the ops cell");
+
+    // Transient cancellation during crease_closings leaves the table incomplete.
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let cancelled = stop.within(|| RunningOn::of(&cut));
+    assert!(!cancelled.complete(), "a cancelled crease query must leave RunningOn incomplete");
+    assert!(RunningOn::of(&cut).complete(), "an uncancelled query on the same body is complete");
 }
 
 /// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:

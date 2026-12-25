@@ -213,6 +213,24 @@ impl PackRule {
         })
     }
 
+    /// The rule's lengths that put a number without a unit beside one that has it (`Thickness + 0.02`),
+    /// by field name: that number would be read in the unit of whichever design the rule goes into.
+    pub fn lengths_without_a_unit(&self) -> Vec<&'static str> {
+        let unknown = |n: &str| Err(crate::DocError::Expr(format!("unknown parameter `{n}`")));
+        // The rule's own thickness: a value may have none at another. A thickness that reads a
+        // design's parameter is not known here, and 1 mm stands in for it.
+        let own = expr::eval_with(&self.rule.thickness, &unknown).and_then(|v| v.to_kind(expr::Kind::Length));
+        let thickness = expr::Value::length(own.unwrap_or(1.0));
+        let with_thickness = |n: &str| if n == "Thickness" { Ok(thickness) } else { unknown(n) };
+        let fields = self.rule.fields().into_iter().filter(|(.., kind)| *kind == expr::Kind::Length);
+        // One that doesn't work out here (an empty one, or one that reads a design's parameter) says
+        // nothing of its numbers.
+        fields
+            .filter(|(_, e, _)| expr::eval_with(e, &with_thickness).is_ok() && expr::eval_with_units_given(e, &with_thickness).is_none())
+            .map(|(key, ..)| key)
+            .collect()
+    }
+
     /// The minimum inside radius for a sheet `thickness` mm thick, when one is published.
     pub fn min_bend_radius_mm(&self, thickness: f64) -> Option<f64> {
         if self.min_bend_radius.is_empty() {

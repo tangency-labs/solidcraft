@@ -1612,7 +1612,8 @@ pub struct CreateResult {
     /// It, when its boundary leaves the sheet's drawing space; it isn't moved back in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<OutsideResult>,
-    /// A projected view lined up on the other side of its parent than the one asked for.
+    /// A projected view lined up on the other side of its parent than the one asked for, or a flat pattern
+    /// view whose perforations have more holes than a sheet draws.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

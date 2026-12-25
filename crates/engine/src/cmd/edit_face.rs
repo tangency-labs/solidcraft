@@ -426,8 +426,8 @@ pub(super) fn picked_face(
             RebuildFace::Point(at) => {
                 let picked = crate::frames::picked_world(*at, 0);
                 let seen = picked.unwrap_or(*at);
-                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
-                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let visible = || world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name));
+                let b = super::net_edits::face_near(visible(), seen).ok_or_else(|| super::net_edits::no_face_near(cmd, visible(), seen))?;
                 let own = match picked {
                     Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
                     None => *at,
@@ -443,6 +443,9 @@ pub(super) fn picked_face(
         }
     };
     let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    if mb.body.is_mesh() {
+        return Err(super::net_edits::mesh_has_no_faces(cmd, &shown));
+    }
     let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
     Ok(((model_name, at, mb, fi), shown))

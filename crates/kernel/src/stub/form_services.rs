@@ -183,6 +183,11 @@ pub mod form_cage {
         refused("Form control offset")
     }
 
+    /// Refused: no kernel measures whether a face's corners lie on one line.
+    pub fn on_one_line(corners: &[Vec3]) -> Result<bool> {
+        refused("Form face area check")
+    }
+
     /// Refused: no kernel fits a cubic tensor.
     pub fn fit_cubic_tensor(
         samples: &[Vec3],

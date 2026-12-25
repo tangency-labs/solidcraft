@@ -1932,7 +1932,7 @@ fn dimension_tool_measures_a_nested_component_hole() {
     click_paper(&mut h, 143.0, 180.0);
     click_paper(&mut h, 150.0, 192.0);
     let read = added_dimension(&mut h, &[]);
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
     assert!((number(&read["value"]) - 12.0).abs() < 1e-6, "{read}");
     assert_eq!(read["record"]["kind"]["radial"]["edge"]["path"], path, "{read}");
 }
@@ -1975,7 +1975,7 @@ fn dimension_tool_measures_a_nested_component_cylinder_outline() {
     let read = added_dimension(&mut h, &[]);
     assert_eq!(read["status"], "ok", "{read}");
     assert!((number(&read["value"]) - 12.0).abs() < 1e-6, "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
     assert_eq!(read["record"]["kind"]["cylinder"]["face"]["path"], json!([assembly, part]), "{read}");
 }
 
@@ -2195,7 +2195,7 @@ fn dimension_tool_dimensions_a_flat_pattern() {
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
     click_paper(&mut h, 200.0, 180.0);
     let read = added_dimension(&mut h, &before);
-    assert_eq!(read["text"], "Ø10.00", "{read}");
+    assert_eq!(read["text"], "⌀10.00", "{read}");
 }
 
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
@@ -2210,7 +2210,7 @@ fn dimension_tool_dimensions_a_holes_diameter() {
     click_paper(&mut h, 150.0, 192.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// A 30×20×10 box whose front and left top edges are filleted 2 mm, so that the fillets meet at
@@ -2289,7 +2289,7 @@ fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
     click_paper(&mut h, 135.0, 190.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø4.50", "{read}");
+    assert_eq!(read["text"], "⌀4.50", "{read}");
 
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 123.409, 178.409);
@@ -2444,7 +2444,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
     click_paper(&mut h, 100.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// A cone seen side on is dimensioned by its outline too: one of its outline lines, or both, gives
@@ -2615,7 +2615,7 @@ fn dimension_tool_dimensions_a_sphere_from_its_outline() {
         ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
     ];
     for (whole_or_part, make, outline, text) in
-        [("a whole ball", &ball[..], (135.0, 180.0), "SØ20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
+        [("a whole ball", &ball[..], (135.0, 180.0), "S⌀20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
     {
         for place in [(100.0f32, 200.0f32), (110.0, 160.0), (140.0, 215.0)] {
             let mut h = side_on_dimensioning(make, &[outline]);
@@ -2651,7 +2651,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
     click_paper(&mut h, 100.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// An outline line and an edge measure nothing the drawing has a dimension for: the second pick is
@@ -2668,7 +2668,7 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
     assert_eq!(status, tr!("ui.drawing_dimension_tool.measures_nothing"));
     click_paper(&mut h, 100.0, 180.0);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its ⌀");
 }
 
 /// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the
@@ -4107,6 +4107,63 @@ fn every_placed_annotation_drags_like_a_note() {
     assert!((h.app.session.drawing("drawing.inspect").unwrap().view_centre(right).unwrap() - centre).len() < 1e-9, "the view stays");
     h.app.run("edit.undo", json!({})).unwrap();
     assert!(h.app.session.drawing("drawing.inspect").unwrap().view(right).unwrap().label.as_ref().unwrap().offset.is_none(), "undo puts it back");
+}
+
+/// #39113: what a drag moves stays where the button came up, though the pointer went on in that same
+/// frame, as it does on a slow frame: a balloon's tip and a view, each as with a release alone.
+#[test]
+fn a_drag_ends_where_the_button_came_up_not_where_the_pointer_went_next() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    let view = view["view"].as_str().unwrap().to_string();
+    let added = h.app.run("drawing.balloon.add", json!({"view": view, "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    let view_id = solidcraft_engine::doc::ids::decode(&view).unwrap();
+    let by = egui::vec2(-20.0, 25.0);
+    for object in [balloon, view_id] {
+        let mut placed = Vec::new();
+        for moves_on in [false, true] {
+            h.app.session.selection = vec![Sel::Drawing { drawing, object }];
+            settle(&mut h);
+            let from = if object == balloon {
+                let sheet = active_sheet(&h.app).unwrap();
+                let balloons = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons;
+                let tip = balloons.iter().find(|b| b.balloon == balloon).unwrap().tip_mm.unwrap();
+                OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(tip)
+            } else {
+                view_edge(&mut h, &view)
+            };
+            let undo = h.app.session.undo.len();
+            drag_in_frames(&mut h, from, by, 20);
+            let mut events = vec![egui::Event::PointerButton {
+                pos: from + by,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }];
+            if moves_on {
+                events.push(egui::Event::PointerMoved(from + by + egui::vec2(70.0, 40.0)));
+            }
+            h.frame_with(events);
+            h.frames(2);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "the drag is one undo step");
+            let record = h.app.session.drawing("drawing.inspect").unwrap();
+            placed.push(if object == balloon {
+                Vec2::from(record.balloons.by_id(balloon).unwrap().tip.unwrap())
+            } else {
+                record.view_centre(view_id).unwrap()
+            });
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
+        assert!((placed[0] - placed[1]).len() < 1e-6, "let go alone and with the pointer moving on: {placed:?}");
+    }
 }
 
 /// A balloon drags as a note does, its leader still on the part it numbers: one undo step, and the
@@ -10774,7 +10831,7 @@ fn dimension_tool_picks_a_sections_walls_where_they_are_drawn() {
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
     for (picks, place, text) in [
-        ([(274.0, 155.0), (286.0, 155.0)], (280.0, 175.0), "Ø12.00"),
+        ([(274.0, 155.0), (286.0, 155.0)], (280.0, 175.0), "⌀12.00"),
         ([(302.0, 133.0), (302.0, 125.0)], (320.0, 129.0), "8.00"),
         ([(286.0, 155.0), (295.0, 155.0)], (290.0, 175.0), "9.00"),
         ([(295.0, 155.0), (310.0, 129.0)], (302.0, 180.0), "15.00"),
@@ -10843,7 +10900,7 @@ fn dimension_tool_reads_a_hole_seen_beyond_a_sections_cut() {
     click_paper(&mut h, (280.0 + on_circle + 4.5) as f32, (60.0 + on_circle) as f32);
     assert_eq!(crate::drawing_workspace::dimension::picked_shapes(&h.app).len(), 1, "the rim is picked: {:?}", status(&h));
     click_paper(&mut h, (280.0 + on_circle + 14.0) as f32, (60.0 + on_circle + 10.0) as f32);
-    assert_eq!(added_dimension(&mut h, &before)["text"], "Ø9.00", "{:?}", status(&h));
+    assert_eq!(added_dimension(&mut h, &before)["text"], "⌀9.00", "{:?}", status(&h));
 }
 
 /// On a section across the shaft, Center Mark marks the bolt hole clicked, beyond the cut (#33758):

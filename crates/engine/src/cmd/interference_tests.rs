@@ -1451,7 +1451,8 @@ fn turned_bodies_keep_no_kernel_form_and_answer_the_same() {
     assert_eq!(world.bodies.len(), 6);
     let warm = world.bodies[0].name.clone();
     assert_eq!(holding_forms(&s), Vec::<String>::new(), "the bodies start without a kernel form");
-    world.bodies[0].body.exact_bounds().unwrap();
+    // (A measure of a placed copy keeps none, #26513; the check of the form does.)
+    world.bodies[0].body.native_form_check().unwrap();
     assert_eq!(holding_forms(&s), vec![warm.clone()]);
 
     let first = now(&mut s, &p);
@@ -2483,6 +2484,33 @@ fn motion_interference_lists_a_saved_intended_pair_apart() {
     let intended = r["intended"].as_array().unwrap();
     assert_eq!(intended.len(), 1, "{r}");
     assert_eq!(intended[0]["reason"], "pressed in", "{r}");
+}
+
+/// A study checked at fewer poses than its steps says so: a `clear` answer says nothing of the
+/// steps between them.
+#[test]
+fn motion_interference_says_when_it_does_not_check_every_step() {
+    let mut s = pressed_pin();
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    // Every step has its pose: nothing to say.
+    let r = run(&mut s, "motion.interference", json!({"study": "Move"}));
+    assert!(r.get("note").is_none(), "{r}");
+
+    let r = run(&mut s, "motion.interference", json!({"study": "Move", "samples": 3}));
+    assert_eq!(r["clear"], true, "{r}");
+    assert!(r["note"].as_str().is_some_and(|n| n.contains("4 steps") && n.contains("only 3 poses")), "{r}");
+
+    // The most poses a check takes is 1000: 999 steps have one each, 1000 steps do not.
+    for (steps, sampled) in [(999, false), (1000, true)] {
+        run(
+            &mut s,
+            "motion.study",
+            json!({"name": format!("Long{steps}"), "steps": steps, "keys": [{"joint": "Rail", "points": [[0, 0], [steps, 5]]}]}),
+        );
+        let r = run(&mut s, "motion.interference", json!({"study": format!("Long{steps}")}));
+        assert_eq!(r["samples"], 1000, "{r}");
+        assert_eq!(r.get("note").is_some(), sampled, "{r}");
+    }
 }
 
 /// #32248 review: a pair that a study's configuration brings in (a body suppressed in the base

@@ -528,6 +528,8 @@ pub struct ViewportState {
     /// The middle button is down and no chord button has joined it yet, so its release may still be
     /// a middle click (which centres the view, CATIA) rather than a turn or a zoom.
     pub(crate) chord_press: bool,
+    /// Middle press retained for drag zoom after a side release clears egui's shared origin.
+    pub(crate) chord_origin: Option<Pos2>,
     /// The point a CATIA middle click centred the view on: orbits turn about it until another
     /// middle click or a view change (Home, Fit, a standard view) lets it go (#14589). Zooms,
     /// pans and turns keep it. Each view has its own (`documents::ViewMotion`); read it through
@@ -4836,7 +4838,7 @@ fn body_scene(
                 // A mesh body set to show its triangle edges (`body.triangle_edges`) takes a slot of
                 // its own for them; no other body takes one.
                 let triangle_edge =
-                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(&b.name) { arena.triangle_edge(&b.name) } else { None };
+                    if b.body.is_mesh() && s.doc.triangle_edge_bodies.contains(b.definition_name()) { arena.triangle_edge(&b.name) } else { None };
                 let resolved = match appearance.bodies.get(&b.name) {
                     Some((key, resolved)) if *key == identity => resolved.clone(),
                     _ => {
@@ -5061,7 +5063,7 @@ fn body_scene(
         // A weld uses the selected viewport style. Filter only joins
         // between the patches of its face when shaded edges are enabled.
         let shaded_bead = shaded && (crate::dialogs_weld::is_preview(app, &b.name) || app.session.weld_of_body(&b.name).is_some());
-        let no_edges = !wire && s.doc.edgeless_bodies.contains(&b.name);
+        let no_edges = !wire && s.doc.edgeless_bodies.contains(b.definition_name());
         let instanced = if on_gpu || wire || no_edges || shaded_bead || thickness.is_some() || bead.is_some() {
             None
         } else if face_looks.is_empty() {
@@ -7993,6 +7995,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // A woken centre's extra reach (past the usual 8) yields to a curve under the pointer, so a
     // click on a small circle's edge still takes the circle.
     let mut woken_far: Option<(f32, Hit)> = None;
+    // Every sketch point near the cursor while a dialog takes points: the nearest may turn out to
+    // lie behind the part, with another in view beside it (#36538).
+    let mut near_points: Vec<((f32, bool), Hit, Vec3)> = Vec::new();
+    let sees_first = wants_points && !all && !through;
     // The centreline ends of the members Frame Member ghosts (#15705): points, drawn over
     // everything, offered first so they win a tie with a sketch or construction point an end lies
     // on (its pick copies what that end is built on), and before any line or centreline there.
@@ -8062,6 +8068,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                 // On a distance tie, grab a movable point before the origin or a linked point.
                 let rank = (dd, prefer_free && locked);
                 let woken = app.viewport.woken_centre.as_ref().is_some_and(|(k, id)| *k == sid && *id == p.id);
+                if sees_first && dd < 8.0 {
+                    let hit = Hit::SketchPoint { sketch: sid, id: p.id.clone(), at: p.pos };
+                    near_points.push((rank, hit, ss.plane.to_world(p.pos)));
+                }
                 if dd < 8.0 && best.wants(rank) {
                     best.offer(rank, Hit::SketchPoint { sketch: sid, id: p.id.clone(), at: p.pos });
                 } else if woken && dd < WOKEN_CENTRE_PX && woken_far.as_ref().is_none_or(|(d0, _)| dd < *d0) {
@@ -8561,6 +8571,62 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // through bodies and wireframe, which has no faces to hide them.
     let active_sketch = crate::sketch_view::active_sketch(app);
     let selecting = app.tool.is_none() && app.dialog.is_none();
+    // A dialog taking points still takes one a face hides, but not while another in view is as
+    // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
+    // Each point is looked at along its own ray: beside a step, the face under the cursor is not
+    // the one the point lies on.
+    if near_points.len() > 1 && !wireframe {
+        let in_view = |at: Vec3| -> Option<bool> {
+            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+            let (o, d) = proj.ray(on_screen);
+            let depth = o.dist(at);
+            // Nearer than where the ray starts: nothing is in front of it.
+            if (o + d * depth).dist(at) > depth {
+                return Some(true);
+            }
+            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
+            if let Some((t, _)) = cap
+                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
+            {
+                return Some(false);
+            }
+            for (i, b) in st.bodies.iter().enumerate() {
+                if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
+                    continue;
+                }
+                // What counts as lying on a face is its body's own mesh error, as for its edges.
+                let bb = body_box(i, b);
+                let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
+                if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
+                    continue;
+                }
+                let (m, place) = placed(b);
+                let index = app.viewport.pick_index.of(&m);
+                if postpone_triangle_scan(feedback, m.triangle_count(), index.is_some()) {
+                    return None;
+                }
+                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        };
+        let picked =
+            hits.iter().enumerate().find_map(|(i, h)| near_points.iter().find(|(_, near, _)| same_target(near, h)).map(|(_, _, at)| (i, *at)));
+        if let Some((slot, at)) = picked
+            && !in_view(at)?
+        {
+            near_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, hit, at) in near_points {
+                if scope.is_none_or(|inside| inside(&hit)) && in_view(at)? {
+                    if let Some(slot) = hits.get_mut(slot) {
+                        *slot = hit;
+                    }
+                    break;
+                }
+            }
+        }
+    }
     if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
         // What counts as lying on the face in front is that body's own mesh error, as its edges
         // use; the scene's when the face is a section's cap.
@@ -9027,7 +9093,10 @@ struct MoveRigid<'a> {
 /// `rotate_about` reference).
 fn move_feature_rigid<'a>(doc: &'a solidcraft_engine::doc::Document, kind: &'a solidcraft_engine::doc::FeatureKind) -> Option<MoveRigid<'a>> {
     use solidcraft_engine::doc::{FeatureKind, expr::Kind};
-    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, .. } = kind else {
+    let FeatureKind::Move {
+        bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, follows_bodies: None, ..
+    } = kind
+    else {
         return None;
     };
     let translate = Vec3::new(
@@ -10258,8 +10327,8 @@ pub(crate) fn dialog_pick(app: &mut SolveApp, hit: &Hit, sel: Sel) {
         crate::command_sketch::begin(app, d, Some(sel));
         return;
     }
-    // A joint origin picked among a hovered face's points remembers the face (#11476).
-    let snaps = app.dialog.as_ref().is_some_and(crate::dialogs_assembly::takes_snaps);
+    // Oriented frame picks remember the face that supplied the point (#11476).
+    let snaps = app.dialog.as_ref().is_some_and(|d| crate::dialogs_assembly::takes_snaps(d) || crate::dialogs_align::frames::picking(d));
     let mut from_face = crate::dialogs_assembly::face_point_source(app, snaps, &sel);
     let Some(mut d) = app.dialog.take() else { return };
     let mut sel = sel;
@@ -15809,9 +15878,9 @@ fn pick_joint_glyph(app: &mut SolveApp, id: u64, add: bool, allow_toggle: bool) 
 /// are only added.
 pub(crate) fn select(app: &mut SolveApp, sel: Option<Sel>, add: bool, toggle: bool) {
     if !add {
-        // A joint or a component picked in the browser (highlighted even when hidden) lets go:
-        // V, Delete and the other commands then act on what the click picked (#34383).
-        app.tree.picked_joints.clear();
+        // Rows picked in the browser (a joint is highlighted even when hidden) let go: V, Delete
+        // and the other commands then act on what the click picked (#34383).
+        crate::browser::let_go_of_picks(app);
         app.tree.picked_components.clear();
     }
     match sel {
@@ -16347,9 +16416,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         app.dialog = Some(d);
         return;
     }
-    // A marquee that replaces the selection lets a selected weld go too, also when it took nothing.
+    // A marquee that replaces the selection lets a selected weld and rows picked in the browser go
+    // too, as a click does, also when it took nothing.
     if !add {
         app.tree.selected_weld = None;
+        crate::browser::let_go_of_picks(app);
+        app.tree.picked_components.clear();
     }
     let items = serde_json::to_value(&out).unwrap_or_default();
     if app.run("select.set", json!({"items": items, "add": add})).is_ok() {
@@ -17568,7 +17640,10 @@ pub(crate) fn refresh_layout(app: &mut SolveApp, ctx: &egui::Context) {
                 crate::viewport_layout::Layout::host_with_axis_at(rect, &usable, style, position, crate::view_confirm::size(app), navigation, axis)
             };
             let layout = if position == crate::prefs::NavigatorPosition::TopRight {
-                let beside = crate::shell::navigator_clears(app).into_iter().reduce(|a, b| if b.left() < a.left() { b } else { a });
+                let beside = crate::shell::navigator_clears(app)
+                    .into_iter()
+                    .chain(crate::shell::collapsed_in_corner(app, rect, axis_view_size(style)))
+                    .reduce(|a, b| if b.left() < a.left() { b } else { a });
                 layout.axis_left_of(beside)
             } else {
                 layout
@@ -18276,6 +18351,26 @@ mod tests {
         assert!(!crossing.rect.contains(proj.to_screen(Vec3::ZERO).unwrap()));
         box_select(&mut h.app, &proj, crossing, false, true);
         assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [line(0)]);
+    }
+
+    /// A marquee that replaces the selection lets go of what was picked in the Browser, as a click
+    /// does, so Delete can't take a canvas or joint with the bodies boxed. One that adds keeps it.
+    #[test]
+    fn a_marquee_lets_go_of_browser_picks_unless_it_adds() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(2);
+        let rect = h.app.viewport.rect.unwrap();
+        let canvas = solidcraft_engine::doc::ids::ObjectId::numbered(3);
+        for add in [true, false] {
+            h.app.tree.picked_canvases = vec![canvas];
+            h.app.tree.picked_joints = vec![4];
+            let proj = projection(&h.app, rect);
+            box_select(&mut h.app, &proj, BoxSel::from_drag(rect.left_top(), rect.right_bottom()), add, true);
+            assert!(matches!(h.app.session.selection.as_slice(), [Sel::Body { .. }]), "add={add}: {:?}", h.app.session.selection);
+            let kept = (h.app.tree.picked_canvases.len(), h.app.tree.picked_joints.len());
+            assert_eq!(kept, if add { (1, 1) } else { (0, 0) }, "add={add}");
+        }
     }
 
     #[test]
@@ -23087,6 +23182,13 @@ mod tests {
         app.session.doc_mut().edgeless_bodies = names.iter().cloned().collect();
         let scene = build_scene(&app).merged();
         assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "edge lines hidden: only the triangles");
+        // Set as the commands set it, by the part's own body, both draw on every placement.
+        let own: std::collections::BTreeSet<String> = world.bodies.iter().map(|b| b.definition_name().to_string()).collect();
+        assert_eq!(own.len(), 1, "two placements of one body");
+        app.session.doc_mut().edgeless_bodies = own.clone();
+        app.session.doc_mut().triangle_edge_bodies = own;
+        let scene = build_scene(&app).merged();
+        assert_eq!(scene.lines.len(), triangle_lines * crate::gpu::LINE_SIZE, "both placed boxes: edge lines hidden, triangles shown");
         app.session.doc_mut().edgeless_bodies.clear();
         app.session.doc_mut().triangle_edge_bodies.clear();
         let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));

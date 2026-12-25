@@ -4935,6 +4935,70 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_and_applies_once() {
+        panel_press_after_feature_in_view(false, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_on_home_and_applies_once() {
+        panel_press_after_feature_in_view(true, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_in_clean_view_and_applies_once() {
+        panel_press_after_feature_in_view(false, true);
+    }
+
+    fn panel_press_after_feature_in_view(home: bool, clean: bool) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let root = package("panel-after-feature");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":root.join("boxes")})).unwrap();
+        h.app.start("solid.box");
+        h.frames(2);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let prepared = h.app.session.scratch().compute_commands(&commands, None).unwrap();
+        let (finish, done) = std::sync::mpsc::channel();
+        h.app.applying = Some(crate::dialogs::Applying {
+            done,
+            ready: None,
+            seen: true,
+            started: crate::now_ms(),
+            cmds: commands,
+            progress: Default::default(),
+            quality: Default::default(),
+        });
+        run_panel(&mut h.app, "boxes.make".into(), json!({"approval":inspected["approval"],"params":{"length":2,"width":3,"height":4}})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1, "the press waits before taking its source snapshot");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        h.app.home.open = home;
+        if clean {
+            h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+            assert!(crate::view_windows::is_clean(&h.app));
+        }
+        // A hidden dialog still holds the press until the feature commits.
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1);
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        finish.send(Ok(prepared)).unwrap();
+        h.frames(1);
+        assert!(h.app.applying.is_none(), "the hidden apply is adopted before the next control drain");
+        assert_eq!(h.app.session.doc.features.len(), 1, "only the committed feature exists before the panel starts");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        assert_eq!(h.app.home.open, home, "adopting the feature preserves Home");
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean, "adopting the feature preserves the clean view");
+        settle(&mut h);
+        h.frames(3);
+        assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+        assert!(h.app.control_held.is_empty());
+        assert_eq!(h.app.home.open, home);
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean);
+        assert_eq!(h.app.session.doc.features.len(), 2, "both the finishing feature and exactly one panel edit apply");
+    }
+
     /// What a docked panel's event sends to [`run_panel`].
     fn panel_call(event: &str, path: &str, value: Value) -> Value {
         let event = json!({"panel": "setup", "event": event, "path": path, "row": null, "value": value});

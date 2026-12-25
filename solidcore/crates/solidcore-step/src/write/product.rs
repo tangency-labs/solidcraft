@@ -33,6 +33,7 @@ use std::fmt::Write as _;
 
 use solidcore_record::Vec3;
 use solidcore_record::brep::Brep;
+use solidcore_record::step::protocol::Ap242Edition;
 
 use super::{GeomWriter, Writer, string, topology};
 use crate::p21::Param;
@@ -137,6 +138,9 @@ pub struct Header {
     pub preprocessor_version: String,
     /// FILE_NAME originating system: the system the model comes from.
     pub originating_system: String,
+    /// The AP242 edition the file declares. It changes the header and the protocol's year alone:
+    /// every record written here is one Edition 1 has and the later editions keep.
+    pub edition: Ap242Edition,
 }
 
 /// Why products could not be written.
@@ -347,7 +351,7 @@ fn products_naming(
     let app = w.add_distinct("APPLICATION_CONTEXT", &[s("managed model based 3d engineering")]);
     w.add_distinct(
         "APPLICATION_PROTOCOL_DEFINITION",
-        &[s("international standard"), s("ap242_managed_model_based_3d_engineering"), Param::Int(2014), r(app)],
+        &[s("international standard"), s("ap242_managed_model_based_3d_engineering"), Param::Int(header.edition.year()), r(app)],
     );
     let pctx = w.add_distinct("PRODUCT_CONTEXT", &[s(""), r(app), s("mechanical")]);
     let pdctx = w.add_distinct("PRODUCT_DEFINITION_CONTEXT", &[s("part definition"), r(app), s("design")]);
@@ -577,7 +581,7 @@ fn head(header: &Header) -> String {
         string(&header.preprocessor_version),
         string(&header.originating_system)
     );
-    text.push_str("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF { 1 0 10303 442 1 1 4 }'));\nENDSEC;\nDATA;\n");
+    let _ = write!(text, "FILE_SCHEMA(('{}'));\nENDSEC;\nDATA;\n", header.edition.schema());
     text
 }
 
@@ -839,6 +843,24 @@ mod tests {
         assert_eq!(solidcore_bodies(&[], &Header::default()), Err(ExportError::Nothing));
     }
 
+    /// The edition is what the file says of itself, its schema identifier and the protocol's year:
+    /// every other line is the Edition 1 file's, which is what is written unless asked otherwise.
+    #[test]
+    fn a_later_edition_changes_only_what_the_file_declares() {
+        let bx = solidcore_ops::make_box([0.0; 3], [10.0, 20.0, 5.0]).unwrap();
+        let write = |edition| solidcore_bodies(&[("Block", &bx)], &Header { file_name: "block.step".into(), edition, ..Default::default() }).unwrap();
+        let first = write(Ap242Edition::First);
+        assert_eq!(solidcore_bodies(&[("Block", &bx)], &Header { file_name: "block.step".into(), ..Default::default() }).unwrap(), first);
+        for (edition, version, year) in [(Ap242Edition::Second, 3, 2020), (Ap242Edition::Third, 4, 2022), (Ap242Edition::Fourth, 7, 2025)] {
+            let later = write(edition);
+            assert_eq!(first.lines().count(), later.lines().count());
+            let changed: Vec<_> = first.lines().zip(later.lines()).filter(|(a, b)| a != b).map(|(_, b)| b).collect();
+            let [schema, protocol] = changed[..] else { panic!("{edition:?}: {changed:?}") };
+            assert_eq!(schema, format!("FILE_SCHEMA(('AP242_MANAGED_MODEL_BASED_3D_ENGINEERING_MIM_LF {{ 1 0 10303 442 {version} 1 4 }}'));"));
+            assert!(protocol.contains("APPLICATION_PROTOCOL_DEFINITION(") && protocol.contains(&format!(",{year},")), "{protocol}");
+        }
+    }
+
     /// A face's surface is written once, for the face and for the curves of all its edges: a
     /// box's six planes, not again for each of the 24 uses of its edges.
     #[test]
@@ -950,6 +972,7 @@ mod tests {
             description: "d".into(),
             preprocessor_version: "p".into(),
             originating_system: "s".into(),
+            edition: Ap242Edition::First,
         };
         let text = solidcore_bodies(&[("Block", &bx)], &header).unwrap();
         assert!(text.contains("FILE_DESCRIPTION(('d'),'2;1');\nFILE_NAME('f.step','2026-11-12T00:00:00',('a'),('o'),'p','s','');\n"), "{text}");

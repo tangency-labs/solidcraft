@@ -160,7 +160,8 @@ or without nextest):
   `tspline::tests::hostile_tsplines_never_panic`, and the `boolean_props` property tests
   (these run only in the nightly "Property tests" job: their inputs are random, so main skips them too)
 - `solidcraft-kernel-solidcore`: `step_export_bytes::step_export_keeps_its_bytes_and_reads_back`
-  (about half a minute; in the merge queue so a change of the exported STEP text is seen before it lands)
+  (about half a minute; in the merge queue so a change of the exported STEP text is seen before it lands,
+  and on a pull request that touches STEP code or STEP test files)
 - `solidcraft-ui-egui` scenarios: `acceptance_sensor_enclosure`
 - the tests that take over a minute on a CI runner (#25666):
   - `solidcraft-engine`: `cmd::drawing_revision::tests::hostile_revision_calls_are_refused`,

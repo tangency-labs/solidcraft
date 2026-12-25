@@ -1,0 +1,26 @@
+{
+  "en": {
+    "hole.points_from_sketches": "These points come from {count} sketches ({sketches}). Each sketch gets its own Hole feature, and they may drill from different sides."
+  },
+  "ar": {
+    "hole.points_from_sketches": "تأتي هذه النقاط من {count} رسوم ({sketches}). يحصل كل رسم على ميزة ثقب خاصة به، وقد تُثقب من جوانب مختلفة."
+  },
+  "de": {
+    "hole.points_from_sketches": "Diese Punkte stammen aus {count} Skizzen ({sketches}). Jede Skizze erhält ein eigenes Bohrungsmerkmal; die Bohrungen können von verschiedenen Seiten ausgehen."
+  },
+  "he": {
+    "hole.points_from_sketches": "הנקודות האלה מגיעות מ-{count} סקיצות ({sketches}). כל סקיצה מקבלת תכונת חור משלה, והחורים עשויים להיקדח מצדדים שונים."
+  },
+  "ja": {
+    "hole.points_from_sketches": "これらの点は {count} 個のスケッチ ({sketches}) のものです。スケッチごとに穴フィーチャーが 1 つ作成され、異なる側から穴があく場合があります。"
+  },
+  "ko": {
+    "hole.points_from_sketches": "이 점들은 스케치 {count}개({sketches})에서 가져온 것입니다. 스케치마다 구멍 피처가 하나씩 만들어지며, 서로 다른 쪽에서 뚫릴 수 있습니다."
+  },
+  "vi": {
+    "hole.points_from_sketches": "Các điểm này thuộc {count} bản phác thảo ({sketches}). Mỗi bản phác thảo có một tính năng Lỗ riêng, và các lỗ có thể được khoan từ những phía khác nhau."
+  },
+  "zh": {
+    "hole.points_from_sketches": "这些点来自 {count} 个草图（{sketches}）。每个草图都会有自己的孔特征，它们可能从不同的侧面钻入。"
+  }
+}

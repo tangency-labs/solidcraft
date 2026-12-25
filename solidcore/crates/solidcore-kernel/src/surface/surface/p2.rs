@@ -4689,6 +4689,38 @@ impl Surface {
         }
     }
 
+    /// (not upstream, solidcraft#33860) `analytic`, a surface proved on this B-spline's own net,
+    /// in this one's place on its face: with this one's owner, that owner's tolerance and,
+    /// where it has one, its exact round's definition. `None` where this surface is no
+    /// B-spline or keeps a definition of another kind, which is read on the net.
+    pub fn in_its_place(&self, analytic: Self) -> Option<Self> {
+        if !matches!(self.kind(), SurfaceKind::BSpline(_))
+            || !matches!(
+                self.definition.as_deref(),
+                None | Some(KeptDefinition::Round(_))
+            )
+        {
+            return None;
+        }
+        let mut placed = self.carry_definition(analytic);
+        placed.set_owner(self.owner());
+        placed.set_owner_zone_tol_3d(self.owner_zone_tol_3d());
+        Some(placed)
+    }
+
+    /// (not upstream, solidcraft#33860) Marks a cone of no angle, as the recogniser reads a
+    /// cylinder's net, as the cylinder it is. Whether it was one not marked yet.
+    pub fn name_cylinder(&mut self) -> bool {
+        self.take_made_kind_for_edit();
+        match &mut self.kind {
+            SurfaceKind::Cone(c) if c.semi_angle_deg == 0.0 && !c.cylinder => {
+                c.cylinder = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// An exact round's definition carried onto `continuation`, this surface's own NURBS
     /// net continued Natural (`surface::extend`'s analytic kinds): the analytic class
     /// continued, still on S (#2487). A corner's face (#2488), whose net continued leaves its

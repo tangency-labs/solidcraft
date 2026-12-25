@@ -5,6 +5,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
@@ -20,9 +21,9 @@ use super::motion::FrameChecks;
 use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
-    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
-    HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams, JointProblem, LimitSide,
-    LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop, MakeJointOriginParams,
+    CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, FollowedValue,
+    GearParams, HeldValue, InspectJointParams, InspectJointResult, JointAddedResult, JointDeleted, JointFrame, JointLimitsParams, JointProblem,
+    LimitSide, LimitStop, LinkInfo, ListJointsParams, ListJointsResult, ListedJoint, ListedOrigin, ListedRigidGroup, LoopStop, MakeJointOriginParams,
     MakeJointOriginResult, MotionLinkParams, MotionLinkResult, NamedValue, OccurrenceDof, Omitted, RackPinionParams, ReachLoopStop, ReachParams,
     ReachResult, ReachedJoint, RigidGroupParams, RigidGroupResult, ScrewParams, SolveJointsParams, SolveReport, SolveResult, ValueUnit,
 };
@@ -112,10 +113,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DriveJointResult>)
         .params(
         "joint: id|name; value | values: [angles in deg or expressions, distances] (values not given keep theirs; a value driven drops the expression joint.create gave it; clamped to the limits; the other joints of a \
-         closed loop follow, and the motion stops where the loop can no longer close → stopped_by_loop); quiet?: bool (leave out dof \
+         closed loop follow, and the motion stops where the loop can no longer close → stopped_by_loop); keep?: [joints] (they keep the \
+         values they have now while the rest of the loop follows); quiet?: bool (leave out dof \
          and fixed) → values: [{name, value, unit: deg|mm, limits}] as joint.list gives them; requested: the values asked for, in the same form; \
          held: [{name, requested, value, unit, why}] for each driven value that ended up elsewhere (a motion link sets it, as a screw's \
-         travel follows its turn; a limit; contact; a closed loop); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
+         travel follows its turn; a limit; contact; a closed loop); followed?: [{joint, joint_name, name, from, to, unit}] (the other joints' values that a closed loop changed, at most 100; followed_omitted counts the rest); warnings?: [string] (one for each value asked for beyond its limits, which holds it at the limit); moved: whether any occurrence moved; \
          reason: why the joint can move nothing (suppressed: nothing is stored; its origins lost; its chain joined to nothing grounded (nothing is stored) → unconnected: \
          the occurrence named; or, when nothing moved, the first held value's why); index?: zero-based coordinate to drive with value (the other coordinates follow); continuous?: bool (drag frame, suppress UI echo); stop_at_budget?: bool (default false: a contact check past its sample or work budget fails the drive; true: the drive stops at the last placement checked clear → stopped_by_budget {budget: samples|work|intersections, fraction})",
     ),
@@ -211,9 +213,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ListJointsResult>)
         .params(
         "quiet?, filters (a joint is kept when it passes every one given): kinds?: [types], exclude_rigid?, exclude_rigid_groups? (the rigid \
-         joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid or suppressed joints), \
+         joints holding a component's contents together, as an imported assembly's placements), moving_only? (no rigid, suppressed or inactive joints), \
          occurrences?: [id|name] (an end at one of them or inside one; dof narrowed to them too); dof_free_only? (dof lists only occurrences \
-         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
+         that can still move); summary? → joints (type, occurrences, values, limits, offset_xy: [x,y] in mm, angle: the fixed turn in deg that `values` start from, offset_axis_world: [x,y,z] (the world direction a positive offset is measured along); inactive?: true (it places nothing now, though suppressed is false: a part it joins is not placed, as when the active configuration suppresses it); expressions: {offset_x?, offset_y?, offset?, angle?, values?} when they were \
          typed as expressions), origins, links, degrees of freedom, conflicts, floating: [{occurrences, joints}] (joint chains joined to \
          nothing grounded: the solver holds one of each where the design has it, so driving them moves nothing), omitted?: {joints, by_type, floating, dof} (what \
          the filters left out), summary?: {joints, by_type, suppressed, rigid_groups: [{component, name, joints, members}] (the 20 largest), more_rigid_groups?: {groups, joints}}",
@@ -721,6 +723,24 @@ pub(crate) fn effective_values(s: &Session, id: u64) -> Option<Vec<Value>> {
     effective_value_list(s, id).map(|list| list.into_iter().map(|v| serde_json::to_value(v).unwrap_or_default()).collect())
 }
 
+/// The design's active assembly, also without the parts in a component that nothing places now
+/// ([`Document::unplaced_occurrences`]) and the joints on them.
+fn placed_assembly(doc: &Document) -> Cow<'_, Document> {
+    let mut placed = doc.active_assembly();
+    let unplaced = doc.unplaced_occurrences();
+    if placed.occurrences.iter().any(|o| unplaced.contains(&o.id)) {
+        placed.to_mut().remove_occurrences(&unplaced);
+    }
+    placed
+}
+
+/// The joints that place something in `placed`, a design's [`placed_assembly`]. One that is missing
+/// though it isn't suppressed itself joins a part that is not placed now, or waits for a position
+/// marker that is rolled back (#38976).
+fn solved_joints(placed: &Document) -> BTreeSet<u64> {
+    placed.assembly.joints.iter().filter(|j| !j.suppressed).map(|j| j.id).collect()
+}
+
 /// Values placed by the solver, including only motion links in the active assembly.
 pub(super) fn active_joint_values(doc: &Document) -> BTreeMap<u64, Vec<f64>> {
     joints::joint_values(&doc.active_assembly().assembly)
@@ -759,8 +779,11 @@ fn occurrence_name(s: &Session, id: u64) -> String {
 /// with the occurrence that is joined to nothing grounded when that is the reason.
 pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Option<(String, Option<String>)> {
     let j = s.doc.assembly.joints.iter().find(|j| j.id == id)?;
-    // Its value carries through motion links to joints that may move (a suppressed dial too).
-    if s.doc.assembly.links.iter().any(|l| l.a == id || l.b == id) {
+    // Its value carries through motion links to joints that may move (a suppressed dial too), but
+    // the solve leaves out a joint on an inactive placement with its links.
+    let left_out = j.uses_any_occurrence(&s.doc.inactive_pattern_occurrences());
+    let linked = s.doc.assembly.links.iter().any(|l| l.a == id || l.b == id);
+    if linked && !left_out {
         return None;
     }
     if j.suppressed {
@@ -782,31 +805,52 @@ pub(crate) fn cannot_move(s: &Session, sol: &joints::Solution, id: u64) -> Optio
     // each other joined group. A pair joined to nothing grounded is a floating chain however its
     // group's joints place it (afloat, #26373): driving the joint moves nothing but its own
     // group, and the reply says which part is joined to nothing.
-    if sol.reaches_ground(top(j.a.occurrence)) || sol.reaches_ground(top(j.b.occurrence)) {
+    let afloat = !sol.reaches_ground(top(j.a.occurrence)) && !sol.reaches_ground(top(j.b.occurrence));
+    let name = occurrence_name(s, top(j.a.occurrence));
+    // Only a part inside another component can be unplaced and not `left_out`. For a joint between
+    // top-level parts the walk over every placement is skipped: this runs for each joint asked about.
+    let nested = || s.doc.occurrences.iter().any(|o| o.parent != 0 && j.a.occurrences().chain(j.b.occurrences()).any(|end| end == o.id));
+    let why = if left_out {
+        Some("a part it joins is not placed now (the active configuration or its pattern suppresses it, or the timeline is rolled back)")
+    } else if nested() && j.uses_any_occurrence(&s.doc.unplaced_occurrences()) {
+        Some("a part it joins is not placed now (nothing places the component it is in)")
+    } else if s.doc.joints_waiting_for_marker().contains(&id) {
+        Some("the position marker it is held from is rolled back, so it places nothing now (roll the timeline forward past the marker)")
+    } else {
+        None
+    };
+    if let Some(why) = why {
+        // A study stores the value of a joint with a motion link as it does with its parts placed:
+        // the joints it drives follow once they are again.
+        return Some((format!("{}: {why}", j.name), (afloat && !linked).then_some(name)));
+    }
+    if !afloat {
         return None;
     }
-    let name = occurrence_name(s, top(j.a.occurrence));
     Some((format!("{name} is not connected to anything grounded (ground it, or join it to a grounded part)"), Some(name)))
 }
 
 /// Joint chains joined to nothing grounded, which the solver holds afloat: each chain's
 /// occurrences and joints, by name.
-fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
+///
+/// `placed_now` is the design's [`placed_assembly`]: a joint on a part that is not placed now (the
+/// active configuration suppresses it) holds nothing afloat (#38976).
+fn floating_chains(s: &Session, placed_now: &Document, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, FloatingChain)> {
     let placed = |o: u64| sol.reaches_ground(o);
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
-    let held = s.doc.held_joints(&s.model.state());
+    let held = placed_now.held_joints(&s.model.state());
     let held_ids: BTreeSet<u64> = held.iter().map(|h| h.id).collect();
     let own = |j: &Joint| !held_ids.contains(&j.id);
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
-    for j in s.doc.assembly.joints.iter().chain(&held).filter(|j| !j.suppressed && !errors.contains(&j.id)) {
+    for j in placed_now.assembly.joints.iter().chain(&held).filter(|j| !j.suppressed && !errors.contains(&j.id)) {
         if !placed(j.a.occurrence) && !placed(j.b.occurrence) {
             next.entry(j.a.occurrence).or_default().push((j.b.occurrence, j));
             next.entry(j.b.occurrence).or_default().push((j.a.occurrence, j));
         }
     }
-    let ends: BTreeSet<u64> = s.doc.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
+    let ends: BTreeSet<u64> = placed_now.assembly.joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).collect();
     // As `occurrence_name` finds them, from one look at the design.
     let mut names = HashMap::new();
     for o in &s.doc.occurrences {
@@ -3383,6 +3427,10 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     // (#9742). A joint in a motion link still carries its value to the joints it drives.
     let hold = joint.suppressed && !active.assembly.links.iter().any(|l| l.a == id || l.b == id);
     drop(active);
+    let kept = kept_values(s, p, id, cmd)?;
+    // What the other joints of its loops stand at, to say which of them followed. Not for a drag's
+    // frames: nobody reads their replies.
+    let was = (!hold && bool_(p, "continuous") != Some(true)).then(|| active_joint_values(&s.doc));
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = if hold {
         Vec::new()
     } else {
@@ -3401,9 +3449,9 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         joints::clamp(joint, &mut q);
         let stop_at_budget = bool_(p, "stop_at_budget").unwrap_or(false);
         let (r, sol) = if let Some(index) = index {
-            super::motion::drive_joint_index(s, id, q, index, stop_at_budget)?
+            super::motion::drive_joint_index(s, id, q, index, &kept, stop_at_budget)?
         } else {
-            super::motion::drive_joint(s, id, q, given, stop_at_budget)?
+            super::motion::drive_joint(s, id, q, given, &kept, stop_at_budget)?
         };
         // That solve placed every occurrence for this model: the refresh after the command keeps it.
         s.joints_placed();
@@ -3458,11 +3506,19 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
         requested: None,
         held: None,
+        followed: Vec::new(),
+        followed_omitted: None,
         reason: None,
         unconnected: None,
         warnings: Vec::new(),
         param_warnings: Vec::new(),
     };
+    if let Some(was) = was {
+        let mut followed = followed_values(s, id, &was);
+        out.followed_omitted = followed.len().checked_sub(MAX_FOLLOWED).filter(|n| *n > 0);
+        followed.truncate(MAX_FOLLOWED);
+        out.followed = followed;
+    }
     if let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == id) {
         out.requested = Some(named_value_list(j, &requested));
         if let Some((why, unconnected)) = cannot_move(s, &sol, id) {
@@ -3497,6 +3553,68 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     reply(cmd, out)
+}
+
+/// The most values `joint.drive` lists in `followed`.
+const MAX_FOLLOWED: usize = 100;
+
+/// The values of the joints `joint.drive`'s `keep` names, each where it is now: the solve of a
+/// closed loop leaves them there. The driven joint `id`, and a value a motion link sets, cannot be
+/// kept.
+fn kept_values(s: &Session, p: &Value, id: u64, cmd: &str) -> Result<joints::Held> {
+    let mut kept = joints::Held::new();
+    let Some(list) = p.get("keep").filter(|v| !v.is_null()) else { return Ok(kept) };
+    let list = list
+        .as_array()
+        .filter(|list| list.len() <= MAX_REACH_JOINTS)
+        .ok_or_else(|| bad(cmd, format!("`keep` must be a list of joints (ids or names), at most {MAX_REACH_JOINTS}")))?;
+    let vals = active_joint_values(&s.doc);
+    for key in list {
+        let other = joint_id(s, Some(key), cmd)?;
+        let Some(j) = s.doc.assembly.joints.iter().find(|j| j.id == other) else { continue };
+        if other == id {
+            return Err(bad(cmd, format!("`{}` is the joint driven: `keep` names other joints of its loop", j.name)));
+        }
+        for i in 0..j.kind.dofs().len() {
+            if let Some((why, _)) = link_sets(s, j, i) {
+                return Err(bad(cmd, format!("`{}` cannot be kept where it is: its {why}", j.name)));
+            }
+            let at = vals.get(&other).and_then(|q| q.get(i)).copied().unwrap_or(0.0);
+            kept.insert((other, i), at);
+        }
+    }
+    Ok(kept)
+}
+
+/// The values of joints other than `id` that differ from `was`, in the order of the design's joints:
+/// the ones a closed loop moved with the driven joint. A value a motion link sets is left out, as it
+/// follows its driver by design.
+fn followed_values(s: &Session, id: u64, was: &BTreeMap<u64, Vec<f64>>) -> Vec<FollowedValue> {
+    let active = s.doc.active_assembly();
+    let now = joints::joint_values(&active.assembly);
+    let linked: BTreeSet<(u64, usize)> = active.assembly.links.iter().map(|l| (l.b, l.ib)).collect();
+    let mut out = Vec::new();
+    for j in s.doc.assembly.joints.iter().filter(|j| j.id != id) {
+        let (Some(from), Some(to)) = (was.get(&j.id), now.get(&j.id)) else { continue };
+        for (i, name) in j.kind.dofs().iter().enumerate() {
+            let (Some(&a), Some(&b)) = (from.get(i), to.get(i)) else { continue };
+            // A loop is closed to nanometres: less than this is the solve's own rounding.
+            if (a - b).abs() <= 1e-6 || linked.contains(&(j.id, i)) {
+                continue;
+            }
+            let angle = j.kind.is_angle(i);
+            let shown = |v: f64| expr::round_reported(if angle { v.to_degrees() } else { v });
+            out.push(FollowedValue {
+                joint: j.id,
+                joint_name: j.name.clone(),
+                name: (*name).to_string(),
+                from: shown(a),
+                to: shown(b),
+                unit: if angle { ValueUnit::Deg } else { ValueUnit::Mm },
+            });
+        }
+    }
+    out
 }
 
 /// A warning for each motion link whose joint is held at a limit while the link asks for more:
@@ -5388,6 +5506,8 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.model.state();
     let sol = joints::solve(&s.doc, &st);
     let vals = active_joint_values(&s.doc);
+    let placed = placed_assembly(&s.doc);
+    let solved_ids = solved_joints(&placed);
     // Each row's frames from lookups made once: a search of the design for each took seconds.
     let origins = joints::OriginResolver::new(&s.doc, &st);
     let js: Vec<ListedJoint> = s
@@ -5397,7 +5517,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .filter(|j| {
             let ends = filter::ends(j);
-            let row = filter::Row { kind: j.kind, suppressed: j.suppressed, ends: &ends, holds_contents: groups.contains_key(&j.id) };
+            let row = filter::Row { kind: j.kind, suppressed: !solved_ids.contains(&j.id), ends: &ends, holds_contents: groups.contains_key(&j.id) };
             let keep = rows.keeps(&row);
             if !keep {
                 filter::omit(&mut omitted, j.kind);
@@ -5430,6 +5550,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
                 angle: expr::round_reported(j.angle.to_degrees()),
                 offset_axis_world: frame_a.as_ref().map(|f| f.z),
                 suppressed: j.suppressed,
+                inactive: !j.suppressed && !solved_ids.contains(&j.id),
                 visible: s.joint_visible(j.id),
                 frame_a,
                 frame_b: world(&j.b, false),
@@ -5440,7 +5561,7 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let mut solved = solve_report(&sol, p);
     filter::narrow_dof(&mut solved.dof, rows.occurrence_set(), bool_(p, "dof_free_only").unwrap_or(false), &mut omitted);
-    let mut floating = floating_chains(s, &sol);
+    let mut floating = floating_chains(s, &placed, &sol);
     if rows.any() {
         // Only the chains holding a joint the filters keep, by id: two joints can share a name.
         let kept: BTreeSet<u64> = js.iter().map(|j| j.id).collect();

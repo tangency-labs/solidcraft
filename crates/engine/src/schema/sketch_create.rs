@@ -1348,6 +1348,7 @@ pub struct ControlKnotsSplineParams {
     #[schemars(with = "SplinePoints")]
     pub points: Option<SplinePoints>,
     /// The degree: 1 to 9.
+    #[schemars(range(min = 1, max = 9))]
     pub degree: u8,
     /// The clamped knot vector: points + degree + 1 non-decreasing numbers, the first and last
     /// degree + 1 equal to the domain's ends, no interior knot repeated more than degree times.
@@ -1672,7 +1673,7 @@ fn text_path<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct TextKeys {
-    /// The words, at most 4096 characters, `\n` breaking lines; not blank. Not with
+    /// The words, at most 1000 characters, `\n` breaking lines; not blank. Not with
     /// `text_expression`. When editing, kept when left out.
     #[serde(default, deserialize_with = "text_words", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "text_words_schema")]

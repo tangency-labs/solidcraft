@@ -579,6 +579,45 @@ fn a_radius_dimension_resizes_an_arc_through_fixed_ends() {
 }
 
 #[test]
+fn a_diameter_and_an_arc_length_resize_an_arc_through_fixed_ends() {
+    // Half a turn of radius 5 between fixed ends 10 apart, so 5π long.
+    let half = || {
+        let mut sk = Sketch::new();
+        let arc = sk.add_drawn_arc_in(&[v(-5.0, 0.0, 0.0), v(0.0, 5.0, 0.0), v(5.0, 0.0, 0.0)], WireSpace::Component).unwrap();
+        fix_all(&mut sk, &format!("{arc}.start"));
+        fix_all(&mut sk, &format!("{arc}.end"));
+        (sk, arc)
+    };
+    let shape = |sk: &Sketch, arc: &str| sk.wires[sk.wire_index(arc).unwrap()].arc.unwrap();
+    let (mut sk, arc) = half();
+    let length = sk.measure_wire_dimension(&WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }).unwrap();
+    assert!((length - 5.0 * std::f64::consts::PI).abs() < 1e-9, "{length}");
+    sk.add_wire_dimension(WireConstraintKind::Diameter { arc: arc.clone(), value: 16.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    assert!((shape(&sk, &arc).radius - 8.0).abs() < 1e-7, "{:?}", shape(&sk, &arc));
+    // A radius would only repeat or contradict the diameter.
+    assert!(sk.add_wire_dimension(WireConstraintKind::Radius { arc, value: 8.0 }, None, false).is_err());
+    // Shorter than half a turn, and longer.
+    for want in [12.0, 25.0] {
+        let (mut sk, arc) = half();
+        sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: want }, None, false).unwrap();
+        let rep = sk.solve_wires(None);
+        assert!(rep.ok, "{want}: {rep:?}");
+        let made = shape(&sk, &arc);
+        let length = made.radius * crate::arc_sweep(&made);
+        assert!((length - want).abs() < 1e-6, "{want}: {length}");
+    }
+    let (mut sk, arc) = half();
+    assert!(sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 0.0 }, None, false).is_err());
+    // The whole arc's length would not fit its pieces.
+    sk.add_wire_dimension(WireConstraintKind::ArcLength { arc: arc.clone(), value: 12.0 }, None, false).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let middle = at(&sk, &format!("{arc}.through"));
+    let e = sk.break_drawn_wire(&arc, &[middle]).unwrap_err().to_string();
+    assert!(e.contains("sets the length"), "{e}");
+}
+
+#[test]
 fn a_driven_dimension_measures_without_constraining_and_a_second_one_is_refused() {
     let mut sk = Sketch::new();
     let l = line(&mut sk, v(0.0, 0.0, 0.0), v(3.0, 4.0, 12.0));

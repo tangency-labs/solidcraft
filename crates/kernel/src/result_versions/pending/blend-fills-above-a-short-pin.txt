@@ -1,1 +1,0 @@
-blend: a round or chamfer of a concave edge built with its floor carried on past a hole fills the space above a pin it covers, instead of leaving a shaft as wide as the pin (#36808)

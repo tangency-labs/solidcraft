@@ -1,9 +1,11 @@
 //! Flat pattern views (#13030): a sheet-metal body's flat as `sheet.flat_pattern` reports it
 //! ([`crate::cmd::flat_reply`], the one reader), lying on its own plane turned a [`QuarterTurn`] at a
 //! time. Its outlines are visible lines through the reply's points (within 0.001 mm), its cut-outs
-//! visible lines along their exact shapes, so a round hole stays one circle. A bend line bent up is a
-//! chain line (long dash, dot), one bent down a double-chain line (long dash, two dots), both narrow
-//! ([`bend_dashes_mm`]). A flat has no hidden lines, so none are worked out and no model is evaluated.
+//! visible lines along their exact shapes, so a round hole stays one circle. What is cut to a depth,
+//! such as engraved text, is drawn along its exact shapes too (#36780): in the top face, which the flat
+//! is seen from, as visible lines, and in the bottom one, or inside the sheet, as hidden lines. A bend
+//! line bent up is a chain line (long dash, dot), one bent down a double-chain line (long dash, two
+//! dots), both narrow ([`bend_dashes_mm`]). No model is evaluated.
 
 use cad_values::{Seg2, Vec2};
 use serde_json::Value;
@@ -12,7 +14,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::line::{LineGroup, LineKind};
 use solidcraft_geom::paper::text::Font;
-use solidcraft_geom::paper::{Group, Item, ObjectKind};
+use solidcraft_geom::paper::{Dashes, Group, Item, ObjectKind};
 use solidcraft_geom::prelude::*;
 use solidcraft_sketch::{PaperFonts, TextStyle};
 
@@ -25,6 +27,8 @@ use crate::{Result, Session};
 pub struct Flat {
     /// Each loop of the flat, its outlines first, then its cut-outs.
     loops: Vec<Vec<Seg2>>,
+    /// Each loop of its pockets, and whether it is hidden: not in the top face.
+    pockets: Vec<(Vec<Seg2>, bool)>,
     /// Each bend line's ends, whether it bends up, and its bend's number.
     bends: Vec<(Vec2, Vec2, bool, usize)>,
     /// The box round its outlines.
@@ -59,6 +63,8 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> 
     let model = outlines.iter().flatten().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
     let cut_outs = list(reply, "cutout_shapes").ok_or_else(|| unread("cutout_shapes"))?;
     let cut_outs = cut_outs.iter().map(|shape| shape_segs(shape, &turn)).collect::<Option<Vec<_>>>().ok_or_else(|| unread("cutout_shapes"))?;
+    let pockets = list(reply, "pockets").ok_or_else(|| unread("pockets"))?.iter().map(|p| pocket_loops(p, &cut_outs, &turn));
+    let pockets = pockets.collect::<Option<Vec<_>>>().ok_or_else(|| unread("pockets"))?.into_iter().flatten().collect();
     let bend = |b: &Value| {
         let number = usize::try_from(b.get("bend")?.as_u64()?).ok()?;
         Some((point(b.get("start")?, &turn)?, point(b.get("end")?, &turn)?, b.get("direction")? == "up", number))
@@ -73,7 +79,7 @@ pub fn flat_from(reply: &Value, turn: QuarterTurn, rotation: f64, cmd: &str) -> 
             })
             .collect()
     });
-    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), bends, model, hardware })
+    Ok(Flat { loops: outlines.into_iter().chain(cut_outs).collect(), pockets, bends, model, hardware })
 }
 
 /// A [`QuarterTurn`] on the flat's own plane, then its view's turn: each point through the turn's
@@ -132,10 +138,8 @@ fn lines(points: &[Vec2]) -> Vec<Seg2> {
 /// A cut-out's exact shape as the reply gives it (`loop_shape`), turned: a whole circle as two half
 /// arcs, or its lines, arcs and point lists.
 fn shape_segs(shape: &Value, turn: &Turn) -> Option<Vec<Seg2>> {
-    use std::f64::consts::PI;
     if let Some(circle) = shape.get("circle") {
-        let (center, radius) = (point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?);
-        return Some([0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec());
+        return Some(circle_segs(point(circle.get("center")?, turn)?, circle.get("radius")?.as_f64()?, turn));
     }
     let mut segs = Vec::new();
     for seg in shape.get("segments")?.as_array()? {
@@ -156,13 +160,30 @@ fn shape_segs(shape: &Value, turn: &Turn) -> Option<Vec<Seg2>> {
     Some(segs)
 }
 
+/// A pocket's loops, each with whether it is hidden: its outer one, then its islands. A hole through
+/// the pocket's floor is an island too, but one of `cut_outs` already draws it.
+fn pocket_loops(pocket: &Value, cut_outs: &[Vec<Seg2>], turn: &Turn) -> Option<Vec<(Vec<Seg2>, bool)>> {
+    let hidden = pocket.get("side")? != "top";
+    let bounds = |segs: &[Seg2]| segs.iter().fold(Aabb2::EMPTY, |b, seg| b.union(&seg.bounds()));
+    let cut_through = |island: &[Seg2]| {
+        let island = bounds(island);
+        cut_outs.iter().map(|cut| bounds(cut)).any(|cut| cut.min.dist(island.min) < 1e-6 && cut.max.dist(island.max) < 1e-6)
+    };
+    let outer = shape_segs(pocket.get("outline_shape")?, turn)?;
+    let islands = list(pocket, "cutout_shapes")?.iter().map(|shape| shape_segs(shape, turn)).collect::<Option<Vec<_>>>()?;
+    let islands = islands.into_iter().filter(|island| !cut_through(island));
+    Some(std::iter::once(outer).chain(islands).map(|segs| (segs, hidden)).collect())
+}
+
 /// `flat` through `frame` as the paper scene group of the view `object`, in line `group`: each loop one
-/// closed visible stroke, then each bend line one narrow dashed stroke, a long dash at its middle.
+/// closed visible stroke, a hidden pocket's narrow and dashed, then each bend line one narrow dashed
+/// stroke, a long dash at its middle.
 pub fn flat_group(flat: &Flat, frame: &ViewFrame, object: u64, group: LineGroup) -> Group {
-    let width_mm = LineKind::Visible.width_mm(group);
-    let loops = flat.loops.iter().filter_map(|segs| {
+    let pockets = flat.pockets.iter().map(|(segs, hidden)| (segs, if *hidden { LineKind::Hidden } else { LineKind::Visible }));
+    let loops = flat.loops.iter().map(|segs| (segs, LineKind::Visible)).chain(pockets).filter_map(|(segs, kind)| {
         let path: Vec<Seg2> = segs.iter().map(|seg| frame.seg_to_paper(seg)).filter_map(drawable).collect();
-        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm, pattern: None })
+        let pattern = kind.dashes_mm(group).map(|d| Dashes { lengths_mm: d.to_vec(), phase_mm: 0.0 });
+        (!path.is_empty()).then_some(Item::Stroke { path, closed: true, width_mm: kind.width_mm(group), pattern })
     });
     let map = frame.paper_map();
     let bends = flat.bends.iter().filter_map(|&(a, b, up, _)| {
@@ -197,6 +218,43 @@ pub fn bend_note_items(flat: &Flat, frame: &ViewFrame, notes: &[(usize, String)]
         fonts.extend(set.fonts);
     }
     (items, fonts)
+}
+
+/// A whole circle round the turned `center`, as two half arcs.
+fn circle_segs(center: Vec2, radius: f64, turn: &Turn) -> Vec<Seg2> {
+    use std::f64::consts::PI;
+    [0.0, PI].map(|start| Seg2::Arc { center, radius, start: start + turn.angle, sweep: PI }).to_vec()
+}
+
+/// The records one perforation hole takes of a paper scene: its stroke and two half arcs.
+pub(crate) const HOLE_RECORDS: usize = 3;
+
+/// Whether a view's `holes` perforation holes fit a paper scene beside the `records` it holds. A view
+/// draws all of its holes or none, so it never shows part of a perforation as if it were the whole.
+pub(crate) fn holes_fit(records: usize, holes: usize) -> bool {
+    holes.saturating_mul(HOLE_RECORDS).saturating_add(records) <= solidcraft_geom::paper::MAX_RECORDS
+}
+
+/// What a flat pattern view says when its perforations' `holes` are left out ([`holes_fit`]).
+pub(crate) fn holes_left_out(holes: usize) -> String {
+    let are = if holes == 1 { " is" } else { "s are" };
+    format!(
+        "{holes} perforation hole{are} left out: at {HOLE_RECORDS} records each, they don't all fit on the sheet beside what else is on it, within the {} records a paper scene takes. The flat pattern's DXF has every hole",
+        solidcraft_geom::paper::MAX_RECORDS
+    )
+}
+
+/// `holes`, each its centre and radius in the flat ([`crate::cmd::flat_perforation`]), as visible
+/// circles of `of`'s flat pattern view through `frame`, drawn as a round cut-out is: turned as
+/// `of` is, then by the view's `rotation`.
+pub(crate) fn hole_items(holes: &[(Vec2, f64)], of: &FlatOf, rotation: f64, frame: &ViewFrame, group: LineGroup) -> Vec<Item> {
+    let turn = Turn::new(of.turn, rotation);
+    let width_mm = LineKind::Visible.width_mm(group);
+    let circle = |&(center, radius): &(Vec2, f64)| {
+        let path = circle_segs(turn.apply(center), radius, &turn).iter().map(|seg| frame.seg_to_paper(seg)).collect();
+        Item::Stroke { path, closed: true, width_mm, pattern: None }
+    };
+    holes.iter().map(circle).collect()
 }
 
 /// A bend line's dashes in line `group`: bent up, ISO 128's chain line (type 04: long dash, dot);
