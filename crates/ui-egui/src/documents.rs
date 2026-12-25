@@ -2370,6 +2370,66 @@ pub(crate) fn edits_mut(app: &mut SolveApp) -> Vec<&mut crate::edit_in_place::Pa
     edits
 }
 
+/// Placements in the shown assembly whose source tab is still editing them in place, with its jobs.
+pub(crate) fn assembly_editing_markers(app: &SolveApp) -> impl Iterator<Item = (&[u64], &crate::deferred::DocJobs)> {
+    app.docs.slots.iter().flatten().filter_map(move |slot| {
+        let edit = slot.edit_in_place.as_ref()?;
+        let assembly = &app.session;
+        let path = edit.placement.as_slice();
+        if edit.assembly_uid != assembly.uid
+            || assembly.path.as_deref() != Some(edit.assembly.as_str())
+            || slot.session.path.as_deref()? != edit.part_tab_path.as_deref()?
+            || !assembly.occurrence_visible(path)
+        {
+            return None;
+        }
+        let link = assembly.doc.links.get(&edit.component)?;
+        if link.path != edit.link_path || link.configuration != edit.configuration.as_ref().map(|row| row.row_id) {
+            return None;
+        }
+        assembly.occurrence_placement(path).is_ok_and(|placement| placement.component == edit.component).then_some((path, &slot.jobs))
+    })
+}
+
+/// Visible placements linked to a source tab with unsaved changes or an active Assistant edit. The
+/// placement an Edit in Place chose is left to [`assembly_editing_markers`]; the part's other
+/// placements are listed here, as they still show the part as it was saved.
+pub(crate) fn assembly_editing_linked_markers(app: &SolveApp) -> Vec<(Vec<u64>, &crate::deferred::DocJobs)> {
+    let assembly = &app.session;
+    if assembly.doc.links.is_empty() {
+        return Vec::new();
+    }
+    let changed_sources: Vec<_> = app
+        .docs
+        .slots
+        .iter()
+        .flatten()
+        .filter_map(|slot| {
+            let path = slot.session.path.as_deref()?;
+            (slot.jobs.assistant_editing() || slot.session.has_unsaved_document_changes()).then_some((path, &slot.jobs))
+        })
+        .collect();
+    if changed_sources.is_empty() {
+        return Vec::new();
+    }
+    let edited_in_place: Vec<&[u64]> = assembly_editing_markers(app).map(|(path, _)| path).collect();
+    // Links keep whole paths in memory, so the viewport can match them without touching the files.
+    assembly
+        .doc
+        .links
+        .iter()
+        .filter_map(|(&component, link)| {
+            if !link.is_design() || link.path.is_empty() {
+                return None;
+            }
+            let &(_, jobs) = changed_sources.iter().find(|(source, _)| solidcraft_engine::io::vfs::same_path_text(source, &link.path))?;
+            Some(assembly.doc.component_placement_paths(component)?.into_iter().map(move |path| (path, jobs)))
+        })
+        .flatten()
+        .filter(|(path, _)| !path.is_empty() && !edited_in_place.contains(&path.as_slice()) && assembly.occurrence_visible(path))
+        .collect()
+}
+
 /// The active edit in place for the open design saved at `path`, shown or in the background.
 pub(crate) fn edit_at<'a>(app: &'a SolveApp, path: &str) -> Option<&'a crate::edit_in_place::PartContext> {
     if app.session.path.as_deref().is_some_and(|p| same_path(p, path)) {
@@ -2912,6 +2972,7 @@ pub(crate) fn replace_provisional_behind(app: &mut SolveApp, tab: u64, mut sessi
     }
     let rev = slot.session.revision;
     slot.session.replace_design(session);
+    slot.jobs.chat_jobs.clear_last_assistant_edit();
     slot.session.invalidate_view(rev);
     slot.link_stamps.clear();
     release_panels(app);
@@ -2946,6 +3007,8 @@ fn take_in_active(app: &mut SolveApp, mut session: Session, fresh: bool) -> bool
         }
         app.docs.views = ViewSet::new();
         app.docs.navigation.clear();
+    } else {
+        app.chat_jobs.clear_last_assistant_edit();
     }
     // The blank design's record of its links goes with it; the new one's start now.
     app.docs.link_stamps.clear();
@@ -3738,6 +3801,7 @@ pub(crate) fn forget_sketch_views(app: &mut SolveApp) {
 /// A replacement starts a fresh conversation, unless the current chat itself requested it
 /// (or a shared-session turn is active or queued across tabs).
 pub(crate) fn reset_chat(app: &mut SolveApp) {
+    app.chat_jobs.clear_last_assistant_edit();
     if app.agent_chat.following_document {
         crate::agent_chat::continue_in_document(app);
         return;

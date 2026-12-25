@@ -3463,6 +3463,11 @@ impl Session {
         self.forms_prototype.is_some() || self.document_differs() || self.visibility != self.saved_visibility || self.moved_uncaptured()
     }
 
+    /// Whether the document differs from its last saved revision.
+    pub fn has_unsaved_document_changes(&self) -> bool {
+        self.document_differs()
+    }
+
     /// A replay also needs pending Form tool commands. Autosave describes
     /// the accepted draft, while the current editor includes the tool preview.
     fn form_replay_revision(&self) -> Option<((u64, u64), [u64; 3], bool)> {

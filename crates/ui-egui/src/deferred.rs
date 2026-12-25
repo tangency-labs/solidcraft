@@ -129,6 +129,7 @@ pub(crate) struct ChatJobs {
     /// On a tab in the background, the first held request waits for the SMLib checks its design
     /// left running ([`crate::control_job::background_checks_hold`]).
     pub(crate) checks_waiting: bool,
+    last_assistant_edit: Option<web_time::Instant>,
 }
 
 impl ChatJobs {
@@ -154,6 +155,14 @@ impl ChatJobs {
                 command.unwrap_or(&r.method).to_string()
             })
         })
+    }
+
+    pub(crate) fn record_assistant_edit(&mut self) {
+        self.last_assistant_edit = Some(web_time::Instant::now());
+    }
+
+    pub(crate) fn clear_last_assistant_edit(&mut self) {
+        self.last_assistant_edit = None;
     }
 
     /// Cancel and refuse queued or in-flight agent chat requests (`chat_turn.is_some()`), leaving
@@ -186,6 +195,7 @@ impl ChatJobs {
 
     /// Cancel and refuse every queued or in-flight request (when the tab closes or is replaced).
     pub(crate) fn cancel_all(&mut self) {
+        self.clear_last_assistant_edit();
         for req in self.held.drain(..) {
             req.ticket.cancel();
             let reply = if req.chat_turn.is_some() {
@@ -220,6 +230,16 @@ pub struct DocJobs {
 }
 
 impl DocJobs {
+    /// Whether this design has an Assistant command currently computing a model edit.
+    pub(crate) fn assistant_editing(&self) -> bool {
+        self.chat_jobs.job.as_ref().is_some_and(crate::control_job::ControlJob::is_assistant_editing)
+    }
+
+    /// When an Assistant command last changed this design, including commands that ran inline.
+    pub(crate) fn last_assistant_edit(&self) -> Option<web_time::Instant> {
+        self.chat_jobs.last_assistant_edit
+    }
+
     /// Whether this tab has no queued or in-flight background work.
     pub(crate) fn is_idle(&self) -> bool {
         self.deferred.is_none()

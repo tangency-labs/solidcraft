@@ -2,6 +2,8 @@ use super::*;
 use serde_json::json;
 use solidcraft_engine::Session;
 
+use crate::documents::{assembly_editing_linked_markers, assembly_editing_markers};
+
 fn volume_of(session: &Session, prefix: &str) -> f64 {
     session
         .world_state()
@@ -1193,6 +1195,284 @@ fn a_second_placement_is_the_frame_and_no_copy_of_the_part_is_context() {
     let (x, y) = (-100.0 - world[3][0], -world[3][1]);
     assert!((c.bounds.min.x - x).abs() < 1e-6 && (c.bounds.min.y - y).abs() < 1e-6, "{:?} from {:?}", c.bounds, world[3]);
     assert!(world[3][1] > 50.0 && (y - -100.0).abs() < 1e-6, "the frame is the second placement's: {:?}", world[3]);
+}
+
+/// Frames the assembly once the view shows every part of it. A tab that comes back, or a link read
+/// again, has its parts meshed off the window thread, and a part not drawn yet has no flag yet: a
+/// frame shows it, with its flag, a moment later.
+fn fit_once_shown(app: &mut SolveApp) {
+    let ctx = egui::Context::default();
+    let began = std::time::Instant::now();
+    let mut now = 1e6;
+    while crate::open_meshing::active(app) {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "the parts went on being meshed");
+        now += 1.0;
+        crate::open_meshing::refresh(app, now);
+        crate::open_meshing::tick(app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    app.fit_view();
+}
+
+fn painted_assembly_flag_labels(app: &SolveApp) -> Vec<String> {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let ctx = egui::Context::default();
+    let frame = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        paint_assembly_editing_flags(app, &ui.painter_at(rect), &crate::viewport::projection(app, rect), false);
+    });
+    let mut labels: Vec<_> = frame
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) => Some(text.galley.text().to_owned()),
+            _ => None,
+        })
+        .collect();
+    labels.sort_unstable();
+    labels
+}
+
+#[test]
+fn assembly_editing_marker_follows_the_edited_placement_until_finish_or_close() {
+    let mut f = assembly("assembly-editing-marker");
+    f.app.preferences.language = "en".into();
+    let first_path = f.app.session.doc.first_path(f.plate);
+    let second = f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 100, 0], "reuse": true})).unwrap();
+    let second_path = [second["occurrence"].as_u64().unwrap()];
+    f.app.run("file.save", json!({})).unwrap();
+
+    let mut opened = solidcraft_engine_app::session();
+    opened.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, opened).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "an ordinary source tab is not an Edit in Place");
+
+    double_click_component(&mut f.app, json!({"component": f.plate, "path": second_path}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "the marker belongs on the assembly, not the part");
+    crate::documents::switch(&mut f.app, 0);
+    fit_once_shown(&mut f.app);
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [second_path.as_slice()]);
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing"]);
+
+    let mut post = solidcraft_engine_app::session();
+    post.execute("doc.open", &json!({"path": f.post_file})).unwrap();
+    post.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [30, 0, 0]})).unwrap();
+    crate::documents::open_tab_behind(&mut f.app, post).unwrap();
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing", "Unsaved changes"]);
+    crate::documents::close(&mut f.app, 1, true);
+
+    crate::documents::switch(&mut f.app, 1);
+    finish(&mut f.app);
+    settle(&mut f.app);
+    assert_eq!(f.app.docs.count(), 2, "Finish Edit leaves the pre-opened part tab open");
+    assert_eq!(f.app.docs.active, 0);
+    assert!(assembly_editing_markers(&f.app).next().is_none());
+    assert!(painted_assembly_flag_labels(&f.app).is_empty());
+
+    double_click_component(&mut f.app, json!({"component": f.plate, "path": first_path}));
+    settle(&mut f.app);
+    assert!(showing(&f.app, &f.plate_file));
+    f.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [30, 0, 0]})).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
+    assert_eq!(
+        assembly_editing_linked_markers(&f.app).into_iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        [second_path.to_vec()],
+        "the part's other placement still shows it as it was saved"
+    );
+    fit_once_shown(&mut f.app);
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing", "Unsaved changes"]);
+    crate::documents::close(&mut f.app, 1, false);
+    assert_eq!(f.app.docs.count(), 2, "the marker stays while the discard prompt is open");
+    assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
+    crate::documents::answer_prompt(&mut f.app, crate::documents::Answer::DontSave);
+    assert_eq!(f.app.docs.count(), 1);
+    assert!(assembly_editing_markers(&f.app).next().is_none(), "discarding the edit removes its marker");
+}
+
+#[test]
+fn separate_linked_source_markers_follow_unsaved_document_changes() {
+    let mut f = assembly("separate-linked-source-markers");
+    f.app.preferences.language = "en".into();
+    let first = f.app.session.doc.first_path(f.plate);
+    let second = f.app.run("component.insert_design", json!({"path": f.plate_file, "translate": [0, 100, 0], "reuse": true})).unwrap();
+    let mut expected = vec![first, vec![second["occurrence"].as_u64().unwrap()]];
+    expected.sort_unstable();
+    f.app.run("file.save", json!({})).unwrap();
+
+    let add_body = |app: &mut SolveApp, x| {
+        app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0]})).unwrap();
+    };
+    let markers = |app: &SolveApp| {
+        let mut paths: Vec<_> = assembly_editing_linked_markers(app).into_iter().map(|(path, _)| path).collect();
+        paths.sort_unstable();
+        paths
+    };
+
+    let other = f.folder.join("other").join(f.plate_file.file_name().unwrap());
+    std::fs::create_dir_all(other.parent().unwrap()).unwrap();
+    save_box(&other, [5.0, 5.0, 5.0], false);
+    let mut unrelated = solidcraft_engine_app::session();
+    unrelated.execute("doc.open", &json!({"path": other})).unwrap();
+    crate::documents::open_tab(&mut f.app, unrelated).unwrap();
+    add_body(&mut f.app, 20);
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "same basename in another folder is unrelated");
+
+    let mut source = solidcraft_engine_app::session();
+    source.execute("doc.open", &json!({"path": f.plate_file})).unwrap();
+    crate::documents::open_tab(&mut f.app, source).unwrap();
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "opening a clean source is not a change");
+
+    crate::documents::switch(&mut f.app, 1);
+    let body = f.app.session.world_state().unwrap().bodies[0].name.clone();
+    f.app.run("browser.visibility", json!({"items": [body], "visible": false})).unwrap();
+    assert!(f.app.session.is_dirty(), "visibility alone can make a file dirty");
+    crate::documents::switch(&mut f.app, 0);
+    assert!(markers(&f.app).is_empty(), "visibility alone does not change the source model");
+    crate::documents::switch(&mut f.app, 1);
+    f.app.run("edit.undo", json!({})).unwrap();
+
+    for (x, command) in [(30, "file.save"), (40, "edit.undo")] {
+        add_body(&mut f.app, x);
+        crate::documents::switch(&mut f.app, 0);
+        assert_eq!(markers(&f.app), expected, "both visible placements refer to the changed source");
+        fit_once_shown(&mut f.app);
+        assert_eq!(painted_assembly_flag_labels(&f.app), ["Unsaved changes", "Unsaved changes"]);
+        crate::documents::switch(&mut f.app, 1);
+        f.app.run(command, json!({})).unwrap();
+        settle(&mut f.app);
+        crate::documents::switch(&mut f.app, 0);
+        settle(&mut f.app);
+        assert!(markers(&f.app).is_empty(), "{command} clears the source's unsaved change");
+        crate::documents::switch(&mut f.app, 1);
+    }
+
+    add_body(&mut f.app, 50);
+    crate::documents::switch(&mut f.app, 0);
+    crate::documents::close(&mut f.app, 1, false);
+    assert_eq!(markers(&f.app), expected, "the marker stays while the discard prompt is open");
+    crate::documents::answer_prompt(&mut f.app, crate::documents::Answer::DontSave);
+    assert_eq!(f.app.docs.count(), 2, "the unrelated file remains open");
+    assert!(markers(&f.app).is_empty(), "discarding the source changes removes both markers");
+}
+
+#[test]
+fn assembly_flags_keep_clear_of_each_other_and_stay_in_the_view() {
+    let room = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+    let size = egui::vec2(80.0, 20.0);
+    let anchor = room.center();
+    let mut placed: Vec<egui::Rect> = Vec::new();
+    for _ in 0..4 {
+        let flag = flag_rect(anchor, size, room, &placed).expect("four places beside one anchor");
+        assert!(room.contains_rect(flag), "{flag:?}");
+        assert!(!flag.contains(anchor), "{flag:?} covers the point it marks");
+        assert!(placed.iter().all(|other| !flag.intersects(*other)), "{flag:?} covers one of {placed:?}");
+        placed.push(flag);
+    }
+    assert!(flag_rect(anchor, size, room, &placed).is_none(), "a fifth flag there is left out, not painted over another");
+
+    let corner = flag_rect(room.max, size, room, &[]).expect("an empty view has room");
+    assert!(room.contains_rect(corner), "{corner:?}");
+
+    let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 200.0));
+    assert!(flag_rect(narrow.center(), size, narrow, &[]).is_none(), "a view narrower than the flag shows none");
+    let low = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 12.0));
+    assert!(flag_rect(low.center(), size, low, &[]).is_none(), "a view lower than the flag shows none");
+}
+
+#[test]
+fn an_assembly_flag_points_at_a_spot_of_its_part_that_no_other_body_covers() {
+    let mut f = assembly("assembly-flag-covered-middle");
+    let path = f.app.session.doc.first_path(f.plate);
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let ctx = egui::Context::default();
+    // The plate fills x 50..60, y 0..20, z 0..30. The eye looks along +Y at its middle.
+    let look = |app: &mut SolveApp, yaw: f64| {
+        app.cam.target = Vec3::new(55.0, 10.0, 15.0);
+        (app.cam.yaw, app.cam.pitch, app.cam.distance) = (yaw, 0.0, 200.0);
+    };
+    let spot = |app: &SolveApp, navigating: bool| {
+        let proj = crate::viewport::projection(app, rect);
+        let middle = proj.to_screen(Vec3::new(55.0, 10.0, 15.0)).unwrap();
+        let shown = egui::Rect::from_points(&[Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 0.0, 30.0)].map(|p| proj.to_screen(p).unwrap()));
+        let names = app.session.occurrence_bodies_shared(&path, true).unwrap();
+        let world = crate::open_meshing::shown_world(app);
+        let own: Vec<_> = (0..world.bodies.len()).filter(|&i| names.contains(&world.bodies[i].name)).collect();
+        assert!(!own.is_empty(), "the plate is drawn");
+        let found = crate::viewport::placement_anchor::Finder::new(app, &proj, &ctx, rect, navigating).spot(&path, &own, middle, shown);
+        // The height at which the plate's near face is met.
+        let height = found.map(|at| {
+            let (o, d) = proj.ray(at);
+            (o - d * (o.y / d.y)).z
+        });
+        (found, middle, height)
+    };
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    let (found, middle, _) = spot(&f.app, false);
+    assert_eq!(found, Some(middle), "nothing covers the plate's middle");
+
+    // A wall in front leaves only the plate's foot to be seen: the lowest two of the nine rows of
+    // spots, the upper of them two points below the wall's edge.
+    let (row, lowest, wall_foot) = {
+        let proj = crate::viewport::projection(&f.app, rect);
+        let [foot, top] = [0.0, 30.0].map(|z| proj.to_screen(Vec3::new(55.0, 0.0, z)).unwrap());
+        let row = |k: f32| top.y + (foot.y - top.y) * (k + 0.5) / 9.0;
+        let (o, d) = proj.ray(egui::pos2(foot.x, row(7.0) - 2.0));
+        (row(7.0), row(8.0), (o + d * ((-20.0 - o.y) / d.y)).z)
+    };
+    f.app
+        .run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -20, wall_foot], "operation": "new", "body_name": "Wall"}))
+        .unwrap();
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    assert_eq!(spot(&f.app, true).0, None, "a moving view casts no rays for a part it has no spot for");
+    let (found, middle, height) = spot(&f.app, false);
+    assert_ne!(found, Some(middle), "the wall covers the middle");
+    let height = height.expect("the plate's foot is in view");
+    assert!((0.0..wall_foot).contains(&height), "the flag points at the plate below the wall, not at z = {height}");
+    let at = found.unwrap();
+    assert!((at.y - lowest).abs() < 0.5, "{at:?}: the row at {row} lies against the wall's edge, the one at {lowest} is clear of it");
+
+    // A moving view keeps the spot on the model; the view at rest looks again.
+    look(&mut f.app, 0.02);
+    let moved = spot(&f.app, true).0.expect("the kept spot follows the view");
+    assert_ne!(Some(moved), found);
+    assert!(spot(&f.app, false).0.is_some());
+
+    look(&mut f.app, 0.0);
+    f.app.run("browser.opacity", json!({"percent": 30, "bodies": ["Wall"]})).unwrap();
+    let (found, middle, _) = spot(&f.app, false);
+    assert_eq!(found, Some(middle), "a see-through wall covers nothing");
+    f.app.run("browser.opacity", json!({"percent": 100, "bodies": ["Wall"]})).unwrap();
+    assert_ne!(spot(&f.app, false).0, Some(middle));
+
+    f.app
+        .run("solid.box", json!({"length": 40, "width": 5, "height": 60, "corner": [35, -30, -20], "operation": "new", "body_name": "Screen"}))
+        .unwrap();
+    fit_once_shown(&mut f.app);
+    look(&mut f.app, 0.0);
+    assert_eq!(spot(&f.app, false).0, None, "all of the plate is covered");
+}
+
+#[test]
+fn an_assembly_flag_points_at_the_part_of_a_placement_the_view_shows() {
+    let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+    let corners = |r: egui::Rect| [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()];
+    let inside = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(200.0, 150.0));
+    assert_eq!(flag_anchor(Some(inside.center()), corners(inside), clip), Some(inside.center()));
+
+    let crossing = egui::Rect::from_min_max(egui::pos2(250.0, 50.0), egui::pos2(550.0, 150.0));
+    assert!(!clip.contains(crossing.center()));
+    assert_eq!(flag_anchor(Some(crossing.center()), corners(crossing), clip), Some(egui::pos2(275.0, 100.0)), "the middle of the part in view");
+
+    let outside = crossing.translate(egui::vec2(100.0, 0.0));
+    assert_eq!(flag_anchor(Some(outside.center()), corners(outside), clip), None, "nothing of it is in view");
+    assert_eq!(flag_anchor(None, corners(inside).into_iter().take(0), clip), None, "behind the camera");
 }
 
 #[test]

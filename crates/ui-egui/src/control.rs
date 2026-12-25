@@ -1163,6 +1163,7 @@ pub(crate) fn save_reply(result: Result<Value, String>, level: Option<ParamCheck
 /// Run `run` as an agent's request: counted as the agent's, with the feature checks settled
 /// first, within its chat turn.
 fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&mut SolveApp) -> Outcome) -> Outcome {
+    let applied = |outcome: &Outcome| matches!(outcome, Outcome::Done(reply) if edit_reply_applied(reply));
     // What a request does is an agent's action in usage statistics (`usage_stats`).
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
@@ -1172,7 +1173,7 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // refuses a feature fails it as it does for a command from the window).
     if agent_background_checks() {
         app.session.settle_feature_checks(false);
-        return crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+        return crate::agent_chat::with_edit_tool_request(app, req, run, applied);
     }
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
@@ -1188,13 +1189,19 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
         req.app_only.then(|| request_scope_for_control(&app.session, req).ok().flatten().map(|scope| (app.session.doc.clone(), scope))).flatten();
-    let out = crate::agent_chat::with_tool_request(app, req.chat_turn.as_ref(), run);
+    let out = crate::agent_chat::with_edit_tool_request(app, req, run, applied);
     if let Some((before, scope)) = brought_in {
         crate::linked_source::remember_links_brought_in(&before.links, &app.session.doc.links, &scope);
     }
     app.docs.app_only_caller = app_only;
     app.session.set_background_checks(background);
     out
+}
+
+fn edit_reply_applied(reply: &Value) -> bool {
+    // A sequential batch can keep successful steps even when a later step failed. The
+    // before/after document check decides whether any of those steps actually landed.
+    reply.get("ok").and_then(Value::as_bool) == Some(true)
 }
 
 /// Whether agents' requests leave feature checks running as the window's commands do
@@ -2798,7 +2805,7 @@ pub(crate) fn handle_background_slot(
     #[cfg(feature = "usage-stats")]
     let _source = solidcraft_engine::usage::from(solidcraft_engine::usage::Source::Agent);
 
-    let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, .. } = slot;
+    let crate::documents::DocSlot { session, agent_chat, cam, big_operation, sketch_last_views, jobs, .. } = slot;
     let background = session.background_checks();
     session.set_background_checks(false);
     session.settle_feature_checks(true);
@@ -2807,9 +2814,14 @@ pub(crate) fn handle_background_slot(
         req.app_only.then(|| request_scope_for_control(session, req).ok().flatten().map(|scope| (session.doc.links.clone(), scope))).flatten();
     let reply = if req.chat_turn.is_some() {
         let chat = shared_chat.unwrap_or(agent_chat);
-        let reply = crate::agent_chat::with_tool_request_on(chat, session, req.chat_turn.as_ref(), |session| {
-            handle_background_request(session, cam, big_operation, sketch_last_views, bg, req)
-        });
+        let reply = crate::agent_chat::with_tool_request_on(
+            chat,
+            session,
+            &mut jobs.chat_jobs,
+            req,
+            |session| handle_background_request(session, cam, big_operation, sketch_last_views, bg, req),
+            edit_reply_applied,
+        );
         chat.clear_model_changes();
         reply
     } else {
