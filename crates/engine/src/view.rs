@@ -1452,7 +1452,7 @@ pub fn scene_with_motion_slots(
 }
 
 /// The design's shown bodies in the order they become meshes in a model render: without the one
-/// Compare Bodies' map measures to, which lies on the colours of the other
+/// Compare Bodies' map measures to while it lies on the colours of the other
 /// ([`Session::under_distances`]).
 pub(crate) fn visible_body_meshes<'a>(
     s: &'a Session,
@@ -1486,7 +1486,6 @@ fn build_scene(
         cap: Some(p.cap),
         plain_cap: !s.section_hatch,
         part_hatch: Some([p.cap, p.hatch[0], p.hatch[1]]),
-        analysis: s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis }),
         ..Default::default()
     };
     let b = bounds(s)?;
@@ -1710,6 +1709,9 @@ fn build_scene(
             cuts.push((at, solidcraft_viewport::hatch::seed(&body.name), segments));
         }
     }
+    // Once the bodies are in: a Compare Bodies map is measured with them, and its range is fitted to
+    // what was measured.
+    sc.analysis = s.analysis_mode().map(|mode| SceneAnalysis { mode, colors: p.analysis });
     // Parts are told apart on the first plane: a cut by another plane is seen along it there.
     if let Some(n) = section.first().map(|c| c.normal) {
         let parts: Vec<solidcraft_viewport::hatch::CutPart> =

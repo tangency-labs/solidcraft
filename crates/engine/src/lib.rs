@@ -2191,6 +2191,8 @@ pub struct Session {
     /// The distances Compare Bodies colours a body by, as measured ([`Session::distances_on`]).
     /// View state: not part of the design and not an undo step.
     pub(crate) distances: cmd::compare_map::DistanceView,
+    /// The last choice of an analysis in the view ([`Session::next_analysis_choice`]).
+    analysis_choice: u64,
     /// Oldest active slot first; replacing an effect retains its row position.
     status_order: Vec<status_items::StatusId>,
     /// Successful source activations, independently of row order and sharing policy.
@@ -2754,6 +2756,9 @@ pub struct InspectState {
     pub isocurves: Vec<IsoPick>,
     pub control_nets: Vec<NetPick>,
     pub comb: Option<Arc<CombView>>,
+    /// The two bodies a Compare Bodies map is of, as [`InspectState::analysis`] shows it.
+    distances: Option<cmd::compare_map::DistanceAsk>,
+    analysis_choice: u64,
 }
 
 impl Session {
@@ -2769,6 +2774,8 @@ impl Session {
             isocurves: self.isocurves.clone(),
             control_nets: self.control_nets.clone(),
             comb: self.comb.clone(),
+            distances: self.distances_ask().cloned(),
+            analysis_choice: self.analysis_choice,
         }
     }
 
@@ -2787,6 +2794,10 @@ impl Session {
         self.isocurves = state.isocurves;
         self.control_nets = state.control_nets;
         self.comb = state.comb;
+        // The bodies compared keep to the ones they were, whatever they were renamed to meanwhile.
+        let distances = state.distances.map(|ask| self.distances_since(ask, &state.source));
+        self.distances.show(distances);
+        self.analysis_choice = state.analysis_choice;
     }
 }
 
@@ -3279,6 +3290,7 @@ impl Session {
             thickness_request: 0,
             thickness_limits: [None, None, None],
             distances: Default::default(),
+            analysis_choice: 0,
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -6583,7 +6595,8 @@ impl Session {
         }
         let scope = crash::Scope::enter();
         self.refreshed_doc = None;
-        let before_inspection_picks = outermost.then(|| (self.control_nets.clone(), self.comb.clone()));
+        let before_inspection_picks =
+            outermost.then(|| (self.control_nets.clone(), self.comb.clone(), (self.analysis, self.distances.ask().cloned(), self.analysis_choice)));
         let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
@@ -7005,11 +7018,19 @@ impl Session {
                         self.refresh();
                     }
                 }
-                if let Some((nets, comb)) = before_inspection_picks
+                if let Some((nets, comb, (analysis, compared, choice))) = before_inspection_picks
                     && self.replacements == replacements
                 {
                     self.control_nets = nets;
                     self.comb = comb;
+                    // The bodies compared under their names before, or the map there was before one
+                    // that was turned on and then stopped.
+                    if self.distances.ask() != compared.as_ref() {
+                        self.distances.show(compared);
+                        self.analysis = analysis;
+                        self.status_analysis_changed(None);
+                        self.analysis_choice = choice;
+                    }
                 }
                 Err(e)
             }
@@ -7496,6 +7517,7 @@ impl Session {
             thickness_request: 0,
             thickness_limits: [None, None, None],
             distances: self.distances.clone(),
+            analysis_choice: self.analysis_choice,
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: self.single_surface_analysis,
@@ -7789,6 +7811,7 @@ impl Session {
             thickness_request: 0,
             thickness_limits: [None, None, None],
             distances: Default::default(),
+            analysis_choice: 0,
             status_order: Vec::new(),
             status_activation: Vec::new(),
             single_surface_analysis: true,
@@ -8536,10 +8559,11 @@ impl Session {
         // This session's inspection picks follow the computation's renames.
         computed.control_nets = std::mem::take(&mut self.control_nets);
         computed.comb = self.comb.take();
+        computed.distances = self.distances.clone();
         computed.remap_hidden_bodies_map(&self.doc, &state, &renames);
         self.control_nets = std::mem::take(&mut computed.control_nets);
         self.comb = computed.comb.take();
-        self.distances.rename(&renames);
+        self.distances = computed.distances.clone();
         computed.selection = selection;
         let started =
             if same_names { start.hidden_bodies.clone() } else { computed.remapped_hidden(start.hidden_bodies.clone(), &self.doc, &state, &renames) };

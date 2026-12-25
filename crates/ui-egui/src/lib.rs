@@ -5319,9 +5319,11 @@ impl SolveApp {
 
     /// Is a body drawn in the view, and picked there? A shown body at 0% ([`Self::display_opacity`])
     /// is neither, though the Browser shows it as shown, nor is one that would cover the colours
-    /// of a body compared with it.
+    /// of a body compared with it, while that one is drawn.
     pub(crate) fn body_drawn(&self, name: &str) -> bool {
-        self.body_visible(name) && self.display_opacity(name) > 0.0 && !self.session.under_distances(name)
+        let shown = |name: &str| self.body_visible(name) && self.display_opacity(name) > 0.0;
+        let replaced = |name: &str| self.preview.effective_replaced().iter().any(|body| body == name);
+        shown(name) && !self.session.distances_under(name).is_some_and(|coloured| shown(coloured) && !replaced(coloured))
     }
 
     /// Everything shown as selected, including the Assistant's temporary highlights.
@@ -5333,9 +5335,9 @@ impl SolveApp {
         let mut v = self.session.selection.clone();
         // Nor are two curves compared: the colours of their distance show, not the blue over them.
         if !v.is_empty()
-            && let Some(shown) = self.session.curves_kept()
+            && let Some((asked, shown)) = self.session.curves_asked().zip(self.session.curves_kept())
         {
-            v.retain(|item| !shown.compares(item));
+            v.retain(|item| !shown.compares(asked, item));
         }
         if joint_handles::began_on(self).is_some() {
             // While dragging a Move handle on the GPU motion table, sub-body highlights

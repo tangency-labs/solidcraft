@@ -242,6 +242,42 @@ fn long_readings_sent_alone_are_answered_from_a_copy_as_on_the_window() {
     let shown = h.app.session.distances_kept().expect("the window shows what the copy measured");
     assert_eq!(serde_json::to_value(&shown.measured).unwrap(), map["measured"]);
     assert!(send(&mut h, json!({"clear": true})).is_null() && h.app.session.distances_asked().is_none(), "turned off in the window");
+    // It shows once it has answered: one that is refused or stopped leaves the view as it was, and
+    // so does one asked before what was chosen in the window since. It shows in its own view.
+    let ask = |h: &mut Harness, b: &str| {
+        let params = json!({"a": "A", "b": b, "map": {"only": true}});
+        let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": params}));
+        let ticket = req.ticket.clone();
+        assert!(req.ticket.take() && h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it left the window thread");
+        assert!(h.app.session.distances_asked().is_none(), "not before it has answered");
+        (ticket, reply)
+    };
+    let answer = |h: &mut Harness, reply: &std::sync::mpsc::Receiver<Value>| {
+        for _ in 0..3000 {
+            h.app.poll_control_jobs(&h.ctx);
+            if let Ok(reply) = reply.try_recv() {
+                return reply["ok"] == true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("inspect.compare answered")
+    };
+    h.app.run("inspect.zebra", json!({})).unwrap();
+    let zebra = h.app.session.analysis;
+    let (_, reply) = ask(&mut h, "nope");
+    assert!(!answer(&mut h, &reply) && h.app.session.analysis == zebra, "refused");
+    let (ticket, reply) = ask(&mut h, "A (2)");
+    ticket.cancel();
+    assert!(!answer(&mut h, &reply) && h.app.session.analysis == zebra, "stopped");
+    let (_, reply) = ask(&mut h, "A (2)");
+    h.app.run("inspect.zebra", json!({"stripes": 12})).unwrap();
+    let chosen = h.app.session.analysis;
+    assert!(answer(&mut h, &reply) && h.app.session.analysis == chosen && chosen != zebra, "chosen in the window since");
+    let (_, reply) = ask(&mut h, "A (2)");
+    let asked_in = h.app.docs.views.active().id;
+    crate::documents::view_open(&mut h.app, solidcraft_views::ViewKind::Model, None, false);
+    assert!(answer(&mut h, &reply) && h.app.session.distances_asked().is_none(), "asked in another view");
+    assert!(crate::documents::view_activate(&mut h.app, asked_in) && h.app.session.distances_asked().is_some());
     let (coloured, _reply) =
         ControlRequest::new("engine.execute", json!({"command": "inspect.compare", "params": {"a": "A", "b": "A (2)", "color": true}}));
     assert!(copy_read_for(&h.app.session, &coloured).is_none(), "colouring the faces is a change of the design: it runs here");

@@ -83,6 +83,14 @@ impl CurvePick {
         }
     }
 
+    /// Whether `other` is the same curve but for what its body is called.
+    pub(super) fn is_like(&self, other: &CurvePick) -> bool {
+        match (self, other) {
+            (CurvePick::Edge { at, name, .. }, CurvePick::Edge { at: to, name: called, .. }) => at == to && name == called,
+            _ => self == other,
+        }
+    }
+
     /// The body it is an edge of.
     pub(super) fn body(&self) -> Option<&String> {
         match self {
@@ -271,11 +279,12 @@ impl ShownCurves {
         Ok(ShownCurves { asked, measured, stations: found.stations, edges })
     }
 
-    /// Whether `item` is one of the two curves, so that a view can leave its selection colour off
-    /// them: they lie close together, and it would cover the colours.
+    /// Whether `item` is one of the two curves, which `asked` names as they are called now, so that
+    /// a view can leave its selection colour off them: they lie close together, and it would cover
+    /// the colours.
     #[must_use]
-    pub fn compares(&self, item: &Sel) -> bool {
-        [&self.asked.a, &self.asked.b].into_iter().zip(&self.edges).any(|(pick, edges)| match (pick, item) {
+    pub fn compares(&self, asked: &MapAsked<CurvePick>, item: &Sel) -> bool {
+        [&asked.a, &asked.b].into_iter().zip(&self.edges).any(|(pick, edges)| match (pick, item) {
             (CurvePick::Edge { body, .. }, Sel::Edge { body: of, index, .. }) => body == of && edges.contains(index),
             (CurvePick::SketchCurve { sketch, curve }, Sel::ExternalSketchCurve { sketch: of, id } | Sel::SketchCurve { sketch: Some(of), id }) => {
                 sketch == of && curve == id
@@ -317,7 +326,7 @@ impl Session {
         if !self.compared_curve_visible() {
             return Vec::new();
         }
-        let shown = if crate::on_window_thread() { self.curves_kept() } else { self.measure_curves().ok() };
+        let shown = if crate::on_window_thread() { self.curves_kept() } else { self.distances_ask().and_then(|ask| self.measure_curves(ask).ok()) };
         shown.zip(self.distance_range()).map_or_else(Vec::new, |(m, range)| m.shades(colors, range))
     }
 
@@ -338,11 +347,12 @@ impl Session {
         Some([now(&asked.a)?, now(&asked.b)?])
     }
 
-    /// Whether the curve the map on colours is shown: its body or its sketch is.
+    /// Whether the curve the map on colours is drawn: its body, unless that is at 0 %, or its sketch
+    /// is shown.
     #[must_use]
     pub fn compared_curve_visible(&self) -> bool {
         self.curves_asked().is_some_and(|m| match &m.a {
-            CurvePick::Edge { body, .. } => self.body_visible(body),
+            CurvePick::Edge { body, .. } => self.body_visible(body) && self.display_opacity(body) > 0.0,
             CurvePick::SketchCurve { sketch, .. } => crate::view::sketch_shown(self, *sketch),
         })
     }

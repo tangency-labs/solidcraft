@@ -3,8 +3,8 @@
 //! largest distance on each side (of curves, which have none, at the largest). The
 //! distances are measured beside the window: [`tick`] starts a worker
 //! ([`solidcraft_engine::Session::start_distance_job`]) while the map on has no measurement yet,
-//! an operations row whose X, like Esc, stops it. The numbers shown are those the command replies
-//! with; the triangles carry colours alone.
+//! an operations row whose X, like Esc, stops it until the two are compared again. The numbers
+//! shown are those the command replies with; the triangles carry colours alone.
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -31,6 +31,14 @@ pub struct Measuring {
     session: u64,
 }
 
+impl Measuring {
+    /// Whether the view still shows the map it measures: another tab, another map or none wants it
+    /// no more.
+    fn wanted(&self, app: &SolveApp) -> bool {
+        self.session == app.session.uid && app.session.compare_map_asked() == Some(&self.job.asked)
+    }
+}
+
 /// The operations-panel row's key for `m`.
 pub(crate) fn key(m: &Measuring) -> String {
     format!("compare_map:{}", m.serial)
@@ -40,12 +48,11 @@ pub(crate) fn key(m: &Measuring) -> String {
 /// runs.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(m) = &app.distances_measuring {
-        // Another tab, another map or none wants it no more.
-        let wanted = m.session == app.session.uid && app.session.compare_map_asked() == Some(&m.job.asked);
+        let wanted = m.wanted(app);
         if m.job.finished() || !wanted {
             let Some(m) = app.distances_measuring.take() else { return };
             if !wanted {
-                m.job.leave();
+                m.job.cancel();
             }
             let outcome = if m.job.progress.is_cancelled() { Outcome::Cancelled } else { Outcome::Done };
             crate::operations::ended(app, &key(&m), outcome);
@@ -60,19 +67,48 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if let Some(job) = app.session.start_distance_job() {
         app.distances_measuring = Some(Measuring { job, serial: crate::operations::serial(), session: app.session.uid });
+    }
+    // Its own worker's, or that of another run on the same bodies, which nothing else tells of.
+    if matches!(standing(app), Some(Standing::Measuring)) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
-/// Stop a running measuring (Esc, or its row's X). `false` when none is running.
+/// How the map on stands.
+enum Standing {
+    Measuring,
+    /// What it measured, by its label.
+    Measured(Vec<(&'static str, Option<f64>)>),
+    /// Stopped by hand, until the two are compared again.
+    Stopped,
+    /// Why it has no colours.
+    Failed(String),
+}
+
+/// How the map on stands; `None` while none is on.
+fn standing(app: &SolveApp) -> Option<Standing> {
+    let s = &app.session;
+    s.compare_map_asked()?;
+    Some(if let Some(measured) = readout(app) {
+        Standing::Measured(measured)
+    } else if let Some(why) = s.distances_failed() {
+        Standing::Failed(why)
+    } else if s.distances_stopped() {
+        Standing::Stopped
+    } else {
+        Standing::Measuring
+    })
+}
+
+/// Stop a running measuring (Esc, or its row's X): the map stays without colours until it is asked
+/// for again. `false` when none is running.
 pub fn cancel(app: &mut SolveApp) -> bool {
-    match &app.distances_measuring {
-        Some(m) if !m.job.progress.is_cancelled() => {
-            m.job.cancel();
-            true
-        }
-        _ => false,
+    let Some(m) = app.distances_measuring.as_ref().filter(|m| !m.job.progress.is_cancelled() && !m.job.finished()) else { return false };
+    m.job.cancel();
+    if m.wanted(app) {
+        app.session.stop_distances();
     }
+    true
 }
 
 /// Compare Bodies started by hand: the map of the two bodies, edges or sketch curves selected,
@@ -124,12 +160,14 @@ pub(crate) fn legend(app: &SolveApp) -> Option<AnalysisLegend> {
     Some((title, None, rows))
 }
 
-/// The range as the status row says it; while it is fitted to a measuring under way, that.
+/// The range as the status row says it, or that the map was stopped; while the range is fitted to
+/// a measuring under way, that.
 pub(crate) fn setting(app: &SolveApp, range: Option<[f64; 2]>) -> String {
-    match range {
-        Some([low, high]) => format!("{} … {}", labelled(app, low), labelled(app, high)),
-        None if app.session.distances_failed().is_some() => tr!("ui.compare_map_not_compared").to_owned(),
-        None => tr!("ui.compare_map_measuring").to_owned(),
+    match (standing(app), range) {
+        (Some(Standing::Stopped), _) => tr!("ui.compare_map_stopped").to_owned(),
+        (_, Some([low, high])) => format!("{} … {}", labelled(app, low), labelled(app, high)),
+        (Some(Standing::Failed(_)), None) => tr!("ui.compare_map_not_compared").to_owned(),
+        (_, None) => tr!("ui.compare_map_measuring").to_owned(),
     }
 }
 
@@ -169,22 +207,25 @@ pub(crate) fn describe(app: &SolveApp, setting: &StatusSetting, details: &mut De
         enabled: true,
         stacked: false,
     };
-    let measured = readout(app);
-    details.caption = Some(match (&measured, app.session.distances_failed()) {
-        (None, Some(why)) => why,
-        (None, None) => tr!("ui.compare_map_measuring").to_owned(),
-        (Some(_), _) => msg!("ui.compare_map_caption", body = &name(app, body), to = &name(app, to)).tr().to_string(),
+    let standing = standing(app);
+    details.caption = Some(match &standing {
+        Some(Standing::Measured(_)) => msg!("ui.compare_map_caption", body = &name(app, body), to = &name(app, to)).tr().to_string(),
+        Some(Standing::Failed(why)) => why.clone(),
+        Some(Standing::Stopped) => tr!("ui.compare_map_stopped").to_owned(),
+        Some(Standing::Measuring) | None => tr!("ui.compare_map_measuring").to_owned(),
     });
     if let Some([low, high]) = *range_mm {
         details.settings.push(field("high", "ui.compare_map_high", length(high)));
         details.settings.push(field("low", "ui.compare_map_low", length(low)));
     }
-    details.settings.push(field("fit", "ui.compare_map_fit", DetailValue::Check(*fitted)));
+    // Off keeps the range as it is fitted now: there is none to keep before the first measurement.
+    details.settings.push(DetailSetting { enabled: range_mm.is_some(), ..field("fit", "ui.compare_map_fit", DetailValue::Check(*fitted)) });
     details.settings.push(field("limit", "ui.compare_map_limit", DetailValue::Check(within_mm.is_some())));
     if let Some(within) = *within_mm {
         details.settings.push(field("within", "ui.compare_map_within", length(within)));
     }
-    details.readout = measured.unwrap_or_default().into_iter().filter_map(|(label, mm)| Some((label.to_owned(), labelled(app, mm?)))).collect();
+    let Some(Standing::Measured(measured)) = standing else { return };
+    details.readout = measured.into_iter().filter_map(|(label, mm)| Some((label.to_owned(), labelled(app, mm?)))).collect();
 }
 
 /// The command that shows the map of `setting` with field `id` set to `value`, everything else as
@@ -204,7 +245,7 @@ pub(crate) fn edit_params(app: &SolveApp, setting: &StatusSetting, id: &str, val
         "low" => Some([number?, (*range_mm)?[1]]),
         "high" => Some([(*range_mm)?[0], number?]),
         // Off keeps the range as it is fitted now, to edit.
-        "fit" => range_mm.filter(|_| check == Some(false)),
+        "fit" => (check == Some(false)).then_some((*range_mm)?),
         _ => shown,
     };
     let within = match id {
@@ -288,6 +329,14 @@ mod tests {
         h
     }
 
+    /// The top front edge of `body`, at the height `z`, as a selection.
+    fn edge(h: &Harness, body: &str, z: f64) -> solidcraft_engine::Sel {
+        let at = cad_values::Vec3::new(20.0, 0.0, z);
+        let world = h.app.session.world_state().unwrap();
+        let (_, index) = solidcraft_engine::kernel::comb_edge_near(&world.body(body).unwrap().body, at).unwrap().unwrap();
+        solidcraft_engine::Sel::Edge { body: body.into(), index, point: at }
+    }
+
     /// #40207: Compare Bodies started on two selected bodies returns at once and measures beside
     /// the window, an operation Esc can stop; then the first body is coloured, the second is not
     /// drawn over it though the Browser shows it, and the largest distance has its label. Turning
@@ -319,12 +368,80 @@ mod tests {
         assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && undo == h.app.session.undo.len());
     }
 
+    /// The caption of the map's details card, and its status row's setting.
+    fn says(h: &Harness) -> (String, String) {
+        let effect = h.app.session.status_items().remove(0);
+        let card = crate::viewport_details::description(&h.app, &effect);
+        (card.caption.unwrap_or_default(), super::setting(&h.app, h.app.session.distance_range()))
+    }
+
+    /// Two Model views of a design each colour the bodies compared there, under the names they get
+    /// while the other view is shown.
+    #[test]
+    fn two_views_colour_their_own_bodies() {
+        use solidcraft_views::ViewKind;
+
+        use crate::documents::{view_activate, view_open};
+        let mut h = two_blocks();
+        let first = h.app.docs.views.active().id;
+        h.app.start("inspect.compare");
+        super::settle(&mut h);
+        let second = view_open(&mut h.app, ViewKind::Model, None, false);
+        h.app.run("inspect.compare", json!({"a": "Old", "b": "New", "map": {"only": true}})).unwrap();
+        super::settle(&mut h);
+        h.app.run("body.rename", json!({"body": "Old", "name": "Block"})).unwrap();
+        for (view, a, b) in [(first, "New", "Block"), (second, "Block", "New")] {
+            assert!(view_activate(&mut h.app, view));
+            super::settle(&mut h);
+            assert!(h.app.session.distances_asked().is_some_and(|m| m.a == a && m.b == b), "{:?}", h.app.session.distances_asked());
+            assert!(h.app.body_drawn(a) && !h.app.body_drawn(b), "{a} is coloured");
+        }
+    }
+
+    /// The second body is left out only while the first is drawn: with that one hidden or at 0 %
+    /// it is drawn, and picked under a pointer that has not moved.
+    #[test]
+    fn the_second_body_is_drawn_and_picked_while_the_first_is_not() {
+        use crate::viewport::{Hit, pick_cached, projection};
+        let mut h = two_blocks();
+        h.app.set_origin_shown(false);
+        h.call("ui.view", json!({"view": "top"}));
+        h.call("ui.view", json!({"view": "fit"}));
+        let at = h.at(&json!({"world": [20, 15, 10]})).unwrap();
+        let pos = egui::pos2(at[0] as f32, at[1] as f32);
+        let picked = |h: &mut Harness| {
+            let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+            let hits = pick_cached(&mut h.app, &proj, pos);
+            let body = |hit: &Hit| if let Hit::Face { body, .. } = hit { Some(body.clone()) } else { None };
+            hits.iter().filter_map(body).collect::<std::collections::BTreeSet<_>>()
+        };
+        assert!(picked(&mut h).contains("Old"), "without colours it lies there to pick");
+        h.app.run("inspect.compare", json!({"a": "New", "b": "Old", "map": {"only": true}})).unwrap();
+        super::settle(&mut h);
+        let first = |h: &mut Harness| (h.app.body_drawn("New"), h.app.body_drawn("Old"), picked(h).into_iter().collect::<Vec<_>>());
+        assert_eq!(first(&mut h), (true, false, vec!["New".to_owned()]));
+        for (hide, hidden, show, shown) in [
+            ("browser.opacity", json!({"percent": 0, "bodies": ["New"]}), "browser.opacity", json!({"percent": 100, "bodies": ["New"]})),
+            ("browser.visibility", json!({"items": ["New"], "visible": false}), "browser.visibility", json!({"items": ["New"], "visible": true})),
+        ] {
+            h.app.run(hide, hidden).unwrap();
+            assert_eq!(first(&mut h), (false, true, vec!["Old".to_owned()]), "{hide}");
+            h.app.run(show, shown).unwrap();
+            assert_eq!(first(&mut h), (true, false, vec!["New".to_owned()]), "{hide} back");
+        }
+    }
+
     /// The range is fitted until one is typed, and each field of the card changes that field alone;
     /// a new range colours what is measured already.
     #[test]
     fn the_details_card_sets_the_range_and_the_limit() {
         let mut h = two_blocks();
         h.app.start("inspect.compare");
+        // Nothing is measured yet: there is no range to keep.
+        let effect = h.app.session.status_items().remove(0);
+        let card = crate::viewport_details::description(&h.app, &effect);
+        assert_eq!(card.settings.iter().map(|s| (s.id.as_str(), s.enabled)).collect::<Vec<_>>(), [("fit", false), ("limit", true)]);
+        assert!(crate::viewport_details::edit_params(&h.app, &effect, "fit", &V::Check(false)).is_none());
         super::settle(&mut h);
         let effect = h.app.session.status_items().remove(0);
         let card = crate::viewport_details::description(&h.app, &effect);
@@ -366,13 +483,7 @@ mod tests {
     #[test]
     fn compare_bodies_colours_the_first_of_two_edges() {
         let mut h = two_blocks();
-        let world = h.app.session.world_state().unwrap();
-        let edge = |body: &str, z: f64| {
-            let at = cad_values::Vec3::new(20.0, 0.0, z);
-            let (_, index) = solidcraft_engine::kernel::comb_edge_near(&world.body(body).unwrap().body, at).unwrap().unwrap();
-            solidcraft_engine::Sel::Edge { body: body.into(), index, point: at }
-        };
-        h.app.session.selection = vec![edge("New", 10.3), edge("Old", 10.0)];
+        h.app.session.selection = vec![edge(&h, "New", 10.3), edge(&h, "Old", 10.0)];
         let undo = h.app.session.undo.len();
         h.app.start("inspect.compare");
         assert!(h.app.session.curves_asked().is_some() && h.app.session.distances_asked().is_none());
@@ -419,6 +530,45 @@ mod tests {
         assert!(drawn(&h) < coloured, "and the colours are gone");
     }
 
+    /// Two edges keep to a stop, to the names of their bodies and to their view as two bodies do:
+    /// stopped, they have no colours until they are compared again; renamed, they keep them, clear
+    /// of the selection's; and each view colours the two compared there.
+    #[test]
+    fn two_edges_keep_to_a_stop_to_renames_and_to_their_view() {
+        use solidcraft_views::ViewKind;
+
+        use crate::documents::{view_activate, view_open};
+        let mut h = two_blocks();
+        let (new, old) = (json!({"edge": [20, 0, 10.3], "body": "New"}), json!({"edge": [20, 0, 10], "body": "Old"}));
+        let compare = |a: &serde_json::Value, b: &serde_json::Value| json!({"a": a, "b": b, "map": {"only": true}});
+        h.app.run("inspect.compare", compare(&new, &old)).unwrap();
+        assert_eq!(says(&h).0, tr!("ui.compare_map_measuring"));
+        h.app.session.stop_distances();
+        let stopped = tr!("ui.compare_map_stopped").to_owned();
+        assert_eq!(says(&h), (stopped.clone(), stopped.clone()));
+        h.app.run("solid.move", json!({"bodies": ["Old"], "translate": [0, 0, 0.1]})).unwrap();
+        super::settle(&mut h);
+        assert_eq!((says(&h), h.app.session.curves_kept().is_none()), ((stopped.clone(), stopped), true), "whatever changes meanwhile");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.app.run("inspect.compare", compare(&new, &old)).unwrap();
+        super::settle(&mut h);
+        assert!(h.app.session.curves_kept().is_some(), "asked for again");
+
+        let first = h.app.docs.views.active().id;
+        let second = view_open(&mut h.app, ViewKind::Model, None, false);
+        h.app.run("inspect.compare", compare(&old, &new)).unwrap();
+        super::settle(&mut h);
+        h.app.run("body.rename", json!({"body": "Old", "name": "Block"})).unwrap();
+        for (view, a, b) in [(first, "New", "Block"), (second, "Block", "New")] {
+            assert!(view_activate(&mut h.app, view));
+            assert!(h.app.session.curves_kept().is_some(), "measured already");
+            let card = says(&h).0;
+            assert!(card.find(a) < card.find(b) && card.contains(a), "{card}");
+            h.app.session.selection = vec![edge(&h, "New", 10.3), edge(&h, "Block", 10.0)];
+            assert_eq!((h.app.session.selection.len(), h.app.highlighted().len()), (2, 0), "the colours of `{a}` show, not the selection's");
+        }
+    }
+
     /// Esc stops the measuring, and it is not started again until the bodies are compared again.
     /// One stopped because nobody looks at it is.
     #[test]
@@ -431,13 +581,25 @@ mod tests {
         };
         measure(&mut h);
         assert!(super::cancel(&mut h.app), "Esc's cancel stops it");
+        // The card and the status row say so at once, and go on saying it.
+        let stopped = tr!("ui.compare_map_stopped").to_owned();
+        assert_eq!(says(&h), (stopped.clone(), stopped.clone()));
         super::settle(&mut h);
         h.frames(3);
         assert!(h.app.distances_measuring.is_none() && h.app.session.distances_kept().is_none());
+        h.app.run("body.rename", json!({"body": "Old", "name": "Older"})).unwrap();
+        h.app.run("solid.move", json!({"bodies": ["Older"], "translate": [0, 0, 0.1]})).unwrap();
+        h.frames(3);
+        assert!(h.app.distances_measuring.is_none(), "whatever changes meanwhile");
+        assert_eq!(says(&h), (stopped.clone(), stopped));
+        for _ in 0..2 {
+            h.app.run("edit.undo", json!({})).unwrap();
+        }
         // Asked for again before the worker has stopped: measured again.
         measure(&mut h);
         assert!(super::cancel(&mut h.app));
         h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.05})).unwrap();
+        assert_eq!(says(&h).0, tr!("ui.compare_map_measuring"));
         super::settle(&mut h);
         assert!(h.app.session.distances_kept().is_some());
         // Turned off, or in another tab, it stops too, and goes on once it shows again.

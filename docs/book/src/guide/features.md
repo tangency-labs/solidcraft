@@ -820,13 +820,14 @@ samples them finer, at the cost of time.
 To see how far one surface lies from the other, select the two bodies and start **Inspect → Check →
 Compare Bodies**. The first body is coloured by its distance to the second: plus on the side the
 second body's normals point to (outside a solid), minus on the other. A ring with a label marks the
-largest distance on each side, and the second body is left out of the view meanwhile, as it would
-cover the colours. Click the analysis at the bottom of the view for the colour key and to type the
-range the colours run between; by default it reaches as far as the largest distance, the same both
-ways. **Limit** leaves out what is further away than the length typed under **Within**. What has
-nothing of the second body opposite it, past that length or past the edge of a surface body, is
-hatched grey and counts neither in the largest distance nor in the mean. The colours change nothing
-in the design and are no undo step; the × of the analysis turns them off.
+largest distance on each side, and the second body is left out of the view while the first is drawn,
+as it would cover the colours. Esc stops the measuring until the bodies are compared again. Click
+the analysis at the bottom of the view for the colour key and to type the range the colours run
+between; by default it reaches as far as the largest distance, the same both ways. **Limit** leaves
+out what is further away than the length typed under **Within**. What has nothing of the second body
+opposite it, past that length or past the edge of a surface body, is hatched grey and counts neither
+in the largest distance nor in the mean. The colours change nothing in the design and are no undo
+step; the × of the analysis turns them off.
 
 A command gets the same with `map`:
 
@@ -835,12 +836,14 @@ A command gets the same with `map`:
 ```
 
 `map` takes `true` or `range_mm`, `within_mm` (the limit) and `only` (`true`: the map without the
-regions). Its reply gives the range, the largest distance on each side with its point (`at`), the
-nearest point of the other body (`closest`) and its face, the mean with its sign by area, the area
-compared and what was not compared (`not_compared`: its area and the faces it is on). The distances
-are measured from points of `a`'s exact faces to `b`'s exact faces, about `spacing` apart and at
-most about 20 000 of them; the triangles the view draws carry colours alone. A mesh body has no
-exact faces, so `map` refuses it. `clear` turns the colours off.
+regions). Its reply gives the range, the largest distance on each side with the point of `a` it is
+at (`at`), the face of `a` that point is on (`face`) and the nearest point of `b` (`closest`), the
+mean with its sign by area, the area compared and what was not compared (`not_compared`: its area
+and the faces it is on). The distances are measured from points of `a`'s exact faces to `b`'s exact
+faces, about `spacing` apart and at most about 20 000 of them; the triangles the view draws carry
+colours alone. A mesh body has no exact faces, so `map` refuses it. `clear` turns the colours off.
+An agent's comparison shows in the window once it has succeeded, unless another analysis was chosen
+there meanwhile.
 
 Two curves compare the same way: select two edges, or curves of a sketch or 3D sketch, in any mix,
 and start **Compare Bodies**. The first is coloured along its length by its distance to the second,
