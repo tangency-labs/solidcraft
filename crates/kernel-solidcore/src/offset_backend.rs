@@ -745,7 +745,7 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
     // The walls first, while the sheet's edges still carry their tags on both copies.
     let h = h.map(with_edge_walls).and_then(|h| with_offsets(&r, b, h, step));
     if let Some(h) = &h {
-        refuse_walls_inside_out(&r, b, h)?;
+        refuse_walls_inside_out(&r, b, h, (!symmetric).then_some(thickness))?;
     }
     // Half each way, both skins lie `step` from the sheet and come out as offsets of the same
     // face, so neither has a name of its own (#16784): the one behind keeps the face's.
@@ -754,19 +754,20 @@ pub(crate) fn thicken(b: &Body, thickness: f64, symmetric: bool) -> Result<Body>
 }
 
 /// Refuses `result`, the thickened surface `b`, where one sheet's wall is inside out. `h` is its
-/// history with the moved skins marked ([`with_offsets`]).
+/// history with the moved skins marked ([`with_offsets`]), `one_way` the signed thickness of a wall
+/// that grows to one side only.
 ///
 /// SMLib agrees the sides of faces across the edges they share, so one sheet's wall is turned as a
 /// whole. Two sheets of `b` share no edge: they can face different ways, and where a seam between
 /// them is open by less than SMLib merges, their walls stand on opposite sides of it and are sewn
 /// into one shell that crosses itself there. That shell is closed and passes the check, but one
 /// wall in it is inside out and is taken away from the other's volume (#39232).
-fn refuse_walls_inside_out(result: &Body, b: &Body, h: &History) -> Result<()> {
+fn refuse_walls_inside_out(result: &Body, b: &Body, h: &History, one_way: Option<f64>) -> Result<()> {
     let sheet_of = crate::surfaces::sheet_of_each_face(b.record());
     if sheet_of.iter().all(|s| Some(s) == sheet_of.first()) {
         return Ok(());
     }
-    let turned: BTreeSet<usize> = match skins_facing_in(result, b, h) {
+    let turned: BTreeSet<usize> = match skins_facing_in(result, b, h, one_way) {
         Ok(faces) => faces.iter().filter_map(|&f| sheet_of.get(f).copied()).collect(),
         Err(e) if crate::smlib_boolean::stopped(&e) => return Err(e),
         // A skin that can't be measured says nothing against the wall.
@@ -776,8 +777,10 @@ fn refuse_walls_inside_out(result: &Body, b: &Body, h: &History) -> Result<()> {
 }
 
 /// The faces of `b` whose moved skin in `result` faces its source face, where the outside of a wall
-/// faces away from it.
-fn skins_facing_in(result: &Body, b: &Body, h: &History) -> Result<Vec<usize>> {
+/// faces away from it. A wall `one_way` thick stands on one side of its face, by the sign: where the
+/// skin's point lies nearer the back of another turn of the face (a spiral whose turns are closer
+/// than two walls), it is not over the point found there and says nothing.
+fn skins_facing_in(result: &Body, b: &Body, h: &History, one_way: Option<f64>) -> Result<Vec<usize>> {
     let bounds = b.exact_bounds()?;
     let Some(centre) = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z])) else {
         return Ok(Vec::new());
@@ -798,15 +801,23 @@ fn skins_facing_in(result: &Body, b: &Body, h: &History) -> Result<Vec<usize>> {
         skins.into_iter().zip(ends).filter_map(|((i, face), c)| Some(((i, face), (face, c?.to)))).unzip();
     let feet = b.closest_on_faces(&asked)?;
     let mut facing_in = Vec::new();
+    // How far `end` lies from `foot` along the normal of `body`'s face at `at`; none where it has none
+    // (a pole, an apex).
+    let along = |body: &Body, face: usize, at: [f64; 3], foot: [f64; 3], end: [f64; 3]| match body.face_normal_at(face, Vec3::from(at)) {
+        Ok(n) => Ok(n.map(|n| solidcore_ops::affine::distance_along(foot, [n.x, n.y, n.z], end))),
+        Err(KernelError::Invalid(_)) => Ok(None),
+        Err(e) => Err(e),
+    };
     for (((i, face), (_, end)), foot) in skins.into_iter().zip(asked).zip(feet) {
-        let Some(foot) = foot else { continue };
-        let out = match result.face_normal_at(i, Vec3::from(end)) {
-            Ok(Some(n)) => n,
-            // (no normal there: a pole, an apex)
-            Ok(None) | Err(KernelError::Invalid(_)) => continue,
-            Err(e) => return Err(e),
+        let Some(foot) = foot.map(|c| c.to) else { continue };
+        if along(result, i, end, foot, end)?.is_none_or(|out| out >= 0.0) {
+            continue;
+        }
+        let over = match one_way {
+            Some(thickness) => along(b, face, foot, foot, end)?.is_some_and(|up| (up > 0.0) == (thickness > 0.0)),
+            None => true,
         };
-        if solidcore_ops::affine::distance_along(foot.to, [out.x, out.y, out.z], end) < 0.0 {
+        if over {
             facing_in.push(face);
         }
     }

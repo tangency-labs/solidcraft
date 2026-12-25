@@ -12607,6 +12607,37 @@ mod tests {
         }
     }
 
+    /// A spiral wall of one face, 2.5 turns 4 apart and 10 tall, stitched beside a flat sheet far from
+    /// it. Thickened by 2.2 to one side the turns stay 1.8 apart, so a turn's moved skin is nearer the
+    /// next turn's back than its own face: that is no wall inside out (#39232), and both sheets keep
+    /// theirs. Up and down together they hold `2 A t`: an extruded sheet has no Gaussian curvature,
+    /// and the mean curvature's term cancels.
+    #[test]
+    fn thicken_keeps_a_spiral_wall_nearer_its_next_turn_than_its_thickness() {
+        let points: Vec<[f64; 2]> = (0..=60)
+            .map(|k| {
+                let turns = 2.5 * f64::from(k) / 60.0;
+                let (sin, cos) = (turns * std::f64::consts::TAU).det_sin_cos();
+                [(5.0 + 4.0 * turns) * cos, (5.0 + 4.0 * turns) * sin]
+            })
+            .collect();
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": points, "degree": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Sketch1", "curves": ["s1"], "distance": 10, "body_name": "A"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B sketch"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [40, 0], "p1": [50, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "B sketch", "body_name": "B"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true, "tolerance": "0.00001"}));
+        let twice = 2.0 * area(&s, "A") * 2.2;
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": 2.2, "body_name": "Up"}));
+        run(&mut s, "surface.thicken", json!({"bodies": ["A"], "thickness": -2.2, "body_name": "Down"}));
+        let both = volume(&s, "Up") + volume(&s, "Down");
+        assert!((both - twice).abs() < 1e-5 * twice, "{both} vs {twice}");
+    }
+
     /// The design of #39232: two walls, each a spline extruded 13.488, and a tangent Boundary Surface
     /// between them, stitched. At 0.0000155 mm the seam at x = 0 stays open, and the wall beyond it
     /// faces the other way: Thicken by 1.982 gave 586.19 mm³, the walls of the two joined sheets
