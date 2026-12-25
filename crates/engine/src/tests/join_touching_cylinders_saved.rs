@@ -103,3 +103,27 @@ fn a_rod_joined_to_the_inner_of_three_touching_tubes_leaves_the_others_apart() {
         assert!((got.0 - want).abs() < 1e-3, "{bodies:?}");
     }
 }
+
+/// #39345: `touching-tubes-rod-offset-0.72.0.sc`, saved by SolidCraft 0.72.0: the three tubes with the
+/// rod of radius `T` joined, and an Offset Face on the third body, the inner tube with the rod. Built
+/// again, and with a thinner rod, there are the same three bodies, and the Offset Face finds its own.
+#[test]
+fn an_offset_face_after_a_rod_joined_to_touching_tubes_builds_as_in_0_72_0() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/touching-tubes-rod-offset-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for (radius, third) in [("1.06974 mm", 95.486_449_06), ("0.855792 mm", 90.594_773_19)] {
+        run(&mut s, "parameters.change", json!({"name": "T", "expression": radius}));
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{radius}: {:?}", s.model.results);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let bodies = m["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 3, "{radius}: {m}");
+        for (body, (name, faces, volume)) in
+            bodies.iter().zip([("Import", 4, 469.276_389_9), ("Import (1)", 4, 374.555_923_7), ("Import (2)", 7, third)])
+        {
+            assert!(body["name"] == name && body["faces"] == faces, "{radius}: {m}");
+            assert!(rel(body["volume_mm3"].as_f64().unwrap(), volume) < 1e-7, "{radius}: {m}");
+        }
+    }
+}

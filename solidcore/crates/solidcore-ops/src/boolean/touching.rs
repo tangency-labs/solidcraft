@@ -15,6 +15,9 @@
 //! finds, no two touching solids in one, and those clear of the other operand in one body that
 //! is left alone. Bodies in which no two solids touch at faces are not taken here: the boolean
 //! handles solids that touch along a line or at a point.
+//!
+//! Where the boolean of the bodies as they are builds too, and holds as much, its body is the one
+//! kept ([`kept`]).
 
 use std::collections::BTreeMap;
 
@@ -23,6 +26,7 @@ use solidcore::boolean::api_brep as sm;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::kernel::Kernel;
 use solidcore::mass::enclosure::{faces_volume_sign, VolumeSign};
+use solidcore::query::api_queries::brep_is_closed_touching_solids;
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
 use solidcore::topology::face::p2::face_side_regions;
@@ -221,6 +225,50 @@ impl Solids {
 
 /// What the operation leaves, the solids taken a few at a time: `None` inside is nothing.
 pub(super) struct Taken(pub(super) Option<Body>);
+
+/// The body of an operation: `whole`, the boolean of the bodies as they are, where nothing was
+/// `taken` a few solids at a time, or where it is closed and holds as much as what was. Later
+/// features and saved designs know the faces and the order of the solids it leaves. What was
+/// `taken` where `whole` is refused, open, or holds more or less.
+///
+/// # Errors
+/// Those of `whole` where nothing was taken; the cancellation, and the session running out of
+/// fuel.
+pub(super) fn kept(
+    taken: Option<Taken>,
+    whole: impl FnOnce() -> Result<Option<Body>>,
+) -> Result<Option<Body>> {
+    let Some(Taken(taken)) = taken else {
+        return whole();
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    let agreed = whole().and_then(|whole| Ok((agree(whole.as_ref(), taken.as_ref())?, whole)));
+    match agreed {
+        Ok((true, whole)) => Ok(whole),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Ok((false, _)) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Ok(taken)
+        }
+    }
+}
+
+/// Whether `whole` is closed, can be recorded and holds as much as `taken`, or both are nothing.
+fn agree(whole: Option<&Body>, taken: Option<&Body>) -> Result<bool> {
+    let (Some(whole), Some(taken)) = (whole, taken) else {
+        return Ok(whole.is_none() && taken.is_none());
+    };
+    if !read_body("touching_solids", whole, |_, b| {
+        brep_is_closed_touching_solids(b)
+    })? || !same_volume(whole.volume(MEASURED)?, taken.volume(MEASURED)?)
+    {
+        return Ok(false);
+    }
+    // (on a copy: making the record adds the trims it lacks)
+    whole.copy()?.to_record()?;
+    Ok(true)
+}
 
 /// `a` op `b` where solids of one of them touch, as the module says. `None` where none do, or a
 /// step is refused: the boolean of the two bodies as they are answers.
