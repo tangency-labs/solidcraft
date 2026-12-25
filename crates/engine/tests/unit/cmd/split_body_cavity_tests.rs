@@ -79,6 +79,47 @@ fn a_solid_in_the_cavity_comes_out_once() {
     assert!(same(&got, &want), "{got:?} for {want:?}");
 }
 
+/// A block apart from the hollow one that is cut comes out once.
+#[test]
+fn a_block_apart_comes_out_once_beside_a_cavity() {
+    for tool in ["ring", "line"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+        run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 2, "operation": "cut", "targets": ["Two"]}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 10, "height": 10, "corner": [0, 30, 0], "operation": "join", "targets": ["Two"]}));
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.circle.center", json!({"center": [13, 5], "radius": 2, "id": "ring"}));
+        run(&mut s, "sketch.line", json!({"points": [[12, -5], [12, 15]], "ids": ["line"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": [tool], "extend": false}));
+        let off = if tool == "line" { 800.0 } else { CORE };
+        let mut want = [off, 500.0, 2000.0 - 32.0 / 3.0 * PI - off];
+        want.sort_by(f64::total_cmp);
+        let got = volumes(&s);
+        assert!(same(&got, &want), "{tool}: {got:?} for {want:?}");
+    }
+}
+
+/// A cut through one cavity that misses the ball loose in it, with a second cavity beside the cut:
+/// the ball comes out once. The line x = 2 cuts 2 off the block, with a cap 1 high of the first
+/// cavity's ball of radius 3; the loose ball is at x > 3.
+#[test]
+fn a_ball_loose_in_a_cut_cavity_comes_out_once_beside_another() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Two"}));
+    run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 3, "operation": "cut", "targets": ["Two"]}));
+    run(&mut s, "solid.sphere", json!({"center": [4, 5, 5], "radius": 1, "operation": "join", "targets": ["Two"]}));
+    run(&mut s, "solid.sphere", json!({"center": [15, 5, 5], "radius": 2, "operation": "cut", "targets": ["Two"]}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[2, -5], [2, 15]], "ids": ["line"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.split_body", json!({"body": "Two", "sketch": sk, "curves": ["line"], "extend": false}));
+    // a cap h high of a ball of radius r: pi h^2 (3r - h) / 3
+    let cap = 8.0 / 3.0 * PI;
+    let (got, want) = (volumes(&s), [4.0 / 3.0 * PI, 200.0 - cap, 1800.0 - (36.0 * PI - cap) - 32.0 / 3.0 * PI]);
+    assert!(same(&got, &want), "{got:?} for {want:?}");
+}
+
 /// `split-beside-a-cavity-refused-0.72.0.sc` was saved by the SolidCraft 0.72.0 release CLI: a ball
 /// of radius 2 half sunk in the top of a block of 20 x 10 x 10, the block split by a circle, then
 /// made 14 high, which closes the dent to a cavity and had the split refused. It opens as it was

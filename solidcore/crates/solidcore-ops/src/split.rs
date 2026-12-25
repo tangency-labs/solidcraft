@@ -14,7 +14,7 @@
 //! intersection, sequences the kernel's calls and compares the numbers they return; it computes
 //! nothing. Every operation works on copies: its operands are unchanged.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use solidcore::boolean::api_brep::boolean_with_options;
 use solidcore::boolean::merge::MergeOptions;
@@ -371,18 +371,22 @@ pub fn split_faces(
     Ok(r.map(|(b, made)| (Body::new(b), made)))
 }
 
-/// One side of a slice.
+/// One side of a slice. Its faces are named by the body's own, not by their ids in the part.
 struct Sliced {
     part: Brep,
-    /// The faces (the body's own, and their ids in the part) of each shell of the body that
-    /// bounds no material in the part, with those of what is inside it ([`empty_shells`]).
-    empty: Vec<Vec<(FaceId, FaceId)>>,
+    /// The part's id of each face of the body that was there before the slice.
+    ids: HashMap<FaceId, FaceId>,
+    /// The faces of each shell of the body that bounds no material in the part, with those of
+    /// what is inside it ([`empty_shells`]).
+    empty: Vec<Vec<FaceId>>,
+    /// The faces of each solid of the body that is whole in the part, ascending.
+    solids: Vec<Vec<FaceId>>,
 }
 
 /// A copy of `body` sliced by `sheet` (the slice reads the side from the surfaces, not the
 /// faces' uses). `None` when nothing is left.
 fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<Option<Sliced>>> {
-    let (a, faces) = {
+    let (a, own, copies) = {
         let g = body.lock();
         let own = brep_p1::faces(&g, None)?;
         let (a, map) = brep_copy_mapped(k, &g)?;
@@ -392,9 +396,9 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
         }) else {
             return Ok(Err(Error::Argument));
         };
-        (a, own.into_iter().zip(copies).collect::<Vec<_>>())
+        (a, own, copies)
     };
-    let shells = joined_faces(&a)?;
+    let (shells, solids) = (joined_faces(&a)?, solid_faces(&a)?);
     let options = MergeOptions::new(false, false, false, false, false);
     let part = match boolean_with_options(k, a, sheet, BooleanOperation::Slice, options) {
         Ok(r) => r.result,
@@ -403,17 +407,45 @@ fn slice(k: &mut Kernel, body: &Body, sheet: Brep) -> solidcore::Result<Result<O
     if part.face_list().is_empty() {
         return Ok(Ok(None));
     }
-    let empty = empty_shells(&part, &shells)?
-        .into_iter()
-        .map(|shell| {
-            faces
-                .iter()
-                .copied()
-                .filter(|(_, copy)| shell.contains(copy))
-                .collect()
-        })
-        .collect();
-    Ok(Ok(Some(Sliced { part, empty })))
+    let own_of: HashMap<FaceId, FaceId> = copies.iter().copied().zip(own.iter().copied()).collect();
+    let named = |sets: Vec<Vec<FaceId>>| -> Vec<Vec<FaceId>> {
+        sets.into_iter()
+            .map(|set| {
+                let mut named: Vec<FaceId> =
+                    set.iter().filter_map(|f| own_of.get(f).copied()).collect();
+                named.sort_unstable();
+                named
+            })
+            .collect()
+    };
+    let empty = named(empty_shells(&part, &shells)?);
+    // a solid the sheet cut has a face more, the sheet's piece
+    let mut whole = solid_faces(&part)?;
+    whole.retain(|faces| solids.contains(faces));
+    Ok(Ok(Some(Sliced {
+        part,
+        empty,
+        solids: named(whole),
+        ids: own.into_iter().zip(copies).collect(),
+    })))
+}
+
+/// The faces round each material region of `b`, each set ascending.
+fn solid_faces(b: &Brep) -> solidcore::Result<Vec<Vec<FaceId>>> {
+    let mut solids: BTreeMap<RegionId, Vec<FaceId>> = BTreeMap::new();
+    for f in brep_p1::faces(b, None)? {
+        for r in face_p2::face_side_regions(b, f)?.into_iter().flatten() {
+            if b.region(r)?.is_void() == 0 {
+                solids.entry(r).or_default().push(f);
+            }
+        }
+    }
+    let mut sets: Vec<Vec<FaceId>> = solids.into_values().collect();
+    for set in &mut sets {
+        set.sort_unstable();
+        set.dedup();
+    }
+    Ok(sets)
 }
 
 /// The faces of `b` in the sets joined through edges, each set ascending: a solid's outer
@@ -513,25 +545,46 @@ fn empty_shells(part: &Brep, shells: &[Vec<FaceId>]) -> solidcore::Result<Vec<Ve
     Ok(out)
 }
 
-/// `side.part` without the body's shells that bound no material in it and do in the other part,
-/// whose own such shells are `other`'s: a cavity stays with the material round it, and so does
-/// what is loose in it. One that bounds material in neither part is left, for the checks to
-/// refuse.
-fn without_empty_shells(
-    k: &mut Kernel,
-    side: Sliced,
-    other: &HashSet<FaceId>,
-) -> solidcore::Result<Brep> {
-    let Sliced { mut part, empty } = side;
-    let gone: Vec<FaceId> = empty
-        .into_iter()
-        .filter(|shell| !shell.iter().any(|(own, _)| other.contains(own)))
-        .flatten()
-        .map(|(_, copy)| copy)
-        .collect();
-    if !gone.is_empty() {
+/// The faces to take out of the two parts of a slice.
+///
+/// A shell of the body that bounds no material in one part and does in the other goes from the
+/// first: a cavity stays with the material round it, and so does what is loose in it. One that
+/// bounds material in neither part is left, for the checks to refuse.
+///
+/// Where such a shell goes, a solid of the body that is whole in both parts (the tool passes by
+/// it) goes from the front. Without such a shell it stays in both, as designs were saved with it.
+fn left_over(back: &Sliced, front: &Sliced) -> [HashSet<FaceId>; 2] {
+    let gone = |side: &Sliced, other: &Sliced| -> HashSet<FaceId> {
+        let others: HashSet<FaceId> = other.empty.iter().flatten().copied().collect();
+        let shells = side.empty.iter();
+        shells
+            .filter(|shell| !shell.iter().any(|f| others.contains(f)))
+            .flatten()
+            .copied()
+            .collect()
+    };
+    let (from_back, mut from_front) = (gone(back, front), gone(front, back));
+    if !(from_back.is_empty() && from_front.is_empty()) {
+        for solid in front.solids.iter().filter(|s| back.solids.contains(s)) {
+            if !solid
+                .iter()
+                .any(|f| from_back.contains(f) || from_front.contains(f))
+            {
+                from_front.extend(solid);
+            }
+        }
+    }
+    [from_back, from_front]
+}
+
+/// `side.part` without the body's faces `gone`.
+fn without(k: &mut Kernel, side: Sliced, gone: &HashSet<FaceId>) -> solidcore::Result<Brep> {
+    let Sliced { mut part, ids, .. } = side;
+    let mut faces: Vec<FaceId> = gone.iter().filter_map(|f| ids.get(f).copied()).collect();
+    faces.sort_unstable();
+    if !faces.is_empty() {
         edit_brep(k, &mut part, |k, b, scope| {
-            remove_faces_notified(k, b, true, &gone, scope.env)
+            remove_faces_notified(k, b, true, &faces, scope.env)
         })?;
     }
     Ok(part)
@@ -567,11 +620,9 @@ fn both_sides(
     let [Some(back), Some(front)] = parts else {
         return Ok(Ok(None));
     };
-    let [in_back, in_front] = [&back, &front].map(|side| -> HashSet<FaceId> {
-        side.empty.iter().flatten().map(|(own, _)| *own).collect()
-    });
-    let back = without_empty_shells(k, back, &in_front)?;
-    let front = without_empty_shells(k, front, &in_back)?;
+    let [from_back, from_front] = left_over(&back, &front);
+    let back = without(k, back, &from_back)?;
+    let front = without(k, front, &from_front)?;
     let closed = |b: &Brep| Ok(is_manifold_solid(b)? || brep_is_closed_touching_solids(b)?);
     if whole && !(closed(&back)? && closed(&front)?) {
         return Ok(Ok(None));
