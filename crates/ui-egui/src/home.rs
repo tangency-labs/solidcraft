@@ -2637,7 +2637,7 @@ mod tests {
             let other = ColdPictures::default();
             assert_eq!(other.start(Some(mark.clone())), Ok(()));
             let (tx, rx) = std::sync::mpsc::channel();
-            let card = card.clone();
+            let made = card.clone();
             let own_time = std::sync::Arc::new(ColdPictures::default());
             let waiting = own_time.clone();
             let window = std::thread::spawn(move || {
@@ -2651,7 +2651,7 @@ mod tests {
                 match end {
                     "none" => other.built(false),
                     "picture" => {
-                        std::fs::write(card, SAMPLE_PICTURES[0]).unwrap();
+                        std::fs::write(made, SAMPLE_PICTURES[0]).unwrap();
                         other.built(true);
                     }
                     _ => drop(other),
