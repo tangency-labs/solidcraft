@@ -4490,7 +4490,7 @@ mod tests {
     fn cut_wall_on_its_disc(foot: f64, top: f64, slope: f64) -> Body {
         let profile = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
         let line = vec![Seg2::Line { a: Vec2::new(foot, 0.0), b: Vec2::new(top, 20.0) }];
-        let turned = |angle: f64| crate::revolve_sheet(&profile, &[line.clone()], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, angle).unwrap();
+        let turned = |angle: f64| crate::revolve_sheet(&profile, std::slice::from_ref(&line), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, angle).unwrap();
         let n = (1.0 + slope * slope).sqrt();
         let across = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(1.0 / n, 0.0, slope / n), Vec3::Y).unwrap();
         let corners = [[-60.0, -60.0], [60.0, -60.0], [60.0, 60.0], [-60.0, 60.0]].map(|[x, y]| Vec2::new(x, y));
