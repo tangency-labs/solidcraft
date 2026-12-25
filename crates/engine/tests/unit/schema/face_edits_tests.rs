@@ -39,7 +39,10 @@ fn hole_wall() -> Value {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DeleteFaceParams>(), &["body", "body_name", "body_names", "faces", "grow", "heal", "name", "participants"]);
+    assert_keys(
+        input_schema_for::<DeleteFaceParams>(),
+        &["body", "body_name", "body_names", "faces", "grow", "heal", "name", "participants", "rounds_up_to"],
+    );
     assert_keys(input_schema_for::<OffsetFaceParams>(), &["body", "body_name", "body_names", "distance", "faces", "name", "participants"]);
 }
 
@@ -123,6 +126,9 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"faces": hole_wall()}),
             json!({"faces": hole_wall(), "heal": true, "body": "Plate"}),
             json!({"faces": hole_wall(), "heal": false, "body_name": "Open"}),
+            json!({"rounds_up_to": 3}),
+            json!({"rounds_up_to": "3 mm", "body": "Plate", "heal": true}),
+            json!({"rounds_up_to": 3, "faces": hole_wall()}),
             json!({"faces": [[12, 10]]}),
             json!({}),
         ],

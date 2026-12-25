@@ -607,3 +607,106 @@ fn all_rounds_of_a_sloping_block_and_one_of_an_upright_block_come_off() {
     assert!((v - want).abs() < 1e-3, "upright: {v} vs {want}");
     assert_eq!((faces(&s, "P"), rounds_of_5(&mut s)), (14, 3));
 }
+
+/// A 100 x 60 x 20 box P whose upright edges are rounded `side` (a parameter), then its top edge 2.
+fn block_with_rounds() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "side", "expression": "8 mm"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 20, "body_name": "P"}));
+    let uprights = json!({"body": "P", "edges": [[0, 0, 10], [100, 0, 10], [0, 60, 10], [100, 60, 10]], "radius": "side"});
+    run(&mut s, "solid.fillet", uprights);
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[50, 0, 20]], "radius": 2}));
+    s
+}
+
+/// The block without its rim, its uprights still rounded 8: `(100 * 60 - (4 - pi) * 8^2) * 20`.
+const NO_RIM: f64 = (6000.0 - (4.0 - std::f64::consts::PI) * 64.0) * 20.0;
+
+/// #38613: `rounds_up_to` takes the eight rim faces and leaves the four larger uprights, says how
+/// many came off, and finds the rounds again when the uprights become small ones too, on an edit
+/// that names no rounds and in a saved design.
+#[test]
+fn every_round_up_to_a_radius_comes_off_and_is_found_again() {
+    let near = |s: &mut Session, want: f64| {
+        let got = volume(s, "P");
+        assert!((got - want).abs() < 1e-6 * want, "{got}, not {want}");
+    };
+    let mut s = block_with_rounds();
+    let r = run(&mut s, "face.delete", json!({"body": "P", "rounds_up_to": 3}));
+    assert_eq!(r["note"], json!("Delete Face: took 8 rounds (8 faces) of 3 mm or less off P"), "{r}");
+    assert_eq!(r["warning"], Value::Null, "{r}");
+    near(&mut s, NO_RIM);
+    let id = r["feature"].as_u64().unwrap();
+
+    // Uprights of 3 are within the limit: the sharp box, and back.
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "3 mm"}));
+    near(&mut s, 120_000.0);
+    run(&mut s, "parameters.change", json!({"name": "side", "expression": "8 mm"}));
+    near(&mut s, NO_RIM);
+
+    // An edit that gives no faces keeps the rule and its body.
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"name": "Sharp rim"}}));
+    near(&mut s, NO_RIM);
+    // The limit can be edited.
+    run(&mut s, "timeline.redefine", json!({"feature": id, "command": "face.delete", "params": {"rounds_up_to": 8}}));
+    near(&mut s, 120_000.0);
+
+    let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    near(&mut reopened, 120_000.0);
+}
+
+/// No round up to the limit: the body stays as it is, and the warning says there was none.
+#[test]
+fn no_round_up_to_the_limit_is_a_warning() {
+    let mut s = block_with_rounds();
+    let before = volume(&mut s, "P");
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 1}));
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("P has no round of 1 mm or less")), "{r}");
+    assert!((volume(&mut s, "P") - before).abs() < 1e-9 * before);
+}
+
+/// The 1 mm round where an arm leaves a post cannot come off today; the 2 mm round of the plate's
+/// edge can. One comes off, `2^2 (1 - pi / 4) * 60` of material comes back, and the warning names the
+/// other. With a limit that finds only the other, the command is refused, naming it.
+#[test]
+fn a_round_that_stays_is_named_and_the_others_come_off() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 20, "body_name": "P"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 30, 20], "radius": 10, "height": 30, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"base": [30, 30, 38], "axis": [1, 0, 0], "radius": 6, "height": 30, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[0, 30, 20]], "radius": 2}));
+    run(&mut s, "solid.fillet", json!({"body": "P", "edges": [[40, 30, 44]], "radius": 1}));
+    let before = volume(&mut s, "P");
+    let e = s.execute("face.delete", &json!({"rounds_up_to": 1.5})).unwrap_err().to_string();
+    assert!(e.contains("could not take off") && e.contains("1 mm"), "{e}");
+    let r = run(&mut s, "face.delete", json!({"rounds_up_to": 2}));
+    assert_eq!(r["note"], json!("Delete Face: took 1 round (1 face) of 2 mm or less off P"), "{r}");
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("could not take off") && w.contains("1 mm at (")), "{r}");
+    let want = before + 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * 60.0;
+    assert!((volume(&mut s, "P") - want).abs() < 1e-6 * want);
+}
+
+/// What `rounds_up_to` refuses: faces beside it, gaps left open, a limit of nothing, no body named
+/// among several, and a copy of the feature by a mirror.
+#[test]
+fn rounds_up_to_refuses_what_it_cannot_mean() {
+    let mut s = block_with_rounds();
+    for (p, why) in [
+        (json!({"rounds_up_to": 3, "faces": [[50, 30, 20]]}), "not both"),
+        (json!({"rounds_up_to": 3, "heal": false}), "heal"),
+        (json!({"rounds_up_to": 0}), "more than 0"),
+        (json!({"rounds_up_to": -1}), "more than 0"),
+        (json!({"rounds_up_to": "2 deg"}), "rounds_up_to"),
+        (json!({"rounds_up_to": 3, "body": "Q"}), "no body `Q`"),
+    ] {
+        let e = s.execute("face.delete", &p).unwrap_err().to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
+    run(&mut s, "solid.box", json!({"corner": [200, 0, 0], "length": 5, "width": 5, "height": 5, "body_name": "Other"}));
+    let e = s.execute("face.delete", &json!({"rounds_up_to": 3})).unwrap_err().to_string();
+    assert!(e.contains("name the `body`"), "{e}");
+    run(&mut s, "face.delete", json!({"rounds_up_to": 3, "body": "P", "name": "Sharp"}));
+    let mirror = json!({"features": ["Sharp"], "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}});
+    let e = s.execute("solid.mirror", &mirror).unwrap_err().to_string();
+    assert!(e.contains("every round of its body"), "{e}");
+}
