@@ -1123,10 +1123,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::Unstitch { body, faces } => {
+        FeatureKind::Unstitch { body, faces, edges } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let (pieces, rest) = kernel::unstitch(&mb.body, &crate::plain(faces))?;
+            let (pieces, rest) = match (faces.is_empty(), edges.is_empty()) {
+                (_, true) => kernel::unstitch(&mb.body, &crate::plain(faces))?,
+                (true, false) => kernel::unstitch_edges(&mb.body, &crate::plain(edges))?,
+                (false, false) => return Err(DocError::Invalid(crate::UNSTITCH_FACES_OR_EDGES.into())),
+            };
             let source = mb.traced();
             // The faces left keep the body's name; each face taken out is a new surface body.
             let insert_at = match rest {
@@ -1187,6 +1191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             spline_as_samples,
             stays_surface,
             whole_curves,
+            edge_path_stays,
         } => {
             let ss = super::require_sketch(doc, st, sketch.0, "sketch")?;
             // The path is a chain of a body's edges (#2216) or the curves of a sketch.
@@ -1206,6 +1211,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let body = sheet_swept(ss, &chains, &segs, &ctl, *whole_curves)?;
                 let traced = crate::lineage::ChainRoles { sketch: ss, chains: &chains }.tool(body);
                 push_sheet(st, f, traced);
+                stays_a_surface(st, *stays_surface && *edge_path_stays);
                 return Ok(());
             }
             let ps = super::require_sketch(doc, st, path_sketch.0, "sketch")?;
