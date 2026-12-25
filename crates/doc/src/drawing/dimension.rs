@@ -1104,6 +1104,33 @@ impl Document {
         Some((apply_point(&frame, at), apply_vector(&frame, axis.vec())))
     }
 
+    /// What a round size of `radius` measures that is on `reference`, a face or an edge of `model`: the
+    /// same one for either rim of a hole and for its wall. A cylinder's face is it for itself and for a
+    /// round edge that bounds no other cylinder. Any other round edge is it by itself, as a cone has
+    /// another size at each. Read off the exact faces and edges, and never off where they lie: two holes
+    /// on one axis are two. `None` where the model has no such radius, for a face that isn't a
+    /// cylinder's, and when `reference` isn't found as one face or edge.
+    pub fn round_part(&self, model: &Model, reference: Reference<'_>, radius: f64) -> Option<ReferencePart> {
+        let (part, _) = self.reference_shape(model, reference)?;
+        let state = model.state();
+        let b = state.bodies.get(part.body)?;
+        let wall = |face: usize| match face_surface(&b.body, face) {
+            Some(FaceSurface::Cylinder { radius, .. }) => Some(radius),
+            _ => None,
+        };
+        let (edge, index, exact) = if part.edge {
+            let EdgeCurveKind::Circle { radius: exact, .. } = b.body.edge_curve_kind(part.index) else { return None };
+            let walls: Vec<usize> = b.body.topology().edge_faces(part.index).into_iter().filter(|face| wall(*face).is_some()).collect();
+            match *walls.as_slice() {
+                [face] => (false, face, exact),
+                _ => (true, part.index, exact),
+            }
+        } else {
+            (false, part.index, wall(part.index)?)
+        };
+        ((exact - radius).abs() <= surface_tolerance(b)).then_some(ReferencePart { edge, index, ..part })
+    }
+
     /// Edges of the picked edge's body that meet uniquely at one of its ends, naming that corner
     /// on that body even when another body touches the same point (#25108). `ends` are the ends
     /// (0 its start, 1 its end) to try, in order.
@@ -2350,7 +2377,7 @@ pub enum ReferenceShape {
 
 /// Which face or edge of which body a reference finds ([`Document::reference_shape`]): two
 /// references that find the same one are equal, whatever names they were saved with.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ReferencePart {
     body: usize,
     path: Vec<u64>,

@@ -2462,6 +2462,105 @@ fn a_diameter_on_a_cylinder_leaning_out_of_the_plane_has_the_cylinders_own_axis(
     assert_eq!(own["why_not"], "parallelism is for 0° to a datum, and A is at 45°", "{choices}");
 }
 
+/// #36558: a size is what it measures on the model. A hole dimensioned on two planes is one feature, by
+/// either rim, as a diameter or a radius, or across its wall about its centre line, so a tolerance on
+/// the one size can't name the datum on the other. Nor on a height between the same two faces, from
+/// either end. Alike isn't the same: two holes of one size on one axis are two, and so are one hole on
+/// two placements of its part, and two heights that share only the bottom.
+#[test]
+fn a_feature_dimensioned_on_two_planes_is_its_own_datum_and_two_alike_are_not() {
+    // A size on a plane of its own: the plane, and the dimension.
+    let last = |s: &Session, plane: u64| {
+        let saved = s.doc.annotations.planes.iter().find(|p| p.id == plane).unwrap();
+        json!({"dimension": saved.sketch.constraints.iter().rev().find(|c| c.kind.is_dimension()).unwrap().id})
+    };
+    let size = |s: &mut Session, view: &str, entities: Value, kind: &str| {
+        let plane = run(s, "annotation.plane.add", json!({"on": {"view": view}}))["plane"].as_u64().unwrap();
+        run(s, "sketch.dimension", json!({"sketch": plane, "entities": entities, "type": kind, "text_at": [-20, 45]}));
+        (plane, last(s, plane))
+    };
+    // The rule that parallelism on `on` breaks when datum A is on `datum`, by the choices and by the check.
+    let broken = |s: &mut Session, datum: (u64, Value), on: (u64, Value)| {
+        run(s, "annotation.datum.add", json!({"plane": datum.0, "controls": datum.1, "at": [0, -10], "letters": "A"}));
+        let mut params = json!({"plane": on.0, "controls": on.1, "characteristic": "parallelism", "datums": [{"letters": "A"}]});
+        let choices = run(s, "annotation.choices", params.clone());
+        let own = choices["characteristics"].as_array().unwrap().iter().find(|c| c["name"] == "parallelism").unwrap();
+        params["at"] = json!([90, 10]);
+        params["tolerance_mm"] = json!(0.1);
+        let frame = run(s, "annotation.frame.add", params)["id"].clone();
+        let checked = run(s, "annotation.check", json!({}));
+        assert_eq!((own.get("unchecked"), checked.get("unchecked")), (None, None), "{own}, {checked}");
+        let found: Vec<_> = checked["findings"].as_array().unwrap().iter().map(|f| (f["kind"].clone(), f["object"]["id"].clone())).collect();
+        let rule = own.get("rule").cloned();
+        assert_eq!(found, rule.iter().map(|rule| (rule.clone(), frame.clone())).collect::<Vec<_>>(), "{own}, {checked}");
+        rule.map(|rule| rule.as_str().unwrap().to_owned())
+    };
+    let itself = Some("self_datum".to_owned());
+    let rim = |y: i32| json!([{"edge": [46, y, 15], "body": "Box"}]);
+    let height = |[x, y]: [i32; 2], [from, to]: [i32; 2]| json!([{"vertex": [x, y, from], "body": "Box"}, {"vertex": [x, y, to], "body": "Box"}]);
+
+    // The box's hole goes through, from its front at y 0 to its back at y 40.
+    for (view, y, kind) in [("back", 40, "diameter"), ("front", 0, "radius")] {
+        let mut s = model_fixture();
+        let (datum, on) = (size(&mut s, "front", rim(0), "diameter"), size(&mut s, view, rim(y), kind));
+        assert_eq!(broken(&mut s, datum, on), itself, "one hole, {kind} on the {view}");
+    }
+    // Two holes 10 deep from there, with 20 of the box between them.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    for (y, way) in [(-1, 1), (41, -1)] {
+        let bore = json!({"radius": 6, "height": 11, "base": [40, y, 15], "axis": [0, way, 0], "operation": "cut", "targets": ["Box"]});
+        run(&mut s, "solid.cylinder", bore);
+    }
+    let (datum, on) = (size(&mut s, "front", rim(0), "diameter"), size(&mut s, "back", rim(40), "diameter"));
+    assert_eq!(broken(&mut s, datum, on), None, "two holes on one axis");
+
+    // A pin along Z, its axis at x 120: across its wall about that line on the front, and its rim on top.
+    let mut s = model_fixture();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [120, 20, 0], "axis": "Z", "operation": "new", "body_name": "Pin"}));
+    let plane = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"sketch": plane, "refs": [{"face": [120, 10, 15], "body": "Pin"}]}));
+    let points = &s.doc.annotations.planes[0].sketch.points;
+    let left = points.iter().find(|p| p.link.is_some() && (p.pos.x - 110.0).abs() < 1e-6).unwrap_or_else(|| panic!("{points:?}")).id.clone();
+    let line = run(&mut s, "sketch.line", json!({"sketch": plane, "points": [[120, -5], [120, 35]], "construction": true}));
+    let across = json!([left, line["curves"][0]]);
+    run(&mut s, "sketch.dimension", json!({"sketch": plane, "entities": across, "type": "diameter", "text_at": [150, 40]}));
+    let datum = (plane, last(&s, plane));
+    let on = size(&mut s, "top", json!([{"edge": [130, 20, 30], "body": "Pin"}]), "diameter");
+    assert_eq!(broken(&mut s, datum, on), itself, "one pin");
+
+    // The box is 30 high, from the bottom up at one corner and from the top down at another.
+    let mut s = model_fixture();
+    let (datum, on) = (size(&mut s, "front", height([0, 0], [0, 30]), "vertical"), size(&mut s, "back", height([80, 40], [30, 0]), "vertical"));
+    assert_eq!(broken(&mut s, datum, on), itself, "one height");
+    // And 20 at its right end, once that is cut down.
+    let mut s = model_fixture();
+    let step = json!({"corner": [60, -1, 20], "length": 21, "width": 42, "height": 11, "operation": "cut", "targets": ["Box"]});
+    run(&mut s, "solid.box", step);
+    let (datum, on) = (size(&mut s, "front", height([0, 0], [0, 30]), "vertical"), size(&mut s, "front", height([80, 0], [0, 20]), "vertical"));
+    assert_eq!(broken(&mut s, datum, on), None, "two heights");
+
+    // A plate 12 thick with a hole at (40, 25), and a copy of it 200 to the right.
+    for (x, view, z, wanted) in [(48, "top", 12, None), (248, "bottom", 0, itself)] {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Plate"}));
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 12, "body_name": "Plate"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [40, 25, -1], "axis": "Z", "radius": 8, "height": 14, "operation": "cut", "targets": ["Plate"]}),
+        );
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let copy = run(&mut s, "occurrence.copy", json!({"occurrence": part["occurrence"], "translate": [200, 0, 0]}))["occurrence"].clone();
+        let rim = |x: i32, z: i32| {
+            let placement = if x == 48 { &part["occurrence"] } else { &copy };
+            json!([{"edge": [x, 25, z], "body": "Plate", "path": [placement]}])
+        };
+        let (datum, on) = (size(&mut s, "top", rim(248, 12), "diameter"), size(&mut s, view, rim(x, z), "diameter"));
+        assert_eq!(broken(&mut s, datum, on), wanted, "the copy's hole and the one at x {x}");
+    }
+}
+
 /// #36558: without the pick itself `annotation.choices` answers as it did, for a kind of pick only.
 /// With it, and no datums, a type fits when a datum feature of the component does.
 #[test]
@@ -3229,6 +3328,40 @@ fn a_lost_diameter_is_found_again_on_its_hole_moved_and_cut_in_two() {
     let links = &s.doc.annotations.planes[0].sketch.links;
     assert!(links.iter().flat_map(|l| &l.curve_edges).any(|name| name.contains("#[")), "{links:?}");
     assert_eq!(listed(&mut s), before);
+}
+
+/// #36558: a slot cut into a dimensioned hole leaves an arc of its rim, and the diameter reads on that,
+/// before the plane is edited and after. Without the slot the rim is a whole circle again, and the
+/// diameter is on it. The slot is 4 wide, from the hole's axis up through the top of the box, and
+/// leaves the rest of the rim, where the wall still has a radius of 6.
+#[test]
+fn a_diameter_stays_on_its_hole_when_a_slot_is_cut_into_it_and_when_that_goes() {
+    use solidcraft_sketch::{ConstraintKind, CurveKind};
+    let (mut s, plane, _) = two_diameters_on_a_face_projected_whole();
+    let before = listed(&mut s);
+    // An edit of the plane saves what is on it as it is then. Whether k1 is on a whole circle there.
+    let edit = |s: &mut Session, x: i32| {
+        run(s, "sketch.line", json!({"sketch": plane, "points": [[x, -20], [x, 50]], "construction": true}));
+        let sketch = &s.doc.annotations.planes[0].sketch;
+        assert!(sketch.links.iter().all(|l| l.kept_from().is_none()), "{:?}", sketch.links);
+        let k1 = sketch.constraints.iter().find(|c| c.id == "k1").unwrap();
+        let ConstraintKind::Diameter { c, .. } = k1.kind else { panic!("{k1:?}") };
+        match sketch.curves[c].kind {
+            CurveKind::Circle { .. } => true,
+            CurveKind::Arc { .. } => false,
+            _ => panic!("{:?}", sketch.curves[c]),
+        }
+    };
+    assert!(edit(&mut s, -20));
+    let slot = json!({"corner": [18, -1, 15], "length": 4, "width": 42, "height": 16, "operation": "cut", "targets": ["Box"], "name": "Slot"});
+    run(&mut s, "solid.box", slot);
+    assert_eq!(listed(&mut s), before, "with the slot");
+    assert!(!edit(&mut s, -30));
+    assert_eq!(listed(&mut s), before, "with the slot, edited");
+    run(&mut s, "timeline.suppress", json!({"features": ["Slot"], "suppressed": true}));
+    assert_eq!(listed(&mut s), before, "without the slot");
+    assert!(edit(&mut s, -40));
+    assert_eq!(listed(&mut s), before, "without the slot, edited");
 }
 
 /// #36558: deleting one edge of the projected face breaks the rest of the projection off, and a

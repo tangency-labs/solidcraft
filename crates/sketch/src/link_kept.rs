@@ -10,8 +10,8 @@ use std::mem::discriminant;
 use cad_geom::edge_ends::{EndsNow, ends_now};
 use cad_values::Vec2;
 
-use super::rebuild::only;
-use super::{Link, LinkKind, LinkSource, SAME_TOL, near_point, same_curve};
+use super::rebuild::{needs_arc_ends, only};
+use super::{Link, LinkKind, LinkSource, SAME_TOL, near_point, radii_apart, same_curve};
 use crate::model::{Constraint, Curve, CurveKind, Result, SPoint, Sketch, SketchError};
 
 /// How the id of a link that keeps geometry ends, after the id of the projection it comes from.
@@ -25,6 +25,12 @@ pub enum NameNow {
     One(String),
     /// Those that may each be it or a piece of it, which the name alone doesn't tell.
     Pieces(Vec<String>),
+}
+
+/// Whether one of two curves is a whole circle and the other an arc: what the rim of a hole is before
+/// and after a slot is cut into it.
+fn circle_and_arc(a: &Curve, b: &Curve) -> bool {
+    matches!((&a.kind, &b.kind), (CurveKind::Circle { .. }, CurveKind::Arc { .. }) | (CurveKind::Arc { .. }, CurveKind::Circle { .. }))
 }
 
 /// What became of the points and curves of a saved sketch that were kept, by index: here, in the
@@ -168,10 +174,11 @@ impl Sketch {
 
     /// Put what [`Sketch::keep_dimensions`] kept back on the projections it comes from, as they were
     /// just read: a dimension goes back when all it measures is there again, and one that isn't
-    /// found goes, with everything that was kept. A curve of the sketch's own that ends on a kept
-    /// point moves with it, or ends where it did. `name_now` looks up on the model, for a projection
-    /// and a name saved with one of its curves, what has that name's edge now ([`NameNow`]): it is
-    /// asked for the names the projection doesn't have.
+    /// found goes, with everything that was kept. One that depends on the ends of an arc, as its length
+    /// does, isn't found on a whole circle. A curve of the sketch's own that ends on a kept point moves
+    /// with it, or ends where it did. `name_now` looks up on the model, for a projection and a name saved
+    /// with one of its curves, what has that name's edge now ([`NameNow`]): it is asked for the names the
+    /// projection doesn't have.
     pub fn find_kept_dimensions(&mut self, name_now: impl Fn(&Link, &str) -> Option<NameNow>) {
         let links: Vec<Link> = self.links.iter().filter(|l| l.kept_from().is_some()).cloned().collect();
         if links.is_empty() {
@@ -186,7 +193,9 @@ impl Sketch {
         }
         let to_point = |p: usize| points.get(&p).copied().unwrap_or(Some(p));
         let to_curve = |c: usize| curves.get(&c).copied().unwrap_or(Some(c));
-        self.constraints.retain_mut(|c| c.kind.remap(&to_point, &to_curve));
+        let turned = |(was, now): (&usize, &Option<usize>)| circle_and_arc(self.curves.get(*was)?, self.curves.get((*now)?)?).then_some(*was);
+        let turned: BTreeSet<usize> = curves.iter().filter_map(turned).collect();
+        self.constraints.retain_mut(|k| !turned.iter().any(|c| needs_arc_ends(&k.kind, *c)) && k.kind.remap(&to_point, &to_curve));
         let mut own: BTreeSet<usize> = BTreeSet::new();
         for (_, curve) in self.curves.iter_mut().enumerate().filter(|(i, _)| !curves.contains_key(i)) {
             curve.kind.map_points(&|p| to_point(p).unwrap_or(p));
@@ -207,11 +216,12 @@ impl Sketch {
     }
 
     /// Which curve of its projection each of the `kept` curves of `link` is now: the one on the edge
-    /// of its name, of the same kind, or on the edge `name_now` says that is. Of several it is the one
-    /// that lies just where it did. What only lies there, on an edge of another name, isn't it: a hole
-    /// can come to lie where another one went. A curve is looked for by its place alone where there is
-    /// no name to go by, its own or the projection's: in a design saved before curves had them, and on
-    /// edges without an exact one.
+    /// of its name, of the same kind, or on the edge `name_now` says that is. A circle can be an arc
+    /// now, and an arc a circle ([`circle_and_arc`]). Of several it is the one that lies just where it
+    /// did, else one on the circle it was on. What only lies there, on an edge of another name, isn't
+    /// it: a hole can come to lie where another one went. A curve is looked for by its place alone
+    /// where there is no name to go by, its own or the projection's: in a design saved before curves
+    /// had them, and on edges without an exact one.
     fn kept_curves_now(&self, link: &Link, kept: &[usize], name_now: &impl Fn(&Link, &str) -> Option<NameNow>) -> BTreeMap<usize, usize> {
         let mut out = BTreeMap::new();
         let Some(from) = link.kept_from().and_then(|from| self.link(from)) else { return out };
@@ -224,7 +234,10 @@ impl Sketch {
         let read: Vec<_> = now.iter().filter_map(|c| Some((*c, self.curve_reading(*c)?))).collect();
         for (i, c) in kept.iter().enumerate() {
             let (Some(curve), Some(was)) = (self.curves.get(*c), self.curve_reading(*c)) else { continue };
-            let in_place = |among: &[usize]| read.iter().find(|(k, fresh)| among.contains(k) && same_curve(&was, fresh)).map(|(k, _)| *k);
+            let in_place = |among: &[usize]| {
+                let there = read.iter().find(|(k, fresh)| among.contains(k) && same_curve(&was, fresh)).map(|(k, _)| *k);
+                there.or_else(|| among.iter().copied().find(|k| self.shares_its_circle(*c, *k)))
+            };
             let found = match link.curve_edges.get(i).filter(|name| has_names && !name.is_empty()) {
                 None => in_place(&now),
                 Some(name) => {
@@ -239,12 +252,20 @@ impl Sketch {
                     only(those.iter().copied()).filter(|_| told).or_else(|| in_place(&those))
                 }
             };
-            let same_kind = |k: &usize| self.curves.get(*k).is_some_and(|k| discriminant(&k.kind) == discriminant(&curve.kind));
+            let same_kind =
+                |k: &usize| self.curves.get(*k).is_some_and(|k| discriminant(&k.kind) == discriminant(&curve.kind) || circle_and_arc(curve, k));
             if let Some(k) = found.filter(same_kind) {
                 out.insert(*c, k);
             }
         }
         out
+    }
+
+    /// Whether curves `a` and `b` are a whole circle and an arc of that circle.
+    fn shares_its_circle(&self, a: usize, b: usize) -> bool {
+        self.curves.get(a).zip(self.curves.get(b)).is_some_and(|(a, b)| circle_and_arc(a, b))
+            && self.center(a).zip(self.center(b)).is_some_and(|(p, q)| near_point(p, q))
+            && self.radius(a).zip(self.radius(b)).is_some_and(|(r, s)| !radii_apart(r, s))
     }
 
     /// The point of its projection kept point `p` of `link` is now, by what the `kept` curves through

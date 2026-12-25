@@ -1108,8 +1108,12 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let Ok(plane) = sketch_plane_with(&doc, &vals, id, &st) else { return Vec::new() };
     let frame = sketch_frame(s, &doc, id);
     let placed = solidcraft_doc::project::Placed { raw: &raw, component: doc.sketch_component(id) };
+    let saved = sketch_store::is_annotation(s, id).then(|| sk.clone());
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
-    if sketch_store::is_annotation(s, id) {
+    if let Some(saved) = saved {
+        // The reading drops a dimension on an edge that is another kind of curve now, as the rim of a
+        // hole with a slot cut into it. By the name of its edge it is still found.
+        sk.keep_dimensions(&saved);
         // A placed copy has a name of its own in the frame of the sketch, and a projection of an exact
         // placement names the body as it is in its component.
         let name_now = solidcraft_doc::project::saved_name_now;
