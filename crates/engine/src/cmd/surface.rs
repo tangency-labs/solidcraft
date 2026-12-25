@@ -2405,17 +2405,8 @@ mod tests {
         s.world_state().unwrap().bodies.iter().filter(|b| !kept.contains(&b.name.as_str())).map(|b| b.name.clone()).collect()
     }
 
-    /// A seam that runs on smoothly across a surface's faces (#32028): a wall of a line (0, 0) to
-    /// (20, 0), a quarter circle of radius 10 round (20, 10) and a line (30, 10) to (30, 20), on a
-    /// floor (x 0..40, y -5..20) kept inside. The rounds (radius 2) are two quarter cylinders, 20
-    /// and 10 long (20 pi and 10 pi), and between them a quarter torus round the arc's axis, its
-    /// tube's centre 8 from it: the points 8 + 2 sin t from the axis (t 0..pi/2) through a quarter
-    /// turn, (pi/2) 2 (8 pi/2 + 2) = 4 pi^2 + 2 pi; they run on into each other, no mitre. The
-    /// walls keep z 2..10: 8 (20 + 5 pi + 10). The floor is the region inside the wall less the
-    /// 2 mm strip along it.
-    #[test]
-    fn surface_fillet_runs_on_across_smooth_edges_of_a_surface() {
-        let pi = std::f64::consts::PI;
+    /// A wall of a line, a quarter circle and a line, smooth throughout, on a floor it cuts through.
+    fn smooth_l_on_a_floor() -> Session {
         let mut s = Session::default();
         let sk = "L sketch";
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": sk}));
@@ -2431,6 +2422,21 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": sk, "curves": ["a", arc, "c"], "distance": 10, "body_name": "L"}));
         sheet(&mut s, "XY", "Floor", [0.0, -5.0], [40.0, 20.0]);
+        s
+    }
+
+    /// A seam that runs on smoothly across a surface's faces (#32028): a wall of a line (0, 0) to
+    /// (20, 0), a quarter circle of radius 10 round (20, 10) and a line (30, 10) to (30, 20), on a
+    /// floor (x 0..40, y -5..20) kept inside. The rounds (radius 2) are two quarter cylinders, 20
+    /// and 10 long (20 pi and 10 pi), and between them a quarter torus round the arc's axis, its
+    /// tube's centre 8 from it: the points 8 + 2 sin t from the axis (t 0..pi/2) through a quarter
+    /// turn, (pi/2) 2 (8 pi/2 + 2) = 4 pi^2 + 2 pi; they run on into each other, no mitre. The
+    /// walls keep z 2..10: 8 (20 + 5 pi + 10). The floor is the region inside the wall less the
+    /// 2 mm strip along it.
+    #[test]
+    fn surface_fillet_runs_on_across_smooth_edges_of_a_surface() {
+        let pi = std::f64::consts::PI;
+        let mut s = smooth_l_on_a_floor();
         run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
         let rounds = 20.0 * pi + (4.0 * pi * pi + 2.0 * pi) + 10.0 * pi;
         let walls = 8.0 * (20.0 + 5.0 * pi + 10.0);
@@ -2440,6 +2446,29 @@ mod tests {
         // 10 down to 8: (pi/4)(100 - 64)).
         let floor = 600.0 - (100.0 - 25.0 * pi) - 2.0 * 20.0 - 2.0 * 10.0 - (pi / 4.0) * 36.0;
         one_surface(&s, "L", 7, walls + floor + rounds, "smooth chain");
+    }
+
+    /// `reference` along the smooth, curved seam of the fillet above (#32436), 2 and 1: `up` the wall
+    /// and `out` on the floor. The walls keep (10 - up) (30 + 5 pi). The floor inside, 500 + 25 pi,
+    /// loses 30 out along the lines and (pi / 4) (100 - (10 - out)^2) along the arc. The bevel is
+    /// sqrt 5 wide: 30 sqrt 5 along the lines and, round the arc's axis, a quarter of a cone between
+    /// the radii 10 and 10 - out, (pi / 4) (20 - out) sqrt 5. Together, along the wall
+    /// 710 + 60.25 pi + (30 + 4.75 pi) sqrt 5 = 999.7309, along the floor
+    /// 710 + 61 pi + (30 + 4.5 pi) sqrt 5 = 1000.3309.
+    #[test]
+    fn a_surface_chamfers_reference_holds_along_a_smooth_curved_seam() {
+        let pi = std::f64::consts::PI;
+        for (reference, up, out, want) in [
+            ("first", 2.0, 1.0, 710.0 + 60.25 * pi + (30.0 + 4.75 * pi) * 5f64.sqrt()),
+            ("second", 1.0, 2.0, 710.0 + 61.0 * pi + (30.0 + 4.5 * pi) * 5f64.sqrt()),
+        ] {
+            let mut s = smooth_l_on_a_floor();
+            let (a, b) = (json!({"body": "L", "point": [10, 0, 5]}), json!({"body": "Floor", "point": [10, 10, 0]}));
+            run(&mut s, "surface.chamfer", json!({"a": a, "b": b, "distance": 2, "distance2": 1, "reference": reference}));
+            one_surface(&s, "L", 7, want, reference);
+            // Where the arc begins and ends.
+            corners_at(&s, reference, "L", 7, &[[20.0, 0.0, up], [20.0, out, 0.0], [30.0, 10.0, up], [30.0 - out, 10.0, 0.0]]);
+        }
     }
 
     /// A closed seam across a surface's faces (#32028): a square tube (0, 0)..(20, 20), 10 high,
@@ -2615,6 +2644,8 @@ mod tests {
                 }
             }
         }
+        // In any case.
+        corners_at(&made(None, false, &json!({"distance": 1, "distance2": 2, "reference": "FIRST"})), "FIRST", "L", 5, &ends([1.0, 2.0], [1.0, 2.0]));
         for extra in [json!({"distance": 1, "distance2": 2}), json!({"distance": 1, "distance2": 2, "reference": "upward"})] {
             corners_at(&made(None, false, &extra), "by default", "L", 5, &ends([1.0, 2.0], [2.0, 1.0]));
         }
@@ -2757,7 +2788,7 @@ mod tests {
             assert!(error.contains("`reference` must be upward, first or second"), "{wrong}: {error}");
         }
         let (along_l, along_floor) = (320.0 + 361.0 + 39.0 * 5f64.sqrt(), 360.0 + 324.0 + 38.0 * 5f64.sqrt());
-        for (reference, want) in [(json!(null), along_l), (json!("UPWARD"), along_l), (json!("FIRST"), along_l), (json!("Second"), along_floor)] {
+        for (reference, want) in [(json!(null), along_l), (json!("UPWARD"), along_l), (json!("Second"), along_floor)] {
             let (s, made) = with(json!({"distance": 2, "distance2": 1, "reference": reference}));
             made.unwrap();
             one_surface(&s, "L", 5, want, &reference.to_string());
@@ -2766,7 +2797,7 @@ mod tests {
         made.unwrap();
         one_surface(&s, "L", 5, 644.0 + 76.0 * 2f64.sqrt(), "one distance");
         let error = with(json!({"distance": 12, "distance2": 1, "reference": "first"})).1.expect_err("12 along walls 10 high");
-        assert!(!error.contains("pick a point"), "{error}");
+        assert!(error.contains("larger than the faces") && !error.contains("cannot be told"), "{error}");
         with(json!({"distance": 12, "distance2": 1, "reference": "second"})).1.unwrap();
     }
 

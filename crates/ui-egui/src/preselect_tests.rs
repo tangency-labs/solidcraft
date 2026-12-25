@@ -3946,6 +3946,12 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         assert!(matches!(k, Surf::Chamfer { reference, .. } if reference == index), "{k:?}");
         assert_eq!(p["reference"], json!(word));
     }
+    // With one distance both sides are alike: none is sent.
+    if let FeatureKind::SurfaceChamfer { angle, .. } = &mut chamfer {
+        *angle = None;
+    }
+    let (k, (_, p)) = edit(&chamfer);
+    assert!(matches!(k, Surf::Chamfer { ctype: 0, reference: 2, .. }) && p.get("reference").is_none(), "{k:?}: {p}");
 }
 
 /// Edit Feature restores a Fair or Match pick on the body it was saved on, even when another
