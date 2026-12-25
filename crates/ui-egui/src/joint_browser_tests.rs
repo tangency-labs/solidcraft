@@ -1927,6 +1927,42 @@ fn an_annotation_is_dimmed_only_while_the_body_in_front_of_it_is_drawn() {
     }
 }
 
+/// #39544: in perspective a sign is as deep all over as its end, though the rays to its rim are not parallel to
+/// the one to its end. With the eye at (0, -400, 0) and an angle of 45°, the view is 2 · 400 · tan 22.5° =
+/// 331.4 mm high at the plate, the text 2.5% of that, and the dot's rim 2.5 / 16 of the text: 1.29 mm (or more,
+/// in a small window) past its end at (120, 0, 0). The ray to (121.29, 0, 0) meets the plate at 417.985 mm and
+/// a cover 0.2 mm in front of it at 417.776, and its point nearest the dot's end is at 417.610, nearer than
+/// both: measured there, the cover would be behind the dot. The dot is dimmed as in a parallel view, and
+/// without the cover it is seen in both.
+#[test]
+fn an_annotation_beside_the_middle_of_a_perspective_view_is_dimmed_behind_a_thin_cover() {
+    let mut h = no_timeline();
+    let plate = json!({"length": 400, "width": 10, "height": 100, "corner": [-200, 0, -50], "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let end = [120.0, 0.0, 0.0];
+    let frame = json!({"plane": plane, "controls": {"face": end}, "at": [120, 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.distance = 400.0;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &mut Harness| {
+        [true, false].map(|perspective| {
+            h.app.ui.perspective = perspective;
+            h.frames(3);
+            assert_eq!(h.app.view_fov() > 0.0, perspective);
+            [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()))
+        })
+    };
+    assert_eq!(signs(&mut h), [[Some("dot"), None]; 2], "on the plate's front, in perspective and in parallel");
+    let cover = json!({"length": 40, "width": 0.1, "height": 40, "corner": [100, -0.2, -20], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    assert_eq!(signs(&mut h), [[None, Some("dot")]; 2], "behind the cover, in perspective and in parallel");
+}
+
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
 /// So it is on each placement of the part.

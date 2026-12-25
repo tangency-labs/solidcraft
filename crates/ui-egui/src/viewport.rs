@@ -16552,7 +16552,9 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     };
     #[cfg(test)]
     app.viewport.origin_hidden_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let covered = ray_covered(app, proj.ray(at), Vec3::ZERO, scene_pick_slack(app), None, feedback);
+    let (o, d) = proj.ray(at);
+    let t_at = cad_geom::vector::distance_along(Vec3::ZERO.into(), o.into(), d.into());
+    let covered = ray_covered(app, (o, d), t_at, scene_pick_slack(app), None, feedback);
     if covered.is_none() {
         // Wait to paint the dot until its occlusion is known.
         app.viewport.origin_hidden_postponed.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -16578,28 +16580,34 @@ pub(crate) fn sign_covered(
     }
     // No more than rounding: a sheet face is covered by the other side of its own thin sheet.
     let slack = 1e-6 * (1.0 + scene_radius(app));
+    // The sign lies flat on the screen: each of its points is as deep as the plane through `at`
+    // parallel to the screen. In perspective the rays to its other points do not run beside the one to
+    // `at`, so the point of such a ray nearest `at` is in front of that plane or behind it.
+    let Some(depth) = Plane::from_normal(at, proj.cam.back()) else { return Some(false) };
     for point in sign {
-        if !ray_covered(app, proj.ray(*point), at, slack, on, feedback)? {
+        let (o, d) = proj.ray(*point);
+        let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
+        let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
+        if !ray_covered(app, (o, d), t_at, slack, on, feedback)? {
             return Some(false);
         }
     }
     Some(true)
 }
 
-/// Whether a body the frame draws covers the point `at` along the view ray `o + d·t`: a nearer kept
-/// face, more than `slack` in front of it. `on` is the face `at` lies on, whose facets lie off its
+/// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
+/// face, more than `slack` in front of it. `on` is the face the point lies on, whose facets lie off its
 /// exact surface by up to the mesh's tolerance: those that near do not cover it, but the same face of
 /// another placement of the body does. None while a large body's pick index is still being built, when
 /// `feedback` is given to ask for another frame.
 fn ray_covered(
     app: &SolveApp,
     (o, d): (Vec3, Vec3),
-    at: Vec3,
+    t_at: f64,
     slack: f64,
     on: Option<(&str, usize)>,
     feedback: Option<&egui::Context>,
 ) -> Option<bool> {
-    let t_at = cad_geom::vector::distance_along(at.into(), o.into(), d.into());
     if t_at <= slack {
         return Some(false);
     }
