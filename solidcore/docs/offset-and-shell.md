@@ -571,6 +571,17 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   until the face is extended, and neither raises the edge by more than upstream's distance.
   Where the two offset edges part at a vertex (`offset_edges_meet`) both raise their edge to their
   own distance, as any trim does, and the edge spans the gap there.
+- **A collapsed round's end at a tangent edge.** Where a chain of rounds thinner than the wall
+  collapses, a curve mated across one round ends past the round's end, across the next
+  collapsed round, on the face D beyond it. Where D is tangent to one of the curve's two faces,
+  X, along an original edge T (the cylinder and the diagonal round beside an upright round's
+  foot), X's and D's offsets are tangent along T's offset: D's offset meets the curve only
+  tangentially there, and the three offsets fix no point. The curve ends where T's offset
+  crosses the curve's other face's offset (`tangent_seam_end`, `offset_geometry_creation.rs`),
+  a transversal crossing, whatever D's grazing cut gave
+  (`a_shell_past_a_chain_of_thin_rounds_meets_at_the_corner_of_a_tangent_edge`,
+  `solidcore-ops/src/offset/tests.rs`). The cut landed 0.1 short at a wall of 1 and the loop's
+  gap closure bridged the rest, which the shell's boolean split off as inside-out slivers.
 - **An open face's tangent edge** (a wall running smoothly into a face the shell keeps open) is
   bridged: a cap from the edge to its offset, one wall away, so the wall ends square
   (`edgeuse_offset`'s shell-tangent gap, `reconcile_shell_tangent_rails`). A round is never
@@ -901,8 +912,9 @@ past the plane's new place (`offset_faces/holes.rs`). Only a plain hole (one cyl
 an axis along the plane's normal, one flat floor) and only after the move as it stands refuses;
 that failing too, the first refusal stands.
 
-**Drafts** (`offset/draft.rs`, `draft_surface`): a plane parallel to the pull turns about its
-line on the neutral plane until it makes the draft angle with the pull; a cone or cylinder about the
+**Drafts** (`offset/draft.rs`, `draft_surface`): a plane not square to the pull turns about its
+line on the neutral plane until its angle with the pull is its own lean plus the draft angle (a
+side parallel to the pull ends at the draft angle); a cone or cylinder about the
 pull moves each control point radially, keeping its parameters. The hinge, the lean and a cone's
 sense are proved in rounded interval arithmetic or refused (`DraftRefusal`). The result is a plane
 or cone with a `DraftDefinition` (bound 0, re-certified by `lies_on`), applied by the local
@@ -1018,6 +1030,25 @@ around the selected rounds must admit exact extension (`grows_exactly`). Before 
 offset, `delete_fillet_faces` removes adjoining sections together on a private copy
 for the cavity. Every selected opening must survive. The ordinary offset collapse
 test still handles individual rounds at r ≤ t.
+
+**An edge that ends at a seam, beside a collapsed round.** Where the opening's rim has a notch,
+an edge of the notch can end where the side's seam meets the rim, and the inset can move the two
+apart. `periodic_boundary_end` decides whether the seam still ends the edge there. It cuts the
+candidate for the edge's offset curve with the offsets of the faces beyond the seam and at the
+edge's other end. Such a face can be a bottom round of radius r ≤ t. It collapsed, so it has no
+offset. The one face behind it has, and the side's inset is mated with that one across the
+round (`support_beyond`). Where no single face is found behind it, the shell is refused.
+
+**A collapsed round whole round an axis.** A cup's bottom round of radius r ≤ t has
+no inset, and the insets of the side and the bottom are mated across it, rail to rail.
+Each rail is a circle, cut where a seam ends on it: the round's own seam cuts both, and the
+side's seam cuts only the side's rail. They cut it at one place until the side's seam is
+turned clear of a notch. Then one rail has two arcs and the other one, so no arc
+has a single opposite. `pair_ring_rounds` (`p2.rs`) then cuts both rails at the same angles
+and pairs their arcs, as is done for a chamfer's band (`band_pairs`). It does so for a round
+that is a torus, tangent to two planes, cylinders, cones or spheres about its axis
+(`eliminated_strip::ring_round`). A round beside the opening's face is not paired, and
+with more than one arc on a rail the shell is refused there.
 
 **A collapsed rim on a collapsing round.** A section of a cap's rim can run
 along a round that also disappears in the inset. The ordinary collapse mating

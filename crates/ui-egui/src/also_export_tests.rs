@@ -67,6 +67,30 @@ fn each_format_the_design_ticked_is_written_beside_it() {
     assert!(!h.app.status.as_ref().is_some_and(|s| s.2), "{:?}", h.app.status);
 }
 
+/// Quitting just after a save: what the app runs as it closes (`save_job::tick` with `wait`)
+/// writes the Also save as files before it returns, the save still being written or already
+/// taken up.
+#[test]
+fn closing_the_app_writes_the_copies_of_the_last_save() {
+    let mut h = harness();
+    choose(&mut h, &["stl", "step"]);
+    let design = h.dir.join("Quit.sc");
+    crate::save_job::start(&mut h.app, "file.save_as", json!({"path": design.to_string_lossy()}));
+    crate::save_job::tick(&mut h.app, true);
+    assert!(h.app.also_exports.is_empty(), "still writing as the app ends");
+    assert!(beside(&design, "stl").is_file() && beside(&design, "step").is_file());
+
+    // The save taken up on an earlier frame, its copies still being written.
+    std::fs::remove_file(beside(&design, "stl")).unwrap();
+    let mut copy = h.app.session.scratch();
+    copy.path = h.app.session.path.clone();
+    super::after_save(&mut h.app, copy, None);
+    assert!(h.app.saving.is_none() && !h.app.also_exports.is_empty());
+    crate::save_job::tick(&mut h.app, true);
+    assert!(h.app.also_exports.is_empty(), "still writing as the app ends");
+    assert!(beside(&design, "stl").is_file());
+}
+
 /// An export that can't be written leaves the save done and says which format and why,
 /// without a dialog.
 #[test]
@@ -160,4 +184,27 @@ fn design_properties_sets_the_designs_choice() {
     h.frames(1);
     h.step(&json!({"widget": "OK"})).unwrap();
     assert_eq!(h.app.session.doc.metadata.get("also_export"), None);
+}
+
+/// #33142: a copy saved without the design's saved notes, with Also save as files beside it, as the app
+/// closes: everything is written before it ends, and nothing beside the original holds the notes.
+#[test]
+fn a_copy_without_the_notes_and_the_files_beside_it_are_written_before_the_app_ends() {
+    const WORDS: &str = "zebra-quilt-4711";
+    let mut h = harness();
+    let note = solidcraft_engine::doc::design_notes::DesignNote { request: WORDS.into(), text: WORDS.into(), ..Default::default() };
+    h.app.session.doc_mut().design_notes.push(note);
+    let original = save_as(&mut h, "Part.json");
+    assert!(std::fs::read_to_string(&original).unwrap().contains(WORDS));
+    choose(&mut h, &["stl", "step"]);
+    let copy = h.dir.join("Sent.json");
+    assert!(crate::copy_notes::save_as(&mut h.app, json!({"path": copy.to_string_lossy()})) && !copy.exists(), "asked first");
+    crate::copy_notes::answer(&mut h.app, crate::copy_notes::Answer::LeaveOut);
+    crate::save_job::tick(&mut h.app, true);
+    for file in [copy.clone(), beside(&copy, "stl"), beside(&copy, "step")] {
+        let bytes = std::fs::read(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+        assert!(!bytes.windows(WORDS.len()).any(|w| w == WORDS.as_bytes()), "{}", file.display());
+    }
+    assert!(!h.app.session.doc.has_saved_notes() && !h.app.session.is_dirty());
+    assert!(std::fs::read_to_string(&original).unwrap().contains(WORDS), "the original keeps them");
 }

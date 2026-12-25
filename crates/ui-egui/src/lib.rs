@@ -72,6 +72,7 @@ pub mod copy_notes;
 pub mod crash_ui;
 pub mod deferred;
 pub mod delete;
+pub mod design_notes_window;
 pub mod design_properties;
 pub mod design_report;
 pub mod design_tab_prefs;
@@ -1176,6 +1177,10 @@ pub struct SolveApp {
     pub pending_drawing_file: Option<(String, String)>,
     /// The Sketch report window (`sketch.inspect` from the ribbon), when open.
     pub sketch_report: Option<sketch_report::SketchReport>,
+    /// The Design Notes window, when it is open (#33142).
+    pub design_notes_window: Option<design_notes_window::DesignNotesWindow>,
+    /// The notes being written, each design's own (#33142).
+    pub design_note_drafts: design_notes_window::Drafts,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
     /// The Bill of Materials window, when open.
@@ -1757,6 +1762,8 @@ impl SolveApp {
             existing_drawing: None,
             pending_drawing_file: None,
             sketch_report: None,
+            design_notes_window: None,
+            design_note_drafts: Default::default(),
             design_report: None,
             bom: None,
             material_card_review: None,
@@ -1957,6 +1964,12 @@ impl SolveApp {
             applied_system_fonts: false,
         };
         easyprint_ui::install(&mut app);
+        // Test-owned view memory: never the developer's per-user data folder.
+        #[cfg(test)]
+        {
+            app.docs.view_memory =
+                view_memory::Store::Folder(std::env::temp_dir().join(format!("solidcraft-ui-test-view-memory-{}", std::process::id())));
+        }
         app
     }
 
@@ -3332,6 +3345,7 @@ impl SolveApp {
                     // Commands can replace the document inside this tab without switching
                     // tabs. Its feature ids must not inherit views from the old design.
                     documents::forget_sketch_views(self);
+                    documents::release_panels(self);
                     documents::reset_chat(self);
                     // The design in the tab now reads its links by itself within the folders of
                     // whoever replaced it, when that is a model that reaches files only through the
@@ -4308,6 +4322,10 @@ impl SolveApp {
         }
         if id == "sketch.inspect" {
             sketch_report::open(self);
+            return;
+        }
+        if id == "design_notes.list" {
+            design_notes_window::open(self, None);
             return;
         }
         if id == "document.inspect" {
@@ -6559,6 +6577,8 @@ impl SolveApp {
         frame_watch::enters(self, "control jobs");
         self.poll_control_jobs(ctx);
         self.drain_control(ctx);
+        // Panel replies must progress even when a clean view hides the plugin UI.
+        plugin_menu::poll(self);
         frame_watch::step(self, "control jobs");
         self.follow_view_request(true);
         self.return_from_extrude_view();
@@ -6986,7 +7006,7 @@ impl SolveApp {
         plugin_panels::prepare(self, ui.ctx());
         render_workspace::displayed::begin(self);
         let _blur_scope = self.blur.begin(ui.ctx());
-        value_step::set_enabled(ui.ctx(), self.preferences.step_values);
+        value_step::configure(ui.ctx(), self.preferences.step_values, self.preferences.wheel_focused_only);
         canvas::set_boxes_shown(ui.ctx(), self.preferences.value_boxes_in_view);
         canvas::share_box_drag(ui.ctx());
         if let Some(dock) = canvas::take_box_dock_change(ui.ctx()) {
@@ -7073,6 +7093,8 @@ impl SolveApp {
             view_windows::show_clean(self, ui);
             if matches!(self.dialog.as_ref().map(|dialog| &dialog.kind), Some(dialogs::Kind::InsertDesign(_))) {
                 dialogs::show(self, ui.ctx());
+            } else {
+                dialogs::poll_apply(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
             // Save As works by its key here too: its question about the saved notes must show, or the
@@ -7114,6 +7136,7 @@ impl SolveApp {
             app_bar_custom::home_escape(self, ui.ctx());
             home::show(self, ui);
             if self.home.open {
+                dialogs::poll_apply(self, ui.ctx());
                 // Agent detection runs in the background and is only received by `agent_chat::poll`
                 // Polling here is required for the detection to complete on Home
                 agent_chat::poll(self, ui.ctx());
@@ -7179,6 +7202,7 @@ impl SolveApp {
         design_properties::show(self, ui.ctx());
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
+        design_notes_window::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
@@ -7330,6 +7354,9 @@ impl SolveApp {
 
     fn request_must_hold_for(&self, req: &ControlRequest, target: control_job::JobTarget, waits: bool, shot_waits: bool) -> bool {
         shot_waits
+            // Panel entries must snapshot the committed feature, even when its apply result
+            // is ready but the dialog has not adopted it yet in this frame.
+            || (self.applying.is_some() && plugin_menu::is_panel_run(self, req.serial))
             || (!control_job::is_read_only_request(req) && waits && control_job::changes_the_design(&req.method))
             // An in-place link or point-cloud reload updates the shown design asynchronously (e.g.
             // after `component.finish_edit`), so follow-up design inspections wait for it to land

@@ -2971,6 +2971,43 @@ fn cancel_removes_a_new_sketch_with_its_dimensions_and_undo_brings_it_back() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// #33142: a note written while a sketch is open is not part of the sketch: Cancel keeps it, in a new
+/// sketch and in one opened again, and Undo and Redo go through the same steps as without it.
+#[test]
+fn cancel_keeps_the_design_notes_written_in_the_sketch() {
+    for edited in [false, true] {
+        let mut s = Session::default();
+        if edited {
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 5}));
+        }
+        let features = s.doc.features.clone();
+        if edited {
+            run(&mut s, "sketch.edit", json!({"sketch": "Base"}));
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        }
+        run(&mut s, "design_notes.add", json!({"text": "20 mm fits the rail."}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 30]]}));
+        let (drawn, notes, steps) = (s.doc.to_json(), s.doc.design_notes.clone(), s.undo.len());
+        run(&mut s, "sketch.cancel", json!({}));
+        assert_eq!((&s.doc.features, &s.doc.design_notes), (&features, &notes), "edited {edited}: the sketch is back, the note stays");
+        assert_eq!(s.undo.len(), steps + 1, "edited {edited}: Cancel is one step");
+        let cancelled = s.doc.to_json();
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.to_json(), drawn, "edited {edited}: Undo goes back into the sketch");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.doc.to_json(), cancelled);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.design_notes, notes, "edited {edited}: the line is undone, not the note");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc.design_notes.is_empty(), "edited {edited}: the note has a step of its own");
+    }
+}
+
 /// #30199: after a cancelled sketch the design's id counter is behind the ids the session
 /// gave out, and the next Create Sketch raises it. Cancel still takes that sketch back.
 #[test]
