@@ -253,7 +253,8 @@ multiplier. Bare saved feature length cells and rule thresholds gain the previou
 unit; explicit units and nonliteral source expressions retain their text. A matching active
 row rederives its driven values when units change. User parameters retain their own units.
 
-Rules recompute on configured edits, **Apply**, and **Preview Row**. An ordinary parameter edit
+Rules recompute on configured edits, **Apply**, and **Preview Row**. When a configured edit turns a
+rule off, what the rule had set goes back to the row's own value. An ordinary parameter edit
 runs only the rules that switch a feature's suppression and whose condition reads a parameter whose
 value changed (or a feature such a rule just switched), in their order, so a switch parameter alone
 turns its features on and off; `parameters.change` lists them as `switched`. It does not drive

@@ -992,11 +992,78 @@ impl Document {
         )))
     }
 
-    fn apply_scoped_edit_to_design(&mut self, edit: &ScopedConfigEdit) -> Result<()> {
-        match edit {
-            ScopedConfigEdit::Param { name, expr } => {
-                self.change_params_atomic(&[(name.clone(), expr.clone())])?;
+    /// The columns whose value in the design is one a rule set: the rule matches, for the active
+    /// row or for the design as it is now, and the design still holds what it drives. A feature a
+    /// rule suppresses counts without a column of its own. None without an active row.
+    fn driven_by_rules(&self) -> Vec<Column> {
+        let Some(active) = self.configs.active_row().filter(|_| !self.configs.rules.is_empty()) else { return Vec::new() };
+        let (mut as_row, mut as_now) = (self.clone(), self.clone());
+        let as_row = as_row.apply_configuration_with_trace(active.id).ok().map(|trace| (as_row, trace));
+        let as_now = as_now.evaluate_configuration_rules().ok().map(|trace| (as_now, trace));
+        let mut driven = Vec::new();
+        for (ruled, trace) in as_row.into_iter().chain(as_now) {
+            for rule in trace.into_iter().filter(|rule| rule.matched) {
+                let column = match rule.effect {
+                    rules::RuleEffect::DriveParameter { parameter, .. } => Column::Param(parameter),
+                    rules::RuleEffect::DriveSuppression { feature, .. } => Column::Suppress(feature),
+                    _ => continue,
+                };
+                if !driven.contains(&column) && self.config_current(&column) == ruled.config_current(&column) {
+                    driven.push(column);
+                }
             }
+        }
+        driven
+    }
+
+    /// Whether the active row suppresses `feature` before any rule runs: by its own column or its
+    /// folder's, the later one, else not.
+    fn suppressed_by_active_row(&self, feature: u64) -> Result<bool> {
+        let mut on = false;
+        if let Some(row) = self.configs.active_row() {
+            for (column, cell) in self.configs.columns.iter().zip(&row.cells) {
+                let covers = match column {
+                    Column::Suppress(id) => *id == feature,
+                    Column::SuppressFolder(id) => self.timeline_group_contents(*id).0.contains(&feature),
+                    _ => false,
+                };
+                if covers {
+                    on = suppression_cell(cell)?;
+                }
+            }
+        }
+        Ok(on)
+    }
+
+    /// Make `edit` in the design. What a rule had set (`driven`) goes back to the active row's own
+    /// value first, so that a rule the edit turns off leaves nothing behind; the rules run after.
+    fn apply_scoped_edit_to_design(&mut self, edit: &ScopedConfigEdit, driven: &[Column]) -> Result<()> {
+        let mut changes = Vec::new();
+        for column in driven {
+            match column {
+                Column::Param(name) if !matches!(edit, ScopedConfigEdit::Param { name: edited, .. } if edited == name) => {
+                    let at = self.configs.columns.iter().position(|c| c == column);
+                    if let Some(cell) = at.and_then(|at| self.configs.active_row()?.cells.get(at)) {
+                        changes.push((name.clone(), cell.clone()));
+                    }
+                }
+                Column::Suppress(id) => {
+                    let on = self.suppressed_by_active_row(*id)?;
+                    if let Some(feature) = self.feature_mut(*id) {
+                        feature.suppressed = on;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let ScopedConfigEdit::Param { name, expr } = edit {
+            changes.push((name.clone(), expr.clone()));
+        }
+        if !changes.is_empty() {
+            self.change_params_atomic(&changes)?;
+        }
+        match edit {
+            ScopedConfigEdit::Param { .. } => {}
             ScopedConfigEdit::SuppressFeature { id, suppressed } => {
                 let feature = self.feature_mut(*id).ok_or_else(|| DocError::Unknown(format!("feature {id} is gone")))?;
                 feature.suppressed = *suppressed;
@@ -1111,7 +1178,8 @@ impl Document {
 
         let mut trace = Vec::new();
         if apply_to_design {
-            next.apply_scoped_edit_to_design(&edit)?;
+            let driven = self.driven_by_rules();
+            next.apply_scoped_edit_to_design(&edit, &driven)?;
             if !next.configs.rules.is_empty() {
                 trace = next.evaluate_configuration_rules()?;
             }
@@ -1637,5 +1705,79 @@ mod tests {
         d.apply_configuration(wide_id).unwrap();
         assert!(d.feature(boss).unwrap().suppressed);
         assert_eq!(d.param_values().0["width"].v, 15.0);
+    }
+
+    /// Rules that hold from L = 90 mm on: B = 50 mm, and `Boss` suppressed. The row says
+    /// L = 106 mm, B = 54 mm; `C` has a column too, but no rule. With `column`, so has `Boss`.
+    fn ruled(column: bool) -> (Document, u64) {
+        let mut d = Document::new("Ruled");
+        for (name, value) in [("L", "106 mm"), ("B", "54 mm"), ("C", "7 mm")] {
+            d.set_param(name, value, None, None).unwrap();
+        }
+        let boss = test_box(&mut d, "Boss");
+        d.configs.columns = ["L", "B", "C"].map(|name| Column::Param(name.into())).to_vec();
+        let mut cells: Vec<String> = ["106 mm", "54 mm", "7 mm"].map(String::from).to_vec();
+        if column {
+            d.configs.columns.push(Column::Suppress(boss));
+            cells.push("false".into());
+        }
+        let row = d.add_configuration_row("Long".into(), cells).unwrap();
+        let effects = [
+            rules::RuleEffect::DriveParameter { parameter: "B".into(), expression: "50 mm".into() },
+            rules::RuleEffect::DriveSuppression { feature: boss, value: true },
+        ];
+        for (i, effect) in effects.into_iter().enumerate() {
+            d.configs.rules.push(rules::ConfigRule {
+                id: format!("r{i}"),
+                name: format!("Long part {i}"),
+                enabled: true,
+                length_unit: None,
+                enforce_on_edit: false,
+                condition: rules::RuleCondition::Parameter { parameter: "L".into(), operator: rules::RuleOperator::Ge, expression: "90 mm".into() },
+                effect,
+            });
+        }
+        d.apply_configuration(row).unwrap();
+        assert_eq!(d.param_values().0["B"].v, 50.0);
+        assert!(d.feature(boss).unwrap().suppressed);
+        (d, boss)
+    }
+
+    fn set_length(d: &mut Document, value: &str) {
+        let edit = ScopedConfigEdit::Param { name: "L".into(), expr: value.into() };
+        d.apply_scoped_config_edit(edit, ConfigEditScope::ThisConfiguration).unwrap();
+    }
+
+    #[test]
+    fn a_scoped_edit_that_turns_a_rule_off_puts_the_rows_value_back() {
+        for column in [true, false] {
+            let (mut d, boss) = ruled(column);
+            set_length(&mut d, "58 mm");
+            assert_eq!(d.param("B").unwrap().expr, "54 mm", "column {column}");
+            assert!(!d.feature(boss).unwrap().suppressed, "column {column}");
+            assert!(d.configuration_matches(), "column {column}");
+            // On again, and an edit that leaves the rules on keeps what they set.
+            for value in ["95 mm", "120 mm"] {
+                set_length(&mut d, value);
+                assert_eq!(d.param("B").unwrap().expr, "50 mm", "column {column}, {value}");
+                assert!(d.feature(boss).unwrap().suppressed, "column {column}, {value}");
+                assert!(d.configuration_matches(), "column {column}, {value}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_scoped_edit_that_turns_a_rule_off_keeps_other_changes_in_the_design() {
+        // `C` differs from its row, and no rule drives it.
+        let (mut d, _) = ruled(true);
+        d.set_param("C", "9 mm", None, None).unwrap();
+        set_length(&mut d, "58 mm");
+        assert_eq!(d.param("C").unwrap().expr, "9 mm");
+        assert_eq!(d.param("B").unwrap().expr, "54 mm");
+        // `B` was changed by hand after the rule had set it.
+        let (mut d, _) = ruled(true);
+        d.set_param("B", "61 mm", None, None).unwrap();
+        set_length(&mut d, "58 mm");
+        assert_eq!(d.param("B").unwrap().expr, "61 mm");
     }
 }
