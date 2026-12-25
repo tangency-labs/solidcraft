@@ -4495,7 +4495,7 @@ fn prune_removed_hidden_bodies(
 /// values are kept independently for material and appearance, so overriding one does not
 /// stop updates of the other. Session::execute makes this part of the command's undo step.
 fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperties]) -> Result<bool> {
-    inherit_properties_after(s, component, sources, &mut false)
+    inherit_properties_after(s, component, sources, true, &mut false)
 }
 
 /// [`inherit_properties`] for the links of one update, one after the other. `settled` tells
@@ -4503,7 +4503,11 @@ fn inherit_properties(s: &mut Session, component: u64, sources: &[SourceProperti
 /// materials, so the consolidation this one starts with has nothing left to do (it finds no copy
 /// to merge, and prunes only the copies the links hold, which are referenced by being held).
 /// It is set once this link has ended the same way.
-fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], settled: &mut bool) -> Result<bool> {
+///
+/// Without `take_mass` the bodies left out of the mass stay as they are, and a link without a record
+/// of them stays so, for Update Links to read: opening a design ([`settle_old_links`]) has no undo
+/// step, so it must not change what the design weighs.
+fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourceProperties], take_mass: bool, settled: &mut bool) -> Result<bool> {
     if !s.doc.links.contains_key(&component) {
         return Ok(false);
     }
@@ -4588,26 +4592,28 @@ fn inherit_properties_after(s: &mut Session, component: u64, sources: &[SourcePr
         // Left out of the mass as the source body is, unless `body.mass` set it here. An earlier
         // version kept no record of that: a body it left out was left out by hand, whatever the
         // source says now.
-        let left_out_here = !s.doc.adds_mass(name);
-        let took = old.and_then(|old| old.massless).unwrap_or(false);
-        next.mass_set_here |= left_out_here != took;
-        if !next.mass_set_here && left_out_here != source.massless {
-            changed = true;
-            let doc = s.doc_mut();
-            if source.massless {
-                doc.massless_bodies.insert(name.clone());
-            } else {
-                doc.massless_bodies.remove(name);
+        if take_mass {
+            let left_out_here = !s.doc.adds_mass(name);
+            let took = old.and_then(|old| old.massless).unwrap_or(false);
+            next.mass_set_here |= left_out_here != took;
+            if !next.mass_set_here && left_out_here != source.massless {
+                changed = true;
+                let doc = s.doc_mut();
+                if source.massless {
+                    doc.massless_bodies.insert(name.clone());
+                } else {
+                    doc.massless_bodies.remove(name);
+                }
             }
+            next.massless = Some(source.massless);
         }
-        next.massless = Some(source.massless);
         if let Some(snapshot) = inherited.get_mut(slot) {
             *snapshot = next;
         }
     }
     // A body a later feature removed is not visited above: without this record, a link of an
     // earlier version would have its design evaluated at every update.
-    for left in inherited.iter_mut().filter(|p| p.faces.is_some()) {
+    for left in inherited.iter_mut().filter(|p| take_mass && p.faces.is_some()) {
         left.massless = left.massless.or(Some(false));
     }
     if !appearance_changes.is_empty() {
@@ -6943,8 +6949,9 @@ fn update_links_inner(s: &mut Session, p: &Value, only_if_unchanged: bool) -> Re
                 }
             }
             PostRefreshEntry::Inherit { comp, cname, properties, changed } => {
-                let changed =
-                    inherit_properties_after(s, comp, &properties, &mut settled)? || changed || tree_changed.get(&comp).copied().unwrap_or(false);
+                let changed = inherit_properties_after(s, comp, &properties, !only_if_unchanged, &mut settled)?
+                    || changed
+                    || tree_changed.get(&comp).copied().unwrap_or(false);
                 if changed {
                     updated.push(cname);
                 } else {

@@ -4,9 +4,8 @@
 //! leaves the body out as its design does, and a choice made in the assembly stays through Update
 //! Links, also one that was the same as the design's.
 //!
-//! Older designs omit both: their links keep the mass they had until the source is read again. A
-//! body left out in such a design was left out there by hand and stays so. Update Links reads the
-//! source even when the file has not changed; opening does it only for a link whose properties hold
-//! expressions still to be worked out. The last release warns about the newer format, opens the
+//! Older designs omit both: their links keep the mass they had until Update Links reads the source
+//! again, which it does even when the file has not changed; opening a design never changes it. A
+//! body left out in such a design was left out there by hand and stays so. The last release warns about the newer format, opens the
 //! design with the same bodies left out (`massless_bodies`), and keeps both values as unknown
 //! fields (`crates/doc/src/newer_file.rs`).

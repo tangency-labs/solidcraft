@@ -1848,6 +1848,42 @@ fn update_links_follows_after_an_undone_mass_choice_and_not_after_one_set_back()
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Opening an older assembly reads a link that still holds a part's expressions again, with no undo
+/// step: that must not change what the assembly weighs. Update Links takes it, and can be undone.
+#[test]
+fn opening_an_older_assembly_leaves_its_mass_to_update_links() {
+    const EXPRESSION: &str = "part_number_expression";
+    let dir = folder("mass-left-out-open");
+    let file = dir.join("part.solidcraft");
+    part_with_a_body_left_out(&file);
+    let mut s = Session::default();
+    let c = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name": "span", "expression": "3000 mm"}));
+    // As an earlier version saved it: both bodies count, with no record of it, and the link holds
+    // the expression of the part number.
+    let doc = s.doc_mut();
+    doc.massless_bodies.clear();
+    let link = doc.links.get_mut(&c).unwrap();
+    link.inherited.iter_mut().for_each(|body| body.massless = None);
+    let expression = json!("'UNIT-' + number(span, 0)");
+    link.inherited_metadata.0.insert(EXPRESSION.into(), expression.clone());
+    doc.components.iter_mut().find(|x| x.id == c).unwrap().metadata.0.insert(EXPRESSION.into(), expression);
+    let assembly = dir.join("assembly.solidcraft");
+    run(&mut s, "file.save", json!({"path": assembly, "linked_bodies": true}));
+
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": assembly}));
+    assert!(opened.doc.links[&c].inherited_metadata.get(EXPRESSION).is_none(), "the link was read again");
+    assert!((mass_g(&mut opened, c) - 3.0).abs() < 1e-6, "weighs what it was saved with");
+    assert!(!opened.is_dirty());
+    let updated = run(&mut opened, "component.update_links", json!({}));
+    assert_eq!(updated["updated"].as_array().unwrap().len(), 1, "{updated}");
+    assert!((mass_g(&mut opened, c) - 1.0).abs() < 1e-6, "Update Links takes it from the same file");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((mass_g(&mut opened, c) - 3.0).abs() < 1e-6, "one undo step");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A body a later feature of the assembly removed gets its record too, so an older link is read
 /// again once and not at every Update Links; when the body is back, it follows the linked design.
 #[test]
