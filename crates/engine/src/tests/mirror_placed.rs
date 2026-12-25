@@ -954,4 +954,44 @@ fn a_placement_picked_or_saved_keeps_the_copies_there() {
     run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": params}));
     assert_eq!(placements(&s), [vec![first]]);
     assert_eq!(plan_boxes(&s).len(), 4, "both seeds and two copies");
+    // A copy picked to skip in the edit's preview is one the edit has.
+    let row = s.doc.features.last().unwrap().id;
+    let mut params = json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+    let markers = s.pattern_marker_info_for_edit("solid.pattern.rectangular", &params, Some(row)).unwrap().markers;
+    assert_eq!(markers.len(), 2);
+    params["skip_members"] = json!([markers[0].member]);
+    run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": params}));
+    assert_eq!(placements(&s), [vec![first]]);
+    assert_eq!(plan_boxes(&s).len(), 3, "both seeds and the copy not skipped");
+}
+
+/// The copies are made at the component's second placement, turned 90 degrees about z and 200 mm
+/// along x, while that one is active: a point (x, y) of the component stands at (200 - y, x) there.
+/// The first placement shows the same copies in its own frame.
+#[test]
+fn copies_made_at_a_turned_second_placement_show_at_the_first() {
+    let commands: [(&str, Value, &[[i64; 4]]); 3] = [
+        (
+            "solid.pattern.circular",
+            json!({"count": 4, "angle": "360 deg", "axis": {"origin": [200, 0, 0], "dir": [0, 0, 1]}}),
+            &[[10, 0, 20, 6], [-6, 10, 0, 20], [-20, -6, -10, 0], [0, -20, 6, -10]],
+        ),
+        ("solid.pattern.rectangular", json!({"dir1": [0, 1, 0], "count1": 3, "spacing1": 20}), &[[10, 0, 20, 6], [30, 0, 40, 6], [50, 0, 60, 6]]),
+        ("solid.mirror", json!({"plane": {"origin": [200, 0, 0], "normal": [0, 1, 0]}}), &[[10, 0, 20, 6], [-20, 0, -10, 6]]),
+    ];
+    for (command, mut params, local) in commands {
+        let mut s = Session::default();
+        let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 10, "width": 6, "height": 4, "body_name": "Seed"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"component": part["component"], "translate": [0, 100, 0]}))["occurrence"].clone();
+        run(&mut s, "occurrence.move", json!({"occurrence": second, "to_matrix": [0, -1, 0, 200, 1, 0, 0, 0, 0, 0, 1, 0]}));
+        run(&mut s, "component.activate", json!({"component": part["component"], "occurrence": second, "path": [second]}));
+        params["bodies"] = json!(["Seed (Part:2)"]);
+        run(&mut s, command, params);
+        let turned = |b: &[i64; 4]| [200 - b[3], b[0], 200 - b[1], b[2]];
+        let mut want: Vec<[i64; 4]> = local.iter().flat_map(|b| [*b, turned(b)]).map(|b| b.map(|v| v * 1000)).collect();
+        want.sort_unstable();
+        assert_eq!(plan_boxes(&s), want, "{command}");
+    }
 }

@@ -6723,11 +6723,16 @@ impl Session {
     /// Marker positions for an edited pattern, using the saved path placement rules.
     pub fn pattern_marker_info_for_edit(&self, command: &str, p: &Value, editing: Option<u64>) -> Result<solidcraft_doc::PatternMarkerInfo> {
         // The preview of an edit takes a listed body that is left out for now as the edit itself
-        // does (#37850).
+        // does (#37850), and keeps saved placements as the edit does: a copy to skip is named with
+        // the placement it stands at.
         if editing.is_some() && self.redefining.is_none() {
+            let placed = matches!(
+                editing.and_then(|id| self.doc.feature(id)).map(|feature| &feature.kind),
+                Some(FeatureKind::Pattern { placements, .. }) if !placements.is_empty()
+            );
             let mut trial = self.scratch();
             trial.redefining = editing;
-            if !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
+            if placed || !listed_and_left_out(&trial, &trial.model.state()).is_empty() {
                 return trial.pattern_marker_info_for_edit(command, p, editing);
             }
         }
