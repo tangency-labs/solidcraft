@@ -335,8 +335,9 @@ impl Document {
     }
 
     /// Freeze design-unit-sensitive configuration lengths when changing display units: a bare
-    /// number names `previous_unit`, and `with_unit` writes it into a sum (`100/2`, `w + 1`), or
-    /// gives `None` where the text reads the same in every unit and stays as it is.
+    /// number names `previous_unit`, and `with_unit` writes it into a sum (`100/2`, `w + 1`). Where
+    /// it gives `None` the text stays: it reads the same in every unit, or has no place for the
+    /// unit (`max(w, 1)`).
     pub fn preserve_configuration_units(&mut self, previous_unit: &str, kept_parameters: &[String], with_unit: &dyn Fn(&str) -> Option<String>) {
         let feature_lengths: std::collections::BTreeSet<String> = self
             .features
