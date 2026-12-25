@@ -4146,6 +4146,9 @@ pub struct CcGlobalSolver<'t, O> {
     pub kernel: Option<&'t Kernel>,
     /// Best feasible distance of a rejected projected-minimum candidate.
     pub(super) rejected_projected_distance: f64,
+    /// How near zero a surface projected crossing must solve; `None`: within the
+    /// search tolerance.
+    pub(super) crossing_accuracy: Option<f64>,
 }
 
 impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
@@ -4164,6 +4167,7 @@ impl<'t, O: SolutionObject + 't> CcGlobalSolver<'t, O> {
             curves: None,
             kernel: None,
             rejected_projected_distance: f64::INFINITY,
+            crossing_accuracy: None,
         }
     }
 
