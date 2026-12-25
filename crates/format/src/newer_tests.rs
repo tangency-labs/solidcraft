@@ -130,40 +130,95 @@ fn elements_with_text_ids_keep_their_fields_through_edits() {
 
 /// The fields of an element known only by its place go back while it is as it was read there. One
 /// edited, replaced, moved or shifted since can't be told for certain: its fields are named, and no
-/// other element gets them. What a container keeps outside the record doesn't count as an edit.
+/// other element gets them.
 #[test]
 fn fields_of_an_element_that_cant_be_told_are_named() {
     let file = json!({"filters": [{"on": "x", "range": [0, 5], "invert": true}, {"on": "y", "range": [1, 2]}]});
     let known = json!({"filters": [{"on": "x", "range": [0, 5]}, {"on": "y", "range": [1, 2]}]});
     let (x, y) = (known["filters"][0].clone(), known["filters"][1].clone());
     let edited = json!({"on": "x", "range": [0, 6]});
-    for list in [json!([edited, y]), json!([y, x]), json!([y]), json!([y, edited]), json!([{"on": "z"}, y])] {
+    let filled = json!({"on": "x", "range": [0, 5], "min": 1});
+    for list in [json!([edited, y]), json!([y, x]), json!([y]), json!([y, edited]), json!([{"on": "z"}, y]), json!([filled, y])] {
         let written = json!({ "filters": list });
-        assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["element 0 of `filters`".to_string()]));
+        assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `filters`".to_string()]));
     }
     // The other one edited costs nothing.
     let (saved, lost) = saved_after(&file, &known, json!({"filters": [x, {"on": "y", "range": [1, 3]}]}));
     assert_eq!((&saved["filters"][0], lost), (&file["filters"][0], vec![]));
 
-    // A mesh's long lists, and bytes read from a part after the comparison.
-    let long: Vec<usize> = (0..=OUTLINE_LEN).collect();
-    let file = json!({"meshes": [{"size": 2, "at": long, "data": "", "glow": 1}]});
-    let known = json!({"meshes": [{"size": 2, "at": long, "data": ""}]});
-    let written = json!({"meshes": [{"size": 2, "at": [], "data": "AAAA", "blob": "b"}]});
-    let saved = json!({"meshes": [{"size": 2, "at": [], "data": "AAAA", "blob": "b", "glow": 1}]});
-    assert_eq!(saved_after(&file, &known, written), (saved, vec![]));
+    // Edited, or the last one deleted and one added: the file looks the same, so the fields are named.
+    let file = json!({"holes": [{"d": 1}, {"d": 2, "fit": "H7"}]});
+    let known = json!({"holes": [{"d": 1}, {"d": 2}]});
+    let written = json!({"holes": [{"d": 1}, {"d": 3}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 1 of `holes`".to_string()]));
+
+    // Two that differ only far down a long list, swapped.
+    let (long, other): (Vec<usize>, Vec<usize>) = ((0..100).collect(), (0..99).chain([7]).collect());
+    let file = json!({"paths": [{"at": long, "ink": "red"}, {"at": other}]});
+    let known = json!({"paths": [{"at": long}, {"at": other}]});
+    let written = json!({"paths": [{"at": other}, {"at": long}]});
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, vec!["unread fields of element 0 of `paths`".to_string()]));
 }
 
-/// The fields of an element known by its name are named when no element has the name any more, unless
-/// the list got shorter: then it was deleted.
+/// Of elements that read alike, one can have moved to the place of another that was deleted. Their
+/// fields go back only while each of those places holds one like it.
+#[test]
+fn fields_of_elements_that_read_alike_are_named_when_one_may_have_moved() {
+    let file = json!({"holes": [{"d": 1, "fit": "H7"}, {"d": 1, "fit": "H8"}, {"d": 2}]});
+    let known = json!({"holes": [{"d": 1}, {"d": 1}, {"d": 2}]});
+    let written = json!({"holes": [{"d": 1}, {"d": 2}, {"d": 3}]});
+    let lost = vec!["unread fields of element 0 of `holes`".to_string(), "unread fields of element 1 of `holes`".to_string()];
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, lost));
+    // Another one edited leaves them where they are.
+    let (saved, lost) = saved_after(&file, &known, json!({"holes": [{"d": 1}, {"d": 1}, {"d": 3}]}));
+    assert_eq!((&saved["holes"][0], &saved["holes"][1], lost), (&file["holes"][0], &file["holes"][1], vec![]));
+}
+
+/// A container keeps a mesh's lists in a part, so they are empty in the file's record and full in the
+/// design's, or the other way round. That is no edit.
+#[test]
+fn lists_a_container_keeps_in_a_part_are_no_edit() {
+    let in_part = json!({"size": 2, "at": [], "mesh_part": "blobs/1"});
+    let plain = json!({"size": 2, "at": [1, 2, 3]});
+    for (from, read, to) in [(&in_part, json!({"size": 2, "at": []}), &plain), (&plain, plain.clone(), &in_part)] {
+        let mut file = from.clone();
+        file["glow"] = json!(1);
+        let mut said = NewerFile::new("App", &newer());
+        said.compare(&json!({"meshes": [file]}), &json!({"meshes": [read]}), "placeholder", &["mesh_part"]);
+        assert_eq!(said.not_understood, ["field `meshes[0].glow`"]);
+        let mut kept = to.clone();
+        kept["glow"] = json!(1);
+        let mut saved = json!({ "meshes": [to] });
+        assert!(said.restore_into(&mut saved).is_empty());
+        assert_eq!(saved, json!({ "meshes": [kept] }));
+        let mut edited = json!({ "meshes": [to] });
+        edited["meshes"][0]["size"] = json!(3);
+        assert_eq!(said.restore_into(&mut edited), ["unread fields of element 0 of `meshes`"]);
+    }
+}
+
+/// What couldn't go back says which record it was in.
+#[test]
+fn fields_that_cant_go_back_are_named_with_the_records_around_them() {
+    let file = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 1, "fit": "H7"}]}, {"id": 8, "holes": [{"d": 1, "fit": "H7"}]}]});
+    let known = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 1}]}, {"id": 8, "holes": [{"d": 1}]}]});
+    let written = json!({"features": [{"id": 7, "name": "Pad", "holes": [{"d": 2}]}, {"id": 8, "holes": [{"d": 2}]}]});
+    let lost =
+        vec!["unread fields of element 0 of `features[Pad].holes`".to_string(), "unread fields of element 0 of `features[8].holes`".to_string()];
+    assert_eq!(saved_after(&file, &known, written.clone()), (written, lost));
+}
+
+/// The fields of an element known by its name are named when no element has the name any more and
+/// one has a new name, which may be the same element renamed. With no new name it was deleted.
 #[test]
 fn fields_of_a_renamed_element_are_named() {
     let file = json!({"params": [{"name": "w", "tint": "red"}, {"name": "h"}]});
     let known = json!({"params": [{"name": "w"}, {"name": "h"}]});
-    let named = vec!["element w of `params`".to_string()];
+    let named = vec!["unread fields of element w of `params`".to_string()];
     for (list, lost) in [
         (json!([{"name": "width"}, {"name": "h"}]), named.clone()),
         (json!([{"name": "h"}]), vec![]),
+        (json!([{"name": "width"}]), named.clone()),
         (json!([{"name": "w"}, {"name": "h"}, {"name": "w"}]), named),
     ] {
         let written = json!({ "params": list });
@@ -444,7 +499,7 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     if let Some(Value::Array(list)) = saved.get_mut(&key) {
         list.pop();
     }
-    let mut expected: Vec<String> = (0..15).map(|i| format!("element {i} of `{key}`")).collect();
+    let mut expected: Vec<String> = (0..15).map(|i| format!("unread fields of element {i} of `{key}`")).collect();
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
 

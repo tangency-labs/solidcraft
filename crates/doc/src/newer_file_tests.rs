@@ -97,7 +97,7 @@ fn a_parameters_fields_beside_an_id_this_version_doesnt_know_are_kept() {
     assert_eq!(saved(&opened)["params"], file["params"]);
     let mut renamed = opened.clone();
     renamed.params[0].name = "height".into();
-    assert_eq!(crate::newer_file::not_kept(&renamed), ["element depth of `params`"]);
+    assert_eq!(crate::newer_file::not_kept(&renamed), ["unread fields of element depth of `params`"]);
 }
 
 /// The file, with a feature of a kind this build doesn't have between the sketch and the pad.

@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use serde_json::{Map, Value, json};
@@ -47,6 +48,8 @@ pub struct NewerFile {
     pub not_understood: Vec<String>,
     /// Fields known records lost in typed reading.
     kept: Option<Kept>,
+    /// The fields a container adds beside the file's own ([`NewerFile::compare`]).
+    container_only: Vec<String>,
     /// Top-level sections left out whole.
     sections: Vec<Section>,
     /// Elements left out of a top-level list: its key and the element.
@@ -72,17 +75,23 @@ struct Section {
 enum Kept {
     Field(Value),
     Fields(BTreeMap<String, Kept>),
-    Items(Vec<(Anchor, Kept)>),
+    Items(Items),
+}
+
+/// The fields kept of a list's elements.
+#[derive(Clone, Debug, PartialEq)]
+struct Items {
+    kept: Vec<(Anchor, Kept)>,
+    read: ReadList,
 }
 
 /// Which element of a list some kept fields belong to, as this build writes the list.
 #[derive(Clone, Debug, PartialEq)]
 enum Anchor {
-    /// The one element with this tag, in a list of `of` when it was read.
-    Tag { tag: Tag, of: usize },
-    /// Its place, for an element without a tag of its own. Good only while the list keeps its length
-    /// and the element there is still `read`, what was read of it ([`outline`]).
-    Place { at: usize, of: usize, read: Value },
+    /// The one element with this tag.
+    Tag(Tag),
+    /// Its place, for an element without a tag of its own ([`ReadList::unmoved`]).
+    Place(usize),
 }
 
 /// What tells an element of a list apart from the others.
@@ -97,9 +106,9 @@ enum Tag {
 impl fmt::Display for Anchor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Anchor::Tag { tag: Tag::Id(id), .. } => write!(f, "{id}"),
-            Anchor::Tag { tag: Tag::TextId(text) | Tag::Name(text), .. } => f.write_str(text),
-            Anchor::Place { at, .. } => write!(f, "{at}"),
+            Anchor::Tag(Tag::Id(id)) => write!(f, "{id}"),
+            Anchor::Tag(Tag::TextId(text) | Tag::Name(text)) => f.write_str(text),
+            Anchor::Place(at) => write!(f, "{at}"),
         }
     }
 }
@@ -157,7 +166,7 @@ impl NewerFile {
             match k {
                 Kept::Field(v) => strings_in(v, found),
                 Kept::Fields(m) => m.values().for_each(|x| kept(x, found)),
-                Kept::Items(l) => l.iter().for_each(|(_, x)| kept(x, found)),
+                Kept::Items(l) => l.kept.iter().for_each(|(_, x)| kept(x, found)),
             }
         }
         if let Some(k) = &self.kept {
@@ -191,6 +200,7 @@ impl NewerFile {
         let mut walk = Compare::new(placeholder_tag, container_only);
         self.kept = vanished(file, known, &TOP, &mut walk);
         self.not_understood.extend(walk.named.lines("field", "fields"));
+        self.container_only = container_only.iter().map(|&key| key.to_owned()).collect();
         for section in &mut self.sections {
             section.empty = known.get(&section.key).cloned();
         }
@@ -200,7 +210,7 @@ impl NewerFile {
     /// Returns what couldn't go back, because the file was changed around it, named while the
     /// lines fit in [`NAMED_BYTES`] and then counted.
     pub fn restore_into(&self, value: &mut Value) -> Vec<String> {
-        let mut put = Restore::default();
+        let mut put = Restore { named: Named::default(), container_only: &self.container_only };
         if let Some(kept) = &self.kept {
             apply(kept, value, &TOP, &mut put);
         }
@@ -380,19 +390,18 @@ fn vanished(raw: &Value, known: &Value, path: &Path<'_>, walk: &mut Compare<'_>)
                 return None;
             }
             let mut pairs = Pairs { raw: Tagged::of(raw), known: Tagged::of(known) };
-            let mut items = Vec::new();
+            let mut items: Vec<(Anchor, Kept)> = Vec::new();
             for (at, element) in raw.iter().enumerate() {
                 let Some((place, partner)) = pairs.partner(at, element) else { continue };
-                let step = match (element.get("name").and_then(Value::as_str), element.get("id").and_then(Value::as_u64)) {
-                    (Some(name), _) => Step::Name(name),
-                    (None, Some(id)) => Step::Id(id),
-                    _ => Step::At(at),
-                };
+                let step = Step::of(element.get("name").and_then(Value::as_str), element.get("id").and_then(Value::as_u64), at);
                 if let Some(k) = vanished(element, partner, &path.then(step), walk) {
                     items.push((pairs.known.anchor(place, partner), k));
                 }
             }
-            (!items.is_empty()).then_some(Kept::Items(items))
+            (!items.is_empty()).then(|| {
+                let read = ReadList::of(raw, known, &items, walk.container_only);
+                Kept::Items(Items { kept: items, read })
+            })
         }
         _ => None,
     }
@@ -447,27 +456,7 @@ impl<'l> Tagged<'l> {
 
     /// How to find `element`, at `at` in this list, in the list when it is written again.
     fn anchor(&mut self, at: usize, element: &Value) -> Anchor {
-        let of = self.list.len();
-        match tags(element).find(|tag| self.find(tag) == Found::At(at)) {
-            Some(tag) => Anchor::Tag { tag, of },
-            None => Anchor::Place { at, of, read: outline(element) },
-        }
-    }
-
-    /// Where the element `anchor` is for is now. An element whose id is gone was deleted. One whose
-    /// name is gone was deleted too when the list got shorter, but may have been renamed when it
-    /// didn't. An element found by its place that was edited could as well be another one.
-    fn place(&mut self, anchor: &Anchor) -> Found {
-        match anchor {
-            Anchor::Tag { tag, of } => match self.find(tag) {
-                Found::Nowhere if matches!(tag, Tag::Name(_)) && self.list.len() >= *of => Found::Unsure,
-                found => found,
-            },
-            Anchor::Place { at, of, read } => match self.list.get(*at) {
-                Some(element) if self.list.len() == *of && still(read, element) => Found::At(*at),
-                _ => Found::Unsure,
-            },
-        }
+        tags(element).find(|tag| self.find(tag) == Found::At(at)).map_or(Anchor::Place(at), Anchor::Tag)
     }
 }
 
@@ -511,33 +500,91 @@ fn goes_by_the_same(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The longest list an [`outline`] holds.
-const OUTLINE_LEN: usize = 64;
+/// What a list was when it was read, to tell what was edited in it since. It holds what the anchors
+/// of the kept fields need, and nothing for elements found by their ids.
+#[derive(Clone, Debug, PartialEq)]
+struct ReadList {
+    /// How many elements had each name, when one is found by its name.
+    names: HashMap<Option<String>, usize>,
+    /// Each element's marks, when one is found by its place.
+    marks: Vec<Mark>,
+    /// Whether the file kept some of the elements' lists in parts of their own.
+    in_parts: bool,
+}
 
-/// `element` without its long lists, which are left empty: enough to tell whether it was edited, and
-/// small beside a mesh's numbers.
-fn outline(element: &Value) -> Value {
-    match element {
-        Value::Array(list) if list.len() > OUTLINE_LEN => json!([]),
-        Value::Array(list) => list.iter().map(outline).collect(),
-        Value::Object(fields) => Value::Object(fields.iter().map(|(key, v)| (key.clone(), outline(v))).collect()),
-        other => other.clone(),
+/// An element in two numbers, that tell whether it was edited without a copy of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Mark {
+    /// All of it.
+    whole: u64,
+    /// All but its lists and the names of its parts. A container keeps a mesh's lists in a part, so
+    /// they are empty in one of the records compared and not in the other.
+    bare: u64,
+}
+
+impl Mark {
+    fn of<S: AsRef<str>>(element: &Value, container_only: &[S]) -> Mark {
+        let mut whole = DefaultHasher::new();
+        element.hash(&mut whole);
+        let mut bare = DefaultHasher::new();
+        match element {
+            Value::Object(fields) => {
+                let stays = |key: &str, v: &Value| !v.is_array() && !container_only.iter().any(|part| part.as_ref() == key);
+                fields.iter().filter(|(key, v)| stays(key, v)).for_each(|field| field.hash(&mut bare));
+            }
+            other => other.hash(&mut bare),
+        }
+        Mark { whole: whole.finish(), bare: bare.finish() }
     }
 }
 
-/// Whether `written` still says all that `read`, an [`outline`], does. What is empty there may have
-/// been a long list, or bytes that a container keeps in a part of their own, and a field `written`
-/// has besides may name that part.
-fn still(read: &Value, written: &Value) -> bool {
-    match (read, written) {
-        (Value::Null, _) => true,
-        (Value::String(text), _) if text.is_empty() => true,
-        (Value::Array(list), _) if list.is_empty() => true,
-        (Value::Array(read), Value::Array(written)) => read.len() == written.len() && read.iter().zip(written).all(|(r, w)| still(r, w)),
-        (Value::Object(read), Value::Object(written)) => {
-            read.iter().all(|(key, r)| written.get(key).map_or_else(|| looks_default(r), |w| still(r, w)))
+/// How many elements of `list` have each name, and how many have none.
+fn name_counts(list: &[Value]) -> HashMap<Option<String>, usize> {
+    let mut counts = HashMap::new();
+    for element in list {
+        let name = element.get("name").and_then(Value::as_str).map(str::to_owned);
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    counts
+}
+
+/// Whether an element of `list` has bytes in a part of a container.
+fn in_parts<S: AsRef<str>>(list: &[Value], container_only: &[S]) -> bool {
+    list.iter().any(|element| container_only.iter().any(|part| element.get(part.as_ref()).is_some()))
+}
+
+impl ReadList {
+    /// What to remember of `known`, read from `raw`, to find the elements `kept` names again.
+    fn of<S: AsRef<str>>(raw: &[Value], known: &[Value], kept: &[(Anchor, Kept)], container_only: &[S]) -> ReadList {
+        let by_name = kept.iter().any(|(anchor, _)| matches!(anchor, Anchor::Tag(Tag::Name(_))));
+        let by_place = kept.iter().any(|(anchor, _)| matches!(anchor, Anchor::Place(_)));
+        ReadList {
+            names: if by_name { name_counts(known) } else { HashMap::new() },
+            marks: if by_place { known.iter().map(|element| Mark::of(element, container_only)).collect() } else { Vec::new() },
+            in_parts: by_place && in_parts(raw, container_only),
         }
-        _ => read == written,
+    }
+
+    /// Whether `list`, this one as it is written, has a name more often than when it was read. An
+    /// element whose name is gone may then have been renamed. Otherwise it was deleted.
+    fn gained_a_name(&self, list: &[Value]) -> bool {
+        !self.names.is_empty() && name_counts(list).iter().any(|(name, now)| self.names.get(name).is_none_or(|read| now > read))
+    }
+
+    /// For each place in `list`, this one as it is written, whether the element there is the one
+    /// read there: the list is as long as it was, the element is unchanged, and so is every place
+    /// that has or had one just like it. An edited element can't be told from another one put where
+    /// it was, as when the last hole is deleted and a new one added. Empty when no place counts.
+    fn unmoved<S: AsRef<str>>(&self, list: &[Value], container_only: &[S]) -> Vec<bool> {
+        if list.len() != self.marks.len() {
+            return Vec::new();
+        }
+        let bare = self.in_parts || in_parts(list, container_only);
+        let told = |mark: Mark| if bare { mark.bare } else { mark.whole };
+        let pairs: Vec<(u64, u64)> =
+            self.marks.iter().zip(list).map(|(read, element)| (told(*read), told(Mark::of(element, container_only)))).collect();
+        let changed: HashSet<u64> = pairs.iter().filter(|(read, now)| read != now).flat_map(|(read, now)| [*read, *now]).collect();
+        pairs.iter().map(|(read, now)| read == now && !changed.contains(read)).collect()
     }
 }
 
@@ -562,6 +609,17 @@ enum Step<'a> {
     Name(&'a str),
     Id(u64),
     At(usize),
+}
+
+impl<'a> Step<'a> {
+    /// The step to the element at `at`, which has this name and id.
+    fn of(name: Option<&'a str>, id: Option<u64>, at: usize) -> Step<'a> {
+        match (name, id) {
+            (Some(name), _) => Step::Name(name),
+            (None, Some(id)) => Step::Id(id),
+            (None, None) => Step::At(at),
+        }
+    }
 }
 
 impl<'a> Path<'a> {
@@ -635,9 +693,10 @@ impl fmt::Write for Room {
 }
 
 /// Putting what was kept back into the file as this build writes it ([`NewerFile::restore_into`]).
-#[derive(Default)]
-struct Restore {
+struct Restore<'f> {
     named: Named,
+    /// [`NewerFile::container_only`].
+    container_only: &'f [String],
 }
 
 /// Whether all `kept` holds, a section of the file, can go into `written`, the one this build
@@ -664,9 +723,9 @@ fn put_beside(kept: &Value, written: &mut Value) {
 }
 
 /// Put the kept fields back. An element that is gone was deleted here, its fields with it. One that
-/// can't be told for certain any more ([`Tagged::place`]), and a field whose record is gone, are named
-/// by `put`: nothing goes into an element it may not belong to.
-fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
+/// can't be told for certain any more, and a field whose record is gone, are named by `put`: nothing
+/// goes into an element it may not belong to.
+fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore<'_>) {
     match kept {
         Kept::Field(_) => {}
         Kept::Fields(fields) => {
@@ -703,18 +762,30 @@ fn apply(kept: &Kept, value: &mut Value, path: &Path<'_>, put: &mut Restore) {
                 return;
             };
             // All found before any field goes back, which can give an element an id or a name.
+            let gained_a_name = items.read.gained_a_name(list);
+            let unmoved = items.read.unmoved(list, put.container_only);
             let mut tagged = Tagged::of(list);
-            let places: Vec<Found> = items.iter().map(|(anchor, _)| tagged.place(anchor)).collect();
+            let mut place = |anchor: &Anchor| match anchor {
+                Anchor::Tag(tag) => match tagged.find(tag) {
+                    Found::Nowhere if gained_a_name && matches!(tag, Tag::Name(_)) => Found::Unsure,
+                    found => found,
+                },
+                Anchor::Place(at) if unmoved.get(*at) == Some(&true) => Found::At(*at),
+                Anchor::Place(_) => Found::Unsure,
+            };
+            let places: Vec<Found> = items.kept.iter().map(|(anchor, _)| place(anchor)).collect();
             let mut filled = HashSet::new();
-            for ((anchor, sub), place) in items.iter().zip(places) {
+            for ((anchor, sub), place) in items.kept.iter().zip(places) {
                 match place {
                     Found::At(place) if filled.insert(place) => {
                         if let Some(element) = list.get_mut(place) {
-                            apply(sub, element, path, put);
+                            let name = element.get("name").and_then(Value::as_str).map(str::to_owned);
+                            let id = element.get("id").and_then(Value::as_u64);
+                            apply(sub, element, &path.then(Step::of(name.as_deref(), id, place)), put);
                         }
                     }
                     Found::Nowhere => {}
-                    _ => put.named.add(format_args!("element {anchor} of `{path}`")),
+                    _ => put.named.add(format_args!("unread fields of element {anchor} of `{path}`")),
                 }
             }
         }
