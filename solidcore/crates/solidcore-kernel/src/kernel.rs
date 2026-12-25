@@ -198,6 +198,9 @@ pub struct ContactReadings {
     /// ([`Self::strict`]).
     strict: bool,
     doubtful_curves: DoubtfulCurves,
+    /// Which curves were in doubt: a record apart from `given`, kept over every reading of the
+    /// contacts one way to choose is tried with ([`Self::choosing_as`]).
+    doubts: Arc<AtomicU16>,
     crossings: AddedCrossings,
     lenses: CylinderLenses,
 }
@@ -245,7 +248,7 @@ impl CylinderLenses {
 
 /// Three steps that let some operations build and make others fail (not upstream): whether they are
 /// left out, and whether one gave something else than there was without it. A combine that is
-/// refused after one did is done once more without them (`solidcore_ops::session::settling_late_steps`).
+/// refused after one did is done once more without them (`solidcore_ops::session::settling_choices`).
 /// A clone notes into the same record. The steps are:
 ///
 /// - The second use a face makes of an edge drawn inside it goes in the other part of its sector
@@ -637,7 +640,7 @@ impl ContactReadings {
 
     /// Notes that a shared run was kept.
     pub(crate) fn note_shared_run_kept(&self) {
-        self.given
+        self.doubts
             .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
     }
 
@@ -648,14 +651,14 @@ impl ContactReadings {
         } else {
             Self::LOOSE_END_KEPT
         };
-        self.given.fetch_or(given, Ordering::Relaxed);
+        self.doubts.fetch_or(given, Ordering::Relaxed);
     }
 
     /// The choices that would have dropped other curves than [`DoubtfulCurves::Measured`] did, so
     /// an operation that failed may succeed by one: none where no curve was in doubt.
     pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
-        let given = self.given.load(Ordering::Relaxed);
-        let has = |bit: u16| given & bit != 0;
+        let doubts = self.doubts.load(Ordering::Relaxed);
+        let has = |bit: u16| doubts & bit != 0;
         let (kept, dropped) = (has(Self::SHARED_RUN_KEPT), has(Self::LOOSE_END_DROPPED));
         [
             (kept || dropped, DoubtfulCurves::SharedRuns),
@@ -667,6 +670,63 @@ impl ContactReadings {
         ]
         .into_iter()
         .filter_map(|(differs, other)| differs.then_some(other))
+    }
+}
+
+/// The three choices an operation makes that there were not before (not upstream): whether it looks
+/// for the lenses of crossing cylinders ([`CylinderLenses`]), takes the late steps ([`LateSteps`]),
+/// and which curves in doubt it drops ([`DoubtfulCurves`]).
+impl ContactReadings {
+    /// These readings, choosing as `other` does and noting what came into it there.
+    #[must_use]
+    pub fn choosing_as(self, other: &Self) -> Self {
+        Self {
+            late_steps: other.late_steps.clone(),
+            lenses: other.lenses.clone(),
+            doubtful_curves: other.doubtful_curves,
+            doubts: other.doubts.clone(),
+            ..self
+        }
+    }
+
+    /// The readings that choose as every operation did before there was a choice.
+    #[must_use]
+    pub fn choosing_as_before() -> Self {
+        Self::default()
+            .with_late_steps(&LateSteps::left_out())
+            .with_lenses(&CylinderLenses::left_out())
+            .with_doubtful_curves(DoubtfulCurves::SharedRuns)
+    }
+
+    /// Whether what was done with these is what [`Self::choosing_as_before`] would have done: known
+    /// once it is done.
+    #[must_use]
+    pub fn chose_as_before(&self) -> bool {
+        let same_curves = match self.doubtful_curves {
+            DoubtfulCurves::Measured => self.other_curves().all(|o| o == DoubtfulCurves::All),
+            DoubtfulCurves::SharedRuns => true,
+            DoubtfulCurves::All => false,
+        };
+        same_curves && !self.late_steps.told() && !self.lenses.any()
+    }
+
+    /// What an operation done with these, every choice as it is made at first, may succeed by
+    /// where it failed: each choice that came into it made otherwise, by itself. Two of them made
+    /// otherwise at once built nothing that neither did alone, over 2183 parts.
+    #[must_use]
+    pub fn other_choices(&self) -> Vec<Self> {
+        let first = Self::default;
+        let mut others = Vec::new();
+        if self.late_steps.told() {
+            others.push(first().with_late_steps(&LateSteps::left_out()));
+        }
+        if self.lenses.any() {
+            others.push(first().with_lenses(&CylinderLenses::left_out()));
+        }
+        if self.other_curves().any(|o| o == DoubtfulCurves::All) {
+            others.push(first().with_doubtful_curves(DoubtfulCurves::All));
+        }
+        others
     }
 }
 
@@ -3972,6 +4032,49 @@ mod tests {
         assert_eq!(offered(true, &[true]), [SharedRuns, All]);
         assert_eq!(offered(true, &[false]), [SharedRuns, All]);
         assert_eq!(offered(false, &[true, false]), [SharedRuns, All]);
+    }
+
+    /// Each choice that came into it is made otherwise by itself, and what was done is as before
+    /// there was a choice only where none did.
+    #[test]
+    fn each_choice_that_came_into_it_is_made_otherwise_alone() {
+        let ways = |note: &dyn Fn(&ContactReadings)| {
+            let r = ContactReadings::default();
+            note(&r);
+            let otherwise = |o: &ContactReadings| {
+                (
+                    o.late_steps().are_left_out(),
+                    o.lenses().are_left_out(),
+                    o.doubtful_curves(),
+                )
+            };
+            let others: Vec<_> = r.other_choices().iter().map(otherwise).collect();
+            (r.chose_as_before(), others)
+        };
+        let late = |r: &ContactReadings| {
+            assert_eq!(r.late_steps().settle(1, 0), 1);
+        };
+        let late_alone = (true, false, DoubtfulCurves::Measured);
+        let lens_alone = (false, true, DoubtfulCurves::Measured);
+        let all_alone = (false, false, DoubtfulCurves::All);
+        assert_eq!(ways(&|_| ()), (true, vec![]));
+        assert_eq!(ways(&late), (false, vec![late_alone]));
+        assert_eq!(ways(&|r| r.lenses().note()), (false, vec![lens_alone]));
+        assert_eq!(
+            ways(&|r| {
+                late(r);
+                r.lenses().note();
+                r.note_shared_run_kept();
+                r.note_loose_end(true);
+            }),
+            (false, vec![late_alone, lens_alone, all_alone])
+        );
+        assert_eq!(ways(&|r| r.note_shared_run_kept()), (false, vec![]));
+        assert_eq!(ways(&|r| r.note_loose_end(false)), (true, vec![all_alone]));
+        let before = ContactReadings::choosing_as_before();
+        assert_eq!(before.late_steps().settle(1, 0), 0);
+        before.note_shared_run_kept();
+        assert!(before.chose_as_before());
     }
 
     #[test]

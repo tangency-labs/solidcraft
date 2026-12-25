@@ -157,21 +157,20 @@ mod smlib {
     /// `a` and `b` combined by `op` in SMLib, with the history SMLib's tags give (none where a
     /// body's face and edge order cannot be matched to SMLib's). `None`: the result is empty.
     /// Where it fails and a contact of the two could be read otherwise, it is tried again with
-    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), where it fails with the
-    /// lens of two cylinders crossing by a hair kept as a face, without that
-    /// ([`solidcore_ops::session::settling_lenses`], #39510), where it fails after one of the steps
-    /// that let some booleans build and make others fail, without them
-    /// ([`solidcore_ops::session::settling_late_steps`]), and where a body with
+    /// that reading ([`solidcore_ops::session::settling_contacts`], #36480), and where a body with
     /// a spherical face still fails, up to three times more with its sphere read another way
-    /// ([`settled`]). A union of a body with a spherical face that holds less than one of its
-    /// pieces is tried again too, and refused where no try holds them ([`lost_a_piece`]).
+    /// ([`settled`]). Where one of the choices that let some booleans build and make others fail came
+    /// into it, all of that is done again with it made otherwise
+    /// ([`solidcore_ops::session::settling_choices`], #39510, #40067). A union of a body with a
+    /// spherical face that holds less than one of its pieces is tried again too, and refused where no
+    /// try holds them ([`lost_a_piece`]).
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
         let stood = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref)) && !lost(r);
         let contacts = || {
             solidcore_ops::session::settling_splits_held(
-                || solidcore_ops::session::settling_late_steps(|| boolean_as_read(a, b, op), stood),
+                || boolean_as_read(a, b, op),
                 stood,
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
@@ -180,7 +179,7 @@ mod smlib {
         if op == BoolOp::Cut && [a, b].into_iter().any(has_ball_face) && AHEAD.with(|h| h.borrow().is_some()) {
             // judged later, beside the cuts after it ([`cut_in_turn`]); a cut that fails is tried
             // the second way now
-            let made = contacts();
+            let made = solidcore_ops::session::settling_choices(contacts, stood);
             match &made {
                 Ok(Some(body)) => {
                     let unjudged = Unjudged { operands: [a.clone(), b.clone()], made: body.clone() };
@@ -197,7 +196,7 @@ mod smlib {
             }
         }
         let right = |r: &Result<Option<Body>>| passes(r.as_ref().map(Option::as_ref), &[a, b]) && !lost(r);
-        let made = solidcore_ops::session::settling_lenses(|| settled(&[a, b], contacts, right), right);
+        let made = solidcore_ops::session::settling_choices(|| settled(&[a, b], contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, &[a, b])) }
     }
 
@@ -527,7 +526,8 @@ mod smlib {
             let whole = |r: &Result<Body>| bodies.first().is_none_or(|first| whole(r.as_ref().ok(), first));
             solidcore_ops::session::settling_splits(|| union_all_as_read(bodies), |r| stands(r.as_ref().map(Some)) && !lost(r), whole)
         };
-        let made = settled(bodies, contacts, |r| passes(r.as_ref().map(Some), bodies) && !lost(r));
+        let right = |r: &Result<Body>| passes(r.as_ref().map(Some), bodies) && !lost(r);
+        let made = solidcore_ops::session::settling_choices(|| settled(bodies, contacts, right), right);
         if lost(&made) { Err(lost_material()) } else { made.map_err(|e| naming_a_fold(e, bodies)) }
     }
 

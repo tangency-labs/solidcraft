@@ -142,8 +142,11 @@ That rule, and the one that reads a curve at a domain's end against that end
 (`SurfaceIntersector::is_gap_open`, #35332), each let some booleans build and make others fail, and
 so does the check for a face's side beside an open loop (above) once it puts a face elsewhere. Where
 one of the three gave something else than there was without it (`LateSteps`, `kernel.rs`) and the boolean
-is then refused, the app does it once more without them (`settling_late_steps`, `session.rs` in
-`solidcore-ops`).
+is then refused, the app does it once more without them. It does the same with the lens two cylinders
+crossing by a hair cut out of each other (`CylinderLenses`) and with a curve in doubt beside a contact
+(`DoubtfulCurves`): each choice that came into the boolean is made otherwise by itself, and where none
+of those results stands, the last one is made with all three as they were before there was a choice,
+and is the answer, a refusal too (`settling_choices`, `session.rs` in `solidcore-ops`).
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
