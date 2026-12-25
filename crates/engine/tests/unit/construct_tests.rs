@@ -315,6 +315,47 @@ fn shared_attachment_keeps_its_world_position_when_moved_to_its_part() {
 }
 
 #[test]
+fn shared_attachment_pasted_with_an_offset_moves_once_with_its_copied_points() {
+    let mut s = crate::session();
+    let feature = |s: &Session| s.doc.features.last().unwrap().id;
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"}));
+    let block = feature(&s);
+    run(&mut s, "construct.plane.offset", json!({"name":"Mount","base":"XY","offset":50}));
+    let mut sketch = |attachment: Value| {
+        let id = run(&mut s, "sketch.create", json!({"plane":"Mount","attachment":attachment}))["sketch"].as_u64().unwrap();
+        run(&mut s, "sketch.finish", json!({}));
+        id
+    };
+    // One sketch starts at a corner of the box, the other one only points toward it.
+    let corner = sketch(json!({"origin":{"vertex":[40,30,20]},"toward":{"vertex":[40,0,20]}}));
+    let aimed = sketch(json!({"toward":{"vertex":[40,30,20]}}));
+    let mut paste = |features: Value| {
+        run(&mut s, "timeline.copy", json!({"features":features}));
+        let pasted = run(&mut s, "timeline.paste", json!({"translate":[100,10,5]}));
+        pasted["pasted"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>()
+    };
+    // Mount stays behind each time. With the box, both copies move by the offset and no further.
+    let with_box = paste(json!([block, corner, aimed]));
+    // Without it, the copy keeps the original's corner as its origin, on a support 5 mm higher.
+    let alone = paste(json!([corner]));
+    let expected = [
+        (corner, Vec3::new(40., 30., 50.), -Vec3::Y),
+        (aimed, Vec3::new(0., 0., 50.), Vec3::new(0.8, 0.6, 0.)),
+        (with_box[1], Vec3::new(140., 40., 55.), -Vec3::Y),
+        (with_box[2], Vec3::new(100., 10., 55.), Vec3::new(0.8, 0.6, 0.)),
+        (alone[0], Vec3::new(40., 30., 55.), -Vec3::Y),
+    ];
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    reopened.refresh();
+    for s in [&s, &reopened] {
+        for (id, origin, x) in expected {
+            let pl = s.model.state().sketch(id).unwrap().plane;
+            assert!(near(pl.origin, origin) && near(pl.x, x) && near(pl.normal(), Vec3::Z), "sketch {id}: {pl:?}");
+        }
+    }
+}
+
+#[test]
 fn shared_attachment_datum_follows_a_reparented_occurrence() {
     let mut s = crate::session();
     let parent = run(&mut s, "component.create", json!({"name":"Parent","grounded":false}));
