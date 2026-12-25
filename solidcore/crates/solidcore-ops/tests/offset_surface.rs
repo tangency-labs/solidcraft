@@ -2729,3 +2729,65 @@ fn issue_3758_draft_of_hole_judges_face_span_not_cutting_tool() {
         "expected DraftConeCloses refusal at 1.95°, got {err:?}"
     );
 }
+
+/// Parabolic arc `y = 5 - x²/20` extruded along `z` with an internal surface knot at `z = 5`,
+/// trimmed `1e-7` mm below that knot. Thickening ±1 mm keeps the straight upright side rails in
+/// one span and produces a valid closed solid matching the closed-form Steiner volume (#38888).
+#[test]
+fn thicken_a_sheet_trimmed_just_past_a_surface_knot() {
+    let section = [
+        (-10.0, 0.0),
+        (-5.0, 5.0),
+        (0.0, 5.0),
+        (5.0, 5.0),
+        (10.0, 0.0),
+    ];
+    let u = vec![0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
+    let bottom = 5.0 - 1e-7;
+    let v_lo = bottom / 10.0;
+    let homogeneous: Vec<Vec<[f64; 4]>> = section
+        .iter()
+        .map(|&(x, y)| vec![[x, y, bottom, 1.0], [x, y, 10.0, 1.0]])
+        .collect();
+    let mut rec = net_sheet(homogeneous, u.clone(), vec![v_lo, v_lo, 1.0, 1.0]);
+    let line_2d = |a: [f64; 2], b: [f64; 2], k0: f64| Curve2::Spline {
+        knots: vec![k0, k0, 1.0, 1.0],
+        points: vec![a, b],
+    };
+    let pcurves = [
+        line_2d([0.0, v_lo], [1.0, v_lo], 0.0),
+        line_2d([1.0, v_lo], [1.0, 1.0], v_lo),
+        line_2d([0.0, 1.0], [1.0, 1.0], 0.0),
+        line_2d([0.0, v_lo], [0.0, 1.0], v_lo),
+    ];
+    if let Loop::Edges { edges } = &mut rec.faces[0].loops[0] {
+        for (oe, pc) in edges.iter_mut().zip(pcurves) {
+            oe.pcurve = pc;
+        }
+    }
+    rec.edges[1].interval = [v_lo, 1.0];
+    rec.edges[3].interval = [v_lo, 1.0];
+    rec.faces[0].surface = Surface::Spline {
+        u_knots: u,
+        v_knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        points: section
+            .iter()
+            .map(|&(x, y)| vec![[x, y, 0.0], [x, y, 5.0], [x, y, 10.0]])
+            .collect(),
+    };
+    let length = 10.0 * (2.0_f64.sqrt() + 1.0_f64.asinh());
+    for t in [1.0_f64, -1.0] {
+        let (sheet, _) = Body::from_record(&rec, true).unwrap();
+        solidcore_ops::thicken(&sheet, t, false).unwrap();
+        let report = sheet.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t}: {report}");
+        let (_, made) = sheet.to_record().unwrap();
+        assert_eq!((made.faces.len(), made.edges.len()), (6, 12));
+        let expected = (10.0 - bottom) * (length - t * std::f64::consts::FRAC_PI_4);
+        let volume = sheet.volume(1e-8).unwrap();
+        assert!(
+            (volume - expected).abs() < 1e-4,
+            "t={t}: {volume} vs {expected}"
+        );
+    }
+}
