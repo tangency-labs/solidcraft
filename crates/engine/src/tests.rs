@@ -12766,6 +12766,34 @@ fn a_design_of_one_sketch_tangent_to_a_spline_saved_by_0_72_0_says_it_moved() {
     named(&said);
 }
 
+/// #39670: `tangent-past-a-spline-end-0.72.0.sc` was saved by 0.72.0 with a line tangent to a spline that
+/// only passes through the spline's end, at an angle. Opened now, the line runs along the spline where they
+/// touch, and the open names the sketch.
+#[test]
+fn a_line_through_a_splines_end_saved_by_0_72_0_is_put_right_and_named() {
+    use solidcraft_geom::Vec2Geom as _;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/tangent-past-a-spline-end-0.72.0.sc");
+    let mut s = Session::default();
+    let reply = run(&mut s, "doc.open", json!({"path": path}));
+    let said = reply["warnings"].to_string();
+    assert_eq!(said.matches("Past The End came out differently").count(), 1, "{said}");
+    let state = s.model.state();
+    let solved = &state.sketches[0];
+    assert!(solved.report.ok(), "{:?}", solved.report);
+    let at = |id: &str| solved.sketch.points.iter().find(|p| p.id == id).unwrap().pos;
+    let (p, along) = (at("l1.start"), (at("l1.end") - at("l1.start")).normalized().unwrap());
+    // The spline is one cubic Bezier: where it runs along the line, it is on the line.
+    let [a, b, c, d] = ["p1", "p2", "p3", "p4"].map(at);
+    let place = |t: f64, u: f64| a * (u * u * u) + b * (3.0 * u * u * t) + c * (3.0 * u * t * t) + d * (t * t * t);
+    let run_on = |t: f64, u: f64| (b - a) * (u * u) + (c - b) * (2.0 * u * t) + (d - c) * (t * t);
+    let across = |i: i32| along.cross(run_on(f64::from(i) / 20_000.0, 1.0 - f64::from(i) / 20_000.0));
+    let miss = (0..20_000)
+        .filter(|i| across(*i) * across(i + 1) <= 0.0)
+        .map(|i| along.cross(place(f64::from(i) / 20_000.0, 1.0 - f64::from(i) / 20_000.0) - p).abs())
+        .fold(f64::INFINITY, f64::min);
+    assert!(miss < 1e-4, "{miss} mm from touching");
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]

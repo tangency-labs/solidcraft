@@ -8258,7 +8258,7 @@ pub struct Document {
     #[serde(skip)]
     pub pieces_never_asked: bool,
     /// The build that saved this design held a line or circle tangent to a free-form curve to an estimate of
-    /// the curve (#39671): such a sketch may be somewhere else than this build solves it, which the open says.
+    /// the curve (#39671), or let it only pass through the curve's end (#39670): such a sketch may be somewhere else than this build solves it, which the open says.
     /// Never saved; ignored by equality.
     #[serde(skip)]
     pub tangents_estimated: bool,

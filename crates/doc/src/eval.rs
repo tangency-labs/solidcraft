@@ -5712,6 +5712,8 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && solidcraft_sketch::tangent_read_from_gap(sketch)
     {
         "tangent-to-exact-freeform-curve-39671".hash(&mut h);
+        // It could be left passing through the curve's end at an angle, before #39670.
+        "tangent-not-just-through-a-freeform-end-39670".hash(&mut h);
     }
     // Reference-edge distances, reference-circle offsets (Hole, Cylinder, Cone) and `Hole.at`
     // coordinates written as non-literal expressions (`3/8`, `1 - w`) read bare numbers in the
