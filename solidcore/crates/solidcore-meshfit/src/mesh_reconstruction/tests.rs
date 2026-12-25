@@ -3216,6 +3216,37 @@ fn a_post_through_a_plate_is_united_with_it() {
     }
 }
 
+/// The same plate and posts kept apart, as they were built before they were united: each keeps
+/// its own volume, shared or not, and only parts that share some are said to overlap.
+#[test]
+fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
+    let plate = prism(&[&rectangle(-10., -10., 20., 20.)], 2.);
+    let outline = circular_points(Vec2::ZERO, 6., 12, 0.);
+    for (what, lift, height, shared) in [
+        ("out of both sides", -1., 8., true),
+        ("ending inside the plate", 1., 8., true),
+        ("clear of the plate", 3., 8., false),
+    ] {
+        let mut mesh = plate.clone();
+        add_shell(&mut mesh, &prism(&[&outline], height), lift);
+        let mut k = Kernel::default();
+        let result = super::convert(
+            &mut k,
+            &mesh.positions,
+            &mesh.triangles,
+            0.05,
+            super::Strips::Close,
+            super::Overlaps::Keep,
+        )
+        .unwrap();
+        assert_eq!(result.overlapping, shared, "{what}");
+        let mut body = result.body;
+        let volume = native::volume(&mut k, &mut body).unwrap().unwrap();
+        let expected = 800. + 108. * height;
+        assert!((volume - expected).abs() < 1e-6, "{what}: {volume}");
+    }
+}
+
 /// A 20 x 20 x 2 plate (800 mm³) with a 6 x 6 x 5 box from half its height, which leaves
 /// 36 · 4 = 144 mm³ above it, and one more box that meets one of them along an edge alone:
 /// - 6 x 6 x 4.5 from z = 0.5, its corner on the first box's: 36 · 3 = 108 mm³ above the plate.

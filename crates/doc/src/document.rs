@@ -4947,6 +4947,11 @@ pub enum FeatureKind {
         /// the mesh as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
+        /// Parts of the mesh that run through each other keep their own faces instead of being
+        /// united: the conversion of designs from before format 101, whose features name those
+        /// faces (`format/pending/mesh-convert-parts-apart.rs`). Never set on a new conversion.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        parts_apart: bool,
     },
     /// Derive a reduced mesh without changing its upstream source.
     MeshReduce {
