@@ -710,6 +710,13 @@ struct Faces {
 /// on back to `faces` themselves, where a step changed something.
 fn ruled(mesh: &Mesh, mut faces: Faces) -> Vec<Faces> {
     let mut choices = Vec::new();
+    // one row of facets painted as several cones and cylinders side by side is one face round the axis of the flat end
+    let before = faces.clone();
+    if super::refine::parted_rows(mesh, &mut faces.groups, &mut faces.owner) > 0 {
+        choices.push(before);
+        leave_supergroups(&mut faces.groups, &mut faces.supergroups);
+        drop_empty(&mut faces.groups, &mut faces.supergroups, &mut faces.owner);
+    }
     // two rows of vertices round one axis lie on a sphere too: a band whose facets cut across that sphere is the
     // cylinder or cone they lie along, and so are groups on one sphere, or on a ring without a hole, that together are
     // one row
