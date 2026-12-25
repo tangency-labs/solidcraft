@@ -62,6 +62,24 @@ pub(crate) fn crosses_between(body: &Body, planes: &[solidcore_record::Plane], c
     decoded.crosses_between(&planes, count).map_err(|e| e.to_string())
 }
 
+/// Whether the solid `body` passes through itself: an edge runs through a face it does not bound
+/// ([`solidcore_ops::Body::first_crossing`]), or a cut across it shows its faces cross, between
+/// `planes` or past them ([`solidcore_ops::Body::crosses_anywhere`], at up to `count` planes in
+/// each gap). It runs under the stop of the work on this thread.
+///
+/// # Errors
+/// [`crate::KernelError::Stopped`] when stopped; the record cannot be made or imported; the body
+/// could not be cut.
+pub(crate) fn passes_through_itself(body: &Body, planes: &[solidcore_record::Plane], count: u32) -> crate::Result<bool> {
+    let record = brep_record(body)?;
+    let planes: Vec<_> = planes.iter().map(|p| (p.origin.into(), p.normal().into())).collect();
+    crate::watch::under_stop(|| {
+        let (decoded, order) = solidcore_ops::Body::from_record(&record, true)?;
+        Ok(decoded.first_crossing(&order)?.is_some() || decoded.crosses_anywhere(&planes, count)?)
+    })
+    .map_err(|e: solidcore_ops::Error| crate::body::ops_failure("looking for where the solid passes through itself", e))
+}
+
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
     let b = match crate::smlib_body(body) {
         Ok(b) => b,

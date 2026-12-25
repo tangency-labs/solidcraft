@@ -20,12 +20,14 @@ use crate::{KernelError, Result, record};
 /// as faces are sewn across.
 const ENDS_APART: f64 = 1e-5;
 
-/// How many planes between each two sections the solid is cut at to see that its walls do not
-/// cross, as a planar loft's second spacing is looked at (`smlib_sweeps`' `CUTS`).
+/// At how many planes between each two sections, and before the first and past the last as far as
+/// the solid reaches there, it is cut to see that its walls and ends do not cross; fewer where it
+/// has many faces ([`crate::validity::passes_through_itself`]).
 const CUTS: u32 = 24;
 
-/// What to do instead, said after an end that could not be closed.
-const INSTEAD: &str = "end the loft on a flat section there, or make its walls with Surface Loft and close them with Patch and Stitch";
+/// What to do instead, said after an end that could not be closed: only a flat loop is closed
+/// without a surface fitted through it.
+const INSTEAD: &str = "make that loop flat, or end the loft on a flat section there";
 
 /// The solid lofted through `sections`, all closed: 3D sketch loops that need not be flat, and
 /// planar profiles. `joins[s]` says which pieces of a planar section `s` come from the sketch
@@ -130,17 +132,18 @@ fn sewn(walls: Body, [first, last]: [Body; 2]) -> Result<Body> {
 /// Refuses a loft that is no sound solid: not closed, of no volume, or passing through itself.
 fn sound(solid: &Body, sections: &[SpaceLoftSection]) -> Result<()> {
     let faults = solid.validity();
+    if crate::watch::stopped() {
+        return Err(KernelError::Stopped("loft: cancelled".into()));
+    }
     if solid.is_surface() || !faults.is_empty() {
         let why = if faults.is_empty() { "its walls and ends leave a gap".to_string() } else { faults.join("; ") };
-        return Err(KernelError::Failed(format!("the loft does not close into a solid ({why}): {INSTEAD}")));
+        return Err(KernelError::Failed(format!("the loft does not close into a solid ({why}): make the loops at its two ends flat")));
     }
     let planes = sections.iter().map(plane_of).collect::<Result<Vec<Plane>>>()?;
-    let unread = |why: String| KernelError::Failed(format!("the loft could not be checked for passing through itself: {why}"));
-    let crossed =
-        crate::validity::crossing(solid).map_err(unread)?.is_some() || crate::validity::crosses_between(solid, &planes, CUTS).map_err(unread)?;
-    if crossed {
+    if crate::validity::passes_through_itself(solid, &planes, CUTS)? {
         return Err(KernelError::Failed(
-            "the loft would pass through itself: move its sections apart, or draw them more alike so that its walls do not cross each other or an end".into(),
+            "the loft would pass through itself: move its sections apart, or draw them more alike or flatter so that its walls do not cross each other or an end"
+                .into(),
         ));
     }
     Ok(())

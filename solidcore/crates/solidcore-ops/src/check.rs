@@ -204,6 +204,22 @@ impl Body {
         })
     }
 
+    /// [`Body::crosses_between`] over the whole body, also before the first of `planes` and past
+    /// the last, at a bounded number of planes
+    /// ([`solidcore::topology::brep::validation::slices::crosses_anywhere`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::crosses_between`]; a body whose extent is not told.
+    pub fn crosses_anywhere(&self, planes: &[([f64; 3], [f64; 3])], count: u32) -> Result<bool> {
+        let planes: Vec<_> = planes
+            .iter()
+            .map(|(p, n)| ((*p).into(), (*n).into()))
+            .collect();
+        read_body("crossing slices", self, |k, b| {
+            solidcore::topology::brep::validation::slices::crosses_anywhere(k, b, &planes, count)
+        })
+    }
+
     /// [`Body::check_scoped`] of a body nobody else reads, which it takes: the check runs on the
     /// body's own B-rep rather than on a copy of it (the copy [`Body::check_scoped`] makes so
     /// that the body it was asked about keeps nothing of the check). For a caller that made
