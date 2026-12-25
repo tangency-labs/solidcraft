@@ -730,6 +730,9 @@ pub struct FilletExecutive<O> {
     /// notch's line, each part of its cap on its own face
     /// (`FilletSession::set_split_ends_at_notches`).
     pub split_ends_at_notches: bool,
+    /// Not upstream (tangency-labs/solidcraft#40184): the free-form end faces of Nx1 Ends are
+    /// continued only as far as the blends need (`FilletSession::set_short_end_faces`).
+    pub short_end_faces: bool,
     /// Not upstream (tangency-labs/solidcraft#36577): the solvers' approximation tolerance
     /// times this, 1 from the constructor (`FilletSession::set_tolerance_factor`).
     pub tolerance_factor: f64,

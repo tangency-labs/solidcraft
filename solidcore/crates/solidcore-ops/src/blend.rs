@@ -98,6 +98,7 @@ use solidcore::blend::touching_faces::{plan as touching_plan, round_face, Touchi
 use solidcore::error::blend::BlendFailure;
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::intersect::surface_intersector::p3::{noting_knot_stops, without_knot_stops};
+use solidcore::mass::integrator::properties::brep_volume_default;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
@@ -2089,6 +2090,44 @@ fn seam_crossing(e: &Error) -> bool {
     }
 }
 
+/// How closely [`pass_on`] measures the volumes it compares, relative to them.
+const VOLUME_SIDE_ACCURACY: f64 = 1e-8;
+
+/// The volume of `b` and whether blends of `edges` add to it (all concave) or take from it (all
+/// convex); `None` for a body that is no closed solid, or edges of both kinds.
+///
+/// # Errors
+/// Those of the solid test, the copy, the convexity tests and the volume.
+fn volume_and_side(
+    k: &mut Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+) -> solidcore::Result<Option<(f64, bool)>> {
+    if !is_manifold_solid(b)? {
+        return Ok(None);
+    }
+    // on a copy: the measures build trims the pass would otherwise not find
+    let mut copy = brep_copy(k, b)?;
+    let copied = copy.edge_list().to_vec();
+    let mut adds: Option<bool> = None;
+    for e in edges {
+        let place = b.edge_list().iter().position(|x| x == e);
+        let Some(&e) = place.and_then(|i| copied.get(i)) else {
+            return Ok(None);
+        };
+        let concave = is_concave_edge(k, &mut copy, e)?;
+        if adds.is_some_and(|a| a != concave) {
+            return Ok(None);
+        }
+        adds = Some(concave);
+    }
+    let Some(adds) = adds else {
+        return Ok(None);
+    };
+    let volume = brep_volume_default(k, &mut copy, VOLUME_SIDE_ACCURACY)?;
+    Ok(Some((volume, adds)))
+}
+
 /// [`pass`] on `b` as it is, with the seams `turned` (none, or [`turn_seams`]'s) put back once
 /// the pass is stitched, and a refusal's entities named by their places in `names` (the body
 /// as [`pass`] was given it), or with none, in the session's body.
@@ -2102,6 +2141,11 @@ fn pass_on(
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
     p.trim.unmapped_edge.set(false);
     let before = face_set(b);
+    let volume_before = if in_short_ends_try() {
+        volume_and_side(k, b, p.edges)?
+    } else {
+        None
+    };
     let mut fit_edge = None;
     let done = {
         let mut s = FilletSession::new(k, b)?;
@@ -2114,6 +2158,8 @@ fn pass_on(
         if in_looser_try() {
             s.set_tolerance_factor(LOOSER);
         }
+        // read as the corners are made
+        s.set_short_end_faces(in_short_ends_try());
         // read as the corners are made
         if wall_rolls() == WallRolls::Withheld {
             s.withhold_rolls_past_walls();
@@ -2267,6 +2313,9 @@ fn pass_on(
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
         }
+        if s.continued_a_free_form_end() {
+            let _ = FREE_FORM_END.try_with(|c| c.set(true));
+        }
         if s.left_an_edge_ride() {
             RIDES_LEFT.with(|n| n.set(n.get().wrapping_add(1)));
         }
@@ -2312,6 +2361,18 @@ fn pass_on(
         .collect();
     if faces.is_empty() {
         return Ok(Err(Refused::Error(Error::NoEffect)));
+    }
+    // (#40184) a try that refused blends alone come to: its blends must have added material
+    // along concave edges and taken it off along convex ones
+    if let Some((was, adds)) = volume_before {
+        if is_manifold_solid(b)? {
+            let mut copy = brep_copy(k, b)?;
+            let now = brep_volume_default(k, &mut copy, VOLUME_SIDE_ACCURACY)?;
+            let right = if adds { now > was } else { now < was };
+            if !right {
+                return Ok(Err(Refused::Error(Error::NotSolid)));
+            }
+        }
     }
     // proved, the rounds' faces and their neighbours are checked: none may cross its own
     // boundary. Closed, a result is tested as topology only ([`Contract::Closed`])
@@ -4959,6 +5020,9 @@ enum ToleranceTry {
     First,
     /// The second, at [`LOOSER`] times it.
     Looser,
+    /// The last, at the first's tolerance, with free-form end faces continued no further than
+    /// the blends need ([`FilletSession::set_short_end_faces`], #40184).
+    ShortEnds,
 }
 
 /// How much looser the second try of [`or_at_a_looser_tolerance`] is: the factor the first
@@ -4970,6 +5034,9 @@ const LOOSER: f64 = 4.0;
 thread_local! {
     static TOLERANCE_TRY: std::cell::Cell<ToleranceTry> =
         const { std::cell::Cell::new(ToleranceTry::Outside) };
+    /// Whether a session of the blend's tries so far continued a free-form end face
+    /// ([`FilletSession::continued_a_free_form_end`]).
+    static FREE_FORM_END: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn tolerance_try() -> ToleranceTry {
@@ -4984,6 +5051,12 @@ fn tolerance_try() -> ToleranceTry {
 /// long, where the rounds of a corner miss each other by more than the tolerance.
 pub(crate) fn in_looser_try() -> bool {
     tolerance_try() == ToleranceTry::Looser
+}
+
+/// Whether this thread is in a blend's last try, with free-form end faces continued no further
+/// than the blends need.
+fn in_short_ends_try() -> bool {
+    tolerance_try() == ToleranceTry::ShortEnds
 }
 
 /// `run` in the try `state`, the state before put back after it.
@@ -5017,17 +5090,62 @@ fn apart_at_a_corner(e: &Error) -> bool {
 /// Only a refused blend comes to it, its result passes the checks every blend's does, and where
 /// it does not build the first refusal stands. A blend inside a blend is part of its try.
 ///
-/// A failure after a round rolled past the end of its wall is refused as without that roll, both
+/// (tangency-labs/solidcraft#40184) A blend still refused because its result is left open, whose
+/// end lies on a free-form face (a round running out onto a loft's side), is built a last time
+/// with that face continued only as far as the blend needs ([`or_with_short_end_faces`]).
+///
+/// A failure after a round rolled past the end of its wall is refused as without that roll, all
 /// tries included ([`or_refused_at_the_wall`]).
 fn or_at_a_looser_tolerance<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     or_refused_at_the_wall(|| tight_then_looser(&run))
 }
 
-/// The two tries of [`or_at_a_looser_tolerance`].
+/// The tries of [`or_at_a_looser_tolerance`].
 fn tight_then_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     if tolerance_try() != ToleranceTry::Outside {
         return run();
     }
+    or_with_short_end_faces(&run, || tight_or_looser(&run))
+}
+
+/// What `tried` (the tries of the blend `run` before this one) makes, and where that is refused
+/// as not closed after a session continued a free-form end face, what `run` makes with such faces
+/// continued no further than the blends need ([`ToleranceTry::ShortEnds`]). Continued by the
+/// fixed multiple of the size, a loft's side face 3.8 mm past its sides left a round of 0.505 mm
+/// open that needed 1. Its result passes the checks every blend's does, and its volume must have
+/// changed to the right side ([`volume_and_side`]); where it does not build, the first refusal
+/// stands. The multiple is kept wherever it builds, so no such blend changes.
+fn or_with_short_end_faces<T>(
+    run: impl Fn() -> Result<T>,
+    tried: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _ = FREE_FORM_END.try_with(|c| c.set(false));
+    let refused = match tried() {
+        Err(e @ (Error::NotSolid | Error::NotSolidBecause(crate::SolidTest::NotManifold)))
+            if FREE_FORM_END
+                .try_with(std::cell::Cell::get)
+                .unwrap_or(false) =>
+        {
+            e
+        }
+        other => return other,
+    };
+    let (note, failed) = (crate::session::note(), crate::session::failed_so_far());
+    match in_tolerance_try(ToleranceTry::ShortEnds, || {
+        crate::attempts::run("ops.blend.short_end_faces", &run)
+    }) {
+        Ok(made) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => {
+            crate::session::note_back(note);
+            crate::session::failure_back(failed);
+            Err(refused)
+        }
+    }
+}
+
+/// The first try and the one at a looser tolerance.
+fn tight_or_looser<T>(run: impl Fn() -> Result<T>) -> Result<T> {
     let refused = match in_tolerance_try(ToleranceTry::First, &run) {
         Err(e) if apart_at_a_corner(&e) => e,
         other => return other,

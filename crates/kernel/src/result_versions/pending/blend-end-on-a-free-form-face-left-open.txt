@@ -1,0 +1,1 @@
+blend: a round or chamfer that runs out onto a free-form face (a loft's side) and was refused as not closed is built with that face continued only as far as needed; one reduced to a smaller size for it takes the size asked (#40184)

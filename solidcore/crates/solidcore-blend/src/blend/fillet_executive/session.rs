@@ -3223,6 +3223,7 @@ impl<'target> FilletSession<'target> {
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
         let split_ends_at_notches = self.executive.split_ends_at_notches;
+        let short_end_faces = self.executive.short_end_faces;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3478,6 +3479,8 @@ impl<'target> FilletSession<'target> {
                 corner.roll_over = roll_over_ends.contains(&vertex);
                 // (#34108) the End split along a notch's line, as the session's caller asked
                 corner.split_at_notch = split_ends_at_notches;
+                // (#40184) a free-form end face continued no further than needed, likewise
+                corner.short_end_face = short_end_faces;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -4423,6 +4426,24 @@ impl<'target> FilletSession<'target> {
     /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
     pub fn set_split_ends_at_notches(&mut self, split: bool) {
         self.executive.split_ends_at_notches = split;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#40184): whether an Nx1 End's end face that is a
+    /// free-form surface (a loft's side) is continued only as far as the blend needs. Off (the
+    /// default), it is continued by a fixed multiple of the blend's size, as every blend that
+    /// builds so is built; that far, it can bend into the way of the end's edges, and the
+    /// result is left open. A caller turns it on to build such a blend again
+    /// ([`Self::continued_a_free_form_end`]). Set it before [`Self::create_corners`], which
+    /// reads it.
+    pub fn set_short_end_faces(&mut self, short: bool) {
+        self.executive.short_end_faces = short;
+    }
+
+    /// Whether an Nx1 End of this session continued an end face that is a free-form surface, by
+    /// whichever distance ([`Self::set_short_end_faces`]). Asked after [`Self::do_filleting`].
+    #[must_use]
+    pub fn continued_a_free_form_end(&self) -> bool {
+        self.objects.corners.iter().any(|c| c.free_form_end)
     }
 
     /// Not upstream (tangency-labs/solidcraft#36577): the tolerance the blends are approximated to
