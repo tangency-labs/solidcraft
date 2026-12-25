@@ -1670,17 +1670,13 @@ fn wire_split_shell(
     let head_deleted =
         head == Some(EntityRef::Edgeuse(eu)) || head == Some(EntityRef::Edgeuse(eu_mate));
 
-    let mut indexed = body.is_none().then(Marks::default);
-    let mut marks = match indexed.as_mut() {
-        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
-        None => super::p3::DeletionMarks::Retained,
-    };
-
-    // Fast path when marks are call-local (`body.is_none()`) and the shell head is not
-    // the deleted edge: a bidirectional BFS between `v1` and `v2` settles connectivity in
-    // O(local_hops) when they stay connected, or O(min(|C(v1)|, |C(v2)|)) when split,
-    // instead of traversing the entire shell on every wire deletion.
-    if body.is_none() && !head_deleted {
+    // Fast path when the shell head is not the deleted edge: a bidirectional BFS between `v1`
+    // and `v2` settles connectivity in O(local_hops) when they stay connected, or
+    // O(min(|C(v1)|, |C(v2)|)) when split, instead of traversing the entire shell on every wire
+    // deletion (a blend deletes each edge it replaces, so a plate's shell was walked once an
+    // edge). It leaves no marks, in the caller's records either: this deletion took the mark
+    // type for its own walk and frees it, and a later walk advances the mark before it reads one.
+    if !head_deleted {
         match topology_traverser::shell_wire_split_check(k, b, v1, v2, shell, lock)? {
             topology_traverser::WireSplitCheck::Connected => {
                 delete_edgeuse(k, b, env, eu)?;
@@ -1692,6 +1688,8 @@ fn wire_split_shell(
                 v1_has_faceuse,
                 v1_first_edgeuse,
             } => {
+                let mut walked = Marks::default();
+                let mut marks = super::p3::DeletionMarks::Indexed(&mut walked);
                 transfer_wire_split_component(k, b, env, &mut marks, lock, shell, v2)?;
                 let shell_keeps_faceuses = v1_has_faceuse
                     || (!v1_exhausted
@@ -1731,6 +1729,11 @@ fn wire_split_shell(
         }
     }
 
+    let mut indexed = body.is_none().then(Marks::default);
+    let mut marks = match indexed.as_mut() {
+        Some(marks) => super::p3::DeletionMarks::Indexed(marks),
+        None => super::p3::DeletionMarks::Retained,
+    };
     let mut edgeuses1 = Vec::new();
     let mut faceuses1 = Vec::new();
     marks.with_marks(env.records, env.key_of, |marks| {
@@ -2372,7 +2375,8 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         // internal pole (`SmBSplineSurface` test #2: the span left past the knot so thin that
         // its control points coincide, as a tangent rail's trims straying by rounding past
         // the surface it was extended from leave it), runs on to the snapping tolerance past
-        // the knot. Strays the trim's own knot snapping takes care of are left alone. The
+        // the knot, and further where that still leaves the pole ([`run_on_past_a_pole`]).
+        // Strays the trim's own knot snapping takes care of are left alone. The
         // face only gains surface; its trims stay as they are.
         let surface = deref(face2::surface(b, f)?, OP_SHRINK)?;
         // each bound within the snapping tolerance past an interior knot: (direction, low
@@ -2419,30 +2423,26 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
             };
             if poled(Extent2d::from_points(min, max))? {
                 for (param, low, knot) in near {
-                    let (mut a, mut z) = (surf_domain.min(), surf_domain.max());
-                    let (end, run_on) = match (param, low) {
-                        (SurfParamType::U, true) => {
-                            (&mut a.x, (knot - tol).max(surf_domain.min().x))
-                        }
-                        (SurfParamType::U, false) => {
-                            (&mut z.x, (knot + tol).min(surf_domain.max().x))
-                        }
-                        (_, true) => (&mut a.y, (knot - tol).max(surf_domain.min().y)),
-                        (_, false) => (&mut z.y, (knot + tol).min(surf_domain.max().y)),
+                    // the surface's own domain with this one bound at `end`
+                    let with_end = |end: f64| {
+                        let (mut a, mut z) = (surf_domain.min(), surf_domain.max());
+                        *match (param, low) {
+                            (SurfParamType::U, true) => &mut a.x,
+                            (SurfParamType::U, false) => &mut z.x,
+                            (_, true) => &mut a.y,
+                            (_, false) => &mut z.y,
+                        } = end;
+                        Extent2d::from_points(a, z)
                     };
-                    *end = match (param, low) {
-                        (SurfParamType::U, true) => min.x,
-                        (SurfParamType::U, false) => max.x,
-                        (_, true) => min.y,
-                        (_, false) => max.y,
+                    let (bound, limit) = match (param, low) {
+                        (SurfParamType::U, true) => (&mut min.x, surf_domain.min().x),
+                        (SurfParamType::U, false) => (&mut max.x, surf_domain.max().x),
+                        (_, true) => (&mut min.y, surf_domain.min().y),
+                        (_, false) => (&mut max.y, surf_domain.max().y),
                     };
-                    if poled(Extent2d::from_points(a, z))? {
-                        match (param, low) {
-                            (SurfParamType::U, true) => min.x = min.x.min(run_on),
-                            (SurfParamType::U, false) => max.x = max.x.max(run_on),
-                            (_, true) => min.y = min.y.min(run_on),
-                            (_, false) => max.y = max.y.max(run_on),
-                        }
+                    if poled(with_end(*bound))? {
+                        *bound =
+                            run_on_past_a_pole(knot, tol, low, limit, |end| poled(with_end(end)))?;
                     }
                 }
             }
@@ -2485,6 +2485,46 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// (not upstream) Where a surface trimmed a hair past its interior `knot` ends instead: `tol`
+/// past the knot, or, while the surface ending there still has an internal pole, twice as far
+/// each time, up to its own end `limit`. A span's length in space goes with the length of the
+/// iso lines across it, so `tol` alone is too short on a small one: a torus whose tube all but
+/// reaches its axis (the corner between three rounds of nearly one radius) ends in a circle of
+/// some 1e-4, on which a thousandth of a turn is 1e-7. Where no end up to `limit` helps, the
+/// surface ends `tol` past the knot. `low`: the bound is the domain's low end.
+///
+/// # Errors
+///
+/// Those of `poled`.
+fn run_on_past_a_pole(
+    knot: f64,
+    tol: f64,
+    low: bool,
+    limit: f64,
+    poled: impl Fn(f64) -> Result<bool>,
+) -> Result<f64> {
+    let at = |step: f64| {
+        if low {
+            (knot - step).max(limit)
+        } else {
+            (knot + step).min(limit)
+        }
+    };
+    let mut step = tol;
+    // ten doublings: a thousandth of the face's domain grown to all of it
+    for _ in 0..=10 {
+        let end = at(step);
+        if !poled(end)? {
+            return Ok(end);
+        }
+        if end == limit {
+            break;
+        }
+        step *= 2.0;
+    }
+    Ok(at(tol))
 }
 
 /// Keep support bounds when trimming them to the face would invalidate the support.
@@ -2828,6 +2868,25 @@ mod tests {
             let kept = face2::surface(&b, face).unwrap().unwrap();
             assert!(!fails_internal_pole_test(&k, kept).unwrap(), "{hair}");
             assert_eq!(shrunk.min().y, 0.0);
+        }
+    }
+
+    /// (not upstream, solidcraft#38397) A bound runs on past its knot until the pole is gone: with
+    /// the pole up to 0.01 past the knot 1 and a snapping tolerance of 0.001, to 0.016 (four
+    /// doublings), at a low end the same way down; never past the surface's own end; and where
+    /// the pole stays all the way, or the first step already clears it, the tolerance past it.
+    #[test]
+    fn a_bound_runs_on_past_its_knot_until_the_pole_is_gone() {
+        let short = |clear: f64| move |end: f64| Ok((end - 1.0).abs() < clear);
+        for (low, limit, clear, want) in [
+            (false, 2.0, 0.01, 1.016),
+            (true, 0.0, 0.01, 0.984),
+            (false, 1.012, 0.01, 1.012),
+            (false, 1.005, 0.01, 1.001),
+            (false, 2.0, 0.0005, 1.001),
+        ] {
+            let end = run_on_past_a_pole(1.0, 0.001, low, limit, short(clear)).unwrap();
+            assert!((end - want).abs() < 1e-12, "{low} {limit} {clear}: {end}");
         }
     }
 

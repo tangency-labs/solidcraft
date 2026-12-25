@@ -300,7 +300,7 @@ surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
   face points: [0, 0, 0]
 unstitch
-  moves: faces[0][0], faces[0][1], faces[0][2]
+  moves: edges[0][0], edges[0][1], edges[0][2], faces[0][0], faces[0][1], faces[0][2]
 reverse_normal
   moves: faces[0][0], faces[0][1], faces[0][2]
 surface_untrim
