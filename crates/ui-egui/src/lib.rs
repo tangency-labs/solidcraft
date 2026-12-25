@@ -513,6 +513,7 @@ pub mod space_mouse_calibration;
 pub mod space_mouse_model;
 pub mod space_mouse_offer;
 pub mod stand_up;
+pub mod standards_window;
 pub(crate) mod thickness_job;
 pub(crate) mod verify_job;
 pub use solidcraft_ui_kit::start_page;
@@ -1177,6 +1178,8 @@ pub struct SolveApp {
     pub sketch_report: Option<sketch_report::SketchReport>,
     /// The Inspect Design window, when it is open (#20662).
     pub design_report: Option<design_report::DesignReport>,
+    /// The Standards window (`document.standards`), while it is open.
+    pub standards_window: Option<standards_window::StandardsWindow>,
     /// The Bill of Materials window, when open.
     pub bom: Option<bom_panel::BomPanel>,
     material_card_review: Option<material_card_review::ReviewWindow>,
@@ -1755,6 +1758,7 @@ impl SolveApp {
             pending_drawing_file: None,
             sketch_report: None,
             design_report: None,
+            standards_window: None,
             bom: None,
             material_card_review: None,
             menu: context_menu::MenuState::default(),
@@ -3764,7 +3768,7 @@ impl SolveApp {
         if drawing_workspace::active(self)
             && !(self.session.active_sheet_sketch.is_some() && id.starts_with("sketch."))
             && !id.starts_with("drawing.")
-            && !matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "view.layout")
+            && !matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata" | "document.metadata.set" | "document.standards" | "view.layout")
             && !matches!(id, "view.fit" | "view.home" | "view.tool" | "view.tool.zoom")
             // Undo and Redo take the open drawing's steps here, from a menu as from their keys.
             && !matches!(id, "edit.undo" | "edit.redo")
@@ -4310,6 +4314,10 @@ impl SolveApp {
         }
         if id == "document.inspect" {
             design_report::open(self);
+            return;
+        }
+        if id == "document.standards" {
+            standards_window::open(self);
             return;
         }
         if id == "assembly.bom" {
@@ -7182,6 +7190,7 @@ impl SolveApp {
         new_linked::show(self, ui.ctx());
         sketch_report::show(self, ui.ctx());
         design_report::show(self, ui.ctx());
+        standards_window::show(self, ui.ctx());
         material_card_review::show(self, ui.ctx());
         recovery_ui::show(self, ui.ctx());
         mesh_units::show(self, ui.ctx());

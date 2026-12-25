@@ -151,13 +151,11 @@ fn welds_list_their_symbols_and_the_limits_that_follow() {
     s.doc_mut().welds[0].settings.symbol_standard = "aws_a2_4_2020".into();
     s.doc_mut().welds[1].settings.quality = Some("iso10042-B".into());
     let r = read_all(&mut s);
-    let listed = |area| r.standards.iter().filter(|s| s.area == area).map(|s| (s.value.clone().unwrap(), s.source, s.welds.clone())).collect::<Vec<_>>();
+    let listed =
+        |area| r.standards.iter().filter(|s| s.area == area).map(|s| (s.value.clone().unwrap(), s.source, s.welds.clone())).collect::<Vec<_>>();
     assert_eq!(
         listed(StandardArea::WeldSymbols),
-        [
-            ("aws_a2_4_2020".into(), StandardSource::Chosen, vec![welds[0]]),
-            ("iso2553_2019_a".into(), StandardSource::Chosen, vec![welds[1]])
-        ]
+        [("aws_a2_4_2020".into(), StandardSource::Chosen, vec![welds[0]]), ("iso2553_2019_a".into(), StandardSource::Chosen, vec![welds[1]])]
     );
     assert_eq!(
         listed(StandardArea::WeldLimits),

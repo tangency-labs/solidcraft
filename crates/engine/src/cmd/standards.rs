@@ -21,9 +21,7 @@ use solidcraft_geom::gdt::Standard;
 use super::CommandSpec;
 use super::drawing_manual_weld::standard_word as convention_word;
 use crate::schema::drawing_gdt::standard_word;
-use crate::schema::standards::{
-    StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsParams, StandardsResult,
-};
+use crate::schema::standards::{StandardArea, StandardFinding, StandardFindingKind, StandardInUse, StandardSource, StandardsParams, StandardsResult};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
