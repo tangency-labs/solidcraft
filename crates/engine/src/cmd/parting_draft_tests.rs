@@ -460,7 +460,16 @@ fn ball_corners_go_to_the_kernel_s_draft_with_their_rounds() {
         );
         let (before, ..) = measure(&mut s);
         match s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg", "method": method})) {
-            Ok(r) => assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(8), "{method}: {r}"),
+            Ok(r) => {
+                assert_eq!(r["faces"]["followed"].as_array().map(Vec::len), Some(8), "{method}: {r}");
+                // one closed body, grown by Enlarge (its walls lean out from the plane) and
+                // shrunk by Shrink
+                let m = run(&mut s, "inspect.measure", json!({"summary": true}));
+                assert_eq!(m["bodies"][0]["closed"].as_bool(), Some(true), "{method}: {m}");
+                let (after, .., bodies) = measure(&mut s);
+                assert_eq!(bodies, 1, "{method}");
+                assert!(if method == "enlarge" { after > before } else { after < before }, "{method}: {after} against {before}");
+            }
             Err(e) => {
                 let refused = e.refused_faces().unwrap_or_else(|| panic!("{method}: no faces listed: {e}"));
                 assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Unproved), "{method}: {refused:?}");
@@ -471,6 +480,22 @@ fn ball_corners_go_to_the_kernel_s_draft_with_their_rounds() {
             }
         }
     }
+}
+
+/// A block with a shallow spherical dish in its top (R10, 2 deep), parted on its bottom face,
+/// builds as before: the dish already has the draft and keeps its shape, and the sides are
+/// drafted, so the volume is the drafted block's less the dish's cap.
+#[test]
+fn a_spherical_dish_that_has_the_draft_keeps_its_shape() {
+    let k = t(3.0);
+    let mut s = block(0.0, 20.0);
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 28], "operation": "cut", "targets": ["Part"]}));
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 3, "method": "shrink"}));
+    let (v, _, _, n) = measure(&mut s);
+    assert_eq!(n, 1, "{r}");
+    let cap = std::f64::consts::PI * 2.0 * 2.0 * (3.0 * 10.0 - 2.0) / 3.0;
+    let want = integrate(|h| section(-h * k), 0.0, 20.0) - cap;
+    assert!((v - want).abs() < 1e-3, "{v} against {want}: {r}");
 }
 
 /// The Ell plate of the hole-group test with its wall left to the draft: the inside round drawn

@@ -499,6 +499,27 @@ mod tests {
         assert_eq!(catch(&half, -Vec3::Z), Catch::FacesBack);
     }
 
+    /// A spherical pocket (R3, cut up into a block from its bottom face) faces back at the plane
+    /// where its point with the normal against the pull, its top, lies on the face: pulled up, it
+    /// does; pulled down, its point facing back is below the block, off the face, so it doesn't.
+    /// The same far from the origin.
+    #[test]
+    fn a_spherical_pocket_faces_back_where_its_top_is_on_the_face() {
+        use solidcraft_kernel_api::pull_side::{Catch, Pull, Shape};
+        for at in [Vec3::ZERO, Vec3::new(1000.0, -500.0, 250.0)] {
+            let block = crate::box_solid(Vec3::new(at.x - 10.0, at.y - 10.0, at.z), Vec3::new(at.x + 10.0, at.y + 10.0, at.z + 10.0)).unwrap();
+            let ball = crate::sphere(at, 3.0).unwrap();
+            let pocket = boolean(&block, &ball, BoolOp::Cut).unwrap().unwrap();
+            let catch = |direction: Vec3| {
+                let pull = Pull { origin: Vec3::new(at.x, at.y, at.z - 5.0), direction, on_plane: 1e-9 };
+                let facts = crate::pull_side::pull_side_facts(&pocket, &pull).unwrap();
+                facts.iter().find(|f| f.shape == Shape::Sphere).map(|f| f.catch).expect("the pocket")
+            };
+            assert_eq!(catch(Vec3::Z), Catch::FacesBack, "at {at:?}");
+            assert_eq!(catch(-Vec3::Z), Catch::Free, "at {at:?}");
+        }
+    }
+
     /// A box with every edge rounded (R2), pulled up from its bottom: its 4 bottom ball corners
     /// face back at the plane (each one's point facing straight down is its vertex on the bottom
     /// face) and its 4 top ones don't, all four of each alike however each sphere was made;

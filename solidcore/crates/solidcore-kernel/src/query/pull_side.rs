@@ -163,8 +163,8 @@ pub struct FaceFacts {
     /// The proved range `[lo, hi]` (radians, within `0..=pi`) of the angle between its outward
     /// normals and the pull ([`normal_angle_interval_on_arc`]); `None` where none is proved.
     pub normals: Option<[f64; 2]>,
-    /// What keeps it from pulling free along the pull, for a plane square to the pull or a
-    /// cylinder across it ([`Catch`]).
+    /// What keeps it from pulling free along the pull, for a plane square to the pull, a
+    /// cylinder across it, or a sphere whose centre is off the parting plane ([`Catch`]).
     pub catch: Catch,
     /// The faces it is tangent to: a cylinder and a plane along its side, a torus and the
     /// cylinder or the plane it rounds into.

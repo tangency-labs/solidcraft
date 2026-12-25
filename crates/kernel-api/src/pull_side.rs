@@ -50,7 +50,8 @@ pub enum Shape {
 }
 
 /// What keeps a face from pulling free along the pull, where the kernel looks: a plane square
-/// to the pull, and a cylinder whose axis is square to it.
+/// to the pull, a cylinder whose axis is square to it, and a sphere whose centre is off the
+/// parting plane.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Catch {
     /// Nothing found.
@@ -63,7 +64,9 @@ pub enum Catch {
     /// or an inside round.
     Hole,
     /// An outside cylinder across the pull (a boss, a lug) with part of it facing straight back
-    /// at the plane.
+    /// at the plane; or a sphere with its point whose normal is against the pull on the face: a
+    /// ball's underside (a ball corner at the bottom of a block parted on its bottom face), a
+    /// spherical pocket's top.
     FacesBack,
 }
 
