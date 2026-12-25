@@ -28154,7 +28154,7 @@ pub fn pattern_marker_info_within(
     copier: Option<usize>,
 ) -> Result<crate::PatternMarkerInfo> {
     let vals = doc.evaluation_values();
-    let sources = PatternSources { features, bodies, placements, seed: None, copier };
+    let sources = PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
@@ -28941,6 +28941,9 @@ struct PatternSources<'a> {
     /// timeline: its seed follows only the Moves before it. `None` for a new Pattern, previewed
     /// at the end of the timeline.
     copier: Option<usize>,
+    /// Set by a Pattern on Path whose copies move along a closed path: where the original sits,
+    /// and how near it a copy counts as on it (mm). See [`looped_copies`].
+    closed_path: Option<&'a std::cell::Cell<Option<(Vec3, f64)>>>,
 }
 
 fn pattern_transforms(
@@ -28964,7 +28967,7 @@ fn source_pattern_transforms(
 ) -> Result<Vec<Mat>> {
     let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
     let p = &resolved;
-    let PatternSources { features, bodies, placements, seed, copier } = sources;
+    let PatternSources { features, bodies, placements, seed, copier, closed_path } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -29177,6 +29180,13 @@ fn source_pattern_transforms(
             let place = |d: f64| if measured && !closed { path_station_beyond(&segs, d, total, normal) } else { path_station(&segs, d, normal) };
             let from = station(from);
             let (p0, r0) = place(from);
+            if closed
+                && step.abs() > 1e-9
+                && let Some(flag) = closed_path
+            {
+                // As near as a start point may lie past the path's end and still be on it.
+                flag.set(Some((p0, total * 1e-5 + 1e-6)));
+            }
             if *straight_spacing && step > 0.0 {
                 // Copies that follow the path turn from the first chord to their own about the
                 // plane the path lies in, which for a 3D sketch's path is not the sketch's plane.
@@ -30292,8 +30302,9 @@ fn copied_features<'a>(
         FeatureKind::Pattern { features, pattern, bodies, components, .. }
             if bodies.is_empty() && components.is_empty() && !doc.is_component_pattern(src.id) =>
         {
-            let mats = own_copies(doc, vals, st, src)?;
-            let slots = pattern_slots(vals, &mats, Some(pattern), FeatureId(src.id), false)?;
+            let (mats, looped) = looped_copies(doc, vals, st, src)?;
+            let kept = looped.as_ref().map_or(pattern, |(kept, _)| kept);
+            let slots = pattern_slots(vals, &mats, Some(kept), FeatureId(src.id), false)?;
             Ok(Some((features, slots, skipped_members(pattern))))
         }
         FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
@@ -30927,17 +30938,125 @@ fn pattern_total_extent(
 
 /// The transforms of a pattern's or mirror's own copies, in its component's frame.
 fn own_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Vec<Mat>> {
+    own_copies_noting(doc, vals, st, f, None)
+}
+
+/// [`own_copies`], telling `closed_path` when they move along a closed path.
+fn own_copies_noting(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    closed_path: Option<&std::cell::Cell<Option<(Vec3, f64)>>>,
+) -> Result<Vec<Mat>> {
     match &f.kind {
         FeatureKind::Pattern { pattern, features, bodies, placements, components, seeds, .. } => {
             let seed = occurrence_origin(doc, f.component, components, seeds, 0).or_else(|| {
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
             let copier = doc.feature_index(f.id);
-            source_pattern_transforms(doc, vals, st, f.component, pattern, PatternSources { features, bodies, placements, seed, copier })
+            let sources = PatternSources { features, bodies, placements, seed, copier, closed_path };
+            source_pattern_transforms(doc, vals, st, f.component, pattern, sources)
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
         _ => Ok(Vec::new()),
     }
+}
+
+/// A pattern's copies, and for one along a closed path whose copies come back onto the original,
+/// the pattern with those copies left out (as excluded ones are, so the others keep their
+/// places in the count) and the warning that says so. Joining or cutting the same shape again
+/// adds nothing to the original, and the boolean can refuse two shapes that nearly coincide
+/// (#36547). Where a feature between the original and the pattern changed the bodies there (a
+/// hole filled again, a boss cut through), a copy would undo that change; it is left out too.
+/// Copies that stay bodies of their own, and sources other than joins and cuts, are all kept.
+fn looped_copies(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<(Vec<Mat>, Option<(PatternKind, String)>)> {
+    let closed_path = std::cell::Cell::new(None);
+    let mats = own_copies_noting(doc, vals, st, f, Some(&closed_path))?;
+    let FeatureKind::Pattern { features, bodies, pattern, join, .. } = &f.kind else { return Ok((mats, None)) };
+    let Some((at, tol)) = closed_path.get() else { return Ok((mats, None)) };
+    let repeats_change_nothing = if bodies.is_empty() {
+        // A sketch picked with the features built from it is not copied ([`copy_order`]).
+        let copied: Vec<&Feature> =
+            replayed_sources(doc, features).into_iter().filter(|g| !g.suppressed && !matches!(g.kind, FeatureKind::Sketch { .. })).collect();
+        !copied.is_empty()
+            && copied.iter().all(|g| match &g.kind {
+                // Its own sources are in the list too.
+                FeatureKind::Pattern { bodies, components, .. } => bodies.is_empty() && components.is_empty(),
+                FeatureKind::Mirror { bodies, .. } => bodies.is_empty(),
+                // Its copies join, but it made a body of its own.
+                FeatureKind::Combine { operation: Operation::NewBody, .. } => false,
+                // What the replay does with its copies: a Hole's cut.
+                _ => matches!(copy_targets(doc, st, f, g).0, Operation::Join | Operation::Cut),
+            })
+    } else {
+        *join
+    };
+    if !repeats_change_nothing {
+        return Ok((mats, None));
+    }
+    // Every part of the copy must be within `tol` of the original, not only the point on the
+    // path: a slight turn moves what lies far from that point much further. Only what is at the
+    // bodies can change them, so their boxes bound how far that is.
+    let on_original = |m: &Mat, reach: f64| {
+        let slack = tol - crate::apply_point(m, at).dist(at);
+        // The sum of squares of the turn's difference from none: no point moves further than
+        // its square root times the point's distance from `at`.
+        let turn: f64 = m
+            .iter()
+            .take(3)
+            .enumerate()
+            .flat_map(|(c, column)| column.iter().take(3).enumerate().map(move |(r, v)| v - f64::from(u8::from(c == r))))
+            .map(|d| d * d)
+            .sum();
+        slack >= 0.0 && turn * reach * reach <= slack * slack
+    };
+    // Those that bring the point on the path back, before the boxes are measured.
+    let back: Vec<(usize, &Mat)> = mats.iter().enumerate().filter(|(_, m)| on_original(m, 0.0)).collect();
+    if back.is_empty() {
+        return Ok((mats, None));
+    }
+    let Some(reach) = farthest_from(doc, st, f.component, at) else { return Ok((mats, None)) };
+    let excluded = |k: usize| pattern.skips().contains(&PatternAddress::Steps(vec![pattern_step(FeatureId::DANGLING, k + 1, 1)]));
+    // Copies the user left out already are neither counted nor reported again.
+    let left_out: Vec<usize> = back.into_iter().filter(|&(k, m)| !excluded(k) && on_original(m, reach)).map(|(k, _)| k).collect();
+    if left_out.is_empty() {
+        return Ok((mats, None));
+    }
+    let note = match left_out.as_slice() {
+        [k] if k + 1 == mats.len() => {
+            "the copies go all the way round the closed path, so the last one would lie on the original; it was left out".to_string()
+        }
+        [_] => "the copies go round the closed path more than once, so one of them would lie on the original; it was left out".to_string(),
+        more => {
+            format!("the copies go round the closed path more than once, so {} of them would lie on the original; they were left out", more.len())
+        }
+    };
+    let mut pattern = pattern.clone();
+    pattern.skips_mut().extend(left_out.iter().map(|&k| {
+        let step = pattern_step(FeatureId::DANGLING, k + 1, 1);
+        PatternAddress::Steps(vec![step])
+    }));
+    Ok((mats, Some((pattern, note))))
+}
+
+/// How far from `at` the boxes of the bodies reach, in component `own`'s frame. `None` when one
+/// of them can't be measured.
+fn farthest_from(doc: &Document, st: &ModelState, own: u64, at: Vec3) -> Option<f64> {
+    let mut far = 0.0_f64;
+    for b in &st.bodies {
+        let bounds = b.exact_box()?;
+        let frame = body_in(doc, own, b);
+        for x in [bounds.min.x, bounds.max.x] {
+            for y in [bounds.min.y, bounds.max.y] {
+                for z in [bounds.min.z, bounds.max.z] {
+                    let p = Vec3::new(x, y, z);
+                    far = far.max(frame.map_or(p, |m| crate::apply_point(&m, p)).dist(at));
+                }
+            }
+        }
+    }
+    Some(far)
 }
 
 /// The transform of mirror `f`'s one copy, across `plane`, in its component's frame.
@@ -38570,11 +38689,18 @@ fn eval_feature_kind(
                 let _ = own_copies(doc, vals, st, f)?;
                 return Ok(());
             }
-            let mats = own_copies(doc, vals, st, f)?;
+            let (mats, looped) = looped_copies(doc, vals, st, f)?;
             if !faces.is_empty() {
                 return pattern_faces::evaluate(doc, f, st, faces, faces_body, &mats, warning);
             }
             warn_inactive_pattern_skips(doc, st, f, warning)?;
+            let pattern = match &looped {
+                Some((kept, note)) => {
+                    append_warning(warning, note.clone());
+                    kept
+                }
+                None => pattern,
+            };
             let before = st.bodies.len();
             if bodies.is_empty() {
                 if let Some(template) = body_name_template {

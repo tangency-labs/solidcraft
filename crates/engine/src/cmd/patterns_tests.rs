@@ -3289,6 +3289,141 @@ fn pattern_on_a_closed_path_follows_the_body_round_the_loop() {
     }
 }
 
+/// #36547: a full turn of a closed path brings the last copy back onto the original. A join or a
+/// cut leaves that copy out and says so. The path is a 90 mm square (360 mm round) and the boss a
+/// 6 × 6 × 4 block centred 45 mm along it, on a 120 × 120 × 5 plate. Five instances over 360 mm
+/// are 90 mm apart, at (45, 0), (90, 45), (45, 90), (0, 45) and (45, 0) again: the plate, 72000,
+/// and four bosses of 144 make 72576. Over 324 mm (9/10 of the turn) they are 81 mm apart, the
+/// last at (9, 0), clear of the original: five bosses make 72720. Round a circle of radius 30 the
+/// copies also turn a quarter each and the fifth is turned a whole turn: an 80 × 80 × 5 plate,
+/// 32000, and four bosses make 32576. A boss extruded from a sketch picked with it is the same:
+/// the sketch is not copied.
+///
+/// A hole of radius 3 through the 5 mm plate takes 45π, and four take 180π. With the user's own
+/// exclusions, instance 5 (the one on the original) is out already: the original and copies 2 to
+/// 4 make 72576. Without instance 3 there are three bosses, 72432. Nine instances over 720 mm go
+/// round twice, instances 5 and 9 on the original and 6 to 8 on 2 to 4: with 2 to 5 excluded,
+/// only 9 is left to report, and the original and 6 to 8 make 72576.
+#[test]
+fn a_full_turn_of_a_closed_path_leaves_out_the_copy_on_the_original() {
+    let note = "the copies go all the way round the closed path, so the last one would lie on the original; it was left out";
+    let square = |plate: bool, operation: &str| {
+        let mut s = Session::default();
+        if plate {
+            run(&mut s, "solid.box", json!({"length": 120, "width": 120, "height": 5, "corner": [-15, -15, -5], "body_name": "Plate"}));
+        }
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Loop"}));
+        for (id, a, b) in [("l1", [0, 0], [90, 0]), ("l2", [90, 0], [90, 90]), ("l3", [90, 90], [0, 90]), ("l4", [0, 90], [0, 0])] {
+            run(&mut s, "sketch.line", json!({"points": [a, b], "connect": false, "ids": [id]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        if !operation.is_empty() {
+            let boss = json!({"length": 6, "width": 6, "height": 4, "corner": [42, -3, 0], "name": "Boss", "operation": operation});
+            run(&mut s, "solid.box", boss);
+        }
+        s
+    };
+    let along = json!({"features": ["Boss"], "path_sketch": "Loop", "path": ["l1", "l2", "l3", "l4"], "count": 5, "distance": 360});
+
+    let mut s = square(true, "join");
+    let reply = run(&mut s, "solid.pattern.path", along.clone());
+    assert_eq!(reply["warning"], note);
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    assert!(rel(volume(&mut s), 72_576.0) < 1e-6);
+
+    let mut s = square(true, "join");
+    let mut short = along.clone();
+    short["distance"] = json!(324);
+    let reply = run(&mut s, "solid.pattern.path", short);
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(rel(volume(&mut s), 72_720.0) < 1e-6);
+
+    // Copies that are bodies of their own are all kept: the original and four more.
+    let mut s = square(false, "new");
+    let reply = run(&mut s, "solid.pattern.path", along.clone());
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert_eq!(body_boxes(&mut s).len(), 5);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 5, "corner": [-40, -40, -5], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 6, "width": 6, "height": 4, "corner": [27, -3, 0], "name": "Boss", "operation": "join"}));
+    let round = json!({"features": ["Boss"], "path_sketch": "Ring", "path": ["c1"], "count": 5, "distance": format!("{} mm", 60.0 * PI),
+        "orientation": "path"});
+    let reply = run(&mut s, "solid.pattern.path", round);
+    assert_eq!(reply["warning"], note);
+    assert!(rel(volume(&mut s), 32_576.0) < 1e-6);
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 80, "height": 5, "corner": [-40, -40, -5], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30, "id": "c1"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [27, -3], "p1": [33, 3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Square", "distance": 4, "operation": "join", "name": "Boss"}));
+    let with_sketch = json!({"features": ["Square", "Boss"], "path_sketch": "Ring", "path": ["c1"], "count": 5,
+        "distance": format!("{} mm", 60.0 * PI), "orientation": "path"});
+    let reply = run(&mut s, "solid.pattern.path", with_sketch);
+    assert_eq!(reply["warning"], note);
+    assert!(rel(volume(&mut s), 32_576.0) < 1e-6);
+
+    let mut s = square(true, "");
+    run(&mut s, "solid.hole", json!({"position": [45, 0, 0], "direction": [0, 0, -1], "diameter": 6, "depth": 10, "name": "Hole"}));
+    let mut drilled = along.clone();
+    drilled["features"] = json!(["Hole"]);
+    let reply = run(&mut s, "solid.pattern.path", drilled);
+    assert_eq!(reply["warning"], note);
+    assert!(rel(volume(&mut s), 72_000.0 - 180.0 * PI) < 1e-6);
+
+    for (count, distance, skip, warning, expected) in
+        [(5, 360, json!([5]), None, 72_576.0), (5, 360, json!([3]), Some(note), 72_432.0), (9, 720, json!([2, 3, 4, 5]), Some(note), 72_576.0)]
+    {
+        let mut s = square(true, "join");
+        let mut params = along.clone();
+        params["count"] = json!(count);
+        params["distance"] = json!(distance);
+        params["skip"] = skip;
+        let reply = run(&mut s, "solid.pattern.path", params);
+        assert_eq!(reply["warning"].as_str(), warning, "{reply}");
+        assert!(rel(volume(&mut s), expected) < 1e-6);
+    }
+
+    // An open path says nothing, and keeps all three holes, at x = 10, 50 and 90.
+    let mut s = plate_with_hole();
+    let reply = run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "distance": 80}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(rel(volume(&mut s), PLATE - 3.0 * HOLE) < 1e-6);
+}
+
+/// `pattern-full-turn-0.70.0.sc` was saved by the SolidCraft 0.70.0 release CLI: a 6 × 20 × 20
+/// boss joined to a 120 × 120 × 5 plate, centred 45 mm along the 360 mm square above, and five
+/// instances of it over 360.003 mm. The last copy lies 0.003 mm past the original, within the
+/// 360 × 0.00001 + 0.000001 = 0.003601 mm that now counts as on it. 0.70.0 joined it: the plate,
+/// 72000, four bosses of 2400 and a sliver of 0.003 × 20 × 20 = 1.2 make 81601.2. Opened now, the
+/// rebuild says the body came out differently and keeps it as saved; Undo shows it without the
+/// copy, at 81600.
+#[test]
+fn a_full_turn_saved_by_0_70_0_loses_the_sliver_on_undo() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/pattern-full-turn-0.70.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-3;
+    let saved = volume(&mut opened);
+    assert!(near(saved, 81_601.2), "shown as 0.70.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(near(kept, 81_601.2), "kept as saved: {kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+    let rebuilt = volume(&mut opened);
+    assert!(near(rebuilt, 81_600.0), "rebuilt: {rebuilt}");
+}
+
 /// #18476: a pattern of a feature follows a bend from where the feature sits, not from the
 /// path's start. A 6 × 2 × 2 bar centred at (40, 0, 1) is 40 mm along an L (100 mm along x,
 /// then 80 mm up y). One copy 80 mm on is 20 mm up the second side, centred at (100, 20, 1),
