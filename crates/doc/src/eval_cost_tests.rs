@@ -4212,6 +4212,72 @@ fn a_step_that_weighs_a_joined_or_placed_body_leaves_other_materials_alone() {
     assert_eq!(evaluate(&mut model, &doc), (1, 0, 1), "the one that weighs C");
 }
 
+/// #36623: a body counts as part of another only where a Combine joined it, not where the Combine
+/// lists it and it was not there: its feature is suppressed, or an earlier Combine cut with it.
+#[test]
+fn a_step_weighs_a_joined_body_only_where_the_combine_had_it() {
+    let combine = |target: &str, tools: &[&str], tool_features: Vec<crate::FeatureId>, operation: Operation| FeatureKind::Combine {
+        target: target.into(),
+        tools: tools.iter().map(|t| (*t).into()).collect(),
+        tool_features,
+        operation,
+        keep_tools: false,
+        offset: None,
+        offset_edges: OffsetEdges::Sharp,
+        offset_faces: Vec::new(),
+        offset_radius: None,
+        placement: Vec::new(),
+    };
+    // Blocks of 20 mm in a row (B `length` long), `combines`, then a point on B.
+    let weigh_b = |length: f64, combines: &dyn Fn(&Document) -> Vec<FeatureKind>, suppressed: bool| {
+        let mut doc = Document::new("weighed");
+        for (i, name) in ["A", "B", "C"].into_iter().enumerate() {
+            block(&mut doc, name, Vec3::new(20.0 * i as f64, 0.0, 0.0), [if name == "B" { length } else { 20.0 }, 20.0, 20.0]);
+        }
+        doc.features[1].suppressed = suppressed;
+        for kind in combines(&doc) {
+            doc.add_feature(kind, None).unwrap();
+        }
+        let id = doc.add_feature(FeatureKind::ConstructionPoint { def: crate::construct::PointDef::MassCenter { bodies: vec!["B".into()] } }, None);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let id = id.unwrap();
+        let result = model.result(id).unwrap();
+        let at = model.state().construct.iter().find(|c| c.feature == id).map(|c| match c.geom {
+            crate::construct::ConstructGeom::Point(p) => p,
+            ref other => panic!("{other:?}"),
+        });
+        (at, result.error.clone(), result.warning.clone())
+    };
+    let feature = |doc: &Document, i: usize| crate::FeatureId(doc.features[i].id);
+    let join_both = |_: &Document| vec![combine("A", &["B", "C"], Vec::new(), Operation::Join)];
+    let join_alone = |_: &Document| vec![combine("A", &["B"], Vec::new(), Operation::Join)];
+    let join_features = |doc: &Document| vec![combine("A", &[], vec![feature(doc, 1), feature(doc, 2)], Operation::Join)];
+    let both = Vec3::new(30.0, 10.0, 10.0);
+    for (what, combines, middle) in [
+        ("B and C", &join_both as &dyn Fn(&Document) -> Vec<FeatureKind>, both),
+        ("B alone", &join_alone, Vec3::new(20.0, 10.0, 10.0)),
+        ("by their features", &join_features, both),
+    ] {
+        let (at, error, warning) = weigh_b(20.0, combines, false);
+        assert!(error.is_none() && at.is_some_and(|p| p.dist(middle) < 1e-9), "{what}: {at:?} {error:?}");
+        assert_eq!(warning.as_deref(), Some("`B` is part of `A` now"), "{what}");
+        let (at, error, _) = weigh_b(20.0, combines, true);
+        assert!(error.as_ref().is_some_and(|e| e.contains("`B` is not among the bodies at this step")), "{what}, B suppressed: {at:?} {error:?}");
+        assert_eq!(at, None, "{what}, B suppressed");
+    }
+    // C is cut with B, and then joined into A with the feature that made B listed too.
+    let cut_first =
+        |doc: &Document| vec![combine("C", &["B"], Vec::new(), Operation::Cut), combine("A", &["C"], vec![feature(doc, 1)], Operation::Join)];
+    let (at, error, _) = weigh_b(30.0, &cut_first, false);
+    assert!(error.as_ref().is_some_and(|e| e.contains("`B` is not among the bodies at this step")), "{at:?} {error:?}");
+    // Joined into C, which is then joined into A.
+    let twice = |_: &Document| vec![combine("C", &["B"], Vec::new(), Operation::Join), combine("A", &["C"], Vec::new(), Operation::Join)];
+    let (at, _, warning) = weigh_b(20.0, &twice, false);
+    assert!(at.is_some_and(|p| p.dist(both) < 1e-9), "{at:?}");
+    assert_eq!(warning.as_deref(), Some("`B` is part of `A` now"));
+}
+
 /// A cylinder that cuts, standing on `base` along Z.
 fn cutter(base: Vec3, radius: f64, height: f64) -> FeatureKind {
     FeatureKind::Cylinder {

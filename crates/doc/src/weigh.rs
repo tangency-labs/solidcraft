@@ -4,7 +4,7 @@
 use cad_values::Vec3;
 use solidcraft_kernel as kernel;
 
-use crate::eval::{append_warning, joined_bodies, joined_into};
+use crate::eval::{append_warning, joined_bodies};
 use crate::{BodyName, DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
 
 impl FeatureKind {
@@ -142,6 +142,7 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
         Vec::new()
     };
     let world = std::cell::LazyCell::new(|| crate::WorldNames::new(doc, st));
+    let joined = std::cell::LazyCell::new(|| joined_bodies(doc, st, f));
     let find = |name: &str| {
         if st.body(name).is_some() {
             return Some(Chosen { own: name.to_string(), seen: name.to_string(), joined: false });
@@ -153,16 +154,15 @@ pub(crate) fn chosen(doc: &Document, st: &ModelState, f: &Feature, names: &[Body
         if let Some((seen, own, ..)) = placed.iter().find(|(world, ..)| world == name).or_else(spelled) {
             return Some(Chosen { own: own.clone(), seen: seen.clone(), joined: false });
         }
-        if let Some(base) = joined_into(doc, st, f, name) {
+        if let Some(base) = joined.get(name) {
             return Some(Chosen { own: base.to_string(), seen: base.to_string(), joined: true });
         }
         if placed.is_empty() {
             return None;
         }
         // The name a joined body had at the placement where the body it is part of is now.
-        let joined = joined_bodies(doc, st, f);
         placed.iter().find_map(|(seen, own, component, path, _)| {
-            let here = |(lost, base): &(&str, &str)| base == own && world.name(lost, *component, path) == name;
+            let here = |(lost, base): (&&str, &&str)| base == own && world.name(lost, *component, path) == name;
             joined.iter().any(here).then(|| Chosen { own: own.clone(), seen: seen.clone(), joined: true })
         })
     };
@@ -195,7 +195,7 @@ impl Weighed {
         for (name, chosen) in names.iter().zip(chosen(doc, st, f, names)) {
             let (b, joined) = chosen.and_then(|c| Some((placed.body(&c.seen)?, c.joined))).ok_or_else(|| {
                 DocError::Invalid(format!(
-                    "`{name}` is not among the bodies at this step (it was deleted, or is made later in the timeline): edit the step and choose its bodies again"
+                    "`{name}` is not among the bodies at this step (it was deleted or suppressed, or is made later in the timeline): edit the step and choose its bodies again"
                 ))
             })?;
             if joined {

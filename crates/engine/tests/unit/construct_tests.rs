@@ -1139,6 +1139,60 @@ fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
     }
 }
 
+/// #36623: a Combine joins only what is there. While the feature that makes it is suppressed, a
+/// body is part of nothing: a step that weighs it fails, and does not go to the body it was joined
+/// into, at a further placement either. It is back where it was once the feature is.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_joined_body_fails_while_its_feature_is_suppressed() {
+    let mut joined = Vec::new();
+    // `Block` is 0 to 20 along X, `Peg` 20 to 60 and `Tip` 60 to 80.
+    let tip = json!({"length": 20, "width": 20, "height": 20, "corner": [60, 0, 0], "body_name": "Tip", "operation": "new"});
+    for (tools, x) in [(json!(["Peg"]), 30.0), (json!(["Peg", "Tip"]), 40.0)] {
+        let join = json!({"target": "Block", "tools": tools, "operation": "join"});
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "corner": [20, 0, 0], "body_name": "Peg", "operation": "new"}));
+        run(&mut s, "solid.box", tip.clone());
+        weigh(&mut s, "Balance", "Peg");
+        run(&mut s, "timeline.rollback", json!({"position": 3}));
+        run(&mut s, "solid.combine", join.clone());
+        run(&mut s, "timeline.rollback", json!({"position": "end"}));
+        joined.push((format!("{tools}"), s, Vec3::new(x, 10.0, 10.0)));
+        for (body, y) in [("Peg", 10.0), ("Peg (Part:2)", 210.0)] {
+            let mut s = part_placed_twice();
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            run(&mut s, "solid.box", tip.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            weigh(&mut s, "Balance", body);
+            run(&mut s, "timeline.rollback", json!({"position": 3}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            run(&mut s, "solid.combine", join.clone());
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "timeline.rollback", json!({"position": "end"}));
+            joined.push((format!("{tools}, {body} of Part"), s, Vec3::new(x, y, 10.0)));
+        }
+    }
+    for (what, mut s, at) in joined {
+        let peg = s.doc.features.iter().find(|f| f.body_names.iter().any(|n| n == "Peg")).unwrap().id;
+        let steps: Vec<String> = s.doc.features.iter().filter(|f| !f.kind.weighed_bodies().is_empty()).map(|f| f.name.clone()).collect();
+        for suppressed in [false, true, false] {
+            run(&mut s, "timeline.suppress", json!({"feature": peg, "suppressed": suppressed}));
+            for s in [&s, &reopened(&s)] {
+                for step in &steps {
+                    let (error, warning) = step_notes(s, step);
+                    let failed = error.as_ref().is_some_and(|e| e.contains("is not among the bodies at this step"));
+                    assert_eq!(failed, suppressed, "{what}: {step}: {error:?}");
+                    let part_of = warning.as_ref().is_some_and(|w| w.contains("is part of `Block"));
+                    assert_eq!(part_of, !suppressed, "{what}: {step}: {warning:?}");
+                }
+                if !suppressed {
+                    assert!(exactly(point(s, "Balance"), at), "{what}: {:?}", point(s, "Balance"));
+                }
+            }
+        }
+    }
+}
+
 /// The points at the center of mass `wanted` names, each with the names of the bodies its step
 /// keeps and where it is, in the design and once it is opened again. One with no place has to
 /// fail, since its body is not there.
@@ -1162,11 +1216,16 @@ fn assert_weighed(s: &Session, what: &str, wanted: &[(&str, &[&str], Option<Vec3
     }
 }
 
+/// `name` at the center of mass of `body`.
+fn weigh(s: &mut Session, name: &str, body: &str) {
+    run(s, "construct.point.mass_center", json!({"bodies": [body], "name": name}));
+}
+
 /// `Near` at the center of mass of `near`, and `Far` at that of `far`.
 fn weigh_near_and_far(s: &mut Session, near: &str, far: &str) {
     run(s, "component.activate", json!({"component": "root"}));
-    run(s, "construct.point.mass_center", json!({"bodies": [near], "name": "Near"}));
-    run(s, "construct.point.mass_center", json!({"bodies": [far], "name": "Far"}));
+    weigh(s, "Near", near);
+    weigh(s, "Far", far);
 }
 
 /// The center of the 20 mm cube `Block`, 200 mm along Y for each placement before it.
@@ -1216,6 +1275,19 @@ fn a_point_at_the_center_of_mass_stays_on_a_pattern_copy_when_the_pattern_moves_
     no_errors(&s);
 }
 
+/// The name a step keeps for the body `own` at the placement of `s` called `occurrence` once that
+/// is gone: by the ids, which nothing else gets.
+fn at_gone(s: &Session, own: &str, occurrence: &str) -> String {
+    let mut ids = Vec::new();
+    let mut parent = 0;
+    for name in occurrence.split('/') {
+        let o = s.doc.occurrences.iter().find(|o| o.parent == parent && o.name == name).unwrap();
+        ids.push(o.id.to_string());
+        parent = o.component;
+    }
+    format!("\"{own}\"@occ[{}]", ids.join("/"))
+}
+
 /// #36623: the body at a component's first placement has its own name. When that placement goes,
 /// the next one is the first: the point that weighed the body there fails and says why, and never
 /// moves to the other placement.
@@ -1227,25 +1299,67 @@ fn a_point_at_the_center_of_mass_never_moves_to_another_placement() {
         s
     };
     let mut s = twice();
+    let gone = at_gone(&s, "Block", "Part:1");
     run(&mut s, "selection.delete", json!({"occurrences": ["Part:1"]}));
-    assert_weighed(&s, "first placement deleted", &[("Near", &["Block (Part:1)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+    assert_weighed(&s, "first placement deleted", &[("Near", &[&gone], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
 
     let mut s = twice();
+    let gone = at_gone(&s, "Block", "Part:2");
     run(&mut s, "selection.delete", json!({"occurrences": ["Part:2"]}));
-    assert_weighed(&s, "second placement deleted", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], None)]);
+    assert_weighed(&s, "second placement deleted", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
+    // A new placement gets the name the deleted one had, and is another one all the same.
+    run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [0, 400, 0]}));
+    assert!(s.doc.occurrences.iter().any(|o| o.name == "Part:2"));
+    assert_weighed(&s, "placed again", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &[&gone], None)]);
 
     let mut s = part_placed_twice();
     run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
     run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Holder"}));
     weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    let gone = at_gone(&s, "Block", "Holder:1/Part:1");
     run(&mut s, "component.delete", json!({"component": "Holder"}));
-    assert_weighed(&s, "its holder deleted", &[("Near", &["Block (Holder:1/Part:1)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+    assert_weighed(&s, "its holder deleted", &[("Near", &[&gone], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
 
     // A Combine makes the placement it changes a component of its own, after the points.
     let mut s = twice();
     run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [-10, 0, 0], "body_name": "Bar", "operation": "new"}));
     run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Bar"], "operation": "join"}));
     assert_weighed(&s, "first placement joined", &[("Near", &["Block (2)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+}
+
+/// #36623: a body of the design can be called what a placed body was, before that placement is
+/// deleted or after it. The point fails all the same, and never weighs that body.
+#[test]
+fn a_point_at_the_center_of_mass_of_a_deleted_placement_takes_no_body_of_that_name() {
+    for (deleted, named_before) in [("Part:1", true), ("Part:1", false), ("Part:2", true), ("Part:2", false)] {
+        let what = format!("{deleted}, named before: {named_before}");
+        let mut s = part_placed_twice();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [500, 0, 0], "body_name": "Other", "operation": "new"}));
+        weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+        let named = json!({"body": "Other", "name": format!("Block ({deleted})")});
+        if named_before {
+            run(&mut s, "body.rename", named.clone());
+            for s in [&s, &reopened(&s)] {
+                no_errors(s);
+                let (near, far) = (point(s, "Near"), point(s, "Far"));
+                assert!(exactly(near, cube_at(0.0)) && exactly(far, cube_at(1.0)), "{what}: {near:?} {far:?}");
+            }
+        }
+        let gone = at_gone(&s, "Block", deleted);
+        run(&mut s, "selection.delete", json!({"occurrences": [deleted]}));
+        if !named_before {
+            run(&mut s, "body.rename", named);
+        }
+        let (near, far): (&[&str], &[&str]) = if deleted == "Part:1" { (&[&gone], &["Block"]) } else { (&["Block"], &[&gone]) };
+        let at = |placement: f64, bodies: &[&str]| (bodies != [gone.as_str()]).then(|| cube_at(placement));
+        assert_weighed(&s, &what, &[("Near", near, at(0.0, near)), ("Far", far, at(1.0, far))]);
+        // The deleted placement comes back with Undo, and its body with it.
+        for _ in 0..if named_before { 1 } else { 2 } {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        no_errors(&s);
+        assert!(exactly(point(&s, "Near"), cube_at(0.0)) && exactly(point(&s, "Far"), cube_at(1.0)), "{what}");
+    }
 }
 
 /// #36623: a body whose features move to another component is named by that one's placements.
@@ -1401,6 +1515,28 @@ fn a_point_at_the_center_of_mass_finds_its_body_beside_a_name_with_a_slash() {
     run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
     run(&mut s, "component.delete", json!({"component": "Nut 1/2"}));
     assert_weighed(&s, "without it", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Arm:2)"], Some(cube_at(1.0)))]);
+    no_errors(&s);
+}
+
+/// #36623: two steps can keep the same placed body by two names, one given before a name in the
+/// design made the short one unclear and one after. Both follow it, also when a later step used
+/// the body up.
+#[test]
+fn points_at_the_center_of_mass_follow_a_body_they_have_by_two_names() {
+    let mut s = part_placed_twice();
+    let key = at_gone(&s, "Peg", "Part:2");
+    weigh(&mut s, "Near", "Peg (Part:2)");
+    run(&mut s, "component.create", json!({"name": "Nut 1/2", "parent": "root", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    weigh(&mut s, "Far", &key);
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Peg"], "operation": "join"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let at = Some(Vec3::new(40.0, 210.0, 10.0));
+    assert_weighed(&s, "two names", &[("Near", &["Peg (Part:2)"], at), ("Far", &[&key], at)]);
+    run(&mut s, "component.rename", json!({"component": "Part", "name": "Arm"}));
+    run(&mut s, "component.delete", json!({"component": "Nut 1/2"}));
+    assert_weighed(&s, "renamed", &[("Near", &["Peg (Arm:2)"], at), ("Far", &["Peg (Arm:2)"], at)]);
     no_errors(&s);
 }
 

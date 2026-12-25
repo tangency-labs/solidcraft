@@ -884,12 +884,20 @@ pub(super) fn placed_bodies(doc: &Document, st: &solidcraft_doc::ModelState) -> 
 /// the world gives it (`Block (Part:2)`, #9957), which a rename
 /// of the body or of its component changes: each reference naming one of
 /// `before` (the placed bodies before the rename) now names what that body is called in `doc`.
-/// `renamed` is the body renamed (old name, new name), if one was.
+/// `renamed` is the body renamed (old name, new name), if one was. `st` still has it by the old
+/// one: a placed body whose name in the world it takes is told apart from it by another.
 pub(super) fn follow_placed_renames(doc: &mut Document, st: &solidcraft_doc::ModelState, before: &PlacedBodies, renamed: Option<(&str, &str)>) {
-    apply_placed_renames(doc, st, before, |own| match renamed {
+    let mut names = solidcraft_doc::WorldNames::new(doc, st);
+    if let Some((old, new)) = renamed {
+        names = names.with_body_renamed(old, new);
+    }
+    let renames = collect_placed_renames(&names, before, |own| match renamed {
         Some((old, new)) if own == old => Some(new),
         _ => None,
     });
+    if !renames.is_empty() {
+        apply_placed_rename_map(doc, &renames, &renames);
+    }
 }
 
 /// Batch variant of [`follow_placed_renames`] operating on a [`Session`] after model refresh so
@@ -904,7 +912,7 @@ pub(super) fn follow_placed_renames_batch_session(
     if renamed.is_empty() {
         return false;
     }
-    let renames = collect_placed_renames(&s.doc, st, before, |own| renamed.get(own).map(String::as_str));
+    let renames = collect_placed_renames(&solidcraft_doc::WorldNames::new(&s.doc, st), before, |own| renamed.get(own).map(String::as_str));
     if renames.is_empty() {
         return false;
     }
@@ -919,9 +927,11 @@ pub(super) fn follow_placed_renames_batch_session(
 /// that placement is gone.
 ///
 /// A step of the root that weighs bodies means them where they are placed, one at its component's
-/// first placement too: it follows that one to another name, and never takes the placement that
-/// is the first from now on for one that is gone. The other references mean the body itself by
-/// its own name, so they keep it.
+/// first placement too: it follows that one to another name. One at a placement that is gone while
+/// its component has others is named by the ids of that placement ([`solidcraft_doc::WorldNames::key`]):
+/// its name can be another placement's now, or be given to another body later, and the step has to
+/// fail then, not weigh that one. The other references mean the body itself by its own name, so
+/// they keep it.
 pub(super) fn follow_placements(
     doc: &mut Document,
     st: &solidcraft_doc::ModelState,
@@ -947,11 +957,7 @@ pub(super) fn follow_placements(
                 }
                 to
             }
-            // Its name is another placement's now. It gets the one it would have beside that.
-            None if world == own && doc.occurrence_of(component).is_some() => {
-                let at = |id: &u64| was.0.occurrences.iter().find(|o| o.id == *id).map(|o| o.name.as_str());
-                format!("{own} ({})", path.iter().filter_map(at).collect::<Vec<_>>().join("/"))
-            }
+            None if !path.is_empty() && doc.occurrence_of(component).is_some() => names.key(&own, &path),
             None => continue,
         };
         weighed.insert(world, to);
@@ -1009,12 +1015,10 @@ pub(super) fn follow_inside(doc: &mut Document, st: &solidcraft_doc::ModelState,
 }
 
 fn collect_placed_renames<'r>(
-    doc: &Document,
-    st: &solidcraft_doc::ModelState,
+    names: &solidcraft_doc::WorldNames<'_>,
     before: &PlacedBodies,
     resolve_source: impl Fn(&str) -> Option<&'r str>,
 ) -> std::collections::HashMap<String, String> {
-    let names = solidcraft_doc::WorldNames::new(doc, st);
     before
         .iter()
         .filter(|(world, own, ..)| world != own)
@@ -1024,18 +1028,6 @@ fn collect_placed_renames<'r>(
             (now != *world).then(|| (world.clone(), now))
         })
         .collect()
-}
-
-fn apply_placed_renames<'r>(
-    doc: &mut Document,
-    st: &solidcraft_doc::ModelState,
-    before: &PlacedBodies,
-    resolve_source: impl Fn(&str) -> Option<&'r str>,
-) {
-    let renames = collect_placed_renames(doc, st, before, resolve_source);
-    if !renames.is_empty() {
-        apply_placed_rename_map(doc, &renames, &renames);
-    }
 }
 
 /// `weighed`: the new names for the bodies a step of the root weighs, `renames`: for the others.

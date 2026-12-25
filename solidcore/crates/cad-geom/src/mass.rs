@@ -55,12 +55,17 @@ pub fn faceted_area_properties(
 /// The centre of mass of bodies weighed together, each given as its volume, its density and its
 /// own centre of mass. Each weighs its volume times its density over the largest density, so
 /// densities far below 1e-300 do not underflow the weights to zero. `None` where they weigh
-/// nothing together (no body, no volume) or the result is not finite.
+/// nothing together (no body, no volume), a density is negative or not finite, or the result is
+/// not finite.
 pub fn weighted_center(bodies: &[(f64, f64, Vec3)]) -> Option<Vec3> {
-    let top = bodies
-        .iter()
-        .map(|&(_, density, _)| density)
-        .fold(0.0f64, f64::max);
+    let mut top = 0.0f64;
+    for &(_, density, _) in bodies {
+        // The larger of a number and NaN is the number: found here, it would go unnoticed.
+        if !density.is_finite() || density < 0.0 {
+            return None;
+        }
+        top = top.max(density);
+    }
     let (mut mass, mut moment) = (0.0, Vec3::ZERO);
     for &(volume, density, center) in bodies {
         let weight = if top > 0.0 {
@@ -222,6 +227,21 @@ mod tests {
             weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]),
             None
         );
+    }
+
+    /// A density that is no density gives no centre, alone or beside a good one. Without any
+    /// density at all the volumes weigh.
+    #[test]
+    fn the_centre_needs_densities_that_are_finite_and_not_negative() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let wrong = (8000.0, bad, Vec3::X);
+            let good = (8000.0, 7.85, Vec3::Y);
+            assert_eq!(weighted_center(&[wrong]), None, "{bad}");
+            assert_eq!(weighted_center(&[wrong, good]), None, "{bad}");
+            assert_eq!(weighted_center(&[good, wrong]), None, "{bad}");
+        }
+        let none = weighted_center(&[(1.0, 0.0, Vec3::ZERO), (3.0, 0.0, Vec3::X)]).unwrap();
+        assert!((none - Vec3::X * 0.75).len() < 1e-12, "{none:?}");
     }
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.

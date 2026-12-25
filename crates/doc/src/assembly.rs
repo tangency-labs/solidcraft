@@ -1686,7 +1686,8 @@ impl Document {
     /// by its own name at its component's first placement, a further placement's (`Block (Part:2)`)
     /// at that one, each at its placement's transform. They are read from the bodies the timeline
     /// makes, not from a model of it: one that a later step uses up is found too, and one that
-    /// `wanted` spells as it was named before ([`WorldNames::is_spelling`]).
+    /// `wanted` spells as it was named before ([`WorldNames::is_spelling`]), once for each of the
+    /// names `wanted` has for it.
     pub fn placed_bodies_named(&self, wanted: &std::collections::HashSet<&str>) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         if wanted.is_empty() || self.occurrences.is_empty() {
             return Vec::new();
@@ -1721,11 +1722,12 @@ impl Document {
         let mut spelled: std::collections::BTreeMap<&str, Vec<_>> = std::collections::BTreeMap::new();
         for (component, path, m) in self.placements() {
             for own in made.get(&component).into_iter().flatten() {
-                let name = names.name(own, component, &path);
-                if name != *own && wanted.contains(name.as_str()) {
-                    out.push((name, own.to_string(), component, path.clone(), m));
-                } else if let Some(name) = further.iter().copied().find(|name| names.is_spelling(name, own, &path)) {
+                let now = names.name(own, component, &path);
+                for name in further.iter().copied().filter(|name| *name != now && names.is_spelling(name, own, &path)) {
                     spelled.entry(name).or_default().push((name.to_string(), own.to_string(), component, path.clone(), m));
+                }
+                if now != *own && wanted.contains(now.as_str()) {
+                    out.push((now, own.to_string(), component, path.clone(), m));
                 }
             }
         }
@@ -2452,9 +2454,25 @@ impl<'a> WorldNames<'a> {
         WorldNames { by_id, by_name, first_of, bodies, reserved }
     }
 
+    /// These names once the body `old` is called `new`, which the model they were made from does
+    /// not say yet.
+    pub fn with_body_renamed(mut self, old: &str, new: &'a str) -> WorldNames<'a> {
+        self.bodies.remove(old);
+        self.bodies.insert(new);
+        self.reserved |= new.contains("@occ[");
+        self
+    }
+
     /// The world name of the body `source` of `component` placed through `path`.
     pub fn name(&self, source: &str, component: u64, path: &[u64]) -> String {
         placed_name(self, source, component, path)
+    }
+
+    /// The name by its occurrences' ids of the body `source` placed through `path`, which no body
+    /// has: the one to keep for a placement that is gone. Ids are never given out again, so no
+    /// other body gets that name, as one can get a label (`Block (Part:2)`).
+    pub fn key(&self, source: &str, path: &[u64]) -> String {
+        free_key(self, source, path)
     }
 
     /// Whether `name` is the label or the key of the body `source` placed through `path`, of which
@@ -2621,6 +2639,11 @@ fn placed_name(l: &impl NameLookup, source: &str, component: u64, path: &[u64]) 
     if !ambiguous && !l.reserved() && !l.has_body(&candidate) {
         return candidate;
     }
+    free_key(l, source, path)
+}
+
+/// [`occurrence_key`], with `#` after it as long as that is a body's own name.
+fn free_key(l: &impl NameLookup, source: &str, path: &[u64]) -> String {
     let mut key = occurrence_key(source, path);
     while l.has_body(&key) {
         key.push('#');
