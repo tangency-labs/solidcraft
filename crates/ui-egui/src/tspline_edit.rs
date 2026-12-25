@@ -2235,7 +2235,7 @@ mod tests {
             _ => Vec::new(),
         };
         let r = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
-        let (sin, cos) = 290f64.to_radians().sin_cos();
+        let (sin, cos) = 290f64.to_radians().det_sin_cos();
         let (x, y) = (10.0 * cos, 10.0 * sin);
         for held in [false, true] {
             let mut h = crate::scenario::Harness::new();
