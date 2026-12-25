@@ -55,3 +55,51 @@ fn a_cut_of_touching_solids_left_open_by_0_71_0_closes_when_built_again() {
         assert!(rel(volume, whole - share * taken) < 1e-7, "{volume} for {}, said: {said}", whole - share * taken);
     }
 }
+
+/// The closed volume and the number of faces of each body after a STEP file of touching solids is
+/// inserted and the cylinder `tool` cuts it or is joined to it, sorted.
+fn touching_solids_and_a_cylinder(file: &str, tool: Value) -> Vec<(f64, u64)> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    run(&mut s, "solid.cylinder", tool);
+    let m = run(&mut s, "inspect.measure", json!({}));
+    let mut bodies: Vec<(f64, u64)> = m["bodies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| {
+            assert_eq!(b["closed"], json!(true), "{m}");
+            (b["volume_mm3"].as_f64().unwrap(), b["faces"].as_u64().unwrap())
+        })
+        .collect();
+    bodies.sort_by(|a, b| a.0.total_cmp(&b.0));
+    bodies
+}
+
+/// #39345: three wedges of 322969.1072645916 mm³ in all. The file's reader joins two of them at the
+/// edges they share, one inside out, so what it reads has less volume than the wedges. A cylinder of
+/// radius 6.6290808 takes 0.64 * 8418.764653390175 mm³ of them.
+#[test]
+fn a_cut_of_touching_wedges_read_as_one_solid_with_one_inside_out() {
+    let bodies = touching_solids_and_a_cylinder(
+        "touching-wedges-one-inside-out.step",
+        json!({"base": [12.848618357517239, 21.281107848176752, -39.0276], "axis": [0, 0, 1], "radius": 6.6290808, "height": 117.0828, "operation": "cut", "targets": ["Import"]}),
+    );
+    let (volume, left) = (bodies.iter().map(|b| b.0).sum::<f64>(), 322_969.107_264_591_6 - 0.64 * 8_418.764_653_390_175);
+    assert!(rel(volume, left) < 1e-7, "{bodies:?}, {left}");
+}
+
+/// #39345: three tubes, one in the other, and a rod joined to the inner one. The two outer tubes stay
+/// bodies of their own, of 4 faces each, as in 0.72.0.
+#[test]
+fn a_rod_joined_to_the_inner_of_three_touching_tubes_leaves_the_others_apart() {
+    let bodies = touching_solids_and_a_cylinder(
+        "touching-tubes.step",
+        json!({"base": [0.98281264643403, 19.20886542619025, 2.083607793383651], "axis": [0.5135014426830494, 0.8103918971902172, -0.28210147346454517], "radius": 0.855792, "height": 5.8299, "operation": "join", "targets": ["Import"]}),
+    );
+    assert_eq!(bodies.iter().map(|b| b.1).collect::<Vec<_>>(), [7, 4, 4], "{bodies:?}");
+    for (got, want) in bodies.iter().zip([86.5678, 374.5559, 469.2764]) {
+        assert!((got.0 - want).abs() < 1e-3, "{bodies:?}");
+    }
+}

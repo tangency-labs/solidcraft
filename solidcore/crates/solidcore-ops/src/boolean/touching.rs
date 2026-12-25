@@ -26,8 +26,9 @@ use solidcore::mass::enclosure::{faces_volume_sign, VolumeSign};
 use solidcore::topology::brep::p2::ArenaNotifyState;
 use solidcore::topology::brep::p3::{brep_copy, delete_face, DeleteFaceOptions};
 use solidcore::topology::face::p2::face_side_regions;
+use solidcore::topology::face::p4::edges;
 use solidcore::topology::topology_traverser::Marks;
-use solidcore::topology::{FaceId, RegionId};
+use solidcore::topology::{EdgeId, FaceId, RegionId};
 use solidcore::{Brep, Result as KernelResult};
 
 use super::{boolean_as_one, finished, result, BooleanOp, Done};
@@ -36,7 +37,8 @@ use crate::session::{read_body, read_locked, run};
 use crate::{Error, Result};
 
 /// The faces of each solid of `b`, in the order of its faces. `None` where a face lies between
-/// two solids, which are then not bodies of their own, or one of several solids has a hollow.
+/// two solids, which are then not bodies of their own, one of several solids has a hollow, or one
+/// is several joined at an edge.
 fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
     let mut solids: BTreeMap<RegionId, usize> = BTreeMap::new();
     let mut faces: Vec<Vec<FaceId>> = Vec::new();
@@ -70,6 +72,20 @@ fn faces_of_solids(b: &Brep) -> KernelResult<Option<Vec<Vec<FaceId>>>> {
         for &solid in solids.keys() {
             if b.region(solid)?.get_shells(None, |_, _| Ok(true))?.len() != 1 {
                 return Ok(None);
+            }
+        }
+    }
+    // two solids that touch can be read as one, their shells joined at the edges they share, and one
+    // of the two can be inside out: the volume of both together doesn't tell
+    for solid in &faces {
+        let mut uses: BTreeMap<EdgeId, usize> = BTreeMap::new();
+        for &f in solid {
+            for e in edges(b, f, None, false, None)? {
+                let n = uses.entry(e).or_default();
+                *n += 1;
+                if *n > 2 {
+                    return Ok(None);
+                }
             }
         }
     }
@@ -309,6 +325,8 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
     let Some(made) = result(done, Ok(None))? else {
         return Ok(Some(Taken(None)));
     };
+    // a body no record can be made of could not be kept
+    made.to_record()?;
     // (a solid's shell filed as a hollow of its neighbour takes its volume off)
     Ok(same_volume(made.volume(MEASURED)?, apart).then_some(Taken(Some(made))))
 }
