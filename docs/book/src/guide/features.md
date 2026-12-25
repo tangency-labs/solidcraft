@@ -819,7 +819,7 @@ samples them finer, at the cost of time.
 
 The same part often lies somewhere else, such as a supplier's STEP file with its own origin. `align`
 lines the second body up with the first for the comparison: three points on each, the first of
-`points_b` belonging to the first of `points_a` and so on, in world coordinates.
+`points_b` belonging to the first of `points_a` and so on, in world coordinates and in mm.
 
 ```json
 {"command": "inspect.compare", "params": {"a": "Plate", "b": "Plate (STEP)", "align": {

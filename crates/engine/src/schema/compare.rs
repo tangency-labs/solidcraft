@@ -120,7 +120,7 @@ ranged!(max_regions, max_regions_schema, 1.0, 1000.0);
 const ALIGN_SHAPE: &str = "`align` must be {points_a, points_b}: three points on each body, [x, y, z] in mm";
 const ALIGN_AUTO: &str = "`align: \"auto\"` is not available yet: give {points_a, points_b}, three points on each body";
 
-/// Three points on each body, in world coordinates, the first of one belonging to the first of the
+/// Three points on each body, in world coordinates in mm, the first of one belonging to the first of the
 /// other and so on.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AlignPoints {
@@ -176,7 +176,7 @@ impl JsonSchema for CompareAlign {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let mut points = |of: &str| {
             json_schema!({
-                "description": format!("Three points on {of}, not on one line, in world coordinates."),
+                "description": format!("Three points on {of}, not on one line, in world coordinates in mm."),
                 "type": "array", "items": generator.subschema_for::<Point3>(), "minItems": 3, "maxItems": 3
             })
         };
