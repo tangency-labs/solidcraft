@@ -3105,13 +3105,14 @@ fn ring_clear_of(k: &Kernel, ring: &Implicit, others: &[Exact], tolerance: f64) 
 /// where that meets it, by the part of the tube the face can lie in or pass over, `found` its
 /// neighbours' reach ([`band::Band`]): the rest of a wide tube runs through a flat ring's
 /// bottom, which the face never comes near (solidcraft#38288). A sphere by its centre's
-/// distance from the surface ([`surface_gap`]) against its radius, and only beside a torus, where its move was
-/// refused before and no edge's bound is asked otherwise. A face with no exact class is
-/// not proved clear.
+/// distance from the surface ([`surface_gap`]) against its radius, and only beside a torus,
+/// where its move was refused before and no edge's bound is asked otherwise. A face with no
+/// exact class is not proved clear.
 ///
 /// # Errors
 ///
 /// Those of [`exact_class`]; a cancel; [`SolidError::NotFound`] for a dangling id.
+#[allow(clippy::too_many_arguments)] // the face, the move and its reach
 fn moved_face_clear(
     k: &Kernel,
     b: &Brep,
@@ -3209,32 +3210,20 @@ fn moved_face_clear_by(
     }
     match new {
         Exact::Torus(ring) => {
-            let mut near = Vec::new();
+            let mut met = Vec::new();
             for c in far {
                 if !ring_clear_of(k, ring, std::slice::from_ref(&c), tolerance)? {
-                    near.push(c);
+                    met.push(c);
                 }
             }
-            if near.is_empty() {
+            if met.is_empty() {
                 return Ok(true);
             }
-            let dg = std::env::var_os("SC38288").is_some(); // DIAG
-            if std::env::var_os("SC_NOBAND").is_some() {
-                return Ok(false);
-            } // DIAG
-            let made = band::Band::of(k, b, own, ring, found, tolerance)?; // DIAG
-            if dg {
-                eprintln!("DIAG own {own:?} ring {ring:?} reach {} shift {} apart {:?}\nDIAG band {made:?}\nDIAG near {near:?}", found.reach, found.shift, found.apart);
-            } // DIAG
-            let Some(band) = made else {
+            let Some(band) = band::Band::of(k, b, own, ring, found, tolerance)? else {
                 return Ok(false);
             };
-            for c in &near {
-                let clear = band.clear_of(k, c, tolerance)?; // DIAG
-                if dg {
-                    eprintln!("DIAG clear {clear} of {c:?}");
-                } // DIAG
-                if !clear {
+            for c in &met {
+                if !band.clear_of(k, c, tolerance)? {
                     return Ok(false);
                 }
             }
@@ -9385,6 +9374,8 @@ mod tests {
                     assert!(!clear(by, z + 0.01), "{inside_out} {d} {by}: {z}");
                     assert!(clear(by, 12.0 + d.max(0.0) + 0.01), "{inside_out} {d} {by}");
                     assert!(!clear(by, 12.0 + d.min(0.5 * d)), "{inside_out} {d} {by}");
+                    // passed over on the way, out or in
+                    assert!(!clear(by, 12.0 + 0.5 * d), "{inside_out} {d} {by}");
                 }
                 // an edge that no longer meets its neighbour bounds nothing
                 let apart = LocalReach {

@@ -32,7 +32,6 @@ fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
 /// The error for SMLib's refusal of `op`, in the words of the operation; `wall` is its wall's
 /// thickness, where it has one.
 pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
-    if std::env::var_os("SC38288").is_some() { eprintln!("DIAG {op} {e:?}"); } // DIAG
     crate::failure::translated(e, |e| match e {
         // Offset Face has no wall: what it moves in is the picked face. Both are the room test's
         // answer without its sizes (solidcore-ops' `bare_room`): no cavity shown, which is not a

@@ -125,10 +125,11 @@ fn least_angle(k: &Kernel, b: &Brep, own: FaceId) -> Result<f64> {
 
 impl Band {
     /// The band of `own`, a face on a ring torus of `b`, whose new surface is the ring torus
-    /// `new` about an axis of the same direction, and whose new boundary is within `found`'s reach of its old one. `None` where the face's part of its
-    /// torus is not known, the new torus is another ring or as far off as the tube is wide, it
-    /// moved so far that an edge's nearest meeting may not be its own (module docs), or an
-    /// edge's surfaces no longer meet (that edge bounds nothing).
+    /// `new` about an axis of the same direction, and whose new boundary is within `found`'s
+    /// reach of its old one. `None` where the face's part of its torus is not known, either
+    /// torus is no ring or they are as far apart as the tube is wide, it moved so far that an
+    /// edge's nearest meeting may not be its own (module docs), or an edge's surfaces no longer
+    /// meet (that edge bounds nothing).
     ///
     /// # Errors
     ///
@@ -226,7 +227,8 @@ impl Band {
             major,
             turn,
             tube,
-            deep: Ivl::new(cmin(near.lo, minor), minor),
+            // (moved in, the old face is the outer end)
+            deep: Ivl::new(cmin(from.lo, minor), cmax(from.hi, minor)),
         }))
     }
 
