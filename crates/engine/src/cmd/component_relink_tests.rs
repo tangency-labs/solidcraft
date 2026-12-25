@@ -650,6 +650,35 @@ fn update_links_takes_another_picture_under_the_same_id() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A photo straightened in the linked design (#39296) is another picture there, though the file is
+/// the same: Update Links takes it, and takes it back.
+#[test]
+fn update_links_takes_a_straightened_photo_and_the_photo_back() {
+    let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec();
+    png.extend(200u32.to_be_bytes());
+    png.extend(100u32.to_be_bytes());
+    png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+    let dir = folder("images-straightened");
+    let file = dir.join("board.sc");
+    let mut board = Session::default();
+    run(&mut board, "solid.box", json!({"length": 40, "width": 20, "height": 5, "name": "Board"}));
+    run(&mut board, "canvas.decal", json!({"path": crate::tests::image_file(&png), "face": [20, 10, 5], "width": 10, "name": "Top"}));
+    run(&mut board, "file.save", json!({"path": file}));
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": file}));
+    for corners in [json!([[20, 90], [180, 90], [150, 20], [50, 20]]), json!(null)] {
+        run(&mut board, "canvas.straighten_perspective", json!({"canvas": "Top", "corners": corners, "width": 8, "height": 5}));
+        run(&mut board, "file.save", json!({"path": file}));
+        let updated = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(updated["updated"].as_array().map(Vec::len), Some(1), "{updated}");
+        let (here, there) = (&s.doc.canvases[0], &board.doc.canvases[0]);
+        assert!(here.perspective == there.perspective && here.width == there.width, "{corners}: {:?}", here.perspective);
+        let again = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(again["updated"], json!([]), "{again}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A decal whose body is only suppressed in the linked design is still that design's: Update Links
 /// keeps it, not shown, and it is back as it was here, hidden and locked, when the body is.
 #[test]

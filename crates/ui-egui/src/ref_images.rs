@@ -899,6 +899,48 @@ mod codec_tests {
         assert_eq!(image.size, [32, 16], "the texture as stored");
     }
 
+    /// A straightened photo (#39296) is laid flat beside the window: no picture shows until it is
+    /// there, a screenshot waits for it, and the photo is back at once when it is taken back.
+    /// Without a thread, as in the browser, it is there at once.
+    #[test]
+    fn a_straightened_photo_is_laid_flat_off_the_window_thread() {
+        use serde_json::json;
+
+        // Black above the middle, white below.
+        let photo = image::RgbaImage::from_fn(300, 200, |_, y| image::Rgba(if y < 100 { [0, 0, 0, 255] } else { [255; 4] }));
+        let mut png = std::io::Cursor::new(Vec::new());
+        photo.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("canvas.insert", json!({"path": crate::scenario::image_file(png.get_ref()), "plane": "XY", "width": 60})).unwrap();
+        let straighten = |corners: serde_json::Value| json!({"canvas": "Canvas1", "corners": corners, "width": 40, "height": 24});
+        assert!(!super::preparing(&h.app), "a photo as taken needs no preparing");
+
+        h.app.run("canvas.straighten_perspective", straighten(json!([[50, 180], [250, 180], [220, 40], [80, 40]]))).unwrap();
+        let (shot, _reply) = crate::control::ControlRequest::new("ui.screenshot", json!({}));
+        assert!(super::preparing(&h.app));
+        assert!(super::gpu_images(&h.app).is_empty() || !super::preparing(&h.app), "nothing shows until it is laid flat");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while super::preparing(&h.app) {
+            assert!(std::time::Instant::now() < end, "the photo is laid flat");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(!h.app.request_must_hold(&shot, false, false), "the screenshot goes on");
+        let images = super::gpu_images(&h.app);
+        let [flat] = images.as_slice() else { panic!("one canvas: {}", images.len()) };
+        let c = h.app.session.doc.canvases[0].clone();
+        assert_eq!(flat.size, c.shown_pixels());
+        assert_ne!(flat.size, [300, 200]);
+
+        let mut other = c.clone();
+        other.perspective.as_mut().unwrap().width = 50.0;
+        let shown = crate::worker::refused(|| super::pixels(&other)).expect("laid flat here");
+        assert_eq!(shown.1, other.shown_pixels());
+
+        h.app.run("canvas.straighten_perspective", straighten(json!(null))).unwrap();
+        let images = super::gpu_images(&h.app);
+        assert_eq!(images.iter().map(|i| i.size).collect::<Vec<_>>(), [[300, 200]]);
+    }
+
     /// A decal on an inserted part draws on every copied and patterned occurrence, hides with a
     /// hidden occurrence, stays on an isolated occurrence and follows an uncaptured move (#25030).
     #[test]

@@ -3,8 +3,8 @@ use solidcraft_derive::json;
 
 use super::{
     CanvasCalibrateParams, CanvasCalibrated, CanvasDecalParams, CanvasDeleteParams, CanvasDeleted, CanvasEditParams, CanvasEdited,
-    CanvasFrameSketchParams, CanvasInsertParams, CanvasPlaced, CanvasPlane, CanvasStraightenParams, CanvasStraightened, CanvasToSketchParams,
-    CanvasTraced, DecalFace,
+    CanvasFrameSketchParams, CanvasInsertParams, CanvasPerspectiveStraightened, CanvasPlaced, CanvasPlane, CanvasStraightenParams,
+    CanvasStraightenPerspectiveParams, CanvasStraightened, CanvasToSketchParams, CanvasTraced, DecalFace,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -36,6 +36,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<CanvasFrameSketchParams>(), &["canvas", "name"]);
     assert_keys(input_schema_for::<CanvasCalibrateParams>(), &["a", "b", "canvas", "distance"]);
     assert_keys(input_schema_for::<CanvasStraightenParams>(), &["a", "angle", "b", "canvas"]);
+    assert_keys(input_schema_for::<CanvasStraightenPerspectiveParams>(), &["canvas", "corners", "height", "width"]);
     assert_keys(input_schema_for::<CanvasDeleteParams>(), &["canvas"]);
     assert_keys(input_schema_for::<CanvasToSketchParams>(), &["at", "canvas", "keep_small_contours", "name", "regions", "resolution", "tolerance"]);
 }
@@ -57,6 +58,8 @@ fn strict_keeps_todays_errors() {
         ("canvas.calibrate", json!({"canvas": {}})),
         ("canvas.straighten", json!({})),
         ("canvas.straighten", json!({"canvas": [1]})),
+        ("canvas.straighten_perspective", json!({})),
+        ("canvas.straighten_perspective", json!({"canvas": true, "corners": null})),
         ("canvas.decal", json!({"path": png()})),
         ("canvas.decal", json!({"path": png(), "face": null})),
         ("canvas.decal", json!({"path": png(), "face": [1, 2]})),
@@ -108,9 +111,14 @@ fn strict_keeps_todays_errors_with_a_canvas() {
             ("canvas.straighten", json!({"canvas": c, "a": [0, 0], "b": [1]})),
             ("canvas.straighten", json!({"canvas": c, "a": [0, 0], "b": [1, 0], "angle": "flat"})),
             ("canvas.straighten", json!({"canvas": c, "a": [0, 0], "b": [1, 0], "angle": 1e12})),
+            ("canvas.straighten_perspective", json!({"canvas": c})),
+            ("canvas.straighten_perspective", json!({"canvas": c, "corners": [[0, 0], [50, 0], [50, 50]], "width": 5, "height": 5})),
+            ("canvas.straighten_perspective", json!({"canvas": c, "corners": true})),
+            ("canvas.straighten_perspective", json!({"canvas": c, "corners": [[0, 0], [50, 0], [50, 50], [0, 50]], "width": 5})),
+            ("canvas.straighten_perspective", json!({"canvas": c, "corners": [[0, 0], [50, 0], [50, 50], [0, 50]], "width": " ", "height": 5})),
         ]
     };
-    for index in 0..15 {
+    for index in 0..20 {
         let error = |level: ParamCheck| {
             let mut s = crate::schema::tests::session_at(level);
             let c = s.execute("canvas.insert", &json!({"path": png()})).unwrap()["canvas"].as_u64().unwrap();
@@ -183,6 +191,20 @@ fn the_schemas_take_what_the_handlers_read() {
             (json!({"a": [0, 0], "b": [20, 1]}), false),
             (json!({"canvas": 1, "a": [0, 0], "b": [20, 1], "angle": "vertical"}), false),
             (json!({"canvas": 1, "a": [0, 0], "b": [20, 1], "distance": 5}), false),
+        ],
+    );
+    check(
+        input_schema_for::<CanvasStraightenPerspectiveParams>(),
+        &[
+            (json!({"canvas": 1, "corners": [[0, 0], {"x": 50, "y": 0}, [50, 50.5], [0, 50]], "width": "40 mm", "height": 24}), true),
+            (json!({"canvas": "Canvas1", "corners": null}), true),
+            (json!({"canvas": 1, "corners": null, "width": null}), true),
+            (json!({"canvas": 1}), false),
+            (json!({"corners": null}), false),
+            (json!({"canvas": 1, "corners": [[0, 0], [50, 0], [50, 50], [0, 50]]}), false),
+            (json!({"canvas": 1, "corners": [[0, 0], [50, 0], [50, 50], [0, 50]], "width": 40, "height": null}), false),
+            (json!({"canvas": 1, "corners": [[0, 0], [50, 0], [50, 50]], "width": 40, "height": 24}), false),
+            (json!({"canvas": 1, "corners": [[0, 0], [50, 0], [50, 50], [-1, 50]], "width": 40, "height": 24}), false),
         ],
     );
     check(
@@ -284,6 +306,15 @@ fn replies_match_the_output_schema() {
     ] {
         let r = run(&mut s, "canvas.straighten", p);
         matches(output_schema_for::<CanvasStraightened>(), &r);
+        assert_eq!(r["canvas"], json!(first), "{r}");
+    }
+    for p in [
+        json!({"canvas": first, "corners": [[100, 150], [300, 150], [280, 50], [120, 50]], "width": "40 mm", "height": 24}),
+        json!({"canvas": first, "corners": [[100, 150], [300, 150], [220, 20], [180, 20]], "width": 40, "height": 24}),
+        json!({"canvas": first, "corners": null}),
+    ] {
+        let r = run(&mut s, "canvas.straighten_perspective", p);
+        matches(output_schema_for::<CanvasPerspectiveStraightened>(), &r);
         assert_eq!(r["canvas"], json!(first), "{r}");
     }
     let r = run(&mut s, "canvas.delete", json!({"canvas": first}));

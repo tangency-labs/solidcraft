@@ -6337,7 +6337,7 @@ fn shown_decals(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState,
 /// bytes on their side on a quad of the shape SolidCraft shows (#19112). The picture is read under
 /// the limits the view reads it with (`image::load_from_memory`'s defaults), so a picture the view
 /// shows is exported as shown. One that can't be is written as stored, with a warning.
-fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
+pub(super) fn exported_image(c: &solidcraft_doc::canvas::Canvas, warnings: &mut Vec<String>) -> Vec<u8> {
     let bytes = c.bytes();
     let flat = c.straightened().is_some();
     if !flat && !(2..=8).contains(&c.orientation) {
