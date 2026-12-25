@@ -382,6 +382,24 @@ fn a_body_whose_shape_follows_the_sweep_is_not_taken_to_stand() {
     }
 }
 
+/// A body that another copy of the design makes again is in the same shape where it comes out the same:
+/// a solid by its faces, a mesh body by its triangles.
+#[test]
+fn a_body_made_again_is_told_by_what_it_is_made_of() {
+    use between::same_geometry;
+    let solid = |x: f64| {
+        let mut s = Session::default();
+        block(&mut s, "Part", "Block", x);
+        s.world_state().unwrap().body("Block").unwrap().body.clone()
+    };
+    assert!(same_geometry(&solid(0.0), &solid(0.0)) && !same_geometry(&solid(0.0), &solid(1.0)));
+    let (mesh, again) = (mesh_cube([0.0; 3], 10.0), mesh_cube([0.0; 3], 10.0));
+    assert!(!mesh.same_shape(&again) && same_geometry(&mesh, &again));
+    for other in [mesh_cube([1.0, 0.0, 0.0], 10.0), mesh_sides([0.0; 3], 10.0, 5), solid(0.0)] {
+        assert!(!same_geometry(&mesh, &other) && !same_geometry(&other, &mesh));
+    }
+}
+
 /// The bar, turned level (y -√2 to √2), slides along beside `BA` (from y = 5): 5 - √2 mm apart all the
 /// way. The box its part's turns into holds more, and meets `BA`'s; the exact one, taken for the pairs
 /// that are left, does not. When the pair cannot be measured, neither box leaves it out, nor is it one

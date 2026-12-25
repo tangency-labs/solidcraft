@@ -122,6 +122,10 @@ pub const SKIPPED_FUNCTIONS: &[(&str, &str)] = &[
         "mesh bodies: a pair with one is measured on the triangles of both and says so; pairs of B-reps use their exact faces",
     ),
     (
+        "crates/engine/src/cmd/sweep_clearance_between.rs:same_mesh_body",
+        "mesh bodies: whether two are of the same triangles, false where one is a B-rep; two B-reps are compared by their records",
+    ),
+    (
         "crates/engine/src/version_compare.rs:display_triangles",
         "the triangles a version compare colours; whether each piece changed is measured on the other version's exact faces",
     ),

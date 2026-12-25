@@ -205,16 +205,24 @@ fn places(t: &Session) -> HashMap<String, Placed> {
 
 /// Whether two copies of the design have a body in the same shape. One that a copy made anew is
 /// compared by what it is made of.
-fn same_geometry(a: &Body, b: &Body) -> bool {
-    if a.same_shape(b) {
-        return true;
+pub(super) fn same_geometry(a: &Body, b: &Body) -> bool {
+    a.same_shape(b) || if a.is_mesh() || b.is_mesh() { same_mesh_body(a, b) } else { a.same_content(b) }
+}
+
+/// Whether two bodies are mesh bodies of the same triangles. A mesh body has no faces: its triangles
+/// are its shape. False where one is a solid.
+fn same_mesh_body(a: &Body, b: &Body) -> bool {
+    if !(a.is_mesh() && b.is_mesh()) {
+        return false;
     }
-    if !a.is_mesh() && !b.is_mesh() {
-        return a.same_content(b);
-    }
-    // A mesh body gives its own triangles, whatever the tolerance.
-    let own = |body: &Body| body.mesh(&MeshTolerance::chord(1.0)).ok();
-    a.is_mesh() && b.is_mesh() && own(a).zip(own(b)).is_some_and(|(a, b)| a.triangles == b.triangles && a.positions == b.positions)
+    // A mesh body gives its own triangles, whatever the tolerance. A set there is no room for is empty.
+    let own = |body: &Body| body.mesh(&MeshTolerance::chord(1.0)).ok().map(|mesh| TriangleSet::new(&mesh)).filter(|set| !set.is_empty());
+    own(a).zip(own(b)).is_some_and(|(a, b)| triangles(&a).eq(triangles(&b)))
+}
+
+/// The triangles of `set`, in its order.
+fn triangles(set: &TriangleSet) -> impl Iterator<Item = [Vec3; 3]> {
+    (0u32..).map_while(move |t| set.triangle(t))
 }
 
 impl Course {
@@ -1102,7 +1110,7 @@ struct Side {
 impl Side {
     /// Its connected parts, worked out once.
     fn parts(&self) -> &[TrianglePart] {
-        self.parts.get_or_init(|| triangle_parts((0u32..).map_while(|t| self.set.triangle(t))))
+        self.parts.get_or_init(|| triangle_parts(triangles(&self.set)))
     }
 }
 
