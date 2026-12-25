@@ -4317,8 +4317,8 @@ pub struct SurfaceSheet {
     /// feature builds the body from the sheet again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub altered_by: Option<String>,
-    /// Whether that feature moved a panel's face across the sheet's thickness, so that the panel
-    /// is no longer as thick as the sheet: the refusal says so. Read only beside `altered_by`.
+    /// Whether that feature moved a panel's face across the sheet's thickness, which a flat
+    /// pattern can't show: the refusal says so. Read only beside `altered_by`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub altered_thickness: bool,
     /// What Scale did to the body while the sheet could not follow it (see `altered_by`): a map
@@ -5138,7 +5138,7 @@ impl SurfaceSheet {
         match &self.altered_by {
             None => Ok(()),
             Some(feature) if self.altered_thickness => Err(DocError::Invalid(format!(
-                "not supported yet: the flat pattern of `{}` can't include {feature}, which moved a face across the sheet, so the sheet no longer has one thickness and the flat pattern, DXF and bend table would not match the part; remove or suppress {feature}, then {THICKNESS_WAYS}",
+                "not supported yet: the flat pattern of `{}` can't include {feature}, which moved a face across the sheet: a flat pattern has one thickness, so it, the DXF and the bend table would not match the part; remove or suppress {feature}, then {THICKNESS_WAYS}",
                 self.body
             ))),
             Some(feature) => Err(DocError::Invalid(format!(

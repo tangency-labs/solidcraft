@@ -15912,7 +15912,7 @@ fn absorb_sheet_cuts(
                         warning,
                         if thickness {
                             format!(
-                                "`{}` is sheet metal: moving a face across the sheet leaves it no longer one thickness, so its flat pattern, DXF and bend table can't include this change yet and are refused; {} instead; a later sheet metal feature rebuilds the body without this change",
+                                "`{}` is sheet metal: this moves a face across the sheet, and a flat pattern has one thickness, so its flat pattern, DXF and bend table can't include this change yet and are refused; {} instead; a later sheet metal feature rebuilds the body without this change",
                                 sk.body,
                                 crate::sheet_surface_convert::THICKNESS_WAYS
                             )

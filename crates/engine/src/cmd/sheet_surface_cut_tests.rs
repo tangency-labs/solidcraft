@@ -3046,8 +3046,10 @@ fn a_small_hole_through_a_bend_takes_no_more_than_itself() {
 
 /// #39085: the top or bottom of a flanged plate moved across the sheet, in or out, leaves the plate
 /// not as thick as its flange, which no flat pattern shows. The feature's warning and the refused
-/// flat pattern say so, and what to do instead; a pocket cut with Extrude, one of those ways, does
-/// keep the flat pattern. Any other change (a block joined on) keeps the plain refusal.
+/// flat pattern say why, and what to do instead; a pocket cut with Extrude, one of those ways, does
+/// keep the flat pattern. A plate with no flange, moved out, is refused too, though it still has one
+/// thickness: neither text says it has not. Any other change (a block joined on) keeps the plain
+/// refusal.
 #[test]
 fn a_face_moved_across_the_sheet_says_why_it_has_no_flat_pattern() {
     let flanged = || {
@@ -3066,10 +3068,21 @@ fn a_face_moved_across_the_sheet_says_why_it_has_no_flat_pattern() {
         let mut s = flanged();
         run(&mut s, "solid.offset_face", json!({"faces": [[30, 25, z]], "distance": by, "name": "Moved"}));
         let warning = said(&s);
-        assert!(warning.contains("no longer one thickness") && warning.contains(ways), "z {z} by {by}: {warning:?}");
+        assert!(warning.contains("a flat pattern has one thickness") && warning.contains(ways), "z {z} by {by}: {warning:?}");
         let e = s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string();
         assert!(e.contains("can't include Moved, which moved a face across the sheet") && e.contains(ways), "z {z} by {by}: {e}");
     }
+
+    let mut s = session();
+    rule(&mut s, "R", 3.0, 0.44, 3.0, 0.5);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 50]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate"}));
+    run(&mut s, "solid.offset_face", json!({"faces": [[30, 25, 3]], "distance": 1, "name": "Moved"}));
+    let (warning, e) = (said(&s), s.execute("sheet.flat_pattern", &json!({})).unwrap_err().to_string());
+    assert!(warning.contains(ways) && e.contains(ways), "{warning:?} {e}");
+    assert!(!warning.contains("no longer") && !e.contains("no longer"), "{warning:?} {e}");
 
     let mut s = flanged();
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 3, "name": "Pocket"}));
