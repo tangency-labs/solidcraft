@@ -21,6 +21,8 @@
 //! Deviations:
 //! - [`quadratic_arc_min_arcs`] (not upstream, WR-711) is `N_CreateQuadraticArcTol`
 //!   with a floor on its arc count; at `0` it is that function.
+//! - [`quadratic_arc_tol`] takes a short segment's middle control point from the circle, where
+//!   upstream intersects the end tangents at every sweep.
 //! - The output curve is returned as a new [`Curve`] (upstream fills the caller's
 //!   `NL_CURVE`, allocating it when NULL, or checks that a pre-allocated one is large
 //!   enough). The `NL_STACKS` arguments have no counterpart.
@@ -124,6 +126,15 @@ pub enum AngleType {
     Ellipse,
 }
 
+/// The sine of a quadratic segment's sweep under which its middle control point is taken from the
+/// circle instead of from the end tangents.
+///
+/// The two agree but for rounding. The intersection of the tangents is off along them by the
+/// ends' rounding over the sine of the sweep, so at this value (about 15 degrees) by four times
+/// that rounding, and without bound under it; the point from the circle is off by the rounding
+/// alone at any sweep. Over it the intersection stays, so those arcs keep their bits.
+const SHORT_ARC_SINE: f64 = 0.25;
+
 /// Point `C + r cos(a) X + r sin(a) Y` and unit tangent `-sin(a) X + cos(a) Y`.
 fn circle_pt(c: Vec3, x: Vec3, y: Vec3, r: f64, angle: f64) -> (Vec3, Vec3) {
     let cosa = det::cos(angle);
@@ -213,18 +224,29 @@ fn quadratic_arc_min_arcs_with_work(
         angle += dangle;
         let (p2, t2) = circle_pt(c, x, y, r, angle);
 
-        let l0 = LineSeg::new(p0, t0, false);
-        let l2 = LineSeg::new(p2, t2, false);
-
-        let p1 = match isect_line_line(l0, l2) {
-            Ok(Some(hit)) => hit.p,
-            // Lines fail to intersect: this segment is very flat, use the midpoint
-            // (upstream computes and ignores the distance of the ends here).
-            Ok(None) => {
-                let _dist = dist_pt_pt(p0, p2);
-                combine2_pts(0.5, p0, 0.5, p2)
+        // The end tangents meet at `r / cos(dtheta / 2)` on the arc's middle direction. A short
+        // arc takes the point there: its tangents are nearly parallel, and their intersection
+        // slides along them by the ends' rounding over the sweep (not upstream).
+        let p1 = if det::sin(dangle) < SHORT_ARC_SINE && dtheta < 90.0 {
+            let (p1, _) = circle_pt(c, x, y, r / w1, angle - 0.5 * dangle);
+            // (the intersection refuses a non-finite arc itself)
+            if !p1.to_array().iter().all(|v| v.is_finite()) {
+                return Err(SolidError::nurbs(OP, NurbsFailure::Input));
             }
-            Err(_) => return Err(SolidError::nurbs(OP, NurbsFailure::Input)),
+            p1
+        } else {
+            let l0 = LineSeg::new(p0, t0, false);
+            let l2 = LineSeg::new(p2, t2, false);
+            match isect_line_line(l0, l2) {
+                Ok(Some(hit)) => hit.p,
+                // Lines fail to intersect: this segment is very flat, use the midpoint
+                // (upstream computes and ignores the distance of the ends here).
+                Ok(None) => {
+                    let _dist = dist_pt_pt(p0, p2);
+                    combine2_pts(0.5, p0, 0.5, p2)
+                }
+                Err(_) => return Err(SolidError::nurbs(OP, NurbsFailure::Input)),
+            }
         };
 
         *slot(&mut pw, j + 1, OP)? = CPoint::weighted(p1, w1);
@@ -786,6 +808,38 @@ mod tests {
         assert_on_circle(&cur, &arc);
     }
 
+    /// A short arc's middle parameter is its middle angle to the points' own rounding: where the
+    /// end tangents were intersected the middle slid along the arc by the rounding over the sweep,
+    /// 1e-11 on the shortest here.
+    #[test]
+    fn a_short_arc_halves_at_its_middle_angle() {
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let center = Vec3::new(0.0, 0.0, 0.0);
+        for r in [0.83, 58.3, 347.9] {
+            for sweep in [0.021, 0.19, 0.83, 3.1, 11.0, 17.0] {
+                for k in 0..90 {
+                    let start = 3.7 + 4.0 * f64::from(k);
+                    let end = start + sweep;
+                    let arc = Arc {
+                        center,
+                        x,
+                        y,
+                        r,
+                        start,
+                        end,
+                    };
+                    let cur = quadratic_arc_tol(&arc, DEFAULT_ANGLE_TOL).unwrap();
+                    let (exact, _) = circle_pt(center, x, y, r, PI * (start + 0.5 * sweep) / 180.0);
+                    let off = (point(&cur, 0.5) - exact).length();
+                    assert!(
+                        off < 1e-14 * r,
+                        "r {r}, {sweep} degrees from {start}: {off:e}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn full_circles_close() {
         for ctp in [ConicType::Quadratic, ConicType::Quartic, ConicType::Quintic] {
@@ -880,6 +934,39 @@ mod tests {
                     assert!((v - 1.0).abs() < 1e-9, "{atp:?} {ctp:?} {v}");
                 }
             }
+        }
+    }
+
+    /// A short arc's middle control point is not intersected, which refused these.
+    #[test]
+    fn a_non_finite_short_arc_is_rejected() {
+        let good = unit_arc(0.0, 5.0);
+        assert!(quadratic_arc_tol(&good, DEFAULT_ANGLE_TOL).is_ok());
+        let centre = |v: f64| Vec3::new(0.0, v, 0.0);
+        for bad in [
+            Arc {
+                r: f64::NAN,
+                ..good
+            },
+            Arc {
+                r: f64::INFINITY,
+                ..good
+            },
+            Arc {
+                center: centre(f64::NAN),
+                ..good
+            },
+            Arc {
+                center: centre(f64::NEG_INFINITY),
+                ..good
+            },
+        ] {
+            let e = quadratic_arc_tol(&bad, DEFAULT_ANGLE_TOL).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::Input),
+                "{bad:?}: {e}"
+            );
         }
     }
 
