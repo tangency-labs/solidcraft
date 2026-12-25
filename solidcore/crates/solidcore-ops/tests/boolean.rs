@@ -7702,8 +7702,8 @@ fn a_cylinder_a_hair_past_touching_part_of_a_coaxial_torus_keeps_the_thin_band()
                     axis: [0.0, 0.0, 1.0],
                     reference: [1.0, 0.0, 0.0],
                     radius: wall,
-                    start: 0.0,
-                    end: TAU,
+                    start: 0.6131,
+                    end: 0.6131 + TAU,
                 }];
                 let up = [0.0, 0.0, 1.0];
                 let tool = extrude(&circle, up, height, 0.0, DraftCorner::Curvature, true).unwrap();
