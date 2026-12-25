@@ -7291,6 +7291,8 @@ impl Session {
                             self.pending_joint_bases = step.pending_joint_bases;
                             self.last_capture_state = step.last_capture_state;
                             self.visibility = step.visibility;
+                            // Where new geometry goes is not in the design: it goes back here.
+                            (self.active_component, self.active_occurrence_path) = active_before.clone();
                             self.refresh();
                         }
                         Err(EngineError::Other(why))

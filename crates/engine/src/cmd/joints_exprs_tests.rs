@@ -533,6 +533,27 @@ fn joint_value_refused_loop_at_the_undo_cap_keeps_the_design_and_history() {
     assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the refused command");
 }
 
+/// Deleting the component being worked in goes to the root. When the delete is refused for a loop,
+/// the session is still in that component, so what is drawn next goes where it would have gone.
+#[test]
+fn joint_value_refused_delete_of_the_active_component_stays_in_it() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Extra"}));
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    // The pivot goes onto the pier's face as in a design opened so; the next command is judged
+    // as in a settled one, so its refresh finds the loop and refuses it.
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    s.joint_unsettled_now = false;
+    let working_in = (s.active_component, s.active_occurrence_path.clone());
+    assert_eq!(Some(working_in.0), s.doc.find_component("Extra"));
+    let e = failure(&mut s, "component.delete", json!({"component": "Extra"}));
+    assert!(e.contains("`rk` is circular"), "{e}");
+    assert!(s.doc.find_component("Extra").is_some(), "the component is back");
+    assert_eq!((s.active_component, s.active_occurrence_path.clone()), working_in);
+}
+
 /// A design that is unsettled already (opened so) edits: unrelated edits succeed, the joint
 /// values stay as the model read them, and the reader shows the reason as its error.
 #[test]
