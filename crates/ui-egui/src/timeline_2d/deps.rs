@@ -96,7 +96,7 @@ impl DependencyGraph {
         // A step of the root can weigh a further placement of a body, which the body's own feature
         // makes: its name there (`Block (Part:2)`) is no producer's.
         let weighed: HashSet<&str> = doc.features.iter().flat_map(|f| f.kind.weighed_bodies()).map(|b| b.as_ref()).collect();
-        let copies: HashMap<String, String> = doc.placed_copies_named(&weighed).into_iter().map(|(world, own, ..)| (world, own)).collect();
+        let copies: HashMap<String, String> = doc.placed_bodies_named(&weighed).into_iter().map(|(world, own, ..)| (world, own)).collect();
 
         for f in &doc.features {
             let mut prereqs = BTreeSet::new();

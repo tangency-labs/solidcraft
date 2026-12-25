@@ -1682,33 +1682,41 @@ impl Document {
         out
     }
 
-    /// The further placements' bodies that `wanted` names (`Block (Part:2)`), as
-    /// [`Self::body_frames_with_source`] lists them, each at its placement's transform. They are
-    /// read from the bodies the timeline makes, not from a model of it: one that a later step
-    /// uses up is found too.
-    pub fn placed_copies_named(&self, wanted: &std::collections::HashSet<&str>) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
+    /// The placed bodies that `wanted` names, as [`Self::body_frames_with_source`] lists them: one
+    /// by its own name at its component's first placement, a further placement's (`Block (Part:2)`)
+    /// at that one, each at its placement's transform. They are read from the bodies the timeline
+    /// makes, not from a model of it: one that a later step uses up is found too.
+    pub fn placed_bodies_named(&self, wanted: &std::collections::HashSet<&str>) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         if wanted.is_empty() || self.occurrences.is_empty() {
             return Vec::new();
         }
         let mut made: std::collections::BTreeMap<u64, std::collections::BTreeSet<&str>> = std::collections::BTreeMap::new();
+        // The component each body is in at the end of the timeline.
+        let mut owners: std::collections::HashMap<&str, u64> = std::collections::HashMap::new();
         for f in &self.features {
             for name in f.body_names.iter().map(|n| n.trim()).filter(|n| !n.is_empty()) {
                 let owner = self.body_components.get(name).copied().unwrap_or(f.component);
                 made.entry(owner).or_default().insert(name);
+                owners.insert(name, owner);
             }
             if let crate::FeatureKind::BodyTransfer { bodies, to, .. } = &f.kind {
                 made.entry(*to).or_default().extend(bodies.iter().map(|b| b.0.as_str()));
+                owners.extend(bodies.iter().map(|b| (b.0.as_str(), *to)));
             }
         }
-        // A body's own name is no further placement's, and needs no placement looked at.
-        if wanted.iter().all(|name| made.values().any(|own| own.contains(name))) {
-            return Vec::new();
+        let (own, further): (Vec<&str>, Vec<&str>) = wanted.iter().copied().partition(|name| owners.contains_key(name));
+        let mut out: Vec<_> = own
+            .into_iter()
+            .filter_map(|name| owners.get(name).map(|c| (name.to_string(), name.to_string(), *c, self.first_path(*c), self.component_transform(*c))))
+            .collect();
+        // A body's own name needs no placement looked at.
+        if further.is_empty() {
+            return out;
         }
         let model = crate::ModelState::default();
         let mut names = WorldNames::new(self, &model);
-        names.bodies.extend(made.values().flatten().copied());
+        names.bodies.extend(owners.keys());
         names.reserved |= names.bodies.iter().any(|name| name.contains("@occ["));
-        let mut out = Vec::new();
         for (component, path, m) in self.placements() {
             for own in made.get(&component).into_iter().flatten() {
                 let name = names.name(own, component, &path);

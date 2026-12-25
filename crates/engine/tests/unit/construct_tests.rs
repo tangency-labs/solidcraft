@@ -1139,6 +1139,83 @@ fn a_point_at_the_center_of_mass_follows_a_joined_body_at_its_placement() {
     }
 }
 
+/// The points at the center of mass `wanted` names, each with the names of the bodies its step
+/// keeps and where it is, in the design and once it is opened again. One with no place has to
+/// fail, since its body is not there.
+fn assert_weighed(s: &Session, what: &str, wanted: &[(&str, &[&str], Option<Vec3>)]) {
+    for (s, what) in [(s, what.to_string()), (&reopened(s), format!("{what}, reopened"))] {
+        for (name, bodies, at) in wanted {
+            let step = s.doc.features.iter().find(|f| f.name == *name).unwrap();
+            let kept: Vec<&str> = step.kind.weighed_bodies().iter().map(|b| b.0.as_str()).collect();
+            assert_eq!(kept, *bodies, "{what}: {name}");
+            match at {
+                Some(at) => {
+                    assert_eq!(step_notes(s, name), (None, None), "{what}: {name}");
+                    assert!(exactly(point(s, name), *at), "{what}: {name} {:?}", point(s, name));
+                }
+                None => {
+                    let error = step_notes(s, name).0.unwrap_or_else(|| panic!("{what}: {name} has to fail"));
+                    assert!(error.contains("is not among the bodies at this step"), "{what}: {name}: {error}");
+                }
+            }
+        }
+    }
+}
+
+/// `Near` at the center of mass of `near`, and `Far` at that of `far`.
+fn weigh_near_and_far(s: &mut Session, near: &str, far: &str) {
+    run(s, "component.activate", json!({"component": "root"}));
+    run(s, "construct.point.mass_center", json!({"bodies": [near], "name": "Near"}));
+    run(s, "construct.point.mass_center", json!({"bodies": [far], "name": "Far"}));
+}
+
+/// The center of the 20 mm cube `Block`, 200 mm along Y for each placement before it.
+fn cube_at(placement: f64) -> Vec3 {
+    Vec3::new(10.0, 10.0 + 200.0 * placement, 10.0)
+}
+
+/// #36623: a placement moved into another component gives its bodies another name in the design.
+/// The point goes on weighing them where they were, whichever placement moves.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_its_body_when_the_component_moves_into_another() {
+    let mut s = part_placed_twice();
+    run(&mut s, "component.create", json!({"name": "Container", "grounded": false}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    let made: &[(&str, &[&str], Option<Vec3>)] = &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], Some(cube_at(1.0)))];
+    let inside: &[(&str, &[&str], Option<Vec3>)] =
+        &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Container:1/Part:2)"], Some(cube_at(1.0)))];
+    assert_weighed(&s, "made", made);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:2", "parent": "Container"}));
+    assert_weighed(&s, "moved in", inside);
+    run(&mut s, "edit.undo", json!({}));
+    assert_weighed(&s, "undone", made);
+    run(&mut s, "edit.redo", json!({}));
+    assert_weighed(&s, "redone", inside);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Container"}));
+    assert_weighed(&s, "the first one too", inside);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:2", "parent": 0}));
+    assert_weighed(&s, "moved out", made);
+    no_errors(&s);
+}
+
+/// #36623: the copies a pattern makes of a component go with it into another one, and so do the
+/// names of their bodies.
+#[test]
+fn a_point_at_the_center_of_mass_stays_on_a_pattern_copy_when_the_pattern_moves_into_another_component() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"components": ["Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 200}));
+    run(&mut s, "component.create", json!({"name": "Container", "grounded": false}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:3)");
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Container"}));
+    assert_weighed(&s, "moved in", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Container:1/Part:3)"], Some(cube_at(2.0)))]);
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": 0}));
+    assert_weighed(&s, "moved out", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:3)"], Some(cube_at(2.0)))]);
+    no_errors(&s);
+}
+
 /// A rename changes the names a construction goes with its bodies by, in the model too: a Move
 /// right after it takes along what was built on the renamed body, the center of mass (#36623) and
 /// an axis through its cylinder alike.
