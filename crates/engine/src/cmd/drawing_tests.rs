@@ -5855,6 +5855,34 @@ fn a_running_save_keeps_to_its_first_answer_about_the_drawing_files() {
     std::fs::create_dir(&other).unwrap();
     refused(&mut s, "file.save_as", json!({"path": other}));
     assert_eq!(s.own_file_save, None, "a failed save lets go of it");
+    s.own_file_save = Some(true);
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let save = crate::cmd::file::OwnFileSave(&mut s);
+        assert_eq!(save.0.own_file_save, None, "a save that panics");
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(s.own_file_save, None, "so does one that panics");
+}
+
+/// A copy of the session has no path of its own: a Save As on it goes by the file of the design
+/// it copies, so the drawing file stays the original's (#39388).
+#[test]
+fn a_save_as_on_a_copy_without_a_path_leaves_the_drawing_file() {
+    let folder = Folder::new("drawing-file-save-pathless");
+    let (part, file, other) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+    let mut copy = s.scratch();
+    assert_eq!(copy.path, None);
+    run(&mut copy, "file.save_as", json!({"path": other}));
+    s.adopt_save(&copy);
+    assert!(s.drawing_files.is_empty(), "the drawing file stays the original's");
+    assert!(std::fs::read(&file).unwrap() == before, "and is as it was");
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&other).unwrap()).unwrap().drawings[0].name, "First");
 }
 
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to

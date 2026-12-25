@@ -3493,12 +3493,23 @@ fn write(
     // Worked out once, for every part of the save.
     let own_file = s.saves_own_file(path);
     s.own_file_save = Some(own_file);
-    let saved = write_design(s, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
-    s.own_file_save = None;
+    let save = OwnFileSave(&mut *s);
+    let saved = write_design(save.0, path, format, compression, cache_level, preview, cache, linked_bodies, overwrite, sign, signing_key);
+    drop(save);
     if saved.is_ok() {
         s.saved_to_another_file = !own_file;
     }
     saved
+}
+
+/// A running save's hold on [`Session::own_file_save`]: let go of however the save ends, also by a
+/// panic, after which the session is used on.
+pub(super) struct OwnFileSave<'a>(pub(super) &'a mut Session);
+
+impl Drop for OwnFileSave<'_> {
+    fn drop(&mut self) {
+        self.0.own_file_save = None;
+    }
 }
 
 /// [`write`] once the path and the folder are fine and [`Session::own_file_save`] is set.
