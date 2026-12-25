@@ -605,11 +605,19 @@ fn recentre_vertex(
 /// Whether `s` is what a definition says rather than its own net: a blend, a swept wall or an
 /// offset sheet, by its kind or by the definition its net carries
 /// ([`Surface::procedural_definition`]), an evaluation copy of a net fitted to one
-/// ([`Surface::net_is_fitted`]), or an offset of such a surface. Extending the face would leave
+/// ([`Surface::net_is_fitted`]), or an offset of such a surface, however often offset. Extending the face would leave
 /// the definition behind, so its seam is left as the stitch made it (#34749 review).
 fn is_defined(s: &Surface) -> bool {
-    let defined = |s: &Surface| s.procedural_definition().is_some() || s.net_is_fitted();
-    defined(s) || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if defined(o.base_surface()))
+    let mut at = s;
+    loop {
+        if at.procedural_definition().is_some() || at.net_is_fitted() {
+            return true;
+        }
+        let SurfaceKind::OffsetSurface(offset) = at.kind() else {
+            return false;
+        };
+        at = offset.base_surface();
+    }
 }
 
 fn componentwise(a: Vec3, c: Vec3, pick: fn(f64, f64) -> f64) -> Vec3 {

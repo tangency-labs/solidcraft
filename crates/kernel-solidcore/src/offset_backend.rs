@@ -528,14 +528,18 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
             answer => answer,
         }
     };
-    let without_touching_rules = |t: f64| match settled(t, ShellRules::Usual) {
-        Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
-            retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual)))
-        }
-        stands => stands,
-    };
     let attempt = |t: f64| {
-        let first = match without_touching_rules(t) {
+        let without_touching_rules = match settled(t, ShellRules::Usual) {
+            Err(first) if edges_too_wide(&first.0) || first.1.as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
+                match retried(first, &|| solidcore_ops::session::mating_parted_tangent_edges(true, || settled(t, ShellRules::Usual))) {
+                    // the answer, before any other rules are tried (#39522 review)
+                    Err(end) if ends_the_search(&end.0) => return Err(end),
+                    stands => stands,
+                }
+            }
+            stands => stands,
+        };
+        let first = match without_touching_rules {
             Err(first)
                 if !crate::smlib_boolean::stopped(&first.0)
                     && first.1.as_ref().is_some_and(rules_may_cure)

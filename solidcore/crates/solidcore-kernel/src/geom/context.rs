@@ -1187,11 +1187,32 @@ impl Context {
 
     /// Existing callback delivery, also used for replay of already-recorded events.
     fn deliver_observers(&mut self, event: CallbackEvent) {
+        self.settle_ended();
         if let Some(pending) = &mut self.pending_notifications {
             pending.push(event);
             return;
         }
         self.send(&event);
+    }
+
+    /// Settles the queue held here where the edit it waits for has ended in another context: a lease
+    /// taken in that edit brought it, and nothing here learns of the end. Asked before the next call
+    /// is held, so that one of later work does not wait for, or go with, an edit that is over
+    /// (#39522 review). Pinned by `a_queue_whose_trial_ended_elsewhere_is_settled_at_the_next_call`.
+    fn settle_ended(&mut self) {
+        let ended = |at: &WaitsFor| !matches!(HeldEdit::standing(&at.edit), Standing::Open(_));
+        if !self.pending_edit.as_ref().is_some_and(ended) {
+            return;
+        }
+        if let Some(WaitsFor { edit, since }) = self.pending_edit.take() {
+            self.late_notifications.push(HeldCalls {
+                edit,
+                since,
+                observers: Arc::downgrade(&self.identities.observers),
+                events: self.pending_notifications.take().unwrap_or_default(),
+            });
+            self.settle_late();
+        }
     }
 
     /// Calls the observers now, whatever edit runs.
@@ -1208,6 +1229,7 @@ impl Context {
     /// a refused one ([`Context::with_committed_notifications`] for a caller that holds this
     /// context only through the edit's notification environment).
     pub(crate) fn open_candidate(&mut self) -> CandidateScope {
+        self.settle_ended();
         let around = self.pending_edit.as_ref().map(|at| Arc::clone(&at.edit));
         let edit = Arc::new(HeldEdit {
             kept: OnceLock::new(),
@@ -1248,6 +1270,7 @@ impl Context {
         }
         // a lease that left with this edit's calls reads it when it is given back
         edit.kept.get_or_init(|| keep);
+        self.settle_ended();
         if self.pending_edit.is_none() {
             // a lease given back inside this edit put a running one around it
             if let Some(Standing::Open(around)) = edit.outer.get().map(HeldEdit::standing) {
@@ -1256,7 +1279,9 @@ impl Context {
             }
         }
         self.settle_late();
-        if keep {
+        // an edit put around this one may have been refused since, which undoes this one too
+        // (#39522 review)
+        if keep && !matches!(HeldEdit::standing(&edit), Standing::Refused) {
             for event in events.into_iter().flatten() {
                 self.deliver_observers(event);
             }
@@ -2734,6 +2759,70 @@ mod tests {
                 let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
                 assert_eq!(*told.lock().unwrap(), want, "inner kept {inner_kept}");
             }
+        }
+    }
+
+    /// (solidcraft#39522 review) A lease taken in a trial is given to another context inside an edit
+    /// there, and the trial ends before that edit does. The edit is kept, but it ran inside the trial:
+    /// its call is told where the trial was kept, after the trial's own, and dropped where it was
+    /// refused. It was told either way.
+    #[test]
+    fn an_edit_kept_inside_a_trial_refused_elsewhere_tells_nothing() {
+        for kept in [true, false] {
+            let [log, own] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            to.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(own.clone()))));
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            let lease = from.context.take_notify_lease().unwrap();
+            let inner = to.context.open_candidate();
+            to.context.restore_notify_lease(lease).unwrap();
+            relay_event(&mut to.context, 2);
+            from.context.close_candidate(trial, kept);
+            to.context.close_candidate(inner, true);
+            relay_event(&mut to.context, 3);
+            let want: &[u64] = if kept { &[1, 2, 3] } else { &[3] };
+            let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+            assert_eq!(*log.lock().unwrap(), want, "trial kept {kept}");
+            assert!(own.lock().unwrap().is_empty(), "its own had no call");
+        }
+    }
+
+    /// (solidcraft#39522 review) A context keeps the lease of a trial that ends in the context it came
+    /// from. The next call here settles the trial's: they are told first, in their order, where it was
+    /// kept, and dropped where it was refused. A later edit here does not wait for the trial. All of
+    /// them stayed in the trial's queue, and the observer was told nothing.
+    #[test]
+    fn a_queue_whose_trial_ended_elsewhere_is_settled_at_the_next_call() {
+        for (kept, in_an_edit) in [(true, false), (false, false), (true, true), (false, true)] {
+            let log = Arc::new(Mutex::new(Vec::new()));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(log.clone()))));
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            let lease = from.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            relay_event(&mut to.context, 2);
+            assert!(log.lock().unwrap().is_empty(), "the trial still runs");
+            from.context.close_candidate(trial, kept);
+            if in_an_edit {
+                let edit = to.context.open_candidate();
+                relay_event(&mut to.context, 3);
+                to.context.close_candidate(edit, true);
+            } else {
+                relay_event(&mut to.context, 3);
+            }
+            let want: &[u64] = if kept { &[1, 2, 3] } else { &[3] };
+            let want: Vec<ObjectKey> = want.iter().copied().map(ObjectKey).collect();
+            assert_eq!(
+                *log.lock().unwrap(),
+                want,
+                "trial kept {kept}, the next call in an edit {in_an_edit}"
+            );
         }
     }
 
