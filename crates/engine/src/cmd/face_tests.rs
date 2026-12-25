@@ -909,11 +909,12 @@ fn offset_face_inside_a_round_groove_moves_only_the_faces_picked() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 30, "height": 20, "operation": "new", "body_name": "Cap"}));
     run(&mut s, "solid.torus", json!({"center": [0, 0, 20], "major": 15, "minor": 2, "operation": "cut"}));
+    let before = s.doc.as_ref().clone();
     let whole = body_volume(&mut s, "Cap");
     // A layer z = 0 to d under the top, inside or outside the groove r = 15 -+ sqrt(4 - z^2).
     let pi = std::f64::consts::PI;
     let layer = |d: f64, side: f64| {
-        let root = (d * (4.0 - d * d).sqrt() + 4.0 * (d / 2.0).asin()) / 2.0;
+        let root = (d * (4.0 - d * d).sqrt() + 4.0 * (d / 2.0).det_asin()) / 2.0;
         pi * (229.0 * d - d * d * d / 3.0 + side * 30.0 * root)
     };
     let inside = |d: f64| layer(d, -1.0);
@@ -935,6 +936,22 @@ fn offset_face_inside_a_round_groove_moves_only_the_faces_picked() {
     check(&mut s, inside(0.5) + outside(0.5), "both faces");
     run(&mut s, "timeline.edit", json!({"feature": "Lower", "set": {"faces": [[1, 1, 20]]}}));
     check(&mut s, inside(0.5), "the face inside, picked again");
+    // Added to the cap from a definition with the marker and without names (as `timeline.inspect`
+    // gives it), with the same pick, then with both: the marker follows the picks.
+    for (faces, taken) in [(json!([[1, 1, 20]]), inside(0.5)), (json!([[1, 1, 20], [25, 0, 20]]), inside(0.5) + outside(0.5))] {
+        let lone = faces.as_array().unwrap().len() == 1;
+        let definition = json!({"type": "offset_face", "name": "Lower", "body": "Cap", "distance": "-0.5", "faces": faces, "piece_face_names": true});
+        let mut added = Session::new(before.clone());
+        run(&mut added, "timeline.add", json!({"feature": definition}));
+        check(&mut added, taken, "added from its definition");
+        assert_eq!(added.doc.features.last().unwrap().piece_face_names, lone, "only the lone piece is marked");
+    }
+    // A mirrored copy of the cap with its Offset Face lowers the same face.
+    let features = json!([s.doc.features[0].name, s.doc.features[1].name, "Lower"]);
+    run(&mut s, "solid.mirror", json!({"features": features, "plane": {"origin": [40, 0, 0], "normal": [1, 0, 0]}}));
+    check(&mut s, inside(0.5), "the cap beside its copy");
+    let total = total_volume(&mut s);
+    assert!((total - 2.0 * (whole - inside(0.5))).abs() < 2e-3, "the cap and its mirrored copy: {total}");
 }
 
 /// A 3.5 mm boss on a plate with a coaxial 1.75 mm through bore. The plate makes the display
