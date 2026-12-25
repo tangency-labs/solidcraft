@@ -14,6 +14,8 @@ pub struct CopiedOffsets {
     analytic: Vec<OffsetChain>,
     freeform: Vec<FreeformOffset>,
     freeform_chains: Vec<FreeformChainOffset>,
+    /// Which of the free-form ones keep clear of their whole source ([`Sketch::clear_offsets`]).
+    clear: Vec<String>,
 }
 
 impl CopiedOffsets {
@@ -32,11 +34,11 @@ impl Sketch {
     pub fn offsets_among(&self, copied: &BTreeSet<&str>) -> CopiedOffsets {
         let has = |id: &String| copied.contains(id.as_str());
         let all = |sources: &[(String, bool)], outputs: &[String]| sources.iter().all(|(id, _)| has(id)) && outputs.iter().all(has);
-        CopiedOffsets {
-            analytic: self.offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect(),
-            freeform: self.freeform_offsets.iter().filter(|o| has(&o.source) && has(&o.output)).cloned().collect(),
-            freeform_chains: self.freeform_chain_offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect(),
-        }
+        let freeform: Vec<_> = self.freeform_offsets.iter().filter(|o| has(&o.source) && has(&o.output)).cloned().collect();
+        let freeform_chains: Vec<_> = self.freeform_chain_offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect();
+        let first: BTreeSet<&String> = freeform.iter().map(|o| &o.output).chain(freeform_chains.iter().filter_map(|o| o.outputs.first())).collect();
+        let clear = self.clear_offsets.iter().filter(|id| first.contains(id)).cloned().collect();
+        CopiedOffsets { analytic: self.offsets.iter().filter(|o| all(&o.sources, &o.outputs)).cloned().collect(), freeform, freeform_chains, clear }
     }
 
     /// Make `copied` again on the copies of its curves, which the sketch already has. `ids` gives
@@ -78,6 +80,11 @@ impl Sketch {
             let mut offset = offset.clone();
             offset.sources.iter_mut().map(|(id, _)| id).chain(&mut offset.outputs).try_for_each(|id| rename(id, ids))?;
             self.freeform_chain_offsets.push(offset);
+        }
+        for id in &copied.clear {
+            let mut id = id.clone();
+            rename(&mut id, ids)?;
+            self.clear_offsets.push(id);
         }
         if placed.is_empty() && splines.is_empty() {
             return Ok(());
