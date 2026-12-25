@@ -929,7 +929,7 @@ fn a_sketch_on_the_center_of_mass_follows_it() {
     let projected = |s: &Session| {
         let state = s.model.state();
         let sketch = state.sketch(id).unwrap();
-        let on = sketch.sketch.points.iter().map(|p| sketch.plane.to_world(p.1.pos())).collect::<Vec<_>>();
+        let on = sketch.sketch.points.iter().map(|p| sketch.plane.to_world(p.pos)).collect::<Vec<_>>();
         assert!(on.iter().any(|p| near(*p, point(s, "Balance"))), "{on:?} {:?}", point(s, "Balance"));
         sketch.plane.origin.x
     };
