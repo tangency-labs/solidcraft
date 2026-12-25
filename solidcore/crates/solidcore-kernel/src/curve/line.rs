@@ -2461,6 +2461,31 @@ impl Line {
         }
     }
 
+    /// The same segment read over `interval`: its ends keep their places and its natural
+    /// interval becomes `interval` (the NURB is rebuilt). Not upstream:
+    /// [`Self::deform_to_end_point_targets`] leaves the moved line on `[0, 1]`, where a
+    /// caller holds other curves of the line on its former parameters. A line of no length,
+    /// one turned inside out, or an `interval` with no finite length changes nothing.
+    ///
+    /// # Errors
+    ///
+    /// Those of rebuilding the NURB.
+    pub(crate) fn read_over(&mut self, interval: Extent1d) -> Result<()> {
+        let length = interval.length();
+        let own = self.anal_domain;
+        if self.inside_out || own == interval || own.length() <= 0.0 {
+            return Ok(());
+        }
+        if !length.is_finite() || length <= EFF_ZERO {
+            return Ok(());
+        }
+        let start = self.evaluate_step_point(own.min());
+        self.scale *= own.length() / length;
+        self.point = start - interval.min() * self.scale * self.vector;
+        self.anal_domain = interval;
+        self.make_nurb_owned(None)
+    }
+
     /// Trims the line to `trim_interval` (NURB domain, not snapped) (`Trim`): the
     /// analytic domain becomes the STEP image of the interval, the NURB is rebuilt and
     /// reparameterised to `trim_interval`. Nothing happens when the natural interval

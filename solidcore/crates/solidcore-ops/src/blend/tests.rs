@@ -489,20 +489,21 @@ fn a_paired_riser_is_built_only_where_it_is_asked_for() {
 }
 
 /// (solidcraft#38487) A blend refused for its pieces missing each other is tried again, at the
-/// looser tolerance, unless it is known to be too large for its faces, which is asked once, after
-/// the first refusal and of such a refusal only. Counted in tries, each with the state it ran in.
+/// looser tolerance, unless a face is carried on and it is known to be too large for its faces,
+/// which is asked once, after the first refusal and of such a refusal only. Counted in tries, each
+/// with the state it ran in.
 #[test]
 fn a_refused_blend_is_tried_looser_unless_it_is_known_not_to_fit() {
     let tries = |past: bool, refusal: Error| {
         let ran = std::cell::RefCell::new(Vec::new());
-        let asked = std::cell::Cell::new(false);
+        let asked = std::cell::Cell::new(0);
         let made: Result<()> = or_at_a_looser_tolerance(
             || {
                 ran.borrow_mut().push(tolerance_try());
                 Err(refusal.clone())
             },
             || {
-                asked.set(true);
+                asked.set(asked.get() + 1);
                 Ok(past)
             },
         );
@@ -511,12 +512,17 @@ fn a_refused_blend_is_tried_looser_unless_it_is_known_not_to_fit() {
         (ran.into_inner(), asked.get())
     };
     let (first, looser) = (ToleranceTry::First, ToleranceTry::Looser);
-    assert_eq!(tries(false, Error::NotSolid), (vec![first, looser], true));
-    assert_eq!(tries(true, Error::NotSolid), (vec![first], true));
-    assert_eq!(tries(true, Error::NoRoom), (vec![first], false), "no miss");
-    let stopped: Result<()> =
-        or_at_a_looser_tolerance(|| Err(Error::NotSolid), || Err(Error::Cancelled));
-    assert_eq!(stopped, Err(Error::Cancelled), "a stop is a stop");
+    on_a_carried_face(|| {
+        assert_eq!(tries(false, Error::NotSolid), (vec![first, looser], 1));
+        assert_eq!(tries(true, Error::NotSolid), (vec![first], 1));
+        assert_eq!(tries(true, Error::NoRoom), (vec![first], 0), "no miss");
+        let stopped: Result<()> =
+            or_at_a_looser_tolerance(|| Err(Error::NotSolid), || Err(Error::Cancelled));
+        assert_eq!(stopped, Err(Error::Cancelled), "a stop is a stop");
+    });
+    // on the body itself it is tried again whatever its size, and the question is not asked
+    assert!(!on_a_carried_face_now(), "put back");
+    assert_eq!(tries(true, Error::NotSolid), (vec![first, looser], 0));
 }
 
 /// (solidcraft#38487) What is known not to fit. A floor 5 wide (y 0 to 5, at z 4) at the foot of a
@@ -564,4 +570,87 @@ fn a_lone_fill_is_past_its_faces_only_beyond_the_room_beside_its_edge() {
     let rim = at(&sunk, [-6.0, 0.0, 4.0]);
     let closed = lone_fill_past_its_faces(&sunk, None, Blend::Curvature, &[rim], &[6.5]);
     assert_eq!(closed, Ok(false));
+}
+
+/// The ledge's concave foot and a convex edge meet at its end. Even when the
+/// blend is refused, separating them would discard their corner construction.
+#[test]
+fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
+    let slab = crate::make_box([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]).unwrap();
+    let riser = crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let body = crate::boolean::boolean(slab, riser, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let picks = measure_body("shared_vertex_picks", &body, |k, b| {
+        let edges = b.edge_list().to_vec();
+        for (i, &a) in edges.iter().enumerate() {
+            let ca = is_concave_edge(k, b, a)?;
+            let (a0, a1) = edge::start_end_vertices(b, a)?;
+            for (j, &z) in edges.iter().enumerate().skip(i + 1) {
+                let (z0, z1) = edge::start_end_vertices(b, z)?;
+                if ca != is_concave_edge(k, b, z)?
+                    && [a0, a1]
+                        .iter()
+                        .flatten()
+                        .any(|v| [z0, z1].contains(&Some(*v)))
+                {
+                    return Ok(Ok::<_, Error>(Some([i, j])));
+                }
+            }
+        }
+        Ok(Ok(None))
+    })
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let before = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let asked = Asked {
+            order: None,
+            edges: &edges,
+            each: &[100.0; 2],
+            edge_turns: &[],
+            split: SplitEnds::No,
+        };
+        for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
+            for alone in [false, true] {
+                let made = sides_in_turns(&body, asked, BlendOptions::default(), sides, alone);
+                assert!(made.unwrap().is_none());
+            }
+        }
+    }
+    let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    assert_eq!(before, after);
+}
+
+/// A 1 high boss with only its top rounded, at the wall's height too: the foot is still a
+/// crease, the top edge is gone.
+#[test]
+fn an_edge_left_on_a_crease_is_seen_and_a_rounded_one_is_not() {
+    let plate = crate::make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 5.0]).unwrap();
+    let boss = crate::make_cylinder([0.0; 3], 12.0, 6.0).unwrap();
+    let part = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let [top, foot] = [6.0, 5.0].map(|z| {
+        measure_body("boss_rim", &part, |k, b| {
+            let q = Vec3::new(0.0, -12.0, z);
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if runs_through(k, b, e, (q, 1e-6))? {
+                    return Ok(Ok::<_, Error>(Some(i)));
+                }
+            }
+            Ok(Ok(None))
+        })
+        .unwrap()
+        .unwrap()
+        .unwrap()
+    });
+    for r in [0.5, 1.0] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &[top], &[r], &[], Corners::Filled).unwrap();
+        assert!(left_sharp(&part, &[foot], &out).unwrap(), "{r}");
+        assert!(left_sharp(&part, &[top, foot], &out).unwrap(), "{r}");
+        assert!(!left_sharp(&part, &[top], &out).unwrap(), "{r}");
+    }
 }

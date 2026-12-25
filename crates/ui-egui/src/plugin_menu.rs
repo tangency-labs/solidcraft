@@ -83,10 +83,16 @@ pub(crate) struct State {
     previewed: Option<u64>,
 }
 
+/// How long a panel's run is under way before it shows as an operation: a quick one (most field
+/// changes) would only flash a row (#33497).
+const PANEL_RUN_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
 /// A docked panel's action in the control queue (#22032): the design it was queued on, and the
 /// revision the run left it at, which a form the action asks for with `forms.open` opens against.
 struct PanelRun {
     serial: u64,
+    /// When the panel asked for it ([`quiet_panel_run`]).
+    asked: web_time::Instant,
     session: u64,
     reply: std::sync::mpsc::Receiver<Value>,
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
@@ -3219,14 +3225,32 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
-    app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
+    app.plugin_menu.panel_runs.push(PanelRun {
+        serial: request.serial,
+        asked: web_time::Instant::now(),
+        session: app.session.uid,
+        reply,
+        source_guard: None,
+        received: None,
+    });
     app.control_held.push_back(request);
     Ok(())
+}
+
+/// Whether this queued request came from a panel in the active design.
+pub(crate) fn is_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.session == app.session.uid)
 }
 
 /// Whether a request is a run the user started from the Plugins menu, not an agent's.
 pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
     app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
+}
+
+/// Whether the request with this serial is a panel's run asked for too recently to show as an
+/// operation, waiting or running.
+pub(crate) fn quiet_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.asked.elapsed() < PANEL_RUN_SHOWN_AFTER)
 }
 
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if
@@ -3569,38 +3593,42 @@ fn docked_card<'a>(
     let grow_key = window_id.with("label_grow");
     let label_grow = ctx.data(|d| d.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - t.form_card_width).max(0.0));
     // The card also widens so its dropdowns show their longest choice in full, up to twice a
-    // card (#30979). The dropdowns say each pass how much they lack (or have to spare) at the
-    // width they were drawn; that is added to all the growth the card had then, so the card
-    // settles a frame later and narrows again when the long choices go. All of it, not the
-    // choices' part alone: a wider card has a wider basis for its label column and asks for less
-    // label growth, and the choices' part then makes up the difference (#32575).
-    let grown_key = window_id.with(CARD_GROWN);
-    let grown = ctx.data(|d| d.get_temp::<f32>(grown_key)).unwrap_or(0.0);
-    let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
+    // card (#30979). The card publishes the absolute width needed from text metrics rather than
+    // a per-frame delta, so long labels and fractional display scales settle without oscillating.
+    let choice_width = ctx.data(|d| d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key))).unwrap_or(0.0);
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
-    let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
+    let choice_grow = (choice_width - (t.form_card_width + label_grow)).clamp(0.0, t.form_card_width.min(room));
     let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
     let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
-    ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
+    ctx.data_mut(|d| d.insert_temp(window_id.with(CARD_GROWN), width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
-        .grow_label(grow_key);
+        .grow_label(grow_key, t.form_card_width);
     Some((panel, drag_key, moved, docked))
 }
 
 /// Where a docked card keeps how much wider than a plain card it was last drawn.
 const CARD_GROWN: &str = "card_grown";
 
-/// After a docked card is drawn: ask for another frame while its width still changes from frame
-/// to frame. Only the pass that is shown counts: one that egui draws again can have another width.
+/// After a docked card is drawn: ask for another frame while its width or dropdown requirement
+/// still changes from frame to frame. Only the pass that is shown counts: one that egui draws
+/// again can have another width.
 fn settle_docked_card(ctx: &egui::Context, window_id: egui::Id) {
     if ctx.will_discard() {
         return;
     }
+    let t = solidcraft_theme::Tokens::get();
+    let grow_key = window_id.with("label_grow");
     let shown_key = window_id.with("card_grown_shown");
-    let (grown, shown) = ctx.data(|d| (d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0), d.get_temp::<f32>(shown_key)));
-    if shown.is_none_or(|shown| (grown - shown).abs() > 0.5) {
-        ctx.data_mut(|d| d.insert_temp(shown_key, grown));
+    let (grown, choice, shown) = ctx.data(|d| {
+        (
+            d.get_temp::<f32>(window_id.with(CARD_GROWN)).unwrap_or(0.0),
+            d.get_temp::<f32>(ui_kit::Panel::choice_width_key(grow_key)).unwrap_or(0.0).max(t.form_card_width),
+            d.get_temp::<(f32, f32)>(shown_key),
+        )
+    });
+    if shown.is_none_or(|(shown_grown, shown_choice)| (grown - shown_grown).abs() > 0.5 || (choice - shown_choice).abs() > 0.5) {
+        ctx.data_mut(|d| d.insert_temp(shown_key, (grown, choice)));
         ctx.request_repaint();
     }
 }
