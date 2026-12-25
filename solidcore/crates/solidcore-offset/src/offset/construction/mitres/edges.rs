@@ -2398,8 +2398,17 @@ fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<(Point3, f64)>>> {
 /// rail collapsed onto an apex has none) and which the kernel's face caches would otherwise
 /// subdivide. Its frame is the first point, the direction to the point furthest from it and the
 /// square direction towards the point furthest off that line; its domain is the points' box in
-/// that frame widened by `tol`, so it covers every trim; it carries its NURB (the bilinear net
-/// over the domain).
+/// that frame widened by a quarter of the net's extent, so it covers every trim with room for
+/// the closedness check; it carries its NURB (the bilinear net over the domain).
+///
+/// The room is what lets [`curve_on_surfaces`] prove an edge that runs along the box's border
+/// (one side of a corner step's triangle always does): the check encloses each piece of the edge
+/// in a box along the world's axes and counts how far that box reaches past the domain. With only
+/// `tol` of room, an edge askew to those axes had to be cut into pieces about `tol` long, more
+/// than the check may examine, and the corner was refused
+/// (`a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner` in solidcore-ops). No
+/// two of the points are further apart than twice the extent and the check starts from sixteenths
+/// of an edge, so a straight edge's boxes reach at most an eighth of the extent past it.
 ///
 /// # Errors
 ///
@@ -2450,7 +2459,8 @@ fn plane_of_ruled_net(net: &[(Point3, f64)], tol: f64) -> Result<Option<(Surface
         let (u, v) = (d.dot(x), d.dot(y));
         (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
     }
-    let domain = Extent2d::from_bounds(u0 - tol, v0 - tol, u1 + tol, v1 + tol);
+    let room = tol + 0.25 * len;
+    let domain = Extent2d::from_bounds(u0 - room, v0 - room, u1 + room, v1 + room);
     let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
     plane.make_nurb()?;
     Ok(Some((Surface::from(plane), bound)))
