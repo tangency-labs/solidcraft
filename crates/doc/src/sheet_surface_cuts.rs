@@ -2533,19 +2533,23 @@ fn keeps_bends(stretches: &[Stretch], now: &Body, across: &[Region2]) -> std::re
 /// fiber the flat still holds is not looked at: the strip a cut leaves hanging on one side of a
 /// bend lies flat in `built` (a tab), and is not where it stood in `now`.
 fn kept_bends(read: &Read, now: &Body, built: &Body, regions: &[Region2]) -> std::result::Result<(), String> {
-    let clear = |p: Vec2| read.across.iter().all(|r| !region_holds(r, p) && outline_gap(r, p) > GRAIN);
     for s in &read.stretches {
         let mut lost: Vec<_> = s.fibers.iter().filter(|(p, _)| !regions.iter().any(|r| region_holds(r, *p))).collect();
         let whole = lost.len() == s.fibers.len();
         if !whole {
-            lost.retain(|(p, _)| clear(*p));
+            lost.retain(|(p, _)| !read.across.iter().any(|r| region_holds(r, *p)));
         }
         if lost.is_empty() {
             continue;
         }
-        let Some(left) = Stretch::standing(lost.into_iter(), now)? else { continue };
+        let Some(mut left) = Stretch::standing(lost.into_iter(), now)? else { continue };
+        // How far off the outlines a fiber lies comes last, for the few that are left: it takes the
+        // longest, and a pattern has hundreds of outlines.
+        if !whole {
+            left.retain(|(p, _)| read.across.iter().all(|r| outline_gap(r, *p) > GRAIN));
+        }
         let stood = left.len();
-        if Stretch::standing(left.into_iter(), built)?.is_some_and(|f| f.len() < stood) {
+        if stood > 0 && Stretch::standing(left.into_iter(), built)?.is_some_and(|f| f.len() < stood) {
             return Err(took(&if whole { s.bend.clone() } else { format!("part of {}", s.bend) }));
         }
     }
