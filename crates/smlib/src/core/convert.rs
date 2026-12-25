@@ -1272,7 +1272,7 @@ struct Shape {
 const MAX_TOPOLOGY: i64 = 999_000;
 /// `NL_MAXDEG + 1`.
 const MAX_ORDER: i64 = 18;
-const MAX_VALUE: f64 = 1.0e9;
+pub(crate) const MAX_VALUE: f64 = 1.0e9;
 const MAX_FLAT_LEN: i64 = 1 << 27;
 
 fn bits(v: &[i64]) -> bool {

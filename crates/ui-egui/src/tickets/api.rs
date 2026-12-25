@@ -132,29 +132,12 @@ fn text(v: &Value, key: &str) -> Option<String> {
 
 // ---- report drafts (no account needed) --------------------------------------------------------
 
-/// This computer's name, for the sign-in's name on the server; None where it isn't known.
-pub fn hostname() -> Option<String> {
-    #[cfg(target_arch = "wasm32")]
-    {
-        None
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        let name =
-            std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok().or_else(|| std::fs::read_to_string("/etc/hostname").ok())?;
-        let name: String = name.trim().chars().filter(|c| !c.is_control()).take(100).collect();
-        (!name.is_empty()).then_some(name)
-    }
-}
-
 /// A report draft for `ticket` (the same fields as a ticket): the server keeps it for 24 hours
-/// and its page, opened in the browser, files it once the person signs in and confirms.
+/// and its page, opened in the browser, files it once the person signs in and confirms. Nothing
+/// about the person or the computer is added here: a report holds what its dialog names.
 pub fn create_draft(ticket: &Value) -> Request {
     let mut body = ticket.clone();
     body["client_id"] = json!(CLIENT_ID);
-    if let Some(host) = hostname() {
-        body["hostname"] = json!(host);
-    }
     request("POST", "/api/drafts", None, Some(body))
 }
 
