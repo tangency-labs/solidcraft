@@ -2494,12 +2494,12 @@ fn solve_line_root(
     // square to one rim passes the other rim, or its extension, and the grid's point nearest the
     // *line* can be there however little the net moved, a groove's width off (solidcraft#40439). A
     // start carried on from a distant piece in `interval_maximum`'s heap can lead there too, or
-    // round a closed net. So with no root carried, or where `|tau|` jumps far past the carried
-    // root's, Newton also starts from the net's point nearest the edge's, and the nearer crossing
-    // is kept.
+    // round a closed net. So with no root carried on an open net, or where `|tau|` jumps far past
+    // the carried root's, Newton also starts from the net's point nearest the edge's, and the
+    // nearer crossing is kept. (A closed net's first search is left as it was: its walls build.)
     let jumps = match (carried, root) {
         (Some([_, _, tau_g]), Some([_, _, tau_r])) => tau_r.abs() > tau_g.abs() * 2.0 + 1e-3,
-        (None, _) => true,
+        (None, _) => !net.is_closed(),
         (Some(_), None) => false,
     };
     if jumps {
