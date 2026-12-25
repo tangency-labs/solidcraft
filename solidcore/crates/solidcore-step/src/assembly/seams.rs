@@ -3763,7 +3763,10 @@ impl Assembly<'_> {
     /// with a vertex at each end. Left as the line between the two points, it slants across the
     /// surface's seam by that hair, so the vertex that is off the seam line is a vertex "near the
     /// seam" to SMLib's check ("Face Near missing Seam"), which the isoline's end vertices are
-    /// not. The vertex's tolerance is raised to cover its move and the ends of the edges that
+    /// not. The same holds of a seam that is an arc: a sphere's or a torus's meridian is drawn
+    /// through one of the two vertices and leaves the other beside it by the hair, and so is a
+    /// torus's circle about its axis (`d` = 1, between rims round its tube).
+    /// The vertex's tolerance is raised to cover its move and the ends of the edges that
     /// already meet it, as a new edge's covers its gap.
     /// A vertex already on the ruling (to 1e-10 mm), or one the surface cannot place there, stays as it is,
     /// and so does one whose move would put an end of an edge at it over [`super::MAX_TOLERANCE`] away.
@@ -3801,6 +3804,17 @@ impl Assembly<'_> {
         Ok(())
     }
 
+    /// Whether a seam ends at vertex `v`: an edge some loop uses twice, the file's own or one made
+    /// for a face before. Moving `v` would leave that seam beside its vertex.
+    fn ends_a_seam(&self, v: u32) -> bool {
+        self.faces.iter().flat_map(|f| f.loops.iter()).any(|l| {
+            let Bound::Edges(es) = l else { return false };
+            es.iter().enumerate().any(|(i, &(e, _))| {
+                self.edges.get(e as usize).is_some_and(|x| x.vertices.contains(&v)) && es.iter().skip(i + 1).any(|&(other, _)| other == e)
+            })
+        })
+    }
+
     /// Join loops `la` (running +u) and `lb` (running −u) of face `fi` by a seam.
     fn band_seam(&mut self, fi: usize, la: usize, lb: usize, ax: &Axis, eval: &SurfaceEval, splits: &mut usize) -> R<()> {
         // The parameter the loops wind in: u, or v round a torus's tube.
@@ -3815,8 +3829,8 @@ impl Assembly<'_> {
             return Err("loop reference".into());
         };
         let (a_es, b_es) = (a_es.clone(), b_es.clone());
-        // Angles agree within the tolerance at the radius they are at.
-        let close = |s: &Self, va: u32, vb: u32| -> R<bool> {
+        // How far apart two vertices are in angle, at the radius they are at.
+        let apart = |s: &Self, va: u32, vb: u32| -> R<f64> {
             let (ua, ub) = (angle(s, va)?, angle(s, vb)?);
             let r = match &ax.kind {
                 // Round the tube the angle is the tube's, at the tube's radius at most.
@@ -3829,8 +3843,10 @@ impl Assembly<'_> {
                     (p - ax.z * p.dot(ax.z)).len()
                 }
             };
-            Ok(wrap(ua - ub).abs() * r <= s.tol)
+            Ok(wrap(ua - ub).abs() * r)
         };
+        // Angles agree within the tolerance.
+        let close = |s: &Self, va: u32, vb: u32| -> R<bool> { Ok(apart(s, va, vb)? <= s.tol) };
         // A face that winds round its axis more than a turn (a thread's crest between its two
         // helices, run on into the plain cylinder past the thread's end): one of its loops,
         // followed from its start, goes round more than once, so it reaches every angle more than
@@ -3920,13 +3936,26 @@ impl Assembly<'_> {
             }
         }
         if let Some((i, j)) = pair {
-            if ax.kind == Kind::Ruled {
-                let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
+            // The seam runs through both vertices only where they are at one angle: one of them is
+            // moved to the other's. The one nearer a quarter line stays, unless a seam of another
+            // face ends at one of them alone: that one stays, or its seam would be left beside it.
+            let (va, vb) = (self.start(*a_es.get(i).ok_or("loop reference")?)?, self.start(*b_es.get(j).ok_or("loop reference")?)?);
+            let ruled = ax.kind == Kind::Ruled;
+            let hair = apart(self, va, vb)? > 1e-10;
+            if ruled || hair {
                 let off_quarter = |u: f64| (u - (u / FRAC_PI_2).round() * FRAC_PI_2).abs();
-                if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) {
-                    self.seat_on_ruling(vb, va, d, eval)?;
-                } else {
-                    self.seat_on_ruling(va, vb, d, eval)?;
+                let nearer = if off_quarter(angle(self, vb)?) < off_quarter(angle(self, va)?) { (vb, va) } else { (va, vb) };
+                let held = if hair { (self.ends_a_seam(va), self.ends_a_seam(vb)) } else { (false, false) };
+                let seat = match held {
+                    (true, false) => Some((va, vb)),
+                    (false, true) => Some((vb, va)),
+                    // Moved either way, one seam gains what another loses; an arc then stays as
+                    // the file has it.
+                    (true, true) if !ruled => None,
+                    _ => Some(nearer),
+                };
+                if let Some((stays, moved)) = seat {
+                    self.seat_on_ruling(stays, moved, d, eval)?;
                 }
             }
             return self.join_by_seam(fi, la, lb, i, j, ax, eval);

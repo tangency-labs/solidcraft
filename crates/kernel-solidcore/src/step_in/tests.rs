@@ -11770,6 +11770,79 @@ fn a_cylinder_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check
     }
 }
 
+/// A solid turned about z, its walls stacked: `walls[i]` (a surface about z, after the `#n` of its
+/// placement at the origin) between the circles `rims[i]` and `rims[i + 1]`, each `(z, radius,
+/// angle its one vertex is at)`, and a flat at either end. No wall has a seam in the file.
+fn stacked_walls(walls: &[(&str, &str)], rims: &[(f64, f64, f64)]) -> String {
+    let (up, down, x) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let mut w = Entities::default();
+    let mut edges = Vec::new();
+    for &(z, r, start) in rims {
+        let (c, s) = (start.det_cos(), start.det_sin());
+        let v = w.vertex([r * c, r * s, z]);
+        let a = w.axis([0.0, 0.0, z], up, [c, s, 0.0]);
+        let circle = w.add(format!("CIRCLE('',#{a},{r:?})"));
+        edges.push(w.add(format!("EDGE_CURVE('',#{v},#{v},#{circle},.T.)")));
+    }
+    let mut faces = Vec::new();
+    for (&(kind, radii), pair) in walls.iter().zip(edges.windows(2)) {
+        let a = w.axis([0.0; 3], up, x);
+        let surface = w.add(format!("{kind}('',#{a},{radii})"));
+        let bounds: Vec<String> = pair
+            .iter()
+            .zip(["T", "F"])
+            .map(|(e, way)| {
+                let o = w.add(format!("ORIENTED_EDGE('',*,*,#{e},.{way}.)"));
+                let l = w.add(format!("EDGE_LOOP('',(#{o}))"));
+                format!("#{}", w.add(format!("FACE_BOUND('',#{l},.T.)")))
+            })
+            .collect();
+        faces.push(w.add(format!("ADVANCED_FACE('',({}),#{surface},.T.)", bounds.join(","))));
+    }
+    for (normal, rim, edge, way) in [(down, rims[0], edges[0], false), (up, rims[rims.len() - 1], edges[edges.len() - 1], true)] {
+        let a = w.axis([0.0, 0.0, rim.0], normal, x);
+        let plane = w.add(format!("PLANE('',#{a})"));
+        faces.push(w.face(&[(edge, way)], plane));
+    }
+    w.solid(&faces)
+}
+
+/// A band of a ring (radii 10 and 5) and a band of a ball (radius 5), both between z = -3 and 3,
+/// whose two circles start `hair` radians apart, as a file that writes its numbers to 8 or 9
+/// digits has them. The seam added between the two start vertices is a meridian through one of
+/// them, and the other is put on it. Left beside it, it was a vertex near the seam to the
+/// kernel's check ("Face Near missing Seam"): the part came in as "needs repair", and Shell and
+/// Fillet refused it. In the stack the ring's upper circle bounds a cylinder too, whose third
+/// circle starts at angle 0: the cylinder's seam is seated on the vertex the ring's seam ends at,
+/// which stays.
+///
+/// By hand, with w² = 25 − z²: the ring's band holds π ∫ (10 + w)² dz from −3 to 3, which is
+/// π (600 + 20 (12 + 25 asin 0.6) + 132); the ball's π ∫ w² dz = 132 π; the cylinder of radius 14
+/// and height 3 holds 588 π.
+#[test]
+fn a_ring_or_ball_whose_circles_start_a_hair_apart_gets_a_seam_that_passes_the_check() {
+    use std::f64::consts::PI;
+    // asin 0.6
+    let ring = PI * (732.0 + 20.0 * (12.0 + 25.0 * 0.643_501_108_793_284_4));
+    let (torus, ball, tube) = (("TOROIDAL_SURFACE", "10.,5."), ("SPHERICAL_SURFACE", "5."), ("CYLINDRICAL_SURFACE", "14."));
+    for hair in [0.0, 3e-9, 1e-8, 1e-7] {
+        for (what, walls, rims, volume) in [
+            ("ring", vec![torus], vec![(-3.0, 14.0, 0.0), (3.0, 14.0, hair)], ring),
+            ("ball", vec![ball], vec![(-3.0, 4.0, 0.0), (3.0, 4.0, hair)], 132.0 * PI),
+            ("stack", vec![torus, tube], vec![(-3.0, 14.0, hair), (3.0, 14.0, 2.0 * hair), (6.0, 14.0, 0.0)], ring + 588.0 * PI),
+        ] {
+            let imp = step_import(&stacked_walls(&walls, &rims)).unwrap_or_else(|e| panic!("{what}, {hair}: {e}"));
+            assert_eq!(imp.bodies.len(), 1, "{what}, {hair}: {:?}", imp.warnings);
+            assert!(imp.bodies[0].closed, "{what}, {hair}: {:?}", imp.warnings);
+            assert!(!imp.warnings.iter().any(|w| w.contains("needs repair")), "{what}, {hair}: {:?}", imp.warnings);
+            let body = &imp.bodies[0].body;
+            assert_eq!(crate::validation::failing_check(body).unwrap(), crate::validation::Checked::Passed, "{what}, {hair}");
+            let m = measure(body).unwrap_or_else(|e| panic!("{what}, {hair}: {e}"));
+            assert!(rel(m.volume, volume) < 1e-6, "{what}, {hair}: volume {} for {volume}", m.volume);
+        }
+    }
+}
+
 #[test]
 fn a_failed_step_import_names_each_rejected_solid_despite_a_property_warning() {
     let text = format!(
