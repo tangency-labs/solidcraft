@@ -298,8 +298,9 @@ fn only_the_active_selection_field_looks_active() {
 #[test]
 fn the_keyboard_reaches_activates_and_clears_a_pick_field() {
     let mut h = make(Harness::new(), json!("Y"));
-    let before = serde_json::to_value(&*h.app.session.doc).unwrap();
     open(&mut h);
+    // As the open window has it: editing a feature rolls the history back to it.
+    let before = serde_json::to_value(&*h.app.session.doc).unwrap();
     let focused_rect = |h: &Harness| h.ctx.memory(|m| m.focused()).and_then(|id| h.ctx.read_response(id)).map(|r| r.rect);
     let on_field = |h: &Harness, label: &str| focused_rect(h).is_some_and(|r| crate::scenario::rect_of(&format!("dialog:field:{label}")) == Some(r));
     let key = |h: &mut Harness, name: &str, shift: bool| {
