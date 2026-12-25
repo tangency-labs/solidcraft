@@ -1545,6 +1545,20 @@ impl ComputedCommands {
         Preview::visible_world(&self.source, &self.computed, self.steps.iter().map(|step| step.reply.clone()).collect())
     }
 
+    /// Carry what is selected in `session` now through commands that selected nothing themselves:
+    /// a pick made while they ran stays, unless they removed what it names, and is no reason to
+    /// compute them again.
+    pub fn keep_live_selection(&mut self, session: &Session) {
+        let (source, computed) = (&mut self.source, &mut self.computed);
+        if computed.selection_all_bodies != source.selection_all_bodies || computed.selection != computed.surviving_picks(&source.selection) {
+            return;
+        }
+        computed.selection = computed.surviving_picks(&session.selection);
+        computed.selection_all_bodies = session.selection_all_bodies;
+        source.selection.clone_from(&session.selection);
+        source.selection_all_bodies = session.selection_all_bodies;
+    }
+
     fn selection_is_current(&self, session: &Session) -> bool {
         if session.selection == self.source.selection && session.selection_all_bodies == self.source.selection_all_bodies {
             return true;
@@ -1659,6 +1673,9 @@ pub struct Session {
     /// builds the edited feature itself at its own place right after, so building the
     /// constructor's temporary copy too would build the same round twice.
     pub(crate) construct_only: bool,
+    /// A new feature, or a feature edit, whose build fails is kept in the timeline in its failed
+    /// state instead of being refused ([`Session::set_keep_failed_features`]).
+    pub(crate) keep_failed_features: bool,
     /// Sketch feature being edited (sketch mode).
     pub active_sketch: Option<u64>,
     pub sketching_view: Option<u64>,
@@ -1926,7 +1943,7 @@ pub struct Session {
     /// A design's refresh shows its results without waiting for the SMLib checks of its last
     /// features ([`Session::set_background_checks`]). Never a copy's.
     background_checks: bool,
-    /// An insert waits for SMLib's check of the parts it read and answers with what it found
+    /// An insert or an open waits for SMLib's check of the parts it read and answers with what it found
     /// ([`Session::set_answers_import_checks`]). A design's own session does; a copy does not.
     answers_import_checks: bool,
     /// `timeline.edit` leaves the design to be evaluated with the edits after it
@@ -2015,6 +2032,9 @@ pub struct Session {
     /// For each Surface Chamfer in [`Self::clipboard`], the feature that made the surface whose frame
     /// its `up` is in, and the way from that frame to the one the surface was made in (#38421).
     pub(crate) clipboard_ups: std::collections::BTreeMap<u64, (u64, solidcraft_doc::Mat)>,
+    /// The design [`Self::clipboard`] was copied from, as it was then: what its bodies have been
+    /// renamed to since is read from the two designs (#39383).
+    pub(crate) clipboard_doc: Option<Arc<Document>>,
     /// Sketch geometry copied with `sketch.copy` (pasted by `sketch.paste`).
     pub sketch_clipboard: Option<cmd::sketch_clipboard::SketchClip>,
     /// Resolved appearance copied by appearance.copy; transient, outside design/history.
@@ -2949,6 +2969,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -3064,6 +3085,7 @@ impl Session {
             history_traversals: 0,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,
@@ -3848,6 +3870,22 @@ impl Session {
         self.selection_all_bodies = false;
     }
 
+    /// `picks` without those naming a feature, placement, joint origin or body this design no
+    /// longer has.
+    pub(crate) fn surviving_picks(&self, picks: &[Sel]) -> Vec<Sel> {
+        let world = picks.iter().any(|pick| pick.body_name().is_some()).then(|| self.world_state().ok()).flatten();
+        let survives = |pick: &&Sel| match pick {
+            Sel::Feature { id } => self.doc.feature(*id).is_some(),
+            Sel::Occurrence { path } => self.occurrence_placement(path).is_ok(),
+            Sel::JointOrigin { name } => self.doc.assembly.origins.iter().any(|origin| origin.name == *name),
+            other => match (other.body_name(), &world) {
+                (Some(name), Some(world)) => world.body(name).is_some(),
+                _ => true,
+            },
+        };
+        picks.iter().filter(survives).cloned().collect()
+    }
+
     /// Whether anything is selected: a list of items or the whole-body scope.
     pub fn has_selection(&self) -> bool {
         !self.selection.is_empty() || self.all_bodies_selected()
@@ -4103,6 +4141,51 @@ impl Session {
         self.body_frames().iter().find(|(world, ..)| world == name).map(|(_, own, _)| own.clone())
     }
 
+    /// The model's own body ([`Self::own_body_name`]) each of `names` that is only a placed copy's
+    /// name means. The others, a body's own name or no body's, are not in the map.
+    pub(crate) fn own_bodies_of_copies<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashMap<String, String> {
+        let st = self.model.state();
+        let own: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        let copies: std::collections::HashSet<&str> = names.into_iter().filter(|name| !own.contains(name)).collect();
+        let mut out: std::collections::HashMap<String, Option<String>> = std::collections::HashMap::new();
+        if copies.is_empty() {
+            return Default::default();
+        }
+        for (world, own, _) in self.body_frames().iter().filter(|(world, ..)| copies.contains(world.as_str())) {
+            // Two placements can show different bodies under one name: it means neither of them.
+            out.entry(world.clone())
+                .and_modify(|had| {
+                    if had.as_ref() != Some(own) {
+                        *had = None;
+                    }
+                })
+                .or_insert_with(|| Some(own.clone()));
+        }
+        out.into_iter().filter_map(|(world, own)| Some((world, own?))).collect()
+    }
+
+    /// Those of `names` whose body is locked, on the placement that shows it so or on another one:
+    /// a delete takes a body from all of them.
+    pub fn locked_on_any_placement<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> std::collections::HashSet<String> {
+        let locked = &self.visibility.locked_bodies;
+        if locked.is_empty() {
+            return Default::default();
+        }
+        let names: Vec<&str> = names.into_iter().collect();
+        let copies = self.own_bodies_of_copies(names.iter().copied().chain(locked.iter().map(String::as_str)));
+        let own = |name: &str| copies.get(name).cloned().unwrap_or_else(|| name.to_string());
+        let locked: std::collections::HashSet<String> = locked.iter().map(|name| own(name)).collect();
+        names.into_iter().filter(|name| locked.contains(&own(name))).map(str::to_string).collect()
+    }
+
+    /// Each of `names` as the model's own body it means, each body once: two placements of a part
+    /// show one body. A name that means no body stays as it is given.
+    pub(crate) fn own_body_names(&self, names: Vec<String>) -> Vec<String> {
+        let copies = self.own_bodies_of_copies(names.iter().map(String::as_str));
+        let mut seen = std::collections::HashSet::new();
+        names.into_iter().map(|name| copies.get(&name).cloned().unwrap_or(name)).filter(|name| seen.insert(name.clone())).collect()
+    }
+
     /// Trims the spaces around each body name in `params` that names no body as it is given and
     /// does without them: a body is made without them (`body_name: " Lid "` makes `Lid`), so a
     /// script that names it as it wrote it keeps working, and the features it adds store the name
@@ -4244,6 +4327,16 @@ impl Session {
         self.background_checks = on;
     }
 
+    /// Keep a new feature, or a feature edit, whose build fails (#34504): the command adds or
+    /// changes the feature in its failed state, as a feature that fails on rebuild is kept, and
+    /// its reply gives the failure in `error`, instead of refusing it and leaving the design as
+    /// it was. Its scratch copies keep it. Off (the default) everywhere; a window sets it only
+    /// on the copy a feature dialog's OK computes on, with Preferences › General › Crash reports
+    /// › Allow acceptance of failed features on.
+    pub fn set_keep_failed_features(&mut self, on: bool) {
+        self.keep_failed_features = on;
+    }
+
     /// Let `timeline.edit` change the design without evaluating it, for a run of edits a batch
     /// evaluates once: the last edit of the run, sent with this off, evaluates the design and
     /// fails if any edit of the run left its feature failing. An edit whose picks read the model
@@ -4290,17 +4383,19 @@ impl Session {
         self.background_checks
     }
 
-    /// Let `file.insert_step` wait for SMLib's check of the parts it read, which runs on after
-    /// the read (#17697), and name in its warnings each part the check finds needs repair. On by
+    /// Let `file.insert_step` and `doc.open` wait for SMLib's check of the parts they read, which
+    /// runs on after the read (#17697), so the next command works on the parts the check healed,
+    /// and name in the warnings of a file's import each part the check finds needs repair. On by
     /// default for a design's own session (scripts, the CLI, agents' commands and tests), off for
-    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert.
+    /// a copy ([`Session::scratch`]): a window's file loader turns it on for an agent's insert or
+    /// open. An open replaces the session's design, and with it this choice by the default.
     pub fn set_answers_import_checks(&mut self, on: bool) {
         self.answers_import_checks = on;
     }
 
-    /// Whether an insert answers with what SMLib's check of its parts found
+    /// Whether an insert or an open answers with what SMLib's check of its parts found
     /// ([`Session::set_answers_import_checks`]). Never while refreshes leave checks running
-    /// ([`Session::set_background_checks`]): a window's own insert shows at the speed of the read.
+    /// ([`Session::set_background_checks`]): a window's own insert or open shows at the speed of the read.
     pub fn answers_import_checks(&self) -> bool {
         self.answers_import_checks && !self.background_checks
     }
@@ -7074,6 +7169,7 @@ impl Session {
             redo_watch: Some(redo_watch),
             redefining: None,
             construct_only: false,
+            keep_failed_features: self.keep_failed_features,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
@@ -7198,6 +7294,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: self.clipboard.clone(),
             clipboard_ups: self.clipboard_ups.clone(),
+            clipboard_doc: self.clipboard_doc.clone(),
             sketch_clipboard: self.sketch_clipboard.clone(),
             appearance_clipboard: self.appearance_clipboard.clone(),
             foreign_copy: self.foreign_copy.clone(),
@@ -7368,6 +7465,7 @@ impl Session {
             redo_watch: None,
             redefining: None,
             construct_only: false,
+            keep_failed_features: false,
             active_sketch: None,
             sketching_view: None,
             view_context: ViewContext::default(),
@@ -7488,6 +7586,7 @@ impl Session {
             history_traversals: self.history_traversals,
             clipboard: Vec::new(),
             clipboard_ups: Default::default(),
+            clipboard_doc: None,
             sketch_clipboard: None,
             appearance_clipboard: None,
             foreign_copy: None,
@@ -9297,6 +9396,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         param_comments,
         materials,
         file_materials,
+        kept_faces,
         print_faces,
         plugin_screens,
         collision_shapes,
@@ -9375,6 +9475,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *param_comments == b.param_comments
         && *materials == b.materials
         && *file_materials == b.file_materials
+        && *kept_faces == b.kept_faces
         && *print_faces == b.print_faces
         && *plugin_screens == b.plugin_screens
         && *collision_shapes == b.collision_shapes

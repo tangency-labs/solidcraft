@@ -8481,6 +8481,73 @@ fn a_picked_fillet_moves_with_both_faces_it_rolls_on_about_its_own_axis() {
     );
 }
 
+/// [`block`] with a slot from x = 12 to 16, 5 deep and 5 back from its front y = 0, which cuts
+/// the front's top edge into a stretch of 12 and one of 14. The top is 600 - 20, its loop
+/// 110 long. 10 faces, 24 edges and 16 vertices, three edges at each.
+fn slotted_block() -> Body {
+    let slot = make_box([12.0, -1.0, 5.0], [4.0, 6.0, 6.0]).unwrap();
+    crate::boolean::boolean(block(), slot, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap()
+}
+
+/// Rounds round one stretch of the slotted front edge and on round a corner of the top come off
+/// together, and the top and the front then meet along both stretches: only the stretch that was
+/// round is rounded again (solidcraft#38796; the other one was rounded too, with no message, and
+/// one with a round of another radius was refused). The top of [`slotted_block`] moved by `d`.
+///
+/// The slotted block is 600 (10 + d) - 20 (5 + d). A round of radius r takes (1 - pi/4) r^2 off
+/// per length, and at a corner of the top two of them overlap in a mitre: at the height where
+/// each is s = r - sqrt(r^2 - u^2) wide, the square s^2 is counted twice, in all the integral of
+/// s^2 over u from 0 to r, (5/3 - pi/2) r^3. At an inside corner (the slot's back) the two run on
+/// to their mitre and s^2 is missing instead.
+#[test]
+fn only_the_stretch_that_was_round_is_rounded_again_when_the_top_moves() {
+    all_fixes();
+    let round = |b: &Body, at: &[[f64; 2]], r: f64| {
+        let edges: Vec<usize> = at.iter().map(|&[x, y]| edge_at(b, [x, y, 10.0])).collect();
+        let sizes = vec![r; edges.len()];
+        blend(b, Blend::Round, &edges, &sizes, &[], Corners::Filled).unwrap();
+    };
+    let (edge, mitre) = (1.0 - PI / 4.0, 5.0 / 3.0 - PI / 2.0);
+    // the front's left stretch and the left side's edge
+    let left = [[6.0, 0.0], [0.0, 10.0]];
+    for d in [2.0, -1.0] {
+        let sharp = 600.0 * (10.0 + d) - 20.0 * (5.0 + d);
+        let top = [[20.0, 15.0, 10.0]];
+
+        // 12 + 20 of radius 1, one corner: 2 faces, and at the slot, the corner and the back one
+        // vertex more each
+        let b = slotted_block();
+        round(&b, &left, 1.0);
+        let both = sharp - edge * 32.0 + mitre;
+        moved_to(&b, &top, d, both, [12, 29, 19]);
+
+        // the right stretch 1.5, square at both its ends
+        let b = slotted_block();
+        round(&b, &left, 1.0);
+        round(&b, &[[23.0, 0.0]], 1.5);
+        moved_to(&b, &top, d, both - edge * 2.25 * 14.0, [13, 32, 21]);
+
+        // every edge of the top but the right stretch 0.5: 110 - 14 long, four outside corners
+        // (one at the slot's mouth) and two inside ones; the rounds at the ends of the right
+        // stretch take its ends
+        let b = slotted_block();
+        let loop_but_one = [
+            [6.0, 0.0],
+            [0.0, 10.0],
+            [15.0, 20.0],
+            [30.0, 10.0],
+            [12.0, 2.5],
+            [14.0, 5.0],
+            [16.0, 2.5],
+        ];
+        round(&b, &loop_but_one, 0.5);
+        let off = edge * 0.25 * 96.0 - (4.0 - 2.0) * mitre * 0.125;
+        moved_to(&b, &top, d, sharp - off, [17, 39, 24]);
+    }
+}
+
 /// A picked round whose new radius would be zero is refused as an offset that collapses,
 /// naming the face, the distance and the radius it reaches: the fillet of
 /// [`l_prism_with_a_concave_fillet`] (radius 10) by -10 (into the body) has the radius
@@ -9328,6 +9395,59 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
     thicken(&sheet, -3.0, false).unwrap();
     let long = det::sqrt(10_100.0);
     let want = 13_500.0 + 141.0 * long - 1.8;
+    let got = volume(&sheet);
+    assert!(rel(got, want) < 1e-6, "{got} {want}");
+}
+
+/// tangency-labs/solidcraft#37149: the corner of
+/// [`a_skewed_corner_sheet_thickens_into_the_corner`] with its seam at 45 degrees to the side
+/// edges, which was refused where the slighter slant built: the moved sheet's corner step is a
+/// triangle with a side askew to the axes, and its plane had no room for the proof of that side.
+/// The floor is (0, 0), (60, 0), (60, 80), (0, 20), its area 60 * (20 + 80) / 2 = 3000; the wall
+/// stands 50 high on its slanted edge, of length L = 60 sqrt(2); thickened 3 into the corner.
+///
+/// The floor's part ends at the wall's inner face, 3 from the seam, over a strip as long as the
+/// seam (the side edges are parallel): (3000 - 3 L) * 3 = 9000 - 9 L. The wall's part is
+/// 50 * 3 * L = 150 L. At the end x = 60, over the 3 x 3 square the two share there, the end
+/// walls stop short of the seam's end as in that test, by 1 per unit for the slope 1 (there
+/// 1 / 10): each half (area 4.5, its centroid 2 from the zero side) leaves out 1 * 2 * 4.5 = 9.
+/// The end x = 0 is flush. In all 9000 + 141 L - 18.
+#[test]
+fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let p = [
+        [0.0, 0.0, 0.0],
+        [60.0, 0.0, 0.0],
+        [60.0, 80.0, 0.0],
+        [0.0, 20.0, 0.0],
+    ];
+    let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+        start: p[a],
+        end: p[b],
+    });
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = order(&prism);
+    let floor = face(&prism, &o, |bx| bx.max().z.abs() < 1e-6);
+    let wall = face(&prism, &o, |bx| (bx.min().y - 20.0).abs() < 1e-6);
+    let drop: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| i != floor && i != wall)
+        .collect();
+    let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+    thicken(&sheet, -3.0, false).unwrap();
+    assert!(
+        sheet.is_manifold_solid().unwrap(),
+        "the result must be a closed solid"
+    );
+    let want = 8_982.0 + 141.0 * 60.0 * det::sqrt(2.0);
     let got = volume(&sheet);
     assert!(rel(got, want) < 1e-6, "{got} {want}");
 }
@@ -10209,6 +10329,29 @@ fn every_other_offset_refusal_says_why_and_where() {
                 what: Unsoundness::VolumeUndecided,
             },
         ),
+        // a result with a face of no area or an edge with an empty interval (#35746)
+        (
+            O::Unsound {
+                what: K::FaceWithoutArea {
+                    surface: "cylinder",
+                },
+            },
+            None,
+            R::Unsound {
+                what: Unsoundness::FaceWithoutArea {
+                    surface: "cylinder",
+                },
+            },
+        ),
+        (
+            O::Unsound {
+                what: K::EdgeWithoutInterval,
+            },
+            None,
+            R::Unsound {
+                what: Unsoundness::EdgeWithoutInterval,
+            },
+        ),
         // a routine's own failure, so far only a phrase: its class, whether it is the kernel's
         // fault, and the kernel's words, as it said them when it arrived as text
         (
@@ -10869,6 +11012,177 @@ fn a_box_with_a_lofted_tunnel_shelled_passes_the_full_check() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// #38184's loft: a solid through two closed uniform cubic splines of 6 control points at two
+/// heights, its seam at the end of span `start` of both, built as Loft builds it.
+fn closed_spline_loft(sections: [(&[[f64; 2]; 6], f64); 2], start: usize) -> Body {
+    use crate::sweep::{loft_leaving, loft_runs, Curve, LoftCurve, LoftLeave, LoftRunSection};
+    let pieces = |p: &[[f64; 2]; 6], z: f64| -> Vec<LoftCurve> {
+        (0..6)
+            .map(|k| {
+                let at = |j: usize| p[(start + k + j) % 6];
+                let blend = |w: [f64; 4]| {
+                    let sum = |a: usize| (0..4).map(|j| w[j] * at(j)[a]).sum::<f64>() / 6.0;
+                    [sum(0), sum(1), z, 1.0]
+                };
+                LoftCurve {
+                    degree: 3,
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        blend([1.0, 4.0, 1.0, 0.0]),
+                        blend([0.0, 4.0, 2.0, 0.0]),
+                        blend([0.0, 2.0, 4.0, 0.0]),
+                        blend([0.0, 1.0, 4.0, 1.0]),
+                    ],
+                }
+            })
+            .collect()
+    };
+    let mut joins = vec![true; 6];
+    joins[0] = false;
+    let given = sections.map(|(p, z)| LoftRunSection {
+        pieces: pieces(p, z),
+        joins: joins.clone(),
+    });
+    let curves: Vec<Vec<Curve>> = loft_runs(&given, true, true)
+        .unwrap()
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|r| Curve::Nurbs {
+                    degree: r.curve.degree,
+                    points: r.curve.points,
+                    knots: r.curve.knots,
+                })
+                .collect()
+        })
+        .collect();
+    let b = loft_leaving(&curves, 1, true, [LoftLeave::default(); 2], false).unwrap();
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// Shells #38184's `loft` by `t` with its top open, its seam at the end of span `start`, and
+/// holds the result to the full check and to `want` mm^3.
+///
+/// The shell has 5 faces (the wall, its offset, the bottom, the cavity's floor, and the ring at
+/// the top) on 6 edges (the two walls' rims at both ends and their two seams) and 4 vertices
+/// (one on each rim, where its seam ends).
+///
+/// `want` is integrated apart from the kernel: with P(u, v) the ruled wall between the two
+/// splines and n its unit outward normal, the cavity is bounded by P - t n over t <= z <= h, so
+/// its volume is the integral over z of the section's area (1/2 the integral of x dy - y dx,
+/// v solved at each z by a fixed point; 8 Gauss points in z, the section's polygon at 200 and
+/// 400 points a span extrapolated). The loft's own volume, the same integral at t = 0, less it
+/// is the shell's.
+fn shells_wherever_its_seam_starts(
+    loft: ([[f64; 2]; 6], [[f64; 2]; 6]),
+    h: f64,
+    top: [f64; 3],
+    t: f64,
+    start: usize,
+    want: f64,
+) {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    session::set_thread_certify(false);
+    let b = closed_spline_loft([(&loft.0, 0.0), (&loft.1, h)], start);
+    let o = order(&b);
+    shell(&b, &o, &[through(&b, &o, top)], -t).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "start {start}: {}", report.text);
+    assert_eq!(b.counts().unwrap(), [5, 6, 4], "start {start}");
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-6, "start {start}: {got} != {want}");
+}
+
+/// #38184: the loft's shell was refused with its seam at the splines' start or at the end of
+/// their first span, by the vertex of the open face's inner rim, 4e-7 and 7e-8 beside the
+/// offset wall's seam (test #36, "Face Near missing Seam"), and built with it elsewhere.
+#[test]
+fn a_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [21.77, 10.46],
+            [0.0, 18.81],
+            [-21.3, 10.23],
+            [-20.78, -8.72],
+            [0.0, -17.28],
+            [20.3, -8.52],
+        ],
+        [
+            [14.08, 6.49],
+            [0.0, 13.74],
+            [-15.34, 7.07],
+            [-14.05, -3.7],
+            [0.0, -7.86],
+            [15.31, -4.03],
+        ],
+    );
+    for start in [0, 1, 5] {
+        // 4900.211660 less the cavity's 2521.401571
+        shells_wherever_its_seam_starts(loft, 7.4, [0.23, 1.95, 7.4], 1.56, start, 2_378.810_089);
+    }
+}
+
+/// #38184's second loft, whose sections differ in shape and place: 15160.936882 less the cavity's
+/// 12220.317029.
+#[test]
+fn a_leaning_loft_of_closed_splines_shells_with_its_seam_at_their_start() {
+    let loft = (
+        [
+            [27.16, 0.0],
+            [14.56, 25.3],
+            [-13.64, 23.69],
+            [-28.2, 0.0],
+            [-13.12, -10.8],
+            [14.04, -11.56],
+        ],
+        [
+            [20.32, -11.57],
+            [16.85, 20.81],
+            [-2.86, 34.91],
+            [-20.64, 13.75],
+            [-16.58, -17.5],
+            [2.9, -30.3],
+        ],
+    );
+    shells_wherever_its_seam_starts(loft, 11.03, [0.33, 1.68, 11.03], 1.08, 0, 2_940.619_853);
+}
+
+/// #38184's third loft, tall and flaring: 309333.070057 less the cavity's 252249.686570.
+#[test]
+fn a_flaring_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [36.56, 0.0],
+            [18.52, 44.29],
+            [-15.92, 38.08],
+            [-36.56, 0.0],
+            [-18.52, -15.61],
+            [15.92, -13.42],
+        ],
+        [
+            [72.09, 0.0],
+            [32.7, 55.52],
+            [-33.11, 56.2],
+            [-71.94, 0.0],
+            [-33.35, -31.34],
+            [33.83, -31.79],
+        ],
+    );
+    for start in [0, 1] {
+        shells_wherever_its_seam_starts(
+            loft,
+            63.54,
+            [0.69, 8.1, 63.54],
+            3.17,
+            start,
+            57_083.383_487,
+        );
+    }
 }
 
 /// #23056's sections: the 16 control points of a closed uniform cubic spline round an ellipse
@@ -21971,6 +22285,64 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
     );
 }
 
+/// (solidcraft#31522) A 60 x 40 x 20 block, its upright edges rounded R and its bottom r > R: the
+/// ball does not roll round the corner, and the corner is a spline patch with one side
+/// collapsed, at the vertex on the bottom face. In the shell the patch's offset is taken on its
+/// extension, whose span beside the vertex is 1e-5 wide; there the normal of the collapsed side
+/// was the rounding's, at about one wall in four the wrong way, and the edge at the vertex got
+/// a tolerance of four walls or the shell was refused.
+///
+/// The walls stand square on the open top, so the wall's volume is Steiner's polynomial
+/// `A t - M t^2 + (2 pi / 3) t^3`: `A` the area of the faces kept, `2 pi` their total curvature
+/// (Gauss-Bonnet, the rim a straight prism's). `M` is read off the wall 1, which built.
+#[test]
+#[allow(clippy::disallowed_methods)] // the fixture's placement, not ops geometry
+fn a_round_larger_than_the_corner_it_passes_shells_at_every_wall() {
+    all_fixes();
+    for (corner, round, walls) in [
+        (4.0, 5.0, [0.15, 0.65, 1.7, 2.2]),
+        (4.0, 6.0, [0.8, 1.05, 1.85, 2.15]),
+        (2.0, 5.0, [0.05, 0.2, 0.45, 1.05]),
+    ] {
+        let (x, y, h) = (30.0, 20.0, 20.0);
+        let b = make_box([-x, -y, 0.0], [2.0 * x, 2.0 * y, h]).unwrap();
+        let signs = [(-1.0, -1.0), (-1.0, 1.0), (1.0, -1.0), (1.0, 1.0)];
+        let upright = signs.map(|(sx, sy)| edge_at(&b, [sx * x, sy * y, 0.5 * h]));
+        blend(&b, Blend::Round, &upright, &[corner], &[], Corners::Filled).unwrap();
+        let drawn = corner * (1.0 - 0.5f64.sqrt());
+        let mut bottom = signs
+            .map(|(sx, sy)| edge_at(&b, [sx * (x - drawn), sy * (y - drawn), 0.0]))
+            .to_vec();
+        bottom.extend(
+            [[-x, 0.0, 0.0], [x, 0.0, 0.0], [0.0, -y, 0.0], [0.0, y, 0.0]].map(|p| edge_at(&b, p)),
+        );
+        blend(&b, Blend::Round, &bottom, &[round], &[], Corners::Filled).unwrap();
+
+        let shelled = |t: f64| {
+            let b = b.copy().unwrap();
+            let o = order(&b);
+            let top = face(&b, &o, |f| f.min().z > h - 1e-6);
+            // as SolidCraft shells, which checks the result itself
+            shell_with(&b, &o, &[top], -t, Contract::Closed)
+                .unwrap_or_else(|e| panic!("R {corner} r {round} wall {t}: {e}"));
+            let report = b.check(crate::CheckLevel::All).unwrap();
+            assert_eq!(report.failures, 0, "wall {t}: {}", report.text);
+            volume(&b)
+        };
+        let top = 4.0 * x * y - (4.0 - PI) * corner * corner;
+        let area = b.area(1e-9).unwrap() - top;
+        let steiner = |t: f64, m: f64| area * t - m * t * t + 2.0 * PI / 3.0 * t * t * t;
+        let m = steiner(1.0, 0.0) - shelled(1.0);
+        for t in walls {
+            let (want, got) = (steiner(t, m), shelled(t));
+            assert!(
+                (got - want).abs() < 1e-3,
+                "R {corner} r {round} wall {t}: {got} vs {want}"
+            );
+        }
+    }
+}
+
 /// A 40 x 30 x 20 block with corner rounds of 0.2 is a valid solid ten metres from the origin,
 /// and shells to a wall of 0.15 there with its top open, as at the origin. The check held the
 /// rounds' angles to 9.1e-11 degrees, less than their coordinates can carry at that distance,
@@ -23241,6 +23613,172 @@ fn a_capsule_notched_at_its_rim_keeps_the_rim_bridged() {
             "seam {seam}: {} {want}",
             volume(&b)
         );
+    }
+}
+
+/// The ring of rectangle `x` 5..25, `z` 0..12.5 in the `xz` plane revolved `angle` about `z`
+/// (bore r 5, outside r 25, 12.5 tall), the edge at `z = edge_z` of its end face `y = 0`,
+/// `x > 0`, rounded r `round`; with the record index of that end face.
+fn ring_with_a_rounded_end_edge(angle: f64, edge_z: f64, round: f64) -> (Body, usize) {
+    use crate::sweep::{revolve, Curve};
+    let corners = [
+        [5.0, 0.0, 0.0],
+        [25.0, 0.0, 0.0],
+        [25.0, 0.0, 12.5],
+        [5.0, 0.0, 12.5],
+    ];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let b = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], angle, true).unwrap();
+    let rim = edge_at(&b, [15.0, 0.0, edge_z]);
+    blend(&b, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let end = face(&b, &o, |bx| {
+        bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
+    });
+    (b, end)
+}
+
+/// solidcraft#35746: the quarter ring of [`ring_with_a_rounded_end_edge`] with its end face's top
+/// edge rounded r 3, shelled 1.5 inward open at that end face, was refused at the outside's
+/// offset: "a bridge across a gap in its offset's loops is not certified". The round is
+/// tangent to the open face, so a step wall (the plane `z = 9.5` through the round's axis)
+/// runs from the open face's edge to the round's offset (r 1.5); the outside's and the bore's
+/// offsets end on that plane in arcs of r 23.5 and 6.5 (chord 1.5, sagitta 0.012), which no
+/// straight segment spans, and the step wall is a cap of the edge, not the offset of a face
+/// at the vertex. A box (`a_box_with_a_rounded_top_edge_open_at_its_top_keeps_its_bridged_rim`)
+/// has planes there, spanned straight. Also the bottom edge rounded instead (the mirror
+/// image in `z = 6.25`, the same volume) and a half ring (revolved 180 degrees).
+///
+/// Volumes, with `w(y) = √(ro² − y²) − √(ri² − y²)` the ring's width along x at distance `y`
+/// from the end face's plane and the corner integral
+/// `C(y0, r) = ∫₀^{π/2} (r − r sin t) w(y0 + r (1 − cos t)) r sin t dt` (a round of radius `r`
+/// whose tangent line is at `y0`: the height cut at `y = y0 + r (1 − cos t)` is `r − r sin t`):
+/// solid = `angle / 2 (25² − 5²) 12.5 − C(0, 3)` (ri 5, ro 25). The cavity (ri 6.5, ro 23.5,
+/// z 1.5..11) is the ring's section times 9.5, less the step under the round's offset
+/// (y 0..1.5, z 9.5..11, the full 1.5) and the corner beside the offset round,
+/// `1.5 ∫₀^1.5 w + C(1.5, 1.5)`. The section, for 90 degrees: `A(23.5) − A(6.5)` with
+/// `A(R) = π R² / 4 − (0.75 √(R² − 2.25) + R² / 2 asin(1.5 / R))` (the quarter disc beyond
+/// the far end's offset `x = 1.5`); for 180 degrees `π / 2 (23.5² − 6.5²) − ∫₀^1.5 w` (the
+/// far end's offset `y = 1.5` on the x < 0 side). The same formulas give the unfilleted ring's
+/// issue volume 2328.08.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_quarter_ring_with_a_rounded_open_end_shells() {
+    all_fixes();
+    let simpson = |f: &dyn Fn(f64) -> f64, a: f64, b: f64| {
+        let n = 2000;
+        let h = (b - a) / f64::from(n);
+        let mut sum = f(a) + f(b);
+        for i in 1..n {
+            sum += if i % 2 == 1 { 4.0 } else { 2.0 } * f(a + f64::from(i) * h);
+        }
+        sum * h / 3.0
+    };
+    let w = |y: f64, ri: f64, ro: f64| (ro * ro - y * y).sqrt() - (ri * ri - y * y).sqrt();
+    let corner = |y0: f64, r: f64, ri: f64, ro: f64| {
+        simpson(
+            &|t: f64| (r - r * t.sin()) * w(y0 + r * (1.0 - t.cos()), ri, ro) * r * t.sin(),
+            0.0,
+            PI / 2.0,
+        )
+    };
+    let strip = simpson(&|y| w(y, 6.5, 23.5), 0.0, 1.5);
+    let quarter =
+        |r: f64| PI * r * r / 4.0 - (0.75 * (r * r - 2.25).sqrt() + r * r / 2.0 * (1.5 / r).asin());
+    let step = 1.5 * strip + corner(1.5, 1.5, 6.5, 23.5);
+    let mut misses = Vec::new();
+    for (label, angle, edge_z, section) in [
+        ("top edge", PI / 2.0, 12.5, quarter(23.5) - quarter(6.5)),
+        ("bottom edge", PI / 2.0, 0.0, quarter(23.5) - quarter(6.5)),
+        (
+            "half ring",
+            PI,
+            12.5,
+            PI / 2.0 * (23.5 * 23.5 - 6.5 * 6.5) - strip,
+        ),
+    ] {
+        let (b, end) = ring_with_a_rounded_end_edge(angle, edge_z, 3.0);
+        let solid = angle / 2.0 * (25.0 * 25.0 - 5.0 * 5.0) * 12.5 - corner(0.0, 3.0, 5.0, 25.0);
+        assert!(
+            rel(volume(&b), solid) < 1e-9,
+            "{label}: {} {solid}",
+            volume(&b)
+        );
+        let o = order(&b);
+        // every case is tried before the test fails
+        if let Err(e) = shell(&b, &o, &[end], -1.5) {
+            misses.push(format!("{label}: {e}"));
+            continue;
+        }
+        let failures = b.check(crate::CheckLevel::All).unwrap().failures;
+        let want = solid - (9.5 * section - step);
+        if !b.is_manifold_solid().unwrap() || failures != 0 || rel(volume(&b), want) >= 1e-7 {
+            misses.push(format!(
+                "{label}: {failures} check failures, volume {} for {want}",
+                volume(&b)
+            ));
+        }
+    }
+    assert!(misses.is_empty(), "{}", misses.join("\n"));
+}
+
+/// solidcraft#35746, #35926: the quarter ring the app hands the kernel for the issue's script
+/// with the round r 3 and a wall of 0.5 (`data/issue_35746_quarter_ring_round_3_from_the_app.smb`:
+/// the ring revolved 90 degrees, z −12.5..0, its open end's top edge rounded r 3) shells to one
+/// valid closed solid of the closed-form volume, 862.1061654 mm³, and the same ring rounded r 2
+/// (`..._round_2_from_the_app.smb`) to 857.7486712 mm³. The cavity's merge split the arc where
+/// the outer wall's offset meets the step wall 2.4 µm from the corner on the open end (two copies
+/// of the arc, coincident only away from their common end) and kept that vertex once the copies
+/// were stitched: the difference took it for a crossing beside the round's tangent edge, and left
+/// the outer round with a domain of a point (round 3, refused by name since #35746, the gate
+/// kept) or needed a merged vertex wider than its neighbours allow (round 2).
+#[test]
+#[allow(clippy::disallowed_methods)] // a face pick, not ops geometry
+fn the_apps_quarter_ring_with_a_thin_wall_shells_or_is_refused_unchanged() {
+    all_fixes();
+    for (label, bytes) in [
+        (
+            "round 3",
+            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_3_from_the_app.smb")[..],
+        ),
+        (
+            "round 2",
+            &include_bytes!("../../tests/data/issue_35746_quarter_ring_round_2_from_the_app.smb")[..],
+        ),
+    ] {
+        let b = Body::from_smb(bytes.to_vec(), false).unwrap();
+        let o = order(&b);
+        let end = face(&b, &o, |bx| {
+            bx.min().y.abs() < 1e-9 && bx.max().y.abs() < 1e-9 && bx.min().x > 1.0
+        });
+        let shelled = shell_with(&b, &o, &[end], -0.5, Contract::Closed);
+        match (label, shelled) {
+            ("round 3" | "round 2", Ok(())) => {
+                let want = if label == "round 3" {
+                    862.106_165_4
+                } else {
+                    857.748_671_2
+                };
+                assert!(b.is_manifold_solid().unwrap(), "{label}");
+                assert!(
+                    rel(volume(&b), want) < 1e-6,
+                    "{label}: volume {}",
+                    volume(&b)
+                );
+                let (record, _) = b.to_record().unwrap();
+                crate::record_check::validate_built(&record).unwrap();
+                for (i, f) in record.faces.iter().enumerate() {
+                    let [[u0, u1], [v0, v1]] = f.domain;
+                    assert!(u0 < u1 && v0 < v1, "{label}: face {i} {:?}", f.domain);
+                }
+            }
+            (_, r) => panic!("{label}: {r:?}"),
+        }
     }
 }
 
