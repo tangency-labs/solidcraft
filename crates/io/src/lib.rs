@@ -6092,3 +6092,44 @@ mod tests {
 pub const BRACKET_FCSTD: &[u8] = include_bytes!("native_cad/fixtures/bracket.FCStd");
 /// Path for file-based readers of `crates/io/src/native_cad/fixtures/bracket.FCStd`.
 pub const BRACKET_FCSTD_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/src/native_cad/fixtures/bracket.FCStd");
+
+/// The bracket's file with two drawing views of its Body added to Document.xml, one placed by a
+/// projection group's item.
+#[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::unwrap_used)]
+pub fn bracket_with_drawing_views() -> Vec<u8> {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let views = [("TechDraw::DrawViewPart", "View"), ("TechDraw::DrawProjGroupItem", "Item")];
+        let declared: String = views.iter().zip(3573..).map(|((t, n), id)| format!(r#"<Object type="{t}" name="{n}" id="{id}" />"#)).collect();
+        let data: String = views
+            .iter()
+            .map(|(_, n)| {
+                format!(
+                    r#"<Object name="{n}"><Properties Count="1" TransientCount="0"><Property name="Source" type="App::PropertyLinkList"><LinkList count="1"><Link value="Bracket"/></LinkList></Property></Properties></Object>"#
+                )
+            })
+            .collect();
+        let depends: String = views.iter().map(|(_, n)| format!(r#"<ObjectDeps Name="{n}" Count="1"><Dep Name="Bracket"/></ObjectDeps>"#)).collect();
+        let xml = xml
+            .replace(r#"<Objects Count="14" Dependencies="1">"#, r#"<Objects Count="16" Dependencies="1">"#)
+            // The dependencies are listed in the objects' order, before the first of them.
+            .replacen("<Object type=", &format!("{depends}<Object type="), 1)
+            .replace("</Objects>", &format!("{declared}</Objects>"))
+            .replace(r#"<ObjectData Count="14">"#, r#"<ObjectData Count="16">"#)
+            .replace("</ObjectData>", &format!("{data}</ObjectData>"));
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(xml.as_bytes()).unwrap();
+    }
+    out.finish().unwrap().into_inner()
+}
