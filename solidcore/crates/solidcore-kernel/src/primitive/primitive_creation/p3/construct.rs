@@ -96,6 +96,10 @@ use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
+use crate::sweep::skin_through_stack::{
+    skinned_surfaces_through_stack, stack_skin_is_wrong, stack_skins_cross, LoftWalls, MappedSkin,
+    Stack, WALLS_CROSS,
+};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -811,6 +815,61 @@ impl SectionPlanes {
     }
 }
 
+/// What [`through_stack`] finds of the skins it is given.
+enum ThroughStack {
+    /// None is shown wrong, or the sections are no stack of planes in order.
+    AsTheyAre,
+    /// One is, and these are the skins to take for them.
+    Again(Vec<MappedSkin>),
+    /// One is, and so is every other try, or none is asked for ([`LoftWalls::Refused`]).
+    AllWrong,
+}
+
+/// The skins through sections on parallel planes in order, made so that they neither fold back
+/// nor turn inside out ([`skinned_surfaces_through_stack`]), where one of `surfaces`, the skins
+/// as they are, is shown to ([`stack_skin_is_wrong`]) and none of the new ones is. The walls lean at
+/// the sections as their neighbours have them, or, where that is wrong too, stand square there.
+fn through_stack(
+    a: &impl PrimitiveAccess,
+    k: &crate::kernel::Kernel,
+    faces: &[FaceRef],
+    surfaces: &[MappedSkin],
+    layer_curves: &[Vec<BSplineCurve>],
+    want_maps: bool,
+    walls: LoftWalls,
+) -> Result<ThroughStack> {
+    let Some(planes) = SectionPlanes::of(a, faces)? else {
+        return Ok(ThroughStack::AsTheyAre);
+    };
+    let stack = Stack {
+        origin: planes.origin,
+        unit: planes.unit,
+        last: planes.last,
+        heights: planes.params(),
+    };
+    let wrong = |skins: &[MappedSkin]| -> Result<bool> {
+        for (s, _) in skins {
+            if stack_skin_is_wrong(k, s, &stack)? {
+                return Ok(true);
+            }
+        }
+        stack_skins_cross(k, &skins.iter().map(|(s, _)| s).collect::<Vec<_>>(), &stack)
+    };
+    if !wrong(surfaces)? {
+        return Ok(ThroughStack::AsTheyAre);
+    }
+    if walls == LoftWalls::Refused {
+        return Ok(ThroughStack::AllWrong);
+    }
+    for ease in [1.0, 0.0] {
+        let again = skinned_surfaces_through_stack(layer_curves, &stack, ease, want_maps)?;
+        if !wrong(&again)? {
+            return Ok(ThroughStack::Again(again));
+        }
+    }
+    Ok(ThroughStack::AllWrong)
+}
+
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
 fn outside_interval(p: Ivl, lo: f64, hi: f64) -> Ivl {
     let below = Ivl::from(lo).sub_ulp(p);
@@ -1385,6 +1444,33 @@ impl PrimitiveCreation {
             }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
             Ok(SkinPlan::ChordLength) | Err(_) => {}
+        }
+        // Not upstream: a skin shown to fold back through a section's plane or itself, or to turn
+        // inside out between two sections, is made again as one that cannot, every layer alike
+        // (tangency-labs/solidcraft#38194). Where that is wrong too the loft is refused; an error on
+        // the way there keeps the skins as they are.
+        // The caller may ask for the skins as they are, or for the refusal at once.
+        let walls = a.kernel(brep)?.caches.loft_walls.get();
+        if free_ends && degree >= 3 && walls != LoftWalls::AsTheyAre {
+            match through_stack(
+                &*a,
+                a.kernel(brep)?,
+                faces,
+                &surfaces,
+                &layer_curves,
+                want_maps,
+                walls,
+            ) {
+                Ok(ThroughStack::Again(again)) => {
+                    surfaces = again;
+                    a.kernel(brep)?.note_loft_walls_remade();
+                }
+                Ok(ThroughStack::AllWrong) => {
+                    return Err(SolidError::invalid_input(OP, WALLS_CROSS));
+                }
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Ok(ThroughStack::AsTheyAre) | Err(_) => {}
+            }
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.

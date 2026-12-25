@@ -69,6 +69,7 @@ use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::skin_flat_walls::wall_flatness;
+use crate::sweep::skin_through_stack::WALLS_CROSS;
 use crate::topology::{Brep, FaceId};
 
 const OP_SKIN_PRIMITIVE: &str = "sweep::api_surfaces::create_skin_primitive";
@@ -515,10 +516,7 @@ fn crosses_where_it_turns_round(
 
 /// The refusal of a loft whose walls pass through each other.
 fn walls_cross() -> SolidError {
-    SolidError::invalid_input(
-        OP_SKIN_PRIMITIVE,
-        "loft walls cross between sections: widen the narrow section or add an intermediate section to keep the walls apart",
-    )
+    SolidError::invalid_input(OP_SKIN_PRIMITIVE, WALLS_CROSS)
 }
 
 /// Refuse the skin when two walls pass through each other where the straight wall between them,

@@ -1,0 +1,1 @@
+make: a loft between parallel sections of very different size whose wall folded back through a section or itself, or shrank to a point between two sections, is made with a wall that does neither (#38194)
