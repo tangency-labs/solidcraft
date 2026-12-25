@@ -45,8 +45,8 @@ use solidcore::topology::{edge, vertex};
 use solidcore::EntityRef;
 
 use super::{
-    blend_expect, blend_impl_in, done, Blend, BlendOptions, Corners, EdgeOverflow, InTurn,
-    SplitEnds,
+    blend_expect, blend_impl_in, done, Blend, BlendOptions, Contract, Corners, EdgeOverflow,
+    Expect, InTurn, LeftWithout, SplitEnds,
 };
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
@@ -190,34 +190,119 @@ pub(super) fn at_limit_apart(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
-        with_body("taken_whole_at_limit", &alone, |_, b| {
-            let faces = b.face_list().to_vec();
-            for f in made.iter().filter_map(|&m| faces.get(m)) {
-                b.add_attribute(
-                    EntityRef::Face(*f),
-                    Attribute::application(TAKEN_WHOLE_MADE_ID, Behavior::Copy, TakenWholeMade),
-                )?;
-            }
-            Ok(Ok::<_, Error>(()))
-        })??;
+        mark_made(&alone, &made)?;
         out = Some(match out {
             None => alone,
-            Some(so_far) => {
-                match crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
-                    crate::boolean::boolean(so_far, alone, BooleanOp::Intersect)
-                })? {
-                    Some(both) => both,
-                    None => return Ok(None),
-                }
-            }
+            Some(so_far) => match intersected(so_far, alone)? {
+                Some(both) => both,
+                None => return Ok(None),
+            },
         });
     }
     let Some(out) = out else {
         return Ok(None);
     };
-    let made = with_body("taken_whole_at_limit", &out, |k, b| {
+    let made = finished(&out, expect, options.contract)?;
+    let Some(made) = made else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// The blends of `left`'s edges added to `body`, on which a larger blend of the same call, going
+/// first past its faces, took those edges off whole and left material their own blends take off
+/// (#33887): each built alone on the body before the blends, and what is left by it intersected
+/// with `body`. Every asked edge is convex, so a blend only takes material off, and the
+/// intersection is the part less what each takes: a 10 x 10 x 3 block with a top edge and the
+/// upright at its end both rounded at 3.5 keeps 269.975402 of its 300, where the top edge's round
+/// alone leaves 273.770982. `body` takes the result; the faces all the blends made, by index in its
+/// face list (`made` are those it has now). `None`, `body` untouched, where one alone is refused
+/// or an intersection gives nothing.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, a kernel failure of the
+/// intersection or the check, and [`Error::ChangedMeanwhile`] where `body` changed meanwhile.
+pub(super) fn with_taken_edges(
+    body: &Body,
+    kind: Blend,
+    made: &[usize],
+    left: LeftWithout,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    let (mut out, seen) = body.copy_counted()?;
+    mark_made(&out, made)?;
+    let input = Body::new(left.input);
+    let expect = with_body("taken_edges", &input, |k, b| {
+        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+        Ok(Ok::<_, Error>(expect))
+    })??;
+    let inner = BlendOptions {
+        judge: None,
+        edge_overflow: EdgeOverflow::RollPast,
+        ..options
+    };
+    for (_, edge, size) in left.edges {
+        let alone = input.copy()?;
+        let blended = crate::attempts::run("ops.blend.taken_edge_alone", || {
+            blend_impl_in(
+                &alone,
+                None,
+                kind,
+                &[edge],
+                &[size],
+                &[],
+                &[],
+                Corners::Filled,
+                inner,
+                InTurn::Yes,
+                SplitEnds::No,
+            )
+        })?;
+        mark_made(&alone, &blended.made)?;
+        out = match intersected(out, alone)? {
+            Some(both) => both,
+            None => return Ok(None),
+        };
+    }
+    let Some(made) = finished(&out, expect, options.contract)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
+}
+
+/// Marks the faces of `body` a blend `made` (by index in its face list), for [`finished`].
+fn mark_made(body: &Body, made: &[usize]) -> Result<()> {
+    with_body("taken_whole_at_limit", body, |_, b| {
+        let faces = b.face_list().to_vec();
+        for f in made.iter().filter_map(|&m| faces.get(m)) {
+            b.add_attribute(
+                EntityRef::Face(*f),
+                Attribute::application(TAKEN_WHOLE_MADE_ID, Behavior::Copy, TakenWholeMade),
+            )?;
+        }
+        Ok(Ok::<_, Error>(()))
+    })?
+}
+
+/// The intersection of two blended copies of one part; `None` where nothing is left.
+fn intersected(a: Body, b: Body) -> Result<Option<Body>> {
+    crate::attempts::run_opt("ops.blend.taken_whole_intersect", || {
+        crate::boolean::boolean(a, b, BooleanOp::Intersect)
+    })
+}
+
+/// `body` finished as a blend's result, `expect` of it: the faces marked by [`mark_made`], by index in
+/// its face list, their marks taken off; `None` where it has none.
+fn finished(body: &Body, expect: Expect, contract: Contract) -> Result<Option<Vec<usize>>> {
+    with_body("taken_whole_at_limit", body, |k, b| {
         let finished = crate::attempts::run("ops.blend.taken_whole_done", || {
-            done(k, b, expect, options.contract)
+            done(k, b, expect, contract)
         })?;
         if let Err(e) = finished {
             return Ok(Err(e));
@@ -241,12 +326,5 @@ pub(super) fn at_limit_apart(
             return Ok(Ok(None));
         }
         Ok(Ok(Some(made)))
-    })??;
-    let Some(made) = made else {
-        return Ok(None);
-    };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
-    Ok(Some(made))
+    })?
 }

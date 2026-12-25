@@ -616,8 +616,10 @@ fn overlap_refusal(e: &Error) -> bool {
 
 /// The capi's `overflow_goes_first` (fork 241f7ba): R21 on a 20 cube's edge takes all of both faces
 /// that edge lies on, and rounds with it on other edges go after it. With R5 on the corner's other
-/// two edges those edges are gone (the two R5 points flagged) and the result is the R21's alone,
-/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440). With R5 on
+/// two edges the R21 takes those whole, and their own rounds are built too (#33887): the R21's alone,
+/// 20 (F(w) - F(1) - (w - 1)) with F the integral of sqrt(441 - u²) and w = sqrt(440), less what each
+/// R5 takes off inside its circle, the integral over 0 < y < 5 of c (20 - z), c = 5 - sqrt(25 - (5 - y)²)
+/// and z = 21 - sqrt(441 - (y - 21)²) (the two don't meet: z(5) = 7.4). With R5 on
 /// the back upright that upright's round runs above the R21 cylinder, taking the corner's piece
 /// over it too (Simpson on 4000 spans, against a bound of its quartic end edge's tolerance).
 #[test]
@@ -637,8 +639,22 @@ fn overflow_goes_first() {
     }
     let corner = sum * h / 3.0;
     assert!((corner - 106.612_300_588).abs() < 1e-6, "{corner}");
+    // y = 5 (1 - sin t), from the circle's y at z = 20 to 5
+    let top = (1.0 - (21.0 - w) / 5.0).det_asin();
+    let end = |t: f64| {
+        let y = 5.0 * (1.0 - t.det_sin());
+        let z = 21.0 - (441.0 - (y - 21.0) * (y - 21.0)).max(0.0).sqrt();
+        5.0 * (1.0 - t.det_cos()) * (20.0 - z) * 5.0 * t.det_cos()
+    };
+    let h = top / f64::from(n);
+    let mut taken = end(0.0) + end(top);
+    for i in 1..n {
+        taken += f64::from(if i % 2 == 1 { 4 } else { 2 }) * end(f64::from(i) * h);
+    }
+    let taken = taken * h / 3.0;
+    assert!((taken - 27.203_329).abs() < 1e-6, "{taken}");
     let cases: [(&[[f64; 3]], &[f64], &[bool], f64, f64); 2] = [
-        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false, true, true], alone, 1e-9 * alone),
+        (&[[10.0, 0.0, 0.0], [0.0, 10.0, 0.0], [0.0, 0.0, 10.0]], &[21.0, 5.0, 5.0], &[false; 3], alone - 2.0 * taken, 1e-7 * alone),
         (&[[10.0, 0.0, 0.0], [0.0, 20.0, 10.0]], &[21.0, 5.0], &[false, false], alone - corner, 0.02),
     ];
     for (points, sizes, dropped, want, bound) in cases {
