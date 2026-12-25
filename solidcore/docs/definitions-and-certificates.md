@@ -350,7 +350,9 @@ finished proof is kept as an answer, never a refusal or a cancel; that a net's p
 and did not prove it is kept apart, so the same net is refused again without running it. Writing a
 body to its record keeps its faces' certificates there too (`face_definition`): every blend face of a body is certified (§7 inv. 1) and
 its record rebuilds bit for bit (inv. 9), so a record a kernel wrote is read back without proving
-its blends again. An exact round and an offset sheet's net are kept the same way, the offset's bound
+its blends again. A body's arrays weigh every point, so a net made without weights, as a chamfer's is,
+is read back with weights of 1: it finds its proof only where that was made with room (every span
+from its own pieces, none at the last level), and is proved again otherwise. An exact round and an offset sheet's net are kept the same way, the offset's bound
 proved once for its writer and its reader.
 
 ### 4.6 Worked example: a patch on a sphere
