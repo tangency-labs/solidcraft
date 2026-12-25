@@ -1,0 +1,1 @@
+blend: a fillet of edges opposite each other at a corner of four edges (a spout's uprights and the funnel's sloping edges) builds at the radius asked, where one set to reduce was saved at a smaller radius (#39063)

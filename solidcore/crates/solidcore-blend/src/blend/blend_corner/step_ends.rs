@@ -14,11 +14,13 @@
 //! Deviations: native construction, no recursion.
 
 use crate::blend::blend_corner::separate_ends::SectionKind;
-use crate::blend::fillet_executive::session::FilletSession;
+use crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex;
+use crate::blend::fillet_executive::session::{FilletSession, BAND_CHAIN_TANGENCY};
 use crate::blend::fillet_solver::p1::FilletSurfaceGeneratorType;
 use crate::blend::fillet_solver::p5::{is_concave_edge, is_convex_edge};
 use crate::error::Result;
 use crate::kernel::Kernel;
+use crate::math::rad_to_deg;
 use crate::surface::procedural_blend::chamfer::ChamferSize;
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -138,6 +140,11 @@ pub fn plan(
 /// edge is smooth or of the blends' own convexity they run into each other, and the corner is
 /// a Join's or a Turn's.
 ///
+/// Smooth is within the tangency tolerance a corner's Ends are chosen by (10 degrees), not only
+/// exactly so. Below it the Ends are not each on a face of the other edge: two edges nearly in
+/// line each end square at the vertex ([`super::end::end_at_smooth_vertex`]), and their
+/// combination would keep a thin web between the two flat ends.
+///
 /// Every other two edges that meet stay together, and no two blends parted may share a face:
 /// nothing would check that their bands on it are clear of each other.
 ///
@@ -161,7 +168,7 @@ pub fn plan_opposite(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Opti
                     continue;
                 }
                 match opposite_sides(b, v, [a, z], [af, zf])? {
-                    Some(sides) => candidates.push(([i, j], sides)),
+                    Some(sides) => candidates.push(([i, j], v, sides)),
                     None => ordinary.push([i, j]),
                 }
             }
@@ -184,8 +191,15 @@ pub fn plan_opposite(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Opti
                 return Ok(None);
             };
             let mut steps = Vec::new();
-            for (pair, [s, t]) in candidates {
-                let mut other = |e| {
+            for (pair, v, [s, t]) in candidates {
+                let mut other = |e: EdgeId| -> Result<bool> {
+                    let Some(side) = edge::edgeuses(b, e, None, None)?.first().copied() else {
+                        return Ok(false);
+                    };
+                    let tolerance = rad_to_deg(BAND_CHAIN_TANGENCY);
+                    if check_tangential_edgeuse_at_vertex(k, b, side, v, tolerance)? {
+                        return Ok(false);
+                    }
                     if concave {
                         is_convex_edge(k, b, e)
                     } else {

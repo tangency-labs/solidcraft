@@ -28618,6 +28618,36 @@ fn a_funnel_and_its_spout_round_at_once_as_in_two_blends() {
     assert!((volume(&once) - volume(&twice)).abs() < 1e-5);
 }
 
+/// The spout and the funnel are parted only where both rim edges between them are sharp beyond
+/// the blends' tangency tolerance of 10 degrees. The funnel of half sides (a, b) leans
+/// atan((a - 12) / 32) from the spout's wall on one side and atan((b - 12) / 32) on the other:
+/// 14.0 degrees at 20, 3.6 at 14. Where the edges run on nearly in line each round alone ends
+/// square to its edge at the vertex, and the two flat ends stand at the angle between the edges:
+/// parted, a web of the sharp corner would stay between them. For half side 14 and a round of 3
+/// it is (3 + 0) 2 / 32 = 0.19 high at a contact, down from the vertex.
+#[test]
+fn a_funnel_nearly_in_line_with_its_spout_is_not_parted_from_it() {
+    use solidcore::blend::blend_corner::step_ends::plan_opposite;
+    all_fixes();
+    let groups = |half: [f64; 2]| {
+        let part = funnel_with_a_spout(half);
+        let mut edges = four_edges(&part, UPRIGHT);
+        let sloping = [(half[0] + 12.0) / 2.0, (half[1] + 12.0) / 2.0, 16.0];
+        edges.extend(four_edges(&part, sloping));
+        let (k, mut b) = kernel_copy(&part);
+        let picked: Vec<EdgeId> = edges.iter().map(|&i| b.edge_list()[i]).collect();
+        let plan = plan_opposite(&k, &mut b, &picked).unwrap();
+        plan.map(|p| p.groups)
+    };
+    assert_eq!(
+        groups([20.0, 20.0]),
+        Some(vec![vec![0, 1, 2, 3], vec![4, 5, 6, 7]])
+    );
+    for half in [[14.0, 14.0], [14.0, 20.0], [20.0, 14.0]] {
+        assert_eq!(groups(half), None, "{half:?}");
+    }
+}
+
 /// A half cylinder (x >= 0, radius 10, height 4) whose upper 1.5 keeps only
 /// x + y >= 10. At (0, 10, 2.5) the two upright edges run on with the cylinder
 /// as common support and a planar floor between their different planar walls.
