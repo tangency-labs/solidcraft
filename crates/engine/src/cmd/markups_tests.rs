@@ -828,8 +828,30 @@ fn a_kept_measurement_stays_with_its_placement_of_a_component() {
 fn a_kept_measurement_survives_its_bodies_becoming_components() {
     let mut s = plate_pin_and_stop();
     keep_the_three(&mut s);
-    run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Pin"]}));
+    let made = run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Pin"]}));
     assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    // Placed once more, the body measured is still the one at its first place: lost with it.
+    let pin = made["components"][1]["component"].clone();
+    let first = kept(&mut s)[2]["items"][0]["occurrence"][0].as_u64().unwrap();
+    run(&mut s, "occurrence.copy", json!({"component": pin, "translate": [0, 0, 50]}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    run(&mut s, "selection.delete", json!({"occurrences": [first]}));
+    let rows = kept(&mut s);
+    assert_eq!((&rows[0]["state"], &rows[2]["state"]), (&json!("lost"), &json!("lost")), "{rows:?}");
+    run(&mut s, "edit.undo", json!({}));
+    // Taken out of the component again from its first place: measured there, and gone from the other.
+    let second = s.doc.occurrences.iter().map(|o| o.id).max().unwrap();
+    let world = s.world_state().unwrap();
+    let upper = world.bodies.iter().find(|b| b.body.exact_bounds().unwrap().min.z > 40.0).unwrap().name.clone();
+    run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": upper}]}));
+    assert_eq!(kept(&mut s)[3]["items"][0]["occurrence"], json!([second]));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["Pin"], "component": 0, "from_path": [first]}));
+    let rows = kept(&mut s);
+    assert_eq!(rows.iter().map(|m| m["state"].as_str().unwrap()).collect::<Vec<_>>(), ["ok", "ok", "ok", "lost"], "{rows:?}");
+    assert!(rows[2]["items"][0].get("occurrence").is_none(), "{}", rows[2]);
+    // The step that moved the body taken back: where it was picked.
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(kept(&mut s)[2]["items"][0]["occurrence"], json!([first]));
 }
 
 /// Every value `inspect.measure` gives of faces, edges and bodies, against the shape's own figures.

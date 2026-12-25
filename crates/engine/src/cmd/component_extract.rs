@@ -29,6 +29,7 @@ use super::{
     absolute, component_key, file_sha256, inherit_properties, link_mesh_feature, link_refused, link_target, reply, resolve, same_file,
     same_link_target, session_bodies, stored,
 };
+use crate::cmd::measurements;
 use crate::params::{bad, str_};
 use crate::schema::component_link::{BreakLinkResult, CopiesResult, CopyInfo, ExtractResult, RenamedParameter, ReplaceWithLinkResult};
 use crate::{EngineError, Result, Session};
@@ -518,53 +519,58 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
     d.named_selections = selections;
 }
 
-/// Kept measurements of a component's bodies (those `old` calls one of `names`) measure the bodies
-/// `new` picks, which took their places: the one of the same name, else the same solid. They call
-/// its faces and edges what it calls them. What was measured inside one of the placements `own` is
-/// in that placement itself now.
+/// Kept measurements of a component's bodies (those of `old` that `names` picks), each `stood`
+/// where it was before, measure the bodies `new` picks, which took their places: the one of the
+/// same name, else the same solid. They call its faces and edges what it calls them, in the same
+/// one of the placements `own`.
 fn rename_measured_bodies(
     s: &mut Session,
     old: &ModelState,
+    stood: &[Option<measurements::Stood>],
     names: &dyn Fn(&ModelBody) -> bool,
     new: &dyn Fn(&ModelBody) -> bool,
     own: &BTreeSet<u64>,
 ) {
-    let mut measurements = s.doc.measurements.clone();
-    if measurements.is_empty() {
+    if stood.iter().all(Option::is_none) {
         return;
     }
     let state = s.model.state();
     let old_bodies: Vec<&ModelBody> = old.bodies.iter().filter(|b| names(b)).collect();
     let now: Vec<&ModelBody> = state.bodies.iter().filter(|b| new(b)).collect();
+    let placed = s.placed_document().body_frames_with_source(&state);
+    let components: BTreeMap<u64, u64> = s.doc.occurrences.iter().map(|o| (o.id, o.component)).collect();
     let mut taken: BTreeMap<&str, Option<&ModelBody>> = BTreeMap::new();
-    for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()).filter(|i| !i.gone) {
-        // One of a body gone before, whose name another body has, is lost and stays so.
-        let Some(was) = old_bodies.iter().find(|b| b.name == item.body && b.feature == item.maker) else { continue };
-        let found = match taken.get(was.name.as_str()) {
-            Some(found) => *found,
-            None => {
-                let same = || now.iter().find(|b| b.body.is_mesh() == was.body.is_mesh() && same_solid(&was.body, &b.body).unwrap_or(false));
-                let found = now.iter().find(|b| b.name == was.name).or_else(same).copied();
-                taken.insert(&was.name, found);
-                found
+    measurements::follow(s, stood, |item, was| {
+        let Some(before) = old_bodies.iter().find(|b| b.name == was.body) else { return };
+        let same = || now.iter().find(|b| b.body.is_mesh() == before.body.is_mesh() && same_solid(&before.body, &b.body).unwrap_or(false));
+        let found = *taken.entry(&before.name).or_insert_with(|| now.iter().find(|b| b.name == before.name).or_else(same).copied());
+        let Some(body) = found else { return };
+        item.body = body.name.clone();
+        item.maker = body.feature;
+        if !was.name.is_empty() {
+            let near = was.at.unwrap_or(Vec3::ZERO);
+            item.name = linked_rename(old, &old_bodies, &[body], &was.name, near).unwrap_or_else(|| was.name.clone());
+            item.at = item.at.and(was.at).map(|at| [at.x, at.y, at.z]);
+        }
+        item.component = was.component;
+        item.path = was.path.clone();
+        let Some(i) = was.path.iter().position(|o| own.contains(o)) else { return };
+        let inside = was.path.get(..=i).unwrap_or_default();
+        let mut here = placed.iter().filter(|(_, name, _, path, _)| *name == body.definition_name() && path.starts_with(inside));
+        match (here.next(), here.next()) {
+            (Some((_, _, component, path, _)), None) => {
+                item.component = *component;
+                item.path = path.clone();
             }
-        };
-        let Some(now_body) = found else { continue };
-        let named = item.at.filter(|_| !item.name.is_empty());
-        if let Some(name) = named.and_then(|at| linked_rename(old, &old_bodies, &[now_body], &item.name, Vec3::from(at))) {
-            item.name = name;
+            // Not placed now: the placement comes back as it is.
+            (None, _) => {
+                item.component = inside.last().and_then(|o| components.get(o)).copied().unwrap_or(was.component);
+                item.path = inside.to_vec();
+            }
+            // Which of them it was can't be told: it keeps the one that went, and is lost.
+            _ => {}
         }
-        item.body = now_body.name.clone();
-        item.maker = now_body.feature;
-        item.component = now_body.component;
-        if let Some(i) = item.path.iter().position(|o| own.contains(o)) {
-            item.path.truncate(i + 1);
-        }
-    }
-    drop(state);
-    if measurements != s.doc.measurements {
-        s.doc_mut().measurements = measurements;
-    }
+    });
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
@@ -1680,6 +1686,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
         }
     }
     let before = Before::take(s)?;
+    let measured = measurements::standing(s);
     let at = s.doc.features.iter().take(last).filter(|f| !sc.inside.contains(&f.id)).count();
     clear_history(s, sc);
     let d = s.doc_mut();
@@ -1699,7 +1706,7 @@ fn swap_for_link(s: &mut Session, sc: &Scope, file: &Path) -> Result<Swapped> {
     s.doc_mut().links.insert(comp, DesignLink { path: file.to_string_lossy().into_owned(), feature: id, source_names, ..Default::default() });
     s.refresh();
     rename_joint_faces(s, &state, id, &sc.own);
-    rename_measured_bodies(s, &state, &|b| sc.bodies.contains(&b.name), &|b| b.feature == id, &sc.own);
+    rename_measured_bodies(s, &state, &measured, &|b| sc.bodies.contains(&b.name), &|b| b.feature == id, &sc.own);
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
     }
@@ -1795,6 +1802,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, format!("{} is not the same as {lname}", sc.name)));
         }
         let before = Before::take(s)?;
+        let measured = measurements::standing(s);
         clear_history(s, &sc);
         let d = s.doc_mut();
         // Named as the linked component's next placements, as add_occurrence names them: the
@@ -1822,7 +1830,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.refresh();
         rename_joint_faces(s, &state, link.feature, &sc.own);
-        rename_measured_bodies(s, &state, &|b| sc.bodies.contains(&b.name), &|b| b.feature == link.feature, &sc.own);
+        rename_measured_bodies(s, &state, &measured, &|b| sc.bodies.contains(&b.name), &|b| b.feature == link.feature, &sc.own);
         warnings.extend(before.check(s, cmd, &sc.name, HistoryChange::Removed)?);
         replaced.push(sc.name);
     }
@@ -2073,6 +2081,7 @@ fn bring_history(
         return Err("its Import feature holds a component tree of its own".into());
     }
     let before = Before::take(s).map_err(text)?;
+    let measured = measurements::standing(s);
     let mut t = s.scratch();
     t.doc_mut().links.remove(&comp);
     let at = t.doc.feature_index(link.feature).unwrap_or(t.doc.features.len());
@@ -2153,7 +2162,7 @@ fn bring_history(
     let ids: BTreeSet<u64> = new_ids.iter().copied().collect();
     rename_joint_faces_on(&mut next, &old_state, &|b| ids.contains(&b.feature), &own, false);
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
-    rename_measured_bodies(&mut next, &old_state, &linked, &|b| ids.contains(&b.feature), &own);
+    rename_measured_bodies(&mut next, &old_state, &measured, &linked, &|b| ids.contains(&b.feature), &own);
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
@@ -4865,15 +4874,24 @@ mod tests {
             run(s, "component.activate", json!({"component": 0}));
             (made["component"].clone(), made["occurrence"].clone())
         };
-        let (comp, _) = part(&mut s, "Part");
+        // The first part is measured as a loose body, before it is a component.
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Part"}),
+        );
+        let loose = |kind: &str, body: &str, p: [f64; 3]| json!({"type": kind, "body": body, "at": p});
+        let items = [loose("face", "Base", [10.0, 5.0, 5.0]), loose("face", "Part", [20.0, 5.0, 5.0])];
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
+        let comp = run(&mut s, "component.from_bodies", json!({"bodies": ["Part"]}))["components"][0]["component"].clone();
         run(&mut s, "occurrence.copy", json!({"component": comp, "translate": [30, 0, 0]}));
         let (twin, placed) = part(&mut s, "Twin");
         run(&mut s, "occurrence.move", json!({"occurrence": placed, "translate": [60, 0, 0], "capture": true}));
-        // The gap from the base to each of the three, and an edge, the volume and a face of the second.
+        // The gap from the base to the others too, and an edge, the volume and a face of them.
         let world = s.world_state().unwrap();
         let at = |x: f64| world.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x - x).abs() < 1e-6).unwrap().name.clone();
         let pick = |kind: &str, x: f64, p: [f64; 3]| json!({"type": kind, "body": at(x), "at": p});
-        for x in [20.0, 50.0, 80.0] {
+        for x in [50.0, 80.0] {
             let items = [pick("face", 0.0, [10.0, 5.0, 5.0]), pick("face", x, [x, 5.0, 5.0])];
             run(&mut s, "measurement.add", json!({"value": "distance", "items": items}));
         }

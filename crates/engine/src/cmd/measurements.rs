@@ -115,29 +115,62 @@ impl Scene {
         // The component was put into another one, or taken out of it: the same occurrence, by
         // another path.
         let same_occurrence = || only(&|p| !p.path.is_empty() && p.path.last() == item.path.last());
-        // The body was given to a component inside the one it was in, or around it: it stayed where
-        // it was, in the first placement there.
+        // The body is in another component now, or back in the one it came from: the placement
+        // that shares most of the way from the top, when only one does.
         let moved = |p: &&Placed| p.component != item.component;
-        let around = || all().filter(moved).find(|p| p.path.starts_with(&item.path) || item.path.starts_with(&p.path));
-        let found = all().find(|p| p.path == item.path).or_else(same_occurrence).or_else(around).or_else(|| only(&moved));
+        let shared = |p: &Placed| p.path.iter().zip(&item.path).take_while(|(a, b)| a == b).count();
+        let most = all().filter(moved).map(shared).max();
+        let elsewhere = || only(&|p| moved(p) && Some(shared(p)) == most);
+        let found = all().find(|p| p.path == item.path).or_else(same_occurrence).or_else(elsewhere);
         if let Some(found) = found {
             return Ok(found);
         }
         // Never another placement than the one picked: that would be another number.
-        let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
-        if let Found::Gone { why, .. } = markups::stand(s, &self.own, &occurrence, &MEASURED).0 {
-            return Err((State::Lost, why));
+        let what = if item.placed.is_empty() { format!("the component with `{body}`") } else { format!("the component `{}`", item.placed) };
+        if !item.path.is_empty() {
+            let occurrence = Anchor::Occurrence { path: item.path.clone(), name: item.placed.clone(), at: None };
+            if let Found::Gone { why, .. } = markups::stand(s, &self.own, &occurrence, &MEASURED).0 {
+                return Err((State::Lost, why));
+            }
         }
         let component = item.path.last().map_or(Some(0), |id| s.doc.occurrences.iter().find(|o| o.id == *id).map(|o| o.component));
         if component != Some(item.component) {
-            return Err((State::Lost, format!("the component `{}` was replaced by another one", item.placed)));
+            return Err((State::Lost, format!("{what} was replaced by another one")));
         }
         if all().any(|p| moved(&p)) {
             return Err((State::Lost, format!("the body `{body}` was moved to a component that is placed more than once")));
         }
-        let what = if item.placed.is_empty() { format!("the component with `{body}`") } else { format!("the component `{}`", item.placed) };
         Err((State::NotNow, format!("{what} is not placed now: the feature that places it, or the active configuration, leaves it out")))
     }
+}
+
+/// What an item measures, found in the model as it is now.
+struct Spot<'a> {
+    /// The body in its own component, and the face or edge of it.
+    body: &'a ModelBody,
+    index: Option<usize>,
+    /// The point picked, or the nearest one now, in the body's own coordinates.
+    at: Option<[f64; 3]>,
+    placed: &'a Placed,
+}
+
+/// Find `item` in the model as it is now, or say why it can't be.
+fn find<'a>(s: &Session, scene: &'a Scene, item: &MeasuredItem) -> std::result::Result<Spot<'a>, (State, String)> {
+    let anchor = anchor(item).ok_or_else(|| (State::Unchecked, format!("what was picked on `{}` can't be read", item.body)))?;
+    if item.gone {
+        return Err((State::Lost, format!("the body `{}` {}", item.body, MEASURED.gone)));
+    }
+    let (found, on) = markups::stand(s, &scene.own, &anchor, &MEASURED);
+    let at = match found {
+        Found::Hidden { why, .. } => return Err((State::NotNow, why)),
+        Found::Gone { why, .. } => return Err((State::Lost, why)),
+        Found::Unchecked { why } => return Err((State::Unchecked, why)),
+        Found::Anchored { at } => at,
+        Found::Moved { at, .. } => Some(at),
+    };
+    let (body, index) = on.ok_or_else(|| (State::Unchecked, format!("`{}` could not be found", item.body)))?;
+    let placed = scene.placement(s, item, body.definition_name())?;
+    Ok(Spot { body, index, at, placed })
 }
 
 /// Where one item stands now.
@@ -147,47 +180,86 @@ struct Stand {
     pick: std::result::Result<Value, String>,
 }
 
-/// Find `item` in the model as it is now.
 fn stand(s: &Session, scene: &Scene, item: &MeasuredItem) -> Stand {
-    let not = |state: State, why: String| Stand {
-        row: MeasurementItem {
-            kind: item.kind.clone(),
-            body: item.body.clone(),
-            name: Some(item.name.clone()).filter(|n| !n.is_empty()),
-            occurrence: Some(item.path.clone()).filter(|p| !p.is_empty()),
-            state,
+    let name = Some(item.name.clone()).filter(|n| !n.is_empty());
+    let row = |body: &str, path: &[u64], state: State| MeasurementItem {
+        kind: item.kind.clone(),
+        body: body.to_string(),
+        name,
+        occurrence: Some(path.to_vec()).filter(|p| !p.is_empty()),
+        state,
+    };
+    match find(s, scene, item) {
+        Err((state, why)) => Stand { row: row(&item.body, &item.path, state), pick: Err(why) },
+        Ok(Spot { index, placed, .. }) => Stand {
+            row: row(&placed.world, &placed.path, State::Ok),
+            pick: Ok(match index {
+                Some(index) => json!({"type": item.kind, "body": placed.world, "index": index}),
+                None => json!({"type": "body", "name": placed.world}),
+            }),
         },
-        pick: Err(why),
-    };
-    let Some(anchor) = anchor(item) else { return not(State::Unchecked, format!("what was picked on `{}` can't be read", item.body)) };
-    if item.gone {
-        return not(State::Lost, format!("the body `{}` {}", item.body, MEASURED.gone));
     }
-    let (found, on) = markups::stand(s, &scene.own, &anchor, &MEASURED);
-    let (body, index) = match (found, on) {
-        (Found::Hidden { why, .. }, _) => return not(State::NotNow, why),
-        (Found::Gone { why, .. }, _) => return not(State::Lost, why),
-        (Found::Unchecked { why }, _) => return not(State::Unchecked, why),
-        (Found::Anchored { .. } | Found::Moved { .. }, Some(on)) => on,
-        (Found::Anchored { .. } | Found::Moved { .. }, None) => return not(State::Unchecked, format!("`{}` could not be found", item.body)),
-    };
-    let placed = match scene.placement(s, item, body.definition_name()) {
-        Ok(placed) => placed,
-        Err((state, why)) => return not(state, why),
-    };
-    Stand {
-        row: MeasurementItem {
-            kind: item.kind.clone(),
-            body: placed.world.clone(),
-            name: Some(item.name.clone()).filter(|n| !n.is_empty()),
-            occurrence: Some(placed.path.clone()).filter(|p| !p.is_empty()),
-            state: State::Ok,
-        },
-        pick: Ok(match index {
-            Some(index) => json!({"type": item.kind, "body": placed.world, "index": index}),
-            None => json!({"type": "body", "name": placed.world}),
-        }),
+}
+
+/// Where an item stood before a command gave its body to another component, or made the body
+/// otherwise: afterwards the design can't say.
+pub(super) struct Stood {
+    /// The body, by its name in its own component.
+    pub(super) body: String,
+    /// The face or edge, as the body calls it (empty for a body), and the point picked on it.
+    pub(super) name: String,
+    pub(super) at: Option<Vec3>,
+    pub(super) component: u64,
+    pub(super) path: Vec<u64>,
+}
+
+/// Where each item of the kept measurements stands, in their order (`None`: it does not now).
+pub(super) fn standing(s: &Session) -> Vec<Option<Stood>> {
+    if s.doc.measurements.is_empty() {
+        return Vec::new();
     }
+    let Ok(scene) = Scene::new(s) else { return Vec::new() };
+    let stood = |item: &MeasuredItem| {
+        let spot = find(s, &scene, item).ok()?;
+        let names = match item.kind.as_str() {
+            "face" => solidcraft_doc::naming::face_names(spot.body).to_vec(),
+            "edge" => markups::edge_face_names(spot.body),
+            _ => Vec::new(),
+        };
+        Some(Stood {
+            body: spot.body.name.clone(),
+            name: spot.index.and_then(|i| names.get(i).cloned()).unwrap_or_default(),
+            at: spot.at.map(Vec3::from),
+            component: spot.placed.component,
+            path: spot.placed.path.clone(),
+        })
+    };
+    s.doc.measurements.iter().flat_map(|m| &m.items).map(stood).collect()
+}
+
+/// Let `change` say of each item of the kept measurements that `stood` somewhere before a command
+/// what it is on after it.
+pub(super) fn follow(s: &mut Session, stood: &[Option<Stood>], mut change: impl FnMut(&mut MeasuredItem, &Stood)) {
+    if stood.iter().all(Option::is_none) {
+        return;
+    }
+    let mut measurements = s.doc.measurements.clone();
+    for (item, was) in measurements.iter_mut().flat_map(|m| m.items.iter_mut()).zip(stood) {
+        let Some(was) = was else { continue };
+        let path = item.path.clone();
+        change(item, was);
+        if item.path != path {
+            item.placed = placed_name(s, &item.path);
+        }
+    }
+    if measurements != s.doc.measurements {
+        s.doc_mut().measurements = measurements;
+    }
+}
+
+/// The name of the placement at `path` (empty: the design's root).
+fn placed_name(s: &Session, path: &[u64]) -> String {
+    path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()).unwrap_or_default()
 }
 
 /// `item` as a review markup's anchor, in its body's own coordinates (`None`: a kind this version
@@ -391,7 +463,7 @@ fn capture_one(s: &Session, scene: &Scene, pick: &MeasurementPick, cmd: &str) ->
         config: s.doc.configs.active.clone(),
         component: placed.component,
         path: placed.path.clone(),
-        placed: placed.path.last().and_then(|id| s.doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()).unwrap_or_default(),
+        placed: placed_name(s, &placed.path),
         ..MeasuredItem::default()
     };
     let at = pick.at.as_ref().map(|p| p.0);

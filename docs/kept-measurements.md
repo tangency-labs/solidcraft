@@ -63,4 +63,4 @@ Nothing is measured while the design is edited, only when `measurement.list` is 
 
 ## Tests
 
-`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup.
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup. Links are tested in `crates/engine/src/cmd/component_extract.rs`.
