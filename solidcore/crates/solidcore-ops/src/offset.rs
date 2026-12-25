@@ -2267,13 +2267,11 @@ pub fn draft_full_rounds(
             Ok(f) => f,
             Err(e) => return Ok(Err(e)),
         };
-        let mut surfaces = Vec::new();
-        for &f in &picked {
-            match draft_surface(k, b, f, &the_draft)? {
-                Ok(s) => surfaces.push(s),
-                Err(_) => return Ok(Ok((Vec::new(), Vec::new()))),
-            }
-        }
+        // the surfaces as the draft makes them ([`draft_surfaces`]); a face it refuses to draft
+        // gives no rounds
+        let Ok(surfaces) = draft_surfaces(k, b, &picked, &the_draft)? else {
+            return Ok(Ok((Vec::new(), Vec::new())));
+        };
         let rounds =
             solidcore::offset::draft::full_round_outcomes(k, b, &picked, &surfaces, &the_draft)?;
         let numbered = |faces: &[FaceId]| -> Vec<usize> {

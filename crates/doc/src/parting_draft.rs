@@ -493,7 +493,9 @@ struct Proved {
 /// less than the angle, not refused where none has, and "can't be checked" where neither is
 /// proved.
 ///
-/// No rounds are read here: [`sort_side_with_rounds`] with none.
+/// No rounds are read here: [`sort_side_with_rounds`] with none (the unit tests' entry; `side_of`
+/// reads the side's rounds).
+#[cfg(test)]
 fn sort_side_with(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, proved: &[Option<Proved>]) -> Sorted {
     sort_side_with_rounds(facts, angle, kept, &Rounds::default(), proved)
 }
@@ -1904,7 +1906,10 @@ mod tests {
         // a round this side reads as neither across nor along still follows where the kernel's
         // draft makes it (not reported as kept with its taper)
         let other = vec![FaceFacts { full_round: true, ..facts(Lie::Other, Shape::Cylinder, [0.0, FRAC_PI_2], vec![side(1)], None) }, wall(1)];
-        assert_eq!(sort_side_rounds(&other, angle, &none, &rounds(&[0], &[])), Sorted { refused: Vec::new(), done: vec![Done::Follows, Done::Drafted] });
+        assert_eq!(
+            sort_side_rounds(&other, angle, &none, &rounds(&[0], &[])),
+            Sorted { refused: Vec::new(), done: vec![Done::Follows, Done::Drafted] }
+        );
         // beside walls that already lean away by the angle, the round rides them; held, it's
         // still refused
         let tapered = FRAC_PI_2 - 4f64.to_radians();
@@ -1944,7 +1949,10 @@ mod tests {
         let trimmed = Rounds { trimmed: BTreeSet::from([0]), ..Rounds::default() };
         assert_eq!(sort_side_rounds(&with(unproved(Shape::Torus)), angle, &none, &trimmed).refused, vec![(0, Why::TooLittle)]);
         let under = facts(Lie::Across, Shape::Plane, [std::f64::consts::PI; 2], Vec::new(), Some(2));
-        assert_eq!(sort_side_rounds(&[unproved(Shape::Torus), wall.clone(), under], angle, &none, &Rounds::default()).refused, vec![(0, Why::TooLittle)]);
+        assert_eq!(
+            sort_side_rounds(&[unproved(Shape::Torus), wall.clone(), under], angle, &none, &Rounds::default()).refused,
+            vec![(0, Why::TooLittle)]
+        );
         // a round that meets another round stays in the refusals' order: an inside round is
         // listed as one
         let meeting = Rounds { meeting: BTreeSet::from([0]), ..Rounds::default() };
