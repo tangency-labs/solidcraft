@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/midsurface-bend-between-walls-0.72.0.sc` | SolidCraft | made for the test, from the script in #38602: a stepped channel and its Midsurface, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |
