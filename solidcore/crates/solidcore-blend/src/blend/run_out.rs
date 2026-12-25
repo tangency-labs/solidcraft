@@ -3160,9 +3160,10 @@ fn reversed(section: RunOutSection) -> RunOutSection {
 /// prism trims the further face along the plane, the chamfer the faces' planes and its distance
 /// define, which the executives refuse where the rail leaves its face and the blend ends on more
 /// than one face. A plan is made only where each edge's band lies on its own two faces along
-/// its middle ([`band_on_its_faces`]), every face at its ends is flat, and two edges' sections
-/// come near each other (as [`plan`]) only where the edges meet at a vertex and `meeting` allows
-/// it.
+/// its middle ([`band_on_its_faces`]), or leaves one past a slight crease
+/// ([`past_slight_creases`]), every face at its ends is flat, and two edges' sections come near
+/// each other (as [`plan`]) only where the edges meet at a vertex, `meeting` allows it and neither
+/// band runs past such a crease.
 ///
 /// Chamfers that meet at a vertex are cut together ([`RunOut::cut_together`]): each one's piece is
 /// found in the part as it was, and the part is left with what is within every chamfer's plane.
@@ -3203,6 +3204,7 @@ pub fn plan_chamfer_cut(
     let tolerance = (size * 1e-9).max(1e-9);
     let mut wedges = Vec::new();
     let mut plans = Vec::new();
+    let mut past_crease = Vec::new();
     for (&e, &d) in edges.iter().zip(each) {
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             return Ok(None);
@@ -3220,11 +3222,13 @@ pub fn plan_chamfer_cut(
         let Some(p) = one(&w, RunOutKind::Chamfer, d, size, tolerance) else {
             return Ok(None);
         };
-        if !band_on_its_faces(k, b, &w, p.reach, tolerance, &[])?
+        let on_its_faces = band_on_its_faces(k, b, &w, p.reach, tolerance, &[])?;
+        if !on_its_faces && !past_slight_creases(k, b, &w, p.reach, tolerance)?
             || !convex_within(k, b, &p, tolerance)?
         {
             return Ok(None);
         }
+        past_crease.push(!on_its_faces);
         wedges.push(w);
         plans.push(p);
     }
@@ -3235,7 +3239,8 @@ pub fn plan_chamfer_cut(
             if apart <= pa.reach + pc.reach + tolerance
                 && !one_prism([a, c], [da, dc], apart, tolerance)
             {
-                if !meeting || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
+                let past = [i, j].iter().any(|&n| past_crease.get(n) == Some(&true));
+                if !meeting || past || !a.vertices.iter().any(|v| c.vertices.contains(v)) {
                     return Ok(None);
                 }
                 together.extend([i, j]);
@@ -3459,6 +3464,44 @@ fn clear_of_each_other(
         }
     }
     true
+}
+
+/// The cosine of 10 degrees: the turn within which the executives take two faces for one smooth
+/// surface (their tangency tolerance).
+const SLIGHT_CREASE_COS: f64 = 0.984_807_753_012_208;
+
+/// Whether the band `reach` wide leaves a face of `w` only past its far side, one straight edge
+/// spanning `w`'s ([`far_side`]) where the next face turns by less than 10 degrees: the crease a
+/// chamfer cannot roll over as a ball does (tangency-labs/solidcraft#37509). No other edge may go
+/// on from `w`'s, as [`band_on_its_faces`] asks.
+///
+/// # Errors
+/// The kernel's errors from the topology walks.
+fn past_slight_creases(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    reach: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    if !band_on_its_faces(k, b, w, reach, tolerance, &w.faces)? {
+        return Ok(false);
+    }
+    for (&face, &into) in w.faces.iter().zip(&w.into) {
+        // the face alone: the other one is left out
+        let other: Vec<FaceId> = w.faces.iter().copied().filter(|&f| f != face).collect();
+        if band_on_its_faces(k, b, w, reach, tolerance, &other)? {
+            continue;
+        }
+        let slight = far_side(k, b, w, face, into, tolerance)?.is_some_and(|(far, _)| {
+            let [n0, n1] = far.normals;
+            !far.concave && n0.dot(n1) > SLIGHT_CREASE_COS
+        });
+        if !slight {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// A chamfer's triangle carried along its edge's line without end: the three planes round it,
