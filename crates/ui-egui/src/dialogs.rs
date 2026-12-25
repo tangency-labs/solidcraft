@@ -7849,7 +7849,11 @@ fn selection_row_parts(
             };
             (name.clone(), detail, tone)
         }
-        _ => (selection_label(s, names, d, inp, item), None, PickTone::Normal),
+        _ => {
+            let label = selection_label(s, names, d, inp, item);
+            let label = if let Kind::EndPlate(k) = &d.kind { crate::dialogs_end_plate::row_label(k, &inp.items, item, label) } else { label };
+            (label, None, PickTone::Normal)
+        }
     }
 }
 

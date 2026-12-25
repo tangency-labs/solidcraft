@@ -718,7 +718,7 @@ feature, so it lasts through save, undo and edits.
 
 ## An end plate's own turn
 
-In the **Endplate Connector**, each **Member Ends** row has a small angle box and a ⇅ button: the box is
+In the **Endplate Connector**, each **Member Ends** row starts with its plate's name and has a small angle box and a ⇅ button: the box is
 how far that end's plate is turned, and ⇅ flips it 180° (again puts it back). A turn other than 0 shows
 in the accent colour. The command takes it as `turn` on a pick in `faces`, in degrees, and saves it with
 the end, so it lasts through save, undo, edits and Split.

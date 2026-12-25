@@ -298,13 +298,25 @@ fn shown_checks(inspect: &Value, kind: usize) -> Vec<(String, String)> {
 /// The type's plates, as (name, built): an end's plate body, or `<mark>.<number>` while that
 /// end is skipped.
 fn placed(inspect: &Value) -> Vec<(String, bool)> {
-    let mark = inspect["mark"].as_str().unwrap_or("");
-    let ends = inspect.get("ends").and_then(Value::as_array).into_iter().flatten();
-    ends.map(|e| match e["body"].as_str() {
+    inspect.get("ends").and_then(Value::as_array).into_iter().flatten().map(|e| end_plate_name(inspect, e)).collect()
+}
+
+/// One end's plate in an inspect reply, as [`placed`] names it.
+fn end_plate_name(inspect: &Value, end: &Value) -> (String, bool) {
+    match end["body"].as_str() {
         Some(body) => (body.to_string(), true),
-        None => (format!("{mark}.{}", e["number"].as_u64().unwrap_or(0)), false),
-    })
-    .collect()
+        None => (format!("{}.{}", inspect["mark"].as_str().unwrap_or(""), end["number"].as_u64().unwrap_or(0)), false),
+    }
+}
+
+/// A Member Ends row's text: its end plate's name, then the `member` face's own label. That label
+/// alone for an end left out, and while no preview has named the plates of these picks.
+pub(crate) fn row_label(k: &EndPlate, picked: &[Sel], item: &Sel, member: String) -> String {
+    let name = k.inspect.as_ref().and_then(|i| Some(end_plate_name(i, end_of(i, picked, item)?).0));
+    match name {
+        Some(name) => format!("{name} · {member}"),
+        None => member,
+    }
 }
 
 /// Why a pick into Member Ends is refused: an end the type can't take, by the engine's rules
@@ -410,10 +422,15 @@ pub(crate) fn row_of_plate(app: &SolveApp, body: &str) -> Option<Sel> {
     picked.iter().find(|s| [false, true].into_iter().any(|face| plate_of(inspect, picked, s, face) == Some(body))).cloned()
 }
 
-/// The plate of the pick `hovered` in an inspect reply: the picks the feature left out have no
-/// end, so pick i is end i less those left out before it.
+/// The plate of the pick `hovered` in an inspect reply.
 fn plate_of<'a>(inspect: &'a Value, picked: &[Sel], hovered: &Sel, face: bool) -> Option<&'a str> {
-    let i = picked.iter().position(|s| s == hovered)?;
+    end_of(inspect, picked, hovered)?.get(if face { "face_body" } else { "body" })?.as_str()
+}
+
+/// The end of the pick `item` in an inspect reply: the picks the feature left out have no end, so
+/// pick i is end i less those left out before it.
+fn end_of<'a>(inspect: &'a Value, picked: &[Sel], item: &Sel) -> Option<&'a Value> {
+    let i = picked.iter().position(|s| s == item)?;
     let left_out: Vec<usize> = inspect
         .get("left_out")
         .and_then(Value::as_array)
@@ -425,8 +442,7 @@ fn plate_of<'a>(inspect: &'a Value, picked: &[Sel], hovered: &Sel, face: bool) -
     if left_out.contains(&i) || ends.len().saturating_add(left_out.len()) != picked.len() {
         return None;
     }
-    let end = ends.get(i.checked_sub(left_out.iter().filter(|&&l| l < i).count())?)?;
-    end.get(if face { "face_body" } else { "body" })?.as_str()
+    ends.get(i.checked_sub(left_out.iter().filter(|&&l| l < i).count())?)
 }
 
 /// The face of `body` through `point` on the design as it is: the lit ends are numbered as the
@@ -977,6 +993,18 @@ mod tests {
         let mut p = json!({"bolt": "20 mm"});
         fill_plate(&mut p, &json!({"section": [[[-20.0, -30.0], [20.0, 30.0]]]}), &mut None);
         assert_eq!(p["bolt"], "20 mm");
+    }
+
+    /// Ends of the same profile are told apart by their plates' names; a skipped end has its number,
+    /// one left out only its member.
+    #[test]
+    fn a_member_ends_row_starts_with_its_plates_name() {
+        let picks: Vec<Sel> = (0..3).map(|index| Sel::Face { body: "Tube".into(), index, point: Default::default() }).collect();
+        let mut k = EndPlate::default();
+        let rows = |k: &EndPlate| picks.iter().map(|p| row_label(k, &picks, p, "Tube".into())).collect::<Vec<_>>();
+        assert_eq!(rows(&k), ["Tube", "Tube", "Tube"], "no preview yet");
+        k.inspect = Some(json!({"mark": "EP-4", "left_out": [{"index": 1}], "ends": [{"number": 2, "body": "EP-4.2"}, {"number": 5, "body": null}]}));
+        assert_eq!(rows(&k), ["EP-4.2 · Tube", "Tube", "EP-4.5 · Tube"]);
     }
 
     /// A turned first end turns its plate: the section its plate sees moves none of the sides.
