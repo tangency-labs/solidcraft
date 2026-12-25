@@ -37,7 +37,7 @@ A STEP **assembly** keeps its structure: each product under the file's root beco
 
 Three kinds of assembly records are read like this:
 
-- A record that only names a placement deeper in the assembly, seen from further up (`SPECIFIED_HIGHER_USAGE_OCCURRENCE`), adds no part. If it gives that one placement a position, a colour or a visibility of its own, this is not used, and a warning says so.
+- A record that only names a placement deeper in the assembly, seen from further up (`SPECIFIED_HIGHER_USAGE_OCCURRENCE`), adds no part. A position, a colour or a visibility it gives this one placement is not supported: the placement is like the part's others, and a warning says so.
 - A usage with a quantity (`QUANTIFIED_ASSEMBLY_COMPONENT_USAGE`, on its own or in a complex record) is one placement like any other. A warning names the quantity, unless it is one piece.
 - A part or assembly whose definition lists its documents (`PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS`) is read like one without. The definition of a document itself, which has no shape and no components, is no part.
 

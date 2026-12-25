@@ -901,7 +901,9 @@ impl Reader {
     fn say_unused_usages(&mut self, placed: &[(u64, u64, u64)], deeper: &BTreeMap<u64, u64>, styled: &BTreeSet<u64>) {
         let quantities: Vec<String> = placed
             .iter()
-            .filter_map(|(id, _, child)| Some(format!("{} of \"{}\" (#{id})", stated_quantity(&self.ex, self.ex.get(*id)?)?, self.product_name(*child))))
+            .filter_map(|(id, _, child)| {
+                Some(format!("{} of \"{}\" (#{id})", stated_quantity(&self.ex, self.ex.get(*id)?)?, self.product_name(*child)))
+            })
             .collect();
         if !quantities.is_empty() {
             let (n, more) = (quantities.len(), quantities.len().saturating_sub(NAMED_QUANTITIES));
@@ -914,7 +916,7 @@ impl Reader {
             let Some(first) = usages.first() else { continue };
             let name = deeper.get(first).map(|pd| self.product_name(*pd)).unwrap_or_default();
             self.warn(format!(
-                "{} component(s) deeper in the assembly have {what} given for one placement only (first \"{name}\", #{first}): it is not used, and that placement is like the part's others",
+                "{} component(s) deeper in the assembly have {what} given for one placement only (first \"{name}\", #{first}): this is not supported, so that placement is like the part's others",
                 usages.len()
             ));
         }

@@ -5217,9 +5217,10 @@ fn car(more: &str) -> String {
 /// Each wheel of [`car`] named from the car: `#700` the front left one, to `#703` the rear right.
 fn wheels_named_from_the_car() -> String {
     let names = [(600, 620), (600, 630), (610, 620), (610, 630)];
-    let named = names.iter().enumerate().map(|(k, (axle, wheel))| {
-        format!("#{}=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W{k}','Wheel {k}','',#90,#50,$,#{axle},#{wheel});\n", 700 + k)
-    });
+    let named = names
+        .iter()
+        .enumerate()
+        .map(|(k, (axle, wheel))| format!("#{}=SPECIFIED_HIGHER_USAGE_OCCURRENCE('W{k}','Wheel {k}','',#90,#50,$,#{axle},#{wheel});\n", 700 + k));
     named.collect()
 }
 
@@ -5262,7 +5263,7 @@ fn a_car_that_names_its_four_wheels_has_four_wheels() {
 /// can't hold either (both axles are one component), so the wheel stays where its axle has it,
 /// and the message says so.
 #[test]
-fn a_place_or_a_colour_for_one_deeper_placement_is_said_to_be_unused() {
+fn a_place_or_a_colour_for_one_deeper_placement_is_said_not_to_be_kept() {
     let plain = step_import(&car("")).unwrap();
     let named = wheels_named_from_the_car();
     let moved = named.clone() + &usage_place(710, CAR, WHEEL, [0.0, 0.0, 7.0]).replace("('','',#710)", "('','',#703)");
@@ -5271,7 +5272,9 @@ fn a_place_or_a_colour_for_one_deeper_placement_is_said_to_be_unused() {
     assert!(imp.bodies.iter().zip(&plain.bodies).all(|(a, b)| low_corner(a).dist(low_corner(b)) < 1e-9));
     assert_eq!(
         imp.warnings,
-        ["1 component(s) deeper in the assembly have a position given for one placement only (first \"Wheel\", #703): it is not used, and that placement is like the part's others"]
+        [
+            "1 component(s) deeper in the assembly have a position given for one placement only (first \"Wheel\", #703): this is not supported, so that placement is like the part's others"
+        ]
     );
     let coloured = named
         + "#720=PRODUCT_DEFINITION_SHAPE('','',#701);\n#721=SHAPE_REPRESENTATION('',(),#20);\n#722=SHAPE_DEFINITION_REPRESENTATION(#720,#721);\n\
@@ -5279,7 +5282,10 @@ fn a_place_or_a_colour_for_one_deeper_placement_is_said_to_be_unused() {
     let imp = step_import(&car(&coloured)).unwrap();
     assert_eq!(imp.tree, plain.tree);
     assert_eq!(imp.warnings.len(), 1, "{:?}", imp.warnings);
-    assert!(imp.warnings[0].starts_with("1 component(s) deeper in the assembly have a colour or visibility given for one placement only (first \"Wheel\", #701)"));
+    assert!(
+        imp.warnings[0]
+            .starts_with("1 component(s) deeper in the assembly have a colour or visibility given for one placement only (first \"Wheel\", #701)")
+    );
 }
 
 /// A usage with a quantity is written as one record of several types. It is a placement like any

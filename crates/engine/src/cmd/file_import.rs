@@ -430,14 +430,17 @@ fn placed_bodies(tree: &[StepNode]) -> Option<HashMap<u64, Vec<PlacedBody>>> {
 /// that a part sits in an assembly. The design keeps the components, places and bodies it made
 /// then, so its tree stays too, with each body at the index `imp` gives the same solid: the one
 /// the file places where the tree has it, else another place of that solid. A place of a solid
-/// the design has, but no body for, is not built. Where the file has a body elsewhere than the
-/// tree does, its offset (`offsets`, by body name) keeps it where the design has it. `before`:
-/// the features before it, whose bodies' names are taken. Returns whether anything changed; the
-/// feature is left as it is when its tree doesn't say which solids its bodies are.
+/// the design has, but no body for, is not built, except in an import without components below
+/// its own (`flatten`), which builds each place of a part. Where the file has a body elsewhere
+/// than the tree does, its offset keeps it where the design has it. `before`: the features
+/// before it, whose bodies' names are taken. `homes` and `offsets`: the bodies' components and
+/// offsets, by name. Returns whether anything changed; the feature is left as it is when its
+/// tree doesn't say which solids its bodies are.
 fn realign_by_solid(
     f: &mut solidcraft_doc::Feature,
     imp: &StepImport,
     before: &[solidcraft_doc::Feature],
+    homes: &BTreeMap<String, u64>,
     offsets: &mut BTreeMap<String, Mat>,
 ) -> bool {
     use std::collections::HashSet;
@@ -469,6 +472,11 @@ fn realign_by_solid(
             _ => return false,
         }
     }
+    // Bodies of one name are numbered in body order. Where the order or their number is another
+    // one now, the names are stored as numbered, so that each body keeps its own.
+    let taken = || before.iter().flat_map(|f| f.body_names.iter());
+    let numbered = solidcraft_doc::numbered_body_names(taken(), &f.body_names, &skipped);
+    let flat = skipped.is_empty() && numbered.iter().all(|n| homes.get(n).is_none_or(|c| *c == f.component));
     let later = Plan::of(imp, false).skip;
     let new_skip: Vec<u64> = old_index
         .iter()
@@ -476,14 +484,10 @@ fn realign_by_solid(
         .enumerate()
         .filter(|(k, (old, b))| match old {
             Some(old) => !is_built(*old),
-            None => was.contains_key(&b.source_item) || later.contains(&(*k as u64)),
+            None => !flat && (was.contains_key(&b.source_item) || later.contains(&(*k as u64))),
         })
         .map(|(k, _)| k as u64)
         .collect();
-    // Bodies of one name are numbered in body order. Where the order or their number is another
-    // one now, the names are stored as numbered, so that each body keeps its own.
-    let taken = || before.iter().flat_map(|f| f.body_names.iter());
-    let numbered = solidcraft_doc::numbered_body_names(taken(), &f.body_names, &skipped);
     let mut body_names = by_new_index(&old_index, &f.body_names);
     let renumbered = solidcraft_doc::numbered_body_names(taken(), &body_names, &new_skip.iter().copied().collect());
     if pairs.iter().any(|(old, (new, ..))| is_built(*old) && numbered.get(*old) != renumbered.get(*new)) {
@@ -538,6 +542,7 @@ fn realign_import(
     f: &mut solidcraft_doc::Feature,
     imp: &StepImport,
     before: &[solidcraft_doc::Feature],
+    homes: &BTreeMap<String, u64>,
     offsets: &mut BTreeMap<String, Mat>,
 ) -> bool {
     let FeatureKind::Import { components, skip, .. } = &f.kind else { return false };
@@ -545,7 +550,7 @@ fn realign_import(
         return false;
     }
     let count = imp.bodies.len();
-    let Some(matched) = matched_bodies(components, imp, &f.body_names) else { return realign_by_solid(f, imp, before, offsets) };
+    let Some(matched) = matched_bodies(components, imp, &f.body_names) else { return realign_by_solid(f, imp, before, homes, offsets) };
     let stored_count = {
         let mut all = Vec::new();
         for n in components {
@@ -624,7 +629,7 @@ fn by_new_index<T: Clone + Default>(matched: &[Option<usize>], stored: &[T]) -> 
 fn realign_feature(doc: &mut Document, idx: usize, imp: &StepImport) {
     let (before, rest) = doc.features.split_at_mut(idx);
     let Some(f) = rest.first_mut() else { return };
-    if realign_import(f, imp, before, &mut doc.body_offsets) {
+    if realign_import(f, imp, before, &doc.body_components, &mut doc.body_offsets) {
         log::info!("{}: the stored body names follow this version's numbering of the file's bodies", f.name);
     }
 }
@@ -1663,8 +1668,8 @@ fn same_placement(a: &Mat, b: &Mat) -> bool {
 /// what the design says of it). A placement the design deleted, of a part that still has its
 /// component, is not made again. Placements and parts the file no longer has are removed; a part
 /// where the design has features, components or placements of its own stays, placed. Returns
-/// what was removed or left, for warnings. A flattened import has no components and is left as
-/// it is.
+/// what was removed or left, for warnings. A flattened import has no components: only its bodies
+/// are placed as the file has them.
 pub(crate) fn sync_step_structure(
     doc: &mut Document,
     top: u64,
@@ -1690,6 +1695,11 @@ pub(crate) fn sync_step_structure(
             collect_bodies(node, &mut below, 0);
         }
         if below.is_empty() || !below.iter().all(|b| old.skip.contains(b)) {
+            // Its bodies are where the file has them, also one that was kept where an older
+            // reader of the file had it ([`realign_by_solid`]).
+            for name in built.values().filter(|name| doc.body_components.get(*name).is_none_or(|c| *c == top)) {
+                doc.body_offsets.remove(name);
+            }
             return Ok(Vec::new());
         }
     }
