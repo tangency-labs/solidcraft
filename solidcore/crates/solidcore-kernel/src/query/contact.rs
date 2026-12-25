@@ -1579,11 +1579,14 @@ fn solid_gap_unlocked(
     let origin = box_pair_origin(a_box, b_box);
     let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
     let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
-    let floor = box_floor.max(planar_gap_floor(k, a, &pa, b, &pb)?);
+    let planar = planar_separation(k, a, &pa, b, &pb)?;
+    let floor = planar.map_or(box_floor, |(gap, _)| box_floor.max(gap));
     if beyond(floor) {
         return Ok(gap_apart(floor));
     }
-    let analytic = analytic_gap(k, a, &pa, b, &pb, scale, floor, cutoff, width)?;
+    let along = planar.map(|(_, n)| n);
+    let corner = planar_corner_gap(k, a, &pa, b, &pb, floor, along, width)?;
+    let analytic = analytic_gap(k, a, &pa, b, &pb, scale, corner, cutoff, width)?;
     let floor = analytic.lower;
     if beyond(floor) {
         return Ok(gap_apart(floor));
@@ -1787,6 +1790,30 @@ fn gap_foot(
     Ok(best)
 }
 
+/// Project `seed` onto `other` and that point back onto `first`, and keep the pair in
+/// `answer` where it is nearer than the witness there. `from_a`: `first` is the query's `a`.
+fn gap_from_seed(
+    k: &Kernel,
+    (first, pf): (&mut Brep, &Prepared),
+    (other, po): (&mut Brep, &Prepared),
+    seed: Point3,
+    from_a: bool,
+    answer: &mut Contact,
+) -> Result<()> {
+    let Some((q, eq)) = gap_foot(k, other, po, seed)? else {
+        return Ok(());
+    };
+    let Some((p, ep)) = gap_foot(k, first, pf, q)? else {
+        return Ok(());
+    };
+    let upper = round_up(distance_up(p, q) + ep + eq);
+    if upper >= answer.lower && upper < answer.upper {
+        answer.upper = upper;
+        answer.witness = Some(if from_a { [p, q] } else { [q, p] });
+    }
+    Ok(())
+}
+
 /// Try the closed-form radial and projected support bounds before walking the
 /// piece heap. A projected gap applies to the whole solid (linear extrema are
 /// on its boundary), and a concentric outside/inside pair bounds a bore gap
@@ -1798,16 +1825,10 @@ fn analytic_gap(
     b: &mut Brep,
     pb: &Prepared,
     scale: f64,
-    lower: f64,
+    mut answer: Contact,
     cutoff: f64,
     width: f64,
 ) -> Result<Contact> {
-    let mut answer = Contact {
-        verdict: Verdict::Undecided,
-        lower,
-        upper: f64::INFINITY,
-        witness: None,
-    };
     let spheres = (ball(k, a)?, ball(k, b)?);
     let mut choices = candidate_separating_cylinders(k, a, b, scale)?;
     if choices.is_empty() && spheres == (None, None) {
@@ -1890,17 +1911,14 @@ fn analytic_gap(
         // the radial direction between their centres directly.
         let radial = cyl.map(|c| start + c.spec.u * c.spec.radius);
         for point in std::iter::once(start).chain(radial) {
-            let Some((q, eq)) = gap_foot(k, other, po, point)? else {
-                continue;
-            };
-            let Some((p, ep)) = gap_foot(k, first, pf, q)? else {
-                continue;
-            };
-            let upper = round_up(distance_up(p, q) + ep + eq);
-            if upper >= answer.lower && upper < answer.upper {
-                answer.upper = upper;
-                answer.witness = Some(if from_a { [p, q] } else { [q, p] });
-            }
+            gap_from_seed(
+                k,
+                (&mut *first, pf),
+                (&mut *other, po),
+                point,
+                from_a,
+                &mut answer,
+            )?;
             if round_up(answer.upper - answer.lower) <= width {
                 return Ok(answer);
             }
@@ -1924,21 +1942,23 @@ fn solid_overlap(p: Point3) -> Contact {
     }
 }
 
-/// A positive separation between the bodies' projected trim bounds holds for their
+/// How far apart two solids with plane faces only are along the face normal that parts them
+/// most, less than zero where they overlap along every one, and that normal, pointing from
+/// `a` to `b`. A positive separation between the bodies' projected trim bounds holds for their
 /// interiors too. In a face-to-corner approach this can give the distance without
 /// subdividing the wider boxes of the untrimmed face pieces.
-fn planar_gap_floor(
+fn planar_separation(
     k: &Kernel,
     a: &mut Brep,
     pa: &Prepared,
     b: &mut Brep,
     pb: &Prepared,
-) -> Result<f64> {
+) -> Result<Option<(f64, Vec3)>> {
     let mut normals: Vec<Vec3> = Vec::new();
     for face in pa.faces.iter().chain(&pb.faces) {
         k.check_cancelled(SOLID_GAP)?;
         let SurfaceKind::Plane(plane) = face.surface.kind() else {
-            return Ok(0.0);
+            return Ok(None);
         };
         let Ok(n) = plane.position().z_axis().unitize() else {
             continue;
@@ -1949,23 +1969,104 @@ fn planar_gap_floor(
             normals.push(n);
         }
     }
-    let mut best = 0.0_f64;
+    let mut best: Option<(f64, Vec3)> = None;
     for n in normals {
-        let len = cad_geom::interval::norm3_upper(n.to_array());
-        if !(len > 0.0 && len.is_finite()) {
-            continue;
+        if let Some((gap, along)) = separation_along(k, a, pa, b, pb, n)? {
+            if best.is_none_or(|(most, _)| gap > most) {
+                best = Some((gap, along));
+            }
         }
-        let (Some((a0, a1)), Some((b0, b1))) = (
-            depth_extent_along(k, a, pa, n)?,
-            depth_extent_along(k, b, pb, n)?,
-        ) else {
-            continue;
-        };
-        let ab = Interval::point(b0).sub(Interval::point(a1)).lo;
-        let ba = Interval::point(a0).sub(Interval::point(b1)).lo;
-        best = best.max(round_down(ab.max(ba) / len));
     }
     Ok(best)
+}
+
+/// How far apart the two solids' extents along `n` are, rounded down and less than zero where
+/// they overlap, and `n` turned to point from `a` to `b`.
+fn separation_along(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    n: Vec3,
+) -> Result<Option<(f64, Vec3)>> {
+    let len = cad_geom::interval::norm3_upper(n.to_array());
+    if !(len > 0.0 && len.is_finite()) {
+        return Ok(None);
+    }
+    let (Some((a0, a1)), Some((b0, b1))) = (
+        depth_extent_along(k, a, pa, n)?,
+        depth_extent_along(k, b, pb, n)?,
+    ) else {
+        return Ok(None);
+    };
+    let ab = Interval::point(b0).sub(Interval::point(a1)).lo;
+    let ba = Interval::point(a0).sub(Interval::point(b1)).lo;
+    let gap = round_down(ab.max(ba) / len);
+    Ok(Some((gap, if ab >= ba { n } else { -n })))
+}
+
+/// The bracket of the gap between two solids with plane faces only from the corners that face
+/// each other along `along`, the direction [`planar_separation`] found. Where the solids are
+/// nearest at a corner, its projection onto the other solid is the other witness, and their
+/// extents along the line between the two prove it. Moving a point between two faces instead
+/// closes in on their nearest points by only the squared cosine of the faces' angle a round:
+/// two boxes at 18 degrees took thousands of polls where they nearly touch.
+fn planar_corner_gap(
+    k: &Kernel,
+    a: &mut Brep,
+    pa: &Prepared,
+    b: &mut Brep,
+    pb: &Prepared,
+    lower: f64,
+    along: Option<Vec3>,
+    width: f64,
+) -> Result<Contact> {
+    let mut answer = Contact {
+        verdict: Verdict::Undecided,
+        lower,
+        upper: f64::INFINITY,
+        witness: None,
+    };
+    let Some(along) = along else {
+        return Ok(answer);
+    };
+    for from_a in [true, false] {
+        let (first, pf, other, po, reach) = if from_a {
+            (&mut *a, pa, &mut *b, pb, along)
+        } else {
+            (&mut *b, pb, &mut *a, pa, -along)
+        };
+        let Some(seed) = furthest_vertex(k, first, pf.origin, reach)? else {
+            continue;
+        };
+        gap_from_seed(k, (first, pf), (other, po), seed, from_a, &mut answer)?;
+        if round_up(answer.upper - answer.lower) <= width {
+            return Ok(answer);
+        }
+    }
+    if let Some([p, q]) = answer.witness {
+        if let Some((gap, _)) = separation_along(k, a, pa, b, pb, q - p)? {
+            if gap <= answer.upper {
+                answer.lower = answer.lower.max(gap);
+            }
+        }
+    }
+    Ok(answer)
+}
+
+/// The vertex of `b` furthest along `n`, measured about `origin`.
+fn furthest_vertex(k: &Kernel, b: &Brep, origin: Point3, n: Vec3) -> Result<Option<Point3>> {
+    let mut best: Option<(f64, Point3)> = None;
+    for &v in b.vertex_list() {
+        k.check_cancelled(SOLID_GAP)?;
+        let point = b.vertex(v)?.point;
+        let reach = (point - origin).dot(n);
+        if best.is_none_or(|(most, _)| reach > most) {
+            best = Some((reach, point));
+        }
+    }
+    Ok(best.map(|(_, point)| point))
 }
 
 /// Whether the depth bracket decides the answer at the caller's tolerance.
