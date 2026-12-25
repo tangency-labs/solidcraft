@@ -569,7 +569,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 93;
+const COUNTERS: usize = 94;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -740,6 +740,7 @@ pub struct WorkCounters {
     heal_candidate_snapshots: Cell<u64>,
     heal_candidate_checks: Cell<u64>,
     inner_shell_ray_solves: Cell<u64>,
+    plane_strip_boxes: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1512,6 +1513,14 @@ impl WorkCounters {
         self.inner_shell_ray_solves.get()
     }
 
+    /// Plane faces of the other operand boxed to tell whether a plane face is a strip along
+    /// them (`wall_strips::strip_witness`, SolidCraft#33108): only those whose plane every
+    /// vertex of the face lies within the intersection tolerance of. Not the fork's.
+    #[must_use]
+    pub fn plane_strip_boxes(&self) -> u64 {
+        self.plane_strip_boxes.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1607,6 +1616,7 @@ impl WorkCounters {
         self.heal_candidate_snapshots.set(0);
         self.heal_candidate_checks.set(0);
         self.inner_shell_ray_solves.set(0);
+        self.plane_strip_boxes.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1984,6 +1994,12 @@ impl WorkCounters {
             .set(self.inner_shell_ray_solves.get().saturating_add(1));
     }
 
+    /// Counts one plane face boxed for the plane strip test.
+    pub(crate) fn add_plane_strip_box(&self) {
+        self.plane_strip_boxes
+            .set(self.plane_strip_boxes.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -2099,6 +2115,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_candidate_checks,
             inner_shell_ray_solves,
+            plane_strip_boxes,
         } = self;
         [
             face_pairs,
@@ -2194,6 +2211,7 @@ impl WorkCounters {
             heal_candidate_snapshots,
             heal_candidate_checks,
             inner_shell_ray_solves,
+            plane_strip_boxes,
         ]
     }
 
