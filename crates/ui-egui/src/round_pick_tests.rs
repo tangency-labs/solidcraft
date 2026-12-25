@@ -566,8 +566,11 @@ fn every_way_into_a_field_takes_the_same_picks() {
         "plane, round face: box",
         // Under the pointer the edge stands for its centre.
         "point, circular edge: pointer",
-        // Under the pointer the point is taken only where it lies on the face there.
+        // Under the pointer the point is taken only where it lies on the face there. Selected
+        // before, only a 3D sketch's point comes as this pick (a flat sketch's point comes as an
+        // external one, which the field leaves), and a box collects no sketch points for it.
         "place on a face, sketch point: selected and box",
+        // The view offers a point on another copy to a joint origin's field only.
         "place on a face, sketch point on another copy: pointer",
     ];
     let mut h = shaft();
