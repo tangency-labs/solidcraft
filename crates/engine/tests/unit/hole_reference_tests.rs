@@ -2387,28 +2387,63 @@ fn a_reference_edge_beside_an_axis_is_the_closer_bodys() {
     assert!((c - 6000.0).abs() < 1e-6, "C is left whole: {c}");
 }
 
-/// #34880 review: a hole on an axis leaves it toward the design's positive side when its distance
-/// is raised, on the top of a plate about the origin and on its underside. `gap` = 0 puts the hole on
-/// the Y axis, 7 mm from the X axis on the side it was picked; `gap` = 12 mm takes it to x = 12. A
-/// hole put off the axis keeps its own side, also through 0: from x = -5 to -12. On the top the
-/// first went to x = -12.
+/// #34880 review: a feature on an axis leaves it on the side it was picked on when its distance is
+/// raised from 0. The plate reaches from (-20, -20) to (30, 20); the feature stands `gap` from the Y
+/// axis and 7 mm from the X axis. Picked at (10, 8) with `gap` = 0 it is bored at (0, 7), and `gap`
+/// = 12 mm takes it to (12, 7), where it is also made with 12 from the start; picked at (-10, 8) it
+/// goes to (-12, 7). A pick on the axis itself has no side and takes the positive one, and one made
+/// 5 mm off keeps its side through 0. So for a hole, a cylinder and a cone, on the top and the
+/// underside, after the design is saved and opened, after an edit that sends the place on the axis
+/// back, and for a pattern's copy once a Move turned the plate a quarter. Before, those at 0 all
+/// went to the positive side, and in the first version of this PR to the negative one on a top.
 #[test]
-fn a_hole_on_an_axis_leaves_it_toward_the_positive_side() {
+fn a_feature_on_an_axis_leaves_it_on_the_side_it_was_picked() {
+    let kinds = |[x, y, z]: [f64; 3], down: f64| {
+        [
+            ("solid.hole", json!({"position": [x, y, z], "direction": [0, 0, down], "diameter": 4, "depth": 4})),
+            ("solid.cylinder", json!({"base": [x, y, z], "axis": [0, 0, down], "radius": 2, "height": 4, "operation": "cut"})),
+            ("solid.cone", json!({"base": [x, y, z], "axis": [0, 0, down], "radius": 2, "top_radius": 1.9, "height": 4, "operation": "cut"})),
+        ]
+    };
+    let gap = |s: &mut Session, mm: f64| {
+        run(s, "parameters.change", json!({"name": "gap", "expression": format!("{mm} mm")}));
+    };
     for (z, down) in [(10.0, -1.0), (0.0, 1.0)] {
-        for (x, d, want) in [(0.0, "0 mm", 12.0), (-5.0, "5 mm", -12.0)] {
-            let mut s = Session::default();
-            run(&mut s, "parameters.add", json!({"name": "gap", "expression": d}));
-            run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "A"}));
-            let references = json!([{"axis": "y", "distance": "gap"}, {"axis": "x", "distance": 7}]);
-            run(&mut s, "solid.hole", json!({"position": [x, 8, z], "direction": [0, 0, down], "diameter": 4, "depth": 4, "references": references}));
-            let mid = z + down;
-            body_bored_at(&s, "A", [x, 7.0, mid], 2.0);
-            if x < 0.0 {
-                run(&mut s, "parameters.change", json!({"name": "gap", "expression": "0 mm"}));
+        for (x, first, want) in [(10.0, 0.0, 12.0), (10.0, 12.0, 12.0), (-10.0, 0.0, -12.0), (0.0, 0.0, 12.0), (-5.0, 5.0, -12.0), (5.0, 5.0, 12.0)] {
+            for (command, mut params) in kinds([x, 8.0, z], down) {
+                let case = format!("{command} picked at x = {x}, z = {z}, gap {first} mm");
+                println!("{case}");
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name": "gap", "expression": format!("{first} mm")}));
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"length": 50, "width": 40, "height": 10, "corner": [-20, -20, 0], "operation": "new", "body_name": "A"}),
+                );
+                let references = json!([{"axis": "y", "distance": "gap"}, {"axis": "x", "distance": 7}]);
+                params["references"] = references.clone();
+                params["name"] = json!("F");
+                run(&mut s, command, params.clone());
+                let mid = z + down;
+                body_bored_at(&s, "A", [first.copysign(want), 7.0, mid], 2.0);
+                gap(&mut s, 0.0);
                 body_bored_at(&s, "A", [0.0, 7.0, mid], 2.0);
+                let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                gap(&mut s, 12.0);
+                body_bored_at(&s, "A", [want, 7.0, mid], 2.0);
+                gap(&mut s, 0.0);
+                // The window sends back the place it shows, which is on the axis.
+                params[if command == "solid.hole" { "position" } else { "base" }] = json!([0, 7, z]);
+                run(&mut s, "timeline.redefine", json!({"feature": "F", "command": command, "params": params}));
+                gap(&mut s, 12.0);
+                body_bored_at(&s, "A", [want, 7.0, mid], 2.0);
+                // A quarter about Z takes (x, 7) to (-7, x); the copy lies 8 mm further along X.
+                run(&mut s, "solid.move", json!({"bodies": ["A"], "axis": [0, 0, 1], "angle": 90}));
+                run(&mut s, "solid.pattern.rectangular", json!({"features": ["F"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 8}));
+                for at in [-7.0, 1.0] {
+                    body_bored_at(&s, "A", [at, want, mid], 2.0);
+                }
             }
-            run(&mut s, "parameters.change", json!({"name": "gap", "expression": "12 mm"}));
-            body_bored_at(&s, "A", [want, 7.0, mid], 2.0);
         }
     }
 }

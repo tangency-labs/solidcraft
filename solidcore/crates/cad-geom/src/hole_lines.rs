@@ -106,20 +106,24 @@ pub fn side_of(at: [f64; 3], point: [f64; 3], across: [f64; 3]) -> f64 {
     }
 }
 
-/// [`side_of`] for a line that `at` may lie on: there, within `tol` of it, the side `positive`
-/// points to (the one `across` points to where it points to neither).
+/// [`side_of`] for a line that `at` may lie on, and whether that side is the negative one. The
+/// positive side is the one `positive` points to (the one `across` points to where it points to
+/// neither). Within `tol` of the line `at` has no side of its own, and `negative` tells it.
 #[must_use]
 pub fn side_of_or(
     at: [f64; 3],
     point: [f64; 3],
     across: [f64; 3],
     positive: [f64; 3],
+    negative: bool,
     tol: f64,
-) -> f64 {
+) -> (f64, bool) {
+    let up = side_of(positive, [0.0; 3], across);
     if dot(sub(at, point), across).abs() > tol {
-        side_of(at, point, across)
+        let side = side_of(at, point, across);
+        (side, side * up < 0.0)
     } else {
-        side_of(positive, [0.0; 3], across)
+        (if negative { -up } else { up }, negative)
     }
 }
 
@@ -202,15 +206,24 @@ mod tests {
         }
     }
 
-    /// A point on a line takes the side the positive direction points to, whichever way `across`
-    /// runs; one off the line keeps its own.
+    /// A point on a line takes the side it is said to be on, the positive or the negative one,
+    /// whichever way `across` runs; one off the line keeps its own, whatever is said, and tells
+    /// which it is.
     #[test]
-    fn a_point_on_the_line_takes_the_positive_side() {
+    fn a_point_on_the_line_takes_the_side_it_is_told() {
         let all = [1.0; 3];
         for across in [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0]] {
-            let side = |x: f64| side_of_or([x, 5.0, 0.0], [0.0; 3], across, all, 1e-9) * across[0];
-            assert_eq!((side(0.0), side(-1e-12)), (1.0, 1.0), "{across:?}");
-            assert_eq!((side(3.0), side(-3.0)), (1.0, -1.0), "{across:?}");
+            for negative in [false, true] {
+                let side = |x: f64| {
+                    let (side, negative) =
+                        side_of_or([x, 5.0, 0.0], [0.0; 3], across, all, negative, 1e-9);
+                    (side * across[0], negative)
+                };
+                let told = if negative { (-1.0, true) } else { (1.0, false) };
+                assert_eq!((side(0.0), side(-1e-12)), (told, told), "{across:?}");
+                let own = ((1.0, false), (-1.0, true));
+                assert_eq!((side(3.0), side(-3.0)), own, "{across:?} {negative}");
+            }
         }
     }
 

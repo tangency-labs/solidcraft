@@ -15,6 +15,8 @@ pub const MAX_HOLE_REFERENCES: usize = 2;
 /// A reference edge's line in the face's plane.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ReferenceLine {
+    /// For an axis, whether `toward` is its negative side ([`crate::HoleReference::negative_side`]).
+    pub negative_side: bool,
     /// A point on the line: the edge's middle, moved into the face's plane.
     pub point: Vec3,
     /// Along the edge (unit).
@@ -99,11 +101,13 @@ pub enum LineRef<'a> {
     /// placement resolving it puts them (moved with the body when a seed is taken back, #34880
     /// review).
     /// `positive` points into the positive side of the design's three axes, carried alike: a
-    /// hole on the axis itself has no side of its own, and its distance grows there.
+    /// hole on the axis itself has no side of its own, and its distance grows there, or on the
+    /// other side with `negative_side` ([`crate::HoleReference::negative_side`]).
     Axis {
         through: Vec3,
         along: Vec3,
         positive: Vec3,
+        negative_side: bool,
     },
 }
 
@@ -120,8 +124,8 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
 /// [`reference_frame`] from references that may also be the design's axes (#33236). An axis's
 /// line is the axis taken onto the face's plane; its distance grows toward the side of it the
 /// hole is on, as for an edge the face does not border; from a hole on the axis (a distance of 0),
-/// toward the positive side of the design. [`ReferenceFrame::edges`] lists the
-/// edges found, in order, without the axes.
+/// toward the side it was picked on. [`ReferenceFrame::edges`] lists the edges found, in order,
+/// without the axes.
 pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef], exact: bool) -> Result<ReferenceFrame> {
     reference_frame_in(st, at, dir, refs, exact, &[])
 }
@@ -138,7 +142,7 @@ pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef]
     let dir: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     let finite = |r: &LineRef| match r {
         LineRef::Edge(p, _) => p.is_finite(),
-        LineRef::Axis { through, along, positive } => through.is_finite() && along.is_finite() && positive.is_finite(),
+        LineRef::Axis { through, along, positive, .. } => through.is_finite() && along.is_finite() && positive.is_finite(),
     };
     if !at.is_finite() || !refs.iter().all(finite) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
@@ -173,19 +177,20 @@ pub fn reference_frame_in(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRef]
                 // The side the face is on next to the edge; an edge the face doesn't border (or
                 // borders on both sides) takes the side the hole is on.
                 let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| hole_side(mid, across));
-                ReferenceLine { point: mid, along, toward: across * side }
+                ReferenceLine { point: mid, along, toward: across * side, negative_side: false }
             }
-            (LineRef::Axis { through, along: axis, positive }, None) => {
+            (LineRef::Axis { through, along: axis, positive, negative_side }, None) => {
                 // The axis taken onto the face's plane: its part along the face, through the
                 // origin's foot on the plane.
                 let square = || DocError::Invalid(format!("reference {} is an axis square to the face: pick an axis along it", k + 1));
                 let l = hole_lines::axis_on_plane((*through).into(), (*axis).into(), o3, n3).ok_or_else(square)?;
                 let (point, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
-                // On the axis no side is saved: the positive one, however the face lies, so that a
-                // distance raised from 0 moves the hole the same way each time (#34880 review).
-                // Pinned by `a_hole_on_an_axis_leaves_it_toward_the_positive_side`.
-                let side = hole_lines::side_of_or(at.into(), l.point, l.across, (*positive).into(), (size * 1e-9).max(1e-9));
-                ReferenceLine { point, along, toward: across * side }
+                // On the axis the hole has no side of its own: the one it was picked on, so that a
+                // distance raised from 0 moves it there (#34880 review). Pinned by
+                // `a_feature_on_an_axis_leaves_it_on_the_side_it_was_picked`.
+                let tol = (size * 1e-9).max(1e-9);
+                let (side, negative_side) = hole_lines::side_of_or(at.into(), l.point, l.across, (*positive).into(), *negative_side, tol);
+                ReferenceLine { point, along, toward: across * side, negative_side }
             }
             (LineRef::Edge(..), None) => return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1))),
         };
@@ -456,11 +461,25 @@ pub fn line_refs<'a>(references: &[crate::HoleReference], names: &'a [String], c
         .map(|(i, r)| match r.datum.and_then(crate::HoleDatum::axis) {
             Some(axis) => {
                 let turned = |v: Vec3| carry.map_or(v, |m| crate::apply_vector(m, v));
-                LineRef::Axis { through: datum_origin(carry), along: turned(axis), positive: turned(Vec3::new(1.0, 1.0, 1.0)) }
+                LineRef::Axis {
+                    through: datum_origin(carry),
+                    along: turned(axis),
+                    positive: turned(Vec3::new(1.0, 1.0, 1.0)),
+                    negative_side: r.negative_side,
+                }
             }
             None => LineRef::Edge(r.edge.0, names.get(i).map(String::as_str)),
         })
         .collect()
+}
+
+/// The side of an axis a feature was picked on ([`crate::HoleReference::negative_side`]), taken from
+/// the references it had to those an edit sends for the same axis: the edit cannot say it, and at
+/// a distance of 0 the place does not show it (#34880 review).
+pub fn keep_axis_sides(before: &[crate::HoleReference], now: &mut [crate::HoleReference]) {
+    for r in now.iter_mut().filter(|r| r.datum.is_some()) {
+        r.negative_side |= before.iter().any(|b| b.datum == r.datum && b.negative_side);
+    }
 }
 
 /// The design's origin as a hole's references see it: where `carry` takes it, when a seed is

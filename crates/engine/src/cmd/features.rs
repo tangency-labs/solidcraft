@@ -396,7 +396,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "head_gap?: length (default 0.5 mm; an expression with parameters is kept, so the recess follows them); ",
             "depth? (default through all; measured from the snapped entry face by default, not from `position`: the face it enters, or for a sketch point inside a body the sketch plane; with measure_from: \"position\", from `position` itself along the hole's axis) | to?: [x,y,z] (To Object: drill to that face or point), or a plane or point the hole follows when it moves: {plane: XY|name} or a plane's name (drills to where the hole's axis meets it; a plane the hole runs along is refused), {construct_point: name} or a sketch point {sketch, point} (drills level with it, along the axis); ",
             "measure_from?: \"entry_face\" (default) | \"position\" (where `depth`, `cb_depth` start: the face the hole enters, or the explicit `position` along the axis, which may then lie above the face (the depths reach that much less far into the material) or inside the body (that much further), with `direction` given for a position off every face; a depth that would end at or above the entry face is refused; `thread_depth` still counts from the wall's entry; with `to` the hole ends at the To Object and cb_depth is still measured from position; among several bodies the entry is the nearest face the axis meets from the position; not with `references`); ",
-            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); the design's origin and axes stand in for edges (#33236): {axis: \"x\"|\"y\"|\"z\", distance: expr} as a straight edge (the axis taken onto the face's plane; the distance grows toward the side of it the hole is on, from a hole on the axis toward its positive side; not an axis square to the face), and [{origin: true, offset?: [x,y]}] as a circle centred on the origin (the only reference); ",
+            "references?: [{edge: [x,y,z] on a straight edge of the face, distance: expr}] (at most two; the centre goes that far from each edge's line, in the face's plane, and follows the edges; with a numeric position only), or [{circle: [x,y,z] on a circle or arc edge, offset?: [x,y] lengths}] (the only reference: the centre goes on the circle's centre, put on the hole's face (the circle may lie at another height), moved X and Y square to its axis (X along world X projected, else world Y), and follows the edge); the design's origin and axes stand in for edges (#33236): {axis: \"x\"|\"y\"|\"z\", distance: expr} as a straight edge (the axis taken onto the face's plane; the distance grows toward the side of it `position` is on, also from a distance of 0; not an axis square to the face), and [{origin: true, offset?: [x,y]}] as a circle centred on the origin (the only reference); ",
             "type?: simple|drilled|counterbore|countersink; ",
             "tip_angle?; ",
             "cb_diameter?, cb_depth? (measured from the same place as depth: the snapped entry face by default, `position` with measure_from), bridge?: length (counterbore: two 3D-printing bridge layers this thick below its floor, a slot along X then a square; e.g. 0.2 mm); ",
@@ -3713,7 +3713,7 @@ fn standing_references(
     base: solidcraft_doc::PointExpr,
     axis: Vec3,
 ) -> Result<(solidcraft_doc::PointExpr, Vec<solidcraft_doc::HoleReference>)> {
-    let references = hole_reference_params(s, p, cmd)?;
+    let mut references = hole_reference_params(s, p, cmd)?;
     if references.is_empty() {
         return Ok((base, references));
     }
@@ -3727,7 +3727,8 @@ fn standing_references(
         v if v.is_empty() => string_list(cmd, p, "targets")?,
         v => v,
     };
-    Ok((point_expr(referenced_centre(s, &s.model.state(), cmd, &references, at, -axis, &named)?), references))
+    let base = referenced_centre(s, &s.model.state(), cmd, &mut references, at, -axis, &named)?;
+    Ok((point_expr(base), references))
 }
 
 /// What [`edge_points`] found: a point on each edge, in its body's frame, and the body the
@@ -9009,7 +9010,7 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // (#34880 review).
     let own = if named.is_empty() { default_cut_bodies(s, &placed) } else { None };
     let scope = own.as_deref().unwrap_or(named.as_slice());
-    let position = if references.is_empty() { position } else { referenced_centre(s, &placed, cmd, &references, position, direction, scope)? };
+    let position = if references.is_empty() { position } else { referenced_centre(s, &placed, cmd, &mut references, position, direction, scope)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
     // 273 clearance hole for a bolt size (close, normal or loose fit).
     // A diameter number out of range says so, rather than that none was given (#9625).
@@ -9379,12 +9380,14 @@ fn default_cut_bodies(s: &Session, st: &solidcraft_doc::ModelState) -> Option<Ve
 /// Where reference edges (#37) put a hole's (or a cylinder's or a cone's) centre picked at `at` on a flat
 /// face, `dir` into it: at their distances from the edges, which must be straight edges at the
 /// given points, and cross. A bare distance or offset is in the design's unit, as the feature
-/// keeps it ([`in_design_units`]). `st` is the model in the frame `at` is given in.
+/// keeps it ([`in_design_units`]). `st` is the model in the frame `at` is given in. Each axis among
+/// the references is told the side of it `at` lies on, which the centre no longer shows at a
+/// distance of 0 (#34880 review).
 fn referenced_centre(
     s: &Session,
     st: &solidcraft_doc::ModelState,
     cmd: &str,
-    references: &[solidcraft_doc::HoleReference],
+    references: &mut [solidcraft_doc::HoleReference],
     at: Vec3,
     dir: Vec3,
     scope: &[String],
@@ -9394,7 +9397,7 @@ fn referenced_centre(
     let scope = solidcraft_doc::scope_bodies(st, scope);
     let scope: &[String] = &scope;
     // A reference circle (#18047): on its centre, moved by the offset.
-    if let [r] = references
+    if let [r] = &*references
         && let Some(o) = &r.circle
     {
         // The base itself must lie on the face the origin is measured on: the face is looked
@@ -9439,7 +9442,7 @@ fn referenced_centre(
         return Ok(centre);
     }
     let mut distances = Vec::with_capacity(references.len());
-    for r in references {
+    for r in references.iter() {
         distances.push(length(&r.distance)?);
     }
     // The frame a move into a placed component gave the datums, as evaluation takes it.
@@ -9455,6 +9458,9 @@ fn referenced_centre(
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(st, &frame, centre) {
         return Err(bad(cmd, format!("the reference distances put the {} off its face", placed_what(cmd))));
+    }
+    for (r, line) in references.iter_mut().zip(&frame.lines) {
+        r.negative_side = line.negative_side;
     }
     Ok(centre)
 }
@@ -9535,6 +9541,7 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
                 circle: Some(solidcraft_doc::CircleOffset { x, y }),
                 datum,
                 datum_frame: None,
+                negative_side: false,
             });
             continue;
         }
@@ -9547,7 +9554,7 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
         };
         let distance = expr(r, "distance").ok_or_else(|| bad(cmd, format!("`references[{i}].distance` {}", expr_problem(r.get("distance")))))?;
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
-        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum, datum_frame: None });
+        out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum, datum_frame: None, negative_side: false });
     }
     carry_datum_frames(s, &mut out);
     Ok(out)
@@ -9556,7 +9563,8 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
 /// While a feature is redefined, its origin and axis references take the frame a Move into a
 /// placed component gave the same datum (`datum_frame`), before the constructor places the
 /// feature from them: the command that sends them back cannot carry it, and from the design's
-/// own origin the feature would miss its moved face and the edit be refused (#34880 review).
+/// own origin the feature would miss its moved face and the edit be refused (#34880 review). So
+/// with the side of an axis, which a place sent back on the axis does not show.
 fn carry_datum_frames(s: &Session, refs: &mut [solidcraft_doc::HoleReference]) {
     let Some(kind) = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) else { return };
     let (FeatureKind::Hole { references: before, .. }
@@ -9572,6 +9580,7 @@ fn carry_datum_frames(s: &Session, refs: &mut [solidcraft_doc::HoleReference]) {
     for r in refs.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
         r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame).or(any);
     }
+    solidcraft_doc::hole_reference::keep_axis_sides(before, refs);
 }
 
 /// The body whose face is nearest `p` (within its pick tolerance), when it belongs to another

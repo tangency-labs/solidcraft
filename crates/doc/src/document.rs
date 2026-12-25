@@ -6197,6 +6197,10 @@ pub struct HoleReference {
     /// elsewhere, so the hole keeps its place in the world while its offset or distance stay as
     /// written (as a box's `turn` keeps a box's). `None`: the component's own origin and axes.
     pub datum_frame: Option<crate::Mat>,
+    /// (#34880 review) The hole was picked on the negative side of its axis (left of Y, below X).
+    /// Its place tells the side while it is off the axis; at a distance of 0 only this does, and
+    /// a larger distance takes the hole back to the side it was picked on.
+    pub negative_side: bool,
 }
 
 /// A [`HoleReference`] as a design saves it. One to the origin or an axis has no `edge`: a
@@ -6215,11 +6219,20 @@ struct SavedHoleReference {
     datum: Option<HoleDatum>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     datum_frame: Option<crate::Mat>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    negative_side: bool,
 }
 
 impl From<HoleReference> for SavedHoleReference {
     fn from(r: HoleReference) -> Self {
-        Self { edge: r.datum.is_none().then_some(r.edge), distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame }
+        Self {
+            edge: r.datum.is_none().then_some(r.edge),
+            distance: r.distance,
+            circle: r.circle,
+            datum: r.datum,
+            datum_frame: r.datum_frame,
+            negative_side: r.negative_side,
+        }
     }
 }
 
@@ -6231,7 +6244,7 @@ impl TryFrom<SavedHoleReference> for HoleReference {
             Some(_) => Position(Vec3::ZERO),
             None => r.edge.ok_or("missing field `edge`")?,
         };
-        Ok(Self { edge, distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame })
+        Ok(Self { edge, distance: r.distance, circle: r.circle, datum: r.datum, datum_frame: r.datum_frame, negative_side: r.negative_side })
     }
 }
 

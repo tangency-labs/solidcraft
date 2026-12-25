@@ -3364,8 +3364,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.pending_joint_bases = pending_bases;
     }
-    // Every edit, with or without names: the command cannot send the frame back.
+    // Every edit, with or without names: the command cannot send the frame back, nor the side.
     keep_datum_frames(&f.kind, &mut nf.kind);
+    if let (FeatureKind::Hole { references: before, .. }, FeatureKind::Hole { references: now, .. })
+    | (FeatureKind::Cylinder { references: before, .. }, FeatureKind::Cylinder { references: now, .. })
+    | (FeatureKind::Cone { references: before, .. }, FeatureKind::Cone { references: now, .. }) = (&f.kind, &mut nf.kind)
+    {
+        solidcraft_doc::hole_reference::keep_axis_sides(before, now);
+    }
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
         if input_names_read_model(&f) || input_names_read_model(&nf) {
