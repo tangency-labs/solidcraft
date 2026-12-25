@@ -23,8 +23,10 @@ use crate::thin::{outline_sketch, wall_regions_run_on};
 const LEAST: f64 = 1e-6;
 /// Moved loops closer than this (mm) are laid out as a sketch, not taken as they are.
 const CLEAR_GAP: f64 = 1e-3;
-/// Halvings that find how far a region can shrink: a part in a million of the asked distance.
-const FIT_STEPS: usize = 20;
+/// Most halvings that find how far a region can shrink.
+const FIT_STEPS: usize = 32;
+/// The search for it ends within this (mm), half of what the refusal shows.
+const FIT_WITHIN: f64 = 5e-4;
 
 /// Profile regions moved by [`offset_regions`].
 #[derive(Clone, Debug, Default)]
@@ -147,8 +149,16 @@ fn moved(regions: &[Region2], distance: f64) -> Result<(Vec<Region2>, Vec<bool>,
 /// thousandth).
 fn most_shrink(region: &Region2, asked: f64) -> f64 {
     let fits = |by: f64| moved(std::slice::from_ref(region), -by).is_ok_and(|(_, left, _)| left.iter().all(|l| *l));
-    let (mut most, mut too_much) = (0.0, asked);
+    // No region outlasts half its own width, however much more was asked: searched for from there, the
+    // most it can shrink is found to the same thousandth. Pinned by
+    // `how_far_a_profile_can_shrink_does_not_depend_on_what_was_asked`.
+    let bounds = region.outer.segs.iter().map(|s| s.bounds()).reduce(|a, b| a.union(&b));
+    let half = bounds.map_or(asked, |b| 0.5 * (b.max.x - b.min.x).min(b.max.y - b.min.y) + FIT_WITHIN);
+    let (mut most, mut too_much) = (0.0, asked.min(half));
     for _ in 0..FIT_STEPS {
+        if too_much - most <= FIT_WITHIN {
+            break;
+        }
         let by = 0.5 * (most + too_much);
         if fits(by) {
             most = by;

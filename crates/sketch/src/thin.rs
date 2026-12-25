@@ -186,7 +186,7 @@ fn wall_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64, stray: f64) -> 
         .collect();
     if !rest.is_empty() {
         let alone = regions.is_empty();
-        let built = union_wall(&rest, inside, outside, !alone)?;
+        let built = union_wall(&rest, inside, outside, stray, !alone)?;
         if alone {
             return Ok(built.into_iter().map(|(_, region)| (region, false)).collect());
         }
@@ -209,7 +209,7 @@ pub(crate) fn union_only_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64
     let segs: Vec<(usize, Seg2)> = curves.iter().enumerate().flat_map(|(k, curve)| curve.iter().map(move |s| (k, *s))).collect();
     let chains = chains(&segs)?;
     let all: Vec<(usize, &Chain)> = chains.iter().enumerate().collect();
-    Ok(union_wall(&all, inside, outside, false)?.into_iter().map(|(_, region)| region).collect())
+    Ok(union_wall(&all, inside, outside, FIT_TOL, false)?.into_iter().map(|(_, region)| region).collect())
 }
 
 /// The wall along `chains` as the union of a band along every segment and a mitred piece at
@@ -222,7 +222,10 @@ pub(crate) fn union_only_regions(curves: &[Vec<Seg2>], inside: f64, outside: f64
 /// segment by segment, the corner cuts and mitres after them), and each merged region where
 /// the first face with a side on its outline is. So a region comes before another when a
 /// chain on its outline was walked before every chain on the other's.
-fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: bool) -> Result<Vec<(usize, Region2)>> {
+///
+/// `stray` as for [`wall_regions`]: with no limit to it, an outer corner that an arc ends in is
+/// filled up to where the two sides meet ([`run_on_corner`]), as a chain's own sides have it.
+fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, stray: f64, placed: bool) -> Result<Vec<(usize, Region2)>> {
     let (mut bands, mut boundary) = (Vec::new(), Vec::new());
     // The chain each outline segment was laid out for.
     let mut owners: Vec<usize> = Vec::new();
@@ -323,6 +326,15 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
                     (s <= 1e-12 && r <= 1e-12 && m.dist(vertex) <= MITRE_LIMIT * ti.max(tj)).then_some(m)
                 })
                 .flatten();
+            // Pinned by `a_corner_runs_on_where_a_mouth_elsewhere_closes`: with the mitre here too, a
+            // corner far from what needs the union took a tangent leg and material past the arc.
+            let run_on = mitre.filter(|_| stray.is_infinite()).zip(bands.get(a.5).zip(bands.get(b.5)));
+            if let Some([tail, head]) = run_on.and_then(|(m, (ba, bb))| run_on_corner((&ba.seg, a.6, ti), (&bb.seg, b.6, tj), m)) {
+                let segs = vec![Seg2::Line { a: vertex, b: pi }, tail, head, Seg2::Line { a: pj, b: vertex }];
+                fills.push(Loop2 { segs });
+                boundary.extend([tail, head]);
+                continue;
+            }
             let pts = match mitre {
                 Some(m) => vec![vertex, pi, m, pj],
                 None => vec![vertex, pi, pj],
@@ -381,6 +393,26 @@ fn union_wall(chains: &[(usize, &Chain)], inside: f64, outside: f64, placed: boo
         }
     }
     Ok(merged.into_iter().zip(places).map(|(region, place)| (place.unwrap_or(after_all), region)).collect())
+}
+
+/// The two pieces that fill a corner's outer side where the sides run on along their own line and
+/// circle to where they meet ([`carrier_crossing`]). `a` and `b` are the segments at the corner, each
+/// with whether it starts there and its wall's thickness on this side: the left of the way `a`
+/// leaves the corner, the right of the way `b` does. `mitre` is where their tangents meet. `None`
+/// between two lines, which meet at `mitre` itself, and where the sides do not meet so.
+fn run_on_corner(a: (&Seg2, bool, f64), b: (&Seg2, bool, f64), mitre: Vec2) -> Option<[Seg2; 2]> {
+    if let (Seg2::Line { .. }, Seg2::Line { .. }) = (a.0, b.0) {
+        return None;
+    }
+    // The side of a segment as it leaves the corner.
+    let leaving = |(seg, starts, by): (&Seg2, bool, f64), left: bool| -> Option<Seg2> {
+        let run = offset_seg(seg, if starts == left { by } else { -by }).ok()?;
+        if starts { run.first().copied() } else { run.last().map(Seg2::reversed) }
+    };
+    let (first, second) = (leaving(a, true)?.reversed(), leaving(b, false)?);
+    let (u, w, x) = carrier_crossing(&first, &second, mitre, f64::INFINITY)?;
+    let pieces = [with_end(&extended(&first, 1.0, u)?, x), with_start(&extended(&second, w, 0.0)?, x)];
+    pieces.iter().all(|s| s.length() > MERGE_TOL).then_some(pieces)
 }
 
 fn seg_is_finite(s: &Seg2) -> bool {

@@ -253,6 +253,44 @@ fn a_profile_shrunk_away_is_refused_and_a_closed_hole_counted() {
     close(area(&new), 10.4 * 10.4 - PI * 0.8 * 0.8);
 }
 
+/// How far a profile can shrink is said alike whatever was asked: a pin of radius 1 mm by 1 mm, a
+/// plate 3000 mm long and 40 wide by 20 mm. Searched for from the size asked, a billion millimetres
+/// left "up to 0.000 mm".
+#[test]
+fn how_far_a_profile_can_shrink_does_not_depend_on_what_was_asked() {
+    for (outline, most) in [(circle(30.0, 5.0, 1.0), 1.0), (rectangle(0.0, 0.0, 3000.0, 40.0), 20.0)] {
+        let profile = [region(outline, Vec::new())];
+        for asked in [most + 0.1, 1e3, 9e8] {
+            let refused = offset_regions(&profile, -asked).map(|n| shape(&n)).unwrap_err().to_string();
+            let named: f64 = refused.rsplit("up to ").next().and_then(|s| s.strip_suffix(" mm")).and_then(|s| s.parse().ok()).unwrap();
+            assert!((most - 0.01..=most).contains(&named), "{asked} asked of {most}: {refused}");
+            assert_eq!(offset(&profile, -named).regions.len(), 1, "what it names fits");
+        }
+    }
+}
+
+/// A half disc of radius 10 with a pocket behind a mouth 0.3 mm wide in its flat side, 0.2 mm
+/// larger: the mouth closes, and the corners between the arc and the flat, far from it, stay where
+/// the larger circle meets the moved line, as when nothing closes. The new area is that of the
+/// circle of radius 10.2 left of x = 0.2 less the pocket 0.2 smaller all round, and no part of it
+/// lies outside that circle. The corners had a leg along the arc's tangent, out to (0.2, 10.2).
+#[test]
+fn a_corner_runs_on_where_a_mouth_elsewhere_closes() {
+    let corners =
+        [[0.0, -10.0], [0.0, -0.15], [-2.0, -0.15], [-2.0, -5.0], [-7.0, -5.0], [-7.0, 5.0], [-2.0, 5.0], [-2.0, 0.15], [0.0, 0.15], [0.0, 10.0]];
+    let at: Vec<Vec2> = corners.iter().map(|p| Vec2::new(p[0], p[1])).collect();
+    let mut segs = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.5 * PI, sweep: PI }];
+    segs.extend(at.windows(2).map(|w| Seg2::Line { a: w[0], b: w[1] }));
+    let new = offset(&[Region2 { outer: Loop2 { segs }, holes: Vec::new() }], 0.2);
+    assert_eq!((new.regions.len(), new.regions[0].holes.len()), (1, 1), "the mouth is closed");
+    let (r, x) = (10.2_f64, 0.2_f64);
+    let past_the_middle = x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin();
+    let expected = 0.5 * PI * r * r + past_the_middle - 4.6 * 9.6;
+    assert!((area(&new) - expected).abs() < 1e-6, "{} != {expected}", area(&new));
+    let furthest = new.regions[0].outer.segs.iter().map(|s| s.end().len()).fold(0.0, f64::max);
+    assert!(furthest < r + 1e-6, "a corner {furthest} from the arc's centre");
+}
+
 /// No distance moves nothing, and one that is not a number or out of range is refused.
 #[test]
 fn no_distance_moves_nothing() {
