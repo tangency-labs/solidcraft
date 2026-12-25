@@ -5,8 +5,8 @@
 //! computes.
 
 use solidcore::query::offset_wall::{
-    read_wall, sheet_offset_bound, wall_candidates, wall_holds as kernel_wall_holds,
-    wall_mid_revolution, SideReading, WallLimits as KernelLimits, WallReading,
+    read_wall_with, sheet_offset_bound, wall_candidates, wall_holds as kernel_wall_holds,
+    wall_mid_revolution, FaceSamples, SideReading, WallLimits as KernelLimits, WallReading,
 };
 use solidcore::surface::offset_wall::{Profile, Relation};
 use solidcore::{FaceId, Point3};
@@ -188,7 +188,7 @@ fn refused(faces: [usize; 2], words: String) -> OffsetWall {
 
 /// The walls among record faces `faces` of `body` (through `order`): every pair whose boxes come
 /// within the largest thickness ([`wall_candidates`]) and that holds a face of `any_of` (all of
-/// them when `any_of` is empty) read by the kernel ([`read_wall`]), each pair once, the lower
+/// them when `any_of` is empty) read by the kernel ([`read_wall_with`]), each pair once, the lower
 /// index first, in order. A pair with a face that has no surface is left out; one the kernel
 /// refuses to read is listed with its words ([`OffsetWall::refused`]). The body's caches may fill;
 /// its shape is untouched.
@@ -223,6 +223,8 @@ pub fn offset_walls(
         // limits the kernel refuses are the call's error, not every pair's
         kl.check()?;
         let mut out = Vec::new();
+        // each face's own points, found once for all the pairs it is in
+        let mut samples = FaceSamples::default();
         for [i, j] in wall_candidates(k, b, &ids, kl.max_thickness)? {
             let (Some(&fa), Some(&fb), Some(&ia), Some(&ib)) =
                 (ids.get(i), ids.get(j), faces.get(i), faces.get(j))
@@ -239,7 +241,7 @@ pub fn offset_walls(
                 ([ib, ia], fb, fa)
             };
             // one pair the kernel refuses is said, and the others still read
-            match read_wall(k, b, fa, fb, &kl) {
+            match read_wall_with(k, b, fa, fb, &kl, &mut samples) {
                 Ok(Some(r)) => out.push(wall(faces, &r, order)),
                 Ok(None) => {}
                 Err(e) if e.is_cancelled() => return Err(e),

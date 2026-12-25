@@ -413,6 +413,11 @@ pub(crate) struct RayKept {
     /// Each edge's faces and polyline points ([`Body::edge_faces_and_points`]): weld picks read
     /// them many times a build (item 20: most of a weld's time on the part-37 frame).
     edges: std::sync::OnceLock<std::sync::Arc<Vec<(Vec<u32>, Vec<Vec3>)>>>,
+    /// Each record edge asked by [`crate::smooth_picks`] and whether it is smooth, for work that
+    /// certifies (`false`) and for [`crate::rigor::Rigor::Fast`] work (`true`), which may decide an
+    /// edge from samples: neither is given the other's answer. The proof of one edge between two
+    /// rounds can take tens of seconds, and a midsurface analysis asks each edge several times.
+    smooth: std::sync::Mutex<std::collections::BTreeMap<(bool, usize), bool>>,
 }
 
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
@@ -2537,6 +2542,22 @@ impl Body {
             return Vec::new();
         }
         (**self.ray_kept.edges.get_or_init(|| std::sync::Arc::new(self.edge_faces_and_points_made()))).clone()
+    }
+
+    /// Those of `edges` (record edges) already decided smooth or not on this body, or a clone of
+    /// it, under this thread's rigor, with the answer ([`RayKept`]).
+    pub(crate) fn smooth_edges_kept(&self, edges: &[usize]) -> std::collections::BTreeMap<usize, bool> {
+        let fast = crate::rigor::rigor() == crate::rigor::Rigor::Fast;
+        let kept = self.ray_kept.smooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        edges.iter().filter_map(|&e| kept.get(&(fast, e)).map(|&smooth| (e, smooth))).collect()
+    }
+
+    /// Keeps whether each edge of `found` is smooth, decided under this thread's rigor, for
+    /// [`Body::smooth_edges_kept`].
+    pub(crate) fn keep_smooth_edges(&self, found: &[(usize, bool)]) {
+        let fast = crate::rigor::rigor() == crate::rigor::Rigor::Fast;
+        let mut kept = self.ray_kept.smooth.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.extend(found.iter().map(|&(e, smooth)| ((fast, e), smooth)));
     }
 
     /// [`Body::edge_faces_and_points`] worked out.
