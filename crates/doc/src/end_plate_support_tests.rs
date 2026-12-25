@@ -275,16 +275,22 @@ fn a_hole_the_cut_reaches_only_on_the_face_plate_is_named() {
     assert!(warning.contains("EP-1: Face plate: hole 1 is nearer") && !warning.contains("EP-1: hole 1"), "{warning}");
 }
 
-/// Edge chamfers too large for the cut plate: it is built whole, and the editor's answer says so
-/// rather than naming holes as cut.
+/// A cut plate that can't be built is reported as not cut, with the reason, and no hole as in it.
 #[test]
 fn a_cut_plate_that_cant_be_built_is_reported_as_not_cut() {
-    let (mut doc, _) = post_on(&[[500.0, -60.0, -58.0]]);
-    let mut p = plate();
-    p.chamfer.top = e("9");
-    let fid = add(&mut doc, &[500.0], p, vec![hole(45.0, 45.0)], true);
-    let (warning, _) = crate::end_plate::tests::run(&doc, fid);
-    assert!(warning.as_ref().is_some_and(|w| w.contains("were not removed") && !w.contains("hole 1")), "{warning:?}");
+    let (mut doc, _) = post_on(&[[500.0, -60.0, 10.0]]);
+    let fid = add(&mut doc, &[500.0], plate(), vec![hole(45.0, 45.0)], true);
+    let vals = doc.evaluation_values();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let (before, f) = (model.state_before(fid), doc.feature(fid).unwrap());
+    let ep = nums(&vals, &plate(), &e("16"), &e("0")).unwrap();
+    let at = [HoleAt { x: 45.0, y: 45.0, vertical: false }];
+    let good = crate::end_plate::trimmed(&doc, &vals, f, &before, &ep, None, &at);
+    assert!(good.unsupported.why_not.is_none() && good.lines[0].contains("hole 1"), "{:?}", good.lines);
+    // Edge chamfers thicker than the plate: the solid refuses them, the outline doesn't look.
+    let bad = crate::end_plate::trimmed(&doc, &vals, f, &before, &PlateNums { ch: [20.0; 5], ..ep }, None, &at);
+    assert!(bad.unsupported.why_not.is_some() && bad.lines.len() == 1 && bad.lines[0].contains("were not removed"), "{:?}", bad.lines);
 }
 
 #[test]

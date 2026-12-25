@@ -1063,6 +1063,9 @@ fn end_plate_dialog_and_window_keep_clear_of_history() {
 #[test]
 fn end_plate_unsupported_areas_are_hatched_and_the_tick_box_removes_them() {
     let mut h = editor_under(1, [18.5, 0.0, 300.0], &[[-100, 20]]);
+    // A laptop's window, where the tick box takes a row of its own.
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.frames(4);
     open_window(&mut h);
     // In the window's toolbar, not the dialog's body `tick` scrolls.
     let press = |h: &mut crate::scenario::Harness| {
@@ -1070,6 +1073,12 @@ fn end_plate_unsupported_areas_are_hatched_and_the_tick_box_removes_them() {
         h.step(&json!({"click": at})).unwrap();
         h.frames_after_preview(30);
     };
+    // Whole words, on a row of its own if need be.
+    let rect = crate::scenario::rect_of("end_plate:trim_unsupported").expect("the tick box");
+    let window = canvas(&h, "open").1.window_rect.unwrap();
+    let history = h.app.shell.history.expect("History is shown");
+    assert!(window.bottom() <= history.top(), "the window {window:?} ends above History {history:?}");
+    assert!(rect.width() > 150.0 && window.contains_rect(rect) && rect.left() - window.left() >= Tokens::get().space_8, "{rect:?} {window:?}");
     let k = editing(&h);
     let answer = &k.inspect.as_ref().unwrap()["unsupported"];
     assert_eq!((&answer["can_trim"], unsupported_parts(Some(answer), false).count()), (&json!(true), 1), "{answer}");

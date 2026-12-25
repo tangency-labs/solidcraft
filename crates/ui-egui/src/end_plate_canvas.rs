@@ -425,7 +425,18 @@ fn trim_switch(app: &SolveApp, ui: &mut egui::Ui, k: &mut EndPlate) {
     let mut on = k.params["trim_unsupported"].as_bool() == Some(true);
     let can = k.inspect.as_ref().is_some_and(|i| i["unsupported"]["can_trim"].as_bool() == Some(true));
     let label = tr!(app, "ui.end_plate.trim_unsupported");
-    let response = ui.add_enabled_ui(can || on, |ui| crate::ui_kit::checkbox(ui, label, &mut on)).inner;
+    // Asked for at its full width, so it goes to the next row rather than lose its words on this one.
+    let t = Tokens::get();
+    let text = ui.painter().layout_no_wrap(label.to_string(), FontId::proportional(t.font_label), t.text).size().x;
+    let size = vec2((t.space_8 + t.space_14 + t.space_6 + text).ceil().min(ui.max_rect().width()), ui.spacing().interact_size.y);
+    let row = egui::Layout::left_to_right(egui::Align::Center);
+    let tick = |ui: &mut egui::Ui| {
+        ui.spacing_mut().item_spacing.x = 0.0;
+        ui.add_space(t.space_8);
+        ui.add_enabled_ui(can || on, |ui| crate::ui_kit::checkbox(ui, label, &mut on)).inner
+    };
+    let response = ui.allocate_ui_with_layout(size, row, tick).inner;
+    crate::scenario::publish_rect("end_plate:trim_unsupported", response.rect);
     if response.changed() {
         // Unticked is said, not left out: an edit that leaves it out keeps the type's.
         let mut params = k.params.clone();
@@ -1455,7 +1466,7 @@ pub fn show_window(app: &mut SolveApp, ctx: &egui::Context, k: &mut EndPlate, ca
         // The sketch takes what the edge profile and the text beside it leave (as high as they
         // were last frame; until they are drawn, a guess).
         let below = k.canvas.below.unwrap_or(PROFILE_HEIGHT + 2.0 * t.control_height);
-        let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(200.0));
+        let room = vec2(ui.available_width() - 2.0 * t.space_8, (ui.available_height() - below).max(160.0));
         ui.horizontal(|ui| {
             ui.add_space(t.space_8);
             sketch(app, ui, k, room);

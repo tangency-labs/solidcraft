@@ -747,7 +747,9 @@ underneath or the plate changes, and unticking gives the whole plate back.
 
 - A flat face of any body that touches the outer plate counts as support, all bodies together, and a
   rounded tube's edges count out to its full width. Two plates of the type back to back (a splice)
-  support each other. A plate held off its member by a gap has no support.
+  support each other, and a bolt hole or opening closed in all round is no overhang. A plate held off
+  its member by a gap has no support. Nor does one against another member's bare end: that is half a
+  splice, plated later.
 - The plate always keeps the rectangle round its own member, and parts under 1 mm wide are left alone.
 - A type stays one shape: only what is unsupported at every end is cut. An end with nothing underneath at
   all has no say.
