@@ -1937,6 +1937,38 @@ fn a_parts_own_sketch_line_and_axis_are_those_of_the_placement_measured() {
     }
 }
 
+/// #10998: a 3D sketch line kept in the design's coordinates, as older designs have them, stays there
+/// whichever placement of its part is measured or active: 20 mm from the middle of the first block,
+/// 120 mm from the second's.
+#[test]
+fn a_sketch_line_kept_in_the_designs_coordinates_belongs_to_no_placement() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let sketch = s.active_sketch.unwrap();
+    let line = s.doc_mut().sketch_mut(sketch).unwrap().add_drawn_wire(&[Vec3::ZERO, Vec3::new(0.0, 20.0, 0.0)]).unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (component, first) = (arm["component"].clone(), arm["occurrence"].clone());
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}))["occurrence"].clone();
+    for active in [None, Some(&first), Some(&second)] {
+        let activate = match active {
+            Some(o) => json!({"component": component, "occurrence": o, "path": [o]}),
+            None => json!({"component": "root"}),
+        };
+        run(&mut s, "component.activate", activate);
+        for (occurrence, middle) in [(&first, 20.0), (&second, 120.0)] {
+            let axis = json!({"sketch": "Layout", "curve": line});
+            let r = run(&mut s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}));
+            let about = &r["total"]["inertia_about"];
+            assert!(about["axis"]["origin"][0].as_f64().unwrap().abs() < 1e-9, "{active:?} {occurrence}: {about}");
+            near(about["moment_g_mm2"].as_f64().unwrap(), 10.32 * ((40.0 * 40.0 + 10.0 * 10.0) / 12.0 + middle * middle + 25.0));
+        }
+    }
+}
+
 /// #10998: `about` that finds nothing, or something with no axis, is refused with the reason and
 /// gives no value: never the one about a neighbour.
 #[test]
