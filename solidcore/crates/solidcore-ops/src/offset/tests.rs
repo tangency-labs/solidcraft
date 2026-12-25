@@ -7985,7 +7985,7 @@ fn block_with_a_rod_in_its_side(x0: f64, long: f64) -> Body {
 fn a_top_moved_in_leaves_a_rod_that_cuts_the_side_from_end_to_end() {
     all_fixes();
     let strip = disc_segment(3.0, 2.5);
-    for (x0, long) in [(0.0, 20.0), (-1.0, 22.0), (1.0, 18.0), (0.0, 19.0)] {
+    for (x0, long) in [(0.0_f64, 20.0_f64), (-1.0, 22.0), (1.0, 18.0), (0.0, 19.0)] {
         let within = (x0 + long).min(20.0) - x0.max(0.0);
         let ends = (long - within) * PI * 9.0;
         for top in [8.0, 7.0, 6.0, 5.0, 4.4] {
