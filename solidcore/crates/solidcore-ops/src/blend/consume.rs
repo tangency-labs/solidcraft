@@ -98,7 +98,7 @@ pub(super) fn blend_consuming_faces(
     let (Some(swallowed), Some(beyond), Some(mut answer)) = (swallowed, beyond, answer) else {
         return Ok(None);
     };
-    let (healed, history) =
+    let (mut healed, history) =
         match crate::trim::remove_extending_neighbours(&snapshot, &record_order, &swallowed) {
             Ok(Some(healed)) => healed,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -172,23 +172,53 @@ pub(super) fn blend_consuming_faces(
     if at.is_empty() {
         return Ok(None);
     }
-    let sizes = vec![size; at.len()];
-    let made = match blend_impl_in(
-        &healed,
-        Some(&healed_order),
-        kind,
-        &at,
-        &sizes,
-        &[],
-        &[],
-        Corners::Filled,
-        options,
-        InTurn::Yes,
-        split,
-    ) {
-        Ok(Blended { made, .. }) => made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
+    let round = |on: &Body, order: Option<&crate::Order>, at: &[usize]| {
+        let sizes = vec![size; at.len()];
+        blend_impl_in(
+            on,
+            order,
+            kind,
+            at,
+            &sizes,
+            &[],
+            &[],
+            Corners::Filled,
+            options,
+            InTurn::Yes,
+            split,
+        )
+    };
+    // one new edge that a line across the part cuts into pieces is one edge asked alone, as
+    // without the line: rounds of several edges do not keep the edges past a face they are bigger
+    // than (tangency-labs/solidcraft#39728)
+    let mut made = None;
+    if at.len() > 1 {
+        let note = crate::session::note();
+        let code = crate::session::code_now();
+        let alone = joined_to_one(&healed, &healed_order, &at, size).and_then(|joined| {
+            joined
+                .map(|(one, place)| Ok((round(&one, None, &[place])?.made, one)))
+                .transpose()
+        });
+        match alone {
+            Ok(Some((faces, one))) => {
+                made = Some(faces);
+                healed = one;
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Ok(None) | Err(_) => {
+                crate::session::note_back(note);
+                crate::session::code_back(code);
+            }
+        }
+    }
+    let made = match made {
+        Some(made) => made,
+        None => match round(&healed, Some(&healed_order), &at) {
+            Ok(Blended { made, .. }) => made,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => return Ok(None),
+        },
     };
     // past an opening the edges in line with a picked one were not picked: they are still there
     let still_sharp = with_body("blend_consuming_faces", &healed, |k, b| {
@@ -217,4 +247,36 @@ pub(super) fn blend_consuming_faces(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// A copy of `body` without the splits that cut one edge into the edges at `at` (through `order`),
+/// and that edge's place in its edge list. `None` where they are not the pieces of one edge.
+///
+/// # Errors
+/// The kernel's, copying the body and taking the splits out.
+fn joined_to_one(
+    body: &Body,
+    order: &crate::Order,
+    at: &[usize],
+    size: f64,
+) -> Result<Option<(Body, usize)>> {
+    let (out, order, _) = body.copy_counted_with_order(order)?;
+    let place = with_body("blend_consuming_faces", &out, |k, b| {
+        let pieces: Option<Vec<solidcore::EdgeId>> =
+            at.iter().map(|&i| order.edges.get(i).copied()).collect();
+        let Some(pieces) = pieces else {
+            return Ok(Ok::<_, Error>(None));
+        };
+        let sizes = vec![size; pieces.len()];
+        let Some((without, picks, _)) = super::without_splits_at_picks(k, b, &pieces, &sizes)?
+        else {
+            return Ok(Ok(None));
+        };
+        let &[one] = picks.as_slice() else {
+            return Ok(Ok(None));
+        };
+        *b = without;
+        Ok(Ok(b.edge_list().iter().position(|&e| e == one)))
+    })??;
+    Ok(place.map(|place| (out, place)))
 }
