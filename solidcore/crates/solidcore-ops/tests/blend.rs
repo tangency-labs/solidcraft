@@ -31999,7 +31999,7 @@ fn same_convexity_valence3_unequal_radii_exact_corners() {
 /// from the cylinder end. Integrate the section over height for volume, the perimeter over
 /// meridian arc length plus both flat caps for area.
 fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
-    use solidcore::surface::procedural_blend::exact::circle_round_torus;
+    use solidcore::surface::procedural_blend::exact::{circle_round_torus, ExactClass};
     use solidcore::topology::face::p2 as face;
     use solidcore_ops::continuity::{ContinuityTolerances, G1AllAlong};
     use solidcore_ops::{blend_with_turns, EdgeTurn};
@@ -32119,10 +32119,33 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
     assert_eq!(record.shells.len(), 1);
     let seams = {
         let b = body.kernel();
-        let mut seams = Vec::new();
+        let checker = Kernel {
+            fixes: solidcore::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let vertical = Vec3::new(0.0, 0.0, 1.0);
+        let axis_at = |z| Vec3::new(sign * (x - big), y - big, z);
+        let mut upright_face = None;
         let mut ends = Vec::new();
         for &f in b.face_list() {
             let surface = face::surface(&b, f).unwrap().unwrap();
+            if let SurfaceKind::Cone(c) = surface.kind() {
+                let cone = c.canonical();
+                if cone.origin.z_axis().cross(vertical).length() < 1e-12 {
+                    assert!(c.is_cylinder() && cone.semi_angle_deg == 0.0);
+                    assert!(rel(cone.radius, big) < 1e-12);
+                    let offset = cone.origin.origin() - axis_at(0.0);
+                    assert!(offset.cross(vertical).length() < 1e-9);
+                    let Some(BlendRef::Exact { round, net }) = surface.procedural_blend() else {
+                        panic!("the upright must retain its exact round");
+                    };
+                    assert_eq!(round.class, ExactClass::Line);
+                    assert!(rel(round.radius(), big) < 1e-12);
+                    assert_eq!(round.recertify(&checker, net).unwrap(), 0.0);
+                    assert!(upright_face.replace(f).is_none());
+                }
+                continue;
+            }
             // The sphere can also be stored as a revolution of major radius zero.
             let (centre, major, minor) = match surface.kind() {
                 SurfaceKind::BallPatch(ball) => (ball.centre(), 0.0, ball.radius()),
@@ -32137,14 +32160,34 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
             };
             let sides = solidcore::topology::face::p4::edges(&b, f, None, false, None).unwrap();
             let (radius, z) = if sides.len() == 3 {
+                let net = match surface.kind_with_nurb(&checker).unwrap() {
+                    SurfaceKind::BallPatch(ball) => ball.net(),
+                    SurfaceKind::SurfOfRevolution(rev) => rev.base(),
+                    SurfaceKind::Torus(torus) => torus.base().base(),
+                    _ => panic!("missing spherical net"),
+                };
+                assert!(
+                    BallPatch::is_on_sphere(net, axis_at(h - big), big, ON_SPHERE_REL_TOL).unwrap()
+                );
                 (big, h - big)
             } else {
                 (small, small)
             };
-            assert!(centre.distance(Vec3::new(sign * (x - big), y - big, z)) < 1e-9);
+            assert!(centre.distance(axis_at(z)) < 1e-9);
             assert!(rel(major, big - radius) < 1e-12);
             assert!(rel(minor, radius) < 1e-12);
-            ends.push(sides.len());
+            ends.push(sides);
+        }
+        let cylinder = upright_face.expect("one vertical R5 cylinder");
+        ends.sort_unstable_by_key(Vec::len);
+        assert!(ends.iter().map(Vec::len).eq([3, 4]), "{ends:?}");
+        let mut seams = Vec::new();
+        for sides in ends {
+            let shared = sides
+                .iter()
+                .filter(|&&e| edge::faces(&b, e, None).unwrap().contains(&cylinder))
+                .count();
+            assert_eq!(shared, 1, "each end shares one edge with the same upright");
             seams.extend(
                 order
                     .edges
@@ -32153,8 +32196,6 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
                     .filter_map(|(i, e)| sides.contains(e).then_some(i)),
             );
         }
-        ends.sort_unstable();
-        assert_eq!(ends, [3, 4]);
         seams
     };
     let report = body
@@ -32174,7 +32215,6 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
     assert!(report.unmeasured.is_empty(), "{report:?}");
     assert_eq!(report.seams.len(), 7);
     for seam in report.seams {
-        assert_ne!(seam.g1_all_along, G1AllAlong::NotTangent, "{seam:?}");
         assert!(seam.order_at_stations.is_some_and(|g| g >= 1), "{seam:?}");
         // The normal at the sphere's pole can be undefined. All interior stations must measure.
         assert_eq!(
@@ -32184,6 +32224,17 @@ fn upright_between_rims(sign: f64, upright_first: bool, reverse: bool) {
                 .count(),
             3
         );
+        // Require sampled G1 and no whole-edge contradiction. Report unresolved
+        // edges separately so a sample never counts as a whole-edge proof.
+        match &seam.g1_all_along {
+            G1AllAlong::Undecided | G1AllAlong::NotDecided(_) => {
+                eprintln!(
+                    "edge {}: sampled G1 only, {:?}",
+                    seam.edge, seam.g1_all_along
+                );
+            }
+            verdict => assert_eq!(verdict, &G1AllAlong::Tangent, "{seam:?}"),
+        }
     }
     let (read, _) = Body::from_record(&record, true).unwrap();
     assert!(read.check(CheckLevel::All).unwrap().is_valid());

@@ -629,8 +629,8 @@ impl PickedCorner {
 
 /// On the other cap the cylinder's offset by its own radius collapses to its axis.
 /// Both neighbouring rounds close the arc at the same ball. Take this pair of ends
-/// only for one upright and two whole, disjoint, constant-radius rims, so no other
-/// selected corner can compete for that upright or interrupt either rim.
+/// only for one upright and two whole, disjoint, constant-radius rims with every
+/// wall square to its cap, including the walls away from the upright.
 fn opposite_ball(
     k: &Kernel,
     b: &Brep,
@@ -673,9 +673,20 @@ fn opposite_ball(
         }
         for e in crate::topology::face::p4::edges(b, cap, None, false, None)? {
             k.check_cancelled(OP)?;
-            if remaining.remove(&e) != Some(corner.pair_radius)
-                || !is_straight_manifold(b, e)?
-                || planar_face_pair(b, e)?.is_none()
+            if remaining.remove(&e) != Some(corner.pair_radius) || !is_straight_manifold(b, e)? {
+                return Ok(None);
+            }
+            let wall = match *edge::faces(b, e, None)?.as_slice() {
+                [a, z] if a == cap && z != cap => z,
+                [a, z] if z == cap && a != cap => a,
+                _ => return Ok(None),
+            };
+            let Some(SurfaceKind::Plane(side)) = face2::surface(b, wall)?.map(Surface::kind) else {
+                return Ok(None);
+            };
+            if !normal
+                .direction_cosine(side.is_planar().1, 0.0)
+                .is_some_and(|cos| cos.abs() <= super::section_mitre::AGREE)
             {
                 return Ok(None);
             }
@@ -1689,6 +1700,61 @@ mod tests {
             assert!(matches!(plan(&nonuniform), MixedSaddlePlan::NotApplicable));
             picks.push(uprights[1]);
             assert!(matches!(plan(&picks), MixedSaddlePlan::NotApplicable));
+        }
+    }
+
+    #[test]
+    fn two_complete_rims_exclude_a_remote_drafted_wall_or_a_leaning_cap() {
+        use crate::primitive::api_primitives::create_wedge;
+
+        let mut k = Kernel::new(&KernelOptions::default());
+        // Only the high Z plane slopes, falling by 40 * slope along Y. With Y as
+        // the upright it is a remote wall. With Z as the upright it is the ball's
+        // cap, leaning less than the saddle's 1e-6 but more than the mitre allows.
+        for (along_y, slope) in [(true, 0.05), (false, 5e-7)] {
+            let mut b = create_wedge(
+                &mut k,
+                Point3::ZERO,
+                [30.0, 40.0, 20.0],
+                [0.0, 30.0],
+                [0.0, 20.0 - 40.0 * slope],
+            )
+            .unwrap();
+            let tol = b.tolerance();
+            let high = |p: Point3| if along_y { p.y > tol } else { p.z > tol };
+            let mut low_rim = Vec::new();
+            let mut high_rim = Vec::new();
+            let mut upright = None;
+            for &e in b.edge_list() {
+                let (Some(s), Some(t)) = edge::start_end_vertices(&b, e).unwrap() else {
+                    panic!("wedge edge missing endpoints");
+                };
+                let (p, q) = (b.vertex(s).unwrap().point, b.vertex(t).unwrap().point);
+                match (high(p), high(q)) {
+                    (false, false) => low_rim.push(e),
+                    (true, true) => high_rim.push(e),
+                    _ if p.length() <= tol || q.length() <= tol => upright = Some(e),
+                    _ => {}
+                }
+            }
+            assert_eq!((low_rim.len(), high_rim.len()), (4, 4));
+            // The same upright with just the small rim remains eligible.
+            let mut edges = low_rim;
+            edges.push(upright.unwrap());
+            let mut sizes = [5.0; 9];
+            sizes[..4].fill(2.5);
+            assert!(matches!(
+                mixed_saddle_plan(&k, &mut b, &edges, &sizes[..5]).unwrap(),
+                MixedSaddlePlan::Passes(_)
+            ));
+            edges.extend(high_rim);
+            assert!(
+                matches!(
+                    mixed_saddle_plan(&k, &mut b, &edges, &sizes).unwrap(),
+                    MixedSaddlePlan::NotApplicable
+                ),
+                "along_y={along_y} slope={slope}"
+            );
         }
     }
 
