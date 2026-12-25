@@ -201,7 +201,7 @@ pub(in crate::cmd) fn add_step_pmi(s: &mut Session, text: &str, import: &StepImp
     for (t, named) in pmi.tolerances.iter().zip(&ids.tolerances) {
         let what = format!("tolerance `{}`", t.name);
         if t.zone == PmiZone::SphericalDiameter {
-            out.not_read.push(format!("{what}: a spherical zone (SØ) is not brought in yet"));
+            out.not_read.push(format!("{what}: a spherical zone (S⌀) is not brought in yet"));
             continue;
         }
         let items = built_items(&t.items, bodies);

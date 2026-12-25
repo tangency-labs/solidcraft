@@ -129,22 +129,73 @@ mod two_offsets;
 thread_local! {
     /// [`with_open_chains_one_offset`] is running on this thread.
     static OPEN_CHAINS_ONE_OFFSET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// How many open chains (or single edges) this thread has chamfered station by station
-    /// ([`open_chains_held_stationwise`]).
+    /// How many chains (or single edges) this thread has chamfered station by station that
+    /// may be tried again with one offset ([`open_chains_held_stationwise`]).
     static OPEN_CHAINS_STATIONWISE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// The `[width, asked]` of the narrowest chamfer noted ([`take_narrow_rim_chamfer`]).
+    static NARROW_RIM_CHAMFER: std::cell::Cell<Option<[f64; 2]>> = const { std::cell::Cell::new(None) };
 }
 
-/// How many open chains or single edges this thread has chamfered station by station (T-7073),
-/// a count that only grows. A caller whose blend failed with the count moved knows the station
-/// solve was in it, and may try the blend again with one offset for those chains
-/// ([`with_open_chains_one_offset`]).
+/// Where this thread has chamfered a closed rim with one offset
+/// ([`with_open_chains_one_offset`]) narrower than 9/10 of the size asked: `[width, asked]` of
+/// the narrowest against its size, forgetting it. `width` is the least setback from the edge
+/// along a face anywhere round the rim, taken at an enclosed upper bound of the wedge between
+/// the faces, so no station of an edge so enclosed is narrower; on an edge that cannot be
+/// enclosed it is the least at points along it. It reads the faces as flat across the edge, so
+/// it is approximate where a face bends there.
+#[must_use]
+pub fn take_narrow_rim_chamfer() -> Option<[f64; 2]> {
+    NARROW_RIM_CHAMFER.with(std::cell::Cell::take)
+}
+
+/// `f`, with what it notes for [`take_narrow_rim_chamfer`] kept only where it succeeds: a
+/// failed attempt's chamfer is not in the result.
+///
+/// # Errors
+///
+/// Those of `f`.
+pub fn noting_narrow_rims<T, E>(
+    f: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    if made.is_err() {
+        NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
+    } else if let Some([width, asked]) = earlier {
+        note_narrow_rim_chamfer(width, asked);
+    }
+    made
+}
+
+/// `f`, with nothing it notes for [`take_narrow_rim_chamfer`] kept, and what was noted before
+/// kept: for a trial whose body is thrown away.
+pub fn not_noting_narrow_rims<T>(f: impl FnOnce() -> T) -> T {
+    let earlier = take_narrow_rim_chamfer();
+    let made = f();
+    NARROW_RIM_CHAMFER.with(|c| c.set(earlier));
+    made
+}
+
+/// Note a chamfer `width` wide where `asked` was asked, keeping the narrowest against its size.
+fn note_narrow_rim_chamfer(width: f64, asked: f64) {
+    NARROW_RIM_CHAMFER.with(|c| {
+        if c.get().is_none_or(|[w, a]| width * a < w * asked) {
+            c.set(Some([width, asked]));
+        }
+    });
+}
+
+/// How many open chains, single edges or creased closed rims without a planar edge this thread
+/// has chamfered station by station (T-7073, #38005), a count that only grows. A caller whose
+/// blend failed with the count moved knows the station solve was in it, and may try the blend
+/// again with one offset for those chains ([`with_open_chains_one_offset`]).
 #[must_use]
 pub fn open_chains_held_stationwise() -> u64 {
     OPEN_CHAINS_STATIONWISE.with(std::cell::Cell::get)
 }
 
-/// `f`, with the open chains and single edges whose wedge varies chamfered with one offset for
-/// the chain, as before T-7073, not station by station.
+/// `f`, with the chains and single edges [`open_chains_held_stationwise`] counts chamfered with
+/// one offset for the chain, as before T-7073 and #30528, not station by station.
 pub fn with_open_chains_one_offset<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
@@ -162,7 +213,7 @@ fn open_chains_one_offset() -> bool {
     OPEN_CHAINS_ONE_OFFSET.with(std::cell::Cell::get)
 }
 
-/// Count one open chain taken station by station ([`open_chains_held_stationwise`]).
+/// Count one chain taken station by station ([`open_chains_held_stationwise`]).
 fn note_open_chain_stationwise() {
     OPEN_CHAINS_STATIONWISE.with(|c| c.set(c.get().wrapping_add(1)));
 }
@@ -1189,7 +1240,7 @@ impl crate::blend::blend_corner::chamfer::ChamferSolvers for SweptSessionSolvers
             SolverObject::ConstantRadius(s) if !FilletSolverOps::offset_radii_can_change(&**s)? => {
                 Some(ChamferSizeKind::Offsets)
             }
-            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_size().is_none() => {
                 Some(ChamferSizeKind::Chord(s.distance()))
             }
             _ => None,
@@ -3201,7 +3252,7 @@ impl<'target> FilletSession<'target> {
                     else {
                         continue;
                     };
-                    let Some(setbacks) = solver.base().station_setbacks() else {
+                    let Some(size) = solver.base().station_size() else {
                         continue;
                     };
                     let Some(edge) = crate::topology::edgeuse::p1::edge(target, edgeuse)? else {
@@ -3220,16 +3271,15 @@ impl<'target> FilletSession<'target> {
                         continue;
                     };
                     let p = -crate::math::det::cos(wedge);
-                    let Ok(([r0, r1], _)) =
-                        crate::surface::procedural_blend::chamfer::ChamferDefinition::station_offsets(
-                            setbacks, p,
-                        )
-                    else {
+                    let Ok(scale) = size.scale(p) else {
                         continue;
                     };
                     let base = solver.base_mut();
-                    base.station_ratio = r1 / r0;
-                    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(base, r0)?;
+                    base.station_weights = scale.weights;
+                    crate::blend::fillet_standard_solver::p1::SolverRails::set_offsets(
+                        base,
+                        scale.radius,
+                    )?;
                 }
                 let noted_before = roll_overs.len();
                 let made = FilletCorner::create_noting_roll_overs(
@@ -4637,6 +4687,11 @@ impl<'target> FilletSession<'target> {
             let lambda = fit.size / d;
             let [s1, _] = chamfer.scaled(lambda).setbacks();
             return (d == d2 && lambda.is_finite() && lambda > 0.0).then_some(s1);
+        }
+        // a distance and an angle held at every station: its ball's radius follows the wedge, so
+        // it sizes nothing, as for two setbacks that differ
+        if fit.kind == FitKind::Radius && chamfer.station_size().is_some() {
+            return None;
         }
         let lambda = match fit.kind {
             // an equal chamfer's one offset: both offsets are r_1, to the conversion's rounding
@@ -11790,6 +11845,9 @@ impl SessionObjects<'_> {
         if let Some(corner) = self.corners.get_mut(id.0 as usize) {
             if let Some(event) = corner.chamfer_corner.as_ref() {
                 corner.bevel = event.definition.is_mitre();
+            } else if corner.pinch {
+                // #37786: chamfers that all shrink to the vertex meet there in no mitre
+                corner.bevel = false;
             }
         }
         let edgeuses = self
