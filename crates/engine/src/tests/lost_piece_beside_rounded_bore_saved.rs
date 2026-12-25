@@ -102,7 +102,8 @@ fn an_intersection_0_71_0_saved_with_a_lost_piece_is_shown_as_saved_and_reported
 /// integrated from the exact sections, without the kernel.
 ///
 /// Each part: `[bore radius, outer radius, round, height, past, angle of the box]`, whether the
-/// lower rim is rounded too, the box's `[x0, x1, y0, z0, z1]`, and each operation's volume.
+/// lower rim is rounded too, the box's `[x0, x1, y0, z0, z1]`, and each operation's volume. An
+/// intersection can be two pieces, one on either side of the bore's nearest point: their sum counts.
 #[test]
 fn boxes_that_all_but_touch_a_rounded_bore_never_lose_a_piece() {
     type Part = ([f64; 6], bool, [f64; 5], &'static [(&'static str, f64)]);
@@ -240,6 +241,7 @@ fn boxes_that_all_but_touch_a_rounded_bore_never_lose_a_piece() {
             &[("cut", 9732.9144776), ("intersect", 285.5562694)],
         ),
     ];
+    let mut wrong = Vec::new();
     for &([bore, outer, round, high, past, angle], both, [x0, x1, y0, z0, z1], wants) in parts {
         let (sin, cos) = angle.det_sin_cos();
         for &(op, want) in wants {
@@ -259,7 +261,18 @@ fn boxes_that_all_but_touch_a_rounded_bore_never_lose_a_piece() {
             run(&mut s, "sketch.line", json!({"points": [[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]}));
             run(&mut s, "sketch.finish", json!({}));
             run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": z1 - z0, "operation": "new", "body_name": "B"}));
-            right_or_refused(&mut s, op, want);
+            let before = volumes(&mut s);
+            let done = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": op}));
+            let after = volumes(&mut s);
+            let total: f64 = after.iter().map(|(_, v)| v).sum();
+            let (fine, said) = match done {
+                Ok(_) => ((total - want).abs() < 1e-5, String::from("built")),
+                Err(e) => (after == before, e.to_string()),
+            };
+            if !fine {
+                wrong.push(format!("{op}, bore {bore}, {past} past it: {after:?}, not {want}: {said}"));
+            }
         }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
