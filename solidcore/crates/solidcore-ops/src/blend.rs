@@ -12885,12 +12885,16 @@ fn fillet_variable_chain_once(
                         Ok(made) => made,
                         Err(e) => return Ok(Err(e)),
                     };
+                    // (the blend's own check first: what it refuses is tried again as any blend is)
+                    if let Err(e) = done(k, b, expect, contract)? {
+                        return Ok(Err(e));
+                    }
                     if let Some(e) = smooth.refusal(k, b, &made.faces, met)? {
                         // (another run-on is no remedy: the round is tried in one piece)
                         curved.set(false);
                         return Ok(Err(e));
                     }
-                    done(k, b, expect, contract)
+                    Ok(Ok(()))
                 })?
             })
         })
@@ -12995,9 +12999,9 @@ fn fillet_variable_impl(
 /// A law fitted along its edge's arc length has no corners, but rounding can make its slopes differ
 /// at a knot, and the round is split there too. Split at knots hundred-thousandths of the edge
 /// apart it can come out off its own edges (solidcraft#39228), so such a round is taken only where
-/// its faces pass the body's check ([`smooth_round_sound`]). One that does not, or is refused, is
-/// built in one piece, held to the same check. Where neither is sound, the fillet's answer is the
-/// one it had without the check.
+/// its faces pass the body's check ([`smooth_round_sound`]). One that does not, or is refused even
+/// at a looser tolerance ([`or_at_a_looser_tolerance`]), is built in one piece, held to the same
+/// check. Where neither is sound, the fillet's answer is the one it had without the check.
 ///
 /// A cancellation, a fuel limit or a body changed meanwhile ends it at once.
 fn law_corners_or_as_before<T>(
@@ -13321,12 +13325,16 @@ fn fillet_variable_once(
                         Ok(made) => made,
                         Err(e) => return Ok(Err(named(e))),
                     };
+                    // (the blend's own check first: what it refuses is tried again as any blend is)
+                    if let Err(e) = done(k, b, expect, contract)? {
+                        return Ok(Err(named(e)));
+                    }
                     if let Some(e) = smooth.refusal(k, b, &made.faces, met)? {
                         // (another run-on is no remedy: the round is tried in one piece)
                         curved.set(false);
                         return Ok(Err(e));
                     }
-                    Ok(done(k, b, expect, contract)?.map_err(named))
+                    Ok(Ok(()))
                 })?
             })
         })
