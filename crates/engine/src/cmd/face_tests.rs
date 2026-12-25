@@ -2681,3 +2681,26 @@ fn a_pin_switched_on_in_a_0_18_2_design_keeps_to_its_cap() {
         }
     }
 }
+
+/// A hole through both lugs of a fork, cut by a pin that is kept: the hole's wall is two pieces, and
+/// the pin's side has the same name. Offset Face on both pieces widens the hole in the fork alone,
+/// as it does when the pin is not kept.
+#[test]
+fn offset_face_on_a_hole_through_two_lugs_works_beside_the_kept_tool() {
+    let r = |radius: f64| 6720.0 - 16.0 * std::f64::consts::PI * radius * radius;
+    for keep in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-10, -10, 0], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Fork"}));
+        run(&mut s, "solid.box", json!({"corner": [-6, -11, 8], "length": 17, "width": 22, "height": 4, "operation": "cut"}));
+        run(&mut s, "solid.cylinder", json!({"base": [2, 0, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+        run(&mut s, "solid.combine", json!({"target": "Fork", "tools": ["Pin"], "operation": "cut", "keep_tools": keep}));
+        assert!((body_volume(&mut s, "Fork") - r(5.0)).abs() < 1e-6);
+        run(&mut s, "solid.offset_face", json!({"body": "Fork", "faces": [[7, 0, 4], [7, 0, 16]], "distance": -0.2, "name": "Clearance"}));
+        assert!((body_volume(&mut s, "Fork") - r(5.2)).abs() < 1e-6, "kept {keep}: {}", body_volume(&mut s, "Fork"));
+        run(&mut s, "timeline.edit", json!({"feature": "Clearance", "set": {"distance": "-0.5"}}));
+        assert!((body_volume(&mut s, "Fork") - r(5.5)).abs() < 1e-6, "kept {keep}, edited: {}", body_volume(&mut s, "Fork"));
+        if keep {
+            assert!((body_volume(&mut s, "Pin") - 500.0 * std::f64::consts::PI).abs() < 1e-6, "the pin stays as it is");
+        }
+    }
+}
