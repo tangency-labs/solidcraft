@@ -5319,6 +5319,49 @@ fn collapse_two_edge_face_edges(
     gone: EdgeId,
     grow_tolerance: bool,
 ) -> Result<Option<[EdgeuseId; 2]>> {
+    let kept = b.edge(keep)?.tolerance;
+    let tolerance = if grow_tolerance {
+        kept.max(b.edge(gone)?.tolerance)
+    } else {
+        kept
+    };
+    join_sliver_edges(k, b, env, f, (keep, gone), tolerance, |k, b, env| {
+        delete_face_in(
+            k,
+            b,
+            env,
+            &mut DeletionMarks::Retained,
+            f,
+            DeleteFaceOptions {
+                delete_edges_vertices: false,
+                do_region_nesting: false,
+                region_to_keep: None,
+            },
+            None,
+        )
+        .map(|_| ())
+    })
+}
+
+/// Makes the edges `keep` and `gone`, the two sides of a sliver of face `f`, one edge: `take_off`
+/// takes `f`'s uses of the two away (with the face, or with the tip of its loop,
+/// `crate::boolean::merge::sliver_tips`), the other face's uses move from `gone` onto `keep`,
+/// which gets `tolerance`, and `gone` is destroyed. Both run the same way. Returns the moved
+/// edge-use pair, or `None`, with nothing changed, when the manifold/radial checks decline.
+///
+/// # Errors
+///
+/// `SM_ERR_NULL_POINTER` for a use or edge the topology lacks (`NER`); those of `take_off`, the
+/// topology reads and the edge destruction.
+pub(crate) fn join_sliver_edges(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    f: FaceId,
+    (keep, gone): (EdgeId, EdgeId),
+    tolerance: f64,
+    take_off: impl FnOnce(&mut Kernel, &mut Brep, &mut NotifyEnv<'_>) -> Result<()>,
+) -> Result<Option<[EdgeuseId; 2]>> {
     // each edge is used by this face and by one other, as a solid edge is
     let (Some(rest_keep), Some(rest_drop)) = (
         other_face_edge_uses(b, keep, f)?,
@@ -5352,29 +5395,12 @@ fn collapse_two_edge_face_edges(
         return Ok(None);
     };
 
-    delete_face_in(
-        k,
-        b,
-        env,
-        &mut DeletionMarks::Retained,
-        f,
-        DeleteFaceOptions {
-            delete_edges_vertices: false,
-            do_region_nesting: false,
-            region_to_keep: None,
-        },
-        None,
-    )?;
+    take_off(k, b, env)?;
 
     // the other face's uses move to the edge that stays
     for eu in drop_pair {
         b.edgeuse_mut(eu)?.edge = Some(keep);
     }
-    let tolerance = if grow_tolerance {
-        b.edge(keep)?.tolerance.max(b.edge(gone)?.tolerance)
-    } else {
-        b.edge(keep)?.tolerance
-    };
     {
         let kept = b.edge_mut(keep)?;
         kept.edgeuses = rest_keep.into_iter().chain(drop_pair).collect();
@@ -5394,7 +5420,11 @@ fn collapse_two_edge_face_edges(
 
 /// The two uses of `e` that are not on face `f`, in the order of the edge's use list, when
 /// the list is `f`'s pair and one other face's pair.
-fn other_face_edge_uses(b: &Brep, e: EdgeId, f: FaceId) -> Result<Option<[EdgeuseId; 2]>> {
+pub(crate) fn other_face_edge_uses(
+    b: &Brep,
+    e: EdgeId,
+    f: FaceId,
+) -> Result<Option<[EdgeuseId; 2]>> {
     let list = &b.edge(e)?.edgeuses;
     if list.len() != 4 {
         return Ok(None);

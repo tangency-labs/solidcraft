@@ -73,11 +73,12 @@ use crate::query::brep::BrepQuery;
 use crate::query::brep::{self as qbrep, BoundingBoxOptions};
 use crate::surface::surface::Surface;
 use crate::topology::edge;
+use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::vertex;
 use crate::topology::vertexuse;
 use crate::topology::{
-    Brep, EdgeId, FaceId, Loop, LoopId, Loopuse, LoopuseStart, RegionId, ShellId, Vertex, VertexId,
-    Vertexuse, VertexuseId, VertexuseOwner,
+    Brep, EdgeId, EdgeuseId, FaceId, Loop, LoopId, Loopuse, LoopuseId, LoopuseStart, RegionId,
+    ShellId, Vertex, VertexId, Vertexuse, VertexuseId, VertexuseOwner,
 };
 use crate::EntityRef;
 
@@ -2199,87 +2200,13 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
             let fu2 = required(b.faceuse(fu1)?.mate, "faceuse without mate")?;
             (None, fu1, fu2)
         } else {
-            // separating cut: create one new face, in the split face's shell as `GetShell`
-            // reads it, through its primary face use (the port's `Face::shell` is a cache
-            // the native shell moves do not maintain)
-            let cached_shell = b.face(face)?.shell;
-            let shell = match b.face(face)?.faceuse {
-                Some(fu) => b.faceuse(fu)?.shell.unwrap_or(cached_shell),
-                None => cached_shell,
-            };
-            let new_face = b.add_face_record(crate::topology::Face::new(shell))?;
-            let old_surface =
-                required(b.face(face)?.surface.as_ref(), "split face without surface")?;
-            // (WR-450: the copy keeps the old surface's parameterisation, so the trims of
-            // the edge uses that move onto the new face stay on their edges)
-            let mut surface = old_surface.copy_and_add_analytics(k)?;
-            // (a copy of another kind is checked against the old surface on its natural
-            // domain only: trims that leave it are dropped below)
-            if std::mem::discriminant(old_surface.kind()) != std::mem::discriminant(surface.kind())
-            {
-                off_domain = Some(old_surface.natural_uv_domain_with_nurb(k)?);
-            }
-            let new_face_owner = (env.key_of)(EntityRef::Face(new_face));
-            surface.set_owner(Some(new_face_owner));
-            b.face_mut(new_face)?.surface = Some(surface);
-            b.set_geometry_owner_key(EntityRef::Face(new_face), Some(new_face_owner));
-            set_face_tolerance(b, new_face, b.tolerance(), true, true)?;
-            b.face_mut(new_face)?.uv_domain = b.face(face)?.uv_domain;
-            let new_fu1 = b.add_faceuse_record(crate::topology::Faceuse::default())?;
-            let new_fu2 = b.add_faceuse_record(crate::topology::Faceuse::default())?;
-            register_entities(
-                env,
-                &[
-                    EntityRef::Face(new_face),
-                    EntityRef::Faceuse(new_fu1),
-                    EntityRef::Faceuse(new_fu2),
-                ],
-            );
-            b.face_mut(new_face)?.faceuse = Some(new_fu1);
-            for (fu, mate, orientation) in [
-                (new_fu1, new_fu2, OrientType::Same),
-                (new_fu2, new_fu1, OrientType::Opposite),
-            ] {
-                let record = b.faceuse_mut(fu)?;
-                record.face = Some(new_face);
-                record.mate = Some(mate);
-                record.orientation = orientation;
-            }
-            let up = required(fp2::upward_faceuse(b, face)?, "face without upward use")?;
-            let down = required(b.faceuse(up)?.mate, "faceuse without mate")?;
-            let up_shell = required(b.faceuse(up)?.shell, "upward use without shell")?;
-            let down_shell = required(b.faceuse(down)?.shell, "downward use without shell")?;
-            shell_post_insert(b, up_shell, new_fu1)?;
-            shell_post_insert(b, down_shell, new_fu2)?;
-            insert_brep_entity(b, EntityRef::Face(new_face))?;
-            (Some(new_face), new_fu1, new_fu2)
+            // separating cut
+            let beside = face_beside(k, b, face, env)?;
+            off_domain = beside.off_domain;
+            (Some(beside.face), beside.faceuse, beside.mate)
         };
-        let new_loop = b.add_loop_record(Loop {
-            face: new_face.unwrap_or(face),
-            edges: Vec::new(),
-            loopuse: None,
-        })?;
-        let new_lu1 = b.add_loopuse_record(Loopuse::default())?;
-        let new_lu2 = b.add_loopuse_record(Loopuse::default())?;
-        register_entities(
-            env,
-            &[
-                EntityRef::Loop(new_loop),
-                EntityRef::Loopuse(new_lu1),
-                EntityRef::Loopuse(new_lu2),
-            ],
-        );
-        b.loop_mut(new_loop)?.loopuse = Some(new_lu1);
-        for (lu, mate, fu) in [(new_lu1, new_lu2, new_fu1), (new_lu2, new_lu1, new_fu2)] {
-            *b.loopuse_mut(lu)? = Loopuse {
-                loop_: Some(new_loop),
-                mate: Some(mate),
-                faceuse: Some(fu),
-                orientation: OrientType::Same,
-                ..Loopuse::default()
-            };
-            b.faceuse_mut(fu)?.loopuses.push(lu);
-        }
+        let (new_loop, new_lu1, new_lu2) =
+            loop_beside(b, new_face.unwrap_or(face), new_fu1, new_fu2, env)?;
         let old_bottom = required(b.loopuse(old_top)?.mate, "old loopuse without mate")?;
         for (lu, eu) in [
             (old_top, eu1),
@@ -2517,6 +2444,343 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     sync_edge_cache(b, edge_id)?;
     b.mark_faces_cache_synced(face, output.face);
     Ok(output)
+}
+
+/// The face [`face_beside`] makes.
+struct FaceBeside {
+    face: crate::topology::FaceId,
+    faceuse: crate::topology::FaceuseId,
+    mate: crate::topology::FaceuseId,
+    /// The old surface's natural domain, where the new face's copy is of another kind.
+    off_domain: Option<crate::geom::extent2d::Extent2d>,
+}
+
+/// A new face without loops on a copy of `face`'s surface, for the part of `face` a separating
+/// cut takes off, in the split face's shell as `GetShell` reads it, through its primary face use
+/// (the port's `Face::shell` is a cache the native shell moves do not maintain).
+fn face_beside(
+    k: &Kernel,
+    b: &mut Brep,
+    face: crate::topology::FaceId,
+    env: &mut edge::NotifyEnv<'_>,
+) -> Result<FaceBeside> {
+    use crate::topology::face::p2 as fp2;
+    let mut off_domain = None;
+    let cached_shell = b.face(face)?.shell;
+    let shell = match b.face(face)?.faceuse {
+        Some(fu) => b.faceuse(fu)?.shell.unwrap_or(cached_shell),
+        None => cached_shell,
+    };
+    let new_face = b.add_face_record(crate::topology::Face::new(shell))?;
+    let old_surface = required(b.face(face)?.surface.as_ref(), "split face without surface")?;
+    // (WR-450: the copy keeps the old surface's parameterisation, so the trims of
+    // the edge uses that move onto the new face stay on their edges)
+    let mut surface = old_surface.copy_and_add_analytics(k)?;
+    // (a copy of another kind is checked against the old surface on its natural
+    // domain only: trims that leave it are dropped below)
+    if std::mem::discriminant(old_surface.kind()) != std::mem::discriminant(surface.kind()) {
+        off_domain = Some(old_surface.natural_uv_domain_with_nurb(k)?);
+    }
+    let new_face_owner = (env.key_of)(EntityRef::Face(new_face));
+    surface.set_owner(Some(new_face_owner));
+    b.face_mut(new_face)?.surface = Some(surface);
+    b.set_geometry_owner_key(EntityRef::Face(new_face), Some(new_face_owner));
+    set_face_tolerance(b, new_face, b.tolerance(), true, true)?;
+    b.face_mut(new_face)?.uv_domain = b.face(face)?.uv_domain;
+    let new_fu1 = b.add_faceuse_record(crate::topology::Faceuse::default())?;
+    let new_fu2 = b.add_faceuse_record(crate::topology::Faceuse::default())?;
+    register_entities(
+        env,
+        &[
+            EntityRef::Face(new_face),
+            EntityRef::Faceuse(new_fu1),
+            EntityRef::Faceuse(new_fu2),
+        ],
+    );
+    b.face_mut(new_face)?.faceuse = Some(new_fu1);
+    for (fu, mate, orientation) in [
+        (new_fu1, new_fu2, OrientType::Same),
+        (new_fu2, new_fu1, OrientType::Opposite),
+    ] {
+        let record = b.faceuse_mut(fu)?;
+        record.face = Some(new_face);
+        record.mate = Some(mate);
+        record.orientation = orientation;
+    }
+    let up = required(fp2::upward_faceuse(b, face)?, "face without upward use")?;
+    let down = required(b.faceuse(up)?.mate, "faceuse without mate")?;
+    let up_shell = required(b.faceuse(up)?.shell, "upward use without shell")?;
+    let down_shell = required(b.faceuse(down)?.shell, "downward use without shell")?;
+    shell_post_insert(b, up_shell, new_fu1)?;
+    shell_post_insert(b, down_shell, new_fu2)?;
+    insert_brep_entity(b, EntityRef::Face(new_face))?;
+    Ok(FaceBeside {
+        face: new_face,
+        faceuse: new_fu1,
+        mate: new_fu2,
+        off_domain,
+    })
+}
+
+/// A new outer loop without edge uses on `face`, its loop uses last in the lists of the face
+/// uses `new_fu1` and `new_fu2`; with its two loop uses.
+fn loop_beside(
+    b: &mut Brep,
+    face: crate::topology::FaceId,
+    new_fu1: crate::topology::FaceuseId,
+    new_fu2: crate::topology::FaceuseId,
+    env: &mut edge::NotifyEnv<'_>,
+) -> Result<(
+    LoopId,
+    crate::topology::LoopuseId,
+    crate::topology::LoopuseId,
+)> {
+    let new_loop = b.add_loop_record(Loop {
+        face,
+        edges: Vec::new(),
+        loopuse: None,
+    })?;
+    let new_lu1 = b.add_loopuse_record(Loopuse::default())?;
+    let new_lu2 = b.add_loopuse_record(Loopuse::default())?;
+    register_entities(
+        env,
+        &[
+            EntityRef::Loop(new_loop),
+            EntityRef::Loopuse(new_lu1),
+            EntityRef::Loopuse(new_lu2),
+        ],
+    );
+    b.loop_mut(new_loop)?.loopuse = Some(new_lu1);
+    for (lu, mate, fu) in [(new_lu1, new_lu2, new_fu1), (new_lu2, new_lu1, new_fu2)] {
+        *b.loopuse_mut(lu)? = Loopuse {
+            loop_: Some(new_loop),
+            mate: Some(mate),
+            faceuse: Some(fu),
+            orientation: OrientType::Same,
+            ..Loopuse::default()
+        };
+        b.faceuse_mut(fu)?.loopuses.push(lu);
+    }
+    Ok((new_loop, new_lu1, new_lu2))
+}
+
+/// Not upstream (solidcraft#39657): splits the face whose loop runs through a vertex twice, at
+/// the edge uses `first` and `second` that start there, in two at that vertex, where the two
+/// pieces of the loop bound two areas with an edge between them: a separating cut whose last edge
+/// would have no length. Both edge uses are of one loop use of the upward face use. The new face is
+/// returned, and `None`, with nothing changed, where the pieces bound one area (a hole that
+/// touches the outline), only meet at the vertex, or the sign of an area is not certified.
+///
+/// # Errors
+///
+/// Those of the topology walks and edits and of the UV trims; a cancellation.
+pub(crate) fn split_face_at_pinch(
+    k: &Kernel,
+    b: &mut Brep,
+    (first, second): (EdgeuseId, EdgeuseId),
+    env: &mut edge::NotifyEnv<'_>,
+) -> Result<Option<FaceId>> {
+    let Some(lu) = eu1::loopuse(b, first)? else {
+        return Ok(None);
+    };
+    let Some(pieces) = loop_pieces(b, lu, first, second)? else {
+        return Ok(None);
+    };
+    split_face_in_two(k, b, lu, None, pieces, env)
+}
+
+/// Not upstream (solidcraft#39657): [`split_face_at_pinch`] for two loops of one face that run
+/// through the same two vertices, once each: `first` and `second` are the edge uses that start
+/// there, of the first loop and of the second. The two loops then part the face: each area is
+/// bounded by a piece of either. The second loop goes.
+///
+/// # Errors
+///
+/// As [`split_face_at_pinch`].
+pub(crate) fn split_face_at_two_touches(
+    k: &Kernel,
+    b: &mut Brep,
+    first: (EdgeuseId, EdgeuseId),
+    second: (EdgeuseId, EdgeuseId),
+    env: &mut edge::NotifyEnv<'_>,
+) -> Result<Option<FaceId>> {
+    let (Some(lu), Some(gone)) = (eu1::loopuse(b, first.0)?, eu1::loopuse(b, second.0)?) else {
+        return Ok(None);
+    };
+    let (Some([out, back]), Some([other_out, other_back])) = (
+        loop_pieces(b, lu, first.0, first.1)?,
+        loop_pieces(b, gone, second.0, second.1)?,
+    ) else {
+        return Ok(None);
+    };
+    if lu == gone {
+        return Ok(None);
+    }
+    let pieces = [[out, other_back].concat(), [other_out, back].concat()];
+    split_face_in_two(k, b, lu, Some(gone), pieces, env)
+}
+
+/// The edge uses of the loop use `lu` from `first` to before `second`, and from `second` to
+/// before `first`; `None` where they are not two of its edge uses.
+fn loop_pieces(
+    b: &Brep,
+    lu: LoopuseId,
+    first: EdgeuseId,
+    second: EdgeuseId,
+) -> Result<Option<[Vec<EdgeuseId>; 2]>> {
+    let mut uses = crate::topology::loopuse::edgeuses(b, lu, None, None)?;
+    let Some(i) = uses.iter().position(|&x| x == first) else {
+        return Ok(None);
+    };
+    uses.rotate_left(i);
+    Ok(match uses.iter().position(|&x| x == second) {
+        Some(j) if j > 0 => {
+            let rest = uses.split_off(j);
+            Some([uses, rest])
+        }
+        _ => None,
+    })
+}
+
+/// Whether an edge has a use in `one` and another in `two`: the face lies on both its sides, and
+/// the split parts them. Two areas that only meet at the vertex share none.
+fn shares_an_edge(b: &Brep, one: &[EdgeuseId], two: &[EdgeuseId]) -> Result<bool> {
+    let mut edges = std::collections::BTreeSet::new();
+    for &eu in one {
+        edges.extend(eu1::edge(b, eu)?);
+    }
+    for &eu in two {
+        if eu1::edge(b, eu)?.is_some_and(|e| edges.contains(&e)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether the UV trim curves of `piece`, a closed cycle of edge uses of `face`, form a closed
+/// loop. One that runs round a closed surface (a rim between the two passes of a seam) ends a
+/// turn from its start, and bounds no area of its own.
+fn closes_in_uv(k: &Kernel, b: &mut Brep, face: FaceId, piece: &[EdgeuseId]) -> Result<bool> {
+    let Some(&last) = piece.last() else {
+        return Ok(false);
+    };
+    let mut prev = last;
+    for &next in piece {
+        for eu in [prev, next] {
+            let made = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                k, b, eu, false, false, true,
+            )?;
+            if made.status.is_err() || eu1::uv_trim_curve(b, eu)?.0.is_none() {
+                return Ok(false);
+            }
+        }
+        if !crate::topology::face::p3::uv_corner_connected(k, b, face, prev, next)? {
+            return Ok(false);
+        }
+        prev = next;
+    }
+    Ok(true)
+}
+
+/// Splits the face of the loop use `old_top`, of its upward face use, along `pieces`, the two
+/// closed cycles made of the edge uses of `old_top` and, where given, of the loop use `gone` of
+/// the same face, which goes. `None`, with nothing changed, where the cycles share no edge
+/// ([`shares_an_edge`]), do not close in the UV plane ([`closes_in_uv`]) or do not bound two areas
+/// there, by the certified signs of the areas.
+fn split_face_in_two(
+    k: &Kernel,
+    b: &mut Brep,
+    old_top: LoopuseId,
+    gone: Option<LoopuseId>,
+    [one, two]: [Vec<EdgeuseId>; 2],
+    env: &mut edge::NotifyEnv<'_>,
+) -> Result<Option<FaceId>> {
+    use crate::topology::{face::p1 as fp1, loopuse as lu};
+    let start_loop = required(b.loopuse(old_top)?.loop_, "loopuse without loop")?;
+    let face = b.loop_(start_loop)?.face;
+    let start_loop_is_outer = lu::is_outer_loop(b, start_loop)?;
+    let gone_loop = match gone {
+        Some(gone) => {
+            let gone = required(b.loopuse(gone)?.loop_, "loopuse without loop")?;
+            if b.loop_(gone)?.face != face {
+                return Ok(None);
+            }
+            // the loop that stays is the face's outer one, if either is
+            if lu::is_outer_loop(b, gone)? {
+                return Ok(None);
+            }
+            Some(gone)
+        }
+        None => None,
+    };
+    if !shares_an_edge(b, &one, &two)? {
+        return Ok(None);
+    }
+    if !closes_in_uv(k, b, face, &one)? || !closes_in_uv(k, b, face, &two)? {
+        return Ok(None);
+    }
+    let signs = [
+        super::vertex_fans::piece_orientation(k, b, &one)?,
+        super::vertex_fans::piece_orientation(k, b, &two)?,
+    ];
+    // the piece round an area of its own goes to the new face
+    let (goes, stays) = match (start_loop_is_outer, signs) {
+        (true, [OrientType::Same, OrientType::Same])
+        | (false, [OrientType::Same, OrientType::Opposite]) => (one, two),
+        (false, [OrientType::Opposite, OrientType::Same]) => (two, one),
+        _ => return Ok(None),
+    };
+    let mates = |b: &Brep, piece: &[EdgeuseId]| -> Result<Vec<EdgeuseId>> {
+        let mut mates = Vec::new();
+        for &eu in piece.iter().rev() {
+            mates.push(required(eu1::mate(b, eu)?, "a loop edge use without mate")?);
+        }
+        Ok(mates)
+    };
+    let (goes_mates, stays_mates) = (mates(b, &goes)?, mates(b, &stays)?);
+
+    face_notify(b, face, env, NotifyOperation::PreEdit)?;
+    // the mate loop use runs back along the loop
+    for cycle in [&goes, &stays, &goes_mates, &stays_mates] {
+        super::vertex_fans::link_cycle(b, cycle)?;
+    }
+    if let Some(gone) = gone_loop {
+        fp1::remove_loop(b, face, gone)?;
+    }
+    let beside = face_beside(k, b, face, env)?;
+    let new_face = beside.face;
+    let (new_loop, new_lu1, new_lu2) = loop_beside(b, new_face, beside.faceuse, beside.mate, env)?;
+    let old_bottom = required(b.loopuse(old_top)?.mate, "old loopuse without mate")?;
+    for (lu, cycle) in [
+        (old_top, &stays),
+        (old_bottom, &stays_mates),
+        (new_lu1, &goes),
+        (new_lu2, &goes_mates),
+    ] {
+        lu::collect_edgeuses(b, lu, cycle.first().copied())?;
+    }
+    if let Some(gone) = gone_loop {
+        delete_loop_records(b, gone, env)?;
+    }
+    if let Some(domain) = &beside.off_domain {
+        drop_trims_off_domain(k, b, new_face, domain)?;
+    }
+    redistribute_inner_loops(k, b, face, new_face, start_loop, new_loop, env)?;
+    if let Some(domain) = &beside.off_domain {
+        drop_trims_off_domain(k, b, new_face, domain)?;
+    }
+    brep_notify(
+        b,
+        env,
+        NotifyOperation::SplitInBrep,
+        EntityRef::Face(face),
+        Some(EntityRef::Face(new_face)),
+        None,
+    )?;
+    sync_face_cache(b, face)?;
+    sync_face_cache(b, new_face)?;
+    b.mark_faces_cache_synced(face, Some(new_face));
+    Ok(Some(new_face))
 }
 
 /// The farthest any edge's curve end at `v` lies from `v`'s point (0 with none): per
