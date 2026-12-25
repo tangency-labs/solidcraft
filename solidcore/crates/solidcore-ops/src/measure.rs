@@ -2238,7 +2238,8 @@ impl Body {
         })
     }
 
-    /// The distance from each of `points` to the nearest face, as the faces are trimmed, at most
+    /// The distance from each of `points` to the nearest of the faces `order` names (every face of
+    /// the body, in the order made with it), as the faces are trimmed, at most
     /// `slack` more than the least the kernel's closest-point solve measures to any of them
     /// ([`solidcore::query::api_queries::nearest_face_distances`]):
     /// for many points at once, neighbours one after the other (a face's samples,
@@ -2248,9 +2249,9 @@ impl Body {
     /// tells it (not off an edge, say). One kernel call.
     ///
     /// # Errors
-    /// [`Error::Argument`] for a coordinate that is not finite, a `slack` that is not finite and
-    /// at least zero, or an order that misses a face; [`Error::Cancelled`] when the token over the
-    /// call stops it; any other kernel error.
+    /// [`Error::Argument`] for a coordinate that is not finite or a `slack` that is not finite and
+    /// at least zero; [`Error::Cancelled`] when the token over the call stops it; any other kernel
+    /// error.
     pub fn surface_distances(
         &self,
         order: &Order,
