@@ -1906,6 +1906,14 @@ fn pin_corner(s: &mut Session, at: [i32; 3]) -> u64 {
     run(s, "construct.point.vertex", json!({"point": {"vertex": at}, "name": "P"}))["feature"].as_u64().unwrap()
 }
 
+/// A block with a post beside it and a bar that reaches both, joined into the block.
+fn joined_post(s: &mut Session, tools: [&str; 2]) {
+    run(s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Base"}));
+    run(s, "solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
+    run(s, "solid.box", json!({"corner": [35, 0, 0], "length": 30, "width": 10, "height": 5, "body_name": "Bar"}));
+    run(s, "solid.combine", json!({"target": "Base", "tools": tools, "operation": "join"}));
+}
+
 /// A corner that is still there after a change is found: a face beside it split in two, both
 /// faces split, the body combined with others and then moved, and the sketch sides that made it
 /// deleted and drawn again further out.
@@ -1934,16 +1942,17 @@ fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
     run(&mut s, "timeline.suppress", json!({"feature": "Pocket", "suppressed": false}));
     run(&mut s, "timeline.edit", json!({"feature": "Box1", "set": {"length": 55}}));
     assert!(near(point(&s, "P"), Vec3::new(55.0, 30.0, 10.0)), "pocket: {:?}", point(&s, "P"));
-    let mut s = crate::session();
-    boxed(&mut s);
-    run(&mut s, "solid.box", json!({"corner": [60, 0, 0], "length": 10, "width": 10, "height": 20, "body_name": "Post"}));
-    run(&mut s, "solid.box", json!({"corner": [35, 0, 0], "length": 30, "width": 10, "height": 5, "body_name": "Bar"}));
-    run(&mut s, "solid.combine", json!({"target": "Base", "tools": ["Post", "Bar"], "operation": "join"}));
-    run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": true}));
-    pin_corner(&mut s, [70, 10, 20]);
-    run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": false}));
-    run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
-    assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "combined: {:?}", point(&s, "P"));
+    // The same combined body with its tools named in either order: the join makes one face of the
+    // two in the plane y = 10, which takes the first tool's name.
+    for tools in [["Post", "Bar"], ["Bar", "Post"]] {
+        let mut s = crate::session();
+        joined_post(&mut s, tools);
+        run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": true}));
+        pin_corner(&mut s, [70, 10, 20]);
+        run(&mut s, "timeline.suppress", json!({"feature": "Combine1", "suppressed": false}));
+        run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
+        assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "{tools:?}: {:?}", point(&s, "P"));
+    }
     // Three sides drawn again 15 further out, and one side drawn again 1 further out.
     let cases = [
         (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0),
@@ -1966,6 +1975,21 @@ fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
 /// the bevel it was on turned off, and its sketch corner drawn again as an arc, with two corners as near.
 #[test]
 fn a_vertex_that_is_gone_from_its_own_body_still_asks() {
+    // A corner of a joined body cut away with its whole top edge, its face merged into another body's.
+    for tools in [["Post", "Bar"], ["Bar", "Post"]] {
+        let mut s = crate::session();
+        joined_post(&mut s, tools);
+        run(&mut s, "solid.box", json!({"corner": [68, -1, 17], "length": 5, "width": 12, "height": 6, "operation": "cut", "name": "Notch"}));
+        for feature in ["Notch", "Combine1"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": true}));
+        }
+        let id = pin_corner(&mut s, [70, 10, 20]);
+        for feature in ["Combine1", "Notch"] {
+            run(&mut s, "timeline.suppress", json!({"feature": feature, "suppressed": false}));
+        }
+        let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("reselect it"), "cut away from the joined body, {tools:?}: {error:?}");
+    }
     let asks = |s: &Session, id: u64, what: &str| {
         let error = s.model.result(id).and_then(|r| r.error.clone()).unwrap_or_default();
         assert!(error.contains("reselect it"), "{what}: {error:?}");

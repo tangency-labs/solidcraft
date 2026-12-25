@@ -1200,6 +1200,24 @@ pub(crate) fn edges_between(b: &ModelBody, name: &str) -> Vec<usize> {
         .collect()
 }
 
+/// As [`edges_between`], where a face the name gives may also be one that face was merged into
+/// (see [`crate::history_names::merged_from`]).
+pub(crate) fn edges_between_merged(b: &ModelBody, name: &str) -> Vec<usize> {
+    if b.body.is_mesh() || strip_edge_number(name).len() != name.len() {
+        return Vec::new();
+    }
+    let parts = split_top_level_bars(name);
+    let [x, y] = parts.as_slice() else { return Vec::new() };
+    let faces = naming::names(b);
+    let answers = |f: u32, n: &str| {
+        crate::history_names::matches(&faces, f as usize, n).is_some_and(exactly) || crate::history_names::merged_from(&faces, f as usize, n)
+    };
+    let topology = b.body.topology();
+    (0..topology.edge_count())
+        .filter(|&i| topology.edge_face_pair(i).is_some_and(|[p, q]| (answers(p, x) && answers(q, y)) || (answers(q, x) && answers(p, y))))
+        .collect()
+}
+
 /// Where a stored vertex name was found.
 #[derive(Clone, Copy, Debug)]
 pub struct VertexHit {

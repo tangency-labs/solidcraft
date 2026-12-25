@@ -693,15 +693,25 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
         return Some(v);
     }
     // In pieces: the corner is where a piece of each named edge meets the others.
-    let pieces: Vec<Vec<Vec3>> = names
-        .iter()
-        .map(|n| {
-            let ends: Vec<Vec3> =
-                bodies(st).flat_map(|b| crate::name_lookup::edges_between(b, n).into_iter().filter_map(move |e| ends_of(b, e))).flatten().collect();
-            (!ends.is_empty()).then_some(ends)
-        })
-        .collect::<Option<_>>()?;
-    nearest(pieces)
+    let ends_between = |lookup: fn(&ModelBody, &str) -> Vec<usize>| -> Option<Vec<Vec<Vec3>>> {
+        names
+            .iter()
+            .map(|n| {
+                let ends: Vec<Vec3> = bodies(st).flat_map(|b| lookup(b, n).into_iter().filter_map(move |e| ends_of(b, e))).flatten().collect();
+                (!ends.is_empty()).then_some(ends)
+            })
+            .collect()
+    };
+    if let Some(v) = ends_between(crate::name_lookup::edges_between).and_then(nearest) {
+        return Some(v);
+    }
+    // A face of the reference merged into another body's face, as when a join makes one face of
+    // two that lie in one plane: its edges lie beside that face now. Only when one point fits.
+    let shared = shared_ends(&ends_between(crate::name_lookup::edges_between_merged)?);
+    match shared.as_slice() {
+        [v] => Some(*v),
+        _ => None,
+    }
 }
 
 /// The corner that stands in for one whose sketch sides were deleted and drawn again: the faces
