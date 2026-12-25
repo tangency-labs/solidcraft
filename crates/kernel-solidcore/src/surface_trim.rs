@@ -625,24 +625,14 @@ pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
 /// (a point on a join the cut does not run along) pick the first.
 fn closest_faces(body: &Body, at: &[Vec3], region: &[usize]) -> Result<Vec<usize>> {
     let tol = touch_of(body);
-    at.iter()
-        .map(|p| {
-            let mut gaps = Vec::with_capacity(body.face_count());
-            for face in 0..body.face_count() {
-                let d = crate::distance::point_closest(*p, body, crate::distance::Members::Faces(&[face]))?.ok_or_else(unmeasured)?.distance;
-                if !d.is_finite() {
-                    return Err(unmeasured());
-                }
-                gaps.push((d, face));
+    let gaps = crate::distance::points_to_every_face(at, body)?.ok_or_else(unmeasured)?;
+    gaps.iter()
+        .map(|gaps| {
+            if gaps.iter().any(|d| !d.is_finite()) {
+                return Err(unmeasured());
             }
-            let mut best: Option<(f64, usize)> = None;
-            for (d, face) in &gaps {
-                if best.is_none_or(|(b, _)| *d < b) {
-                    best = Some((*d, *face));
-                }
-            }
-            let (d, face) = best.ok_or_else(unmeasured)?;
-            if gaps.iter().any(|(e, f)| region.get(*f) != region.get(face) && *e - d <= tol) {
+            let (face, d) = gaps.iter().enumerate().min_by(|a, b| a.1.total_cmp(b.1)).ok_or_else(unmeasured)?;
+            if gaps.iter().enumerate().any(|(f, e)| region.get(f) != region.get(face) && *e - *d <= tol) {
                 return Err(pick_on_the_cut());
             }
             Ok(face)
@@ -1993,6 +1983,39 @@ mod tests {
         assert!(rel(area(&tf), 100.0) < 1e-9 && rel(area(&tw), 100.0) < 1e-9, "{} {}", area(&tf), area(&tw));
         let (bf, bw) = (measure(&tf).unwrap().bbox, measure(&tw).unwrap().bbox);
         assert!(bf.min.x.abs() < 1e-9 && rel(bf.max.x, 10.0) < 1e-9 && bw.max.z.abs() < 1e-9, "{bf:?} {bw:?}");
+    }
+
+    /// #38879: the faces at many points of a pleated sheet, measured in one call, are those that
+    /// measuring each face for each point finds, on the sheet, off it and far from it.
+    #[test]
+    fn the_faces_at_many_points_are_found_in_one_call() {
+        let at = |k: usize| Vec2::new(k as f64, (k % 2) as f64);
+        let chain = (0..40).map(|k| Seg2::Line { a: at(k), b: at(k + 1) }).collect();
+        let sheet = extrude_sheet(&Plane::XY, &[chain], 0.0, 5.0).unwrap();
+        let faces = sheet.face_count();
+        assert_eq!(faces, 40);
+        let points = [
+            Vec3::new(0.5, 0.5, 2.0),
+            Vec3::new(17.25, 0.75, 4.0),
+            Vec3::new(39.5, 0.5, 1.0),
+            Vec3::new(20.3, 3.0, 9.0),
+            Vec3::new(-4000.0, 10.0, 2.0),
+        ];
+        let one_by_one = |p: Vec3| -> Vec<f64> {
+            let to = |f: usize| crate::distance::point_closest(p, &sheet, crate::distance::Members::Faces(&[f])).unwrap().unwrap().distance;
+            (0..faces).map(to).collect()
+        };
+        let together = crate::distance::points_to_every_face(&points, &sheet).unwrap().unwrap();
+        let mut nearest = Vec::new();
+        for (p, row) in points.iter().zip(&together) {
+            let alone = one_by_one(*p);
+            assert!(row.len() == faces && row.iter().zip(&alone).all(|(a, b)| (a - b).abs() <= 1e-9 * b.max(1.0)), "{p:?}: {row:?} {alone:?}");
+            nearest.push((0..faces).min_by(|a, b| alone[*a].total_cmp(&alone[*b])).unwrap());
+        }
+        assert_eq!(closest_faces(&sheet, &points, &vec![0; faces]).unwrap(), nearest);
+        // Each face a region of its own: a point on a fold is on the cut between two.
+        let each: Vec<usize> = (0..faces).collect();
+        assert!(closest_faces(&sheet, &[Vec3::new(7.0, 1.0, 2.0)], &each).is_err());
     }
 
     /// Both of several faces, the other sides picked: the floor keeps x < the bend line, 200 - 95
