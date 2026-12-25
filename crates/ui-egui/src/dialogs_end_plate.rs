@@ -16,7 +16,7 @@ pub struct EndPlate {
     /// The feature being edited; none while the type is new.
     pub feature: Option<u64>,
     /// The `frame.end_plate` parameters being edited. `faces` holds the saved ends with their
-    /// numbers: a pick of the same face keeps its number.
+    /// numbers, and the ends turned here: a pick of the same face keeps its number and turn.
     pub params: Value,
     /// Editing the face plate (else the end plate).
     pub face: bool,
@@ -226,6 +226,10 @@ fn fill_plate(params: &mut Value, inspect: &Value, generated: &mut Option<Value>
     if params.get("plate").is_some() && generated.is_none() {
         return;
     }
+    // Turning the first end turns the plate, never fits it to the section as the turned plate sees it.
+    if generated.is_some() && inspect.pointer("/ends/0/turn").and_then(Value::as_f64).is_some_and(|t| t != 0.0) {
+        return;
+    }
     let outline = inspect.pointer("/section/0").and_then(Value::as_array).into_iter().flatten();
     let points = outline.filter_map(|q| Some([q.get(0)?.as_f64()?, q.get(1)?.as_f64()?]));
     let (lo, hi) = points
@@ -321,6 +325,37 @@ pub(crate) fn refused_end(s: &solidcraft_engine::Session, k: &EndPlate, inputs: 
 fn face_pick(sel: &Sel) -> Option<Value> {
     let Sel::Face { body, index, point } = sel else { return None };
     Some(json!({"face": point, "body": body, "index": index}))
+}
+
+/// Whether `end`, one of the params' `faces`, is the pick `sel`.
+fn is_end(end: &Value, sel: &Sel) -> bool {
+    matches!(sel, Sel::Face { body, index, .. } if end["body"] == json!(body) && end["index"] == json!(index))
+}
+
+/// How far the plates of the picked end `sel` are turned, in degrees (0: not); none for a pick
+/// that is no face.
+pub(crate) fn end_turn(k: &EndPlate, sel: &Sel) -> Option<f64> {
+    face_pick(sel)?;
+    let ends = k.params.get("faces").and_then(Value::as_array).into_iter().flatten();
+    Some(ends.filter(|e| is_end(e, sel)).find_map(|e| e.get("turn")?.as_f64()).unwrap_or(0.0))
+}
+
+/// Turns the plates of the picked end `sel` to `degrees`, kept within one turn as the command
+/// takes it: 400 typed is 40, and a whole turn none.
+pub(crate) fn set_end_turn(k: &mut EndPlate, sel: &Sel, degrees: f64) {
+    let (Some(pick), Some(params)) = (face_pick(sel), k.params.as_object_mut()) else { return };
+    let turn = degrees.rem_euclid(360.0) % 360.0;
+    let Some(ends) = params.entry("faces").or_insert_with(|| json!([])).as_array_mut() else { return };
+    if !ends.iter().any(|e| is_end(e, sel)) {
+        ends.push(pick);
+    }
+    if let Some(end) = ends.iter_mut().find(|e| is_end(e, sel)).and_then(Value::as_object_mut) {
+        if turn == 0.0 {
+            end.remove("turn");
+        } else {
+            end.insert("turn".into(), json!(turn));
+        }
+    }
 }
 
 /// Whether `sel` is the face `body`'s face `index` (wherever on it the pick landed).
@@ -687,16 +722,16 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
     let saved = k.params.get("faces").and_then(Value::as_array).map(Vec::as_slice).unwrap_or_default();
     let faces: Vec<Value> = crate::selection::items(inputs, 0)
         .iter()
-        .filter_map(|s| match s {
-            Sel::Face { body, index, point } => {
-                let mut f = json!({"face": point, "body": body, "index": index});
-                // A saved end picked again keeps its number in the plate names.
-                if let Some(n) = saved.iter().find(|e| e["body"] == json!(body) && e["index"] == json!(index)).and_then(|e| e.get("number")) {
-                    f["number"] = n.clone();
+        .filter_map(|s| {
+            let mut f = face_pick(s)?;
+            // A saved end picked again keeps its number in the plate names, and its turn.
+            let end = saved.iter().find(|e| is_end(e, s));
+            for key in ["number", "turn"] {
+                if let Some(v) = end.and_then(|e| e.get(key)) {
+                    f[key] = v.clone();
                 }
-                Some(f)
             }
-            _ => None,
+            Some(f)
         })
         .collect();
     if !k.unresolved.is_empty() && !k.leave_out_unresolved {
@@ -758,7 +793,11 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind,
         match crate::dialogs_end_cap::face_pick(app, &state, world.as_deref(), &end.plane) {
             Some(sel @ Sel::Face { .. }) => {
                 if let Sel::Face { body, index, point } = &sel {
-                    faces.push(json!({"face": point, "body": body, "index": index, "number": end.number}));
+                    let mut face = json!({"face": point, "body": body, "index": index, "number": end.number});
+                    if end.turn != 0.0 {
+                        face["turn"] = json!(end.turn);
+                    }
+                    faces.push(face);
                 }
                 items.push(sel);
             }
@@ -940,6 +979,17 @@ mod tests {
         assert_eq!(p["bolt"], "20 mm");
     }
 
+    /// A turned first end turns its plate: the section its plate sees moves none of the sides.
+    #[test]
+    fn turning_the_first_end_of_a_new_type_keeps_its_plate() {
+        let mut p = json!({});
+        let mut generated = None;
+        fill_plate(&mut p, &json!({"section": [[[-20.0, -50.0], [20.0, 50.0]]], "ends": [{"turn": 0.0}]}), &mut generated);
+        let was = p.clone();
+        fill_plate(&mut p, &json!({"section": [[[-50.0, -20.0], [50.0, 20.0]]], "ends": [{"turn": 90.0}]}), &mut generated);
+        assert_eq!(p, was);
+    }
+
     #[test]
     fn a_new_end_plates_first_end_of_another_section_moves_the_sides_not_edited() {
         // A 40 tube first, then a 50 × 100 beam in its place; the user had typed the left side.
@@ -969,6 +1019,79 @@ mod tests {
         k.leave_out_unresolved = true;
         let cmds = commands(&h.app, &k, &inputs, &Map::new()).unwrap();
         assert_eq!(cmds[0].1["faces"].as_array().map(Vec::len), Some(1));
+    }
+
+    /// Two posts' tops on a new type: the ⇅ button of a Member Ends row flips that end's plates and
+    /// flips them back, the box takes any angle, and both come back when the type is edited.
+    #[test]
+    fn an_end_rows_flip_button_and_box_turn_its_plates() {
+        let mut h = crate::scenario::Harness::new();
+        let mut picks = Vec::new();
+        for (name, x) in [("Post", 0.0), ("Brace", 200.0)] {
+            for (c, p) in [
+                ("sketch.create", json!({"plane": "XY", "name": format!("{name} path")})),
+                ("sketch.options", json!({"sketch_3d": true})),
+                ("sketch.line3d", json!({"points": [[x, 0, 0], [x, 0, 300]]})),
+                ("sketch.finish", json!({})),
+                (
+                    "frame.member",
+                    json!({"sketch": format!("{name} path"), "body_name": name, "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}),
+                ),
+            ] {
+                h.app.run(c, p).unwrap();
+            }
+            let point = solidcraft_kernel::api::Vec3::new(x + 18.5, 0.0, 300.0);
+            let st = h.app.session.model.state();
+            let index = solidcraft_engine::doc::appearance::faces_within(st.body(name).unwrap(), point, 1e-6)[0];
+            picks.push(Sel::Face { body: name.into(), index, point });
+        }
+        h.app.session.selection.clear();
+        h.step(&json!({"call": "ui.start", "params": {"command": "frame.end_plate"}})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_mut().unwrap();
+        d.preview_enabled = false;
+        d.inputs[0].items = picks;
+        h.frames(2);
+        let click = |h: &mut crate::scenario::Harness, handle: &str| {
+            h.step(&json!({"click": {"handle": handle}})).unwrap_or_else(|e| panic!("{handle}: {e}"));
+            h.frames(2);
+        };
+        let turns = |h: &crate::scenario::Harness| -> Vec<Value> {
+            let c = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+            c[0].1["faces"].as_array().unwrap().iter().map(|f| f["turn"].clone()).collect()
+        };
+        let row = |i: usize, what: &str| format!("dialog:list:ui.end_plate.ends:{i}:{what}");
+        if crate::scenario::handle_at(&row(1, "turn")).is_none() {
+            click(&mut h, "dialog:list_toggle:ui.end_plate.ends");
+        }
+        assert_eq!(turns(&h), [Value::Null, Value::Null], "no turn: none sent");
+        click(&mut h, &row(1, "turn"));
+        assert_eq!(turns(&h), [Value::Null, json!(180.0)]);
+        click(&mut h, &row(1, "turn"));
+        assert_eq!(turns(&h), [Value::Null, Value::Null], "flipped back");
+        click(&mut h, &row(1, "turn"));
+        click(&mut h, &row(0, "turn_box"));
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "405"})).unwrap();
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(2);
+        assert_eq!(turns(&h), [json!(45.0), json!(180.0)], "405 is 45");
+        for (id, p) in crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&id, p).unwrap();
+        }
+        let f = h.app.session.doc.features.last().unwrap().clone();
+        let FeatureKind::FrameEndPlate { ends, .. } = &f.kind else { panic!("{}", f.name) };
+        assert_eq!(ends.iter().map(|e| e.turn).collect::<Vec<_>>(), [45.0, 180.0]);
+        // Edit Feature shows them again.
+        h.app.dialog = None;
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.name}})).unwrap();
+        h.frames(3);
+        let d = h.app.dialog.as_ref().unwrap();
+        let Kind::EndPlate(k) = &d.kind else { panic!("no editor for {}", f.name) };
+        assert_eq!(d.inputs[0].items.iter().map(|sel| end_turn(k, sel)).collect::<Vec<_>>(), [Some(45.0), Some(180.0)]);
+        let args = commands(&h.app, k, &d.inputs, &Map::new()).unwrap().remove(0).1;
+        let ends: Vec<_> = args["faces"].as_array().unwrap().iter().map(|f| (f["number"].clone(), f["turn"].clone())).collect();
+        assert_eq!(ends, [(json!(1), json!(45.0)), (json!(2), json!(180.0))]);
     }
 
     /// Editing a type sends no mark, so a type whose mark a pasted copy also had can still be
