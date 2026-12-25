@@ -33,6 +33,8 @@ pub use solidcraft_kernel_api::look::{COLOUR_NAME_MAX, FacePaint, Paint, colour_
 /// How [`Body::export_mesh`] meshes and what it reports: kernel-api's values, as the solidcore
 /// build names them.
 pub use solidcraft_kernel_api::mesh_export::{CurvedFaces, FaceModes, MESH_MIN_ANGLE, MeshSpec, PlanStats, PlanarFaces, ShapeLimit, Unshaped};
+/// The most edges one fillet or chamfer blends: kernel-api's value.
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
 /// A corner's default setback, a short setback's words and the helix's turns: kernel-api's values.
 pub use solidcraft_kernel_api::op_values::{DEFAULT_SETBACK_FACTOR, MAX_HELIX_TURNS, SETBACK_AT_LEAST};
 /// The iso grid's and the boundary surface's limits: kernel-api's values.
@@ -2188,6 +2190,14 @@ pub fn boolean(_a: &Body, _b: &Body, _op: BoolOp) -> Result<Option<Body>> {
     refused("boolean")
 }
 
+/// `body` cut by `tools` one after the other.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn cut_in_turn(_body: &Body, _tools: &[&Body]) -> Result<Vec<Option<Body>>> {
+    refused("cuts")
+}
+
 /// The union of `bodies`.
 ///
 /// # Errors
@@ -2380,6 +2390,14 @@ pub fn parallel_faces(_body: &Body, _plane: &Plane) -> Result<solidcraft_kernel_
 /// Always, in the stub build.
 pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<Region2>> {
     refused("plane section")
+}
+
+/// The regions where `plane` cuts `body`, measured.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn section_measure(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    refused("section measure")
 }
 
 /// Planar regions `a` combined with `b` by `op`.
