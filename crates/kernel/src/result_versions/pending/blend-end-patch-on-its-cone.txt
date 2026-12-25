@@ -1,1 +1,0 @@
-blend: a round running out onto a cone face that is part of a turn caps its end on that cone, not a spline copy of it (ticket 7253)

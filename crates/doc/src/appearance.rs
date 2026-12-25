@@ -596,6 +596,40 @@ impl Document {
         out
     }
 
+    /// How many faces of `b` show an appearance given to a face, each counted once.
+    pub fn painted_faces_found(&self, b: &crate::ModelBody) -> usize {
+        self.authored_face_colors(b).len()
+    }
+
+    /// For each of the design's face appearances, in their order, the faces of `b` that show it, by
+    /// index in ascending order: every piece of a face cut since it was painted. A face shows the
+    /// last appearance given to it, so each face is named once. Each comes with a point on it,
+    /// where `b` is: the appearance's own while that lies on it
+    /// ([`crate::naming::FaceHit::exact_pick`]). A strict appearance names one certified face, and
+    /// one of another body none of these: both have no faces here.
+    pub fn face_look_pieces(&self, b: &crate::ModelBody) -> Vec<Vec<(usize, Vec3)>> {
+        let mut shown = BTreeSet::new();
+        let mut pieces: Vec<_> = self
+            .appearances
+            .faces
+            .iter()
+            .rev()
+            .map(|face| {
+                if face.strict_name || face.body != b.definition_name() {
+                    return Vec::new();
+                }
+                let mut found = Vec::new();
+                self.apply_face_overrides_from(b, std::iter::once(face), &mut found);
+                found.sort_unstable_by_key(|(index, _)| *index);
+                let at = crate::apply_point(&b.source_transform, face.point);
+                let point = |index| crate::name_lookup::exact_pick_on(b, index, at).unwrap_or(at);
+                found.iter().filter(|(index, _)| shown.insert(*index)).map(|&(index, _)| (index, point(index))).collect()
+            })
+            .collect();
+        pieces.reverse();
+        pieces
+    }
+
     fn apply_face_overrides(&self, b: &crate::ModelBody, out: &mut Vec<(usize, Look)>) {
         self.apply_face_overrides_from(b, self.appearances.faces.iter().filter(|f| f.body == b.definition_name()), out);
     }
@@ -645,7 +679,8 @@ impl Document {
                 } else if named.is_empty() {
                     near_pieces(b, lookup.faces_with_stem_slice(n).to_vec(), p)
                 } else {
-                    joined(b, lookup.faces_with_stem_slice(n), named)
+                    let candidates = lookup.faces_with_stem_slice(n);
+                    if isolated_named_face(b, candidates, &named) { named } else { joined(b, candidates, named) }
                 };
                 if !hits.is_empty() {
                     let table = slots.get_or_insert_with(|| FaceColorSlots::from_initial(std::mem::take(out)));
@@ -683,6 +718,25 @@ impl Document {
             Some(index) => index >= limit || self.features.get(index).is_some_and(|f| f.suppressed),
         }
     }
+}
+
+/// Many disjoint caps of one extrude share a stem. If the single face named by the paint
+/// has no edge in common with another candidate, no chain of joined pieces can start there.
+/// Only walk that face's edges. FaceNameLookup indexes each stem in increasing face order.
+fn isolated_named_face(b: &crate::ModelBody, candidates: &[usize], named: &[usize]) -> bool {
+    let [seed] = named else { return false };
+    if candidates.is_empty() || candidates == named {
+        return true;
+    }
+    let topology = b.body.topology();
+    let Some(loops) = topology.face_edge_loops(*seed) else { return false };
+    for (edge, _) in loops.into_iter().flatten() {
+        let Some(mut uses) = topology.edge_uses(edge as usize) else { return false };
+        if uses.any(|u| u.face as usize != *seed && candidates.binary_search(&(u.face as usize)).is_ok()) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Compact slot table maintaining last-writer order for `(face_index, Look)` pairs in `O(1)`
@@ -854,7 +908,7 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
     let mut best: Option<(f64, u32)> = None;
     for (t, f) in m.triangles.iter().zip(&m.tri_face) {
         let Some([a, bb, c]) = m.tri(t) else { continue };
-        let d = closest_on_triangle(p, a, bb, c).dist(p);
+        let d = cad_geom::simplify::closest_on_triangle(p, a, bb, c).dist(p);
         if best.is_none_or(|(x, _)| d < x) {
             best = Some((d, *f));
         }
@@ -865,42 +919,6 @@ pub fn nearest_face(b: &crate::ModelBody, p: Vec3) -> Option<(f64, usize)> {
 /// How far from a face of `b` a picked point may lie and still pick it (`face_index_at`).
 pub fn pick_tolerance(b: &crate::ModelBody) -> f64 {
     b.body.size() * 0.05 + 1e-6
-}
-
-/// The point of triangle abc nearest p.
-pub(crate) fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
-    let (ab, ac, ap) = (b - a, c - a, p - a);
-    let (d1, d2) = (ab.dot(ap), ac.dot(ap));
-    if d1 <= 0.0 && d2 <= 0.0 {
-        return a;
-    }
-    let bp = p - b;
-    let (d3, d4) = (ab.dot(bp), ac.dot(bp));
-    if d3 >= 0.0 && d4 <= d3 {
-        return b;
-    }
-    let vc = d1 * d4 - d3 * d2;
-    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
-        return a + ab * (d1 / (d1 - d3));
-    }
-    let cp = p - c;
-    let (d5, d6) = (ab.dot(cp), ac.dot(cp));
-    if d6 >= 0.0 && d5 <= d6 {
-        return c;
-    }
-    let vb = d5 * d2 - d1 * d6;
-    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
-        return a + ac * (d2 / (d2 - d6));
-    }
-    let va = d3 * d6 - d5 * d4;
-    if va <= 0.0 && (d4 - d3) >= 0.0 && (d5 - d6) >= 0.0 {
-        return b + (c - b) * ((d4 - d3) / ((d4 - d3) + (d5 - d6)));
-    }
-    let den = va + vb + vc;
-    if den.abs() < 1e-300 {
-        return a;
-    }
-    a + ab * (vb / den) + ac * (vc / den)
 }
 
 #[cfg(test)]
@@ -936,6 +954,22 @@ mod tests {
             let z = if pick == top { 0.1 } else { 0. };
             assert_eq!(near_pieces(&b, vec![pick, other], Vec3::new(5., 5., z)), vec![pick]);
         }
+    }
+
+    #[test]
+    fn disjoint_caps_need_only_the_named_faces_edges() {
+        let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
+        let b = crate::ModelBody::new("Box".into(), body, 1);
+        let at = |c: Vec3| one_face_at(&b, c).unwrap();
+        let (top, bottom, side) = (at(Vec3::new(5., 5., 10.)), at(Vec3::new(5., 5., 0.)), at(Vec3::new(10., 5., 5.)));
+        let mut caps = vec![top, bottom];
+        caps.sort_unstable();
+        assert!(isolated_named_face(&b, &caps, &[top]));
+        assert!(!isolated_named_face(&b, &caps, &caps));
+        assert!(!isolated_named_face(&b, &caps, &[side]), "a former name may match outside the stem");
+        caps.push(side);
+        caps.sort_unstable();
+        assert!(!isolated_named_face(&b, &caps, &[top]), "the side joins the caps");
     }
 
     /// `near_pieces` tests only the candidate faces sharing the stem, so another face of the body

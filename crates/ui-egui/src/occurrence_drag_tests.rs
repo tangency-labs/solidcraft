@@ -131,6 +131,18 @@ fn dragging_a_free_part_moves_it_in_one_undo_step() {
     assert!(origin(&h, &[free]).dist(Vec3::ZERO) < 1e-9, "{:?}", origin(&h, &[free]));
 }
 
+#[test]
+fn freecad_gesture_dragging_a_free_part_moves_it_without_orbiting() {
+    let (mut h, _, free) = two_parts();
+    h.app.preferences.nav = crate::prefs::FREECAD_GESTURE_NAV.to_owned();
+    let cam = h.app.cam;
+    let (a, b) = (screen(&mut h, Vec3::new(25.0, 5.0, 10.0)), screen(&mut h, Vec3::new(25.0, 35.0, 10.0)));
+    press_and_move(&mut h, a, b, Default::default());
+    release(&mut h, b);
+    assert!(origin(&h, &[free]).dist(Vec3::new(0.0, 30.0, 0.0)) < 0.5, "{:?}", origin(&h, &[free]));
+    assert_eq!(h.app.cam, cam, "the part drag leaves the camera in place");
+}
+
 /// Only the primary button drags a part (owner, 12-04): outside Assemble mode (where the right
 /// button spins a free part instead) a right drag and a middle drag on the free part leave it where
 /// it was, start no part drag and add no undo step; the middle one pans the view instead. A left

@@ -94,7 +94,7 @@ use crate::math::{Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
-use crate::surface::surface::p1::get_surface_cache;
+use crate::surface::surface::p1::{cache_tolerances, make_surface_cache};
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::{p1 as eu, p2 as edgeuse_p2};
@@ -218,8 +218,15 @@ pub fn find_fillet_tsect_pnt_in(
         None => surf2.natural_uv_domain_with_nurb(k)?,
     };
     for s in [surf1, surf2] {
-        // smsurf_GetSurfaceCache + NER
-        if let Err(e) = get_surface_cache(k, s, None::<NoObject>) {
+        // untrimmed surface cache + NER (point testing is off for the drops below);
+        // during a Boolean or filleting operation match the deferred tree build
+        // instead of building and discarding a subdivision tree before the drops
+        let cache_ok = if k.context.doing_boolean() {
+            cache_tolerances(k, s).map(|_| ())
+        } else {
+            make_surface_cache(k, s, None::<NoObject>).map(|_| ())
+        };
+        if let Err(e) = cache_ok {
             return Err(if e.is_unported_or_cancelled() {
                 e
             } else {
@@ -233,12 +240,13 @@ pub fn find_fillet_tsect_pnt_in(
         }
     }
 
-    // The cache's point test is turned off and its boundary-curve processing on
-    // around the drops: for standalone surfaces this changes nothing (see
-    // `blend.fillet_geom_p1`, "Surface cache flags").
+    // The cache's point test is turned off (`m_bPointTestEnabled = FALSE`) around
+    // the drops below so every solution on the requested domain is kept without
+    // classifying it against a face's trim boundaries (see `blend.fillet_geom_p1`,
+    // "Surface cache flags").
 
     // Drop guess point to cpSurf1
-    let solutions = surf1.global_point_solve::<NoObject>(
+    let solutions = surf1.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain1,
@@ -255,7 +263,7 @@ pub fn find_fillet_tsect_pnt_in(
     let uv1 = Point2::new(first.start.param(0)?, first.start.param(1)?);
 
     // Drop guess point to cpSurf2
-    let solutions = surf2.global_point_solve::<NoObject>(
+    let solutions = surf2.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
         &domain2,
@@ -440,15 +448,15 @@ impl FilletSolver {
             let oi = 1 - si;
             let (this_uv, this_domain) = (get2(&uv, si), get2(&uv_domains, si));
             // set isoParameter values for when uvPoint is on U extent boundary
-            let (surf_param, iso_param, guess) = if (this_uv.x - this_domain.min().x).abs()
-                < EFF_ZERO
-                || (this_uv.x - this_domain.max().x).abs() < EFF_ZERO
-            {
-                (SurfParamType::U, this_uv.x, this_uv.y)
-            } else {
-                // set isoParameter values for when uvPoint is on V extent boundary
-                (SurfParamType::V, this_uv.y, this_uv.x)
-            };
+            let (mut surf_param, mut iso_param, mut guess) =
+                if (this_uv.x - this_domain.min().x).abs() < EFF_ZERO
+                    || (this_uv.x - this_domain.max().x).abs() < EFF_ZERO
+                {
+                    (SurfParamType::U, this_uv.x, this_uv.y)
+                } else {
+                    // set isoParameter values for when uvPoint is on V extent boundary
+                    (SurfParamType::V, this_uv.y, this_uv.x)
+                };
 
             // locals
             let mut radius = 0.0;
@@ -463,7 +471,7 @@ impl FilletSolver {
             if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
-                let stationwise = ops.solver().station_setbacks().is_some();
+                let stationwise = ops.solver().station_size().is_some();
                 let target_distance = ops.constant_distance()?;
                 let mut efo = FindClippedRadiusEfo::new(
                     ops.solver_mut(),
@@ -503,84 +511,108 @@ impl FilletSolver {
                     *next.uv_pos_mut(SrfIndex::First) = uv[0];
                     *next.uv_pos_mut(SrfIndex::Second) = uv[1];
                     next.user_doubles[0] = radius_found;
-                    ops.solver_mut().stamp_station_ratio(k, next)?;
+                    ops.solver_mut().stamp_station_weights(k, next)?;
                 }
             } else {
                 // explicit radius functions
-                if solver_type == FilletSolverType::VariableRadius {
-                    let surface = ops
-                        .solver()
-                        .surface(si)?
-                        .ok_or_else(|| invalid("no offset surface"))?;
-                    let srf_pt = surface.surface.surface.evaluate_point(k, get2(&uv, si))?;
-                    let approx_tol = ops.solver().approx_tol_3d;
-                    // `(SmVariableRadiusFS*) this`: only that class reports the type.
-                    let var_rad = ops
-                        .variable_radius_mut()
-                        .ok_or_else(|| invalid("variable-radius type without its solver"))?;
-                    let curve = var_rad.curve_based.original_curve().ok_or_else(|| {
-                        SolidError::blend_null_defect(
-                            OP,
-                            "the variable-radius solver has no law curve, though its setup \
+                // Not upstream (#38101): the solve along the side the step was clipped to runs
+                // on past the side's ends. Near a corner of the domain the point it finds can
+                // lie past the corner; the blend then leaves through the side that meets this
+                // one there, and is solved for once more, along that side. Taken as it was, the
+                // point was outside the domain, which ends the whole trace.
+                let mut past_corner = false;
+                let found = loop {
+                    if solver_type == FilletSolverType::VariableRadius {
+                        let surface = ops
+                            .solver()
+                            .surface(si)?
+                            .ok_or_else(|| invalid("no offset surface"))?;
+                        let srf_pt = surface.surface.surface.evaluate_point(k, get2(&uv, si))?;
+                        let approx_tol = ops.solver().approx_tol_3d;
+                        // `(SmVariableRadiusFS*) this`: only that class reports the type.
+                        let var_rad = ops
+                            .variable_radius_mut()
+                            .ok_or_else(|| invalid("variable-radius type without its solver"))?;
+                        let curve = var_rad.curve_based.original_curve().ok_or_else(|| {
+                            SolidError::blend_null_defect(
+                                OP,
+                                "the variable-radius solver has no law curve, though its setup \
                              sets one before the trace steps",
-                        )
-                    })?;
-                    let mut ivl = var_rad.fillet_law_interval();
-                    // This will usually be outside of this domain, so:
-                    ivl.expand_relative(2.0);
-                    let solutions = curve.global_point_solve::<NoObject>(
+                            )
+                        })?;
+                        let mut ivl = var_rad.fillet_law_interval();
+                        // This will usually be outside of this domain, so:
+                        ivl.expand_relative(2.0);
+                        let solutions = curve.global_point_solve::<NoObject>(
+                            k,
+                            &ivl,
+                            SolverOperation::Minimize,
+                            srf_pt,
+                            approx_tol,
+                            SolutionRequested::Single,
+                            &GlobalPointSolveOptions::default(),
+                        )?;
+                        let [foot] = solutions.as_slice() else {
+                            return Err(SolidError::blend_solver(
+                                OP,
+                                SolverFailure::NoSingleCurveFoot {
+                                    count: solutions.len(),
+                                },
+                            ));
+                        };
+                        // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
+                        let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
+                        // Parameter gets stored in here:
+                        next.user_doubles[0] = station;
+                        // Status ignored upstream; reported as for the call above (UB-252).
+                        ops.setup_offset_values(next, Some(&mut radius))?;
+                    }
+
+                    // Create iso-curve (the iso parameter is not clamped to the natural
+                    // domain of the surface)
+                    let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
+
+                    // get OtherOffsetSurface/IsoParameterCurve intersection
+                    let other = Surface::from(
+                        ops.solver()
+                            .surface(oi)?
+                            .ok_or_else(|| invalid("no other offset surface"))?
+                            .surface
+                            .surface
+                            .clone(),
+                    );
+                    let found = other.local_curve_intersect(
                         k,
-                        &ivl,
-                        SolverOperation::Minimize,
-                        srf_pt,
-                        approx_tol,
-                        SolutionRequested::Single,
-                        &GlobalPointSolveOptions::default(),
-                    )?;
-                    let [foot] = solutions.as_slice() else {
-                        return Err(SolidError::blend_solver(
-                            OP,
-                            SolverFailure::NoSingleCurveFoot {
-                                count: solutions.len(),
-                            },
-                        ));
+                        &get2(&uv_domains, oi),
+                        &iso_curve,
+                        &iso_curve.natural_interval(),
+                        ops.solver().this_approx_tol_3d(),
+                        get2(&uv, oi),
+                        guess,
+                    );
+                    // upstream evaluates the solver's own offsets: they keep the extensions
+                    // (also on a failure)
+                    ops.solver_mut()
+                        .keep_extension_of_iso_copy(si, &iso_curve)?;
+                    ops.solver_mut().keep_extension_of_copy(oi, &other)?;
+                    let found = found?;
+                    let Some(at) = found.as_ref().map(|f| f.t) else {
+                        break found;
                     };
-                    // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
-                    let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
-                    // Parameter gets stored in here:
-                    next.user_doubles[0] = station;
-                    // Status ignored upstream; reported as for the call above (UB-252).
-                    ops.setup_offset_values(next, Some(&mut radius))?;
-                }
-
-                // Create iso-curve (the iso parameter is not clamped to the natural
-                // domain of the surface)
-                let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
-
-                // get OtherOffsetSurface/IsoParameterCurve intersection
-                let other = Surface::from(
-                    ops.solver()
-                        .surface(oi)?
-                        .ok_or_else(|| invalid("no other offset surface"))?
-                        .surface
-                        .surface
-                        .clone(),
-                );
-                let found = other.local_curve_intersect(
-                    k,
-                    &get2(&uv_domains, oi),
-                    &iso_curve,
-                    &iso_curve.natural_interval(),
-                    ops.solver().this_approx_tol_3d(),
-                    get2(&uv, oi),
-                    guess,
-                );
-                // upstream evaluates the solver's own offsets: they keep the extensions
-                // (also on a failure)
-                ops.solver_mut()
-                    .keep_extension_of_iso_copy(si, &iso_curve)?;
-                ops.solver_mut().keep_extension_of_copy(oi, &other)?;
-                let found = found?;
+                    if past_corner {
+                        break found;
+                    }
+                    let Some((side, along)) = side_past_corner(this_domain, surf_param, at) else {
+                        break found;
+                    };
+                    (guess, iso_param) = (iso_param, along);
+                    surf_param = side;
+                    *get2_mut(&mut uv, si) = match side {
+                        SurfParamType::U => Point2::new(iso_param, guess),
+                        _ => Point2::new(guess, iso_param),
+                    };
+                    past_corner = true;
+                };
                 out.found_good_point = found.is_some();
 
                 // when an intersection point was found
@@ -784,7 +816,7 @@ impl FilletSolver {
                     *slot = v;
                 }
             }
-            ops.solver_mut().stamp_station_ratio(k, next)?;
+            ops.solver_mut().stamp_station_weights(k, next)?;
         }
 
         Ok(())
@@ -814,6 +846,29 @@ fn iso_curve_of(
         true,
         false,
     )?))
+}
+
+/// Not upstream (#38101): the side of `domain` that a point at `at` along the side
+/// `surf_param` lies past, and its parameter; `None` for a point within the domain, by the
+/// allowance the trace accepts its points with (`trace_uv_tolerances`).
+fn side_past_corner(
+    domain: Extent2d,
+    surf_param: SurfParamType,
+    at: f64,
+) -> Option<(SurfParamType, f64)> {
+    let allowance = EFF_ZERO * (1.0 + domain.max_dimension());
+    let (side, low, high) = if surf_param == SurfParamType::U {
+        (SurfParamType::V, domain.min().y, domain.max().y)
+    } else {
+        (SurfParamType::U, domain.min().x, domain.max().x)
+    };
+    if at < low - allowance {
+        Some((side, low))
+    } else if at > high + allowance {
+        Some((side, high))
+    } else {
+        None
+    }
 }
 
 /// `GetSurface(rail)->EvaluateNormal(uv, TRUE, TRUE, ..)` on the solver's own offset
@@ -2338,6 +2393,40 @@ mod tests {
         // stored after it
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+    }
+
+    #[test]
+    fn find_fillet_tsect_pnt_accepts_face_owned_surfaces() {
+        use solidcore_kernel::geom::assert_array::labels::FACE_TYPE;
+        use solidcore_kernel::geom::attribute::ObjectKey;
+        use solidcore_kernel::geom::object::ObjectRef;
+
+        let (mut s0, mut s1) = floor_and_wall();
+        for (i, s) in [&mut s0, &mut s1].into_iter().enumerate() {
+            s.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(i as u64 + 1),
+            }));
+            s.set_owner_zone_tol_3d(Some(1e-5));
+        }
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let mut fs = TestSolver::new(FilletSolverType::ConstRadius);
+            let mut t = TsectPnt::new();
+            let r = find_fillet_tsect_pnt(
+                &mut fs,
+                &k,
+                None,
+                &s0,
+                &s1,
+                Vec3::new(R, 1.0, R),
+                Vec3::new(0.0, 1.0, 0.0),
+                &mut t,
+            );
+            assert!(r.is_ok(), "doing_boolean={doing_boolean}: {r:?}");
+            assert_eq!(t.crv_deriv(), Vec3::new(0.0, 1.0, 0.0));
+        }
     }
 
     #[test]

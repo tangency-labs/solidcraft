@@ -876,12 +876,14 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         l.source = new.source;
         l.face_name = new.face_name;
         l.edge_name = new.edge_name;
+        l.read_planes = new.read_planes;
         l.vertex_name = new.vertex_name;
         l.placement = new.placement;
         // The new source's captured sketch frames (#17980), none when it is not another sketch.
         l.sketch_placements = new.sketch_placements;
         // The new source is a link of its own, not the attachment face's border.
         l.auto_face = new.auto_face;
+        l.scan_fit = new.scan_fit;
         l.lost = false;
         l.frozen = false;
         // Deleted members were edges of the old source.

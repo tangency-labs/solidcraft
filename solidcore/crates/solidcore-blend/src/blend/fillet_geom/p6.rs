@@ -2577,7 +2577,7 @@ impl FilletBrep {
         guess_edge_parameter: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses(g)?;
+        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
         let geometry = self.geom_mut(g)?;
         // NER( pFS )
         if geometry.fillet_solver().is_none() {
@@ -2665,6 +2665,36 @@ impl FilletBrep {
         Ok(out)
     }
 
+    /// Overrides `rollover_guesses(g)` on `rail_index` with `tsect`'s other-surface UV when
+    /// `tsect` already carries a valid intersection point. A tangent-rollover rail bounded by a
+    /// rollover seam vertex at one end and an open-end corner vertex at the other has
+    /// `RailXEdgeuse` at both ends; using the solved vertex's own `tsect` keeps the guess on the
+    /// end being solved regardless of rail orientation (`first` vs `last`).
+    fn rollover_guesses_for_rail(
+        &self,
+        g: FilletGeomId,
+        rail_index: usize,
+        tsect: &TsectPnt,
+    ) -> Result<RolloverGuesses> {
+        let mut rollover = self.rollover_guesses(g)?;
+        if rollover.tangent_rollover
+            && !matches!(
+                tsect.point_type,
+                IntersectionPointType::Undefined | IntersectionPointType::Unknown
+            )
+        {
+            if let Some(slot @ Some(_)) = rollover.rails.get_mut(rail_index) {
+                let other = if rail_index == 0 {
+                    SrfIndex::Second
+                } else {
+                    SrfIndex::First
+                };
+                *slot = Some(Some(tsect.uv_pos(other)));
+            }
+        }
+        Ok(rollover)
+    }
+
     /// Intersect with access to the actual geometry's mutable offset objects.
     ///
     /// # Errors
@@ -2681,7 +2711,7 @@ impl FilletBrep {
         guess: f64,
         tsect: &mut TsectPnt,
     ) -> Result<Option<f64>> {
-        let rollover = self.rollover_guesses(g)?;
+        let rollover = self.rollover_guesses_for_rail(g, rail_index, tsect)?;
         let geometry = self.geom_mut(g)?;
         if geometry.fillet_solver().is_none() {
             return Err(broken_link(OP_RAIL_EU, GEOM_NO_SOLVER));
@@ -4530,8 +4560,10 @@ mod tests {
     }
 
     /// `CalcFilletEnd` on a body whose side edge's curve stops at the fillet vertex: a
-    /// quadratic whose first two control points coincide has a zero first derivative at
-    /// its start, so the side tangent there has no direction. The fillet end is refused
+    /// curve of degree 6 whose first six control points coincide has no derivative of order
+    /// 1 to 5 at its start, so the side tangent there has no direction the evaluation finds
+    /// (a curve that only stalls there, with a second derivative, has one since #33566, the
+    /// way it leaves the point, and is not refused). The fillet end is refused
     /// at that edge and parameter, a refusal no size decides (`SideEdgeDegenerate`), under
     /// upstream's `SM_ERR`; at an interior parameter the same curve has a tangent and the
     /// refusal is not raised.
@@ -4539,8 +4571,8 @@ mod tests {
     fn fillet_end_refuses_a_side_edge_whose_tangent_vanishes() {
         let k = Kernel::default();
 
-        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a quadratic with its first
-        // control point repeated, and an edge use the fillet vertices are classified to
+        // the body: a side edge from (0, 0, 0) to (0, 0, 1) on a curve of degree 6 with its
+        // first control point six times, and an edge use the fillet vertices are classified to
         let mut target = Brep::new();
         let o = Point3::new(0.0, 0.0, 0.0);
         let top = Point3::new(0.0, 0.0, 1.0);
@@ -4549,10 +4581,10 @@ mod tests {
         let te = target.add_edge(ta, tb).unwrap();
         let stalled = BSplineCurve::create_canonical(&CanonicalData {
             dim: 3,
-            degree: 2,
-            control_points: &[o, o, top],
+            degree: 6,
+            control_points: &[o, o, o, o, o, o, top],
             form: BSplineCurveForm::Unspecified,
-            knot_multiplicities: &[3, 3],
+            knot_multiplicities: &[7, 7],
             knots: &[0.0, 1.0],
             knot_type: KnotType::Unspecified,
             weights: None,

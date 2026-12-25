@@ -722,6 +722,51 @@ fn a_root_surface_that_cannot_be_read_is_named_in_a_warning() {
     assert!(imp.warnings.iter().any(|w| w.contains("DE 3 (type 118 form 1)")), "{:?}", imp.warnings);
 }
 
+/// Curves, points and notes that nothing points at are not read: the import says how many and
+/// where the first is. The curves a trimmed surface's boundary uses are in use and are not counted.
+#[test]
+fn free_wireframe_geometry_is_counted_in_a_warning() {
+    let mut ents = Vec::new();
+    trimmed_box(&mut ents, 0.0);
+    let used = ents.len();
+    ents.push((110, 0, "0.,0.,0.,50.,0.,0.".into()));
+    ents.push((100, 0, "0.,0.,0.,5.,0.,-5.,0.".into()));
+    ents.push((116, 0, "1.,2.,3.,0".into()));
+    ents.push((212, 0, "1,1,1.,1.,1,0.,0,0,0.,0.,0.,5HHello".into()));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.bodies.len(), 1);
+    let first = 2 * used + 1;
+    let want = format!(
+        "2 free curves, 1 free point, 1 annotation not read: IGES import reads solids and surfaces (the first is DE {first} (type 110 form 0))"
+    );
+    assert_eq!(imp.warnings, [want]);
+}
+
+/// Copious data (106) is an annotation where its form draws on a view (centre lines, section
+/// hatching, witness lines) and a free curve where it is points or a path.
+#[test]
+fn copious_data_drawn_on_a_view_is_counted_as_an_annotation() {
+    // No whole number here but 0, 1 and 2: another would count as a pointer to that entity.
+    let points = "1,2,0.,0.,0.,0.5,0.5";
+    let mut ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    ents.extend([11, 63, 20, 21, 31, 38, 40].map(|form| (106, form, points.into())));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    let want = "2 free curves, 5 annotations not read: IGES import reads solids and surfaces (the first is DE 3 (type 106 form 11))";
+    assert!(imp.warnings.iter().any(|w| w == want), "{:?}", imp.warnings);
+}
+
+/// The count of what was left out is said even where the file already has as many warnings as are
+/// kept.
+#[test]
+fn the_free_wireframe_count_is_kept_past_the_cap_on_warnings() {
+    let mut ents = vec![bilinear_patch([0.0; 3], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0], [0.0, 10.0, 0.0])];
+    ents.extend((0..205).map(|_| (118, 1, "1,1,0,0,0".into())));
+    ents.push((110, 0, "0.,0.,0.,50.,0.,0.".into()));
+    let imp = iges_import(&iges_file(&ents)).unwrap();
+    assert_eq!(imp.warnings.iter().filter(|w| w.contains("(type 118 form 1)")).count(), 200);
+    assert!(imp.warnings.iter().any(|w| w.starts_with("1 free curve not read")), "{:?}", imp.warnings.last());
+}
+
 /// A B-spline surface whose u or v knots decrease (0, 9.8, 9.3, 1) is refused with a warning that
 /// names it, as a curve is, and the good patch beside it still comes in. It used to panic on an
 /// inverted clamp while its natural boundary was evaluated (#30880).

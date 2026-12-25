@@ -15,6 +15,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_3, FRAC_PI_4, PI, TAU};
 
 use solidcore::math::det;
 use solidcore_ops::prism::bridge_walls;
+use solidcore_ops::prism::section_measure;
 use solidcore_ops::prism::{
     extrude_planar_regions, fill_channel, fitted_loop, loop_crosses_itself, loop_distance,
     loop_holds, planar_faces_on, planar_regions_boolean, plane_section_regions, prism_equivalent,
@@ -3822,6 +3823,68 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
         .is_empty());
 }
 
+/// #34014: the section of a 60 x 40 x 25 block with a radius 8 hole along Z at (20, 15), by
+/// z = 10, is 2400 - 64π in area and 200 + 16π round, with one hole; its centroid is the block's
+/// less the hole's moment, ((2400·30 - 64π·20) / A, (2400·20 - 64π·15) / A, 10).
+#[test]
+fn a_section_of_a_drilled_block_is_measured_exactly() {
+    all_fixes();
+    let block = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let drill = make_cylinder([20.0, 15.0, -5.0], 8.0, 40.0).unwrap();
+    let body = solidcore_ops::boolean::boolean(block, drill, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let at = |z: f64| Plane {
+        origin: Vec3::new(0.0, 0.0, z),
+        ..Plane::XY
+    };
+    let cut = section_measure(&body, &at(10.0), 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 1));
+    let hole = 64.0 * PI;
+    let area = 2400.0 - hole;
+    assert!((cut[0].area - area).abs() < 1e-9 && cut[0].area_bound < 1e-9);
+    assert!((cut[0].perimeter - (200.0 + 16.0 * PI)).abs() < 1e-9 && cut[0].perimeter_bound < 1e-9);
+    let c = cut[0].centroid;
+    let (x, y) = (
+        (2400.0 * 30.0 - hole * 20.0) / area,
+        (2400.0 * 20.0 - hole * 15.0) / area,
+    );
+    assert!(cut[0].centroid_bound < 1e-6);
+    assert!((c.x - x).hypot(c.y - y) <= cut[0].centroid_bound + 1e-12);
+    assert_eq!(c.z, 10.0);
+    assert!(section_measure(&body, &at(30.0), 1e-6).unwrap().is_empty());
+    assert!(matches!(
+        section_measure(&body, &at(10.0), 0.0),
+        Err(Error::Argument)
+    ));
+}
+
+/// The cylinder of radius 5 about Z cut by the plane through (0, 0, 20) at 45 degrees is the
+/// ellipse of semi-axes 5√2 and 5: area 25√2 π, perimeter 4 · 5√2 · E(1/2) with the complete
+/// elliptic integral E(m = 1/2) = 1.350643881047675 (Abramowitz & Stegun, table 17.1), centroid
+/// on the axis.
+#[test]
+fn a_slanted_section_of_a_cylinder_is_measured_as_its_ellipse() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 5.0, 40.0).unwrap();
+    let plane = Plane {
+        origin: Vec3::new(0.0, 0.0, 20.0),
+        x: Vec3::new(FRAC_1_SQRT_2, 0.0, FRAC_1_SQRT_2),
+        y: Vec3::new(0.0, 1.0, 0.0),
+    };
+    let cut = section_measure(&body, &plane, 1e-6).unwrap();
+    assert_eq!((cut.len(), cut[0].holes), (1, 0));
+    let root2 = 2.0_f64.sqrt();
+    assert!((cut[0].area - 25.0 * root2 * PI).abs() < 1e-6, "{cut:?}");
+    let round = 20.0 * root2 * 1.350_643_881_047_675;
+    assert!((cut[0].perimeter - round).abs() < 1e-6, "{cut:?}");
+    let c = cut[0].centroid;
+    assert!(
+        c.x.abs() < 1e-6 && c.y.abs() < 1e-6 && (c.z - 20.0).abs() < 1e-6,
+        "{c:?}"
+    );
+}
+
 /// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
 /// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
 /// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
@@ -4076,6 +4139,39 @@ fn grouped_planar_openings_union_only_the_overlapping_row() {
     assert_eq!(result[0].holes.len(), 1);
     // Three overlapping 2 by 2 squares make one 4 by 2 opening.
     assert!((area(&result[0]) - 92.0).abs() < 1e-8);
+}
+
+/// Running out of fuel stops the grouped openings. It is not a refused group, which would be
+/// left closed and counted in `skipped`.
+#[test]
+fn grouped_planar_openings_stop_when_fuel_runs_out() {
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let base = rectangle(v(0.0, 0.0), v(10.0, 10.0));
+    // The two overlap and reach past the board's left edge, so the group needs a union and a
+    // subtraction.
+    let openings = [
+        rectangle(v(-1.0, 1.0), v(3.0, 3.0)),
+        rectangle(v(2.0, 1.0), v(4.0, 3.0)),
+    ];
+    let cut =
+        || solidcore_ops::prism::subtract_planar_openings(std::slice::from_ref(&base), &openings);
+    let mut stopped = 0;
+    // Double each call's limit until the work fits: every shorter limit must stop.
+    for power in 0..40 {
+        match fuel::within(Fuel::Limit(1 << power), cut) {
+            Err(Error::OutOfFuel { .. }) => stopped += 1,
+            Ok((result, skipped)) => {
+                assert_eq!(skipped, 0, "a stopped group was counted as refused");
+                // The openings remove 4 by 2 from the 10 by 10 board.
+                assert!((result.iter().map(area).sum::<f64>() - 92.0).abs() < 1e-8);
+                assert!(stopped > 0, "the smallest limit never ran out");
+                return;
+            }
+            Err(other) => panic!("limit 2^{power}: {other:?}"),
+        }
+    }
+    panic!("the cut never fit its fuel");
 }
 
 /// tangency-labs/solidcore#3751: a planar union whose second operand contains a gently curving

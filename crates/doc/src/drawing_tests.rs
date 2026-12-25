@@ -93,6 +93,7 @@ pub(crate) fn plate() -> Drawing {
             centre: false,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };
@@ -170,9 +171,10 @@ fn refused(d: &Drawing, edit: impl FnOnce(&mut Value)) -> String {
     refusal(&v)
 }
 
-/// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
-/// does another run from the same seed. The file holds each field under the record's name for it,
-/// ids as their 13 characters, and no counter.
+/// An ANSI sheet's border stays where the default zones put it until the drawing is set to ASME, whose
+/// wider strip then moves only the drawing border in. A drafting profile saved with the drawing goes
+/// before that setting. (A drawing 0.69.0 saved as ASME keeps its border:
+/// `an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again`, in the engine.)
 #[test]
 fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
     use crate::drafting_profile::DraftingProfile;
@@ -208,6 +210,9 @@ fn saved_ansi_borders_only_move_for_explicit_asme_zones() {
     assert_eq!(saved.sheet_border_layout(&saved.sheets[0]).unwrap().as_ref(), Some(&original));
 }
 
+/// A drawing reads back as it was saved, and save, open and save again writes the same bytes, as
+/// does another run from the same seed. The file holds each field under the record's name for it,
+/// ids as their 13 characters, and no counter.
 #[test]
 fn a_drawing_reads_back_as_saved_and_saves_the_same_bytes_again() {
     let d = plate();

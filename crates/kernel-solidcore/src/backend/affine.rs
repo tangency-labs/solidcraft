@@ -134,6 +134,10 @@ impl Affine for Solidcore {
         prism::region_extent_along(region, d, eps)
     }
 
+    fn region_reach_behind(&self, region: &Region2, p: Vec2, d: Vec2, eps: f64) -> Option<f64> {
+        prism::region_reach_behind(region, p, d, eps)
+    }
+
     fn loop_signed_area(&self, lp: &Loop2) -> Result<SignedArea, AffineRefused> {
         prism::loop_area(lp).map(|a| SignedArea { value: a.value, bound: a.bound }).map_err(AffineRefused)
     }
