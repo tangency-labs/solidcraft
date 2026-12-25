@@ -5026,6 +5026,37 @@ fn bend_notes(s: &mut Session) -> Vec<String> {
         .collect()
 }
 
+/// With `markings: false` no note of a bend or a formed bead is written, and the bead's own lines
+/// stay. A 2 mm deep, 10 mm wide bead (`BEAD UP D2 W10`) beside one bend.
+#[test]
+fn markings_off_leaves_out_the_notes_of_bends_and_beads() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "R", "thickness": "1 mm", "bend_radius": "1 mm", "active": true}));
+    base(&mut s, 60.0, 40.0);
+    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[60, 20, 0]], "height": "15 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 20, 1]}, "name": "Bead", "project_edges": false}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 20], [45, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.bead", json!({"sketch": "Bead", "curves": ["l1"], "width": 10, "depth": 2}));
+    let mut on_layers = |markings: bool| {
+        let r = run(&mut s, "sheet.export_dxf", json!({"bend_notes": true, "markings": markings}));
+        let file = solidcraft_io::read_dxf_file(r["dxf"].as_str().unwrap()).unwrap();
+        let (mut notes, mut formed) = (0, 0);
+        for entity in file.entities() {
+            // A note is a text on any layer: the sheet has no other.
+            if matches!(entity.geometry(), DxfShape::Text { .. }) {
+                notes += 1;
+            } else if matches!(file.layer(entity.layer()).unwrap().name(), "FORM_UP" | "FORM_DOWN") {
+                formed += 1;
+            }
+        }
+        (notes, formed)
+    };
+    // The bead's lines: its centreline and the four sides of its footprint.
+    assert_eq!(on_layers(true), (2, 5), "a note for the bend and one for the bead");
+    assert_eq!(on_layers(false), (0, 5), "no note, the bead still drawn");
+}
+
 #[test]
 fn a_bend_folds_its_note_onto_the_middle_of_the_bend() {
     // A 90° flange on the base's 100 mm edge along y = 0: its one bend runs from x = 0 to 100, so
@@ -17215,5 +17246,69 @@ fn a_corner_whose_side_bows_into_the_plate_goes_with_the_bend() {
         let expected = thick * plate + bend + wide * thick * (15.0 - line);
         let got = volume(&mut s);
         assert!((got - expected).abs() < 1e-5, "{got}, expected {expected}");
+    }
+}
+
+/// And where the inner corner of the cut is rounded by about the bend's size (#38093): the bend's end
+/// then crosses the round, not the strip's straight top. 0.69.0 kept the strip, 0.70.0 dropped it.
+#[test]
+fn a_flange_beside_a_cut_with_a_rounded_corner_keeps_the_strip() {
+    // A 200 x 60 x 2 plate; the cut takes x from 80 on and y from -29.1 to -7.1, its corner at (80, -29.1)
+    // rounded by r, and the bend runs from x = -80 to 80. In the flat, the plate loses the cut (20 x 22,
+    // less the r^2 (1 - pi/4) that the round leaves), the bend's 160 x 1, and its two 2 x 2 reliefs, the
+    // right one (x to 82, y to -28) less what of it the cut had taken: between the round, about (cx, cy),
+    // and y = -28. The bend is a quarter ring from 1 to 3 mm, and the flange stands 12 - 3 mm past it.
+    let expected = |r: f64| {
+        let (cx, cy) = (80.0 + r, r - 29.1);
+        let under = |x: f64| (x * (r * r - x * x).sqrt() + r * r * (x / r).det_asin()) / 2.0;
+        let (from, to) = ((r * r - (cy + 28.0) * (cy + 28.0)).sqrt(), cx - 82.0);
+        let both = under(from) - under(to) - (from - to) * (cy + 28.0);
+        let plate = 200.0 * 60.0 - (20.0 * 22.0 - r * r * (1.0 - PI / 4.0)) - 160.0 - 2.0 * 4.0 + both;
+        2.0 * plate + 160.0 * PI / 4.0 * (9.0 - 1.0) + 160.0 * 9.0 * 2.0
+    };
+    // By hand for the issue's round: both = 0.079825, so 2 x 11396.425174 + 1005.309649 + 2880.
+    assert!((expected(4.5) - 26_678.160_674).abs() < 1e-5, "{}", expected(4.5));
+    let holds = |s: &mut Session, when: &str, volume_now: f64, shells: usize| {
+        let got = volume(s);
+        assert!((got - volume_now).abs() < 1e-3, "{when}: volume {got}, expected {volume_now}");
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), shells, "{when}");
+    };
+    for r in [3.0, 4.5] {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Sheet", "thickness": 2, "bend_radius": 1, "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+        run(&mut s, "sketch.line", json!({"points": [[-100, -30], [100, -30], [100, 30], [-100, 30], [-100, -30]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Plate", "flip": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pocket"}));
+        let (side, front) = ([80.0, r - 29.1], [80.0 + r, -29.1]);
+        run(&mut s, "sketch.arc.center_point", json!({"center": [80.0 + r, r - 29.1], "start": side, "end": front}));
+        run(&mut s, "sketch.line", json!({"points": [front, [130.0, -29.1], [130.0, -7.1], [80.0, -7.1], side]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Pocket", "operation": "cut", "distance": 6, "direction": "negative"}));
+        let flange =
+            json!({"type": "edge", "edges": [[0, -30, -2]], "height": 12, "position": "material_outside", "start_setback": 20, "end_setback": 20});
+        run(&mut s, "sheet.flange", flange);
+        assert!(no_errors_or_warnings(&s), "rounded by {r}: {:?}", s.model.results);
+        holds(&mut s, &format!("rounded by {r}"), expected(r), 2);
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(2), "rounded by {r}: the strip is in the flat too: {f}");
+    }
+
+    // The issue's part as two releases saved it: 0.70.0's opens as saved, says that it came out
+    // differently, and Undo shows it with the strip.
+    for (version, saved, shells) in [("0.69.0", expected(4.5), 2), ("0.70.0", 26_649.227_092, 1)] {
+        let file = format!("src/tests/fixtures/sheet-bend-end-beside-a-rounded-cut-{version}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        holds(&mut s, &format!("opened as {version} saved it"), saved, shells);
+        let said = s.settle_recheck(true).join(" ");
+        assert_eq!(said.contains("came out differently"), shells == 1, "{version}: {said:?}");
+        holds(&mut s, &format!("{version}, kept as saved"), saved, shells);
+        if shells == 1 {
+            run(&mut s, "edit.undo", json!({}));
+            holds(&mut s, "rebuilt", expected(4.5), 2);
+        }
     }
 }

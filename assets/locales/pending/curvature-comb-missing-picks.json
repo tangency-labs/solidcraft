@@ -1,0 +1,50 @@
+{
+  "en": {
+    "inspect.comb_curve_missing": "Sketch curve {pick} can no longer be found.",
+    "inspect.comb_edge_missing": "Edge {pick} can no longer be found.",
+    "inspect.comb_face_missing": "Face {pick} can no longer be found.",
+    "inspect.comb_unavailable": "The comb for {pick} could not be calculated. {reason}"
+  },
+  "ar": {
+    "inspect.comb_curve_missing": "لم يعد من الممكن العثور على منحنى الرسم {pick}.",
+    "inspect.comb_edge_missing": "لم يعد من الممكن العثور على الحافة {pick}.",
+    "inspect.comb_face_missing": "لم يعد من الممكن العثور على الوجه {pick}.",
+    "inspect.comb_unavailable": "تعذر حساب مشط الانحناء للعنصر {pick}. {reason}"
+  },
+  "de": {
+    "inspect.comb_curve_missing": "Die Skizzenkurve {pick} ist nicht mehr auffindbar.",
+    "inspect.comb_edge_missing": "Die Kante {pick} ist nicht mehr auffindbar.",
+    "inspect.comb_face_missing": "Die Fläche {pick} ist nicht mehr auffindbar.",
+    "inspect.comb_unavailable": "Der Krümmungskamm für {pick} konnte nicht berechnet werden. {reason}"
+  },
+  "he": {
+    "inspect.comb_curve_missing": "לא ניתן עוד למצוא את עקומת הסקיצה {pick}.",
+    "inspect.comb_edge_missing": "לא ניתן עוד למצוא את הקצה {pick}.",
+    "inspect.comb_face_missing": "לא ניתן עוד למצוא את הפאה {pick}.",
+    "inspect.comb_unavailable": "לא ניתן היה לחשב את מסרק העקמומיות עבור {pick}. {reason}"
+  },
+  "ja": {
+    "inspect.comb_curve_missing": "スケッチ曲線 {pick} が見つかりません。",
+    "inspect.comb_edge_missing": "エッジ {pick} が見つかりません。",
+    "inspect.comb_face_missing": "面 {pick} が見つかりません。",
+    "inspect.comb_unavailable": "{pick} の曲率コームを計算できませんでした。{reason}"
+  },
+  "ko": {
+    "inspect.comb_curve_missing": "스케치 곡선 {pick}을(를) 더 이상 찾을 수 없습니다.",
+    "inspect.comb_edge_missing": "모서리 {pick}을(를) 더 이상 찾을 수 없습니다.",
+    "inspect.comb_face_missing": "면 {pick}을(를) 더 이상 찾을 수 없습니다.",
+    "inspect.comb_unavailable": "{pick}의 곡률 빗을 계산할 수 없습니다. {reason}"
+  },
+  "vi": {
+    "inspect.comb_curve_missing": "Không còn tìm thấy đường cong phác thảo {pick}.",
+    "inspect.comb_edge_missing": "Không còn tìm thấy cạnh {pick}.",
+    "inspect.comb_face_missing": "Không còn tìm thấy mặt {pick}.",
+    "inspect.comb_unavailable": "Không thể tính lược độ cong cho {pick}. {reason}"
+  },
+  "zh": {
+    "inspect.comb_curve_missing": "找不到草图曲线 {pick}。",
+    "inspect.comb_edge_missing": "找不到边 {pick}。",
+    "inspect.comb_face_missing": "找不到面 {pick}。",
+    "inspect.comb_unavailable": "无法计算 {pick} 的曲率梳。{reason}"
+  }
+}
