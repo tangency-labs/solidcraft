@@ -110,3 +110,16 @@ fn a_refused_run_names_the_command_and_the_row() {
     p = gap(json!({"min": 2, "max": 1}));
     assert_eq!(refusal(&p), "closing_dimensions[0] (`Gap`): `requirement`: `min` (2) must be <= `max` (1)");
 }
+
+/// Two equal spreads of 0.1 that always go together leave a gap of 0.4 every time.
+#[test]
+fn shared_effects_are_drawn_together() {
+    let mut p = gap(json!({"min": 0.399, "max": 0.401}));
+    p["variables"][1]["tolerance"] = json!(0.3);
+    assert!(run(&p)["assembly"]["outside"].as_u64().unwrap() > 9_000);
+    p["shared_effects"] = json!([{"variables": ["Housing", "Insert"], "correlation": 1}]);
+    assert_eq!(run(&p)["assembly"]["good"], 10_000);
+    p["shared_effects"][0]["correlation"] = json!(-1.5);
+    let e = crate::session().execute(CMD, &p).unwrap_err().to_string();
+    assert!(e.ends_with("`tolerance.study.simulate`: shared_effects[0]: `correlation` must be from -1 to 1"), "{e}");
+}

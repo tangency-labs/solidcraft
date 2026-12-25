@@ -6,23 +6,25 @@
 //! `StudyEquationInput` and an arm to [`equation`].
 //!
 //! A variable may also say how its production spreads (#36588). That adds a `spread` to the reply and
-//! changes nothing about the worst case or `satisfied`.
+//! changes nothing about the worst case or `satisfied`. Neither do `shared_effects` (#36592), which say
+//! which variables vary together.
 
 use std::collections::BTreeMap;
 
 use cad_geom::process_spread::ProcessKind;
 use serde_json::Value;
 use solidcraft_feature_tolerance::study::{
-    self, Cause, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_VARIABLES,
-    NormalSpread, Process, RANGE_SIGMAS, Requirement, Shape, Study, StudyRefusal, Term, Variable, Violation, equation::MAX_TERMS,
+    self, Cause, ClosingDimension, ClosingResult, ClosingSpread, Equation, Limit, Limits, Linear, MAX_CLOSING_DIMENSIONS, MAX_SHARED_EFFECTS,
+    MAX_VARIABLES, NormalSpread, Process, RANGE_SIGMAS, Requirement, Shape, SharedEffect, SharedEffectRefusal, Study, StudyRefusal, Term, Variable,
+    Violation, equation::MAX_TERMS,
 };
 
 use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
     StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFailures, StudyProcessInput, StudyProcessKind,
-    StudyProcessReport, StudyProcessShape, StudyRequirement, StudyRequirementLimit, StudySpreadReport, StudyVariableInput, StudyVariableLimit,
-    StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyProcessReport, StudyProcessShape, StudyRequirement, StudyRequirementLimit, StudySharedEffectInput, StudySpreadReport, StudyVariableInput,
+    StudyVariableLimit, StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -49,7 +51,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceStudyReply>)
 .params(
-    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64). Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
+    "variables: [{name, nominal: mm, tolerance?: ±mm | plus?/minus?: mm with sign (default 0), process?: {kind: normal, mean?: mm, sigma?: mm | sigma_level?: number (default 3)} | {kind: bounded, shape?: uniform|triangular, min?: mm, max?: mm} | {kind: limits_only} (default)}] (1..=256), closing_dimensions: [{name, equation: {kind: linear, terms: [{variable: name, coefficient?: +1|-1|number (default 1)}]}, requirement?: {min?: mm, max?: mm}}] (1..=64), shared_effects?: [{variables: [name, name, ...], correlation: -1..=1}], for variables with a normal process that vary together; the worst case stays. Reaching a limit meets it. A variable in several terms is one dimension. Refusals name the row. \
      → satisfied, closing_dimensions: [{name, nominal, min, max, requirement?, satisfied?, violations: [{limit: min|max, required, actual, by, nominal_outside, causes: [{variable, at: lower|upper, size, shift}]}], contributions: [{variable, sensitivity, to_min, to_max}], spread?: {mean_min, mean_max, sigma, range_sigmas, min, max, all_normal, limits_only, variance_shares: [{variable, share}], failures?: {below_ppm, above_ppm, outside_ppm}}}], processes: [{variable, kind, mean, sigma, min?, max?, from_limits}]",
 )];
 
@@ -227,12 +229,40 @@ pub(super) fn read_study(variables: &[StudyVariableInput], closing_dimensions: &
     let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
     let closing_dimensions = closing_dimensions.iter().enumerate().map(|(i, c)| closing_dimension(i, c, &by_name)).collect::<Result<Vec<_>>>()?;
 
-    Ok(Study { variables, closing_dimensions })
+    Ok(Study { variables, closing_dimensions, ..Study::default() })
+}
+
+/// The study's variables that vary together, looked up by name.
+pub(super) fn read_shared_effects(inputs: &[StudySharedEffectInput], variables: &[Variable]) -> Result<Vec<SharedEffect>> {
+    if inputs.len() > MAX_SHARED_EFFECTS {
+        return Err(refused(StudyRefusal::TooManySharedEffects));
+    }
+    let by_name: BTreeMap<&str, usize> = variables.iter().enumerate().map(|(i, v)| (v.name.as_str(), i)).collect();
+    let mut effects = Vec::with_capacity(inputs.len());
+    for (index, input) in inputs.iter().enumerate() {
+        let mut found = std::collections::BTreeSet::new();
+        let mut members = Vec::new();
+        for (item, name) in input.variables.iter().enumerate() {
+            let name = name.trim();
+            let &variable = by_name.get(name).ok_or_else(|| {
+                bad(READER, format!("shared_effects[{index}]: variables[{item}]: the study has no variable `{}`", study::shown(name)))
+            })?;
+            // Refused here, so that no list grows longer than the study.
+            if !found.insert(variable) {
+                let why = SharedEffectRefusal::NamedTwice { item, name: name.to_string() };
+                return Err(refused(StudyRefusal::SharedEffect { index, why }));
+            }
+            members.push(variable);
+        }
+        effects.push(SharedEffect { variables: members, correlation: input.correlation });
+    }
+    Ok(effects)
 }
 
 fn evaluate(_: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceStudyParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let study = read_study(&params.variables, &params.closing_dimensions)?;
+    let mut study = read_study(&params.variables, &params.closing_dimensions)?;
+    study.shared_effects = read_shared_effects(&params.shared_effects, &study.variables)?;
     let results = study::evaluate(&study).map_err(refused)?;
     let reply = ToleranceStudyReply {
         satisfied: results.iter().all(|r| r.violations.is_empty()),

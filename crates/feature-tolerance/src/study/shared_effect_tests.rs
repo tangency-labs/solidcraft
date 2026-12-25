@@ -63,8 +63,8 @@ fn equal_spreads_cancel_or_double() {
 #[test]
 fn the_worst_case_reads_no_shared_effect() {
     let alone = result(&pair(0.02, -1.0, vec![]));
-    for correlation in [-1.0, 0.3, 1.0] {
-        let r = result(&pair(0.02, -1.0, vec![effect(&[0, 1, 2], correlation.max(-0.5))]));
+    for correlation in [-0.5, 0.3, 1.0] {
+        let r = result(&pair(0.02, -1.0, vec![effect(&[0, 1, 2], correlation)]));
         assert_eq!((&r.closing, &r.violations), (&alone.closing, &alone.violations));
         assert_ne!(r.spread, alone.spread);
     }
@@ -77,7 +77,8 @@ fn only_variables_of_the_equation_count() {
     let alone = result(&pair(0.01, -1.0, vec![])).spread.unwrap();
     let other = result(&pair(0.01, -1.0, vec![effect(&[1, 2], 0.9)])).spread.unwrap();
     close(other.sigma, alone.sigma);
-    assert_eq!((other.range.min - alone.range.min).abs() < 1e-14, other.shares.len() == 2);
+    close(other.range.min, alone.range.min);
+    assert_eq!(other.shares.len(), 2);
 }
 
 #[test]

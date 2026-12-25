@@ -17,7 +17,7 @@ fn request() -> Value {
 fn schema_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ToleranceSimulationParams>(),
-        &["closing_dimensions", "confidence", "max_failure_ppm", "seed", "trials", "variables"],
+        &["closing_dimensions", "confidence", "max_failure_ppm", "seed", "shared_effects", "trials", "variables"],
     );
 }
 

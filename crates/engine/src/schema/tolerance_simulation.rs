@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyClosingInput, StudyProcessReport, StudyRequirement, StudyVariableInput};
+use super::tolerance_study::{StudyClosingInput, StudyProcessReport, StudyRequirement, StudySharedEffectInput, StudyVariableInput};
 
 /// `tolerance.study.simulate`: draws parts from their processes, builds the closing dimensions from
 /// them and counts how the attempts end. The same request gives the same reply.
@@ -15,6 +15,10 @@ pub struct ToleranceSimulationParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to build in each attempt.
     pub closing_dimensions: Vec<StudyClosingInput>,
+    /// Up to 1024 groups of variables that are drawn together, no pair in two of them. Default: all
+    /// variables are independent.
+    #[serde(default)]
+    pub shared_effects: Vec<StudySharedEffectInput>,
     /// Attempts to build the assembly. Default: 10000. A very large study takes fewer than 1000000;
     /// the refusal says how many.
     #[serde(default)]

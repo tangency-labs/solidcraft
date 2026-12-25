@@ -8,7 +8,7 @@ use serde_json::Value;
 use solidcraft_feature_tolerance::study::simulation::{ClosingTrials, Plan, Simulation, SimulationRefusal, TrialCounts, Verdict, simulate};
 
 use super::CommandSpec;
-use super::tolerance_study::{PPM, process_report, read_study, refused};
+use super::tolerance_study::{PPM, process_report, read_shared_effects, read_study, refused};
 use crate::params::bad;
 use crate::schema::tolerance_simulation::{
     SimulationClosingReport, SimulationCounts, SimulationValues, SimulationVerdict, ToleranceSimulationParams, ToleranceSimulationReply,
@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 .contract(&CONTRACT)
 .output(output_schema_for::<ToleranceSimulationReply>)
 .params(
-    "variables, closing_dimensions: as tolerance.study.evaluate takes them; each variable used needs a process of kind normal or bounded. trials?: 1..=1000000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999, one-sided (default 0.95), max_failure_ppm?: accepted failures in a million, asks for a verdict. The same seed gives the same counts. \
+    "variables, closing_dimensions, shared_effects?: as tolerance.study.evaluate takes them; each variable used needs a process of kind normal or bounded. trials?: 1..=1000000 (default 10000), seed?: integer (default 42), confidence?: 0.5..=0.999999, one-sided (default 0.95), max_failure_ppm?: accepted failures in a million, asks for a verdict. The same seed gives the same counts. \
      → trials, seed, confidence, max_failure_ppm?, verdict?: pass|fail|undecided, assembly: counts, closing_dimensions: [{name, requirement?, counts, below, above, values?: {mean, sigma, min, max}}], processes; counts: {good, outside, not_assembled, unsolved, good_percent_min, good_percent_max, failed_ppm_min, failed_ppm_max, failed_ppm_at_least, failed_ppm_at_most}",
 )];
 
@@ -75,7 +75,8 @@ fn verdict(verdict: Verdict) -> Option<SimulationVerdict> {
 
 fn run(_: &mut Session, p: &Value) -> Result<Value> {
     let params: ToleranceSimulationParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
-    let study = read_study(&params.variables, &params.closing_dimensions)?;
+    let mut study = read_study(&params.variables, &params.closing_dimensions)?;
+    study.shared_effects = read_shared_effects(&params.shared_effects, &study.variables)?;
     let mut plan = Plan::new(params.seed.unwrap_or(DEFAULT_SEED));
     plan.trials = params.trials.unwrap_or(plan.trials);
     plan.confidence = params.confidence.unwrap_or(plan.confidence);

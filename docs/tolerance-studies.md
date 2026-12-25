@@ -63,7 +63,32 @@ makes 64 % of the variance and the housing 36 %. About 8,198 of a million gaps a
 A variable known only by its limits is counted at its worst: it moves the mean (`mean_min`, `mean_max`)
 by its whole range, and the failure rate on each side is the one at the worse end. `all_normal: false`
 says that other shapes took part, so the failure rate is an estimate. The variables are taken as
-independent of each other.
+independent of each other unless `shared_effects` says otherwise.
+
+## Parts that vary together
+
+Two parts from one batch, or two bores machined in one setup, tend to be off to the same side.
+`shared_effects` lists groups of variables that vary together, with the `correlation` of every two of
+them: 1 always the same way, 0 independent, -1 always opposite ways.
+
+```json
+"shared_effects": [{"variables": ["A", "B"], "correlation": 0.5}]
+```
+
+For A - B with standard deviations of 0.02 and 0.01 mm, σ is 0.022361 mm when the two are independent
+and 0.017321 mm with this correlation: part of the variation cancels. In a sum it adds up instead. Two
+equal spreads with a correlation of 1 cancel completely in a difference and double in a sum.
+
+- The worst case and `satisfied` stay as they are: each part may still be at its worst limit.
+- Each variable needs a `process` of kind `normal`. Other shapes are refused here, because they would
+  not keep their shape.
+- A pair may be in one group only. A pair in no group is independent.
+- Not every set of correlations can exist: three parts cannot all move against each other. Such a set
+  is refused.
+- `variance_shares` splits what two variables add together evenly between them. A share can then be
+  below 0: that variable takes back variation the others bring.
+
+`tolerance.study.simulate` takes `shared_effects` too and draws these parts together.
 
 ## Simulating assemblies
 

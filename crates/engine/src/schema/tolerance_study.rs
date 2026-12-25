@@ -121,6 +121,20 @@ pub struct StudyClosingInput {
     pub requirement: Option<StudyRequirement>,
 }
 
+/// Variables that vary together because one cause moves them all, such as parts from one batch. It
+/// changes how closing dimensions spread, never their worst case.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudySharedEffectInput {
+    /// The names of 2 or more variables, each with a `process` of kind `normal`.
+    #[schemars(length(min = 2))]
+    pub variables: Vec<String>,
+    /// The correlation of every two of them. 1: always off to the same side by as many standard
+    /// deviations. 0: independent. -1: always opposite.
+    #[schemars(range(min = -1.0, max = 1.0))]
+    pub correlation: f64,
+}
+
 /// `tolerance.study.evaluate`: nominal value and worst case of closing dimensions, checked against
 /// both limits of their requirements.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -130,6 +144,10 @@ pub struct ToleranceStudyParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to evaluate.
     pub closing_dimensions: Vec<StudyClosingInput>,
+    /// Up to 1024 groups of variables that vary together, no pair in two of them. Default: all
+    /// variables are independent.
+    #[serde(default)]
+    pub shared_effects: Vec<StudySharedEffectInput>,
 }
 
 /// One of a dimension's two limits.
@@ -236,7 +254,9 @@ pub struct StudyProcessReport {
 pub struct StudyVarianceShare {
     /// The variable's name.
     pub variable: String,
-    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
+    /// All shares add up to 1, or are 0 when nothing varies. What two variables add together is
+    /// split evenly between them, so with `shared_effects` a share can be below 0: the variable
+    /// takes back variation the others bring. Without them each is 0 to 1.
     pub share: f64,
 }
 
@@ -251,7 +271,7 @@ pub struct StudyFailures {
     pub outside_ppm: f64,
 }
 
-/// How a closing dimension spreads, its variables independent of each other.
+/// How a closing dimension spreads, its variables independent of each other but for `shared_effects`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudySpreadReport {
     /// Lowest mean in mm. Below `mean_max` only when `limits_only` names variables: each may sit

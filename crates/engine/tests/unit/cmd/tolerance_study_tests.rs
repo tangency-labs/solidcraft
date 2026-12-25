@@ -204,3 +204,34 @@ fn a_measured_process_is_used_as_given() {
     p["variables"][1]["process"] = json!({"kind": "normal", "sigm": 0.1});
     assert!(refusal(&p).contains("sigm"));
 }
+
+/// A - B of 0.02 and 0.01 (#36592): 0.022361 mm when independent, 0.017321 mm at 0.5. The worst case
+/// and `satisfied` stay.
+#[test]
+fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
+    let mut p = gap(0.06, 0.03, json!({"min": 0.35}));
+    p["variables"][0]["process"] = json!({"kind": "normal", "sigma": 0.02});
+    p["variables"][1]["process"] = json!({"kind": "normal", "sigma": 0.01});
+    let alone = run(&p);
+    near(&alone["closing_dimensions"][0]["spread"]["sigma"], 5e-4_f64.sqrt());
+    p["shared_effects"] = json!([{"variables": ["Insert", " Housing "], "correlation": 0.5}]);
+    let mut together = run(&p);
+    let spread = &together["closing_dimensions"][0]["spread"];
+    near(&spread["sigma"], 3e-4_f64.sqrt());
+    near(&spread["variance_shares"][0]["share"], 1.0);
+    near(&spread["variance_shares"][1]["share"], 0.0);
+    together["closing_dimensions"][0]["spread"] = alone["closing_dimensions"][0]["spread"].clone();
+    assert_eq!(together, alone);
+
+    for (effects, why) in [
+        (json!([{"variables": ["Housing", "Insrt"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: the study has no variable `Insrt`"),
+        (json!([{"variables": ["Housing", "Housing"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: `Housing` is named twice"),
+        (json!([{"variables": ["Housing", "Insert"], "correlation": 2}]), "shared_effects[0]: `correlation` must be from -1 to 1"),
+        (json!(vec![json!({"variables": [], "correlation": 0}); 1025]), "`shared_effects` accepts at most 1024 items"),
+    ] {
+        p["shared_effects"] = effects;
+        assert_eq!(refusal(&p), why);
+    }
+    p["shared_effects"] = json!([{"variables": ["Housing", "Insert"], "corelation": 0.5}]);
+    assert!(refusal(&p).contains("corelation"));
+}

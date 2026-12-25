@@ -18,7 +18,7 @@ fn request(requirement: &Value) -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["closing_dimensions", "variables"]);
+    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["closing_dimensions", "shared_effects", "variables"]);
 }
 
 #[test]
@@ -44,6 +44,13 @@ fn tolerance_study_replies_with_its_schema() {
         assert!(r["closing_dimensions"][0]["spread"].is_object(), "{r}");
         assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     }
+    let mut together = request(&json!({"min": 0}));
+    for i in 0..2 {
+        together["variables"][i]["process"] = json!({"kind": "normal"});
+    }
+    together["shared_effects"] = json!([{"variables": ["Bore", "Pin"], "correlation": 0.5}]);
+    let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &together).unwrap();
+    assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
     let mut misspelt = request(&json!({"min": 0}));
     misspelt["unit"] = json!("mm");
     let r = session_at(ParamCheck::Warn).execute("tolerance.study.evaluate", &misspelt).unwrap();
