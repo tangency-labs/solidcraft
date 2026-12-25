@@ -336,3 +336,120 @@ fn saving_a_study_refuses_what_it_could_not_evaluate() {
     let e = refused(&mut s, "tolerance.study.create", unnamed);
     assert!(e.contains("at most 200 tolerance studies"), "{e}");
 }
+
+/// Row Long of the configuration table sets `span` to 40 mm, and the box with it.
+fn configured(s: &mut Session) {
+    exec(s, "config.configure", json!({"params": ["span"]}));
+    exec(s, "config.row", json!({"name": "Long", "values": {"span": "40 mm"}}));
+}
+
+/// As designed the gap is 30 - 29.5 = 0.5; in row Long it is 40 - 29.5 = 10.5, past its maximum of 1.
+#[test]
+fn a_case_reads_parameters_and_drawing_dimensions_in_its_configuration() {
+    let (mut s, dimension) = linked_design();
+    configured(&mut s);
+    for housing in [json!({"parameter": "span"}), json!({"drawing_dimension": dimension})] {
+        let mut study = linked_study(housing);
+        study["closing_dimensions"][0]["requirement"] = json!({"min": 0, "max": 1});
+        study["cases"] = json!([{"name": "Long box", "configuration": "Long"}]);
+        let before = s.doc.clone();
+        let mut inline = study.clone();
+        inline.as_object_mut().unwrap().remove("name");
+        let given = exec(&mut s, "tolerance.study.evaluate", inline);
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "the design stays as it is");
+        let made = exec(&mut s, "tolerance.study.create", study);
+        let mut again = reopened(&s);
+        let r = exec(&mut again, "tolerance.study.evaluate", json!({"study": made["study"]}));
+        for r in [&given, &r] {
+            assert_eq!((&r["closing_dimensions"][0]["nominal"], &r["closing_dimensions"][0]["satisfied"]), (&json!(0.5), &json!(true)));
+            let case = &r["cases"][0];
+            assert_eq!((&case["name"], &case["configuration"]["name"]), (&json!("Long box"), &json!("Long")));
+            near(&case["closing_dimensions"][0]["nominal"], 10.5);
+            near(&case["linked_values"][0]["nominal"], 40.0);
+            assert_eq!((&case["satisfied"], &r["satisfied"]), (&json!(false), &json!(false)), "one case fails the study");
+        }
+        // A renamed row is followed; a removed one is named with its case.
+        exec(&mut s, "config.row", json!({"name": "Long", "rename": "XL"}));
+        assert_eq!(exec(&mut s, "tolerance.study.evaluate", json!({"study": "Fit"}))["cases"][0]["configuration"]["name"], "XL");
+        exec(&mut s, "config.row", json!({"name": "XL", "delete": true}));
+        let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Fit"}));
+        assert!(e.contains("cases[0] (`Long box`): configuration") && e.contains("no longer in the design"), "{e}");
+        assert_eq!(exec(&mut s, "tolerance.study.list", json!({}))["studies"][0]["lost_cases"], json!(["Long box"]));
+        assert_eq!(exec(&mut s, "tolerance.study.inspect", json!({"study": "Fit"}))["cases"][0]["state"], "lost");
+        exec(&mut s, "tolerance.study.edit", json!({"study": "Fit", "cases": []}));
+        assert!(exec(&mut s, "tolerance.study.evaluate", json!({"study": "Fit"})).get("cases").is_none());
+        exec(&mut s, "tolerance.study.remove", json!({"study": "Fit"}));
+        exec(&mut s, "config.row", json!({"name": "Long", "values": {"span": "40 mm"}}));
+    }
+}
+
+/// A plate 20 deep and 2 thick with a leaf the same size hinged on its far edge (y 20, z 0). From the
+/// plate's near top corner to the leaf's free one is 40 flat. Turned up 90°, the leaf's corner
+/// (y 40, z 2) goes to (20 - 2, 0 + 20), so it is 18.
+#[test]
+fn a_case_reads_a_drawing_dimension_in_its_pose() {
+    let mut s = crate::session();
+    let plate = |y: f64, name: &str| json!({"length": 40, "width": 20, "height": 2, "corner": [0, y, 0], "body_name": name, "operation": "new"});
+    exec(&mut s, "solid.box", plate(0.0, "Plate"));
+    exec(&mut s, "component.create", json!({"name": "Leaf", "grounded": false}));
+    exec(&mut s, "solid.box", plate(20.0, "Leaf"));
+    exec(&mut s, "component.activate", json!({"component": "root"}));
+    let at = json!({"occurrence": 0, "point": [0, 20, 0], "z": [1, 0, 0]});
+    exec(&mut s, "joint.as_built", json!({"type": "revolute", "name": "Hinge", "a": 0, "b": "Leaf", "at": at}));
+    let leaf = s.doc.occurrences.iter().find(|o| o.name.starts_with("Leaf")).unwrap().id;
+    exec(&mut s, "drawing.create", json!({}));
+    let drawing = solidcraft_doc::ids::encode(s.drawing("test").unwrap().id);
+    let view = exec(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150]}));
+    let kind = json!({"linear": {"a": [0, 0, 2], "b": {"point": [0, 40, 2], "path": [leaf]}, "direction": "vertical"}});
+    let dimension = exec(&mut s, "drawing.dimension.add", json!({"view": view["view"], "kind": kind}));
+    exec(&mut s, "drawing.close", json!({}));
+    let study = json!({
+        "name": "Reach",
+        "variables": [{"name": "Reach", "drawing_dimension": {"drawing": drawing, "dimension": dimension["dimension"]}, "tolerance": 0.5}],
+        "closing_dimensions": [{"name": "Reach", "equation": {"kind": "linear", "terms": [{"variable": "Reach"}]}}],
+        "cases": [{"name": "Open", "pose": [{"joint": "Hinge", "values": [90]}]}, {"name": "Half", "pose": [{"joint": "Hinge", "values": [45]}]}]
+    });
+    exec(&mut s, "tolerance.study.create", study);
+    let placed = s.doc.occurrences.clone();
+    let mut s = reopened(&s);
+    let r = exec(&mut s, "tolerance.study.evaluate", json!({"study": "Reach"}));
+    let nominal = |r: &Value| r["closing_dimensions"][0]["nominal"].as_f64().unwrap();
+    // The joint solve places parts to within a nanometre or so.
+    assert!((nominal(&r) - 40.0).abs() < 1e-6, "{r:#}");
+    assert!((nominal(&r["cases"][0]) - 18.0).abs() < 1e-6, "{r:#}");
+    // 20 + 20 cos 45° - 2 sin 45° = 20 + 18 / √2.
+    assert!((nominal(&r["cases"][1]) - (20.0 + 18.0 / 2f64.sqrt())).abs() < 1e-6, "{r:#}");
+    let turned = r["cases"][0]["joints"][0]["values"][0].as_f64().unwrap();
+    assert!((turned - 90.0).abs() < 1e-9 && s.doc.occurrences == placed, "{turned}");
+
+    exec(&mut s, "joint.delete", json!({"joint": "Hinge"}));
+    let e = refused(&mut s, "tolerance.study.evaluate", json!({"study": "Reach"}));
+    assert!(e.contains("cases[0] (`Open`): the design no longer has joint"), "{e}");
+}
+
+#[test]
+fn a_refused_case_is_named() {
+    let (mut s, _) = linked_design();
+    configured(&mut s);
+    let mut study = linked_study(json!({"parameter": "span"}));
+    for (cases, why) in [
+        (json!([{"name": "Short", "configuration": "Shrt"}]), "cases[0] (`Short`): no configuration `Shrt`"),
+        (json!([{"name": "Open", "pose": [{"joint": "Hinge", "values": [90]}]}]), "cases[0] (`Open`): "),
+        (json!([{"name": "Same"}]), "cases[0] (`Same`): give `configuration`"),
+        (json!([{"name": "Same", "configuration": "active", "pose": "designed"}]), "cases[0] (`Same`): give `configuration`"),
+        (json!([{"name": "A", "configuration": "Long"}, {"name": "A ", "configuration": "Long"}]), "cases[1] (`A`): cases[0] has the same name"),
+        (json!(vec![json!({"name": "A", "configuration": "Long"}); 33]), "`cases` accepts at most 32 items"),
+    ] {
+        study["cases"] = cases;
+        let e = refused(&mut s, "tolerance.study.create", study.clone());
+        assert!(e.contains(why), "{e}");
+    }
+    // A row whose own source fails in a case is named with the case.
+    exec(&mut s, "config.row", json!({"name": "Bad", "values": {"span": "-1 mm"}}));
+    study["cases"] = json!([{"name": "Negative", "configuration": "Bad"}]);
+    let r = s.execute("tolerance.study.create", &study).and_then(|_| s.execute("tolerance.study.evaluate", &json!({"study": "Fit"})));
+    match r {
+        Ok(r) => assert!(r["cases"][0]["errors"].as_array().is_some_and(|e| !e.is_empty()), "{r:#}"),
+        Err(e) => assert!(e.to_string().contains("cases[0] (`Negative`)"), "{e}"),
+    }
+}

@@ -48,6 +48,8 @@ fn the_saved_study_commands_reply_with_their_schemas() {
     assert_keys(input_schema_for::<saved::ToleranceStudyKeyParams>(), &["study"]);
     let mut s = session_at(ParamCheck::Strict);
     s.execute("parameters.add", &json!({"name": "bore", "expression": "10 mm"})).unwrap();
+    s.execute("config.configure", &json!({"params": ["bore"]})).unwrap();
+    s.execute("config.row", &json!({"name": "Wide", "values": {"bore": "11 mm"}})).unwrap();
     let mut study = request(&json!({"min": 0}));
     study["variables"][0] = json!({"name": "Bore", "parameter": "bore", "plus": 0.03});
     let mut run = |command: &str, p: Value, schema: schemars::Schema| {
@@ -55,6 +57,7 @@ fn the_saved_study_commands_reply_with_their_schemas() {
         assert!(conforms(schema.as_value(), schema.as_value(), &r), "{command}: {r}");
         r
     };
+    study["cases"] = json!([{"name": "Wide", "configuration": "Wide"}]);
     let id = run("tolerance.study.create", study, output_schema_for::<saved::ToleranceStudyNamed>())["study"].clone();
     run("tolerance.study.edit", json!({"study": id, "name": "Fit"}), output_schema_for::<saved::ToleranceStudyNamed>());
     run("tolerance.study.list", json!({}), output_schema_for::<saved::ToleranceStudyListed>());

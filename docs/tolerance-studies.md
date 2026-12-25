@@ -73,4 +73,28 @@ the refusal names the study and the variable.
 
 A design holds at most 200 studies, and every saved number is below 1e9.
 
+## Cases
+
+A study may also be checked in other states of the design. Each of up to 32 `cases` has a name and a
+`configuration` (a row of the configuration table), a `pose` (joints at values of their own, or a step
+of a motion study), or both:
+
+```json
+"cases": [
+  {"name": "Long, lid open", "configuration": "Long", "pose": [{"joint": "Hinge", "values": [90]}]}
+]
+```
+
+`evaluate` first reads the study with the design as it is, then once in each case on a copy, so the
+design never changes. `satisfied` at the top is true only when every case meets every requirement.
+
+- Parameters have the values the case's configuration gives them.
+- A drawing dimension is measured where its view draws the parts in that case. A view set to a
+  configuration or position of its own keeps it, so its dimensions are the same in every case.
+- A joint value past its limit is checked at the limit; `joints` in the reply has the values used.
+- `errors` lists the features that fail in the configuration and not in the design.
+
+A case whose configuration, joint or motion study was deleted is `lost`: `inspect` and `list` say so,
+and `evaluate` refuses the study and names the case. A case is never left out silently.
+
 [`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with coatings and statistics.
