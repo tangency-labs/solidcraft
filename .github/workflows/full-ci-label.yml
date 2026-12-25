@@ -1,0 +1,30 @@
+# Takes `full-ci` off a pull request again when it was added by an account that may not start the
+# full tests (ci.yml, "One full run per pull request"), and says why in one comment.
+name: Full tests label
+
+on:
+  # pull_request_target so the token may change a pull request from a fork. Nothing of the pull
+  # request is checked out or run, and of its text nothing is read: only its number and the label.
+  pull_request_target:
+    types: [labeled]
+
+permissions: {}
+
+jobs:
+  label:
+    name: Take full-ci off again
+    if: github.event.label.name == 'full-ci' && !contains(fromJSON('["bherbruck", "jyviko"]'), github.event.sender.login)
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Remove the label and say why
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: repos/${{ github.repository }}/issues/${{ github.event.pull_request.number }}
+        run: |
+          gh api -X DELETE "$PR/labels/full-ci" > /dev/null
+          # shellcheck disable=SC2016 # the backticks are Markdown
+          gh api -X POST "$PR/comments" -f body='We start the full tests once, after the review, so I took `full-ci` off. If you think this is ready for them, say so in a comment.' > /dev/null
