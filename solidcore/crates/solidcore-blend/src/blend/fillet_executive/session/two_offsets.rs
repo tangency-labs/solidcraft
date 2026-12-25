@@ -2010,12 +2010,18 @@ impl FilletSession<'_> {
                 && match size {
                     ChamferSize::Distances([a, b]) if a == b => true,
                     // two setbacks that differ at a wedge sharper than `acos(smaller/larger)`
-                    // put one offset at or below 0: the other holds them (`StationSize::scale`)
-                    ChamferSize::Distances(_) => on_chain.iter().all(|&other| {
-                        wedges
-                            .get(other)
-                            .is_some_and(|&w| held_offsets(size, w).is_some())
-                    }),
+                    // put one offset at or below 0: the other holds them (`StationSize::scale`).
+                    // Between edges between planes that differ, the retry with one offset builds
+                    // such a chain as before, each edge with its own offsets
+                    ChamferSize::Distances(_) => {
+                        let as_before = conflicting_planes && super::open_chains_one_offset();
+                        on_chain.iter().all(|&other| {
+                            wedges
+                                .get(other)
+                                .and_then(|&w| held_offsets(size, w))
+                                .is_some_and(|[r1, r2]| !as_before || r1.min(r2) > 0.0)
+                        })
+                    }
                     // a distance and an angle, between planes whose wedges ask for different
                     // offsets: both held at every station of the edges between them (#37076),
                     // where the angle fits every edge. The offset on the distance's face may be

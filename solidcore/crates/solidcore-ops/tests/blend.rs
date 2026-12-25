@@ -41815,8 +41815,10 @@ fn slanted_rim_chamfer_volume(r: f64, slope: f64, hole: bool, [flat, wall]: [f64
 /// steeply, takes off what its two setbacks bound ([`slanted_rim_chamfer_volume`]). At a slope of
 /// 50 degrees and more the faces meet in 40 degrees or less at the rim's sharpest, whose cosine is
 /// more than 0.3 / 0.4, so one offset is negative there. One pair of offsets was then kept for the
-/// whole rim: at 63 degrees the hole's 0.3 x 0.4 took off 6.95 mm3 where 1.09 is right. The body
-/// read back by a new kernel is the same.
+/// whole rim: at 63 degrees the hole's 0.3 x 0.4 took off 6.95 mm3 where 1.09 is right. At 30
+/// degrees 0.3 x 0.6 has an offset of 0 there, to rounding (cos 60 = 0.3 / 0.6): the post's took
+/// off 1.461 mm3 where 1.056 is right, the hole's was refused. The body read back by a new kernel
+/// is the same.
 #[test]
 fn a_chamfer_by_two_distances_on_a_steep_rim_takes_off_its_own_volume() {
     use solidcore_ops::boolean::boolean;
@@ -41826,9 +41828,14 @@ fn a_chamfer_by_two_distances_on_a_steep_rim_takes_off_its_own_volume() {
     // the integral at a slope where both offsets stay positive, worked out apart
     let shallow = slanted_rim_chamfer_volume(2.0, 45.0, true, [0.3, 0.4]);
     assert!((shallow - 0.856_744).abs() < 1e-6, "{shallow}");
-    for slope in [45.0, 50.0, 63.0] {
+    for (slope, small, large) in [
+        (30.0, 0.3, 0.6),
+        (45.0, 0.3, 0.4),
+        (50.0, 0.3, 0.4),
+        (63.0, 0.3, 0.4),
+    ] {
         for hole in [true, false] {
-            for sizes in [[0.3, 0.4], [0.4, 0.3]] {
+            for sizes in [[small, large], [large, small]] {
                 let what = format!("slope {slope}, hole {hole}, {sizes:?}");
                 // turned so that the flat is the plate's top, z = 0
                 let plate = make_box([-10.0, -4.0, -2.0], [16.0, 8.0, 2.0]).unwrap();
