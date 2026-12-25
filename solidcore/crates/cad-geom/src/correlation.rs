@@ -80,11 +80,7 @@ impl Correlation {
         let matrix = correlation_matrix(size, pairs)?;
         // The rounding of the matrix's entries and of the factorization, whose error on entries of
         // at most 1 grows with the size, with room for correlations rounded coarser than that.
-        let nothing = 64.0 * size as f64 * f64::EPSILON;
-        // Correlations rounded coarser may contradict each other in what little variation is left
-        // beside them: then it is nothing too.
-        factor(matrix.clone(), nothing, own_rounding)
-            .or_else(|_| factor(matrix, nothing, |_| nothing))
+        factor(matrix, 64.0 * size as f64 * f64::EPSILON)
     }
 
     /// How many independent sources of variation there are: the size, less one for each value that
@@ -136,12 +132,8 @@ impl Correlation {
         }
         let mut sigma = 0.0;
         for column in &self.columns {
-            let part: f64 = column
-                .iter()
-                .zip(spreads)
-                .map(|(l, s)| l * (s / largest))
-                .sum();
-            sigma = det::hypot(sigma, part);
+            let terms = column.iter().zip(spreads).map(|(l, s)| l * (s / largest));
+            sigma = det::hypot(sigma, exact_sum(terms));
         }
         let sigma = largest * sigma;
         if sigma.is_finite() {
@@ -150,6 +142,22 @@ impl Correlation {
             Err(CorrelationRefused::Numbers)
         }
     }
+}
+
+/// The sum of `terms`, rounded only at its end: large ones that cancel leave the small ones, in
+/// whatever order they come. The parts kept do not overlap (J. R. Shewchuk, "Adaptive Precision
+/// Floating-Point Arithmetic and Fast Robust Geometric Predicates", 1997).
+fn exact_sum(terms: impl Iterator<Item = f64>) -> f64 {
+    let mut parts: Vec<f64> = Vec::new();
+    for term in terms {
+        let mut sum = term;
+        parts.retain_mut(|part| {
+            (sum, *part) = det::two_sum(sum, *part);
+            *part != 0.0
+        });
+        parts.push(sum);
+    }
+    parts.iter().sum()
 }
 
 /// The full symmetric matrix of the pairs, by rows.
@@ -194,25 +202,28 @@ fn own_rounding(columns: u32) -> f64 {
 }
 
 /// Factors a correlation matrix, the largest remaining diagonal first, until each one is at most
-/// `rounding` of the number of columns taken from it. Remainders further than `nothing` from what
-/// possible correlations leave refuse the matrix.
-fn factor(
-    mut rest: Vec<Vec<f64>>,
-    nothing: f64,
-    rounding: impl Fn(u32) -> f64,
-) -> Result<Correlation, CorrelationRefused> {
+/// the rounding of the number of columns taken from it.
+///
+/// A value varies together with another by no more than the variation it has left. While more than
+/// `nothing` is left, a matrix that asks for more, by more than `nothing`, is refused. Once no value
+/// has more than that left, its entries are of the size of their own rounding, and may contradict
+/// each other: each is then taken for the most that is possible.
+fn factor(mut rest: Vec<Vec<f64>>, nothing: f64) -> Result<Correlation, CorrelationRefused> {
     let size = rest.len();
     let mut taken = vec![0_u32; size];
     let mut columns = Vec::new();
+    // What is left within `nothing`, and what the columns of such remainders take from it.
+    let rounded = 2.0 * nothing;
     // A value whose variation is all accounted for has only zeros left in its row and column.
     for _ in 0..size {
+        let left: Vec<f64> = rest
+            .iter()
+            .enumerate()
+            .map(|(i, row)| row.get(i).copied().unwrap_or(0.0))
+            .collect();
         let mut pivot: Option<(usize, f64)> = None;
-        for (i, (row, count)) in rest.iter().zip(&taken).enumerate() {
-            let left = row.get(i).copied().unwrap_or(0.0);
-            if left < -nothing {
-                return Err(CorrelationRefused::Impossible(i));
-            }
-            if left > rounding(*count) && pivot.is_none_or(|(_, most)| left > most) {
+        for (i, (&left, count)) in left.iter().zip(&taken).enumerate() {
+            if left > own_rounding(*count) && pivot.is_none_or(|(_, most)| left > most) {
                 pivot = Some((i, left));
             }
         }
@@ -220,12 +231,20 @@ fn factor(
             break;
         };
         let root = largest.sqrt();
-        let column: Vec<f64> = rest
-            .get(k)
-            .into_iter()
-            .flatten()
-            .map(|entry| entry / root)
-            .collect();
+        let mut column = rest.get(k).cloned().unwrap_or_default();
+        for (i, (entry, &left)) in column.iter_mut().zip(&left).enumerate() {
+            let shared = *entry / root;
+            let (possible, shared) = if largest > nothing {
+                (shared * shared - left <= nothing, shared)
+            } else {
+                let most = left.max(0.0).sqrt();
+                (entry.abs() <= rounded, shared.clamp(-most, most))
+            };
+            if !possible {
+                return Err(CorrelationRefused::Impossible(i));
+            }
+            *entry = shared;
+        }
         for (i, (row, a)) in rest.iter_mut().zip(&column).enumerate() {
             for (j, (entry, b)) in row.iter_mut().zip(&column).enumerate() {
                 *entry = if i == k || j == k {
@@ -242,7 +261,7 @@ fn factor(
     }
     // Values with no variation of their own left cannot still vary together.
     for (i, row) in rest.iter().enumerate() {
-        if row.iter().any(|entry| entry.abs() > nothing) {
+        if row.iter().any(|entry| entry.abs() > rounded) {
             return Err(CorrelationRefused::Impossible(i));
         }
     }
@@ -324,8 +343,9 @@ mod tests {
     }
 
     /// B and C each miss a correlation of 1 with A by 1e-14, so with each other by at most 4e-14 (twice
-    /// the angle). 6e-14 contradicts that in the last digits, as rounded correlations do: the three
-    /// count as one value.
+    /// the angle). 6e-14 contradicts that in the last digits, as rounded correlations do, and is taken
+    /// for 4e-14: `B - C` has the spread `sqrt(2 * 4e-14)`. A correlation is rounded by 1.1e-16, which
+    /// is 1 % of 1e-14.
     #[test]
     fn a_contradiction_in_the_last_digits_is_rounding() {
         let pairs = [
@@ -333,15 +353,27 @@ mod tests {
             (0, 2, 1.0 - 1e-14),
             (1, 2, 1.0 - 6e-14),
         ];
-        assert_eq!(Correlation::new(3, &pairs).unwrap().sources(), 1);
+        let sigma = Correlation::new(3, &pairs)
+            .unwrap()
+            .sum_sigma(&[0.0, 1.0, -1.0])
+            .unwrap();
+        assert!((sigma / 8e-14_f64.sqrt() - 1.0).abs() < 1e-2, "{sigma:e}");
     }
 
-    /// Of three values that are the same but for their size, the two large ones cancel: 1 is left.
+    /// Of five values that are the same but for their size, the large ones cancel: 1 is left, in
+    /// whatever order they come.
     #[test]
     fn large_spreads_that_cancel_leave_the_small_one() {
-        let same = Correlation::new(3, &[(0, 1, 1.0), (0, 2, 1.0), (1, 2, 1.0)]).unwrap();
-        let sigma = same.sum_sigma(&[1e200, -1e200, 1.0]).unwrap();
-        assert!((sigma - 1.0).abs() < 1e-15, "{sigma}");
+        let pairs: Vec<_> = (0..5)
+            .flat_map(|i| (0..i).map(move |j| (i, j, 1.0)))
+            .collect();
+        let same = Correlation::new(5, &pairs).unwrap();
+        let mut spreads = [1e200, 1e100, 1.0, -1e200, -1e100];
+        for _ in 0..5 {
+            let sigma = same.sum_sigma(&spreads).unwrap();
+            assert!((sigma - 1.0).abs() < 1e-15, "{spreads:?}: {sigma}");
+            spreads.rotate_left(1);
+        }
     }
 
     /// Correlations made from known directions are possible by construction, whatever their
