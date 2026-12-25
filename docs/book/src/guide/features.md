@@ -820,8 +820,8 @@ beyond the tolerance (a small change on a large face leaves the face alone), or,
 with none, the face with the largest share.
 That is one undo step; without `color` the command changes nothing.
 
-Large bodies are sampled more coarsely, at about `max_points` (eight million) points each, not
-counting the points on the edges of the faces, which come on top;
+Large bodies are sampled more coarsely, at about `max_points` (two million, or eight million for a
+mesh body) points each, not counting the points on the edges of the faces, which come on top;
 `sampling.spacing_mm` says what was used and `sampling.points_a` and `points_b` how many points
 each surface was read at, and a larger `max_points` (up to 50 million) samples them finer, at the
 cost of time.

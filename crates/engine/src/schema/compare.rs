@@ -32,8 +32,9 @@ pub struct CompareParams {
     #[serde(default, deserialize_with = "spacing")]
     #[schemars(schema_with = "spacing_schema")]
     pub spacing: Option<f64>,
-    /// About the most samples per body: 10 000 to 50 million (default 8 million). On a B-rep it
-    /// counts the samples that stand for an area; those of the faces' edges come on top.
+    /// About the most samples per body: 10 000 to 50 million (default 2 million, 8 million for a
+    /// mesh body). On a B-rep it counts the samples that stand for an area; those of the faces'
+    /// edges come on top.
     #[serde(default, deserialize_with = "max_points")]
     #[schemars(schema_with = "max_points_schema")]
     pub max_points: Option<f64>,

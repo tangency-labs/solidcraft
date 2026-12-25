@@ -35,7 +35,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.compare", "Com
     .params(
     "a, b: body names (default: the two selected bodies, or the design's only two), in world placement; tolerance?: mm (0.001 to 10, default 0.01): \
      surfaces closer than this agree; spacing?: mm (0.01 to 1000, default 0.5): the largest piece of a face sampled as one point, coarser for a body that \
-     would need more than max_points? (10 000 to 50 million, default 8 million) samples; max_regions? (1 to 1000, default 50): the most regions listed \
+     would need more than max_points? (10 000 to 50 million, default 2 million, 8 million for a mesh body) samples; max_regions? (1 to 1000, default 50): the most regions listed \
      and measured, chosen by the volume their surfaces suggest; the rest are counted in unlisted_regions; color?: true | {only_in_a?, only_in_b?: \"#rrggbb\"} \
      (colours the faces that hold a region, red where only a has material and green where only b has: the faces mostly beyond the tolerance, else the \
      one with the largest share; an undo step); measure_regions?: (default true) false skips the exact cuts a − b and b − a, so the regions' \
@@ -216,6 +216,12 @@ impl MeshBody {
 /// What [`compare_surfaces`] found: the comparison, how many points each surface was read at,
 /// and what each was read without.
 type Compared = (compare::Comparison, [usize; 2], [Gaps; 2]);
+
+/// The points a B-rep is read at, at most about, when `max_points` does not say: a 700 mm cube one
+/// every 1.2 mm. A mesh body takes [`CompareOptions::default`]'s four times as many: its samples
+/// are the corners and centres of triangles, several to a square of the spacing, where a face
+/// gives one.
+const MAX_POINTS: usize = 2_000_000;
 
 /// Points of a surface held at once, about: each part of them is measured, and all but those that
 /// deviate are dropped ([`compare::Taken`]) before the next is read, so the memory a comparison
@@ -842,7 +848,8 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.compare";
     let tolerance = number(cmd, p, "tolerance", 0.01, 0.001..=10.0)?;
     let spacing = number(cmd, p, "spacing", 0.5, 0.01..=1000.0)?;
-    let max_points = number(cmd, p, "max_points", 8e6, 1e4..=5e7)? as usize;
+    let points = |default: usize| -> Result<usize> { Ok(number(cmd, p, "max_points", default as f64, 1e4..=5e7)? as usize) };
+    let (of_faces, of_mesh) = (points(MAX_POINTS)?, points(CompareOptions::default().max_points)?);
     let max_regions = number(cmd, p, "max_regions", 50.0, 1.0..=1000.0)? as usize;
     let colors = colours(cmd, p)?;
     let measure_regions = match p.get("measure_regions") {
@@ -856,7 +863,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     if caller_cancelled() {
         return Err(crate::EngineError::Cancelled(cmd.into()));
     }
-    let options = CompareOptions { tolerance, spacing, max_points, max_regions, ..CompareOptions::default() };
+    let options = CompareOptions { tolerance, spacing, max_points: of_mesh, max_regions, ..CompareOptions::default() };
     let each = |n: usize, job: &(dyn Fn(usize) + Sync)| {
         let jobs: Vec<usize> = (0..n).collect();
         solidcraft_kernel::for_each_on_threads(&jobs, 16, |i| job(*i));
@@ -875,7 +882,8 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             (c, read, [Gaps::default(); 2])
         }
         _ => {
-            let Some(found) = compare_surfaces(cmd, [&surfaces[0], &surfaces[1]], [max_points; 2], &options, &each)? else {
+            let max = surfaces.each_ref().map(|s| if s.mesh_body.is_some() { of_mesh } else { of_faces });
+            let Some(found) = compare_surfaces(cmd, surfaces.each_ref(), max, &options, &each)? else {
                 return Err(crate::EngineError::Cancelled(cmd.into()));
             };
             found
