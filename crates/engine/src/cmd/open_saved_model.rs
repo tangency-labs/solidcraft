@@ -1448,9 +1448,12 @@ fn keep_bodies(
     }
     // Rebuilt bodies that are a saved one under another name, by the saved one: where the rebuild
     // finds a body more, those after it are named one on, and the last has no saved body of its name
-    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055).
+    // to be replaced by. Kept as well as the saved one, it would be in the design twice (#39055). Not
+    // what a failing step had used up, which is taken away below and said: the tool of an Intersect
+    // that lies in its target is the saved body (#39700).
     let mut renamed: BTreeMap<&str, Vec<String>> = BTreeMap::new();
-    for extra in rebuilt.bodies.iter().filter(|b| saved_state.body(&b.name).is_none() && linked_component(&before.doc, b).is_none()) {
+    let extra = |b: &&ModelBody| saved_state.body(&b.name).is_none() && !all_used.contains(&b.name) && linked_component(&before.doc, b).is_none();
+    for extra in rebuilt.bodies.iter().filter(extra) {
         if let Some((body, ..)) = candidates.iter().find(|(body, ..)| difference(body, Some(extra)).is_none()) {
             renamed.entry(body.name.as_str()).or_default().push(extra.name.clone());
         }
