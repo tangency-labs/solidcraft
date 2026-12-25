@@ -1052,7 +1052,14 @@ pub(crate) fn lay_text_with_missing_in(
     let lift = style.vertical_align.shift(text.split('\n').count(), height, pitch, metrics.descent(height)?);
 
     let lacking: BTreeSet<char> = text.split('\n').flat_map(|line| metrics.missing(line)).filter(|ch| is_complex_script(*ch)).collect();
-    let (other_data, found) = sketch_fallback_faces(dirs, &lacking, style);
+    let (mut other_data, mut found) = sketch_fallback_faces(dirs, &lacking, style);
+    // A diameter copied from a dimension or imported from DXF needs the same outline offline.
+    // Only installed fallbacks can vary between computers and trigger a saved-font warning.
+    let system_faces = other_data.len();
+    if text.contains('⌀') && metrics.is_missing('⌀') {
+        other_data.push(crate::fonts::drawing_symbols());
+        found.insert('⌀', other_data.len());
+    }
     let mut unresolved_complex = lacking.iter().any(|ch| !found.contains_key(ch));
     let other_metrics = other_data.iter().map(|d| TextMetrics::new(d, style)).collect::<Result<Vec<_>>>()?;
     let mut faces = vec![&metrics];
@@ -1088,7 +1095,7 @@ pub(crate) fn lay_text_with_missing_in(
         let start = style.align.start(laid.width);
         let mut line_missing: Vec<(usize, char)> = Vec::new();
         for run in &laid.runs {
-            if run.face != 0 {
+            if run.face != 0 && run.face <= system_faces {
                 used_fallback = true;
             }
             let (face_metrics, face_scale, face_shear) = (faces[run.face], scales[run.face], shears[run.face]);

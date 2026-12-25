@@ -454,6 +454,9 @@ pub enum HeldSplitTool<'a> {
         curves: &'a [Vec<crate::Seg2>],
         /// The direction they are swept along.
         along: Option<crate::Vec3>,
+        /// Which segments carry on the one before as one curve, as
+        /// [`crate::SplitTool::Curves`] says.
+        one_curve: &'a [Vec<bool>],
     },
     /// Curves in space, each swept along its own direction, as [`crate::SplitTool::Curves3d`]
     /// says.

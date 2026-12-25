@@ -2751,6 +2751,8 @@ mod tests {
             texts("{\\fArial|b1;Hello} \\Sx^y;\\P50%%d"),
             vec!["Hello x/y\n50\u{b0}".to_string(), "{\\fArial|b1;Hello} \\Sx^y;\n50%%d".to_string()]
         );
+        assert_eq!(texts(r"%%c6 %%C8 \U+2300 Ø ∅"), ["⌀6 ⌀8 ⌀ Ø ∅", "⌀6 ⌀8 ⌀ Ø ∅"]);
+        assert_eq!(texts(r"%%%c %%d\P%%c6")[1], "%%%c %%d\n⌀6");
         // A code the decoder does not take is left as it was read before.
         assert_eq!(texts("\\Hbad\\Pnext")[0], "\\Hbad\nnext");
         // The layered reader reads the same text.
@@ -3619,7 +3621,7 @@ mod tests {
                 at: Vec2::new(2., 3.),
                 height: 1.,
                 angle_deg: 0.,
-                text: "  ° ± ∅ 中  ".into(),
+                text: "  ° ± ⌀ 中  ".into(),
                 horizontal: crate::DxfTextHorizontalAlignment::Left,
                 vertical: crate::DxfTextVerticalAlignment::Baseline,
             }

@@ -133,6 +133,8 @@ mod normal_drop;
 mod offset_bent_sheet;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_keeps_rounds.rs"]
+mod offset_keeps_rounds;
 #[path = "../offset_over_features.rs"]
 mod offset_over_features;
 #[path = "../offset_split_step.rs"]

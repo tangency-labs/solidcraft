@@ -123,11 +123,8 @@ impl Form {
 /// An Insert Point chain on a mirrored Form: the chain as it is inserted, and its mirror image.
 /// Where the chain and its image ask for a point on the same edge, the point goes midway between
 /// the two requests, as two moved partners meet at their mean: that is the middle of an edge that
-/// crosses the mirror plane.
+/// crosses the mirror plane. `Form::insert_points` refuses circular symmetry before this.
 pub(super) fn mirrored_chain(records: &[InsertRecord], symmetry: &Symmetry) -> Result<[Vec<InsertRecord>; 2]> {
-    if symmetry.circular.is_some() {
-        return Err(error("Insert Point supports mirror symmetry only; turn circular symmetry off first"));
-    }
     // A request on the mirrored edge, measured from that edge's lower point as every request is.
     let image = |(edge, fraction): InsertRecord| -> Result<InsertRecord> {
         let [Some(&a), Some(&b)] = loop_key(edge).map(|id| symmetry.partners.get(id)) else {

@@ -656,8 +656,14 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
+        // Circular symmetry has one chain per sector, which Insert Point does not insert.
+        if self.symmetry.as_ref().is_some_and(|symmetry| symmetry.circular.is_some()) {
+            return Err(error(
+                "Insert Point supports mirror symmetry only: turn circular symmetry off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
+            ));
+        }
         if !(2..=32).contains(&records.len()) {
-            return Err(error("Insert Point needs 2..32 edge positions"));
+            return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
         let Some(symmetry) = &self.symmetry else { return self.insert_source_points(records, state, tolerance, false) };
         // Settling a mirror pair averages its fractions, so a position on an edge's end is refused before that.

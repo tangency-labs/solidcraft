@@ -737,6 +737,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             continuity: _,
             rails_leaning: _,
             measured_spacing: _,
+            measured_ends: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()
@@ -1358,6 +1359,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: which file colour shows over a material's look.
         file_materials: _,
         print_faces,
+        // Read only by Use Rebuilt Body: no feature's geometry depends on it.
+        kept_faces: _,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
         // Display only: no feature's geometry depends on it.

@@ -5864,6 +5864,93 @@ fn a_ball_on_the_end_of_a_slightly_tilted_tube_joins_or_is_refused() {
     }
 }
 
+/// #38227: four cylinders of radius 2 and length 20, their level axes turned half a degree from
+/// one to the next, their heights a few nanometres apart. Joining the fourth onto the other
+/// three gave the fourth alone. At height `z` each cylinder cuts a rectangle 20 long and
+/// `2 sqrt(4 - (z - z_i)^2)` wide; the area of the rectangles' union, taken exactly from the
+/// pieces of their sides that lie in no other rectangle, integrated over `z = z0 + 2 sin u` by
+/// Simpson's rule (1000 and 4000 intervals agree to 3e-7) gives the volumes of the first one,
+/// two, three and four below. Joined one at a time or all in one call, they have it or are
+/// refused: this union can stop earlier, where a crossing of two nearly level sides is left open,
+/// and then nothing is lost. (The engine's test of the same rods joins them in turn.)
+#[test]
+fn four_nearly_coplanar_cylinders_join_whole_or_are_refused() {
+    all_fixes();
+    // (base centre, level axis)
+    let placed: [([f64; 3], [f64; 2]); 4] = [
+        (
+            [
+                -1.567_280_050_326_156_6,
+                14.911_673_600_635_213,
+                24.089_991_141_275_76,
+            ],
+            [-0.994_521_895_368_273_2, -0.104_528_463_267_654_54],
+        ),
+        (
+            [
+                -1.697_515_297_432_162,
+                14.898_900_552_125_38,
+                24.089_993_598_526_79,
+            ],
+            [-0.993_571_855_676_587_2, -0.113_203_213_767_909_01],
+        ),
+        (
+            [
+                -1.827_613_421_163_259_8,
+                14.884_716_838_369_858,
+                24.089_995_486_012_096,
+            ],
+            [-0.992_546_151_641_322_4, -0.121_869_343_405_143_95],
+        ),
+        (
+            [
+                -1.957_561_707_107_690_7,
+                14.869_157_387_676_776,
+                24.089_996_906_220_733,
+            ],
+            [-0.991_444_861_373_810_7, -0.130_526_192_220_049_3],
+        ),
+    ];
+    let cylinder = |i: usize| {
+        let (base, [x, y]) = placed[i];
+        let body = solidcore_ops::make_cylinder([0.0; 3], 2.0, 20.0).unwrap();
+        // rows: the images of x, y and z, then the move
+        body.transform(&[
+            [-y, x, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [x, y, 0.0, 0.0],
+            [base[0], base[1], base[2], 1.0],
+        ])
+        .unwrap();
+        body
+    };
+    let want = [251.327_412, 259.784_425, 268.263_178, 276.761_183];
+    let check = |what: &str, u: &Body, want: f64| {
+        let v = volume(u);
+        assert!((v - want).abs() <= 1e-6 * want, "{what}: {v}, want {want}");
+        assert_eq!(u.solid_count().unwrap(), 1, "{what}");
+    };
+
+    match union_all((0..4).map(cylinder).collect()) {
+        Ok(u) => check("all at once", &u, want[3]),
+        Err(e) => println!("all at once: refused: {e}"),
+    }
+
+    let mut so_far = cylinder(0);
+    for (i, &volume_so_far) in want.iter().enumerate().skip(1) {
+        match union_copies(&so_far, &cylinder(i)) {
+            Ok(Some(u)) => so_far = u,
+            Ok(None) => panic!("an empty union of two solids"),
+            Err(e) => {
+                println!("one at a time, {i}: refused: {e}");
+                check("kept", &so_far, want[i - 1]);
+                break;
+            }
+        }
+        check("one at a time", &so_far, volume_so_far);
+    }
+}
+
 #[test]
 fn truly_empty_differences_and_intersections_are_not_refuted() {
     all_fixes();

@@ -420,6 +420,20 @@ pub enum SweptSurface {
     },
 }
 
+/// What one reading of the faces says of itself ([`Assembly::finish`]).
+#[derive(Default)]
+struct Reading {
+    /// The file faces a refusal names (each whose pcurves failed, up to
+    /// [`MAX_NAMED_FAILURES`], or the one the record check disagrees on).
+    named: Vec<u64>,
+    /// The file face a loop of no (u, v) area refuses.
+    empty: Vec<u64>,
+    /// Faces completed as the rest of a spindle torus's inner sheet that could be patches.
+    completed: Vec<u64>,
+    /// Those faces, and the ones read as patches, in shells whose volume has the wrong sign.
+    inside_out: Vec<u64>,
+}
+
 /// Faces, edges and vertices being assembled into a record ([`Assembly::finish`]).
 #[derive(Clone)]
 pub struct Assembly<'t> {
@@ -461,6 +475,12 @@ pub struct Assembly<'t> {
     pub(crate) sides_in_vertices: usize,
     /// Faces on a closed spline patch whose seam was moved off them ([`reseam`]).
     pub(crate) reseamed: HashSet<usize>,
+    /// Faces on a spindle torus's inner sheet, by origin, that are not to be read as the rest of
+    /// the sheet: the second reading of [`Self::finish`].
+    read_as_patch: Vec<u64>,
+    /// Faces read as the rest of such a sheet whose loops would as well bound a patch turned
+    /// over, by origin.
+    completed_either_way: Vec<u64>,
     /// Edges added with their vertices at the other ends of their intervals, turned round
     /// ([`Assembly::add_edge`]).
     pub(crate) edges_turned: usize,
@@ -514,6 +534,8 @@ impl<'t> Assembly<'t> {
             patches_extended: 0,
             sides_in_vertices: 0,
             reseamed: HashSet::new(),
+            read_as_patch: Vec::new(),
+            completed_either_way: Vec::new(),
             edges_turned: 0,
             splines_closed: 0,
             points_unfolded: 0,
@@ -1286,16 +1308,45 @@ impl<'t> Assembly<'t> {
     /// sliver the refusal does not name reads, and is kept; a refusal that names none stands.
     /// So does the refusal where the read after a face of no area is left out (its edges not one
     /// pair, or none long) is refused again: it stays the first read's.
-    pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
-        if !self.has_slivers()? {
-            return self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new());
+    ///
+    /// A face on a spindle torus's inner sheet beside a face that is no hole's wall can be the
+    /// rest of the sheet or a patch of it with its `same_sense` taken from out of the tube. It is read as the rest first. Where the sign of the
+    /// volume of its shell, so read, is certified to be the wrong one, or that reading is
+    /// refused, it is read once more with those faces as patches, and that reading is taken
+    /// where no shell of it has the wrong sign. All such faces of the wrong shells are turned
+    /// together: the sign of a volume does not say which of them to turn.
+    pub fn finish(self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
+        let mut reading = Reading::default();
+        if !self.has_spindle_inner_sheet() {
+            return self.finish_slivers(item, name, shells, kind, &mut reading);
         }
-        let (mut named, mut empty) = (Vec::new(), Vec::new());
-        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named, &mut empty) {
+        let first = self.clone().finish_slivers(item, name.clone(), shells.clone(), kind, &mut reading);
+        let patches = match &first {
+            Ok(_) => reading.inside_out,
+            Err(_) => reading.completed,
+        };
+        if patches.is_empty() {
+            return first;
+        }
+        let mut second = self;
+        second.read_as_patch = patches;
+        let mut reading = Reading::default();
+        match second.finish_slivers(item, name, shells, kind, &mut reading) {
+            Ok(solid) if reading.inside_out.is_empty() => Ok(solid),
+            Ok(_) | Err(_) => first,
+        }
+    }
+
+    /// [`Self::finish`] of one reading of the faces.
+    fn finish_slivers(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, reading: &mut Reading) -> R<Solid> {
+        if !self.has_slivers()? {
+            return self.finish_as_given(item, name, shells, kind, reading);
+        }
+        let refusal = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, reading) {
             Ok(solid) => return Ok(solid),
             Err(m) => m,
         };
-        let (shells, dropped) = self.collapse_slivers(shells, &named, &empty)?;
+        let (shells, dropped) = self.collapse_slivers(shells, &reading.named, &reading.empty)?;
         if dropped.is_empty() {
             return Err(refusal);
         }
@@ -1306,7 +1357,7 @@ impl<'t> Assembly<'t> {
         let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
         let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
         note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
-        let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
+        let mut solid = match self.finish_as_given(item, name, shells, kind, reading) {
             Ok(solid) => solid,
             Err(_) if wide => return Err(refusal),
             Err(e) => return Err(e),
@@ -1315,18 +1366,28 @@ impl<'t> Assembly<'t> {
         Ok(solid)
     }
 
+    /// Notes in `reading` the faces that could be read either way, in shells of a solid whose
+    /// volume has the certified sign its place rules out: positive for a void, negative for any
+    /// other. A sign that is not certified (a volume near zero) says nothing. The estimate
+    /// ([`crate::kernel::shell_volume_estimate`]) is not asked: it leaves out the sides of a
+    /// completed face at its poles.
+    fn note_inside_out(&self, brep: &Brep, shells: &[Vec<(u32, bool)>], kind: Kind, reading: &mut Reading) {
+        for (k, shell) in shells.iter().enumerate() {
+            let held: Vec<u64> = shell
+                .iter()
+                .filter_map(|(f, _)| self.faces.get(*f as usize).map(|face| face.origin))
+                .filter(|o| self.completed_either_way.contains(o) || self.read_as_patch.contains(o))
+                .collect();
+            let cavity = kind == Kind::Voids && k > 0;
+            if !held.is_empty() && crate::kernel::shell_volume_positive(brep, k).is_ok_and(|positive| positive == cavity) {
+                reading.inside_out.extend(held);
+            }
+        }
+    }
+
     /// [`Self::finish`] with the faces as the reader gave them. The file faces a refusal names
-    /// (each whose pcurves failed, up to [`MAX_NAMED_FAILURES`], or the one the record check
-    /// disagrees on) are added to `named`, and the one a loop of no (u, v) area refuses to `empty`.
-    fn finish_as_given(
-        mut self,
-        item: u64,
-        name: String,
-        shells: Vec<Vec<(u32, bool)>>,
-        kind: Kind,
-        named: &mut Vec<u64>,
-        empty: &mut Vec<u64>,
-    ) -> R<Solid> {
+    /// are added to `reading`'s `named`, and the one a loop of no area refuses to its `empty`.
+    fn finish_as_given(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind, reading: &mut Reading) -> R<Solid> {
         let mut notes = Vec::new();
         let mut shells = shells;
         let before_shells = shells.clone();
@@ -1378,6 +1439,8 @@ impl<'t> Assembly<'t> {
         // A face on a sphere or torus that is the rest of it round a patch its loop bounds gets
         // the surface's seams, its loop a hole in it.
         let outsides = self.complete_outsides(&shells)?;
+        reading.completed.clone_from(&self.completed_either_way);
+        reading.inside_out.clear();
         if outsides > 0 {
             notes.push(format!("{outsides} faces on a sphere or torus that are the outside of their loops given the surface's seams"));
         }
@@ -1542,7 +1605,7 @@ impl<'t> Assembly<'t> {
                     let origin = self.faces.get(fi).map_or(0, |f| f.origin);
                     if failed_faces.len() < MAX_NAMED_FAILURES {
                         failed_faces.push(format!("face #{origin}"));
-                        named.push(origin);
+                        reading.named.push(origin);
                     }
                     first_failure.get_or_insert_with(|| format!("face #{origin}: {m}"));
                     pcs.push(Vec::new());
@@ -1856,6 +1919,10 @@ impl<'t> Assembly<'t> {
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
         let mut sides_known = false;
+        // Sides the shell repair made relative say nothing of how the faces were read.
+        if !reoriented && matches!(kind, Kind::Solid | Kind::Voids) {
+            self.note_inside_out(&brep, &shells, kind, reading);
+        }
         if reoriented {
             // Parity fixes relative sides only. Every shell's absolute side is then certified,
             // including a cavity's: the traversal's starting face may itself be reversed, and a
@@ -1953,7 +2020,7 @@ impl<'t> Assembly<'t> {
             // volume.
             if let Some(f) = face_with_trim_past_range(&brep) {
                 if let Some(o) = face_origin.get(f) {
-                    named.push(*o);
+                    reading.named.push(*o);
                 }
                 return Err(format!(
                     "the seams of faces on closed surfaces were not completed ({why}), and a trim of face {f} lies wholly past its surface's range"
@@ -1989,9 +2056,9 @@ impl<'t> Assembly<'t> {
             if let Record::Face(f) | Record::Use { face: f, .. } | Record::VertexLoop { face: f, .. } | Record::Loop { face: f, .. } = e.record
                 && let Some(o) = face_origin.get(f as usize)
             {
-                named.push(*o);
+                reading.named.push(*o);
                 if matches!(e.problem, solidcore_ops::record_check::Problem::Empty { .. }) {
-                    empty.push(*o);
+                    reading.empty.push(*o);
                 }
             }
             disagreement(&e, &face_origin)
