@@ -2237,15 +2237,15 @@ mod tests {
         let beside = [line([1.0, 0.0], q[0]), line([r, -r], q[1])];
         let cavity = Wall::new(side, beside, q, 1e-3).unwrap();
         let body = Wall::new(side.flipped(), beside.map(Section::flipped), q, 1e-3).unwrap();
-        let grown = body.flipped();
         assert_eq!((cavity.reentrant, body.reentrant), (0, 1));
+        assert!(!body.closes(1.0, 1e-6, 1e-3), "the body inset");
+        let grown = body.flipped();
         assert_eq!(grown.reentrant, 0);
         for wall in [cavity, grown] {
             let (at, _) = wall.event(2.0, 1e-6).unwrap();
             assert!((at - r).abs() < 1e-9, "{at}");
             assert!(wall.closes(1.0, 1e-6, 1e-3) && !wall.closes(0.5, 1e-6, 1e-3));
         }
-        assert!(!body.closes(1.0, 1e-6, 1e-3), "the body inset");
     }
 
     /// The short piece of a second hole's wall between a pocket's side and the first hole.
