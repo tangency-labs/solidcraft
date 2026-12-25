@@ -10,6 +10,7 @@ mod solidcraft_fixes;
 use std::f64::consts::PI;
 
 use solidcore::kernel::Kernel;
+use solidcore::math::det;
 use solidcore::surface::face_surface::analytic_label;
 use solidcore_ops::{prism::extrude_planar_regions, session, Body, CheckLevel};
 use solidcore_record::brep::Surface;
@@ -18,8 +19,13 @@ use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 const ROOT: f64 = 58.3;
 const TIP: f64 = 64.9;
 
+fn radians(degrees: f64) -> f64 {
+    degrees * PI / 180.0
+}
+
+#[allow(clippy::disallowed_methods)] // the test's own construction
 fn at(r: f64, a: f64) -> Vec2 {
-    Vec2::new(r * a.cos(), r * a.sin())
+    Vec2::new(r * det::cos(a), r * det::sin(a))
 }
 
 fn arc(radius: f64, start: f64, sweep: f64) -> Seg2 {
@@ -34,7 +40,7 @@ fn arc(radius: f64, start: f64, sweep: f64) -> Seg2 {
 /// `teeth` teeth: a tip arc over 0.31 of the pitch, a root arc of `root_deg` degrees midway
 /// between two tips, and the straight flanks that join them.
 fn wheel(teeth: u32, root_deg: f64) -> Region2 {
-    let (pitch, root) = (2.0 * PI / f64::from(teeth), root_deg.to_radians());
+    let (pitch, root) = (2.0 * PI / f64::from(teeth), radians(root_deg));
     let tip = pitch * 0.31;
     let mut segs = Vec::new();
     for k in 0..teeth {
@@ -59,16 +65,18 @@ fn wheel(teeth: u32, root_deg: f64) -> Region2 {
 }
 
 /// The section by its corners' polygon and the segment each arc adds.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn wheel_area(teeth: u32, root_deg: f64) -> f64 {
-    let (pitch, root) = (2.0 * PI / f64::from(teeth), root_deg.to_radians());
+    let (pitch, root) = (2.0 * PI / f64::from(teeth), radians(root_deg));
     let tip = pitch * 0.31;
     let flank = (pitch - tip - root) / 2.0;
-    f64::from(teeth) * (TIP * TIP * tip + ROOT * ROOT * root + 2.0 * TIP * ROOT * flank.sin()) / 2.0
+    f64::from(teeth) * (TIP * TIP * tip + ROOT * ROOT * root + 2.0 * TIP * ROOT * det::sin(flank))
+        / 2.0
 }
 
 /// One arc of `sweep_deg` degrees from `start_deg` and three lines behind it.
 fn pad(r: f64, start_deg: f64, sweep_deg: f64) -> Region2 {
-    let (a, w) = (start_deg.to_radians(), sweep_deg.to_radians());
+    let (a, w) = (radians(start_deg), radians(sweep_deg));
     let inner = 0.93 * r;
     let line = |a, b| Seg2::Line { a, b };
     Region2 {
@@ -98,8 +106,10 @@ fn extruded(region: Region2) -> Body {
 
 /// The radii of the body's curved walls, each a cylinder of the record or proved one.
 fn cylinders(body: &Body, what: &str) -> Vec<f64> {
-    let mut k = Kernel::default();
-    k.fixes = solidcraft_fixes::solidcraft_fixes();
+    let k = Kernel {
+        fixes: solidcraft_fixes::solidcraft_fixes(),
+        ..Kernel::default()
+    };
     let (record, _) = body.to_record().unwrap();
     let mut radii = Vec::new();
     for face in &record.faces {
