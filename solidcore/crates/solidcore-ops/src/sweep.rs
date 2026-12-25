@@ -109,6 +109,8 @@ type Out<T> = std::result::Result<T, Error>;
 
 pub mod birail;
 pub mod centerline;
+mod common_knots;
+pub use common_knots::on_united_knots;
 pub mod controlled;
 pub mod railed;
 mod record;
@@ -523,7 +525,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
     for c in curves {
         let piece = match c {
             Curve::Line { start, end } => {
-                reals += 6;
+                reals = reals.saturating_add(flat_len(c));
                 PathPiece::of_curve(line(*start, *end)?)
             }
             Curve::Arc {
@@ -534,7 +536,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 start,
                 end,
             } => {
-                reals += 12;
+                reals = reals.saturating_add(flat_len(c));
                 if ![*radius, *start, *end].iter().all(|x| x.is_finite()) {
                     return Err(Error::Argument);
                 }
@@ -549,9 +551,7 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
                 knots,
             } => {
                 // (the degree, the counts and the knots are checked by `nurbs`)
-                reals = reals
-                    .saturating_add(points.len().saturating_mul(5))
-                    .saturating_add(knots.len());
+                reals = reals.saturating_add(flat_len(c));
                 if reals > FLAT_MAX_LEN {
                     return Err(Error::Argument);
                 }
@@ -565,6 +565,18 @@ fn parse(k: &Kernel, curves: &[Curve]) -> Out<Made> {
         made.pieces.push(piece);
     }
     Ok(made)
+}
+
+/// The reals [`parse`] counts for `c` against [`FLAT_MAX_LEN`]: a line's two points, an arc's
+/// twelve numbers, a NURBS curve's points (four numbers each, and one more) and knots.
+fn flat_len(c: &Curve) -> usize {
+    match c {
+        Curve::Line { .. } => 6,
+        Curve::Arc { .. } => 12,
+        Curve::Nurbs { points, knots, .. } => {
+            points.len().saturating_mul(5).saturating_add(knots.len())
+        }
+    }
 }
 
 /// The kernel's curves of a curve list, as [`parse`] makes them, for the families outside this
@@ -2870,7 +2882,11 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// take parameters of their own, and their seams part (tangency-labs/solidcraft#14048). The skin
 /// joins each section's curves into one, each over its own parameter span, so a line is first a
 /// NURBS line and every B-spline is reparameterised onto [0, 1] (the same curve): the sections
-/// then join at the same knots. The sources are the kernel's trace of the skin
+/// then join at the same knots. Each column of non-rational B-splines (curve `k` of every
+/// section) is first put on the knots its curves need rather than the exact union of theirs,
+/// each curve within the kernel's approximation tolerance of itself and its ends and end
+/// tangents kept (tangency-labs/solidcraft#34057, `common_knots`); the curves as given where
+/// that changes nothing, is not proved, or the skin on it fails. The sources are the kernel's trace of the skin
 /// (`create_skin_primitive_with_sources`): a curve with a kink of its own runs along several
 /// faces, curves that continue each other at the same speed can share one, and a closed section
 /// the skin turns to match its neighbour gives a face other curves there than in the others.
@@ -3030,40 +3046,48 @@ fn skinned_sheet(
     {
         return Err(Error::Argument);
     }
-    let all: Vec<Curve> = sections.iter().flatten().map(nurbs_line).collect();
-    let made = run(
-        "loft_sheet",
-        |k| -> solidcore::Result<Out<(Brep, Traced)>> {
-            let mut made = parsed!(parse(k, &all));
-            let unit = Extent1d::from_min_max(0.0, 1.0);
-            for c in &mut made.curves {
-                if matches!(c.kind(), CurveKind::BSpline(_)) {
-                    c.edit_parameterization(k, &unit)?;
+    let rows: Vec<Vec<Curve>> = sections
+        .iter()
+        .map(|s| s.iter().map(nurbs_line).collect())
+        .collect();
+    let made = run("loft_sheet", |k| {
+        // each column on the knots its curves need, not the exact union of theirs (#34057);
+        // the rows as given where that fails
+        common_knots::with_common_knots(
+            k,
+            &rows,
+            |k, all| -> solidcore::Result<Out<(Brep, Traced)>> {
+                let mut made = parsed!(parse(k, all));
+                let unit = Extent1d::from_min_max(0.0, 1.0);
+                for c in &mut made.curves {
+                    if matches!(c.kind(), CurveKind::BSpline(_)) {
+                        c.edit_parameterization(k, &unit)?;
+                    }
                 }
-            }
-            let counts = vec![n; sections.len()];
-            let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
-                k,
-                &counts,
-                &made.refs(),
-                degree as usize,
-                false,
-                ends,
-                starts,
-            ) {
-                Ok(r) => r,
-                Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
-            };
-            let traced = match sources {
-                SkinSources::Traced(faces) => Some(faces),
-                SkinSources::NotTraced { .. } => None,
-            };
-            let mut brep = skin.brep;
-            // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
-            solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
-            Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
-        },
-    )?;
+                let counts = vec![n; sections.len()];
+                let (skin, sources) = match create_skin_primitive_with_sources_and_ends(
+                    k,
+                    &counts,
+                    &made.refs(),
+                    degree as usize,
+                    false,
+                    ends,
+                    starts,
+                ) {
+                    Ok(r) => r,
+                    Err(e) => return Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
+                };
+                let traced = match sources {
+                    SkinSources::Traced(faces) => Some(faces),
+                    SkinSources::NotTraced { .. } => None,
+                };
+                let mut brep = skin.brep;
+                // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
+                solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
+                Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
+            },
+        )
+    })?;
     let (brep, traced) = made?;
     let body = Body::new(brep);
     let Some(traced) = traced else {
@@ -3205,7 +3229,7 @@ fn end_frames(
     homogeneous_spacing: bool,
 ) -> Result<[LoftEndFrame; 2]> {
     use solidcore::sweep::loft_end_frames::{loft_end_frames as frames, EndAt};
-    run(name, |k| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
+    let attempt = |k: &mut Kernel, all: &[Curve]| -> solidcore::Result<Out<[LoftEndFrame; 2]>> {
         let mut made = parsed!(parse(k, all));
         if unit {
             let range = Extent1d::from_min_max(0.0, 1.0);
@@ -3237,6 +3261,18 @@ fn end_frames(
         ) {
             Ok(f) => Ok(Ok(f.map(LoftEndFrame::of))),
             Err(e) => Ok(Err(argument_or_status(e))),
+        }
+    };
+    run(name, |k| {
+        if unit {
+            // the sheet's frames: its rows on the knots `loft_sheet` skins them on (#34057)
+            let rows: Vec<Vec<Curve>> = sections
+                .iter()
+                .map(|s| s.iter().map(nurbs_line).collect())
+                .collect();
+            common_knots::with_common_knots(k, &rows, attempt)
+        } else {
+            attempt(k, all)
         }
     })?
 }

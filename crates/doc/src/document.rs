@@ -4407,6 +4407,14 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// The sections' knots are united exactly, as designs saved before #34057 skinned them, so
+        /// their net and what was made on it (an Edit Face's field, which needs the net it was made
+        /// on to move a side) stay as they were (`format/pending/surface-loft-union-knots.rs`). Off
+        /// for a new surface loft and after an edit that changes its sections: each column of the
+        /// sections is then put on the knots its curves need within the kernel's approximation
+        /// tolerance.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        union_knots: bool,
         /// An end above g0 between two circles leaves at speeds measured between points on them
         /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
         /// loft saved before: its speeds are its control points', which crease it at the quarters,

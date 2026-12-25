@@ -19,6 +19,7 @@ pub mod crv_adv;
 pub mod crv_approx;
 pub mod crv_basic;
 pub mod crv_common;
+pub mod crv_common_knots;
 pub mod crv_deviation;
 pub mod crv_fit;
 pub mod crv_geom;

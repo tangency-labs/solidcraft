@@ -2064,6 +2064,11 @@ pub fn loft_shown(_sections: &[(Plane, Vec<Seg2>)], _joins: &[Vec<bool>], _rails
     refused("loft shown")
 }
 
+/// `crate::loft_on_united_knots`: `f`, whose lofts the stub build refuses anyway.
+pub fn loft_on_united_knots<R>(f: impl FnOnce() -> R) -> R {
+    f()
+}
+
 /// `crate::fillet` of `radius`, each edge whose round is too large for its faces tapered to
 /// fit instead, with the taper each edge took (`None`: the constant round).
 ///

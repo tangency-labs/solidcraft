@@ -996,7 +996,7 @@ fn unbroken(c: &Curve, op: &'static str) -> Result<()> {
 }
 
 /// The largest absolute coordinate of `c`'s control points.
-fn largest_coordinate(c: &Curve) -> f64 {
+pub(crate) fn largest_coordinate(c: &Curve) -> f64 {
     c.cpts().iter().fold(0.0_f64, |m, p| {
         m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
     })

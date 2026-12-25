@@ -5982,6 +5982,13 @@ mod imp {
     }
 }
 
+/// Runs `f` with the Surface Lofts it makes on this thread skinned on the exact union of their
+/// sections' knots, as before tangency-labs/solidcraft#34057 (`solidcore_ops::sweep::on_united_knots`):
+/// for a loft a design saved before then, so what was made on its net (an Edit Face) still finds it.
+pub fn loft_on_united_knots<R>(f: impl FnOnce() -> R) -> R {
+    solidcore_ops::sweep::on_united_knots(f)
+}
+
 /// The slab between offsets `lo` and `hi` of the part of face `face` of `body` under the
 /// `regions`' boxes (on the sketch `plane`, run through the body) on the side picked at `at`, so
 /// a pole elsewhere on a freeform face is not offset (#21347). The inner answer says why there is
