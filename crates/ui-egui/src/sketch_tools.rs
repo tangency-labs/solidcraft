@@ -125,6 +125,9 @@ thread_local! {
     /// Project to Surface's direction (#6994): along this sketch's normal (false, the default) or
     /// along the normal of each curve's own sketch (true).
     static SURFACE_ALONG_CURVES: Cell<bool> = const { Cell::new(false) };
+    /// Project to Surface's Past Edge (#34823): a curve that runs past the face's edge goes on
+    /// along the face's surface continued (true) or stops at the edge (false, the default).
+    static SURFACE_PAST_EDGE: Cell<bool> = const { Cell::new(false) };
     /// The points that snap lined the cursor up with, and where it went (#7828).
     static LINED: RefCell<Option<(Vec2, Vec<Lined>)>> = const { RefCell::new(None) };
     /// The points so far of the tool whose click is running, whether it is the Line tool, and
@@ -259,7 +262,12 @@ fn analysis(app: &mut SolveApp, cmd: &str, p: Value) {
     if let Some(m) = mark {
         MARKS.with(|k| k.borrow_mut().push(m));
     } else if cmd == "inspect.minimum_radius" {
-        app.set_status("Minimum radius: it is straight (no curvature)", false);
+        // A refused reading is not a straight face (#36576).
+        if v["unmeasured"].as_u64().is_some_and(|n| n > 0) {
+            app.set_status(tr!(app, "ui.minimum_radius_unmeasured").to_string(), true);
+        } else {
+            app.set_status("Minimum radius: it is straight (no curvature)", false);
+        }
     }
 }
 
@@ -517,7 +525,7 @@ pub(crate) fn comb_options() -> CombOptions {
 /// The combs shown, each as its teeth (foot, tip).
 #[cfg(test)]
 pub(crate) fn shown_combs(app: &SolveApp) -> Vec<Vec<[Vec3; 2]>> {
-    app.session.comb.as_ref().map(|v| v.teeth.clone()).unwrap_or_default()
+    app.session.comb().map(|v| v.teeth.clone()).unwrap_or_default()
 }
 
 /// Comb `picks` (the comb command's parameters for curves or edges; none: draw those shown
@@ -602,12 +610,38 @@ pub(crate) fn set_surface_along_curves(along: bool) {
     SURFACE_ALONG_CURVES.with(|c| c.set(along));
 }
 
+/// Whether Project to Surface continues a curve past the face's edge on the face's surface.
+pub(crate) fn surface_past_edge() -> bool {
+    SURFACE_PAST_EDGE.with(Cell::get)
+}
+
+/// Set Project to Surface's Past Edge: continue curves past the face's edge (true) or stop there.
+pub(crate) fn set_surface_past_edge(past: bool) {
+    SURFACE_PAST_EDGE.with(|c| c.set(past));
+}
+
 /// Curvature combs (`Session::comb`): teeth and the envelope through their tips.
-fn combs(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
-    let Some(shown) = &app.session.comb else { return };
+fn combs(app: &mut SolveApp, painter: &egui::Painter, proj: &Proj) {
+    if app.session.comb.is_none() {
+        return;
+    }
+    // The cached teeth are in world space and can be stale on moving bodies. Skip them
+    // on GPU motion frames so drawing needs no CPU placement or sampling until motion ends.
+    if crate::viewport::joint_motions::world(app).is_some() {
+        return;
+    }
     // The teeth are the design's: not while a value is typed and the sketch is drawn at it.
     if crate::dim_view::preview_world(app).is_some() {
         return;
+    }
+    let Some(shown) = app.session.comb() else { return };
+    // A message with an Undo button stays until it is read: the notice waits for it.
+    if !app.status_undo
+        && let Some(issues) = shown.take_notice()
+    {
+        let locale = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+        let message = issues.iter().map(|issue| issue.message(locale)).collect::<Vec<_>>().join(" ");
+        app.set_localized_status(message, true);
     }
     let tk = solidcraft_theme::Tokens::get();
     for comb in &shown.teeth {
@@ -2403,6 +2437,9 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
     if surface_along_curves() {
         params["direction"] = json!("curve");
     }
+    if surface_past_edge() {
+        params["past_edge"] = json!(true);
+    }
     match app.run(cmd, params) {
         Ok(v) => {
             tool.picks.clear();
@@ -2411,7 +2448,13 @@ fn project_to_surface_click(app: &mut SolveApp, tool: &mut Tool, hits: &[Hit]) {
                 .and_then(Value::as_array)
                 .map(|s| s.iter().filter_map(|c| c.get("curve").and_then(Value::as_str)).collect())
                 .unwrap_or_default();
-            if left_out.is_empty() {
+            // A curve the face's surface could not be continued far enough for stops short of its
+            // end: say so, unless curves were left out, which is said instead.
+            let cut = v.get("cut_at_edge").and_then(Value::as_array).is_some_and(|cut| !cut.is_empty());
+            if left_out.is_empty() && cut {
+                let text = tr!(app, "ui.project_surface_cut_at_edge").to_string();
+                app.set_status(text, false);
+            } else if left_out.is_empty() {
                 app.set_tool_hint(project_to_surface_hint(app, tool));
             } else {
                 let landed = v.get("links").and_then(Value::as_array).map_or(0, Vec::len).to_string();
@@ -4750,6 +4793,53 @@ mod project_surface_tests {
         h.step(&json!({"key": "Escape"})).unwrap();
         h.frames(2);
         assert!(crate::scenario::handle_at("sketch_palette:project_surface:along_sketch").is_none(), "the choice goes with the tool");
+    }
+
+    /// Project to Surface's Continue past the face's edge (#34823): a line at x = 0, y = 40 from
+    /// z = 40 up to z = 60 over a cylinder of radius 20 up to z = 50. Ticked in the tool's options
+    /// and picked as a user does, it lands on the wall at y = 20 and goes on past the top edge to
+    /// z = 60; the tick stays for the next use, and a second click clears it.
+    #[test]
+    fn continue_past_the_edge_projects_beyond_the_face() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 20})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 50})).unwrap();
+        // On XZ the sketch's y runs along world -Z: the line is x = 0, z 40..60, at y = 40.
+        let src = h.app.run("sketch.create", json!({"plane": "XZ", "offset": 40})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, -40], [0, -60]], "ids": ["l"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "offset": 60})).unwrap();
+        super::set_surface_past_edge(false);
+        h.step(&json!({"start": "sketch.project_to_surface"})).unwrap();
+        h.settle();
+        h.frames(2);
+        let at = crate::scenario::handle_at("sketch_palette:toggle:project_surface_past_edge")
+            .expect("the tool's options offer Continue past the face's edge");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(super::surface_past_edge());
+
+        let pick = json!({"sketch": src, "curve": "l"}).to_string();
+        h.app.tool.as_mut().unwrap().picks.push(pick);
+        h.app.tool.as_mut().unwrap().picks.push("|".into());
+        h.step(&json!({"click": {"world": [0, 20, 20]}})).unwrap();
+        h.settle();
+        let state = crate::open_meshing::session_world(&h.app.session);
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        assert_eq!(sketch.wires.len(), 1, "the near wall's line");
+        let w = &sketch.wires[0];
+        assert!(w.pts.iter().all(|p| p.x.abs() < 1e-3 && (p.y - 20.0).abs() < 1e-3), "{:?}", w.pts);
+        let top = w.pts.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((top - 60.0).abs() < 1e-3, "past the top edge to the line's end: {top}");
+        drop(state);
+
+        let at = crate::scenario::handle_at("sketch_palette:toggle:project_surface_past_edge").expect("still offered");
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(!super::surface_past_edge());
+        h.step(&json!({"key": "Escape"})).unwrap();
     }
 
     /// Project to Surface without the right-click: with curves of another sketch picked, a click
