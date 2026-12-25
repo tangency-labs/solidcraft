@@ -279,6 +279,17 @@ fn one_solid(ex: &p21::Exchange) -> Solid {
     s
 }
 
+/// [`one_solid`] of a file read with `trims` to make the pcurves that have no closed form.
+fn one_solid_with(ex: &p21::Exchange, trims: &dyn Trims) -> Solid {
+    let r = read_solids_with(ex, trims);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 1);
+    let s = r.solids.into_iter().next().unwrap();
+    solidcore_ops::record_check::validate(&s.brep).unwrap();
+    solidcore_ops::record_check::agreement(&s.brep).unwrap();
+    s
+}
+
 fn counts(b: &Brep) -> [usize; 5] {
     [b.regions.len(), b.shells.len(), b.faces.len(), b.edges.len(), b.vertices.len()]
 }
@@ -1458,6 +1469,85 @@ fn a_drill_point_whose_apex_vertex_is_written_a_rounding_off_its_apex_reads_vali
         let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
         let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
         assert!(report.is_valid(), "apex vertex at y = {apex_y} (apex {apex}): {report}");
+    }
+}
+
+/// A solid under the cone of apex (0, 0, -2) opening up +z at 45 degrees, to its lid of radius 5
+/// at z = 3: from a floor of radius 2 at z = 0 (a frustum) or, with `tip`, from the apex. Its
+/// cone is stated by `(origin z, axis z, radius, semi-angle)`.
+fn cone_stated(tip: bool, (z, up, radius, angle): (f64, f64, f64, f64)) -> p21::Exchange {
+    let mut w = W::default();
+    let (low, high) = (if tip { [0.0, 0.0, -2.0] } else { [2.0, 0.0, 0.0] }, [5.0, 0.0, 3.0]);
+    let (vl, vh) = (w.vertex(low), w.vertex(high));
+    let k = w.circle([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 5.0);
+    let rim = w.add(format!("EDGE_CURVE('',#{vh},#{vh},#{k},.T.)"));
+    let seam = w.line_edge((vl, low), (vh, high), true, 1.0);
+    let mut faces = Vec::new();
+    let mut around = Vec::new();
+    if !tip {
+        let k = w.circle([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], 2.0);
+        let foot = w.add(format!("EDGE_CURVE('',#{vl},#{vl},#{k},.T.)"));
+        around.push(w.oe(foot, true));
+        let o = w.oe(foot, false);
+        let bound = w.bound(&[o], true, true);
+        let floor = w.plane([0.0; 3], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+        faces.push(w.face(&[bound], floor, true));
+    }
+    around.extend([w.oe(seam, true), w.oe(rim, false), w.oe(seam, false)]);
+    let bound = w.bound(&around, true, true);
+    let a = w.axis([0.0, 0.0, z], [0.0, 0.0, up], [1.0, 0.0, 0.0]);
+    let cone = w.add(format!("CONICAL_SURFACE('',#{a},{},{})", real(radius), real(angle)));
+    faces.push(w.face(&[bound], cone, true));
+    let o = w.oe(rim, true);
+    let bound = w.bound(&[o], true, true);
+    let lid = w.plane([0.0, 0.0, 3.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    faces.push(w.face(&[bound], lid, true));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('cone',#{shell})"));
+    w.file(&[solid])
+}
+
+/// #35860: STEP's cone is both nappes, and a writer may place one so that the face is on the
+/// nappe past the apex, where `radius + v tan a` is negative. Its boundary lies on the surface
+/// exactly, but was projected onto the nappe the radius is positive on: the face was left out
+/// ("a face whose boundary does not lie on its surface") and the solid came in open. Each
+/// statement of the one cone reads as the same closed solid: the frustum's volume is
+/// pi h (R^2 + R r + r^2) / 3 = 39 pi and its area pi (r^2 + R^2) + pi (R + r) h sqrt 2 =
+/// (29 + 21 sqrt 2) pi; to the apex they are pi R^2 5 / 3 = 125 pi / 3 and (25 + 25 sqrt 2) pi.
+#[test]
+fn a_cone_face_past_its_surfaces_apex_reads_on_that_nappe() {
+    let root = 2.0f64.sqrt();
+    for tip in [false, true] {
+        let (volume, area) = if tip { (125.0 * PI / 3.0, 25.0 * (1.0 + root) * PI) } else { (39.0 * PI, (29.0 + 21.0 * root) * PI) };
+        for (stated, past) in [
+            ((0.0, 1.0, 2.0, PI / 4.0), false),
+            ((0.0, -1.0, 2.0, -PI / 4.0), false),
+            ((-6.0, -1.0, 4.0, PI / 4.0), true),
+            ((-6.0, 1.0, 4.0, -PI / 4.0), true),
+            // Placed at the apex itself, its axis away from the face.
+            ((-2.0, -1.0, 0.0, PI / 4.0), true),
+        ] {
+            let s = one_solid(&cone_stated(tip, stated));
+            assert!(!s.sheet, "{tip} {stated:?}: {:?}", s.notes);
+            assert_eq!(counts(&s.brep), if tip { [2, 1, 2, 2, 2] } else { [2, 1, 3, 3, 2] }, "{tip} {stated:?}");
+            assert!(!s.notes.iter().any(|n| n.contains("left out") || n.contains("lie off")), "{tip} {stated:?}: {:?}", s.notes);
+            faces_away(&s.brep, 0, |p| [0.0, 0.0, p[2].clamp(1.0, 2.0)]);
+            // The cone stays as stated where its face is on the positive nappe, and is its
+            // reflection through the apex (z = -2) where it is not.
+            let cone = s.brep.faces.iter().find_map(|f| match &f.surface {
+                BSurface::Cone { frame, radius_at_origin, half_angle } => Some((frame.origin[2], *radius_at_origin, *half_angle)),
+                _ => None,
+            });
+            let (z, r, angle) = cone.unwrap_or_else(|| panic!("{tip} {stated:?}: no cone face"));
+            let want = if past { -4.0 - stated.0 } else { stated.0 };
+            assert!((z - want).abs() < 1e-12 && r == stated.2 && angle == stated.3, "{tip} {stated:?}: {z} {r} {angle}");
+            let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+            let mass = body.mass_properties(1e-9).unwrap();
+            assert!((mass.volume - volume).abs() < 1e-6 * volume, "{tip} {stated:?}: {mass:?}, volume {volume}");
+            assert!((mass.area - area).abs() < 1e-6 * area, "{tip} {stated:?}: {mass:?}, area {area}");
+            let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{tip} {stated:?}: {report}");
+        }
     }
 }
 
@@ -3112,6 +3202,238 @@ fn a_spindle_torus_a_hair_from_a_horn_ends_its_form_where_its_tube_crosses_the_a
         let (_, on_end, off) = spike_form_end(&s, pole);
         assert!(on_end, "{c:?}: the form ends on the pole");
         assert!(off <= 1e-9 * (1.0 + v3(c).len()), "{c:?}: {off}");
+    }
+}
+
+/// A quarter turn about z of the inner sheet of a spindle torus (`R = 3`, `r = 8`: its meridian
+/// the circle about (−3, 0), on the far side of the axis), from z = −2 to 2, closed by two flats
+/// through the axis and two square to it. The meridian is `ρ(z) = √(64 − z²) − 3` out from the
+/// axis. On this sheet ∂u × ∂v points towards the axis, so the curved face of the solid, facing
+/// away from it, has `.F.`; `same_sense` is what the file says.
+fn barrel_quarter(same_sense: bool) -> Solid {
+    barrel_cut(false, same_sense, false)
+}
+
+/// [`barrel_quarter`], or with `rest` the whole inner sheet with that quarter cut out of it: the
+/// same edges, every face running them the other way, and the flats facing into the quarter. Its
+/// curved face faces away from the axis too. With `hollow` the solid is a cavity in a cube of
+/// side 20 about the origin.
+#[allow(clippy::disallowed_methods, reason = "the quarter's radius, worked out apart from the reader")]
+fn barrel_cut(rest: bool, same_sense: bool, hollow: bool) -> Solid {
+    let (big, small, h) = (3.0_f64, 8.0_f64, 2.0_f64);
+    let rho = (small * small - h * h).sqrt() - big;
+    let mut w = W::default();
+    let points = [[0.0, 0.0, -h], [0.0, 0.0, h], [rho, 0.0, -h], [rho, 0.0, h], [0.0, rho, -h], [0.0, rho, h]];
+    let [a0, a1, b0, b1, c0, c1] = points.map(|p| (w.vertex(p), p));
+    let axis_line = w.line_edge(a0, a1, true, 1.0);
+    let (low_b, high_b) = (w.line_edge(a0, b0, true, 1.0), w.line_edge(a1, b1, true, 1.0));
+    let (low_c, high_c) = (w.line_edge(a0, c0, true, 1.0), w.line_edge(a1, c1, true, 1.0));
+    let mut arc = |from: (u64, V), to: (u64, V), centre: V, z: V, x: V, r: f64| {
+        let k = w.circle(centre, z, x, r);
+        w.add(format!("EDGE_CURVE('',#{},#{},#{k},.T.)", from.0, to.0))
+    };
+    let low_arc = arc(b0, c0, [0.0, 0.0, -h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], rho);
+    let high_arc = arc(b1, c1, [0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], rho);
+    let side_b = arc(b0, b1, [-big, 0.0, 0.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], small);
+    let side_c = arc(c0, c1, [0.0, -big, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], small);
+    let placement = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{placement},{},{})", real(big), real(small)));
+    let top = w.plane([0.0, 0.0, h], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let bottom = w.plane([0.0, 0.0, -h], [0.0, 0.0, -1.0], [1.0, 0.0, 0.0]);
+    let at_b = w.plane([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+    let at_c = w.plane([0.0; 3], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+    let faces = [
+        (torus, same_sense, vec![(low_arc, true), (side_c, true), (high_arc, false), (side_b, false)]),
+        (top, true, vec![(high_b, true), (high_arc, true), (high_c, false)]),
+        (bottom, true, vec![(low_c, true), (low_arc, false), (low_b, false)]),
+        (at_b, true, vec![(low_b, true), (side_b, true), (high_b, false), (axis_line, false)]),
+        (at_c, true, vec![(axis_line, true), (high_c, true), (side_c, false), (low_c, false)]),
+    ];
+    let faces: Vec<u64> = faces
+        .into_iter()
+        .map(|(surface, sense, mut path)| {
+            let mut sense = sense;
+            if rest {
+                path = path.into_iter().rev().map(|(e, forward)| (e, !forward)).collect();
+                sense = if surface == torus { sense } else { !sense };
+            }
+            let oes: Vec<u64> = path.into_iter().map(|(e, forward)| w.oe(e, forward)).collect();
+            let bound = w.bound(&oes, true, true);
+            w.face(&[bound], surface, sense)
+        })
+        .collect();
+    let shell = closed_shell(&mut w, &faces);
+    let solid = if hollow {
+        let cube = box_faces(&mut w, [-10.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+        let outer = closed_shell(&mut w, &cube);
+        let void = w.add(format!("ORIENTED_CLOSED_SHELL('',*,#{shell},.F.)"));
+        w.add(format!("BREP_WITH_VOIDS('',#{outer},(#{void}))"))
+    } else {
+        w.add(format!("MANIFOLD_SOLID_BREP('barrel',#{shell})"))
+    };
+    one_solid(&w.file(&[solid]))
+}
+
+/// The volume of the quarter of [`barrel_quarter`]: a quarter turn of `ρ(z)² / 2`,
+/// `V = π/4 ∫ (√(64 − z²) − 3)² dz` over −2…2, where `∫ (64 − z² + 9) dz = 292 − 16/3` and
+/// `∫ √(64 − z²) dz = 2√60 + 64 asin(1/4)`.
+#[allow(clippy::disallowed_methods, reason = "the closed form of the volume, worked out apart from the reader")]
+fn barrel_quarter_volume() -> f64 {
+    std::f64::consts::FRAC_PI_4 * (292.0 - 16.0 / 3.0 - 6.0 * (2.0 * 60.0_f64.sqrt() + 64.0 * 0.25_f64.asin()))
+}
+
+/// The volume of the whole inner sheet of [`barrel_quarter`]'s torus, from pole to pole at
+/// `z = ∓√55`: `π ∫ (√(64 − z²) − 3)² dz = π (274 √55 / 3 − 384 asin(√55 / 8))`.
+#[allow(clippy::disallowed_methods, reason = "the closed form of the volume, worked out apart from the reader")]
+fn whole_barrel_volume() -> f64 {
+    let a = 55.0_f64.sqrt();
+    std::f64::consts::PI * (274.0 / 3.0 * a - 384.0 * (a / 8.0).asin())
+}
+
+/// The volume of `s`'s body, to a part in a million.
+fn volume_of(s: &Solid) -> f64 {
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    body.mass_properties(1e-6).unwrap().volume
+}
+
+/// The whole barrel with a quarter of it cut out, its flag written correctly, has flats beside its
+/// curved face as a patch does, and encloses a positive volume as it stands: the whole barrel less
+/// the quarter. As a cavity it is taken from the cube's 8000 mm³; so is the quarter, with its flag
+/// written either way.
+#[test]
+fn the_rest_of_a_spindle_torus_beside_flats_stays_the_rest_of_it() {
+    let (quarter, whole) = (barrel_quarter_volume(), whole_barrel_volume());
+    let cases = [
+        (true, false, false, whole - quarter),
+        (true, false, true, 8000.0 - (whole - quarter)),
+        (false, false, true, 8000.0 - quarter),
+        (false, true, true, 8000.0 - quarter),
+    ];
+    for (rest, same_sense, hollow, exact) in cases {
+        let s = barrel_cut(rest, same_sense, hollow);
+        let case = (rest, same_sense, hollow);
+        assert_eq!(s.brep.faces.len(), if hollow { 11 } else { 5 }, "{case:?}");
+        assert_eq!(s.notes.iter().any(|n| n.contains("outside of their loops")), rest, "{case:?}: {:?}", s.notes);
+        let volume = volume_of(&s);
+        assert!((volume - exact).abs() < 1e-6 * exact, "{case:?}: {volume} vs {exact}");
+    }
+}
+
+/// The whole barrel of [`barrel_quarter`] cut off by the plane `x = 4·side` for each of `sides`
+/// (±1), its flag written correctly. Each rim is the torus's section, `ρ² = 16 + y²`, one closed
+/// cubic spline of 192 Bézier spans with the section's points and tangents at the spans' ends
+/// (within 2e-8 mm of it), by the angle `t` about the flat's middle. Such an edge has no closed
+/// pcurve on the torus's face, so the file is read with a kernel to make it.
+#[allow(clippy::disallowed_methods, reason = "the section's points and tangents, worked out apart from the reader")]
+fn barrel_with_flats(sides: &[f64]) -> Solid {
+    const SPANS: u32 = 192;
+    let d = 4.0_f64;
+    let point_and_tangent = |side: f64, t: f64| -> (V, V) {
+        let (sin, cos) = t.sin_cos();
+        let rho = |r: f64| (d * d + (r * cos).powi(2)).sqrt();
+        // The section's radius at this angle: (ρ + 3)² + z² = 64 grows with it.
+        let (mut lo, mut hi) = (0.0_f64, 8.0_f64);
+        for _ in 0..100 {
+            let r = 0.5 * (lo + hi);
+            if (rho(r) + 3.0).powi(2) + (r * sin).powi(2) < 64.0 {
+                lo = r;
+            } else {
+                hi = r;
+            }
+        }
+        let (r, p) = (lo, rho(lo));
+        let by_r = 2.0 * (p + 3.0) * r * cos * cos / p + 2.0 * r * sin * sin;
+        let by_t = -2.0 * (p + 3.0) * r * r * cos * sin / p + 2.0 * r * r * sin * cos;
+        let turn = -by_t / by_r;
+        ([side * d, side * r * cos, r * sin], [0.0, side * (turn * cos - r * sin), turn * sin + r * cos])
+    };
+    let mut w = W::default();
+    let (mut faces, mut holes) = (Vec::new(), Vec::new());
+    for &side in sides {
+        let step = std::f64::consts::TAU / f64::from(SPANS);
+        let (start, _) = point_and_tangent(side, 0.0);
+        let mut points = vec![w.pt(start)];
+        for k in 0..SPANS {
+            let (p, dp) = point_and_tangent(side, step * f64::from(k));
+            let (q, dq) = point_and_tangent(side, step * f64::from((k + 1) % SPANS));
+            let third = step / 3.0;
+            points.push(w.pt([p[0], p[1] + third * dp[1], p[2] + third * dp[2]]));
+            points.push(w.pt([q[0], q[1] - third * dq[1], q[2] - third * dq[2]]));
+            points.push(w.pt(q));
+        }
+        let multiplicities: Vec<&str> = (0..=SPANS).map(|i| if i == 0 || i == SPANS { "4" } else { "3" }).collect();
+        let knots: Vec<String> = (0..=SPANS).map(|i| real(f64::from(i))).collect();
+        let curve = w.add(format!(
+            "B_SPLINE_CURVE_WITH_KNOTS('',3,({}),.UNSPECIFIED.,.T.,.F.,({}),({}),.UNSPECIFIED.)",
+            list(&points),
+            multiplicities.join(","),
+            knots.join(",")
+        ));
+        let vertex = w.vertex(start);
+        let rim = w.add(format!("EDGE_CURVE('',#{vertex},#{vertex},#{curve},.T.)"));
+        let along = w.oe(rim, true);
+        let bound = w.bound(&[along], true, true);
+        let plane = w.plane([side * d, 0.0, 0.0], [side, 0.0, 0.0], [0.0, 1.0, 0.0]);
+        faces.push(w.face(&[bound], plane, true));
+        let back = w.oe(rim, false);
+        holes.push(w.bound(&[back], holes.is_empty(), true));
+    }
+    let placement = w.axis([0.0; 3], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+    let torus = w.add(format!("TOROIDAL_SURFACE('',#{placement},{},{})", real(3.0), real(8.0)));
+    faces.push(w.face(&holes, torus, false));
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('barrel with flats',#{shell})"));
+    one_solid_with(&w.file(&[solid]), &KernelTrims)
+}
+
+/// A barrel with a flat on one side, or on two, is the whole barrel less what each plane `x = ±4`
+/// takes off. At height `z` that is the segment of the circle of radius `ρ(z)` beyond 4,
+/// `ρ² acos(4 / ρ) − 4 √(ρ² − 16)`, over `|z| < √15` (where `ρ > 4`). With `z = √15 sin φ` the
+/// integrand is smooth in `φ`, and Simpson's rule gives 18.724 625 5 mm³.
+#[test]
+#[allow(clippy::disallowed_methods, reason = "the closed form of the volume, worked out apart from the reader")]
+fn a_spindle_torus_cut_by_flats_is_read_as_the_rest_of_it() {
+    let half = 15.0_f64.sqrt();
+    let segment = |phi: f64| {
+        let z = half * phi.sin();
+        let rho = ((64.0 - z * z).sqrt() - 3.0).max(4.0);
+        (rho * rho * (4.0 / rho).acos() - 4.0 * (rho * rho - 16.0).sqrt()) * half * phi.cos()
+    };
+    let n = 400_u32;
+    let step = std::f64::consts::PI / f64::from(n);
+    let weight = |i: u32| match i {
+        i if i == 0 || i == n => 1.0,
+        i if i % 2 == 1 => 4.0,
+        _ => 2.0,
+    };
+    let cut: f64 = (0..=n).map(|i| weight(i) * segment(-std::f64::consts::FRAC_PI_2 + step * f64::from(i))).sum::<f64>() * step / 3.0;
+    for sides in [&[1.0][..], &[1.0, -1.0]] {
+        let s = barrel_with_flats(sides);
+        assert_eq!(s.brep.faces.len(), sides.len() + 1, "{sides:?}");
+        assert!(s.notes.iter().any(|n| n.contains("outside of their loops")), "{sides:?}: {:?}", s.notes);
+        let exact = whole_barrel_volume() - cut * sides.len() as f64;
+        let volume = volume_of(&s);
+        assert!((volume - exact).abs() < 1e-6 * exact, "{sides:?}: {volume} vs {exact}");
+    }
+}
+
+/// A face on a spindle torus's inner sheet whose `same_sense` takes the normal out of the tube
+/// runs clockwise about ∂u × ∂v, as the outside of its loop would, and the flats beside it agree
+/// with the loop either way: it is the patch, turned over, not the rest of the sheet. The volume is
+/// a quarter turn of `ρ(z)² / 2`: `V = π/4 ∫ (√(64 − z²) − 3)² dz` over −2…2, where
+/// `∫ (64 − z² + 9) dz = 292 − 16/3` and `∫ √(64 − z²) dz = 2√60 + 64 asin(1/4)`.
+#[test]
+#[allow(clippy::disallowed_methods, reason = "the closed form of the volume, worked out apart from the reader")]
+fn a_patch_of_a_spindle_torus_with_its_sense_from_out_of_the_tube_is_not_its_outside() {
+    let exact = std::f64::consts::FRAC_PI_4 * (292.0 - 16.0 / 3.0 - 6.0 * (2.0 * 60.0_f64.sqrt() + 64.0 * 0.25_f64.asin()));
+    for same_sense in [false, true] {
+        let s = barrel_quarter(same_sense);
+        assert_eq!(s.brep.faces.len(), 5, "{same_sense}");
+        assert_eq!(s.notes.iter().any(|n| n.contains("1 faces turned over")), same_sense, "{:?}", s.notes);
+        assert!(!s.notes.iter().any(|n| n.contains("outside of their loops")), "{:?}", s.notes);
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let volume = body.mass_properties(1e-6).unwrap().volume;
+        assert!((volume - exact).abs() < 1e-6 * exact, "{same_sense}: {volume} vs {exact}");
     }
 }
 
@@ -6061,6 +6383,128 @@ fn surfaces_of_revolution_read_as_placed_revolutions() {
     let s = one_solid(&w.file(&[solid]));
     assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2]);
     faces_away(&s.brep, 0, |_| [0.0; 3]);
+}
+
+/// A ball of radius 6.5 about the origin with flat openings 5.2 from its centre, 3.9 in radius,
+/// towards each of `openings` (square to x), and nothing else on its face: no seam. The ball is a
+/// half circle turned about x, from the pole at +x (STEP's normal points into the ball) or from
+/// the one at -x (out of it). As a solid with flats across its openings, or as a `pocket` in a
+/// block whose top, and bottom where there are two, are the openings' planes.
+fn turned_ball_with_openings(openings: &[V], from_plus_x: bool, pocket: bool) -> Solid {
+    let (r, h, rim) = (6.5, 5.2, 3.9);
+    let x = [1.0, 0.0, 0.0];
+    let mut w = W::default();
+    let rims: Vec<u64> = openings
+        .iter()
+        .map(|a| {
+            let c = a.map(|q| h * q);
+            let v = w.vertex([rim, c[1], c[2]]);
+            let k = w.circle(c, *a, x, rim);
+            w.add(format!("EDGE_CURVE('',#{v},#{v},#{k},.T.)"))
+        })
+        .collect();
+    let start = if from_plus_x { x } else { [-1.0, 0.0, 0.0] };
+    let k = w.circle([0.0; 3], [0.0, 1.0, 0.0], start, r);
+    let half = w.add(format!("TRIMMED_CURVE('',#{k},(PARAMETER_VALUE(0.)),(PARAMETER_VALUE({})),.T.,.PARAMETER.)", real(PI)));
+    let (o, d) = (w.pt([0.0; 3]), w.dir(x));
+    let about = w.add(format!("AXIS1_PLACEMENT('',#{o},#{d})"));
+    let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{half},#{about})"));
+    // Counter-clockwise about its opening's direction, a rim has the pocket's wall on its left
+    // and, seen from outside, the flat; the ball's own face is on its right.
+    let bounds: Vec<u64> = rims
+        .iter()
+        .map(|e| {
+            let u = w.oe(*e, pocket);
+            w.bound(&[u], false, true)
+        })
+        .collect();
+    let ball = w.face(&bounds, surface, from_plus_x == pocket);
+    let mut faces = if pocket {
+        let low = if openings.len() > 1 { -h } else { -16.0 };
+        box_faces(&mut w, [-11.0, -12.0, low], [11.0, 12.0, h], BoxStyle::default(), &mut |w, up| {
+            openings
+                .iter()
+                .zip(&rims)
+                .filter(|(a, _)| a[2] * up > 0.0)
+                .map(|(_, e)| {
+                    let u = w.oe(*e, false);
+                    w.bound(&[u], false, true)
+                })
+                .collect()
+        })
+    } else {
+        openings
+            .iter()
+            .zip(&rims)
+            .map(|(a, e)| {
+                let u = w.oe(*e, true);
+                let bound = w.bound(&[u], true, true);
+                let plane = w.plane(a.map(|q| h * q), *a, x);
+                w.face(&[bound], plane, true)
+            })
+            .collect()
+    };
+    faces.push(ball);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('ball',#{shell})"));
+    one_solid(&w.file(&[solid]))
+}
+
+/// A ball written as a half circle turned about its axis, whose openings lie beside the axis and
+/// are all that bounds its face: it was read as the inside of its openings, a pocket too big by two
+/// balls with no word of it, a solid with no volume. It is the ball less a cap of height 1.3 at
+/// each opening, 4/3 π 6.5³ − n π 1.3² (3 · 6.5 − 1.3) / 3, and nothing is turned over. Openings that
+/// don't face each other need a kernel's trims: the kernel crate's STEP tests have two at a right angle.
+#[test]
+fn a_turned_half_circle_with_openings_beside_its_axis_is_the_ball_less_its_caps() {
+    let (up, down) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0]);
+    let left = |n: usize| 4.0 / 3.0 * PI * 274.625 - n as f64 * PI * 1.69 * 18.2 / 3.0;
+    for from_plus_x in [true, false] {
+        for (openings, pocket) in [(vec![up], false), (vec![up, down], false), (vec![up], true), (vec![up, down], true)] {
+            let what = format!("{} openings, pocket {pocket}, from +x {from_plus_x}", openings.len());
+            let s = turned_ball_with_openings(&openings, from_plus_x, pocket);
+            let (volume, report) = volume_and_check(&s);
+            let ball = left(openings.len());
+            let block = 22.0 * 24.0 * if openings.len() > 1 { 10.4 } else { 21.2 };
+            let expected = if pocket { block - ball } else { ball };
+            assert!((volume - expected).abs() < 1e-6 * expected, "{what}: {volume}, {expected} expected");
+            assert!(report.is_valid(), "{what}: {report}");
+            assert!(!s.notes.iter().any(|n| n.contains("turned")), "{what}: {:?}", s.notes);
+        }
+    }
+}
+
+/// A half circle turned about a line 0.0001 beside its ends is no ball: half a turn on, its middle
+/// is 0.0002 off one. It is told from a ball wherever along the line the axis was written. Written
+/// so far off that its numbers can't show it to pass through the ends, it is no ball either: at
+/// 3e10 a coordinate is good to 4e-6, and the slanted axis is 9.6e-7 beside them, which its
+/// distance worked out in those numbers does not say.
+#[test]
+fn a_half_circle_turned_beside_its_ends_is_no_ball_however_far_off_its_axis_is_written() {
+    // The half circle of 6.5 about the origin from `x` round to its opposite, turned about the line
+    // along `x` through `origin`.
+    let turned_is_ball = |x: V, origin: V| {
+        let circle = Curve::Circle { position: Placement { origin: [0.0; 3], axis: [0.0, 0.0, 1.0], ref_direction: x }, radius: 6.5 };
+        let half = Curve::Trimmed {
+            basis: std::sync::Arc::new(circle),
+            trim_1: vec![crate::geom::Trim::Parameter(0.0)],
+            trim_2: vec![crate::geom::Trim::Parameter(PI)],
+            sense: true,
+            preference: crate::geom::TrimPreference::Parameter,
+        };
+        let axis = crate::geom::Axis1 { origin, direction: x };
+        let turned = crate::geom::Surface::Revolution { profile: std::sync::Arc::new(half), axis };
+        swept::turned_ball(&turned, &swept::Extent::default(), 1e-7).is_some()
+    };
+    let is_ball = |along: f64, beside: f64| turned_is_ball([1.0, 0.0, 0.0], [along, 0.0, beside]);
+    for along in [0.0, -40.0, 1e6] {
+        assert!(is_ball(along, 0.0), "about its ends, written at {along}");
+        assert!(!is_ball(along, 1e-4), "0.0001 beside them, written at {along}");
+        assert!(!is_ball(along, 8e-8), "off a ball by 1.6e-7, past the tolerance, written at {along}");
+    }
+    assert!(turned_is_ball([0.6, 0.8, 0.0], [6.0, 8.0, 0.0]), "about its ends, slanted");
+    assert!(!turned_is_ball([0.6, 0.8, 0.0], [18_000_000_000.0, 24_000_000_000.000_004, 0.0]), "beside them, slanted and far off");
+    assert!(!is_ball(3e10, 0.0), "too far off to tell");
 }
 
 #[test]

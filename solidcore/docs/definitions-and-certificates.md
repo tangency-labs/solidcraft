@@ -589,6 +589,11 @@ face's trims still land on it. `extended_sides` widens a plane as a plane, keepi
 caller that intersects with it. The offset executive takes the keeping form with `Ruled`
 (`offset/offset_executive/p1.rs`, `get_create_extended_surface`).
 
+A torus so extended is a B-spline with no torus label: its parameters past the source's box are not
+a torus's. `TorusForm` (`surface/extend/analytic.rs`) reads the torus off such a form, proved on its
+net by `lies_on`, and extends it again from the torus's own data, round its tube up to all that it
+leaves open. A second Offset Face or Transform Face carries the wall on this way.
+
 ### 6.6 The derived reach
 
 How far to extend is derived from the geometry, not a chosen multiple. For an offset,

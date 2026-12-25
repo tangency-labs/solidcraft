@@ -54,6 +54,18 @@ pub(super) struct EdgePick {
     whole_loop: bool,
 }
 
+/// Insert Point is on, and the Form's symmetry keeps it from inserting anything.
+fn needs_symmetry_off(app: &SolveApp) -> bool {
+    app.forms_prototype.tools.mode == Mode::Points && app.session.forms_prototype.as_ref().is_some_and(|form| form.symmetry.is_some())
+}
+
+/// Says that Insert Point needs symmetry off, and scrolls the card to the button that does it: the
+/// message there pushes it below the fold.
+fn refuse_symmetry(app: &mut SolveApp) {
+    app.set_status(tr!(app, "forms.insert.symmetry_on").to_owned(), true);
+    app.forms_prototype.tools.reveal_options = true;
+}
+
 /// The face click Insert Edge waits for. A loop at the cursor picks an edge instead.
 pub(super) fn edge_pick(app: &SolveApp) -> Option<EdgePick> {
     let state = &app.forms_prototype.tools;
@@ -107,6 +119,8 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
                 toggle(app, mode);
+                // In a low window the button that turns symmetry off is below the card's fold.
+                app.forms_prototype.tools.reveal_options = needs_symmetry_off(app);
             }
         }
         if compact && active(app) {
@@ -156,6 +170,16 @@ fn show_option_rows(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     if !compact || !active(app) {
         show_refinement(app, ui);
     }
+    if needs_symmetry_off(app) {
+        // Said before the first pick. More, with the symmetry row, is hidden while a tool is on.
+        ui.add(egui::Label::new(tr!(app, "forms.insert.symmetry_on")).wrap());
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.insert.symmetry_off"), crate::ui_kit::Button::Normal);
+        crate::scenario::publish_handle("forms_symmetry_off", r.rect.center());
+        if r.clicked() {
+            run(app, "form.prototype.symmetry", json!({"axis":null}));
+        }
+        return;
+    }
     if app.forms_prototype.tools.mode == Mode::Points {
         let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.commit_chain"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_commit_chain", r.rect.center());
@@ -201,6 +225,10 @@ fn clear_selection(app: &mut SolveApp) {
     app.forms_prototype.pivot = None;
 }
 fn commit_chain(app: &mut SolveApp, ctx: &egui::Context) {
+    if needs_symmetry_off(app) {
+        refuse_symmetry(app);
+        return;
+    }
     if curve::defer_commit(app) {
         return;
     }
@@ -960,6 +988,36 @@ mod tests {
         }
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().inspect(), original);
         assert_eq!(solidcraft_engine::recovery::capture_bytes(&app.session).unwrap(), recovery);
+    }
+    #[test]
+    fn insert_point_on_a_symmetric_form_offers_to_turn_symmetry_off_before_any_pick() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
+        h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
+        look_down(&mut h);
+        settled_click(&mut h, "forms_insert_points");
+        let handle = crate::scenario::handle_at;
+        assert!(handle("forms_symmetry_off").is_some());
+        assert!(handle("forms_commit_chain").is_none(), "nothing can be committed yet");
+        // A click on an edge and Enter say why nothing is picked, and change nothing.
+        let before = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        curve::point(&mut h.app, &egui::Context::default(), &proj, proj.to_screen(Vec3::new(-10.0, 10.0, 0.0)).unwrap(), true);
+        assert!(curve::empty(&h.app));
+        assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
+        assert!(h.app.forms_prototype.tools.reveal_options, "the card scrolls to the button");
+        commit_chain(&mut h.app, &egui::Context::default());
+        assert_eq!(h.app.status.take().unwrap().0, tr!("forms.insert.symmetry_on"));
+        assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().inspect(), before);
+
+        settled_click(&mut h, "forms_symmetry_off");
+        h.frames(3);
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_none());
+        assert!(h.app.forms_prototype.tools.mode == Mode::Points, "the tool stays on");
+        assert!(handle("forms_commit_chain").is_some());
+        // One undo step, like the row under More.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.forms_prototype.as_ref().unwrap().symmetry.is_some());
     }
     #[test]
     fn undo_insert_points_removes_the_latest_pending_click_then_the_latest_ready_point() {
