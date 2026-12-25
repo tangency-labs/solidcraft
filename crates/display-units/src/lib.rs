@@ -213,8 +213,8 @@ fn sign_goes(cs: &[char], i: usize) -> bool {
 
 /// An operator, an opening bracket or a separator, full-width forms included: a value comes next.
 fn expects_value(c: char) -> bool {
-    matches!(c, '+' | '*' | '/' | '^' | '×' | '·' | '÷' | '=' | '<' | '>' | '(' | '[' | '{' | ',' | ';')
-        || matches!(c, '＋' | '＊' | '／' | '＾' | '（' | '，')
+    matches!(c, '+' | '*' | '/' | '^' | '%' | '×' | '·' | '÷' | '=' | '<' | '>' | '(' | '[' | '{' | ',' | ';')
+        || matches!(c, '＋' | '＊' | '／' | '＾' | '％' | '（' | '，')
 }
 
 /// Whether the character at `i` is the sign of an exponent: `1e` before it and a digit after it,
@@ -237,12 +237,13 @@ fn digit(cs: &[char], i: usize) -> bool {
 
 /// Whether the character at `i` starts something new: it stands first, or after a space, an
 /// opening bracket, a comma, an operator or the mark of a range. A `/` after a letter is no
-/// operator but part of a name (`box/-2`).
+/// operator but part of a name (`box/-2`), and a `-` right after a `%` joins a range (`10%-20%`).
 fn follows_a_break(cs: &[char], i: usize) -> bool {
     let before = |n: usize| i.checked_sub(n).and_then(|k| cs.get(k)).copied();
     match before(1) {
         None => true,
         Some('/') => before(2).is_some_and(|c| !c.is_alphabetic() && c != '_'),
+        Some('%' | '％') => false,
         Some(c) => c.is_whitespace() || expects_value(c) || matches!(c, ':' | '|' | '±' | '≤' | '≥' | '≈' | '…' | '–'),
     }
 }
@@ -325,6 +326,8 @@ mod tests {
             ("2 − –5", "2 - -5"),
             ("max(–5; –3, –1)", "max(-5; -3, -1)"),
             ("=–d1", "=-d1"),
+            ("7 % –4", "7 % -4"),
+            ("7％–4", "7％-4"),
             ("1e–3 mm", "1e-3 mm"),
             ("2,5E‑3", "2,5E-3"),
             // A dash after a value may mean a range.
@@ -363,11 +366,13 @@ mod tests {
             ("2*-3", "2*−3"),
             ("1/-3", "1/−3"),
             ("10^-3", "10^−3"),
+            ("7 % -4", "7 % −4"),
             ("-90…-45", "−90…−45"),
             ("5\" -3", "5\" −3"),
             ("it can't be -5", "it can't be −5"),
             // Hyphens, not signs.
             ("10-20", "10-20"),
+            ("10%-20%", "10%-20%"),
             ("1/4-20", "1/4-20"),
             ("M8x1", "M8x1"),
             ("B-B", "B-B"),

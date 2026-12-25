@@ -433,11 +433,11 @@ impl ConfigRule {
         let units: BTreeMap<&str, &str> =
             features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
         fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
-            let number = typed(expression.trim());
+            // As a formula reads it: `inf` and `nan` are names of parameters, not numbers.
             if let Some(unit) = unit_of.get(parameter)
-                && number.parse::<f64>().is_ok()
+                && expr::is_bare_number(expression)
             {
-                *expression = format!("{number} {unit}");
+                *expression = format!("{} {unit}", typed(expression.trim()));
             }
         }
         fn walk(condition: &mut RuleCondition, unit_of: &BTreeMap<&str, &str>) {
@@ -926,6 +926,15 @@ mod tests {
         assert_eq!(expression, "-5 mm");
         let RuleEffect::DriveParameter { expression, .. } = kept("w − 5").effect else { panic!("a drive") };
         assert_eq!(expression, "w − 5", "an expression keeps its text");
+        // A parameter named like a number of Rust's is a parameter, with either minus.
+        for name in ["inf", "nan", "infinity", "-inf", "−inf", "-nan", "−nan"] {
+            let RuleEffect::DriveParameter { expression, .. } = kept(name).effect else { panic!("a drive") };
+            assert_eq!(expression, name);
+        }
+        for (comma, unit) in [("−2,5", "-2,5 mm"), ("2 1/8", "2 1/8 mm")] {
+            let RuleEffect::DriveParameter { expression, .. } = kept(comma).effect else { panic!("a drive") };
+            assert_eq!(expression, unit, "a number as a formula reads it");
+        }
     }
 
     #[test]

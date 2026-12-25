@@ -1309,7 +1309,9 @@ fn compact(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[R
             let completed = complete(ui, &response, &mut expression);
             let mut commit = !completed && (enter_for(ui, response.has_focus() || response.lost_focus()) || response.lost_focus());
             let numeric_text = expression.trim().strip_suffix(&r.unit).unwrap_or(expression.trim()).trim();
-            let mut numeric = typed(numeric_text).parse::<f64>().ok().filter(|v| v.is_finite());
+            // A text that looks like a number (`-5`) is still a text: it has no slider.
+            let mut numeric =
+                (!super::is_text_param(r)).then_some(numeric_text).and_then(|text| typed(text).parse::<f64>().ok()).filter(|v| v.is_finite());
             if let Some(value) = numeric.as_mut() {
                 let extent = value.abs().max(1.0) * 2.0;
                 if extent.is_finite() {
