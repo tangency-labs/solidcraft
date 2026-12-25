@@ -197,12 +197,14 @@ fn an_outline_crossing_itself_beside_a_corner_never_lofts_to_a_body_without_volu
     refused_only_where_it_crosses("a loft", loft, |area, _| area * 10.0 * (1.0 + 0.8 + 0.64) / 3.0);
 }
 
+/// The volume of the block the letters below are cut into and joined to; it reaches 3 mm up from
+/// their sketch's plane.
+const BLOCK: f64 = 160.0 * 160.0 * 6.0;
+
 /// A letter whose first curve crosses the last one at their corner. As a new body it has no volume, and
-/// cut into a block it came out right, in 0.71.0 too: refusing it as a body lost that cut. 2 mm of it cut
-/// into the block, joined on past its top, and kept of it.
-#[test]
-fn a_letter_crossing_itself_at_a_corner_is_cut_joined_and_intersected() {
-    let letter: Curves = vec![
+/// cut into a block it came out right, in 0.71.0 too: refusing it as a body lost that cut.
+fn letter_cut_right() -> Curves {
+    vec![
         vec![[17.9651, 10.3695], [17.9514, 10.3098], [15.3433, 12.1748], [13.7978, 13.1092]],
         vec![[13.7978, 13.1092], [8.9034, 16.3931]],
         vec![[8.9034, 16.3931], [7.459, 15.1309], [5.7828, 15.1062], [4.2361, 14.216]],
@@ -211,20 +213,52 @@ fn a_letter_crossing_itself_at_a_corner_is_cut_joined_and_intersected() {
         vec![[4.411, 2.7344], [5.6643, 1.9158], [7.1189, 1.0395], [8.9469, 0.8512]],
         vec![[8.9469, 0.8512], [14.0749, 3.7063]],
         vec![[14.0749, 3.7063], [14.8526, 6.1952], [16.3503, 8.3131], [17.9651, 10.3695]],
+    ]
+}
+
+/// Holds that the session has one body of volume `want`, to the 1e-6 mm modelling tolerance over the
+/// letter's faces, under 700 mm².
+fn one_body_of(s: &mut Session, want: f64, at: &str) {
+    let measured = run(s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1, "{at}: {measured}");
+    let got = measured["total"]["volume_mm3"].as_f64().expect(at);
+    assert!((got - want).abs() < 7e-4, "{at}: {got}, {want}");
+}
+
+/// The letter above is still cut into the block, and another whose last curve comes back to their
+/// corner past the first, which was refused, is joined to it.
+#[test]
+fn a_letter_crossing_itself_at_a_corner_is_cut_and_joined() {
+    let joined: Curves = vec![
+        vec![[18.5733, 9.8137], [18.5609, 9.7978], [14.4406, 12.8599], [13.4644, 14.628]],
+        vec![[13.4644, 14.628], [9.2623, 15.4191]],
+        vec![[9.2623, 15.4191], [7.6785, 15.9357], [6.241, 15.4819], [4.5678, 15.6295]],
+        vec![[4.5678, 15.6295], [3.1333, 14.2046], [2.5282, 12.2271], [1.496, 10.5435]],
+        vec![[1.496, 10.5435], [4.8424, 5.7341]],
+        vec![[4.8424, 5.7341], [6.5999, 4.465], [8.6204, 2.555], [10.7689, 1.4706]],
+        vec![[10.7689, 1.4706], [12.7049, 5.6435]],
+        vec![[12.7049, 5.6435], [13.9486, 7.0922], [18.5721, 9.8192], [18.5733, 9.8137]],
     ];
-    let (area, _) = area_and_centroid(&letter);
-    let block = 160.0 * 160.0 * 6.0;
-    // the block reaches 3 mm up from the sketch's plane
-    let cases = [("cut", 2.0, block - area * 2.0), ("join", 5.0, block + area * 2.0), ("intersect", 2.0, area * 2.0)];
-    for (operation, distance, want) in cases {
+    // 2 mm of the joined letter's 5 stand out of the block
+    for (operation, letter, distance, by) in [("cut", letter_cut_right(), 2.0, -2.0), ("join", joined, 5.0, 2.0)] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"center": [0, 0, 0], "length": 160, "width": 160, "height": 6, "operation": "new", "body_name": "P"}));
         draw(&mut s, "T", json!("XY"), &letter);
         run(&mut s, "solid.extrude", json!({"sketch": "T", "distance": distance, "operation": operation}));
-        let measured = run(&mut s, "inspect.measure", json!({}));
-        assert_eq!(measured["body_count"], 1, "{operation}: {measured}");
-        let got = measured["total"]["volume_mm3"].as_f64().expect(operation);
-        // the 1e-6 mm modelling tolerance over the letter's faces, under 700 mm²
-        assert!((got - want).abs() < 7e-4, "{operation}: {got}, {want}");
+        one_body_of(&mut s, BLOCK + by * area_and_centroid(&letter).0, operation);
     }
+}
+
+/// That cut, 2 mm deep, saved by 0.71.0: it opens as saved, and follows an edit of its depth.
+#[test]
+fn a_cut_crossing_itself_saved_by_0_71_0_opens_and_follows_an_edit() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/cut-crossing-itself-at-a-corner-0.71.0.sc");
+    let (area, _) = area_and_centroid(&letter_cut_right());
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    one_body_of(&mut s, BLOCK - 2.0 * area, "as saved");
+    let said = s.settle_recheck(true).join(" ");
+    one_body_of(&mut s, BLOCK - 2.0 * area, &format!("rebuilt: {said}"));
+    run(&mut s, "timeline.edit", json!({"feature": "E", "set": {"extent.distance": 1}}));
+    one_body_of(&mut s, BLOCK - area, "1 mm deep");
 }

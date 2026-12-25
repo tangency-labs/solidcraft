@@ -1,0 +1,2 @@
+| `crates/engine/src/tests/fixtures/extrude-crossing-itself-at-a-corner-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: an outline of curves and lines extruded 2 mm, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |
+| `crates/engine/src/tests/fixtures/cut-crossing-itself-at-a-corner-0.71.0.sc` | SolidCraft | made for the test, not from anyone's model: an outline of curves and lines cut 2 mm deep into a block, saved with SolidCraft 0.71.0 | MIT OR Apache-2.0 |

@@ -39,7 +39,8 @@ const ONE_CORNER: f64 = 1e-4;
 /// check, which reads the walls at the same place (tangency-labs/solidcraft#39380). Its walls are
 /// the right ones: each face's two uses trade shells ([`swap_reflection_shells`], as a mirror
 /// turns a body round), and it encloses the outline's volume. It is turned only where that is then
-/// proved positive.
+/// proved positive. Cut from, joined to or intersected with another body it then gives the right
+/// one. The validity check, which still reads its walls at the crossing, refuses it as a body of its own.
 ///
 /// The volume is read only where the outline may cross itself so ([`may_cross_at_a_corner`]), as
 /// it can take as long as the sweep, and on a copy, as reading it makes the trims a face lacks,
