@@ -3,7 +3,8 @@
 use crate::ui_kit;
 use solidcraft_ui_intent::form::Readout;
 
-/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone.
+/// `wrapped` (asked for, not the narrow fallback): a row with no value shows its name alone, as one
+/// line even when it can be chosen.
 fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Readout], chosen: &mut Option<usize>, hovered: &mut Option<usize>) {
     for (i, entry) in rows.iter().enumerate() {
         let Readout { key, name, value, secondary, copy_text, selected, copy, flagged } = entry;
@@ -11,7 +12,8 @@ fn show_stacked(ui: &mut egui::Ui, namespace: &str, wrapped: bool, rows: &[Reado
         let name_alone = wrapped && value.is_empty();
         let top = ui.cursor().top();
         if let Some(active) = selected {
-            if ui_kit::list_picker(ui, key, name, *active).clicked() {
+            let picker = if name_alone { ui_kit::line_picker } else { ui_kit::list_picker };
+            if picker(ui, key, name, *active).clicked() {
                 *chosen = Some(i);
             }
         } else if *copy {

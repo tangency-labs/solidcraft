@@ -567,6 +567,33 @@ pub fn list_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     response
 }
 
+/// A line of results that can be chosen: laid out as [`super::Text::Report`], so it stands among
+/// the lines that can only be read, with the selection fill behind it once chosen or pointed at.
+/// Tokens: font_label, form_ink, space_3/6, radius_md, selected_bg, nav_hover, form_primary.
+pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
+    let t = Tokens::get();
+    let width = super::metrics::dimension(ui.available_width());
+    let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, width);
+    let (id, line) = ui.allocate_space(vec2(width, galley.size().y));
+    let back = line.expand2(vec2(t.space_6, t.space_3));
+    let response = ui.interact(back, id, egui::Sense::click());
+    if selected {
+        // As a chosen table row: the fill with the accent bar at its start.
+        ui.painter().add(super::CardSurface(t).selection(back, response.hovered()));
+        let bar = egui::Rect::from_min_max(back.min, egui::pos2(back.left() + t.space_3, back.bottom()));
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(bar)).rect_filled(back, t.radius_md, t.form_primary);
+    } else if response.hovered() {
+        ui.painter().rect_filled(back, t.radius_md, t.nav_hover);
+    }
+    if response.has_focus() {
+        ui.painter().add(super::CardSurface(t).focus(back, t.radius_md));
+    }
+    ui.painter().galley(line.min, galley, t.form_ink);
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, text));
+    solidcraft_ui_registry::publish_target(&format!("dialog:list:{key}"), response.rect);
+    response
+}
+
 /// Intrinsic-width selection chip for horizontal lists, sharing list-picker styling.
 pub fn choice_chip(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::Response {
     super::settings_search::note_unlabelled(ui, &[text]);
