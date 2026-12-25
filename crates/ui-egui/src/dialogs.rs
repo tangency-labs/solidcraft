@@ -29,6 +29,7 @@ use solidcraft_theme::Tokens;
 mod auto;
 #[path = "dialogs_dense.rs"]
 mod dense;
+pub(crate) mod field_takes;
 mod pick_list;
 #[path = "dialogs_split_trim.rs"]
 pub(crate) mod split_trim;
@@ -2323,25 +2324,16 @@ impl Dialog {
                 })
                 .flatten();
             let sel = as_curve.as_ref().unwrap_or(sel);
-            // Planar-only inputs take planar faces only.
-            let planar_ok = match sel {
-                Sel::Face { body, index, .. } if matches!(d.kind, Kind::Sketch) => sketch_plane_face(s, body, *index).is_some(),
-                Sel::Face { body, index, .. } => planar_face(s, body, *index).is_some(),
-                _ => true,
-            };
             let feature_body_ok = match sel {
                 Sel::Feature { id } => s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_bodies()),
                 _ => true,
             };
             let takes = |i: &SelInput| {
-                fits(i.accept, sel)
+                field_takes::takes(s, &d.kind, i, sel, field_takes::Way::Selected)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (!i.is_axis() || id != "solid.coil")
                     && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
-                    && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
-                    && (!i.is_axis() || takes_as_axis(s, sel))
                     && (feature_body_ok || i.accept & BODIES == 0 || i.accept & selection::FEATURES == 0)
-                    && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
                 if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
@@ -3328,16 +3320,10 @@ impl Dialog {
             return Some(Sel::Vertex { body: body.clone(), point: *point });
         }
         // The snap looked the face under the cursor up already, planar or not.
-        let sketch = matches!(self.kind, Kind::Sketch);
         let sel = inp.accepts(h, s.active_sketch, |body, face| {
-            snap.and_then(|f| f.planar(body, face))
-                .unwrap_or_else(|| if sketch { sketch_plane_face(s, body, face) } else { planar_face(s, body, face) }.is_some())
+            snap.and_then(|f| f.planar(body, face)).unwrap_or_else(|| field_takes::flat_face(s, &self.kind, body, face))
         })?;
-        if inp.rejects(&sel) {
-            return None;
-        }
-        let coil = matches!(self.kind, Kind::Primitive { cmd: "solid.coil", .. });
-        (!inp.is_axis() || if coil { coil_takes_as_axis(s, &sel) } else { takes_as_axis(s, &sel) })
+        field_takes::takes(s, &self.kind, inp, &sel, field_takes::Way::Pointer)
             .then_some(sel)
             .filter(|sel| crate::dialogs_assembly::alignment_accepts(s, self, sel))
     }
@@ -3926,7 +3912,7 @@ impl Dialog {
         }
         if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
             sels.retain(|sel| {
-                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                self.active_input().is_some_and(|input| field_takes::takes(s, &self.kind, input, sel, field_takes::Way::Boxed))
                     && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(&self.inputs, name).is_some())
             });
             let Some(tool) = sels.first() else { return };
@@ -3986,9 +3972,6 @@ impl Dialog {
         }
         let mut accepted = false;
         for x in sels {
-            if inp.rejects(&x) {
-                continue;
-            }
             if takes_components {
                 let occ = match x {
                     Sel::Occurrence { path } if !path.is_empty() => Some(Sel::Occurrence { path }),
@@ -4004,7 +3987,7 @@ impl Dialog {
                 continue;
             }
             let x = if measure { crate::viewport::measurement_selection(s, &x) } else { x };
-            if !fits(inp.accept, &x) {
+            if !field_takes::takes(s, &self.kind, inp, &x, field_takes::Way::Boxed) {
                 continue;
             }
             retain_profile_list_sketch(&self.kind, inp, &x);
