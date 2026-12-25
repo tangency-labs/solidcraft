@@ -448,7 +448,6 @@
         "ui.sketch_move_tz": "Vzdálenost Z",
         "ui.split_body.tool_body_itself": "Těleso k rozdělení nemůže být zároveň svým dělicím nástrojem.",
         "ui.split_body.tool_body_no_face": "Nebyla nalezena žádná plocha tělesa {body}. Vyberte jednu z jeho ploch jako dělicí nástroj.",
-        "ui.split_body.tool_body_solid": "{body} je objemové těleso. Vyberte plošné těleso nebo plochu tělesa jako dělicí nástroj.",
         "ui.split_body.trim.body_required": "Vyberte těleso k oříznutí.",
         "ui.split_body.trim.fixed_plane": "Pevná rovina {number}",
         "ui.split_body.trim.keep_all": "Ponechat všechny kusy",
