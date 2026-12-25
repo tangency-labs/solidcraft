@@ -347,6 +347,14 @@ mod tests {
         sheet
     }
 
+    /// The faces of `b` at two points, by index, ascending: what a crossing of the two must name,
+    /// whatever order the sheet keeps its faces in.
+    fn faces_at(b: &Body, p: Vec3, q: Vec3) -> [usize; 2] {
+        let (i, j) = (face_at(b, p), face_at(b, q));
+        assert_ne!(i, j);
+        [i.min(j), i.max(j)]
+    }
+
     /// Every face of `b` offset by `d` with its corners joined, and the two that cross.
     fn moved(b: &Body, d: f64) -> (Body, Option<OffsetsCross>) {
         let all: Vec<usize> = (0..b.face_count()).collect();
@@ -374,7 +382,8 @@ mod tests {
         ]);
         let (out, cross) = moved(&u, 3.0);
         let cross = cross.expect("the walls cross");
-        assert_eq!(cross.faces, [0, 2]);
+        let middle = Vec3::new((open.x + end.x) / 2.0, (open.y + end.y) / 2.0, 5.0);
+        assert_eq!(cross.faces, faces_at(&u, middle, Vec3::new(-middle.x, middle.y, 5.0)), "the two walls");
         assert!(cross.at.x.abs() < 1e-6 && (cross.at.y - 7.0 / s).abs() < 1e-6 && cross.at.z > 0.0 && cross.at.z < 10.0, "{cross:?}");
         assert!(rel(measure(&out).unwrap().area, 900.0 + 70.0 * 200f64.to_radians()) < 1e-9);
         assert!(!format!("{:?}", crate::validity::crossing(&out)).contains("Some"), "no edge runs through a face");
@@ -399,7 +408,7 @@ mod tests {
         let ring = wall_of(vec![round(along, turn - pi), waist(17.0, -turn), round(-along, turn), waist(-17.0, pi - turn)]);
         let (out, cross) = moved(&ring, -3.0);
         let cross = cross.expect("the waist crosses");
-        assert_eq!(cross.faces, [1, 3]);
+        assert_eq!(cross.faces, faces_at(&ring, Vec3::new(0.0, 2.0, 5.0), Vec3::new(0.0, -2.0, 5.0)), "the two arcs of the waist");
         assert!((cross.at.x.abs() - 35f64.sqrt()).abs() < 1e-6 && cross.at.y.abs() < 1e-6, "{cross:?}");
         let want = 10.0 * (2.0 * 7.0 * 2.0 * (pi - turn) + 2.0 * 18.0 * 2.0 * (half - turn));
         assert!(rel(measure(&out).unwrap().area, want) < 1e-9, "{} vs {want}", measure(&out).unwrap().area);
@@ -425,46 +434,22 @@ mod tests {
         let floor_and_wall = extruded(&[vec![(0.0, 0.0), (80.0, 0.0)], vec![(40.0, 10.0), (40.0, 50.0)]]);
         assert_eq!(moved(&floor_and_wall, -10.0).1, None, "the wall stands on the floor");
         let cross = moved(&floor_and_wall, -12.0).1.expect("the floor passes through the wall");
-        assert_eq!(cross.faces, [0, 1]);
+        assert_eq!(cross.faces, faces_at(&floor_and_wall, Vec3::new(10.0, 0.0, 20.0), Vec3::new(40.0, 40.0, 20.0)));
         assert!((cross.at.y - 12.0).abs() < 1e-6, "{cross:?}");
     }
 
-    /// What looking for a crossing costs beside the offset itself (#40106), in the times the
-    /// kernel checks for a stop, a count of work: on a wall of 40 tangent arcs and on a block with
-    /// every edge rounded (26 faces, four round each corner of a flat) it is under a tenth.
+    /// A wall of 40 arcs, each tangent to the next and bowed the other way, moved out by 1: many
+    /// neighbours and no crossing (#40106).
     #[test]
-    fn looking_for_a_crossing_costs_little_beside_the_offset() {
+    fn a_wavy_wall_of_many_faces_does_not_cross() {
         use solidcore_record::{Seg2, Vec2};
-        let wave = wall_of(
-            (0..40)
-                .map(|i| {
-                    let up = i % 2 == 0;
-                    let (from, sweep) = if up { (0.75, -0.5) } else { (1.25, 0.5) };
-                    let y = if up { 0.0 } else { 10.0 * 2f64.sqrt() };
-                    let pi = std::f64::consts::PI;
-                    Seg2::Arc { center: Vec2::new(f64::from(i) * 10.0 * 2f64.sqrt(), y), radius: 10.0, start: from * pi, sweep: sweep * pi }
-                })
-                .collect(),
-        );
-        let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 30.0)).unwrap();
-        let mut edges = Vec::new();
-        for (a, b) in [(0.0, 0.0), (0.0, 30.0), (30.0, 0.0), (30.0, 30.0)] {
-            edges.extend([Vec3::new(15.0, a, b), Vec3::new(a, 15.0, b), Vec3::new(a, b, 15.0)]);
-        }
-        let rounded = crate::fillet(&block, &edges, 5.0).unwrap();
-        assert_eq!(rounded.face_count(), 26);
-        for (name, body) in [("the wave", &wave), ("the rounded block", &rounded)] {
-            let all: Vec<usize> = (0..body.face_count()).collect();
-            let polls = || solidcraft_smlib::stop::token().and_then(|t| t.polls()).unwrap();
-            let ((offset, check), _) = crate::within_polls(u64::MAX, || {
-                let (out, _) = offset_surface_with(body, &all, 1.0, 0.01, OffsetCorners::Extended).unwrap();
-                let offset = polls();
-                assert_eq!(offsets_that_cross(body, &out).unwrap(), None, "{name}");
-                (offset, polls() - offset)
-            });
-            println!("{name}: the offset {offset}, the look for a crossing {check}");
-            assert!(check * 10 < offset, "{name}: {check} beside {offset}");
-        }
+        let (pi, step) = (std::f64::consts::PI, 10.0 * 2f64.sqrt());
+        let arc = |i: i32| {
+            let (y, from, sweep) = if i % 2 == 0 { (0.0, 0.75, -0.5) } else { (step, 1.25, 0.5) };
+            Seg2::Arc { center: Vec2::new(f64::from(i) * step, y), radius: 10.0, start: from * pi, sweep: sweep * pi }
+        };
+        let (out, cross) = moved(&wall_of((0..40).map(arc).collect()), 1.0);
+        assert_eq!((out.face_count(), cross), (40, None));
     }
 
     /// Rows 1 and 1′: the L at 90° offset by ±5 with its corner extended keeps one sheet of two

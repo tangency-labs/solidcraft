@@ -112,7 +112,15 @@ fn walls_that_cross_in_a_surface_offset_saved_by_0_72_0_keep_their_shape_and_are
     let said = opened.settle_recheck(true);
     assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
     holds(&mut opened, "rebuilt");
-    let warnings: Vec<&str> = opened.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    let warnings: Vec<String> = opened.model.results.iter().filter_map(|r| r.warning.clone()).collect();
     let [warning] = warnings.as_slice() else { panic!("one step warns: {warnings:?}") };
-    assert!(warning.contains("the offsets of faces 0 and 2 cross each other at (0, 40.31, "), "{warning}");
+    // the two flat walls on the body the step was picked on, by the index a script reads
+    let faces = run(&mut opened, "model.faces", json!({"body": "P"}))["faces"].as_array().unwrap().clone();
+    let lean = |f: &Value| f["plane_normal"][0].as_f64();
+    let walls: Vec<&Value> = faces.iter().filter(|f| lean(f).is_some()).collect();
+    let [one, other] = walls.as_slice() else { panic!("two flat walls: {faces:?}") };
+    assert!(lean(one).unwrap() * lean(other).unwrap() < -0.9, "they lean to either side: {faces:?}");
+    let (a, b) = (one["index"].as_u64().unwrap(), other["index"].as_u64().unwrap());
+    let named = format!("the offsets of faces {}, {} (indices {a}, {b}) of `P` cross each other at [0, 40.311, ", a + 1, b + 1);
+    assert!(warning.contains(&named), "{warning}, not {named}");
 }

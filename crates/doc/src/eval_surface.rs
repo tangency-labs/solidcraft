@@ -1519,7 +1519,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // and built as it always was (#40106). Moved apart, faces may cross as asked.
                 let cross = if d != 0.0 && corners == kernel::OffsetCorners::Extended {
                     match kernel::offsets_that_cross(&mb.body, &moved) {
-                        Ok(cross) => cross,
+                        Ok(cross) => cross.map(|c| offsets_cross(&c, &mb.name)),
                         Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
                         Err(e) => {
                             log::warn!("Surface Offset `{}`: its faces could not be compared for crossing each other: {e}", f.name);
@@ -3473,6 +3473,20 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What Surface Offset says of two faces of `body` it moved through each other (#40106), numbered
+/// as [`crate::face_numbers`] numbers them, with a place on the crossing to a thousandth of a mm.
+fn offsets_cross(c: &kernel::OffsetsCross, body: &str) -> String {
+    // Without a minus sign on a value that rounds to zero.
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    format!(
+        "the offsets of {} of `{body}` cross each other at [{}, {}, {}] and are not trimmed there: a shorter distance keeps them apart",
+        crate::face_numbers::faces(&c.faces),
+        mm(c.at.x),
+        mm(c.at.y),
+        mm(c.at.z)
+    )
+}
+
 /// What a Surface Extend says of a tangent extension that could not run off flat and follows
 /// the surface instead (#31971); nothing of another note.
 fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
@@ -3563,6 +3577,17 @@ mod tests {
         let mut alone = None;
         say_distance_notes(&[other.clone(), n], 20.0, "Extend1", &mut alone);
         assert_eq!(alone, Some(format!("{}; {sentence}", middle_only(&other, 20.0).unwrap_or_default())));
+    }
+
+    /// #40106: two offsets that cross are named by the numbers a person reads and the indices a
+    /// script takes, with the body and the place.
+    #[test]
+    fn offsets_that_cross_are_named_with_the_place() {
+        let c = kernel::OffsetsCross { faces: [0, 2], at: Vec3::new(-0.0001, 40.31139, 5.0) };
+        assert_eq!(
+            offsets_cross(&c, "P"),
+            "the offsets of faces 1, 3 (indices 0, 2) of `P` cross each other at [0, 40.311, 5] and are not trimmed there: a shorter distance keeps them apart"
+        );
     }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
