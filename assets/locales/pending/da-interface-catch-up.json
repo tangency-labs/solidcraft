@@ -1804,7 +1804,7 @@
     "measure.spacing_hint": "vælg tre eller flere runde kanter eller huller",
     "measure.spacing_none": "{count} elementer, som ikke ligger på samme linje eller cirkel",
     "measure.spacing_option": "Afstand mellem flere huller",
-    "measure.spacing_pcd": "Delingscirkel Ø",
+    "measure.spacing_pcd": "Delingscirkel ⌀",
     "measure.spacing_row": "Række med {count} huller",
     "measure.spacing_span": "Spændvidde",
     "measure.spacing_uneven": "Uens afstand",

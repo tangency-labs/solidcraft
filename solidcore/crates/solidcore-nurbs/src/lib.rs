@@ -39,6 +39,7 @@ mod knot_span;
 pub use knot_span::{find_span, reversed_metadata, DOMAIN_ROUNDING};
 
 pub mod clamped;
+pub mod crown_rise;
 pub mod form_fill;
 pub mod interpolation;
 pub mod knot_cut;
@@ -65,6 +66,7 @@ pub mod fill;
 pub mod spline_space;
 pub mod tensor;
 pub mod tspline;
+pub mod variational_fit;
 
 /// The highest spline degree the evaluator takes.
 pub const MAX_SPLINE_DEGREE: usize = 16;

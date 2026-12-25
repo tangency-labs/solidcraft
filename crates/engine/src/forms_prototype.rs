@@ -11,6 +11,7 @@ pub(crate) mod draft;
 mod driven;
 mod extrusion_preview;
 mod freeze;
+mod net_lines;
 mod objects;
 mod placement;
 mod surface_extrusion;
@@ -21,6 +22,7 @@ pub mod validation;
 
 pub use driven::DrivenShift;
 pub use extrusion_preview::{ExtrusionPreview, ExtrusionResponse};
+pub use net_lines::{NetLine, NetPick};
 pub use objects::Part;
 pub use transform_job::{BrowserTransform, FormTargetSpace, FormTransformJob, FormTransformStamp, PreparedFormTransform};
 pub(crate) use transform_job::{derived_edit_tolerance, qualify_derived_edit};
@@ -656,8 +658,13 @@ impl Form {
         self.adopt_candidate(candidate, true)
     }
     pub(crate) fn insert_points(&mut self, records: &[([usize; 2], f64)], state: Option<&crate::doc::ModelState>, tolerance: f64) -> Result<()> {
-        if self.symmetry.is_some() || !(2..=32).contains(&records.len()) {
-            return Err(error("Insert Point needs 2..32 edge positions with symmetry off"));
+        if self.symmetry.is_some() {
+            return Err(error(
+                "Insert Point needs a Form without symmetry: turn it off first, in the Form's card under More, Symmetry and pivot (form.prototype.symmetry with axis null)",
+            ));
+        }
+        if !(2..=32).contains(&records.len()) {
+            return Err(error(format!("Insert Point needs 2..32 edge positions, not {}", records.len())));
         }
         self.insert_source_points(records, state, tolerance, false)
     }

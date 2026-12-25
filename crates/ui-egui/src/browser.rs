@@ -569,6 +569,16 @@ pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
     }
 }
 
+/// Lets go of the canvases, joints and motion links picked in the Browser. They are no part of the
+/// selection, so a click that replaces the selection calls this too: Delete then takes what was
+/// clicked last, and only that. A picked component is left to the caller: the History bar follows it.
+pub(crate) fn let_go_of_picks(app: &mut SolveApp) {
+    let t = &mut app.tree;
+    t.picked_canvases.clear();
+    t.picked_joints.clear();
+    t.picked_links.clear();
+}
+
 /// Puts back the picks parked with the design now shown; picks parked with another session (the
 /// slot's design was replaced meanwhile) are dropped.
 pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
@@ -1004,6 +1014,17 @@ fn paste_item(app: &SolveApp, component: u64, scope: &str, folder: &str, group: 
 pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let Some(g) = find_group(app, id) else { return Vec::new() };
     let mut v = Vec::new();
+    // One index of the design's names serves Move/Copy, the contents label and Isolate below.
+    let path = scope_path(scope);
+    let state = app.session.model.state();
+    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
+    let placed = names.as_ref().map(|names| (names, path.as_slice()));
+    let bodies = group_bodies(app, &state, id, placed);
+    // First, as in a body's menu: every body in the group and the groups inside it (#36443).
+    if g.folder == "bodies" {
+        let free = !bodies.is_empty() && !bodies.iter().any(|b| app.session.visibility.locked_bodies.contains(b));
+        v.extend([Item::action("ui.moveBodies", "Move/Copy", "move").with(json!({ "bodies": bodies, "only": true })).on(free), Item::sep()]);
+    }
     // Paste beside Rename, as the clipboard sits beside Delete and Rename in every menu.
     if g.folder == "bodies" || g.folder == "sketches" {
         v.push(paste_item(app, g.component, scope, &g.folder, Some(id)));
@@ -1028,11 +1049,6 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
         // The group itself: its items keep their own state.
         Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": format!("{scope}/g{id}") })),
     ]);
-    // One index of the design's names serves both the label and Isolate below.
-    let path = scope_path(scope);
-    let state = app.session.model.state();
-    let names = (!path.is_empty()).then(|| solidcraft_engine::doc::WorldNames::new(&app.session.doc, &state));
-    let placed = names.as_ref().map(|names| (names, path.as_slice()));
     // Everything in the group at once; Alt-click on the group's eye does the same (#26012).
     let label =
         if group_contents_shown_placed(app, id, scope, placed) { tr!("browser.group_contents_hide") } else { tr!("browser.group_contents_show") };
@@ -1040,7 +1056,7 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     contents.tip = Some(tr!("browser.group_contents_tip").into());
     v.push(contents);
     if g.folder == "bodies" {
-        v.push(isolate_bodies_item(app, &group_bodies(app, &state, id, placed)));
+        v.push(isolate_bodies_item(app, &bodies));
     } else if g.folder == "components" {
         let paths = crate::browser_search::component_group_paths(&app.session, id, &path);
         if let Some(first) = paths.first() {
@@ -1654,7 +1670,12 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
         if offer_bodies(app, &names, Take::Add) {
             return false;
         }
-        let _ = app.run("select.set", json!({ "items": items, "add": matches!(how, Some(How::RangeAdd(_))) }));
+        let add = matches!(how, Some(How::RangeAdd(_)));
+        if !add {
+            app.tree.picked_components.clear();
+            let_go_of_picks(app);
+        }
+        let _ = app.run("select.set", json!({ "items": items, "add": add }));
         return true;
     }
     let Some(sel) = sel else { return false };
@@ -1667,7 +1688,7 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) -> bool
         }
     } else {
         app.tree.picked_components.clear();
-        app.tree.picked_joints.clear();
+        let_go_of_picks(app);
         let _ = app.run("select.set", json!({ "items": [sel.clone()] }));
         // A sketch's or a feature's row shows its dimensions on the model, as a click on it
         // there does (#6642).
@@ -2789,6 +2810,7 @@ fn component_rows_inner(
             let ctrl = !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
             if !ctrl {
                 app.tree.picked_components.clear();
+                let_go_of_picks(app);
                 let _ = app.run("select.clear", json!({}));
             }
             if app.tree.picked_components.contains(&id) {
@@ -2847,6 +2869,7 @@ fn component_rows_inner(
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
+            crate::dialogs_assembly::browser_routes(app, rows, d);
             let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
@@ -3363,7 +3386,9 @@ fn occurrence_rows_inner(
             let _ = app.run("browser.visibility", json!({"visible": show, "paths": paths}));
         }
     }
-    let takes_components = app.dialog.as_ref().is_some_and(|d| d.takes_components());
+    let takes_components = app.dialog.as_ref().is_some_and(|d| {
+        d.takes_components() || crate::dialogs_align::frames::picking(d) && matches!(d.kind, crate::dialogs::Kind::Align { components: true, .. })
+    });
     let params = json!({"component": placement.component, "occurrence": placement.occurrence, "path": path});
     if r.radio {
         let _ = app.run("component.activate", params);
@@ -3398,6 +3423,7 @@ fn occurrence_rows_inner(
     }
     if let Some(p) = r.secondary {
         if !selected {
+            let_go_of_picks(app);
             let _ = app.run("select.set", json!({"items": [Sel::Occurrence { path: path.to_vec() }]}));
         }
         acts.menu = Some((p, Target::Occurrence { path: path.to_vec() }));
@@ -3792,6 +3818,10 @@ pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: 
         );
         if r.eye {
             let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked
+            && let Some(d) = app.dialog.as_mut().filter(|d| crate::dialogs_align::frames::picking(d))
+        {
+            d.pick(&app.session, sel);
         } else if r.clicked || (r.secondary.is_some() && !selected) {
             if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
                 app.tree.picked_canvases.clear();
@@ -4043,6 +4073,7 @@ pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
 
 /// Select a named selection's items again (#18716).
 pub fn apply_named_selection(app: &mut SolveApp, name: &str) {
+    let_go_of_picks(app);
     let _ = app.run("named_selection.apply", json!({ "selection": name }));
 }
 
@@ -5022,7 +5053,11 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         }
         inline_rename(app, rows.ui(), r.name_at(), &name);
         if let Some(p) = r.secondary {
+            // A right-click outside the picked canvases picks its canvas alone, as on a joint.
             if !selected {
+                let_go_of_picks(app);
+                app.tree.picked_components.clear();
+                let _ = app.run("select.clear", json!({}));
                 app.tree.picked_canvases = vec![id];
             }
             acts.menu = Some((p, Target::Canvas { id }));
@@ -5284,6 +5319,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
         }
         app.dialog = Some(d);
         return;
+    }
+    if !matches!(how, Some(How::Toggle | How::RangeAdd(_))) {
+        let_go_of_picks(app);
     }
     let _ = app.run("select.set", json!({ "items": [x] }));
 }
@@ -6187,6 +6225,7 @@ fn entry_row(
         && let Some(t) = e.target.clone()
     {
         if !selected && let Some(s) = &e.sel {
+            let_go_of_picks(app);
             let _ = app.run("select.set", json!({ "items": [s] }));
         }
         acts.menu = Some((p, t));

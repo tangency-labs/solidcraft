@@ -9,7 +9,6 @@ use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{
     Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
 };
-use solidcraft_kernel_api::picks::EdgeSought;
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, FirstFace, Mesh, RailFit, TrimKeep};
 
@@ -57,6 +56,14 @@ pub fn fillet_chord(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<Body> 
     refused("fillet chord")
 }
 
+/// [`fillet_chord`], with the picks whose edges a larger round removed whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_chord_removing(_body: &Body, _edges: &[Vec3], _chord: f64) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet chord")
+}
+
 /// Curvature-continuous (G2) fillets of the edges nearest `edges`.
 ///
 /// # Errors
@@ -74,12 +81,21 @@ pub fn fillet_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks:
     refused("fillet g2 corners")
 }
 
-/// `fillet_g2` (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as `fillet_g2_corners` builds them.
+/// [`fillet_g2_corners`], with the picks whose edges a larger round removed whole.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_g2_with_g2_corners(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<Body> {
+pub fn fillet_g2_corners_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
+    refused("fillet g2 corners")
+}
+
+/// `fillet_g2` (curvature-continuous sections) whose corners where three or more rounded edges
+/// meet are G2 patches, as `fillet_g2_corners` builds them, with the picks whose edges a larger
+/// round removed whole.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn fillet_g2_with_g2_corners_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[(Vec3, f64)]) -> Result<(Body, Vec<Vec3>)> {
     refused("fillet g2 with g2 corners")
 }
 
@@ -673,11 +689,35 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// [`stitch`], the faces numbered by the rank of the body each came from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_ranked(_bodies: &[&Body], _tol: f64, _rank: &[usize]) -> Result<Body> {
+    refused("stitch")
+}
+
+/// The body each face of `bodies`, sewn, comes from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_order(_bodies: &[&Body], _tol: f64) -> Result<Option<Vec<usize>>> {
+    refused("stitch")
+}
+
 /// Sew for the explicit Sew command.
 ///
 /// # Errors
 /// This kernel cannot sew bodies.
 pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
+/// Surface bodies sewn into one that stays a surface where its shells close.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn stitch_as_surface(_bodies: &[&Body], _tol: f64, _requested: bool) -> Result<Body> {
     refused("stitch")
 }
 
@@ -688,6 +728,14 @@ pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Bod
 /// Always, in the stub build.
 pub fn unstitch(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     refused("unstitch")
+}
+
+/// A body opened along the picked edges, as solidcore's `surface_ops::unstitch_edges`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn unstitch_edges(_body: &Body, _at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    refused("unstitch edges")
 }
 
 /// The point halfway along the edge each of `picks` takes, as a blend takes it (`blend_edges`),
@@ -709,16 +757,6 @@ pub fn blend_edge_middles(_body: &Body, _picks: &[Vec3]) -> Result<Vec<Vec3>> {
 /// # Errors
 /// Always, in the stub build.
 pub fn blend_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> {
-    refused("blend edges")
-}
-
-/// The edge a copied blend takes for each edge of `sought`, and the point to blend it at: the edge
-/// through the point sought, or the one nearest across it that runs the same way. `None` where
-/// there is no such edge.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn blend_edges_along(_body: &Body, _sought: &[EdgeSought]) -> Result<Vec<Option<(usize, Vec3)>>> {
     refused("blend edges")
 }
 
@@ -1213,6 +1251,41 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// One piece of a projection onto a face and its continuation past the face's edges, as the
+/// solidcore build's `PastFace`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges.
+    pub on_face: Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// Its continuation past the face's edges, where there is one.
+    pub whole: Option<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// The continuation stops short of the curve's end.
+    pub cut: bool,
+}
+
+/// [`project_onto_face`] with each piece continued past the face's edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_past_face(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<PastFace>> {
+    refused("project past face")
+}
+
+/// Whether the body hides the middle of a projected curve from the plane it was projected from.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_hidden(
+    _body: &Body,
+    _face: usize,
+    _source: &Plane,
+    _piece: &(solidcraft_kernel_api::record::brep::Curve, [f64; 2]),
+    _direction: Vec3,
+    _on_source: f64,
+) -> Result<bool> {
+    refused("projection hidden")
+}
+
 /// The parameters inside `interval` where the record curve `curve` (a curve
 /// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
 /// the outline of the face it lies on, seen that way.
@@ -1221,6 +1294,24 @@ pub fn project_onto_face(
 /// Always, in the stub build.
 pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
     refused("projection folds")
+}
+
+/// A projected curve and where it turns back seen along the projection, as the solidcore build's
+/// `Turning`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Turning {
+    pub curve: solidcraft_kernel_api::record::brep::Curve,
+    pub interval: [f64; 2],
+    /// The parameters inside `interval` where it crosses the outline of the face's surface.
+    pub turns: Vec<f64>,
+}
+
+/// [`project_onto_face`], each curve with its turns.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_onto_face_with_turns(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<Turning>> {
+    refused("project onto face with turns")
 }
 
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
@@ -1364,6 +1455,13 @@ pub fn cylinder_start_at(_b: &Body, _p: Vec3, _cyl: &crate::CylinderFace, _seam:
 #[must_use]
 pub fn sweep_face_count(_b: &Body) -> usize {
     0
+}
+
+/// The axes of the rounds Offset Face extended beside the faces it moved to make `b`: none known
+/// of a body another kernel holds.
+#[must_use]
+pub fn extended_rounds(_b: &Body) -> &[([f64; 3], [f64; 3])] {
+    &[]
 }
 
 /// What a terminal face is, under the solidcore build's name (#32651).
@@ -1637,6 +1735,7 @@ pub fn loft_sheet_square_ends(
     _continuity: [Continuity; 2],
     _crown: [f64; 2],
     _homogeneous_spacing: bool,
+    _control_point_ends: bool,
 ) -> Result<Body> {
     refused("loft sheet square ends")
 }
@@ -1822,7 +1921,8 @@ pub fn offset_on_face(
     refused("offset on face")
 }
 
-/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`.
+/// [`offset_on_face`], to the side of curves lying on the face that `toward` gives, or to the
+/// other side when `flip`.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -1831,7 +1931,7 @@ pub fn offset_on_face_to(
     _face: usize,
     _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
     _distance: f64,
-    _toward: Vec3,
+    _toward: impl Into<solidcraft_kernel_api::op_values::OffsetToward>,
     _tolerance: f64,
     _flip: bool,
 ) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {

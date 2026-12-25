@@ -11,7 +11,7 @@
 
 use solidcraft_kernel as kernel;
 
-use crate::{Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress};
+use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, PatternAddress};
 
 /// The pieces a pattern's Join left, by the copies in them ([`pattern_pieces`]).
 #[derive(Clone, Debug)]
@@ -129,6 +129,25 @@ fn own_names(stored: &[String], by_place: bool, was: &PatternPieces, pieces: &[V
 /// The number in a copy's name `source (n)`.
 fn numbered_after(name: &str, source: &str) -> Option<u32> {
     name.trim().strip_prefix(source.trim())?.strip_prefix(" (")?.strip_suffix(')')?.parse().ok()
+}
+
+/// Error `e` of feature `f`, with the reason where it is an unknown body that was a piece of an
+/// earlier joined Pattern: none of the pieces has that name now. `left` gives the model an earlier
+/// feature left. A piece that was there and that a feature in between used up keeps the plain error.
+pub(crate) fn explain_lost_piece<'a>(doc: &Document, f: &Feature, left: &dyn Fn(u64) -> Option<&'a ModelState>, e: DocError) -> DocError {
+    let DocError::Unknown(what) = &e else { return e };
+    let Some(name) = what.strip_prefix("body `").and_then(|w| w.strip_suffix('`')) else { return e };
+    let was_piece = |g: &&Feature| {
+        let Some(after) = left(g.id).filter(|_| !g.suppressed && names_follow_copies(g)) else { return false };
+        let FeatureKind::Pattern { features, bodies, .. } = &g.kind else { return false };
+        let source = |b: &&ModelBody| features.iter().any(|h| h.0 == b.feature) || bodies.iter().any(|n| *n == b.name);
+        after.body(name).is_none()
+            && (g.body_names.iter().any(|n| n == name) || after.bodies.iter().filter(source).any(|b| numbered_after(name, &b.name).is_some()))
+    };
+    match doc.features.iter().take_while(|g| g.id != f.id).filter(was_piece).last() {
+        Some(g) => DocError::Unknown(format!("{what}: none of the pieces of {} has this name now; pick the piece again", g.name)),
+        None => e,
+    }
 }
 
 /// The highest number `n` of a body `source (n)` that a feature after `id` names.

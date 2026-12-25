@@ -23,7 +23,8 @@ pub const PINNED_LEFT_WIDTH: f32 = 160.0;
 pub const CHIP_WIDTH: f32 = 38.0;
 pub const CHIP_HEIGHT: f32 = 32.0;
 pub const SCROLLBAR_RESERVE_HEIGHT: f32 = 10.0;
-pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
+/// Two rows at least: a short resize keeps the 2D view and never leaves a lone row.
+pub const MIN_DOCK_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 2.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const DOCK_TOTAL_HEIGHT: f32 = HEADER_TOTAL_HEIGHT + 4.0 * ROW_HEIGHT + SCROLLBAR_RESERVE_HEIGHT;
 pub const VIRTUAL_GROUP_HEIGHT: f32 = DOCK_TOTAL_HEIGHT;
 
@@ -856,8 +857,8 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                 {
                     state.set_group_folded(*group_id, false);
                 } else {
-                    // Like a plain chip click, the group's features replace any picked joints too.
-                    app.tree.picked_joints.clear();
+                    // Like a plain chip click, the group's features replace any Browser picks too.
+                    crate::browser::let_go_of_picks(app);
                     state.selected_joints.clear();
                     state.selected_features.clear();
                     for &fid in features {
@@ -1157,6 +1158,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
     {
         if modifiers.shift {
             keep_other_selection = modifiers.command || modifiers.ctrl;
+            if !keep_other_selection {
+                crate::browser::let_go_of_picks(app);
+                state.selected_joints.clear();
+            }
             state.select_range(&dep_graph.features, fid, keep_other_selection);
         } else if modifiers.command || modifiers.ctrl {
             keep_other_selection = true;
@@ -1165,7 +1170,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
             // The open form took every profile of the sketch (#6106, #7381).
         } else {
             // A plain click selects the feature alone, as in the 1D timeline.
-            app.tree.picked_joints.clear();
+            crate::browser::let_go_of_picks(app);
             state.selected_joints.clear();
             state.select_single(fid);
         }

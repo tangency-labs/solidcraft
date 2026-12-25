@@ -8907,6 +8907,46 @@ fn colour_names_come_in_with_their_colours_and_go_out_again() {
     assert_eq!(back_paint.faces.iter().map(|f| f.name.as_deref()).collect::<Vec<_>>(), [Some("Accent")]);
 }
 
+/// #38463: a file can style the outside (`.POSITIVE.`) and the inside (`.NEGATIVE.`) of one face
+/// apart. The outside's colour and see-through part are the face's, whichever is listed first; the
+/// inside's are used only where nothing styles the outside.
+#[test]
+fn a_face_styled_apart_on_its_two_sides_takes_its_outside() {
+    // One side's style from `#id`: red 0.6 outside, grey 0.9 inside; `clear` is its transparency.
+    let usage = |id: u64, side: &str, red: &str, clear: Option<&str>| {
+        let [a, b, c, d, e, t] = [1, 2, 3, 4, 5, 6].map(|k| id + k);
+        let (extra, see_through) = clear.map_or(Default::default(), |v| (format!(",#{t}"), format!("#{t}=SURFACE_STYLE_TRANSPARENT({v});\n")));
+        format!(
+            "#{id}=SURFACE_STYLE_USAGE(.{side}.,#{a});\n#{a}=SURFACE_SIDE_STYLE('',(#{b}{extra}));\n#{b}=SURFACE_STYLE_FILL_AREA(#{c});\n#{c}=FILL_AREA_STYLE('',(#{d}));\n#{d}=FILL_AREA_STYLE_COLOUR('',#{e});\n#{e}=COLOUR_RGB('',{red},0.5,0.5);\n{see_through}"
+        )
+    };
+    let cube = cube_entities();
+    let face = cube.split('\n').find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.split('=').next()).unwrap().to_string();
+    let read = |usages: &str, order: &str| {
+        let mut t = String::from(HEAD);
+        t += &cube;
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+        t += &format!("#70=STYLED_ITEM('',(#71),{face});\n#71=PRESENTATION_STYLE_ASSIGNMENT(({order}));\n{usages}");
+        t += TAIL;
+        let imp = step_import(&t).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let paint = imp.bodies[0].body.paint().unwrap();
+        assert_eq!(paint.faces.len(), 1);
+        (paint.faces[0].color[0], paint.faces[0].opacity)
+    };
+    let (outside, inside) = (usage(80, "POSITIVE", "0.6", None), usage(90, "NEGATIVE", "0.9", Some("0.5")));
+    let both = outside.clone() + &inside;
+    for order in ["#80,#90", "#90,#80"] {
+        assert_eq!(read(&both, order), (0.6, 1.0), "{order}: the outside, which is not see-through");
+    }
+    assert_eq!(read(&(usage(80, "BOTH", "0.6", Some("0.25")) + &inside), "#80,#90"), (0.6, 0.75), "both sides, then the inside again");
+    assert_eq!(read(&inside, "#90"), (0.9, 0.5), "the inside alone");
+    // The inside styled by an item of its own, after the outside's.
+    let apart = format!("#75=STYLED_ITEM('',(#76),{face});\n#76=PRESENTATION_STYLE_ASSIGNMENT((#90));\n");
+    assert_eq!(read(&(apart + &both), "#80"), (0.6, 1.0), "two styled items: the outside, which is not see-through");
+}
+
 /// A body an `INVISIBILITY` record names, through its styled item, its representation or a
 /// presentation layer it is assigned to, is read hidden; the body is still there, so it can be
 /// shown again.
@@ -14609,4 +14649,83 @@ fn parts_of_an_older_design_are_taken_from_the_queue() {
         let taken: Vec<u64> = reading.rd.plan.iter().take(MAX_WINDOW).map(|p| p.item).collect();
         assert!(taken.iter().all(|item| !queue.pending_contains(*item)), "every part published was taken from the queue");
     });
+}
+
+/// Two free curves and the sets listing them: a trimmed line with no name of its own, in a
+/// set named "Guides", and a line named "Spine" that two sets list. The set also lists a point.
+const FREE_CURVES: &str = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n\
+     #102=DIRECTION('',(1.,0.,0.));\n\
+     #103=VECTOR('',#102,1.);\n\
+     #104=LINE('',#101,#103);\n\
+     #105=TRIMMED_CURVE('',#104,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(10.)),.T.,.PARAMETER.);\n\
+     #106=LINE('Spine',#101,#103);\n\
+     #107=GEOMETRIC_CURVE_SET('Guides',(#101,#105,#106));\n\
+     #108=GEOMETRIC_SET('',(#106));\n\
+     #109=SHAPE_REPRESENTATION('',(#107,#108),$);\n";
+
+#[test]
+fn a_file_of_free_curves_alone_is_refused_saying_so() {
+    // Two curves by hand: #105 (its basis #104 is not listed itself) and #106, listed twice and
+    // counted once. #101 is a point.
+    let text = format!("{HEAD}{FREE_CURVES}{TAIL}");
+    let error = step_import(&text).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file holds only free curves"), "{error}");
+    assert!(error.contains("2 free curve(s) (\"Guides\", \"Spine\")"), "{error}");
+}
+
+#[test]
+fn free_curves_beside_a_solid_are_warned_of_and_an_edges_curve_is_not_counted() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    // #13 is the circle the ball's one edge lies on: listed in a set, it is still the edge's.
+    let edges_only = "#110=GEOMETRIC_CURVE_SET('Seam',(#13));\n#111=SHAPE_REPRESENTATION('',(#110),$);\n";
+    let plain = step_import(&ball.replace(TAIL, &format!("{edges_only}{TAIL}"))).unwrap();
+    assert!(!plain.warnings.iter().any(|w| w.contains("free curve")), "{:?}", plain.warnings);
+
+    let imp = step_import(&ball.replace(TAIL, &format!("{edges_only}{FREE_CURVES}{TAIL}"))).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    // 4/3 pi 2^3
+    let volume = measure(&imp.bodies[0].body).unwrap().volume;
+    assert!(rel(volume, 32.0 * std::f64::consts::PI / 3.0) < 1e-6, "volume {volume}");
+    let said: Vec<&String> = imp.warnings.iter().filter(|w| w.contains("free curve")).collect();
+    assert_eq!(said.len(), 1, "{:?}", imp.warnings);
+    assert!(said[0].starts_with("2 free curve(s) (\"Guides\", \"Spine\") not imported"), "{said:?}");
+}
+
+#[test]
+fn free_curves_in_a_complex_set_or_a_bounded_surface_curve_are_counted() {
+    // The set of a complex instance keeps its list in the GEOMETRIC_SET record. #121 is one
+    // more curve, made from #104, which no set lists itself: #105, #106 and #121 are three.
+    let more = "#120=(GEOMETRIC_CURVE_SET()GEOMETRIC_REPRESENTATION_ITEM()GEOMETRIC_SET((#105,#106,#121))REPRESENTATION_ITEM('Rails'));\n\
+                #121=BOUNDED_SURFACE_CURVE('',#104,(),.CURVE_3D.);\n\
+                #122=SHAPE_REPRESENTATION('',(#120),$);\n";
+    let lines = "#101=CARTESIAN_POINT('',(0.,0.,0.));\n#102=DIRECTION('',(1.,0.,0.));\n#103=VECTOR('',#102,1.);\n\
+                 #104=LINE('',#101,#103);\n#105=LINE('',#101,#103);\n#106=LINE('Spine',#101,#103);\n";
+    let error = step_import(&format!("{HEAD}{lines}{more}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("3 free curve(s) (\"Rails\", \"Spine\""), "{error}");
+}
+
+#[test]
+fn an_edges_curve_under_a_surface_and_a_trimmed_curve_is_not_free() {
+    let ball = seam_sphere_step(Vec3::ZERO, 2.0, Vec3::Z, Vec3::X, 0.0, false, std::f64::consts::PI);
+    assert!(ball.contains("#13,.T.);"), "{ball}");
+    let wrapped = "#120=SURFACE_CURVE('',#121,(),.CURVE_3D.);\n\
+                   #121=TRIMMED_CURVE('',#13,(PARAMETER_VALUE(0.)),(PARAMETER_VALUE(180.)),.T.,.PARAMETER.);\n\
+                   #122=GEOMETRIC_CURVE_SET('Seam',(#13,#121,#120));\n\
+                   #123=SHAPE_REPRESENTATION('',(#122),$);\n";
+    let text = ball.replace("#13,.T.);", "#120,.T.);").replace(TAIL, &format!("{wrapped}{TAIL}"));
+    let imp = step_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(!imp.warnings.iter().any(|w| w.contains("free curve")), "{:?}", imp.warnings);
+}
+
+#[test]
+fn a_plane_beside_free_curves_keeps_the_reason_the_file_built_nothing() {
+    let plane = "#130=AXIS2_PLACEMENT_3D('',#101,$,$);\n#131=PLANE('',#130);\n#132=SHAPE_REPRESENTATION('',(#131),$);\n";
+    let error = step_import(&format!("{HEAD}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("STEP import: no bodies (the file has no solids)"), "{error}");
+
+    // An earlier cause, which sorts after the count, is still the one given.
+    let head = HEAD.replace("AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }", "HAND_MADE");
+    let error = step_import(&format!("{head}{FREE_CURVES}{plane}{TAIL}")).expect_err("nothing to build").to_string();
+    assert!(error.contains("no bodies (the file's schema HAND_MADE"), "{error}");
 }

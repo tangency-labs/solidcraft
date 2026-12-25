@@ -144,7 +144,16 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
     let mut result = Vec::new();
     result.try_reserve(entities.len()).map_err(|_| IoError::Invalid("DXF typed record allocation failed".into()))?;
     let mut iter = entities.into_iter().peekable();
+    // Whether the records before this one are an INSERT and its attributes.
+    let mut in_insert = false;
     while let Some(entity) = iter.next() {
+        // SEQEND closes the attributes of an INSERT, as it does a polyline's vertices: it is a mark,
+        // not an entity, so nothing is left out with it.
+        if in_insert && entity.kind == "SEQEND" {
+            in_insert = false;
+            continue;
+        }
+        in_insert = entity.kind == "INSERT" || (in_insert && entity.kind == "ATTRIB");
         let pt = |x: f64, y: f64| Vec2::new(x * k, y * k);
         let layer_name = entity.text(8).unwrap_or("0");
         budget.charge(layer_name.len(), 1)?;
@@ -286,7 +295,12 @@ fn records(entities: Vec<Ent>, k: f64, file: &mut DxfFile<DxfShape>, budget: &mu
                         let text = text.trim();
                         budget.charge(text.len(), 1)?;
                         budget.copied(text.len())?;
-                        DxfShape::Text { at: pt(x, y), height: height * k, angle_deg: text_angle_deg(&entity), text: paragraph_text(text)? }
+                        DxfShape::Text {
+                            at: pt(x, y),
+                            height: height * k,
+                            angle_deg: text_angle_deg(&entity),
+                            text: sketch_text(text, entity.kind == "TEXT")?,
+                        }
                     }
                     _ => omitted(&entity.kind)?,
                 },
@@ -623,18 +637,34 @@ fn legacy_text(text: &str, mtext: bool, work: &mut usize) -> Result<String> {
     if mtext && let Some(decoded) = super::text_value::mtext_or_raw(text) {
         return Ok(decoded);
     }
-    paragraph_text(text)
+    sketch_text(text, !mtext)
 }
-fn paragraph_text(text: &str) -> Result<String> {
-    let mut copied = String::new();
-    copied.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
-    for (index, part) in text.split("\\P").enumerate() {
-        if index > 0 {
-            copied.push('\n');
+
+// Sketch TEXT preserves other formatting codes. Consume a literal percent escape in full so its
+// tail cannot start %%c. A malformed MTEXT keeps its previous paragraph-only fallback.
+fn sketch_text(text: &str, diameter_codes: bool) -> Result<String> {
+    let mut out = String::new();
+    out.try_reserve_exact(text.len()).map_err(|_| IoError::Invalid("DXF sketch text allocation failed".into()))?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        if let Some(tail) = rest.strip_prefix(r"\P") {
+            out.push('\n');
+            rest = tail;
+        } else if diameter_codes && let Some(tail) = rest.strip_prefix("%%%") {
+            out.push_str("%%%");
+            rest = tail;
+        } else if diameter_codes
+            && let Some(tail) = rest.strip_prefix("%%c").or_else(|| rest.strip_prefix("%%C")).or_else(|| rest.strip_prefix(r"\U+2300"))
+        {
+            out.push('⌀');
+            rest = tail;
+        } else {
+            let mut chars = rest.chars();
+            out.extend(chars.next());
+            rest = chars.as_str();
         }
-        copied.push_str(part);
     }
-    Ok(copied)
+    Ok(out)
 }
 
 #[cfg(test)]

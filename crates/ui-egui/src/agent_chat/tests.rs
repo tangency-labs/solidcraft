@@ -7798,8 +7798,10 @@ fn add_agent_takes_a_request_timeout_and_the_state_reports_it() {
     add(&mut app, json!(1200)).unwrap();
     assert_eq!(timeout(&mut app, "slow"), Some(json!(1200)));
     assert_eq!(app.preferences.agents.iter().find(|a| a.id == "slow").unwrap().request_timeout_s, 1200);
-    add(&mut app, json!(99999.7)).unwrap();
-    assert_eq!(timeout(&mut app, "slow"), Some(json!(3600)));
+    add(&mut app, json!(7200)).unwrap();
+    assert_eq!(timeout(&mut app, "slow"), Some(json!(7200)));
+    add(&mut app, json!(999999.7)).unwrap();
+    assert_eq!(timeout(&mut app, "slow"), Some(json!(86400)));
     add(&mut app, json!(-3)).unwrap();
     assert_eq!(timeout(&mut app, "slow"), Some(json!(30)));
     add(&mut app, Value::Null).unwrap();

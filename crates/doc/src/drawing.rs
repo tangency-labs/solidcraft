@@ -32,6 +32,7 @@
 //!   [`centre_line`]), and pitch circles through several holes ([`centre_circle`]).
 //! - **Revisions**: one revision record for the whole drawing ([`RevisionRecord`]), its rows in the
 //!   order they were added, the newest last.
+//! - **Weld symbols** on its views, each pointing at a named edge or curved face outline ([`weld`]).
 //!
 //! The rules, which every later kind of record (views, annotations, tables) keeps too:
 //! - Every object has an id of [`crate::ids`]: random, so objects added side by side never take
@@ -104,6 +105,7 @@ pub mod table;
 pub mod template;
 pub mod thread_lines;
 pub mod view;
+pub mod weld;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -123,7 +125,7 @@ use length_format::LengthFormat;
 use note::{Anchor, Note};
 use symbol::{PlacedSymbol, Symbol};
 use table::SheetTable;
-use view::{View, ViewLetters};
+use view::{HatchedSection, View, ViewLetters};
 
 /// The most drawings a design may hold.
 pub const MAX_DRAWINGS: usize = 1000;
@@ -229,6 +231,10 @@ pub struct Drawing {
     /// By id ([`Drawing::add_views`]), each behind its own `Arc`, as the sheets are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub views: Vec<Arc<View>>,
+    /// Section views that hatch thin faces. Keeping their ids outside the view records lets
+    /// older readers draw every section and preserve the choice as a single unknown field.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub thin_section_hatches: BTreeSet<HatchedSection>,
     /// By id ([`Drawing::add_dimensions`]), each behind its own `Arc`, as the views are.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<Arc<Dimension>>,
@@ -271,6 +277,9 @@ pub struct Drawing {
     /// Its datum features, by id ([`gdt`]).
     #[serde(default, skip_serializing_if = "ById::is_empty")]
     pub datum_features: ById<gdt::DatumFeature>,
+    /// Its weld symbols, by id ([`weld`]).
+    #[serde(default, skip_serializing_if = "ById::is_empty")]
+    pub weld_annotations: ById<weld::WeldAnnotation>,
     /// Behind an `Arc` as the sheets are, so an undo step shares it while it doesn't change.
     #[serde(default, skip_serializing_if = "no_revisions")]
     pub revisions: Arc<RevisionRecord>,
@@ -313,6 +322,7 @@ const RECORD_FIELDS: &[&str] = &[
     "view_letters",
     "sheets",
     "views",
+    "thin_section_hatches",
     "dimensions",
     "balloons",
     "images",
@@ -330,6 +340,7 @@ const RECORD_FIELDS: &[&str] = &[
     "gdt_standard",
     "feature_frames",
     "datum_features",
+    "weld_annotations",
     "revisions",
     // Where image files, placements and logos are set aside (`image::set_aside`).
     "image_files",
@@ -517,12 +528,14 @@ pub struct OnSheet {
     pub feature_frames: Vec<u64>,
     /// The datum features in its views.
     pub datum_features: Vec<u64>,
+    /// The weld annotations in its views.
+    pub weld_annotations: Vec<u64>,
 }
 
 impl OnSheet {
     /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
     /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    fn kinds(&self) -> [&[u64]; 16] {
         let OnSheet {
             views,
             dimensions,
@@ -539,6 +552,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         } = self;
         [
             views,
@@ -556,6 +570,7 @@ impl OnSheet {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         ]
     }
 
@@ -629,6 +644,7 @@ impl Drawing {
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
+            thin_section_hatches: BTreeSet::new(),
             dimensions: Vec::new(),
             balloons: ById::default(),
             images: ById::default(),
@@ -643,6 +659,7 @@ impl Drawing {
             gdt_standard: None,
             feature_frames: ById::default(),
             datum_features: ById::default(),
+            weld_annotations: ById::default(),
             revisions: Arc::default(),
             newer_file: None,
             load_warnings: Vec::new(),
@@ -848,6 +865,7 @@ impl Drawing {
         d.placed_symbols.put_in_order();
         d.feature_frames.put_in_order();
         d.datum_features.put_in_order();
+        d.weld_annotations.put_in_order();
         d.validate().map_err(damaged)?;
         for index in 0..d.sketches.len() {
             let sheet = d.sketch_sheet(&d.sketches[index]).and_then(|id| d.sheets.iter().find(|sheet| sheet.id == id));
@@ -958,6 +976,7 @@ impl Drawing {
             || self.revision_tag(id).is_some()
             || self.feature_frames.by_id(id).is_some()
             || self.datum_features.by_id(id).is_some()
+            || self.weld_annotations.by_id(id).is_some()
             || self.tables.by_id(id).is_some()
     }
 
@@ -1002,6 +1021,7 @@ impl Drawing {
         fills.sort_unstable();
         let feature_frames = self.feature_frames.iter().filter(|f| views.binary_search(&f.view).is_ok()).map(|f| f.id).collect();
         let datum_features = self.datum_features.iter().filter(|d| views.binary_search(&d.view).is_ok()).map(|d| d.id).collect();
+        let weld_annotations = self.weld_annotations.iter().filter(|w| views.binary_search(&w.view).is_ok()).map(|w| w.id).collect();
         OnSheet {
             views,
             dimensions,
@@ -1018,6 +1038,7 @@ impl Drawing {
             placed_symbols,
             feature_frames,
             datum_features,
+            weld_annotations,
         }
     }
 
@@ -1036,6 +1057,7 @@ impl Drawing {
     /// left must still keep the record's rules.
     pub fn remove_objects(&mut self, objects: &OnSheet) {
         self.views.retain(|v| objects.views.binary_search(&v.id).is_err());
+        self.thin_section_hatches.retain(|v| objects.views.binary_search(&v.0).is_err());
         self.dimensions.retain(|d| objects.dimensions.binary_search(&d.id).is_err());
         self.balloons.retain(|b| objects.balloons.binary_search(&b.id).is_err());
         self.centre_marks.retain(|mark| objects.centre_marks.binary_search(&mark.id).is_err());
@@ -1050,6 +1072,7 @@ impl Drawing {
         let on_gone = |c: &gdt::Controls| c.dimension().is_some_and(|d| objects.dimensions.binary_search(&d).is_ok());
         self.feature_frames.retain(|f| objects.feature_frames.binary_search(&f.id).is_err() && !on_gone(&f.controls));
         self.datum_features.retain(|d| objects.datum_features.binary_search(&d.id).is_err() && !on_gone(&d.controls));
+        self.weld_annotations.retain(|w| objects.weld_annotations.binary_search(&w.id).is_err());
         // A balloon outlives the list it named, and goes back to the lists it could read.
         for balloon in self.balloons.iter_mut() {
             if balloon.parts_list.is_some_and(|list| objects.tables.binary_search(&list).is_ok()) {
@@ -1100,6 +1123,7 @@ impl Drawing {
             .chain(self.placed_symbols.iter().map(|p| p.id))
             .chain(self.feature_frames.iter().map(|f| f.id))
             .chain(self.datum_features.iter().map(|d| d.id))
+            .chain(self.weld_annotations.iter().map(|w| w.id))
             .chain(self.revisions.ids())
             .chain(self.sketches.iter().map(|s| s.id))
             .chain(self.fills.iter().map(|fill| fill.id))
@@ -1167,6 +1191,7 @@ impl Drawing {
         self.check_symbols()?;
         self.check_placed_symbols()?;
         self.check_gdt()?;
+        self.check_weld_annotations()?;
         fill::check_drawing(self)
     }
 
@@ -1546,6 +1571,8 @@ struct DrawingWire<'a> {
     #[serde(default)]
     views: Vec<Arc<View>>,
     #[serde(default)]
+    thin_section_hatches: BTreeSet<HatchedSection>,
+    #[serde(default)]
     dimensions: Vec<Arc<Dimension>>,
     #[serde(default)]
     balloons: ById<Balloon>,
@@ -1573,6 +1600,8 @@ struct DrawingWire<'a> {
     feature_frames: ById<gdt::FeatureFrame>,
     #[serde(default)]
     datum_features: ById<gdt::DatumFeature>,
+    #[serde(default)]
+    weld_annotations: ById<weld::WeldAnnotation>,
     #[serde(default)]
     revisions: Arc<RevisionRecord>,
     #[serde(default)]
@@ -1612,6 +1641,7 @@ impl DrawingWire<'_> {
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,
+            thin_section_hatches: self.thin_section_hatches,
             dimensions: self.dimensions,
             balloons: self.balloons,
             images: ById::default(),
@@ -1626,6 +1656,7 @@ impl DrawingWire<'_> {
             gdt_standard: self.gdt_standard,
             feature_frames: self.feature_frames,
             datum_features: self.datum_features,
+            weld_annotations: self.weld_annotations,
             revisions: self.revisions,
             sketches: self.sketches,
             fills: self.fills,
@@ -1784,6 +1815,9 @@ impl Drawing {
         }
         for d in self.datum_features.iter_mut() {
             controls(&mut Arc::make_mut(d).controls, renames);
+        }
+        for w in self.weld_annotations.iter_mut() {
+            controls(&mut Arc::make_mut(w).controls, renames);
         }
     }
 }

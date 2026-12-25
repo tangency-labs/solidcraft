@@ -1687,10 +1687,12 @@ pub fn edge_count_message(sent: usize) -> String {
     }
 }
 
-/// The most edges one command takes in an `edges` list (Fillet, Chamfer, Dogbone). solidcore's
-/// blends refuse more too (`crates/kernel-solidcore/src/blend.rs`), and the rebuild blends a
-/// pattern's copies together only up to as many (`KERNEL_MAX_PICKS` in `crates/doc/src/eval.rs`).
-pub const MAX_EDGE_PICKS: usize = 1000;
+/// The most edges one fillet or chamfer takes in an `edges` list (#35335): the kernel's
+/// [`solidcraft_kernel::MAX_BLEND_EDGES`], the most SMLib's blend takes, as [`MAX_FACE_PICKS`]
+/// is the most faces its Shell opens. A pattern of 256 studs has 1,024 upright edges to round.
+pub const MAX_EDGE_PICKS: usize = solidcraft_kernel::MAX_BLEND_EDGES;
+// `EdgeRefs`' schema description states the limit in words.
+const _: () = assert!(MAX_EDGE_PICKS == 4096);
 
 /// A list of 1 to `$max` picks, with the handler's messages for the list itself: `$count` gives
 /// the message for a list of the wrong length from the number of items sent. Like the handler,
@@ -1746,7 +1748,7 @@ pick_list!(
     "`edges` must be a list",
     MAX_EDGE_PICKS,
     edge_count_message,
-    "The edges, 1 to 1000."
+    "The edges, 1 to 4096."
 );
 
 /// A face of a body whose surface, extended, cuts like a plane: the `tool` of `solid.split_body`,

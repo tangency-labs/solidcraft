@@ -134,9 +134,11 @@ pub(crate) fn hide_binders(ir: &mut CadIr) {
 /// as one component, as before cadmpeg 0.7.2: 0.7.2 makes each Body a definition of its own,
 /// placed in the document by one occurrence. A definition the document places once that holds
 /// only bodies, and that no look, mesh or layer names, gives its bodies to the document, its
-/// placement put on each; anything else stays as cadmpeg read it.
+/// placement put on each, and a drawing view of it shows its first body; anything else stays as
+/// cadmpeg read it.
 pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
     use cadmpeg_ir::appearance::AppearanceTarget;
+    use cadmpeg_ir::pmi::PmiTarget;
     use cadmpeg_ir::tessellation::Meshed;
     if ir.native.namespace("fcstd").is_none() {
         return;
@@ -173,6 +175,7 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
             continue;
         }
         let bodies = d.bodies.clone();
+        let first = bodies.first().cloned();
         // Each body placed where the occurrence put it.
         let mut placed_bodies = Vec::with_capacity(bodies.len());
         for id in &bodies {
@@ -201,6 +204,19 @@ pub(crate) fn fold_freecad_bodies(ir: &mut CadIr) {
         }
         ir.model.occurrences.retain(|x| x.id != occurrence);
         ir.model.product_definitions.retain(|d| d.id != definition);
+        // A drawing view, or a note, of the Body shows its solid instead (#37556): one that still
+        // named what is gone here would make the whole model invalid.
+        let shown = ir.model.drawings.iter_mut().filter_map(|d| d.shows_mut()).flatten();
+        for target in shown.chain(ir.model.pmi.iter_mut().flat_map(|a| &mut a.targets)) {
+            let gone = match &target.entity {
+                PmiTarget::Occurrence { occurrence: x } => *x == occurrence,
+                PmiTarget::Product { product: x } => *x == definition,
+                _ => false,
+            };
+            if gone && let Some(body) = &first {
+                target.entity = PmiTarget::Body { body: body.clone() };
+            }
+        }
         for f in &mut ir.design.features {
             // The document's own features name no component.
             if f.component.as_ref() == Some(&definition) {
@@ -240,6 +256,9 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
                 "{name}: {n} loose edges and points of {body} left out; the file lists them beside the body's faces, and only its solids are imported"
             )
         }));
+    }
+    if !ir.model.drawings.is_empty() {
+        warnings.push(format!("{name}: the file's drawings are not imported, only its parts"));
     }
     let validation = check(ir)?;
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));

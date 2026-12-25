@@ -1,5 +1,6 @@
 //! Steps on thickened lofts that 0.69.0 builds: a round on a rim, and Offset Surface on one face
-//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577).
+//! of a loft that was split along its sides, in designs saved by 0.69.0 (#36577). And a thicken of
+//! stitched sheets that 0.70.0 built short of a wall (#37023).
 
 use super::*;
 
@@ -53,6 +54,27 @@ fn a_round_on_a_thickened_lofts_rim_saved_by_0_69_0_rebuilds() {
 fn an_offset_of_a_split_thickened_lofts_face_saved_by_0_69_0_rebuilds() {
     let change = ("lift", "1 mm", 12078.467029799018);
     rebuilds("thickened-loft-offset-surface-0.69.0.sc", "Body3", "area_mm2", 1, 11944.781999369694, change);
+}
+
+/// Three 40 × 20 sheets on one edge, 120° apart, stitched and thickened by 1 half each way. 0.70.0
+/// saved two walls of the three, 2 · 40·1·20 = 1600. The three walls are 2400 less what each pair
+/// shares at the edge, an area of (1/2)²/√3 over the height 20: 2400 − 5√3. Opened, the body is
+/// shown as saved, the rebuild says it came out differently and keeps it, and Undo shows all
+/// three walls.
+#[test]
+fn a_thicken_of_three_sheets_saved_by_0_70_0_opens_as_saved_and_undo_shows_every_wall() {
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    let mut opened = open("thicken-three-sheets-0.70.0.sc");
+    let saved = volume(&mut opened);
+    assert!(rel(saved, 1600.0) < 1e-9, "{saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    let kept = volume(&mut opened);
+    assert!(rel(kept, 1600.0) < 1e-9, "{kept}");
+    run(&mut opened, "edit.undo", json!({}));
+    let now = volume(&mut opened);
+    assert!(rel(now, 2400.0 - 5.0 * 3f64.sqrt()) < 1e-9, "{now}");
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
 
 /// The tube of [`split_thickened_tube`] split at z = 10, and with a 0.4 mm chamfer round one end's
@@ -166,15 +188,42 @@ fn a_split_thickened_loft_saved_by_0_70_0_opens_as_saved_and_takes_the_chamfer()
     });
 }
 
+/// `loft-face-reversed-then-thickened-0.70.0.sc`: the loft between two waves (61 and 25 points) of
+/// #36364, which 0.70.0 built with one of its three faces facing the other way, that face turned
+/// with Reverse Normal as its message suggested, and the sheet thickened by 1 mm. A loft's faces
+/// all face one way now, so the step turns one away from the others and Thicken1 can't be rebuilt.
+/// The design opens with the body as 0.70.0 saved it, and says so. Without the Reverse Normal step
+/// nothing fails any more, and the rebuilt body, once asked for, is what a new design gives (the
+/// loft's faces face the other side than in 0.70.0, so the volume differs).
+#[test]
+fn a_loft_face_turned_by_hand_and_thickened_in_0_70_0_opens_as_saved_and_builds_without_that_step() {
+    let mut s = open("loft-face-reversed-then-thickened-0.70.0.sc");
+    let slab = |s: &mut Session, want: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        let slabs: Vec<f64> =
+            m["bodies"].as_array().unwrap().iter().filter(|b| b["name"] == "Slab").map(|b| b["volume_mm3"].as_f64().unwrap()).collect();
+        assert!(matches!(slabs.as_slice(), [v] if rel(*v, want) < 2e-6), "{when}: {slabs:?}, not {want}: {:?}", s.model.results);
+    };
+    slab(&mut s, 2421.87292099807, "shown as it was saved at first");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Thicken1 can't be rebuilt in this version (") && said.contains("face different ways"), "{said}");
+    slab(&mut s, 2421.87292099807, "kept as saved");
+    run(&mut s, "timeline.delete", json!({"feature": "ReverseNormal1"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    slab(&mut s, 2421.87292099807, "still kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({"bodies": ["Slab"]}));
+    slab(&mut s, 2410.565, "built again");
+}
+
 /// A thickened loft split down the middle and one half cut by the other's mirror image, saved by
 /// 0.70.0 (#36677). The halves only touch, so the cut leaves its target as it was: the 11 faces the
 /// split gave it. 0.70.0 also left slivers beside the edge the halves share: 15 faces in the kernel,
-/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; the
-/// rebuild says that it came out differently and keeps it, and Undo shows it without the slivers,
+/// which Measure counts as 12 (0.70.0 itself counted 13). Opened, the half is shown as saved; its
+/// rebuild has the same shape without the slivers, so that is shown and nothing is said (#37506),
 /// with the volume it had: the edges fitted on its walls differ by the build that fitted them (see
 /// `last_body`), which moves 13142 mm³ by 0.00005 mm³, 4e-9 of it.
 #[test]
-fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
+fn a_half_cut_by_its_mirror_image_in_0_70_0_opens_without_its_slivers() {
     let half = |s: &mut Session| {
         let m = run(s, "inspect.measure", json!({"bodies": ["Body2"]}));
         let b = &m["bodies"][0];
@@ -185,9 +234,7 @@ fn a_half_cut_by_its_mirror_image_in_0_70_0_loses_its_slivers_after_undo() {
     let (saved, faces) = half(&mut s);
     assert_eq!(faces, 12, "shown as saved");
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("Body2 came out differently") && said.contains("15 faces saved, 11 rebuilt"), "{said}");
-    assert_eq!(half(&mut s), (saved, 12), "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.is_empty(), "{said}");
     let (volume, faces) = half(&mut s);
     assert!(rel(volume, saved) < 1e-7 && faces == 11, "rebuilt: {volume} with {faces} faces, against {saved}");
 }

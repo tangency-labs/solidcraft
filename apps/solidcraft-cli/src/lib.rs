@@ -2,7 +2,8 @@
 //!
 //! ```text
 //! solidcraft-cli run <script.json|-|design.sc|part.step|mesh.3mf> [--in design|part.step|mesh.3mf] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts]
-//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]
+//!                    [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]
+//!                    [--purpose interchange|distribution] [--script-relative]
 //!                    [--param NAME=EXPR]... [--params-file FILE.json]
 //! solidcraft-cli eval <script.json|design.sc|part.step> [--in design.sc|part.step] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] (alias: inspect) measurements as JSON
 //! solidcraft-cli check <design.sc|script.json> [--drawing ID|NAME] [--sheet ID|NAME] [--json-out FILE] Check Drawing on its drawings; exit 1 on findings
@@ -84,7 +85,7 @@ struct Command {
 }
 
 /// `run`'s lines in the usage.
-const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
+const USAGE_RUN: &str = "  solidcraft-cli run <script.json|-|design.sc|part.step> [--in design.sc|part.step] [--out FILE]... [--save FILE] [--quiet] [--results] [--timings] [--profile] [--profile-out trace.json] [--json-out FILE] [--allow-errors] [--fail-on-import-warnings] [--fail-on-missing-fonts] [--validation each_step|each_feature|off]\n                     [--param-check off|warn|strict] [--quality standard|fine|finest | --chord MM] [--flat-faces shaped|compact] [--curved-faces shaped|chord]\n                     [--purpose interchange|distribution] [--script-relative]\n                     [--param NAME=EXPR]... [--params-file FILE.json]\n  solidcraft-cli run --in <design.sc|part.step> [--out FILE]...\n      (missing sketch fonts warn on stderr; --fail-on-missing-fonts exits 1 before --out or --save, even with --allow-errors)\n      (--fail-on-import-warnings exits 1 on any STEP, mesh or point cloud input warning before running a script\n       or writing the design, exports or report, even with --allow-errors)\n      (a timeline feature that fails fails the run and nothing is written; --allow-errors writes anyway)\n      (a body the kernel cannot measure is left out of the totals, so they are not the whole part: the run names it\n       on stderr and fails, as a failed feature does; --allow-errors exits 0 anyway)\n      (a step of the script that fails stops the run, with --allow-errors too: nothing is written, and --results\n       gives {results: those of the steps before it, error: {step, command, error}}, to --json-out FILE as well)\n      (-: read the command script or recipe as JSON from stdin)\n      (--quality: how closely an STL, OBJ or 3MF --out follows curved faces, as file.export's quality: a chord of\n       2e-4, 5e-5 or 1e-5 of each body's size, never under 1 µm, default standard)\n      (--chord MM: instead of --quality, one chord tolerance in mm (0.001 to 1000) for every body in a mesh --out;\n       refused with --quality)\n      (--flat-faces compact: the faces on a plane of an STL, OBJ or 3MF --out meshed from their boundary alone, so a box is 12\n       triangles; --curved-faces chord: the curved faces refined to the chord alone, not shaped to a 25° smallest angle; as\n       file.export's flat_faces and curved_faces, default shaped for both; a --out in another format is written as before,\n       and with no mesh --out at all either is refused)\n      (--purpose distribution: an OpenUSD --out for viewers, such as a .usdz for AR Quick Look on an iPhone: meshes only,\n       the pictures shown on the model, Y up; interchange, the default, is for CAD: exact shapes beside the meshes, Z up;\n       as file.export's purpose; refused when no --out is OpenUSD)\n      (--validation: when SMLib's full check runs on the features computed (diagnostics.validation), default each_feature)\n      (--param-check checks each step against its command's contract: warn reports on stderr, strict stops the run)\n      (--param NAME=EXPR sets an existing parameter as parameters.change does, before the script's own commands run and without\n       touching the file; repeat it to set several, applied in the order given. --params-file FILE.json holds {\"NAME\": \"EXPR\", ...},\n       applied before any --param. The first step that sets a parameter the script adds itself (parameters.add) takes the value\n       given instead, so a script can be a template; its later parameters.change steps still apply. A script given as --in is\n       refused. An unknown name, a missing `=` or a bad expression fails the run. Also taken by eval and snapshot)\n      (--script-relative runs command file paths from the positional script's folder; command-line file paths\n       stay relative to the caller's folder, which remains the default for scripts without this option)\n      (--timings prints {timings: [{index, command, ms}], total_ms} for a script, with --results its results too;\n       --profile adds each command's profile: {boolean_ms, tessellate_ms, other_ms}, the kernel's share)\n      (--profile also records where the time goes, SMLib's calls, kernel operations, features, commands and import stages,\n       and prints the table to stderr: count, total, self time and longest per span; --profile-out FILE writes the spans\n       as a Chrome trace for chrome://tracing or ui.perfetto.dev; SOLIDCRAFT_PROFILE=1 does the same for any command)\n";
 /// `eval`'s lines in the usage.
 const USAGE_SKILL: &str = "  solidcraft-cli skill [NAME [FILE]]\n      (the guides for AI agents that ship in this build, the ones the MCP server's skill_reference serves. An agent that\n       writes command scripts for run reads the solidcraft-modeling guide and its reference.md before its first command.\n       Alone: each guide, when to use it and its files. NAME prints that guide's SKILL.md; FILE names another of its\n       files, such as reference.md)\n";
 
@@ -543,10 +544,7 @@ fn run_command(args: &[String]) -> Result<(), String> {
         Some("gpu") => cmd_gpu(&args[1..]),
         Some("commands") => cmd_commands(&args[1..]),
         Some("skill") => cmd_skill(&args[1..]),
-        Some("recipe") => args.get(1).ok_or_else(usage).and_then(|p| {
-            let v = read_json(p)?;
-            recipe::to_script(&v).and_then(|s| print_line(&pretty(&s)))
-        }),
+        Some("recipe") => cmd_recipe(&args[1..]),
         #[cfg(feature = "solidcore")]
         Some("oracle") => oracle::run(&args[1..]),
         #[cfg(feature = "solidcore")]
@@ -925,6 +923,9 @@ fn read_input(
     s.param_check = check;
     s.set_validation(validation);
     if is_import_file(path) {
+        // The caller waits for the check of the parts ([`settle_import_checks_before`]), measuring
+        // them meanwhile.
+        s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         let warned = print_file_warnings(path, &opened);
         if warned && fail_on_import_warnings {
@@ -948,6 +949,7 @@ fn read_input(
         return Ok((session, solidcraft_engine::io::read_stale_model(&bytes)));
     }
     if says_design(&bytes).map_err(|e| format!("{path}: {e}"))? {
+        s.set_answers_import_checks(false);
         let opened = s.execute("doc.open", &json!({"path": path})).map_err(|e| e.to_string())?;
         for warning in opened["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
             warn(warning);
@@ -1251,10 +1253,23 @@ fn print_json(v: &Value, file: Option<&str>) -> Result<(), String> {
         Some(file) => {
             let mut text = pretty(v);
             text.push('\n');
-            std::fs::write(file, text).map_err(|e| format!("{file}: {e}"))
+            write_report(file, text.as_bytes()).map_err(|e| format!("{file}: {e}"))
         }
         None => print_line(&pretty(v)),
     }
+}
+
+/// Write `--json-out`'s file through the atomic writer, so a full disk or a crash leaves the
+/// report that was there whole. Anything but a new name or a regular file the caller can write is
+/// written as it is: replacing the name would take a pipe from its reader or a link from its
+/// place (`/dev/stdout` is one), or get past a file's protection.
+fn write_report(file: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let replaceable = match std::fs::symlink_metadata(file) {
+        // Opening to write, without truncating, asks whether the caller may write it.
+        Ok(there) => there.is_file() && std::fs::OpenOptions::new().write(true).open(file).is_ok(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if replaceable { solidcraft_engine::io::write_atomic(std::path::Path::new(file), bytes, false) } else { std::fs::write(file, bytes) }
 }
 
 /// `text` and a newline on stdout. A reader that stops early (`| head`) is not a failure, but any
@@ -1288,6 +1303,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             "--chord",
             "--flat-faces",
             "--curved-faces",
+            "--purpose",
             "--param",
             "--params-file",
         ],
@@ -1311,6 +1327,7 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
         return Err("run: give --quality or --chord, not both: --chord sets the tolerance --quality would".into());
     }
     let face_modes = export_face_modes("run", args)?;
+    let purpose = export_purpose("run", args)?;
     // The file check comes before `--params-file` is read, so a second file is named, not a read error.
     let path = one_positional("run", "one script or design", SCRIPT_ON_A_DESIGN, args)?;
     let overrides = param_overrides("run", args)?;
@@ -1418,6 +1435,11 @@ fn cmd_run(args: &[String]) -> Result<(), String> {
             for (key, mode) in &face_modes {
                 params[*key] = json!(mode);
             }
+        }
+        if let Some(purpose) = purpose
+            && solidcraft_engine::io::is_usd_path(out)
+        {
+            params["purpose"] = json!(purpose);
         }
         let reply = s.execute("file.export", &params).map_err(|e| e.to_string())?;
         // What the export noted (a mesh that is not a clean closed surface, a face short of its
@@ -1761,6 +1783,20 @@ fn export_face_modes<'a>(cmd: &str, args: &'a [String]) -> Result<Vec<(&'static 
     Ok(modes)
 }
 
+/// `--purpose interchange|distribution`: what the OpenUSD files `--out` writes are for, as
+/// `file.export`'s `purpose` (#33370). Checked before anything runs. A `--out` in another format is
+/// written as before; with no OpenUSD `--out` at all it is refused, since it would change nothing.
+fn export_purpose<'a>(cmd: &str, args: &'a [String]) -> Result<Option<&'a str>, String> {
+    let Some(purpose) = flag(args, "--purpose") else { return Ok(None) };
+    if !matches!(purpose, "interchange" | "distribution") {
+        return Err(format!("{cmd}: --purpose must be interchange or distribution, not `{purpose}`"));
+    }
+    if !flags(args, "--out").iter().any(|out| solidcraft_engine::io::is_usd_path(out)) {
+        return Err(format!("{cmd}: --purpose is for an OpenUSD --out (.usd, .usda, .usdc or .usdz), and no --out here writes one"));
+    }
+    Ok(Some(purpose))
+}
+
 /// Whether `file.export` writes `out` as a triangle mesh it meshes itself (STL, OBJ, 3MF), the
 /// files `flat_faces` and `curved_faces` apply to.
 fn writes_mesh(out: &str) -> bool {
@@ -1796,7 +1832,9 @@ fn known_args(cmd: &str, args: &[String], valued: &[&str], switches: &[&str], po
         } else if switches.contains(&a.as_str()) {
             i += 1;
         } else if a.starts_with("--") || !positionals {
-            return Err(format!("{cmd} doesn't take {a} (it takes {})", [valued, switches].concat().join(", ")));
+            let taken = [valued, switches].concat().join(", ");
+            let takes = if taken.is_empty() { String::new() } else { format!(" (it takes {taken})") };
+            return Err(format!("{cmd} doesn't take {a}{takes}"));
         } else {
             i += 1;
         }
@@ -1816,6 +1854,10 @@ fn lost_text(name: &str, error: &str) -> String {
     if error.starts_with(&format!("{name}: ")) { error.to_string() } else { format!("{name}: {error}") }
 }
 
+fn failed_features(s: &Session) -> impl Iterator<Item = (&solidcraft_engine::doc::FeatureResult, &str)> {
+    s.model.results.iter().filter_map(|r| r.error.as_deref().map(|error| (r, error)))
+}
+
 /// Every failing timeline feature, one per line, as an error that says `what_now` (what the
 /// command did about it); Ok when none fails. `run` and `eval` fail on this one rule (#11225).
 /// With `skip_newer_features`, a feature from a newer SolidCraft that this build can't rebuild
@@ -1826,9 +1868,10 @@ fn timeline_ok(s: &Session, skip_newer_features: bool, lost: &[String], what_now
     };
     // A feature `component.update_links` left failing, with the very error it warned about, is not
     // skipped when the error has changed since: that failure is a different one.
-    let skipped = |r: &solidcraft_engine::doc::FeatureResult| newer(r.id) || r.error.as_ref().is_some_and(|e| lost.contains(&lost_text(&r.name, e)));
-    let failed: Vec<String> =
-        s.model.results.iter().filter(|r| !skipped(r)).filter_map(|r| r.error.as_ref().map(|e| format!("  {}: {e}", r.name))).collect();
+    let failed: Vec<String> = failed_features(s)
+        .filter(|(r, error)| !newer(r.id) && (lost.is_empty() || !lost.contains(&lost_text(&r.name, error))))
+        .map(|(r, error)| format!("  {}: {error}", r.name))
+        .collect();
     if failed.is_empty() {
         return Ok(());
     }
@@ -2070,6 +2113,14 @@ fn eval_problems(s: &Session, m: &Value) -> Vec<String> {
     .into_iter()
     .filter_map(Result::err)
     .collect()
+}
+
+/// `recipe`: a recipe written out as the command script it stands for.
+fn cmd_recipe(args: &[String]) -> Result<(), String> {
+    known_args("recipe", args, &[], &[], true)?;
+    let path = one_positional("recipe", "one recipe", "", args)?.ok_or_else(usage)?;
+    let script = recipe::to_script(&read_json(path)?)?;
+    print_line(&pretty(&script))
 }
 
 /// A design's history as a command script (`timeline.export_script`): printed, or written to
@@ -2340,6 +2391,25 @@ fn cmd_snapshot(args: &[String]) -> Result<(), String> {
         solidcraft_engine::note!("warning: {w}");
         reply["warning"] = json!(w);
     }
+    print_picture_reply(&s, reply)
+}
+
+/// Keep untrusted model text within one terminal/log diagnostic. The JSON reply keeps it verbatim.
+fn picture_diagnostic(name: &str, error: &str) -> String {
+    lost_text(name, error).escape_debug().to_string()
+}
+
+/// Like a body export, a picture can omit even a feature from a newer version. Report every
+/// failure, but keep a successful image write successful for scripts that inspect broken parts.
+fn print_picture_reply(s: &Session, mut reply: Value) -> Result<(), String> {
+    let mut failed = Vec::new();
+    for (feature, error) in failed_features(s) {
+        solidcraft_engine::note!("warning: timeline feature failed: {}", picture_diagnostic(&feature.name, error));
+        failed.push(json!({"id": feature.id, "name": feature.name, "error": error}));
+    }
+    if !failed.is_empty() {
+        reply["failed_features"] = Value::Array(failed);
+    }
     print_line(&pretty(&reply))
 }
 
@@ -2357,6 +2427,7 @@ const ICON_MAX_SIZE: usize = 2048;
 /// The app icon: the SolidCraft logo, drawn in code on a transparent background
 /// (so packages need no committed image). `.ico` holds the Windows sizes as PNGs.
 fn cmd_icon(args: &[String]) -> Result<(), String> {
+    known_args("icon", args, &["--out", "--size"], &[], false)?;
     let out = flag(args, "--out").ok_or("icon needs --out FILE.png or FILE.ico")?;
     let size: usize = match flag(args, "--size") {
         Some(raw) => raw
@@ -2721,6 +2792,16 @@ fn serve_mcp(
     options: solidcraft_mcp::Options,
     step_log: Option<solidcraft_mcp::StepLog>,
 ) -> Result<(), String> {
+    // The design is loaded: from here this process serves its AI app, which starts it again when
+    // it needs it. It says whether it is answering a call or holds work, and stops when asked only
+    // if it does neither, so the app, quitting or updating, frees the installation without
+    // losing anything (solidcraft_io::at_work). A server on --http is someone's service, not an
+    // AI app's: it says nothing, so it counts as at work and is only ended when the user says so.
+    let _at_work = solidcraft_engine::io::at_work::report(solidcraft_engine::io::at_work::Server {
+        calls: solidcraft_mcp::requests_in_progress,
+        holds_work: || solidcraft_mcp::servers_holding_work() > 0,
+        stop_when_idle: solidcraft_mcp::stop_when_idle,
+    });
     // Not the locked handles: the server reads stdin on a thread of its own (#14007).
     let stdin = std::io::BufReader::new(std::io::stdin());
     let stdout = std::io::stdout();
@@ -3002,9 +3083,15 @@ mod tests {
     use solidcraft_engine::Session;
 
     use super::{
-        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, known_args, measure_ok, one_positional, parse_exec_args,
-        parse_mcp_http_args, read_session, says_design, skipped_body_lines,
+        MCP_SWITCH_FLAGS, MCP_VALUED_FLAGS, SCRIPT_ON_A_DESIGN, eval_problems, export_chord, export_purpose, known_args, measure_ok, one_positional,
+        parse_exec_args, parse_mcp_http_args, read_session, says_design, skipped_body_lines,
     };
+
+    #[test]
+    fn picture_diagnostic_escapes_control_characters() {
+        assert_eq!(super::picture_diagnostic("Fillet1\n\u{1b}[31m", "bad\r\nerror"), r"Fillet1\n\u{1b}[31m: bad\r\nerror");
+        assert_eq!(super::picture_diagnostic("Échanfrein", "failed"), "Échanfrein: failed");
+    }
 
     /// A file is a design by its own `format` alone, wherever that stands in it, and is read to its
     /// end: a cut-off file or one with text after it is neither a design nor a script.
@@ -3433,6 +3520,18 @@ mod tests {
         }
         let dup = export_chord("run", &strs(&["--chord", "0.1", "--chord", "0.2"])).unwrap_err();
         assert!(dup.contains("more than once"), "{dup}");
+    }
+
+    #[test]
+    fn export_purpose_takes_its_two_words_and_needs_an_openusd_out() {
+        assert_eq!(export_purpose("run", &strs(&["--out", "a.stl"])).unwrap(), None);
+        for purpose in ["interchange", "distribution"] {
+            assert_eq!(export_purpose("run", &strs(&["--out", "a.stl", "--out", "a.USDZ", "--purpose", purpose])).unwrap(), Some(purpose));
+        }
+        let bad = export_purpose("run", &strs(&["--out", "a.usdz", "--purpose", "print"])).unwrap_err();
+        assert!(bad.contains("--purpose must be interchange or distribution, not `print`"), "{bad}");
+        let none = export_purpose("run", &strs(&["--out", "a.stl", "--purpose", "distribution"])).unwrap_err();
+        assert!(none.contains("no --out here writes one"), "{none}");
     }
 
     #[test]

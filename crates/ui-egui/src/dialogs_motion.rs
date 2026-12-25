@@ -1372,7 +1372,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, inputs: &m
                         .iter()
                         .map(|h| {
                             let label = format!("{} · {}", name_of(&h["a"]), name_of(&h["b"]));
-                            let value = format!("{:.3} mm", h["depth_mm"].as_f64().unwrap_or(0.0));
+                            let value = crate::prefs::show_mm(app, h["depth_mm"].as_f64().unwrap_or(0.0), 1);
                             ResultRow { label, help: value.clone(), value }
                         })
                         .collect();
@@ -1639,14 +1639,20 @@ fn motion_study_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Mo, i
             Err(e) => *error = Some(e.clone()),
         }
     }
+    let joints_only = configs.is_empty() && model_params.is_empty();
     let key = {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (generation, design_token_hash(app)).hash(&mut h);
+        // A frame of configuration or parameter keys carries the routes it draws: a route's
+        // eye (or the Cable routes folder's) changed meanwhile shows the frame again. A joint
+        // step draws the session's own routes, so the eyes are no reason to solve it again.
+        if !joints_only {
+            (app.session.folder_hidden("c0/routes"), &app.session.visibility.hidden_routes).hash(&mut h);
+        }
         h.finish()
     };
     let wanted = (u64::from(now), key);
-    let joints_only = configs.is_empty() && model_params.is_empty();
     // A step solving beside the window: its answer lands here, or it goes when it no longer
     // answers for what the dialog wants (the keys or the design changed, or the step it shows
     // was picked again). While it runs the dialog shows the last pose that landed, and playback
@@ -1826,6 +1832,29 @@ mod tests {
         let dialog = h.app.dialog.as_ref().expect("the list stays open");
         let Kind::Motion(k) = &dialog.kind else { panic!("not the contact set list") };
         assert_eq!(commands(&h.app, k, &dialog.inputs).unwrap(), Vec::new(), "OK makes no new set");
+    }
+
+    /// The depth Check collisions lists is in the design's units, as the Interference results are.
+    #[test]
+    fn contact_check_lists_the_depth_in_the_designs_units() {
+        let mut h = crate::scenario::Harness::new();
+        for (name, x) in [("A", 0), ("B", 15)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [x, 0, 0]})).unwrap();
+        }
+        h.app.run("contact.create", json!({"name": "Pair", "occurrences": ["A", "B"]})).unwrap();
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        let checked = h.app.session.execute("contact.check", &json!({})).unwrap();
+        let depth = checked["collisions"][0]["depth_mm"].as_f64().expect("the boxes overlap");
+        h.app.start("contact.create");
+        h.frames(3);
+        h.step(&json!({"widget": "Check collisions"})).unwrap();
+        h.frames(3);
+        let shown = crate::prefs::show_mm(&h.app, depth, 1);
+        assert!(shown.ends_with(" in"), "{shown}");
+        assert!(h.widget(&shown).is_some(), "the depth is listed as {shown}");
+        assert!(h.widget(&format!("{depth:.3} mm")).is_none(), "not in millimetres");
     }
 
     /// Playback runs on, starts over at the end when looping, else stops on the last step.
@@ -3205,6 +3234,15 @@ mod tests {
         assert_eq!(posed_route.len(), 1);
         assert!(posed_route[0].1[0].dist(original_route[0].1[0]) < 1e-6, "the grounded anchor stays put");
         assert!(posed_route[0].1[1].dist(original_route[0].1[1]) > 1.0, "the arm anchor follows the keyed pose");
+        // A route's eye changed while the study shows a frame draws that frame again: the
+        // hidden route's line goes, and comes back with its eye.
+        let route_id = h.app.session.doc.cable_routes[0].id;
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": false})).unwrap();
+        h.frame();
+        assert!(preview_routes(&h.app).unwrap().is_empty(), "a hidden route draws no line in the study's frame");
+        h.app.run("browser.visibility", json!({"routes": [route_id], "visible": true})).unwrap();
+        h.frame();
+        assert_eq!(preview_routes(&h.app).unwrap().len(), 1, "the route shown again draws its line");
 
         // Scrubbing back to step 0 hits the Small cache cleanly.
         {

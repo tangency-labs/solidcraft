@@ -319,7 +319,7 @@ pub struct Panel<'a> {
     /// The body keeps its own bar at the top, so content isn't faded out there.
     pub pinned_top: bool,
     pub joined: Option<super::DockEdges>,
-    pub grow_key: Option<egui::Id>,
+    pub grow_key: Option<(egui::Id, f32)>,
 }
 
 pub struct WorkspaceOptions<'a> {
@@ -832,9 +832,11 @@ impl<'a> Panel<'a> {
     }
 
     /// The feature card's form measures its labels and publishes the width it needs under
-    /// this key, so the card can widen for the current language (#10620).
-    pub fn grow_label(mut self, key: egui::Id) -> Self {
-        self.grow_key = Some(key);
+    /// `key`, so the card can widen for the current language (#10620). `base_width` is the
+    /// card's width before any growth so narrow and wide cards each keep their own label
+    /// column baseline as they widen.
+    pub fn grow_label(mut self, key: egui::Id, base_width: f32) -> Self {
+        self.grow_key = Some((key, dimension(base_width)));
         self
     }
 
@@ -844,12 +846,19 @@ impl<'a> Panel<'a> {
         grow_key.with("actions_width")
     }
 
-    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
-    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
-    /// frame they are drawn. The host that wants the card to widen for them takes the value
-    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
-    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
-        grow_key.with("choice_shortfall")
+    /// Where a card with [`Self::grow_label`] publishes the card width its dropdowns need to show
+    /// their longest choice in full alongside the form's label column (0 when it has no dropdowns),
+    /// derived from text metrics so the width settles without rounding feedback (#30979).
+    pub fn choice_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_width")
+    }
+
+    pub(super) fn label_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("label_needed")
+    }
+
+    pub(super) fn choice_needed_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_needed")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -1103,7 +1112,7 @@ impl<'a> Panel<'a> {
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
-            if let Some(key) = self.grow_key {
+            if let Some((key, _)) = self.grow_key {
                 // Translated Cancel, Apply and Done wider than the card (#29323): the card width
                 // their one row needs is published beside the label growth, and the host widens
                 // the card to it. A card with its own left control or a pinned Apply keeps its width.
@@ -1210,6 +1219,34 @@ impl<'a> Panel<'a> {
                 })
                 .inner
             };
+            if let Some((key, base_width)) = self.grow_key
+                && !collapsed.as_deref().copied().unwrap_or(false)
+            {
+                let pass = ui.ctx().cumulative_pass_nr();
+                let choice = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<(u64, f32)>(Self::choice_needed_key(key)))
+                    .filter(|(seen, _)| *seen == pass)
+                    .map_or(0.0, |(_, width)| width);
+                let needed = if choice > 0.0 {
+                    let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                    let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                    let base_row_width = (base_width - chrome).max(0.0);
+                    let label = ui
+                        .ctx()
+                        .data(|d| d.get_temp::<(u64, f32)>(Self::label_needed_key(key)))
+                        .filter(|(seen, _)| *seen == pass)
+                        .map_or_else(|| super::metrics::base_label_width(base_row_width), |(_, width)| width);
+                    let gap = super::metrics::base_label_gap(base_row_width);
+                    let scale = ui.ctx().pixels_per_point();
+                    let pixel = if scale.is_finite() && scale > 0.0 { 1.0 / scale } else { 1.0 };
+                    // One physical pixel absorbs sub-pixel rounding at fractional display scales.
+                    chrome + label + gap + choice + pixel
+                } else {
+                    0.0
+                };
+                ui.ctx().data_mut(|d| d.insert_temp(Self::choice_width_key(key), needed));
+            }
             if let Some((_, paint)) = diagram {
                 paint(ui);
             }
@@ -1252,7 +1289,13 @@ impl<'a> Panel<'a> {
             (close, action)
         };
         match self.grow_key {
-            Some(key) => super::scope_grow(ui, key, card),
+            Some((key, base_width)) => {
+                let t = Tokens::get();
+                let frame_margin = self.positioned_frame(ui.ctx()).total_margin().sum().x;
+                let chrome = frame_margin * 2.0 + f32::from(t.space_12 as i8) * 2.0 + ui.spacing().scroll.allocated_width();
+                let base_row_width = (base_width - chrome).max(0.0);
+                super::scope_grow(ui, key, base_row_width, card)
+            }
             None => super::scope(ui, card),
         }
     }
