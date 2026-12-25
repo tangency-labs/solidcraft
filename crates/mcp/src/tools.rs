@@ -3362,12 +3362,13 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 /// `steps`: those that run before it goes back; none of them pushes it out either.
 fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
     // In an app it can't be held apart from the steps' own internal ones: with enough of them to
-    // push it out, an ordinary one, as such a batch always took.
+    // push it out, an ordinary one, as such a batch always took. 15 are enough: a run of edits the
+    // app evaluates together takes one more while it runs.
     let internal = |step: &&Value| {
         let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
         id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
     };
-    if !b.in_process() && steps.iter().filter(internal).count() >= 16 {
+    if !b.in_process() && steps.iter().filter(internal).count() >= 15 {
         return exec(b, "edit.checkpoint", json!({}));
     }
     let taken = match exec(b, "edit.checkpoint", json!({"internal": true})) {

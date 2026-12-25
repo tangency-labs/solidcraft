@@ -1172,6 +1172,8 @@ mod tests {
                 _ => {
                     crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
                     assert!(!active(&h.app), "no drag goes on into the next design");
+                    // Each design counts its own: these take in the number of the drag's.
+                    crate::tool_checkpoint::sixteen(&mut h.app);
                     let there = crate::tool_checkpoint::sixteen(&mut h.app);
                     pointer(&mut h, to, false);
                     crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");

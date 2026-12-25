@@ -263,6 +263,8 @@ fn a_drag_pushes_out_no_checkpoint() {
             _ => {
                 crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
                 assert!(!crate::occurrence_drag::active(&h.app), "no drag goes on into the next design");
+                // Each design counts its own: these take in the number of the drag's.
+                crate::tool_checkpoint::sixteen(&mut h.app);
                 let there = crate::tool_checkpoint::sixteen(&mut h.app);
                 release(&mut h, b);
                 crate::tool_checkpoint::assert_only(&mut h.app, &there, "in the next design");
