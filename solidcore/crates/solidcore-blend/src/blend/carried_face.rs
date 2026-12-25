@@ -1444,7 +1444,7 @@ mod tests {
     #[test]
     fn a_narrow_notch_ends_a_face_short() {
         let c = CarriedFace {
-            face: FaceId::default(),
+            face: FaceId::from_index(0),
             origin: Point3::new(0.0, 0.0, 0.0),
             along: Vec3::new(1.0, 0.0, 0.0),
             across: Vec3::new(0.0, 1.0, 0.0),
