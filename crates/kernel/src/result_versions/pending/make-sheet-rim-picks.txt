@@ -1,0 +1,1 @@
+make: Patch and Boundary Surface keep the named edge when a resized sheet puts the saved pick at a corner (#40131)

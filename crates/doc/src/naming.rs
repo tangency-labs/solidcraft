@@ -41,19 +41,28 @@ pub struct NamingOrigin {
 pub(crate) struct EdgeNameIndex {
     pub(crate) names: Vec<String>,
     pub(crate) by_name: HashMap<String, usize>,
+    /// Additional names for picking sides of a sheet. The original names still resolve.
+    rim: Vec<String>,
     /// Whether any cached edge name uses the older colon-nested form (`:blend:` / `:inner:`).
     has_old_form: bool,
 }
 
 impl EdgeNameIndex {
-    fn from_names(names: Vec<String>) -> Self {
+    fn from_names(names: Vec<String>, rim: Vec<String>) -> Self {
         let mut by_name = HashMap::with_capacity(names.len());
         let mut has_old_form = false;
         for (i, n) in names.iter().enumerate() {
             has_old_form |= crate::persistent_name::in_old_form(n);
             by_name.entry(n.clone()).or_insert(i);
         }
-        Self { names, by_name, has_old_form }
+        for (i, n) in rim.iter().enumerate() {
+            by_name.insert(n.clone(), i);
+        }
+        Self { names, by_name, rim, has_old_form }
+    }
+
+    pub(crate) fn pick_name(&self, edge: usize) -> Option<&String> {
+        self.rim.get(edge).or_else(|| self.names.get(edge))
     }
 
     /// The first edge whose name matches `name` (in either text form), matching
@@ -70,7 +79,7 @@ impl EdgeNameIndex {
             }
             return None;
         }
-        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name))
+        self.names.iter().position(|n| crate::persistent_name::same_edge(n, name)).or_else(|| self.by_name.get(name).copied())
     }
 }
 
@@ -1599,11 +1608,46 @@ fn polyline_dist(pts: &[Vec2], q: Vec2) -> f64 {
         .fold(f64::MAX, f64::min)
 }
 
+/// All the free edges of a one-face sheet have the same face name. For a simple rim, count
+/// round its loop from the first vertex in fixed X,Y,Z order. Neither the kernel's choice of
+/// starting edge nor a change in which axis is longest affects this order. In particular an
+/// inside corner can pass another edge's middle without swapping their names (#40131).
+/// Keep the loop size in the qualifier so adding a side cannot silently reuse a slot.
+fn rim_names(b: &ModelBody, faces: &[String]) -> Option<Vec<String>> {
+    let [face] = faces else { return None };
+    if face.is_empty() || b.body.is_mesh() {
+        return None;
+    }
+    let topology = b.body.topology();
+    let loops = topology.face_edge_loops(0)?;
+    let [rim] = loops.as_slice() else { return None };
+    if rim.len() < 3 || rim.len() != topology.edge_count() {
+        return None;
+    }
+    let mut corners = Vec::with_capacity(rim.len());
+    for (place, &(edge, forward)) in rim.iter().enumerate() {
+        let edge = edge as usize;
+        if topology.edge_uses(edge)?.len() != 1 {
+            return None;
+        }
+        let [from, to] = topology.edge_vertices(edge)?;
+        let start = if forward { from } else { to };
+        corners.push((place, b.body.vertex_point(start as usize)?));
+    }
+    let first = *along_axis(corners, Axis::X).first()?;
+    let (before, after) = rim.split_at_checked(first)?;
+    let mut names = vec![String::new(); rim.len()];
+    for (k, &(edge, _)) in after.iter().chain(before).enumerate() {
+        *names.get_mut(edge as usize)? = format!("{face}#[rim:{}]~{}", rim.len(), k + 1);
+    }
+    Some(names)
+}
+
 /// Cached names and exact-lookup index of a body's edges (by mesh edge index).
 pub(crate) fn edge_name_index(b: &ModelBody) -> Arc<EdgeNameIndex> {
     let build = || {
         let faces = face_names(b);
-        Arc::new(EdgeNameIndex::from_names(edge_names_from(b, &faces)))
+        Arc::new(EdgeNameIndex::from_names(edge_names_from(b, &faces), rim_names(b, &faces).unwrap_or_default()))
     };
     let (body, index) = b.names.edge_names.get_or_init(|| (b.body.clone(), build()));
     if body.same_shape(&b.body) { index.clone() } else { build() }

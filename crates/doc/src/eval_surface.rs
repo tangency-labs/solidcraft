@@ -2000,11 +2000,26 @@ fn patch_pick_bodies(st: &ModelState, first: usize) -> Vec<&ModelBody> {
 
 /// Points on the edges picked at `picks`, where the edges are now (#33103). A pick whose edge
 /// was named when it was picked (`names`, one a pick, empty for none) is that edge wherever a
-/// change before the feature has moved it: the pick itself while it still lies on the edge, else
-/// the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
+/// change before the feature has moved it: the pick itself while it still lies inside the edge,
+/// else the edge's middle. A pick with no name, or whose name finds no edge of `bodies` now, is the
 /// point it was, and the edge nearest that, as before names were kept.
 fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) -> Vec<Vec3> {
-    let now = |name: &String, at: Vec3| bodies.iter().find_map(|b| crate::naming::find_edge(b, name, at).ok());
+    let now = |name: &str, at: Vec3| {
+        bodies.iter().find_map(|b| {
+            let hit = crate::name_lookup::locate_edge(b, name, at).ok()?;
+            if !hit.on_point || b.body.is_mesh() {
+                return Some(hit.point);
+            }
+            // A point just past a corner is within pick reach of both edges. Only pass the
+            // old point back to the kernel if it still lies inside the named edge (#40131).
+            if crate::name_lookup::clear_of_edge_ends(b, hit.edge, at)
+                && matches!(kernel::edge_distance(&b.body, hit.edge, at), Ok(Some(d)) if d <= b.body.tolerance())
+            {
+                return Some(at);
+            }
+            Some(kernel::edge_middle(&b.body, hit.edge).ok().flatten().unwrap_or(hit.point))
+        })
+    };
     picks.iter().enumerate().map(|(i, p)| names.get(i).filter(|n| !n.is_empty()).and_then(|n| now(n, p.0)).unwrap_or(p.0)).collect()
 }
 
@@ -2012,8 +2027,10 @@ fn followed(bodies: &[&ModelBody], names: &[String], picks: &[crate::Position]) 
 /// on no edge with a name that finds it again.
 fn names_at(bodies: &[&ModelBody], picks: &[crate::Position]) -> Vec<String> {
     let named = |b: &&ModelBody, at: Vec3| {
-        let name = crate::naming::edge_names_at(b, &[at]).pop().filter(|n| !n.is_empty())?;
-        crate::name_lookup::locate_edge(b, &name, at).is_ok_and(|hit| hit.on_point).then_some(name)
+        let (distance, edge) = kernel::comb_edge_near(&b.body, at).ok().flatten()?;
+        let index = crate::naming::edge_name_index(b);
+        let name = index.pick_name(edge)?;
+        (!name.is_empty() && distance < crate::name_lookup::pick_reach(b) && index.find_exact(name) == Some(edge)).then(|| name.clone())
     };
     picks.iter().map(|p| bodies.iter().find_map(|b| named(b, p.0)).unwrap_or_default()).collect()
 }
@@ -2049,6 +2066,51 @@ pub fn surface_edge_names(doc: &Document, st: &ModelState, component: u64, kind:
         _ => Vec::new(),
     };
     if names.iter().all(String::is_empty) { Vec::new() } else { names }
+}
+
+/// The sheet whose numbered edge needs resolving before the first edit.
+fn unsettled_extension_body(f: &Feature) -> Option<&str> {
+    let FeatureKind::SurfaceExtend { body, picks_on_bodies: true, .. } = &f.kind else { return None };
+    f.edge_names.iter().any(|n| n.contains('~') && !n.contains("#[rim:")).then_some(body)
+}
+
+impl Document {
+    /// These picks need the state before their feature, even on a final-only cache load.
+    pub(super) fn has_unsettled_sheet_picks(&self) -> bool {
+        self.features.iter().any(|f| {
+            matches!(f.kind, FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. })
+                || unsettled_extension_body(f).is_some()
+        })
+    }
+
+    /// Settle picks that need the evaluated sheet when opening an older design. A plain
+    /// numbered side only tells us which side it means *before* the next resize. Give it
+    /// the rim name of that same edge, never a different edge nearer the old point.
+    pub fn with_settled_sheet_picks(&self, model: &Model) -> Option<Document> {
+        if !self.has_unsettled_sheet_picks() {
+            return None;
+        }
+        let mut out = self.with_fold_sides(model);
+        for (i, f) in self.features.iter().enumerate() {
+            let Some(body) = unsettled_extension_body(f) else { continue };
+            let Some(result) = model.results.get(i) else { continue };
+            if result.id != f.id || result.skipped || result.stale || result.is_unkept() || result.error.is_some() {
+                continue;
+            }
+            let before = model.state_before(f.id);
+            let Some(sheet) = before.body(body) else { continue };
+            let index = crate::naming::edge_name_index(sheet);
+            for (k, old) in f.edge_names.iter().enumerate() {
+                let Some(new) = index.find_exact(old).and_then(|e| index.pick_name(e)) else { continue };
+                if new != old
+                    && let Some(slot) = out.get_or_insert_with(|| self.clone()).features.get_mut(i).and_then(|f| f.edge_names.get_mut(k))
+                {
+                    slot.clone_from(new);
+                }
+            }
+        }
+        out
+    }
 }
 
 /// A network curve resolved: its label, its source, its continuity and its tangent strength.
