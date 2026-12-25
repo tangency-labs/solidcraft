@@ -4745,14 +4745,23 @@ fn join_flat(
         };
         let (side_a, side_b) = (owners(fa), owners(fb));
         // At an outside corner no sheet may reach the edge. If a face is shared (a divided
-        // tray's bottom), use the edges between the inside faces to tell which pairs meet.
-        // Only drop a candidate when one of its pairs already has an inside-face mate across
-        // this edge: a compartment with an internal chamfer has no inside-face edge on either
-        // pair, so its candidate is kept and still reports an unmade joint.
+        // tray's bottom), use the edges between the inside faces to tell which pairs meet,
+        // including across a single unpaired face (an internal round or chamfer) that borders
+        // both inside faces and neither outside face `fa` nor `fb`. Only drop a candidate when
+        // one of its pairs already has an inside-face mate across this edge.
         let inside = |i: usize, face: &usize| pairs.get(i).filter(|p| p.is_flat())?.faces.into_iter().find(|f| f != face);
         let meet_inside = |(a, b)| {
             let (Some(x), Some(y)) = (inside(a, fa), inside(b, fb)) else { return false };
-            borders.get(x).is_some_and(|neighbours| neighbours.contains(&y))
+            let Some(neighbours) = borders.get(x) else { return false };
+            if neighbours.contains(&y) {
+                return true;
+            }
+            neighbours.iter().any(|&bridge| {
+                bridge != *fa
+                    && bridge != *fb
+                    && pairs_of.get(bridge).is_some_and(Vec::is_empty)
+                    && borders.get(bridge).is_some_and(|nb| nb.contains(&y) && !nb.contains(fa) && !nb.contains(fb))
+            })
         };
         let candidates = side_a.iter().flat_map(|ia| side_b.iter().map(move |ib| (*ia, *ib)));
         let by_inside = on_edge.is_empty() && (side_a.len() > 1 || side_b.len() > 1);
@@ -7988,6 +7997,47 @@ mod tests {
         // Eight corners and three tees where the divider meets the floor and long walls.
         let listed = flat_joints_as_built(&part, &a);
         assert_eq!((listed.len(), made_count(&listed)), (11, 11), "{listed:?}");
+    }
+
+    #[test]
+    fn a_split_wall_with_an_internal_fillet_still_reports_its_open_floor_joint() {
+        // A rib splits the west wall but not the floor, and a 4 mm fillet runs along the inside
+        // corner between the floor and the west wall's north half. The real gap between the
+        // north half and the floor past the fillet must stay listed, while the false joint
+        // between the north half and the south wall across the rib stays gone.
+        let mut part = cuboid([-1.0, -1.0, -2.5], [101.0, 81.0, 0.0]);
+        for (lo, hi) in [
+            ([-1.0, -1.0, 0.0], [101.0, 1.0, 20.0]),
+            ([-1.0, 79.0, 0.0], [101.0, 81.0, 20.0]),
+            ([-1.0, -1.0, 0.0], [1.0, 81.0, 20.0]),
+            ([99.0, -1.0, 0.0], [101.0, 81.0, 20.0]),
+            ([0.0, 38.5, 0.0], [60.0, 41.5, 20.0]),
+        ] {
+            part = union(&part, &cuboid(lo, hi));
+        }
+        let part = solidcraft_kernel::fillet(&part, &[Vec3::new(1.0, 60.0, 0.0)], 4.0).unwrap();
+        let a = analyze(&part, &opts(3.5)).unwrap();
+        let chosen = confident(&a);
+        let built = sheets(&part, &chosen).unwrap();
+        let listed = flat_joints_as_built(&part, &a);
+
+        let floor = pairs_where(&a, |p| p.mid.outward[2].abs() > 0.5);
+        let south = pairs_where(&a, |p| p.mid.outward[1].abs() > 0.5 && p.mid.point[1].abs() < 1.0);
+        let west = pairs_where(&a, |p| p.mid.outward[0].abs() > 0.5 && p.mid.point[0].abs() < 1.0);
+        assert_eq!((floor.len(), south.len(), west.len()), (1, 1, 2), "{:?}", a.pairs);
+        // The north half of the west wall is shorter in z because of the 4 mm floor fillet.
+        let west_north = west.iter().copied().min_by(|&i, &j| a.pairs[i].overlap_area.total_cmp(&a.pairs[j].overlap_area)).unwrap();
+        let floor_id = floor[0];
+        let south_id = south[0];
+
+        let open: Vec<&FlatJoint> = listed.iter().filter(|j| matches!(j.kind, FlatJointKind::Open(_))).collect();
+        assert_eq!(open.len(), 1, "expected only the filleted floor gap to be open: {open:?}");
+        assert!(open[0].pairs.contains(&west_north) && open[0].pairs.contains(&floor_id), "{open:?}");
+        assert!(
+            !listed.iter().any(|j| j.pairs.contains(&west_north) && j.pairs.contains(&south_id)),
+            "false joint between north half of west wall and south wall across rib: {listed:?}"
+        );
+        assert_eq!(not_made(&built).len(), 1, "{:?}", not_made(&built));
     }
 
     #[test]
