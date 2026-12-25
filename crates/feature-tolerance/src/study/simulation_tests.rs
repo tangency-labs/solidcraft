@@ -15,7 +15,11 @@ fn gap(requirement: Requirement) -> Study {
     let terms = vec![Term { variable: 0, coefficient: 1.0 }, Term { variable: 1, coefficient: -1.0 }];
     Study {
         variables: vec![made("Housing", 30.0, 0.3, normal), made("Insert", 29.6, 0.4, normal)],
-        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement: Some(requirement) }],
+        closing_dimensions: vec![ClosingDimension {
+            name: "Gap".into(),
+            equation: Equation::Linear(Linear { terms }),
+            requirement: Some(requirement),
+        }],
     }
 }
 

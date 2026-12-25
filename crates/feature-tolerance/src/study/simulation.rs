@@ -195,8 +195,12 @@ fn run(
     let batch = plan.batch.clamp(1, MAX_BATCH);
     let mut columns = vec![vec![0.0; batch]; drawn.len()];
     let mut attempts = vec![Attempt::Unbuilt(Unbuilt::Unsolved); closing_dimensions];
-    let mut result =
-        Simulation { cancelled: false, assembly: TrialCounts::default(), closing_dimensions: vec![ClosingTrials::default(); closing_dimensions], verdict: None };
+    let mut result = Simulation {
+        cancelled: false,
+        assembly: TrialCounts::default(),
+        closing_dimensions: vec![ClosingTrials::default(); closing_dimensions],
+        verdict: None,
+    };
     let mut first = 0;
     while first < plan.trials && !stop() {
         // At most `batch`, so it fits a usize.

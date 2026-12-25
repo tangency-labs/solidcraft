@@ -65,6 +65,32 @@ by its whole range, and the failure rate on each side is the one at the worse en
 says that other shapes took part, so the failure rate is an estimate. The variables are taken as
 independent of each other.
 
+## Simulating assemblies
+
+`tolerance.study.simulate` takes the same study, draws parts from their processes, builds each closing
+dimension from them and counts how the attempts end. Each variable it uses needs a `process` of kind
+`normal` or `bounded`. `trials` is 10,000 by default and at most 1,000,000. The same `seed` (default 42)
+gives the same counts.
+
+An attempt ends in one of four ways, counted apart:
+
+- **`good`**: built, and within the requirement.
+- **`outside`**: built, and outside it.
+- **`not_assembled`**: the parts do not go together.
+- **`unsolved`**: the calculation found no answer, so nobody knows whether the attempt is good.
+
+A sum always has an answer, so with `linear` equations the last two stay 0. Unsolved attempts make the
+yield a range: of 100 attempts with 90 good, 5 outside, 3 not assembled and 2 unsolved, between 90 % and
+92 % are good.
+
+No failure among 10,000 attempts does not prove that none ever fails. `failed_ppm_at_most` says how high
+the failure rate can still be, here 299.5 in a million, and `failed_ppm_at_least` how low, each with the
+one-sided `confidence` (default 0.95).
+
+`max_failure_ppm` asks for a `verdict` on the whole assembly: `pass` when `failed_ppm_at_most` is accepted,
+`fail` when `failed_ppm_at_least` is not, and `undecided` in between, where more trials may help. A
+cancelled run ends with an error and has no verdict.
+
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.
 
