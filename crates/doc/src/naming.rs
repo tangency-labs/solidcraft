@@ -630,6 +630,37 @@ pub(crate) fn blend_stem(name: &str) -> Option<String> {
     if name.get(at..)?.starts_with(":blend(") { Some(format!("{prefix}:blend({sides})")) } else { Some(format!("{prefix}:blend:{sides}")) }
 }
 
+/// A shell's inner wall's name split at the face the wall offsets: the text up to that face
+/// (`F4:inner(`) and the face (`F1:side#[F1:top]` for `F4:inner(F1:side#[F1:top])`). `None` for a
+/// name of another kind, in the older form, or with a suffix after the wall's own `)` (a piece or
+/// a copy of the wall).
+pub(crate) fn inner_offset(name: &str) -> Option<(&str, &str)> {
+    const MARK: &str = ":inner(";
+    let at = name.find(MARK)?;
+    // The role right before the mark is the shell that made the wall (`F4`).
+    let feature = name.get(..at)?;
+    if !feature.strip_prefix('F').is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit())) {
+        return None;
+    }
+    let open = at + MARK.len();
+    let rest = name.get(open..)?;
+    let close = matching_close(rest)?;
+    if close + 1 != rest.len() {
+        return None;
+    }
+    Some((name.get(..open)?, rest.get(..close)?))
+}
+
+/// The inner wall over the whole face that a shell's inner wall over a piece of it offsets
+/// (`F4:inner(F1:side)` for `F4:inner(F1:side#[F1:top])`: an earlier feature split `F1:side`, and the
+/// shell offset one of its pieces). `None` for a wall over a whole face, and for a name
+/// [`inner_offset`] does not read.
+pub(crate) fn inner_stem(name: &str) -> Option<String> {
+    let (wall, offsets) = inner_offset(name)?;
+    let whole = strip_piece(offsets);
+    (whole.len() != offsets.len()).then(|| format!("{wall}{whole})"))
+}
+
 /// The edge a blend face's name holds, and where its mark is: inside its parentheses in today's
 /// form (`F5:blend(A|B)`), or after the mark of the older form (`F5:blend:A|B`). The outermost
 /// mark is the one that names the face.
@@ -1298,14 +1329,31 @@ fn number_pieces(names: &mut [String], pts: &[Vec<Vec3>], mark: char) {
 /// whatever order the kernel gives them in.
 pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
-    let key = |c: Vec3| {
-        if ext.x >= ext.y && ext.x >= ext.z {
-            (c.x, c.y, c.z)
-        } else if ext.y >= ext.z {
-            (c.y, c.z, c.x)
-        } else {
-            (c.z, c.x, c.y)
-        }
+    let axis = if ext.x >= ext.y && ext.x >= ext.z {
+        Axis::X
+    } else if ext.y >= ext.z {
+        Axis::Y
+    } else {
+        Axis::Z
+    };
+    along_axis(cs, axis)
+}
+
+/// The axis pieces are sorted along first (see [`along_spread`]).
+#[derive(Clone, Copy)]
+enum Axis {
+    X,
+    Y,
+    Z,
+}
+
+/// The items of `cs` (index, centre) ordered along `axis`, then the next two.
+fn along_axis(cs: Vec<(usize, Vec3)>, axis: Axis) -> Vec<usize> {
+    let ext = cs.iter().map(|(_, c)| *c).collect::<Aabb3>().size();
+    let key = |c: Vec3| match axis {
+        Axis::X => (c.x, c.y, c.z),
+        Axis::Y => (c.y, c.z, c.x),
+        Axis::Z => (c.z, c.x, c.y),
     };
     let mut order = cs;
     // Pieces lying almost level along the sort axis differ only in the last bits of their centre:
@@ -1325,6 +1373,37 @@ pub(crate) fn along_spread(cs: Vec<(usize, Vec3)>) -> Vec<usize> {
     };
     order.sort_by_key(|a| bucket(a.1));
     order.into_iter().map(|(j, _)| j).collect()
+}
+
+/// The edges the numbered edge name `name` (`…~k`) finds when its pieces are sorted along each
+/// axis in turn: the axis of their widest spread changes with a design's proportions (#37144),
+/// so the edge a saved number meant is one of these. Empty for a name without a number and for
+/// a mesh body.
+pub(crate) fn edges_numbered_along_any_axis(b: &ModelBody, name: &str) -> Vec<usize> {
+    let mut out = Vec::new();
+    if b.body.is_mesh() {
+        return out;
+    }
+    let Some((stem, number)) = name.rsplit_once('~') else { return out };
+    let Some(k) = number.parse::<usize>().ok().and_then(|k| k.checked_sub(1)) else { return out };
+    let names = edge_name_index(b);
+    let edges = b.body.edge_faces_and_points();
+    let pieces: Vec<(usize, Vec3)> = names
+        .names
+        .iter()
+        .zip(&edges)
+        .enumerate()
+        .filter(|(_, (n, _))| n.rsplit_once('~').is_some_and(|(s, _)| s == stem))
+        .map(|(i, (_, (_, ps)))| (i, ps.iter().fold(Vec3::ZERO, |a, p| a + *p) * (1.0 / ps.len().max(1) as f64)))
+        .collect();
+    for axis in [Axis::X, Axis::Y, Axis::Z] {
+        if let Some(&i) = along_axis(pieces.clone(), axis).get(k)
+            && !out.contains(&i)
+        {
+            out.push(i);
+        }
+    }
+    out
 }
 
 /// Each face's centre on its mesh, which only orders the pieces of a face ([`along_spread`]). Saved
