@@ -4420,6 +4420,12 @@ fn line_trim_gap(k: &Kernel, surface: &Surface, c3: &Curve, uv: &Curve) -> Resul
 /// 30. Moves were refused for it at angles up to 11 degrees.
 const BLUNT_EDGE_DEG: f64 = 30.0;
 
+/// Two flat faces across a vertex from each other whose planes are at most this far apart, in
+/// degrees, count as a step up beside a step down
+/// ([`OffsetGeometryCreation::a_face_is_level_with_one_across`]): a step drafted before is no
+/// longer level, and moves the same way.
+const LEVEL_DEG: f64 = 30.0;
+
 impl OffsetGeometryCreation {
     /// `SmOffsetGeometryCreation(dOffsetDistance, dThisApproxTol3d)`: tangency
     /// tolerance 2 degrees, analytics made.
@@ -8151,6 +8157,7 @@ impl OffsetGeometryCreation {
             }
         }
         let mut kinds: Vec<(bool, bool)> = Vec::new();
+        let mut across_edge = None;
         let mut base_convex = None;
         let mut sided = true;
         for &e in &v_edges {
@@ -8180,6 +8187,9 @@ impl OffsetGeometryCreation {
             if e == base_edge {
                 base_convex = Some(convex);
             }
+            if !touches {
+                across_edge = Some(e);
+            }
             kinds.push((convex, touches));
         }
         // Whether the edge ends at the cut its offset reaches last from its other end:
@@ -8195,7 +8205,10 @@ impl OffsetGeometryCreation {
         // convex one ends at its first. By the nearest cut the four edges could disagree, or
         // agree on a solid where one face runs on past the crease beside it. Only in a
         // local operation (a face moved or drafted, and some outward shells); a whole offset, other
-        // shells and other mixes keep the nearest.
+        // shells and other mixes keep the nearest. So does a corner where two faces across it from
+        // each other are level or nearly so (a block's step up beside its step down): neither
+        // pair of edges is a crease there, and whether the solid is that intersection or the
+        // union of the two convex wedges turns on the way the step moved.
         let convex_count = kinds.iter().filter(|&&(convex, _)| convex).count();
         let mut by_turns = false;
         let last = if !sided {
@@ -8208,7 +8221,11 @@ impl OffsetGeometryCreation {
                 .iter()
                 .find(|&&(convex, _)| convex == odd)
                 .map(|&(_, touches)| !touches)
-        } else if moves && kinds.len() == 4 && convex_count == 2 {
+        } else if moves
+            && kinds.len() == 4
+            && convex_count == 2
+            && !Self::a_face_is_level_with_one_across(k, brep, &base_faces, across_edge, same_tol)?
+        {
             // by turns: the edge across the vertex is as the base edge is
             by_turns = true;
             let across = kinds.iter().find(|&&(_, touches)| !touches);
@@ -8343,6 +8360,49 @@ impl OffsetGeometryCreation {
         .map(|drop| drop.start.param(0))
         .collect::<Result<Vec<f64>>>()?;
         middle_passage(k, curve_of(brep, curve_3d)?, &drops, mid, same_tol)
+    }
+
+    /// Not upstream: whether one of `faces` (those of an edge at a vertex of four faces) and one
+    /// of the faces of `across`, the edge across that vertex, are flat within `tol` and their
+    /// planes at most [`LEVEL_DEG`] apart, whichever way each looks. `false` without `across`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for dangling topology; those of [`Surface::is_planar`].
+    fn a_face_is_level_with_one_across<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        faces: &[O],
+        across: Option<O>,
+        tol: f64,
+    ) -> Result<bool> {
+        let Some(across) = across else {
+            return Ok(false);
+        };
+        let normals = |faces: &[O]| -> Result<Vec<Vec3>> {
+            let mut normals = Vec::new();
+            for &face in faces {
+                let sur = brep
+                    .face_surface(face)?
+                    .ok_or(dangling("face without surface"))?;
+                let surface = surface_of(brep, sur)?;
+                if matches!(
+                    surface.kind(),
+                    SurfaceKind::Plane(_) | SurfaceKind::BSpline(_)
+                ) {
+                    let flat = surface.is_planar(k, tol)?;
+                    if flat.is_planar {
+                        normals.push(flat.normal);
+                    }
+                }
+            }
+            Ok(normals)
+        };
+        let beyond = normals(&brep.edge_faces(across)?)?;
+        let most = det::sin(LEVEL_DEG.to_radians());
+        Ok(normals(faces)?
+            .iter()
+            .any(|n| beyond.iter().any(|m| n.cross(*m).length() <= most)))
     }
 
     /// Not upstream: whether `edge` (its edge use `edgeuse`, and `other` on its other face)

@@ -211,3 +211,140 @@ fn a_crease_at_a_corner_stays_when_a_wall_beside_it_is_drafted() {
         );
     }
 }
+
+/// The same corners as a pocket's: the part of [`part`] cut out of a block and open behind, each
+/// wall moved both ways. The inside edges are the outside ones here and the other way about. A
+/// wall of the pocket moved out by `d` makes the hollow less by what [`by_hand`] gives for `-d`.
+#[test]
+fn a_crease_at_a_pocket_s_corner_stays_when_a_wall_beside_it_moves() {
+    let flat = [0.0, 0.0];
+    let ends = [
+        (flat, [-0.3, 0.4]),
+        (flat, [0.0, 0.5]),
+        (flat, [0.3, -0.4]),
+        ([0.5, -0.25], flat),
+        ([-0.5, 0.25], flat),
+        ([1.0, -1.0], [0.6, 0.0]),
+        ([0.4, -0.2], [-0.2, 0.7]),
+    ];
+    let whole = 60.0 * 70.0 * 160.0;
+    let (mut wrong, mut refused, mut right) = (Vec::new(), Vec::new(), 0);
+    for slope in [-0.5, 0.5] {
+        for (lower, upper) in ends {
+            let plan = [[-10.0, -40.0], [50.0, -40.0], [50.0, BACK], [-10.0, BACK]];
+            let block = prism(&Plane::XY, &plan, -60.0, 100.0);
+            let start = boolean(block, part(slope, lower, upper), BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let got = start.volume(1e-10).unwrap();
+            let want = whole - by_hand(slope, lower, upper, [0.0; 2]);
+            assert!((got - want).abs() < 1e-8 * want, "{got}, not {want}");
+            for d in [-1.5, -0.3, 0.3, 1.5] {
+                for (wall, out) in [[-d, 0.0], [0.0, -d]].into_iter().enumerate() {
+                    let what = format!("slope {slope}, {lower:?} {upper:?}, wall {wall} by {d}");
+                    let b = start.copy().unwrap();
+                    let order = b.to_record().unwrap().1;
+                    let at = [[10.0, 0.0, 20.0], [30.0, 10.0 * slope, 20.0]];
+                    let f = b.face_at(&order, at.into_iter().nth(wall).unwrap(), 1e-3);
+                    if let Err(e) = offset_faces(&b, &order, &[f.unwrap().expect("a wall")], d) {
+                        refused.push(format!("REFUSED {what}: {e}"));
+                        continue;
+                    }
+                    let valid = b.check(CheckLevel::All).unwrap().is_valid();
+                    let got = b.volume(1e-10).unwrap();
+                    let want = whole - by_hand(slope, lower, upper, out);
+                    if !valid || (got - want).abs() > 1e-8 * want {
+                        wrong.push(format!("WRONG {what}: {got}, not {want}, valid {valid}"));
+                    } else {
+                        right += 1;
+                    }
+                }
+            }
+        }
+    }
+    let sums = format!(
+        "POCKET right {right} wrong {} refused {}",
+        wrong.len(),
+        refused.len()
+    );
+    eprintln!("{sums}\n{}\n{}", wrong.join("\n"), refused.join("\n"));
+    assert!(wrong.is_empty() && refused.is_empty(), "{sums}");
+}
+
+/// Two blocks, one on the other and each over half of it: at the middle a step up lies level with
+/// a step down, their edges inside and outside by turns. The lower block's step (z = 0 over
+/// x < 0, y > 0) drafted along x and along y about lines on and beside it, then drafted once more,
+/// and moved up and down. Its height `h` over z = 0 is linear, so the volume changes by the
+/// 100 mm2 of the step times `h` at its middle. Refused on every stepped block since
+/// tangency-labs/solidcraft#39690.
+#[test]
+fn a_step_level_with_a_step_across_the_corner_moves() {
+    let block = |x: [f64; 2], y: [f64; 2], z: [f64; 2]| {
+        let plan = [[x[0], y[0]], [x[1], y[0]], [x[1], y[1]], [x[0], y[1]]];
+        prism(&Plane::XY, &plan, z[0], z[1])
+    };
+    let steps = || {
+        let low = block([-10.0, 0.0], [-10.0, 10.0], [-10.0, 0.0]);
+        let high = block([-10.0, 10.0], [-10.0, 0.0], [0.0, 10.0]);
+        boolean(low, high, BooleanOp::Union).unwrap().unwrap()
+    };
+    let (mut wrong, mut refused, mut right) = (Vec::new(), Vec::new(), 0);
+    let mut judge = |what: String, b: &Body, done: Result<(), String>, want: f64| {
+        if let Err(e) = done {
+            refused.push(format!("REFUSED {what}: {e}"));
+            return;
+        }
+        let valid = b.check(CheckLevel::All).unwrap().is_valid();
+        let got = b.volume(1e-10).unwrap();
+        if !valid || (got - want).abs() > 1e-8 * want {
+            wrong.push(format!("WRONG {what}: {got}, not {want}, valid {valid}"));
+        } else {
+            right += 1;
+        }
+    };
+    for d in [-3.0, -0.4, 0.4, 3.0] {
+        let b = steps();
+        let order = b.to_record().unwrap().1;
+        let f = b.face_at(&order, [-5.0, 5.0, 0.0], 1e-3).unwrap();
+        let done = offset_faces(&b, &order, &[f.expect("the step")], d);
+        judge(
+            format!("moved {d}"),
+            &b,
+            done.map(|_| ()).map_err(|e| e.to_string()),
+            4000.0 + 100.0 * d,
+        );
+    }
+    for (pull, middle) in [([1.0, 0.0, 0.0], -5.0), ([0.0, 1.0, 0.0], 5.0)] {
+        for hinge in [-8.0, -5.0, -2.0, 0.0, 3.0, 5.0, 8.0] {
+            for degrees in [-5.0_f64, -2.0, -0.4, 0.4, 2.0, 5.0] {
+                for again in [0.0, 1.0, -1.0] {
+                    let b = steps();
+                    let origin = pull.map(|p| p * hinge);
+                    let turn = |angle: f64, z: f64| {
+                        let order = b.to_record().map_err(|e| e.to_string())?.1;
+                        let f = b
+                            .face_at(&order, [-5.0, 5.0, z], 1e-3)
+                            .map_err(|e| e.to_string())?
+                            .ok_or("no step")?;
+                        draft(&b, &order, &[f], origin, pull, pull, angle.to_radians())
+                            .map_err(|e| e.to_string())
+                    };
+                    let height = |angle: f64| -(middle - hinge) * angle.to_radians().tan();
+                    let mut done = turn(degrees, 0.0);
+                    if done.is_ok() && again != 0.0 {
+                        done = turn(again, height(degrees));
+                    }
+                    let what = format!("pull {pull:?}, hinge {hinge}, {degrees} then {again}");
+                    judge(what, &b, done, 4000.0 + 100.0 * height(degrees + again));
+                }
+            }
+        }
+    }
+    let sums = format!(
+        "STEPS right {right} wrong {} refused {}",
+        wrong.len(),
+        refused.len()
+    );
+    eprintln!("{sums}\n{}\n{}", wrong.join("\n"), refused.join("\n"));
+    assert!(wrong.is_empty() && refused.is_empty(), "{sums}");
+}
