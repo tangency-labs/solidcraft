@@ -1129,7 +1129,7 @@ pub fn save(app: &mut SolveApp) {
         }
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::SAVE.into());
         return;
     }
@@ -1223,7 +1223,7 @@ pub(crate) fn save_as_named(app: &mut SolveApp, name: &str, extension: &str) {
     }
     // The Capture Position question first, as Save asks it: the file can't hold a move not
     // captured yet (#9736).
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::save_as_question(name, extension));
         return;
     }
@@ -1256,7 +1256,7 @@ pub(crate) fn download_design(app: &mut SolveApp) {
         app.set_status(tr!(app, "forms.prototype.finish_before_save").to_owned(), true);
         return;
     }
-    if crate::browser::needs_capture(app, crate::browser::SAVE) {
+    if crate::browser::asks_capture(app, crate::browser::SAVE) {
         app.tree.capture_prompt = Some(crate::browser::DOWNLOAD.into());
         return;
     }

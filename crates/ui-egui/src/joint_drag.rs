@@ -1749,7 +1749,11 @@ mod tests {
                     }
                 }))
             }));
-            crate::toolbar::save_as(&mut h.app);
+            h.app.pick_save("arm.sc", &["sc"], |app, path| {
+                if let Some(path) = path {
+                    crate::save_job::start(app, "file.save_as", json!({"path": path}));
+                }
+            });
             assert!(h.app.file_picker_busy(), "the dialog is open");
             gate.send(()).unwrap();
             computed(&mut h);
@@ -1767,6 +1771,25 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Save As and a modeling tool ask Capture Position about a move still computing, as about one
+    /// that landed: a file can't hold it uncaptured.
+    #[test]
+    fn a_slow_release_is_asked_about_before_a_save_or_a_tool() {
+        for save in [true, false] {
+            let (mut h, end, _, _, gate) = computing_release();
+            assert!(!h.app.session.has_uncaptured_positions());
+            gate.send(()).unwrap();
+            if save {
+                crate::toolbar::save_as(&mut h.app);
+            } else {
+                h.app.start("sketch.create");
+            }
+            assert!(h.app.released.is_none() && h.app.tree.capture_prompt.is_some());
+            assert!(!h.app.file_picker_busy() && h.app.dialog.is_none());
+            assert!(arm_at(&h, end).dist(end) > 1.0);
+        }
     }
 
     /// The last frame stays over a design changed meanwhile, until the release computed again for
