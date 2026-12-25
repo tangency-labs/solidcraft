@@ -8482,6 +8482,51 @@ fn split_body_by_sketch_curves_cuts_a_piece_that_touches_itself() {
     check(&s, &[round, 4800.0, 19200.0 - 2.0 * round], "two splits");
 }
 
+/// Every pick order leaves the same pieces also of a body in two parts that do not touch, and where
+/// rings touch a hole and each other in one point, at two holes at once (#28993).
+#[test]
+fn split_body_by_sketch_curves_leaves_the_same_pieces_in_any_order() {
+    let pi = std::f64::consts::PI;
+    // Two blocks of 20 × 10 × 10, a line across both and a ring in one.
+    let two = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Body"}));
+        run(s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [0, 20, 0], "operation": "join", "targets": ["Body"]}));
+    };
+    // A block of 40 × 30 × 20 with a hole of radius 4 through (12, 15) and one through (30, 15).
+    let holes = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Body"}));
+        for x in [12, 30] {
+            run(s, "solid.cylinder", json!({"radius": 4, "height": 20, "base": [x, 15, 0], "operation": "cut"}));
+        }
+    };
+    let rings = [20.0 * pi, 20.0 * pi, 480.0 * pi, 480.0 * pi, 24000.0 - 1640.0 * pi];
+    for (body, curves, want) in [
+        (&two as &dyn Fn(&mut Session), vec!["line", "ring"], vec![40.0 * pi, 1000.0 - 40.0 * pi, 1000.0, 1000.0, 1000.0]),
+        (&holes, vec!["small a", "round a", "small b", "round b"], rings.to_vec()),
+    ] {
+        for turn in 0..curves.len() * 2 {
+            let mut curves = curves.clone();
+            curves.rotate_left(turn / 2);
+            if turn % 2 == 1 {
+                curves.reverse();
+            }
+            let mut s = Session::default();
+            body(&mut s);
+            let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 35]], "ids": ["line"]}));
+            for (id, center, radius) in
+                [("ring", [15, 5], 2), ("small a", [12, 10], 1), ("round a", [12, 6], 5), ("small b", [30, 10], 1), ("round b", [30, 6], 5)]
+            {
+                run(&mut s, "sketch.circle.center", json!({"center": center, "radius": radius, "id": id}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.split_body", json!({"body": "Body", "sketch": sk, "curves": curves}));
+            let got = volumes_of(&s, "Body");
+            assert!(got.len() == want.len() && got.iter().zip(&want).all(|(a, b)| rel(*a, *b) < 1e-9), "{curves:?}: {got:?} against {want:?}");
+        }
+    }
+}
+
 /// Lines that do not join cut a U-shaped solid whose sides they leave in two parts, and a grid of
 /// more pieces than a split makes is refused (#28993).
 #[test]

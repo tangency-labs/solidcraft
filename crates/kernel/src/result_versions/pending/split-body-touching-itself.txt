@@ -1,1 +1,0 @@
-split: a body that touches itself along a line (a piece an earlier cut left beside a hole) is cut by a face or a sheet, where it was left whole (#28993)

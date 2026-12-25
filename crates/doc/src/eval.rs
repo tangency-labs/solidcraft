@@ -39390,7 +39390,7 @@ fn eval_feature_kind(
             if parts.len() < 2 {
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
-            let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
+            let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(lump_count(&mb.body), parts) };
             if let Some(point) = keep_name_at
                 && put_named_split_piece_first(&mut parts, point.0)? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
@@ -44163,14 +44163,18 @@ fn split_by_solid(piece: &Traced, tool: &Traced) -> Result<Option<[Traced; 2]>> 
     Ok(part(BoolOp::Cut)?.map(|rest| [inside, rest]))
 }
 
+/// How many pieces that do not touch `body` is in: one where that cannot be worked out.
+fn lump_count(body: &Body) -> usize {
+    body.lumps().map_or(1, |lumps| lumps.len())
+}
+
 /// The pieces of a split, a side in pieces that do not touch made one body each (#6762): a cap's
 /// skirt and tube above its plate are two pieces, not one. Only a side in more pieces than the
-/// body had is taken apart, so the pieces of a join stay together as a cut keeps them. The
+/// body `had` is taken apart, so the pieces of a join stay together as a cut keeps them. The
 /// first piece of each side keeps that side's place and the further pieces come after them all,
 /// so the names a split gave its sides before stay on the same pieces. A side whose pieces
 /// cannot be worked out stays one body.
-fn split_side_lumps(whole: &Body, parts: Vec<Traced>) -> Vec<Traced> {
-    let had = whole.lumps().map_or(1, |l| l.len());
+fn split_side_lumps(had: usize, parts: Vec<Traced>) -> Vec<Traced> {
     let (mut sides, mut further) = (Vec::with_capacity(parts.len()), Vec::new());
     for part in parts {
         let pieces = part.body.lumps().unwrap_or_default();
@@ -44234,19 +44238,26 @@ impl SketchCut {
 
 /// `input`, the body `mb`, cut by all of `cuts`, each of which must cut something.
 fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> Result<Vec<Traced>> {
-    let (mut pieces, made) = cut_in_order(mb, input, &cuts.iter().collect::<Vec<_>>())?;
-    for (k, cut) in cuts.iter().enumerate().filter(|(k, _)| made.get(*k) == Some(&false)) {
+    let mut order: Vec<&SketchCut> = cuts.iter().collect();
+    let (mut pieces, mut made) = cut_in_order(mb, input, &order)?;
+    for cut in cuts {
+        if order.iter().zip(&made).any(|(c, made)| *made && std::ptr::eq(*c, cut)) {
+            continue;
+        }
         // It had nothing left to cut where another runs along it (two lines in a row): it counts if
         // it cuts when it goes first.
-        let first: Vec<&SketchCut> = std::iter::once(cut).chain(cuts.iter().enumerate().filter(|(i, _)| *i != k).map(|(_, c)| c)).collect();
-        let (others, made) = cut_in_order(mb, input, &first)?;
-        if made.first() != Some(&true) {
+        if matches!(cut.tool, SketchCutTool::Plane(..)) && cut.parts(input, mb.is_surface())?.is_some() {
+            continue;
+        }
+        let first: Vec<&SketchCut> = std::iter::once(cut).chain(order.iter().copied().filter(|c| !std::ptr::eq(*c, cut))).collect();
+        let (others, did) = cut_in_order(mb, input, &first)?;
+        if did.first() != Some(&true) {
             let all = if cuts.len() > 1 { "all " } else { "" };
             return Err(DocError::Invalid(format!("the sketch curves do not {all}cut `{}` through", mb.name)));
         }
-        // More pieces that way: it was missed, not already made (circles that all touch in one point).
+        // More pieces that way: the kernel missed it (circles that all touch in one point).
         if others.len() > pieces.len() {
-            pieces = others;
+            (order, pieces, made) = (first, others, did);
         }
     }
     Ok(pieces)
@@ -44254,15 +44265,17 @@ fn split_by_sketch_cuts(mb: &ModelBody, input: &Traced, cuts: &[SketchCut]) -> R
 
 /// The pieces `cuts` leave of `input`, and which of them cut any. The earliest that still cuts a
 /// piece always goes next, and the new pieces go after the ones there are, so a cut added last
-/// leaves every piece its name.
+/// leaves every piece its name. Several cuts each take the parts of a body that do not touch one by
+/// one, so their order changes nothing there either.
 fn cut_in_order(mb: &ModelBody, input: &Traced, cuts: &[&SketchCut]) -> Result<(Vec<Traced>, Vec<bool>)> {
     /// A piece, how many of the cuts it was tried with, and how many it or the pieces it was cut from were.
     struct Piece(Traced, usize, usize);
-    let mut pieces = vec![Piece(input.clone(), 0, 0)];
+    let had = if cuts.len() > 1 { 1 } else { lump_count(&mb.body) };
+    let mut pieces: Vec<Piece> = split_side_lumps(had, vec![input.clone()]).into_iter().map(|part| Piece(part, 0, 0)).collect();
     let mut made = vec![false; cuts.len()];
     let mut k = 0;
     while let Some(cut) = cuts.get(k) {
-        let had = pieces.len();
+        let count = pieces.len();
         let mut new = Vec::new();
         for Piece(piece, tried, passed) in &mut pieces {
             if k < if cut.stops { *tried } else { *passed } {
@@ -44270,11 +44283,11 @@ fn cut_in_order(mb: &ModelBody, input: &Traced, cuts: &[&SketchCut]) -> Result<(
             }
             (*tried, *passed) = (k + 1, (*passed).max(k + 1));
             let Some(parts) = cut.parts(piece, mb.is_surface())? else { continue };
-            let mut parts = split_side_lumps(&mb.body, parts).into_iter();
+            let mut parts = split_side_lumps(had, parts).into_iter();
             let Some(first) = parts.next() else { continue };
             (*piece, *tried) = (first, 0);
             new.extend(parts.map(|part| Piece(part, 0, *passed)));
-            if cuts.len() > 1 && had + new.len() > MAX_SPLIT_PIECES {
+            if cuts.len() > 1 && count + new.len() > MAX_SPLIT_PIECES {
                 return Err(DocError::Invalid(format!("sketch curves can split a body into at most {MAX_SPLIT_PIECES} pieces")));
             }
         }

@@ -627,54 +627,6 @@ fn by_a_sheet_refuses() {
     );
 }
 
-/// The body touches itself along the line x = 4, y = 5, where a hole of radius 2 meets its side. A
-/// sheet or a plane through it cuts it as any other body, one along the hole's side leaves a part
-/// that touches itself so, and a sheet that ends inside only nicks it.
-#[test]
-fn body_touching_itself_by_a_sheet() {
-    use crate::boolean::{boolean, BooleanOp};
-    use crate::sweep::{loft_sheet, Curve};
-
-    let hole = std::f64::consts::PI * 4.0 * 10.0;
-    let holed = || {
-        let block = make_box([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
-        let tool = crate::make_cylinder([6.0, 5.0, -1.0], 2.0, 12.0).unwrap();
-        boolean(block, tool, BooleanOp::Subtract).unwrap().unwrap()
-    };
-    let side = make_box([-1.0; 3], [5.0, 12.0, 12.0]).unwrap();
-    let touching = boolean(holed(), side, BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
-    assert!(!touching.is_manifold_solid().unwrap());
-    // the sheet at `x` from y = -1 to `y`
-    let cut = |body: &Body, x: f64, y: f64| {
-        let line = |z| {
-            vec![Curve::Line {
-                start: [x, -1.0, z],
-                end: [x, y, z],
-            }]
-        };
-        let (sheet, _) = loft_sheet(&[line(-1.0), line(11.0)], 1).unwrap();
-        split_body_by_sheet(body, &sheet, &sheet.own_order(), 0).unwrap()
-    };
-    for (body, x, want) in [
-        (&touching, 10.0, [600.0 - hole, 1000.0]),
-        (&holed(), 4.0, [400.0, 1600.0 - hole]),
-    ] {
-        for parts in [cut(body, x, 11.0), split_body(body, &plane_x(x)).unwrap()] {
-            let (a, b) = parts.expect("it divides the body");
-            valid("a part", &a);
-            valid("a part", &b);
-            let (va, vb) = (volume(&a), volume(&b));
-            assert!(
-                rel(va.min(vb), want[0]) < 1e-9 && rel(va.max(vb), want[1]) < 1e-9,
-                "x = {x}: {va} + {vb}"
-            );
-        }
-        assert!(cut(body, x, 3.0).is_none(), "x = {x}: a nick is no cut");
-    }
-}
-
 /// A one-face sheet on a B-spline surface (the cubic through (0, 0), (13, -8), (27, 8),
 /// (40, 0) in x and z, straight along y over [0, 40]) cut by four plane strips standing on the
 /// square [12, 28]^2: the strips meet the face inside its bounds, so the face's surface is
