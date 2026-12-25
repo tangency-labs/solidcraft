@@ -306,6 +306,12 @@ impl Brep {
         r
     }
 
+    /// The first of `points` that shows `result` is not `self` and `other` combined by `op` (`None`:
+    /// the result is empty), as [`solidcore_ops::boolean::refuting_point`] finds it.
+    pub fn refuting_point(&self, other: &Brep, op: BooleanOp, result: Option<&Brep>, points: &[[f64; 3]]) -> Result<Option<[f64; 3]>> {
+        core::boolean::refuting_point(self.core(), other.core(), op, result.map(Brep::core), points)
+    }
+
     /// [`Brep::boolean_tagged`] of operands each either read (`Ok`) or handed over by the caller,
     /// who never reads it again (`Err`): a handed-over operand is tagged itself rather than a copy
     /// of it, so the boolean skips that copy, and its result is the one [`Brep::boolean_tagged`]
@@ -913,9 +919,11 @@ impl Brep {
     /// [`Brep::offset_faces`] of the faces at the given indices in this body's face order, for an
     /// application that already knows which faces it means: no point is picked again, so a face
     /// that ends in a thin tip, where a point inside it can lie as near a neighbour, still moves.
-    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<Brep> {
-        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(Brep::made_core);
-        trace::made("offset_faces", &[self], &r, || json!({"faces": traced_face_indices(faces), "distance": distance}));
+    /// With it the axes, each a point on it and its direction, of the cylinders, cones, spheres and
+    /// tori beside them that were extended and are on their own surface again.
+    pub fn offset_faces_by_index(&self, faces: &[usize], distance: f64) -> Result<(Brep, Vec<solidcore_ops::offset::RoundAxis>)> {
+        let r = core::offset::offset_faces_by_index(self.core(), faces, distance).map(|(b, kept)| (Brep::made_core(b), kept));
+        trace::call("offset_faces", &[self], &r, |(b, _)| vec![b.id], || json!({"faces": traced_face_indices(faces), "distance": distance}));
         r
     }
 
@@ -944,6 +952,20 @@ impl Brep {
         let r = core::offset::thicken(self.core(), thickness, symmetric).map(Brep::made_core);
         trace::made("thicken", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
         r
+    }
+
+    /// [`Brep::thicken`] with the sheet's rim edges first cut at the joints between their spans,
+    /// so each stretch gets a side wall of its own. Where no rim edge has such a joint the
+    /// kernel says it changes nothing.
+    pub fn thicken_by_joints(&self, thickness: f64, symmetric: bool) -> Result<Brep> {
+        let r = core::offset::thicken_by_joints(self.core(), thickness, symmetric).map(Brep::made_core);
+        trace::made("thicken_by_joints", &[self], &r, || json!({"thickness": thickness, "symmetric": symmetric}));
+        r
+    }
+
+    /// Whether a rim edge (one face only) is a spline with a joint between two spans inside it.
+    pub fn has_rim_joints(&self) -> Result<bool> {
+        core::offset::has_rim_joints(self.core())
     }
 
     /// A closed single-shell sheet thickened into a hollow two-shell solid by `thickness` along
