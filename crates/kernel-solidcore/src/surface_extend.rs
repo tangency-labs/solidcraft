@@ -3981,7 +3981,7 @@ mod tests {
         let sheet = crate::extrude_sheet(&Plane::XY, &[chain], 0.0, 20.0).unwrap();
         let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
         let half = crate::trim(&sheet, &cut, Vec3::new(12.0, 3.0, 5.0)).unwrap();
-        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.asinh();
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
         assert_eq!((half.face_count(), half.shell_count()), (2, 1));
         assert!(rel(area(&half), 20.0 * l) < 1e-7, "{} vs {}", area(&half), 20.0 * l);
         (half, l)

@@ -9169,7 +9169,7 @@ mod tests {
         run(s, "sketch.finish", json!({}));
         run(s, "surface.extrude", json!({"sketch": "S", "curves": ["s1", "s2"], "distance": 20, "body_name": "P"}));
         run(s, "surface.trim", json!({"body": "P", "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [[12, 3, 5], [27, 12, 5]]}));
-        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.asinh();
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
         assert!((area(s, "P") - 20.0 * l).abs() < 1e-6, "{} vs {}", area(s, "P"), 20.0 * l);
         l
     }
@@ -9215,7 +9215,7 @@ mod tests {
             run(&mut s, "surface.trim", json!({"body": name, "plane": {"origin": [0, 0, 10], "normal": [0, 0, 1]}, "keep": [12, 3, z]}));
         }
         run(&mut s, "surface.stitch", json!({"bodies": ["Low", "High"]}));
-        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.asinh();
+        let l = 6.0 * 5f64.sqrt() + 24.0 * 0.5f64.det_asinh();
         assert!((area(&s, "Low") - 20.0 * l).abs() < 1e-6, "{}", area(&s, "Low"));
         assert_eq!(sheet_topology(&s, "Low"), (2, 7, 1));
         let reply = run(&mut s, "surface.extend", json!({"body": "Low", "edges": [[12, 3, 0]], "up_to": "bounds"}));
