@@ -4,7 +4,7 @@
 //! design keeps its own copy, so it builds the same where the profile has no such rule.
 
 use serde::{Deserialize, Serialize, de};
-use solidcraft_engine::doc::sheet::{BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
+use solidcraft_engine::doc::sheet::{AngleDisplay, BendReliefShape, ReliefShape, SheetRule, UnfoldMethod};
 use solidcraft_engine::doc::{DocError, Document, expr};
 use std::collections::BTreeMap;
 
@@ -41,6 +41,9 @@ struct Rule {
     bend_relief_shape: String,
     hem_gap: String,
     gap: String,
+    /// Read by older versions only.
+    #[serde(default)]
+    angle_display: OldAngleDisplay,
     /// The material the rule is for (#18304); empty when none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     material: String,
@@ -56,6 +59,24 @@ struct Rule {
     /// that has them can't be recalled or overwritten here.
     #[serde(flatten)]
     unknown: BTreeMap<String, serde_json::Value>,
+}
+
+/// How a rule's bend notes read their angles, which is the design's setting now. Every version on
+/// a computer shares the personal rules, and the ones that kept it in the rule skip a rule without
+/// it: it is saved as bend angles, their default, and whatever a saved rule says is ignored.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+struct OldAngleDisplay;
+
+impl Serialize for OldAngleDisplay {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(AngleDisplay::Bend.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for OldAngleDisplay {
+    fn deserialize<D: de::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        de::IgnoredAny::deserialize(deserializer).map(|_| Self)
+    }
 }
 
 fn k_factor_unfold() -> String {
@@ -169,6 +190,7 @@ impl Rule {
             bend_relief_shape: rule.bend_relief_shape.clone(),
             hem_gap: rule.hem_gap.clone(),
             gap: rule.gap.clone(),
+            angle_display: OldAngleDisplay,
             material: rule.material.clone(),
             unfold_method: rule.unfold_method.clone(),
             unfold_value: rule.unfold_value.clone(),
@@ -247,6 +269,7 @@ impl Rule {
             bend_relief_shape: BEND_RELIEF_SHAPES.get(*bend_relief).copied().unwrap_or("rectangular").into(),
             hem_gap: length("hem_gap")?,
             gap: length("gap")?,
+            angle_display: OldAngleDisplay,
             material: material.trim().into(),
             unfold_method: unfold_method.into(),
             // Only a deduction or allowance rule keeps its 90° value, with its unit.
@@ -310,12 +333,7 @@ impl<'de> Deserialize<'de> for Library {
             fn visit_seq<A: de::SeqAccess<'de>>(self, mut seq: A) -> Result<Library, A::Error> {
                 let mut library = Library::default();
                 for _ in 0..MAX_RULES {
-                    let Some(mut row) = seq.next_element::<serde_json::Value>()? else { return Ok(library) };
-                    // Rules saved up to 0.69 say how bend notes read their angles, now the design's
-                    // setting. It is dropped here, or it would read as a newer version's value.
-                    if let Some(row) = row.as_object_mut() {
-                        row.remove("angle_display");
-                    }
+                    let Some(row) = seq.next_element::<serde_json::Value>()? else { return Ok(library) };
                     if let Ok(rule) = serde_json::from_value::<Rule>(row)
                         && rule.validate().is_ok()
                         && library.find(&rule.name).is_none()
