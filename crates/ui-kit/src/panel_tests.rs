@@ -2899,7 +2899,9 @@ fn a_feature_notice_follows_the_field_typed_elsewhere() {
                     let form = |ui: &mut egui::Ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         for row in 0..20 {
-                            let (rect, _) = ui.allocate_exact_size(egui::vec2(100.0, ROW), egui::Sense::hover());
+                            // As wide as the card, as a dialog's rows are: the scroll area is only as wide as
+                            // its content, and beside it the wheel does nothing.
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW), egui::Sense::hover());
                             let response = ui.interact(rect, egui::Id::unique("follows_field").with(row), egui::Sense::click());
                             if row == named {
                                 note_field_in_use(ui.ctx(), response.id);
