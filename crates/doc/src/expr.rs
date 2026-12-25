@@ -996,9 +996,15 @@ pub fn is_literal(s: &str) -> bool {
 /// caller's to read.
 pub fn eval_with_units_given(e: &str, lookup: &dyn Fn(&str) -> Result<Value, DocError>) -> Option<Value> {
     let unknown = Defaults { len: f64::NAN, area: f64::NAN, vol: f64::NAN, ..Defaults::default() };
-    // A count that is 0 now, and so 0 in every unit, can be another number later.
-    let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(1.0) } else { v });
-    eval_with_defaults(e, &counted, unknown).ok()?;
+    // A count that is 0 now, and so 0 in every unit, can be another number later: the first of
+    // these that `e` works out with (`w / (n - 1)` has no value at 1, whatever its units).
+    for count in [1.0, 0.5, 2.0] {
+        let counted = |name: &str| lookup(name).map(|v| if v.unitless() && v.v == 0.0 { Value::num(count) } else { v });
+        if eval_with(e, &counted).is_ok() {
+            eval_with_defaults(e, &counted, unknown).ok()?;
+            break;
+        }
+    }
     eval_with_defaults(e, lookup, unknown).ok()
 }
 
@@ -1995,7 +2001,8 @@ fn circular(names: &[&str]) -> DocError {
     } else {
         names.iter().copied().chain([first]).collect::<Vec<_>>().join(" → ")
     };
-    DocError::Expr(format!("circular reference: {path}"))
+    let itself = if names.len() == 1 { " (a parameter can't use itself)" } else { "" };
+    DocError::Expr(format!("circular reference: {path}{itself}"))
 }
 
 /// One parameter's value: its expression in its unit, with the values of the parameters it
@@ -2080,7 +2087,10 @@ mod tests {
             assert_eq!(eval_with_units_given(e, &look), Some(Value::length(want)), "{e}");
         }
         assert_eq!(eval_with_units_given("n + 1", &look), Some(Value::num(1.0)));
+        // No value where the count is 1: that says nothing of the units (#39398).
+        assert_eq!(eval_with_units_given("w / (n - 1)^2", &look), Some(Value::length(10.0)));
         for e in [
+            "w / (n - 1)^2 + 1",
             "w + 1",
             "max(w, 1)",
             "if(gt(w, 3), w, 0)",

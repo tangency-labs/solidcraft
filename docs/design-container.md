@@ -172,6 +172,20 @@ A component moved and not captured yet stops the save instead, naming it: captur
 over its budgets keeps fewer states (below) and is left out only when not even
 the final state fits.
 
+A cache that keeps every state is written with zero in each feature's `ms` field, so
+how long a feature happened to take does not change the file: the design saves to
+the same bytes however fast it was evaluated (#33202). A design opened from such a
+file has no time for the features it took from it until they are evaluated again:
+the history tooltip and the `ms` of replies give none. A cache over its budgets is
+the exception. The states it keeps are chosen by those times (below), so two saves
+of such a design can keep different states and differ, and it is written with the
+times: a design opened from it and saved again then chooses the same states, where
+without them the features evaluated while opening would outrank the slow ones the
+file kept. Readers accept and show the times of such a cache and of older builds.
+Where a time decides what to keep (the evaluation cache in memory, the states of a
+cache over its budgets), a result without one counts as 100 ms: it outlasts results
+known to be quick and gives way to slow ones. That figure is never shown or saved.
+
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
 (bodies, solved sketches, construction geometry, sheet metal bodies, threads,

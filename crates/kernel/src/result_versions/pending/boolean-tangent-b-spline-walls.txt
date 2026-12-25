@@ -1,1 +1,0 @@
-boolean: cut extrusions read back from their records whose curved walls share only one tangent edge (#36877)
