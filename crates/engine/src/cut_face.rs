@@ -42,11 +42,13 @@ pub struct CutFace {
 impl CutFace {
     /// The face as a flat sheet body, made the first time it is asked for.
     pub fn sheet(&self) -> Result<&ModelBody, String> {
-        let make = || {
-            let body = kernel::patch_region(&self.plane, &self.region).map_err(|e| e.to_string())?;
-            Ok(ModelBody::new(String::new(), body, self.feature))
-        };
-        found_once(&self.sheet, make)?.as_ref().map_err(Clone::clone)
+        self.sheet
+            .get_or_init(|| {
+                let body = kernel::patch_region(&self.plane, &self.region).map_err(|e| e.to_string())?;
+                Ok(ModelBody::new(String::new(), body, self.feature))
+            })
+            .as_ref()
+            .map_err(Clone::clone)
     }
 
     /// The sheet, once it is made.
@@ -74,18 +76,6 @@ impl CutFace {
         let curve = kernel::curves::seg_curve(seg, &self.plane).ok()??;
         let at = self.plane.to_world(p);
         kernel::curves::closest_point(&curve, [at.x, at.y, at.z], SECTION_JOIN).ok()?.map(|found| found.distance)
-    }
-}
-
-/// The answer `kept` holds, found by `find` the first time. Where `find` was cancelled, what it says
-/// is no answer: the next one to ask, who may not be cancelled, finds it anew.
-fn found_once<T>(kept: &OnceLock<Result<T, String>>, find: impl FnOnce() -> Result<T, String>) -> Result<&Result<T, String>, String> {
-    if let Some(known) = kept.get() {
-        return Ok(known);
-    }
-    match find() {
-        Err(why) if crate::cmd::caller_cancelled() => Err(why),
-        found => Ok(kept.get_or_init(|| found)),
     }
 }
 
@@ -164,7 +154,7 @@ impl CutFaceWork {
     pub fn run(&self) -> Result<Arc<CutFace>, String> {
         let slot = self.cache.slot(&self.cut, true);
         let faces = match &slot {
-            Some(slot) => found_once(slot, || self.cut.faces()).and_then(Clone::clone),
+            Some(slot) => slot.get_or_init(|| self.cut.faces()).clone(),
             None => self.cut.faces(),
         };
         let faces = faces.map_err(|e| format!("the cut face of `{}` can't be found: {e}", self.body))?;

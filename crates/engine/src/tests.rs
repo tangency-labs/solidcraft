@@ -5956,10 +5956,10 @@ fn a_cut_face_is_picked_and_measured() {
     assert!(Arc::ptr_eq(&doc, &s.doc));
 }
 
-/// Finding a cut face that is cancelled, as with an agent's request, finds nothing out (#6620):
-/// the next one to ask, the window say, gets the face.
+/// A cancelled request that asks for a cut face, an agent's say, leaves no error in its place
+/// (#6620): the next one to ask gets the face.
 #[test]
-fn a_cancelled_search_for_a_cut_face_is_no_answer() {
+fn a_cancelled_request_leaves_the_cut_face_to_be_found() {
     let mut s = holed_block();
     run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
     let sel: Sel = serde_json::from_value(json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]})).unwrap();
@@ -5967,9 +5967,9 @@ fn a_cancelled_search_for_a_cut_face_is_no_answer() {
     stop.stop();
     let mut copy = s.scratch();
     copy.cut_as(&s);
-    assert!(stop.within(|| copy.cut_face(&sel)).is_err());
-    assert!(s.cut_face_ready(&sel).is_none(), "still to be found");
-    assert!(s.cut_face(&sel).is_ok());
+    let _ = stop.within(|| copy.execute("inspect.measure", &json!({"items": [sel]})));
+    let face = s.cut_face(&sel).expect("the cut face");
+    assert!(face.sheet_ready().is_some());
 }
 
 /// Another plane of the section takes its side off a cut face, and a slice has two (#6620). The
@@ -5981,7 +5981,7 @@ fn a_cut_face_ends_at_the_sections_other_planes() {
     let near = |(area, round): (f64, f64), a: f64, r: f64| assert!((area - a).abs() < 1e-6 && (round - r).abs() < 1e-6, "{area}, {round}");
     run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 20}));
     run(&mut s, "inspect.section", json!({"plane": "YZ", "at": 10, "add": true}));
-    let on_y = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5, 20, 5]});
+    let on_y = json!({"type": "cut_face", "body": "Block", "plane": 1, "point": [5.0, 20.0, 5.0]});
     near(cut_face_size(&s, on_y.clone()), 250.0, 70.0);
     // The cut at X = 10 misses the hole and keeps what lies below Y = 20.
     let on_x = json!({"type": "cut_face", "body": "Block", "plane": 2, "point": [10, 5, 5]});
