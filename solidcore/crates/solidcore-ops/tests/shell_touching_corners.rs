@@ -114,6 +114,75 @@ fn the_walls_round_a_hollow_that_touches_a_pocket_stay() {
     }
 }
 
+/// The pocket ends at an interior corner of the block. The second piece is narrower
+/// than two walls, so all of its volume stays (solidcraft#40061).
+#[test]
+fn a_corner_hollow_keeps_its_wall_beside_a_second_piece() {
+    let block = ([0.0; 3], [34.5, 30.9, 30.0]);
+    let cuts = [
+        ([9.7, 10.3, 17.6], [14.2, 14.6, 30.0]),
+        ([14.2, 14.6, 13.4], [17.0, 17.5, 17.6]),
+    ];
+    let small = make_box([37.3, 0.0, 0.0], [3.4, 13.9, 10.0]).unwrap();
+    let large = make_box(block.0, block.1).unwrap();
+    let mut b = boolean(small, large, BooleanOp::Union).unwrap().unwrap();
+    for (corner, size) in [(cuts[0].0, [4.5, 4.3, 12.4]), (cuts[1].0, [2.8, 2.9, 4.2])] {
+        b = boolean(b, make_box(corner, size).unwrap(), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    let want = left(block, &cuts, 1.9) + 3.4 * 13.9 * 10.0;
+    assert!((want - 10061.976).abs() < 1e-6, "{want}");
+    for body in [read_back(&b), b] {
+        let got = shelled(&body, [1.0, 1.0, 30.0], 1.9).unwrap();
+        assert!((got - want).abs() < 1e-6, "{got} against {want}");
+    }
+}
+
+#[test]
+fn a_corner_hollow_keeps_its_wall_under_a_blind_pocket() {
+    let block = ([0.0; 3], [40.0, 30.0, 25.0]);
+    let pocket = ([10.0, 8.0, 17.0], [16.0, 13.0, 25.0]);
+    for (hollow, wall, want) in [
+        (([16.0, 13.0, 13.0], [20.0, 16.0, 17.0]), 2.0, 9468.0),
+        (([16.0, 13.0, 12.0], [21.0, 18.0, 17.0]), 1.5, 7327.5),
+    ] {
+        let cuts = [pocket, hollow];
+        assert!((left(block, &cuts, wall) - want).abs() < 1e-6);
+        // A second box wide enough for a closed inset keeps its own six walls.
+        let inner = [12.0, 10.0, 6.0].map(|s| s - 2.0 * wall);
+        let closed = 12.0 * 10.0 * 6.0 - inner.iter().product::<f64>();
+        let beside = make_box([45.0, 0.0, 0.0], [12.0, 10.0, 6.0]).unwrap();
+        let pair = boolean(cut(block, &cuts), beside, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        for (b, want) in [(cut(block, &cuts), want), (pair, want + closed)] {
+            for body in [read_back(&b), b] {
+                let got = shelled(&body, [1.0, 1.0, 25.0], wall).unwrap();
+                assert!((got - want).abs() < 1e-6, "{got} against {want}");
+            }
+        }
+    }
+}
+
+/// A hollow half a millimetre above the bottom of the upper cube, half a millimetre
+/// above the open lower cube. Its wall ends at the bottom of its own cube.
+#[test]
+fn a_hollows_wall_stops_at_its_own_piece() {
+    let lower = make_box([0.0; 3], [16.0; 3]).unwrap();
+    let upper = cut(
+        ([0.0, 0.0, 16.5], [16.0, 16.0, 32.5]),
+        &[([6.0, 6.0, 17.0], [10.0, 10.0, 21.0])],
+    );
+    let pair = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+    let got = shelled(&pair, [1.0, 1.0, 16.0], 2.0).unwrap();
+    let open = 4096.0 - 12.0 * 12.0 * 14.0;
+    // Only 4.5 of the expanded hollow's height lies above the bottom wall.
+    let closed = 4096.0 - 12.0 * 12.0 * 12.0 + 8.0 * 8.0 * 4.5 - 64.0;
+    let want = open + closed;
+    assert!((got - want).abs() < 1e-6, "{got} against {want}");
+}
+
 /// The same part offset as a solid, out and in by 0.3 with sharp edges: the block grown (or
 /// shrunk), less the hollow and the pocket shrunk (or grown); grown, the two share a cube of
 /// 0.6. The pocket runs out of the block's front and top, so it keeps its 4 there.

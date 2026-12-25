@@ -18,8 +18,8 @@
 //! |---|---|
 //! | [`touching_cavities_apart`] | (not upstream) |
 //!
-//! Deviations: none (not upstream). Work: one walk of the edges for a body whose outside is one
-//! part; else one copy and one certified volume sign per part, no recursion.
+//! Deviations: none (not upstream). Work: one walk of the edges per outside shell. For split
+//! shells, one copy of the body and one certified volume sign per part, no recursion.
 
 use std::collections::BTreeMap;
 
@@ -32,31 +32,35 @@ use crate::topology::{edge, Brep, FaceId, FaceuseId, Region, Shell, ShellId};
 
 /// A copy of `b`, its ids kept, with every closed hollow that the infinite region's shells hold
 /// in a void region of its own ([module](self)); `None` for a body without one, and for one
-/// whose parts' signs are not all proved or that has no part, or several, round the solid from
-/// outside (solids that touch at a point).
+/// whose split shells do not each have exactly one proved outer part (as when two solids
+/// touch at a point) and proved hollows for the rest.
 ///
 /// # Errors
 ///
 /// Those of the copy and the topology walk; a defect or cancellation of a volume's sign.
 pub fn touching_cavities_apart(k: &Kernel, b: &Brep) -> Result<Option<Brep>> {
     let parts = outside_parts(b)?;
-    if parts.len() < 2 {
+    if parts.is_empty() {
         return Ok(None);
     }
     let mut copy = b.clone_standing_for_self_keeping_definitions()?;
-    let count = parts.len();
     let mut hollows = Vec::new();
-    for part in parts {
-        let faces: Vec<FaceId> = part.uses.iter().map(|&(f, _)| f).collect();
-        match faces_volume_sign(k, &mut copy, &faces) {
-            Ok(VolumeSign::Positive(_)) => {}
-            Ok(VolumeSign::Negative(_)) => hollows.push(part),
-            Err(e) if e.is_defect() || e.is_cancelled() => return Err(e),
-            Ok(VolumeSign::Undecided(_)) | Err(_) => return Ok(None),
+    // Separate pieces have separate outside shells. Only a second outer part of the
+    // same shell means that solids touch at a vertex (solidcraft#40061).
+    for group in parts.chunk_by(|a, b| a.shell == b.shell) {
+        let mut outer = 0_usize;
+        for part in group {
+            let faces: Vec<FaceId> = part.uses.iter().map(|&(f, _)| f).collect();
+            match faces_volume_sign(k, &mut copy, &faces) {
+                Ok(VolumeSign::Positive(_)) => outer += 1,
+                Ok(VolumeSign::Negative(_)) => hollows.push(part),
+                Err(e) if e.is_defect() || e.is_cancelled() => return Err(e),
+                Ok(VolumeSign::Undecided(_)) | Err(_) => return Ok(None),
+            }
         }
-    }
-    if hollows.is_empty() || count - hollows.len() != 1 {
-        return Ok(None);
+        if outer != 1 {
+            return Ok(None);
+        }
     }
     for part in hollows {
         let region = copy.add_region_record(Region::new())?;
@@ -79,7 +83,7 @@ struct Part {
     uses: Vec<(FaceId, FaceuseId)>,
 }
 
-/// The parts of the infinite region's boundary, in the order of its shells' face uses. A face
+/// The parts of each split outside shell, grouped by shell in face-use order. A face
 /// with both its uses in the shell (a sheet's) makes the body none of this reads: no parts.
 fn outside_parts(b: &Brep) -> Result<Vec<Part>> {
     let Some(outside) = b.infinite_region() else {
@@ -121,7 +125,9 @@ fn outside_parts(b: &Brep) -> Result<Vec<Part>> {
                 at.entry(find(&mut root, f)).or_default().push((f, fu));
             }
         }
-        parts.extend(at.into_values().map(|uses| Part { shell, uses }));
+        if at.len() > 1 {
+            parts.extend(at.into_values().map(|uses| Part { shell, uses }));
+        }
     }
     Ok(parts)
 }
