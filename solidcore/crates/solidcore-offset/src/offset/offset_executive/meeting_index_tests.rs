@@ -53,10 +53,10 @@ fn a_face_that_runs_on_past_the_two_walls_is_no_cap() {
     let (a, b) = (Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 0.0, 2.0));
     let top = Point3::new(5.0, 0.0, 1.0);
     let at = |height: f64| Point3::new(5.0, 5.0, height);
-    for (corners, pairs) in [
-        (vec![at(0.0), at(2.0)], 1),
-        (vec![at(0.0), at(2.0), at(9.0)], 0),
-        (vec![at(-3.0), at(2.0)], 0),
+    for (corners, protrudes) in [
+        (vec![at(0.0), at(2.0)], true),
+        (vec![at(0.0), at(2.0), at(9.0)], false),
+        (vec![at(-3.0), at(2.0)], false),
     ] {
         let mut cap = plane(
             2,
@@ -73,7 +73,8 @@ fn a_face_that_runs_on_past_the_two_walls_is_no_cap() {
             cap,
         ];
         let index = MeetingIndex::new(&walls, 1.0e-6, 1.0);
-        assert_eq!(index.pairs_with(0).len(), pairs);
+        assert_eq!(index.pairs_with(0), [(1, 2.0)]);
+        assert_eq!(index.protrudes(0, 1, 2.0), protrudes);
     }
 }
 
