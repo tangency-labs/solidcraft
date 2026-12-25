@@ -318,6 +318,12 @@ pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String
     unread("records import")
 }
 
+/// The records with their gaps as tolerances: none, no kernel measures them.
+#[must_use]
+pub fn records_stating_their_gaps(_records: &ImportRecords, _most: f64) -> Option<SharedRecords> {
+    None
+}
+
 /// A note about a body or the file for the records' warnings: its detail alone, since the stub
 /// build makes no report of an import.
 #[must_use]
