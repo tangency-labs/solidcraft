@@ -10,6 +10,7 @@ use crate::SolveApp;
 const INTERVAL: f64 = 0.1;
 
 struct Job {
+    camera: solidcraft_viewport::Camera,
     uid: u64,
     notification: Notification,
     link_snapshot: Arc<BTreeMap<u64, LinkChange>>,
@@ -21,16 +22,19 @@ struct Job {
 struct Notification {
     token: Option<DesignToken>,
     design_changed: bool,
+    view_changed: bool,
     links: BTreeMap<u64, LinkChange>,
 }
 
 #[derive(Default)]
 pub(crate) struct State {
     observed_uid: Option<u64>,
+    observed_view: Option<serde_json::Value>,
     observed: Option<DesignToken>,
     observed_sketch: Option<u64>,
     observed_links: Arc<BTreeMap<u64, LinkChange>>,
     pending: Option<(Notification, f64)>,
+    view_due: Option<f64>,
     job: Option<Job>,
 }
 
@@ -55,11 +59,26 @@ impl State {
 
     fn invalidate(&mut self, token: Option<DesignToken>, now: f64) {
         self.observed = token.clone();
-        let (pending, _) = self
-            .pending
-            .get_or_insert_with(|| (Notification { token: token.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL));
+        let (pending, due) = self.pending.get_or_insert_with(|| {
+            (Notification { token: token.clone(), design_changed: false, view_changed: false, links: BTreeMap::new() }, now + INTERVAL)
+        });
+        if !pending.design_changed && pending.links.is_empty() {
+            *due = now + INTERVAL;
+        }
         pending.token = token;
         pending.design_changed = true;
+    }
+
+    fn observe_view(&mut self, view: serde_json::Value, now: f64) {
+        if self.observed_view.as_ref() == Some(&view) {
+            return;
+        }
+        self.observed_view = Some(view);
+        let (pending, _) = self.pending.get_or_insert_with(|| {
+            (Notification { token: self.observed.clone(), design_changed: false, view_changed: false, links: BTreeMap::new() }, now + INTERVAL)
+        });
+        pending.view_changed = true;
+        self.view_due = Some(now + INTERVAL);
     }
 
     fn observe_links(&mut self, links: Arc<BTreeMap<u64, LinkChange>>, now: f64) {
@@ -70,9 +89,15 @@ impl State {
         // separate so existing design.changed listeners are not invoked by a link check.
         for (component, link) in links.iter() {
             if self.observed_links.get(component) != Some(link) {
-                let (pending, _) = self.pending.get_or_insert_with(|| {
-                    (Notification { token: self.observed.clone(), design_changed: false, links: BTreeMap::new() }, now + INTERVAL)
+                let (pending, due) = self.pending.get_or_insert_with(|| {
+                    (
+                        Notification { token: self.observed.clone(), design_changed: false, view_changed: false, links: BTreeMap::new() },
+                        now + INTERVAL,
+                    )
                 });
+                if !pending.design_changed && pending.links.is_empty() {
+                    *due = now + INTERVAL;
+                }
                 pending.links.insert(*component, link.clone());
             }
         }
@@ -84,23 +109,56 @@ impl State {
 
     fn retry(&mut self, mut notification: Notification, now: f64) {
         notification.links.retain(|component, link| self.observed_links.get(component) == Some(link));
-        if let Some((pending, _)) = &mut self.pending {
+        if notification.view_changed && self.view_due.is_none() {
+            self.view_due = Some(now + INTERVAL);
+        }
+        if let Some((pending, due)) = &mut self.pending {
+            if !pending.design_changed && pending.links.is_empty() {
+                *due = now + INTERVAL;
+            }
             pending.design_changed |= notification.design_changed;
+            pending.view_changed |= notification.view_changed;
             for (component, link) in notification.links {
                 pending.links.entry(component).or_insert(link);
             }
-        } else if notification.design_changed || !notification.links.is_empty() {
+        } else if notification.view_changed || notification.design_changed || !notification.links.is_empty() {
             self.pending = Some((notification, now + INTERVAL));
         }
     }
 
     fn take_notification(&mut self, now: f64) -> Option<Notification> {
-        if self.pending.as_ref().is_some_and(|(_, due)| now >= *due) { self.pending.take().map(|(notification, _)| notification) } else { None }
+        let (pending, due) = self.pending.as_mut()?;
+        // Publish design and link results independently of camera settlement. Keeping
+        // view delivery in a separate job also keeps its stale-camera check local.
+        let notification = if now >= *due && (pending.design_changed || !pending.links.is_empty()) {
+            Notification {
+                token: pending.token.clone(),
+                design_changed: std::mem::take(&mut pending.design_changed),
+                view_changed: false,
+                links: std::mem::take(&mut pending.links),
+            }
+        } else if pending.view_changed && self.view_due.is_some_and(|due| now >= due) {
+            pending.view_changed = false;
+            self.view_due = None;
+            Notification { token: pending.token.clone(), design_changed: false, view_changed: true, links: BTreeMap::new() }
+        } else {
+            return None;
+        };
+        if !pending.design_changed && !pending.view_changed && pending.links.is_empty() {
+            self.pending = None;
+        }
+        Some(notification)
     }
 
+    /// Test helper for design and linked-file delivery; drain view-only notifications separately.
     #[cfg(test)]
     pub(crate) fn take_due(&mut self, now: f64) -> Option<Option<DesignToken>> {
-        self.take_notification(now).map(|notification| notification.token)
+        while let Some(notification) = self.take_notification(now) {
+            if notification.design_changed || !notification.links.is_empty() {
+                return Some(notification.token);
+            }
+        }
+        None
     }
 }
 
@@ -110,12 +168,19 @@ pub(crate) fn observe(app: &mut SolveApp) {
         app.session.plugin_state.listener_data = Default::default();
         app.plugins.events.observed_uid = Some(app.session.uid);
         app.plugins.events.pending = None;
+        app.plugins.events.view_due = None;
         app.plugins.events.observed_links = Default::default();
         app.plugins.events.observed_sketch = app.session.active_sketch;
         app.plugins.events.invalidate(Some(token), app.now);
     } else {
         app.plugins.events.observe(Some(token), app.now);
         app.plugins.events.observe_sketch(app.session.active_sketch, app.now);
+    }
+    let mut camera = app.cam;
+    camera.fov = app.view_fov();
+    app.session.plugin_state.view_camera = Some(camera);
+    if let Ok(view) = serde_json::to_value(camera) {
+        app.plugins.events.observe_view(view, app.now);
     }
     app.plugins.events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
 }
@@ -156,6 +221,13 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
 
 fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
     if job.uid != app.session.uid {
+        return;
+    }
+    let mut camera = app.cam;
+    camera.fov = app.view_fov();
+    if job.notification.view_changed && job.camera != camera {
+        observe(app);
+        app.plugins.events.retry(job.notification, app.now);
         return;
     }
     let token = Some(app.session.design_token());
@@ -252,7 +324,13 @@ pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
     tick_with_spawner(app, ctx, |mut scratch, notification| {
         let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
-            solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
+            solidcraft_engine::plugin::view_notifications(
+                &mut scratch,
+                notification.token,
+                notification.design_changed,
+                &links,
+                notification.view_changed,
+            );
             scratch.plugin_state
         };
         // Without worker threads (the web) the listeners run here, on the window's frame. A
@@ -323,9 +401,13 @@ fn tick_with_spawner(
             // packages without current approval. Other event subscriptions keep their data.
             let mut scratch = app.session.scratch();
             scratch.plugin_state.listener_open_plugins = Some(open_plugins(app));
+            let mut camera = app.cam;
+            camera.fov = app.view_fov();
+            scratch.camera = Some(camera);
             let retry = notification.clone();
             if let Some(done) = spawn(scratch, notification) {
                 app.plugins.events.job = Some(Job {
+                    camera,
                     uid: app.session.uid,
                     notification: retry,
                     link_snapshot: app.session.plugin_state.link_changes.clone(),
@@ -339,5 +421,52 @@ fn tick_with_spawner(
     }
     if app.plugins.events.pending.is_some() || app.plugins.events.job.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
+    }
+}
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn camera_changes_do_not_postpone_design_notifications() {
+        let mut state = State::default();
+        state.invalidate(None, 0.0);
+        state.observe_view(serde_json::json!({"yaw": 1}), 0.0);
+        state.observe_view(serde_json::json!({"yaw": 2}), 0.05);
+        state.observe_view(serde_json::json!({"yaw": 3}), 0.1);
+        let design = state.take_notification(0.1).unwrap();
+        assert!(design.design_changed);
+        assert!(!design.view_changed);
+        state.observe_view(serde_json::json!({"yaw": 4}), 0.15);
+        assert!(state.take_notification(0.2).is_none());
+        let view = state.take_notification(0.26).unwrap();
+        assert!(view.view_changed);
+        assert!(!view.design_changed);
+    }
+
+    #[test]
+    fn settled_view_is_delivered_separately_from_design() {
+        let mut state = State::default();
+        state.invalidate(None, 0.0);
+        state.observe_view(serde_json::json!({"yaw": 1}), 0.0);
+        assert!(!state.take_notification(0.11).unwrap().view_changed);
+        let view = state.take_notification(0.11).unwrap();
+        assert!(view.view_changed);
+        assert!(!view.design_changed);
+        assert!(state.take_notification(1.0).is_none());
+    }
+
+    #[test]
+    fn view_changes_settle_and_coalesce() {
+        let mut state = State::default();
+        state.observe_view(serde_json::json!({"yaw": 1}), 0.0);
+        state.observe_view(serde_json::json!({"yaw": 2}), 0.05);
+        assert!(state.take_notification(0.11).is_none());
+        let notification = state.take_notification(0.16).unwrap();
+        assert!(notification.view_changed);
+        assert!(!notification.design_changed);
+        state.observe_view(serde_json::json!({"yaw": 2}), 0.2);
+        assert!(state.take_notification(1.0).is_none());
     }
 }

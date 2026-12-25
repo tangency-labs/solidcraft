@@ -48,6 +48,7 @@ pub fn command_reads_only(id: &str) -> bool {
         || id.ends_with(".list")
         || id == "document.revision"
         || id == "view.status_items"
+        || id == "view.camera"
         || matches!(
             id,
             "doc.info"

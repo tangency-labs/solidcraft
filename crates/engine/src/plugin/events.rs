@@ -66,6 +66,11 @@ pub fn design_changed(session: &mut Session, design: Option<DesignToken>) {
 /// Deliver only the events each approved read listener declared. Disk observations alone do
 /// not change the design token or invoke existing whole-design listeners.
 pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, changed: bool, links: &[LinkChange]) {
+    view_notifications(session, design, changed, links, false);
+}
+
+/// Deliver coalesced view and design events through the same read-only listener boundary.
+pub fn view_notifications(session: &mut Session, design: Option<DesignToken>, changed: bool, links: &[LinkChange], view_changed: bool) {
     session.plugin_state.refresh_stored();
     let mut approved_listeners = BTreeSet::new();
     for (id, folder) in import::package_folders(session) {
@@ -88,6 +93,7 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
         if runtime_has_panels(&package) && !session.plugin_state.listener_open_plugins.as_ref().is_some_and(|open| open.contains(&id)) {
             continue;
         }
+        let view_changed = view_changed && session.plugin_state.listener_open_plugins.as_ref().is_some_and(|open| open.contains(&id));
         // Background execution requires approval of this exact declaration and component.
         if session.plugin_state.grants.get(&id).and_then(|grants| grants.package_hash.as_deref()) != Some(package.approval.as_str()) {
             continue;
@@ -114,7 +120,10 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
         let mut invoked = false;
         for listener in listeners {
             let include_links = !links.is_empty() && listener.on.iter().any(|on| on == "design.links_changed");
-            if !(include_links || changed && listener.on.iter().any(|on| on == "design.changed")) {
+            if !(view_changed && listener.on.iter().any(|on| on == "view.changed")
+                || include_links
+                || changed && listener.on.iter().any(|on| on == "design.changed"))
+            {
                 continue;
             }
             invoked = true;
