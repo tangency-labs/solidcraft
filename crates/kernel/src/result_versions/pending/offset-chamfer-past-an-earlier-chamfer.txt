@@ -1,0 +1,1 @@
+offset: a moved or offset face beside a blend wider than the earlier chamfer's curved face it ends on puts that blend back at its size, where it came out uneven or was refused (#39817)

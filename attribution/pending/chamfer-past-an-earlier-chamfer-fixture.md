@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/chamfer-past-an-earlier-chamfer-0.72.0.sc` | SolidCraft contributors | made for the test, not from anyone's model: a loft with one twisted wall and two chamfers, saved by the SolidCraft 0.72.0 release | MIT OR Apache-2.0 |

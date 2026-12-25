@@ -1,0 +1,1 @@
+blend: a chamfer or fillet wider than the earlier chamfer's curved face it ends on is cut by that face carried on past its edge, so it keeps its size where it came out uneven or was refused as too large (#39817)

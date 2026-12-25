@@ -112,6 +112,28 @@ fn a_chamfer_0_69_0_made_too_narrow_on_a_slanted_rim_gets_its_width() {
     holds(&mut s, "rebuilt", &[("Bar", 4412.79341025, 5)]);
 }
 
+/// #39817: `chamfer-past-an-earlier-chamfer-0.72.0.sc`, saved by SolidCraft 0.72.0, is a loft 20 high
+/// with one twisted wall, a chamfer of 0.4 along that wall's foot and one of 0.45 on the upright edge
+/// that ends on it, which 0.72.0 made 0.393 wide near the bottom and 0.513 near the top.
+///
+/// The upright chamfer takes 1.97092 of what the lower one left, as derived at
+/// `a_chamfer_wider_than_the_earlier_chamfer_it_ends_on_keeps_its_width` in the kernel's blend tests;
+/// 0.72.0 took 1.99965. So the part grows by 0.02873 when it is rebuilt.
+#[test]
+fn a_chamfer_0_72_0_made_uneven_past_an_earlier_chamfer_gets_its_width() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-past-an-earlier-chamfer-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 8596.3531886518;
+    holds(&mut s, "shown as saved", &[("Body1", saved, 8)]);
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently"), "{said}");
+    holds(&mut s, "kept as saved", &[("Body1", saved, 8)]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    holds(&mut s, "rebuilt", &[("Body1", saved + 0.02873, 8)]);
+}
+
 /// A post of radius 4 along Z, cut off above the plane `z = 12 + slope y`, with a notch `x` in -2
 /// to 0, `y` below -2, `z` above 5 across its rim.
 fn notched_post(slope: f64) -> Session {
