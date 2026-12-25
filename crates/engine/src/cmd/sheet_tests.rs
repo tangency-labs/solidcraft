@@ -4409,6 +4409,31 @@ fn a_flange_set_back_less_than_the_bend_beside_it_reaches_says_the_flat_lies_ove
     }
 }
 
+/// Unfolded with one of its walls held in place, the flat lies in the wall's plane, so the doubled
+/// metal is somewhere else: still the same metal, which only the feature that doubled it speaks of.
+/// A plate 100 x 80 with a wall along one edge, drawn as one contour; on its far edge a flange set
+/// back 2.5 at both ends, then one on the edge beside it, which doubles (6 - 2.5) x 6 = 21 mm².
+#[test]
+fn an_unfold_onto_a_flange_does_not_say_again_that_the_flat_lies_over_itself() {
+    let mut s = Session::default();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "4 mm", "gap": "1 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "L"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 25], [0, 0], [80, 0]], "ids": ["l1", "l2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "L", "curves": ["l1", "l2"], "distance": 100}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 80, 0]], "height": 20, "start_setback": 2.5, "end_setback": 2.5}));
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 40, 0]], "height": 20, "name": "Doubles"}));
+    run(&mut s, "sheet.unfold", json!({"fixed": [50, 0, 15]}));
+    run(&mut s, "sheet.refold", json!({}));
+    let said: Vec<&str> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    assert!(said.len() == 1 && said[0].contains(solidcraft_doc::LIES_OVER_ITSELF) && said[0].contains(" 21.000 mm²"), "{said:?}");
+}
+
 /// Where the doubled metal leaves the solid's faces nothing to join on, the refusal says that and
 /// not that the faces can't be sewn: the same two flanges at R 3, the second one set back 2.
 #[test]

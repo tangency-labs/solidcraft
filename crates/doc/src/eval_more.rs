@@ -2458,12 +2458,18 @@ pub(super) fn sheet_eval(
     st: &mut ModelState,
     warning: &mut Option<String>,
 ) -> Result<()> {
-    let over = |s: &crate::SurfaceSheet| s.notes.iter().find(|n| n.starts_with(crate::LIES_OVER_ITSELF)).cloned();
-    // By what they say, where and how much, as a feature may reorder the sheets.
-    let before: Vec<String> = st.surface_sheets.iter().filter_map(over).collect();
+    // By the sheet's body and how much is doubled: a feature may reorder the sheets, and may lay
+    // the flat elsewhere, which moves the place the note names and doubles no more of it.
+    let before: Vec<(String, f64)> = st.surface_sheets.iter().filter_map(|s| Some((s.body.clone(), s.doubled?))).collect();
     sheet_feature(doc, vals, f, st, warning)?;
-    for note in st.surface_sheets.iter().filter_map(over).filter(|n| !before.contains(n)) {
-        append_warning(warning, note);
+    for sheet in &st.surface_sheets {
+        // To the three decimals the note gives.
+        let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && (area - had).abs() < 1e-3);
+        if sheet.doubled.is_some_and(|area| !as_before(area)) {
+            for note in sheet.notes.iter().filter(|n| n.starts_with(crate::LIES_OVER_ITSELF)) {
+                append_warning(warning, note.clone());
+            }
+        }
     }
     Ok(())
 }

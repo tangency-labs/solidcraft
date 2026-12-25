@@ -7158,6 +7158,51 @@ mod tests {
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
+    /// A build stopped part way (cancelled, or out of its limit of work) is a stop, never a part
+    /// refused for its flat lying over itself, whatever its flat does: a 100 x 80 plate (T 2, R 4)
+    /// with a flange set back 2.5 at both ends, and one on the edge beside it that doubles
+    /// (6 - 2.5) x 6 of the flat. Stopped at its first check for a stop, its second, its fourth
+    /// and so on, up to the build that ends.
+    #[test]
+    fn a_build_stopped_where_the_flat_lies_over_itself_is_a_stop() {
+        let rule = crate::ConvertRule {
+            thickness: 2.0,
+            k_factor: 0.5,
+            bend_radius: 4.0,
+            gap: 1.0,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 8.0,
+            relief_width: 2.0,
+            relief_depth: 1.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let plate =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 80.0), Vec2::new(0.0, 80.0)]), holes: Vec::new() };
+        let (mut tray, _) = crate::SurfaceSheet::base("Tray", "G", &rule, cad_values::Plane::XY, plate, &[], 1).unwrap();
+        let run = [(super::WHOLE_EDGE.0, super::WHOLE_EDGE.1, 20.0, std::f64::consts::FRAC_PI_2, false)];
+        for (edge, back) in [(Vec3::new(50.0, 0.0, 2.0), 2.5), (Vec3::new(0.0, 40.0, 2.0), 0.0)] {
+            let edge = tray.free_edge_at(edge).unwrap().unwrap();
+            let ends = super::FlangeEnds { setback: (back, back), extension: (0.0, 0.0) };
+            let (made, square) = tray.flanges_on(edge, &run, 4.0, "inside", 0.0, ends, super::HeightFrom::Outer).unwrap();
+            tray.close_flange_corners(&made).unwrap();
+            tray.slant_open_sides(&square).unwrap();
+            tray.clear_of_neighbours(&made).unwrap();
+        }
+        let mut whole = tray.clone();
+        whole.build().unwrap();
+        assert!(whole.doubled.is_some_and(|area| (area - 21.0).abs() < 1e-6), "{:?}", whole.doubled);
+        let mut stops = 0;
+        for checks in (0..40).map(|k| 1u64 << k) {
+            let (built, stopped) = solidcraft_kernel::within_polls(checks, || tray.clone().build());
+            if !stopped {
+                break;
+            }
+            assert!(matches!(built, Err(DocError::Kernel(solidcraft_kernel::KernelError::Stopped(_)))), "{checks}: {:?}", built.err());
+            stops += 1;
+        }
+        assert!(stops > 0, "the build never looks for a stop");
+    }
+
     #[test]
     fn mirrored_panel_origins_follow_each_loops_actual_normalization() {
         let mut sheet = review_source_plate();

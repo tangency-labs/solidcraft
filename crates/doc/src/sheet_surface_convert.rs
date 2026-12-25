@@ -63,7 +63,7 @@ use solidcraft_feature_sheet_metal::{
 use solidcraft_feature_sheet_metal::{DevelopError, JointRefusal, joint_words};
 use solidcraft_kernel::api::record::brep::Loop as Bounds;
 use solidcraft_kernel::api::record::brep::history::FaceOrigin;
-use solidcraft_kernel::{Body, FaceSurface, face_surface};
+use solidcraft_kernel::{Body, FaceSurface, KernelError, face_surface};
 
 use crate::sheet::FlatWork;
 
@@ -4453,6 +4453,10 @@ pub struct SurfaceSheet {
     /// Why a relief asked for was not cut, as the sheet was last built.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// How much of the sheet's flat lies over the rest of it (mm²), as it was last built: none
+    /// where nothing does. A feature that finds it there and leaves it as it is says nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doubled: Option<f64>,
     /// The recesses cut into its flat panels (see `sheet_surface_cuts`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recesses: Vec<crate::Recess>,
@@ -4994,6 +4998,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: c.notes.clone(),
+            doubled: None,
             // The engravings Convert keeps; Recognize reads a body's own once it is built.
             recesses: c.recesses.clone(),
             countersinks: Vec::new(),
@@ -5235,6 +5240,7 @@ impl SurfaceSheet {
             slits: Vec::new(),
             junction_tears: Vec::new(),
             notes: Vec::new(),
+            doubled: None,
             recesses: Vec::new(),
             countersinks: Vec::new(),
             pockets: Vec::new(),
@@ -5617,6 +5623,7 @@ impl SurfaceSheet {
         };
         // A flat that lies over itself is built as asked where it can be, with a note; where the
         // solid's faces can't be joined for it, the note is why.
+        self.doubled = over.as_ref().map(|over| over.area);
         let over = over.map(|over| {
             // On a flat panel; a rolled one's frame doesn't say where its flat's points are.
             let flat_panel = |p: usize| self.sheet.panels.get(p).is_some_and(|x| x.surface == Surface::Plane);
@@ -5631,7 +5638,13 @@ impl SurfaceSheet {
                 over.area
             )
         });
-        let refused = |e: DocError| over.clone().map_or(e, DocError::Invalid);
+        // Only a failed join: a run that was stopped, or broke inside the kernel, says nothing of
+        // the part, and any other refusal has a reason of its own.
+        let refused = |e: DocError| match (&over, &e) {
+            (_, DocError::Kernel(KernelError::Stopped(_) | KernelError::Internal(_))) => e,
+            (Some(over), DocError::Kernel(_)) => DocError::Invalid(over.clone()),
+            _ => e,
+        };
         let (solid_pieces, solid_origins) = if self.countersinks.is_empty() {
             (pieces, piece_origins)
         } else {
