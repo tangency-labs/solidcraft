@@ -3264,32 +3264,20 @@ fn a_round_that_takes_a_flat_with_its_end_edges_is_the_round_of_the_wedge() {
 ///
 /// The volume is the part's without the boss, the `3 pi r^2` of the boss above the top and the
 /// column kept under it. The section `h` below the top is the block's less what the two long
-/// blends take and what lies nearer the strip than the top blend's section there. Under the round
-/// the column reaches down to the blends' faces: 7760.264135 + 1.026358 + 0.284740. Under the
-/// chamfer that is 7967.968603, but the long chamfers' planes miss 0.0126 mm2 of the boss's foot,
-/// and that sliver goes on down as far as the kept layer does, four times the chamfer.
+/// blends take and what lies nearer the strip than the top blend's section there. The column
+/// reaches down to the top blend's face: 7760.264135 + 1.026358 + 0.284740 under the round, and
+/// 7967.837866 + 0.114040 + 0.016698 under the chamfer. A long chamfer passes under 0.0126 mm2 of
+/// that boss's foot, and of the same boss's on the strip's other side, and under 0.0504 mm2 of a
+/// wider one's (7967.837866 + 0.589049 + 0.118181). It leaves nothing of the column below the top
+/// chamfer's plane, where a sliver went on down four times the chamfer (#39439).
 #[test]
 fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
     all_fixes();
-    for (c, size, kind, [x, y], r, want, sliver) in [
-        (
-            1.0,
-            1.309,
-            Blend::Chamfer,
-            [2.12, 19.89],
-            0.11,
-            7967.968603,
-            0.0126378 * 4.0 * 1.309,
-        ),
-        (
-            3.0,
-            8.087,
-            Blend::Round,
-            [9.06, 19.67],
-            0.33,
-            7761.575233,
-            0.0,
-        ),
+    for (c, size, kind, [x, y], r, want) in [
+        (1.0, 1.309, Blend::Chamfer, [2.12, 19.89], 0.11, 7967.968603),
+        (1.0, 1.309, Blend::Chamfer, [0.11, 17.88], 0.11, 7967.968603),
+        (1.0, 1.309, Blend::Chamfer, [1.6, 19.6], 0.25, 7968.545096),
+        (3.0, 8.087, Blend::Round, [9.06, 19.67], 0.33, 7761.575233),
     ] {
         let cut = [
             (0.0, 0.0),
@@ -3312,10 +3300,7 @@ fn a_strip_with_its_end_edge_beside_a_boss_keeps_the_boss() {
         blend(&b, kind, &edges, &[size; 3], &[], Corners::Filled).unwrap();
         assert!(b.check(CheckLevel::All).unwrap().is_valid());
         let got = b.volume(1e-12).unwrap();
-        assert!(
-            got > want - 2e-5 && got < want + sliver + 2e-5,
-            "{kind:?}: {got} vs {want}"
-        );
+        assert!((got - want).abs() < 2e-5, "{kind:?}: {got} vs {want}");
         assert_eq!(b.solid_count().unwrap(), 1, "{kind:?}");
         let over = make_box([-1.0, -1.0, 20.0], [22.0, 22.0, 9.0]).unwrap();
         let above = with_tool(b, over, BooleanOp::Intersect)
