@@ -57,8 +57,8 @@ A requirement has a `lower` limit, an `upper` limit or both. The `status` is the
 computer's numbers could tell on which side of the limit the value is. A `target` is reported as a
 distance from the nominal value and decides nothing.
 
-`nominal_outside` in a violation says that the nominal value is past the limit too, so tighter tolerances
-alone cannot meet the requirement.
+`nominal_outside` in a violation says that the nominal value is past the limit too. If the limits of every
+variable enclose its nominal size, tighter tolerances alone cannot meet the requirement then.
 
 ## Refusals
 

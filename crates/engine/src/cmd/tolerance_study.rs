@@ -283,6 +283,12 @@ fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {
     let ToleranceStudyParams { definition } = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("invalid parameters: {e}")))?;
     let (study, targets) = read(&definition, &mut Lengths { session: s, parameters: None })?;
     let results = study::evaluate(&study).map_err(refused)?;
+    for (index, ((dimension, target), result)) in study.closing_dimensions.iter().zip(&targets).zip(&results).enumerate() {
+        if target.is_some_and(|target| !(result.closing.nominal - target).is_finite()) {
+            let why = study::ClosingRefusal::Overflow;
+            return Err(refused(StudyRefusal::Closing { index, name: dimension.name.clone(), why }));
+        }
+    }
     let variables = Variables { inputs: &definition.variables, checked: &study.variables };
     let reply = ToleranceStudyReply {
         name: definition.name,
