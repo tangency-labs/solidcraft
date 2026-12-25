@@ -7326,16 +7326,59 @@ fn a_cut_tapped_hole_draws_its_thread_over_the_hatching() {
     assert!(ends.iter().any(|(p, q)| p.x.min(q.x) < 2.0 && p.x.max(q.x) > 2.0), "the root line lies on the hatching: {ends:?}");
 }
 
-/// A plate 0.5 mm thick, cut across: its cut face is 0.25 mm wide on paper at 1:2, too thin for a
-/// hatch line, so it is painted solid.
+/// The 0.5 mm plate is 0.25 mm wide at 1:2. It takes solid paint by default and
+/// clipped strokes when thin-face hatching is explicitly selected.
 #[test]
 fn a_thin_cut_face_is_filled() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 0.5, "body_name": "Plate"}));
-    let (s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
+    let (mut s, cut) = front_section(s, &[[20.0, -10.0], [20.0, 10.0]]);
     let (set, hatches) = drawn_hatches(&s, cut);
     let plate = hatch_of(&set, &hatches, "Plate");
-    assert!(plate.filled && plate.strokes.is_empty() && plate.regions.len() == 1, "{plate:?}");
+    assert_eq!(plate.regions.len(), 1);
+    assert!(plate.filled && plate.strokes.is_empty(), "{plate:?}");
+
+    let steps = s.undo.len();
+    let edited = edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    assert!(edited["changed"].as_array().unwrap().contains(&json!("hatch_thin_faces")));
+    assert_eq!(s.undo.len(), steps + 1);
+    let (set, hatches) = drawn_hatches(&s, cut);
+    let plate = hatch_of(&set, &hatches, "Plate");
+    assert!(!plate.filled && !plate.strokes.is_empty(), "{plate:?}");
+    assert_hatching_inside(plate);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], false);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
+}
+
+#[test]
+fn thin_section_hatches_are_local_to_each_copy_and_unavailable_on_offset_views() {
+    use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.5, "height": 20, "body_name": "Plate"}));
+    let (mut s, [front, ..]) = three_views_of(s);
+    let cut = with_section(&mut s, front);
+    let half = section_of(&mut s, front, SectionKind::Half, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 22.0]], ArrowSide::Right);
+    let offset = section_of(&mut s, front, SectionKind::Offset, &[[-5.0, 2.0], [40.0, 2.0], [40.0, 8.0], [110.0, 8.0]], ArrowSide::Right);
+    for other in [front, offset] {
+        assert!(inspect_view(&mut s, other).get("hatch_thin_faces").is_none());
+        assert!(edit_refused(&mut s, other, json!({"hatch_thin_faces": true})).contains("non-offset section"));
+    }
+    edit_view(&mut s, half, json!({"hatch_thin_faces": true}));
+    let (set, hatches) = drawn_hatches(&s, half);
+    assert!(!hatch_of(&set, &hatches, "Plate").strokes.is_empty());
+    for other in [cut, offset] {
+        let (set, hatches) = drawn_hatches(&s, other);
+        assert!(hatch_of(&set, &hatches, "Plate").filled);
+    }
+    edit_view(&mut s, cut, json!({"hatch_thin_faces": true}));
+    let copy = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(cut), "sheet": "Sheet 1"})))[0];
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], true);
+    edit_view(&mut s, copy, json!({"hatch_thin_faces": false}));
+    assert_eq!(inspect_view(&mut s, copy)["hatch_thin_faces"], false);
+    assert_eq!(inspect_view(&mut s, cut)["hatch_thin_faces"], true);
 }
 
 /// Only the bodies the section cuts are hatched: not a mesh body, which is drawn whole, nor a
@@ -7650,6 +7693,57 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     let why = edit_refused(&mut s, detail, json!({"rotation": 30}));
     assert!(why.contains("not supported yet: a turned detail view"), "{why}");
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
+/// A direction, an up or an origin of a view, or a detail view's region, with a number past what a
+/// design file holds (1e9 either way) was taken, and the drawing then saved but did not open
+/// again: "damaged drawing: the number 10000000000 is out of range". Each is refused, naming the
+/// field and the number, and the drawing is as it was; the limit itself is taken and reopens.
+#[test]
+fn a_view_number_beyond_what_a_design_file_holds_is_refused() {
+    let (mut s, [front, _, top]) = three_views();
+    let reopens = |s: &Session| solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let looking = |direction: Value, up: Value, origin: Value| json!({"direction": direction, "up": up, "origin": origin});
+    let ok = (json!([0, 0, 1]), json!([0, 1, 0]), json!([0, 0, 0]));
+    let base = |view: Value| json!({"sheet": "Sheet 1", "view": view, "scale": "1:1", "position_mm": [150, 150]});
+    let bad_views = [
+        ("direction[0]", "1e10", looking(json!([1e10, 0, 1]), ok.1.clone(), ok.2.clone())),
+        ("direction[2]", "-1e300", looking(json!([0, 0, -1e300]), ok.1.clone(), ok.2.clone())),
+        ("up[1]", "1e10", looking(ok.0.clone(), json!([0, 1e10, 0]), ok.2.clone())),
+        ("origin[0]", "-1e10", looking(ok.0.clone(), ok.1.clone(), json!([-1e10, 0, 0]))),
+    ];
+    for (field, number, view) in bad_views {
+        let why = s.execute("drawing.view.base", &base(view.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+        let why = s.execute(EDIT, &json!({"view": ids::encode(front), "set": {"view": view}})).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")), "{field}: {why}");
+        assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before, "{field}: the refused call changed the drawing");
+    }
+    let detail = |boundary: Value| json!({"parent": ids::encode(top), "boundary": boundary, "place": {"at": [60.0, 60.0]}});
+    let regions = [
+        ("radius", "1e10", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e10}})),
+        ("radius", "1e300", json!({"circle": {"centre": [0.0, 0.0], "radius": 1e300}})),
+    ];
+    for (field, number, region) in regions {
+        let why = s.execute("drawing.view.detail", &detail(region.clone())).unwrap_err().to_string();
+        assert!(why.contains(&format!("`{field}` is {number}")) && why.contains("1e9"), "{field}: {why}");
+    }
+    // Drawn on the sheet, a region reaches the parent's plane through its scale (1:2 here), which
+    // doubles each number: 8e8 mm of paper is 1.6e9 mm of model.
+    let on_paper =
+        json!({"parent": ids::encode(top), "boundary_mm": {"rectangle": {"min": [0.0, 0.0], "max": [8e8, 10.0]}}, "place": {"at": [60.0, 60.0]}});
+    let why = s.execute("drawing.view.detail", &on_paper).unwrap_err().to_string();
+    assert!(why.contains("`max[0]` is 1.5") && why.contains("e9, past") && why.contains("1e9 either way"), "{why}");
+    let made = run(&mut s, "drawing.view.detail", detail(json!({"circle": {"centre": [0.0, 0.0], "radius": 10.0}})));
+    let region = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let why = edit_refused(&mut s, region, json!({"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e10}}}));
+    assert!(why.contains("`radius` is 1e10"), "{why}");
+    assert!(reopens(&s), "the drawing as it was opens again");
+    // The limit itself is a number a file holds.
+    run(&mut s, "drawing.view.base", base(looking(json!([0, 0, 1e9]), ok.1.clone(), ok.2.clone())));
+    run(&mut s, EDIT, json!({"view": ids::encode(region), "set": {"boundary": {"circle": {"centre": [0.0, 0.0], "radius": 1e9}}}}));
+    assert!(reopens(&s), "a view at the limit opens again");
 }
 
 /// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
