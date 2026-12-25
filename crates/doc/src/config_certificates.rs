@@ -1168,7 +1168,11 @@ mod tests {
 
     #[test]
     fn free_form_lookup_preserves_inner_controls_and_matches_only_joined_ends() {
-        let original = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(2., 4.), p2: Vec2::new(6., -1.), p3: Vec2::new(8., 2.) };
+        let p0 = Vec2::ZERO;
+        let p1 = Vec2::new(2., 4.);
+        let p2 = Vec2::new(6., -1.);
+        let p3 = Vec2::new(8., 2.);
+        let original = Seg2::Cubic { p0, p1, p2, p3 };
         let tol = solidcraft_sketch::ENDPOINT_JOIN_TOL;
         let mut sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![original])] };
         for (u, v) in [(0., 1.), (0.125, 0.875), (0., 0.875), (0.125, 1.)] {
@@ -1181,7 +1185,6 @@ mod tests {
             let different = Seg2::Cubic { p0, p1: p1 + Vec2::Y * (0.5 * tol), p2, p3 };
             assert_eq!(sources.find_free_form(&different), None, "inner controls cannot be snapped");
         }
-        let Seg2::Cubic { p0, p1, p2, p3 } = original else { unreachable!() };
         let alternate = Seg2::Cubic { p0: p0 + Vec2::Y * (0.75 * tol), p1, p2, p3 };
         let joined = Seg2::Cubic { p0: p0 + Vec2::Y * (0.5 * tol), p1, p2, p3 };
         sources.free_form.push(("s2", vec![alternate]));
