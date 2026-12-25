@@ -504,3 +504,54 @@ fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
     let added = volume(&mut s) - drilled;
     assert!((added - LOW_WALL.added()).abs() < 1e-3, "{added} against {}", LOW_WALL.added());
 }
+
+/// The part of #39580: a wall that leans over the floor by 135 degrees and is 3.892 long, with a
+/// hole of radius 0.964 square to it, and a chamfer of 8.354 on the wall's foot, longer than the wall.
+fn low_wall_chamfered(chamfered: bool) -> Session {
+    let mut s = Session::default();
+    let top = 2.752_345_528_833_103_6;
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
+    let outline = [[-60.0, -12.0], [12.0 + top, -12.0], [12.0 + top, top], [top, top], [0.0, 0.0], [-60.0, 0.0]];
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let base = [15.0, 3.834_301_201_226_921_3, -0.408_339_485_892_363_9];
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 0.963_629_768_102_755_5, "height": 48, "base": base, "axis": [0, -half, half], "operation": "cut", "targets": ["B"]}),
+    );
+    if chamfered {
+        run(&mut s, "solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 8.354_408_082_430_478}));
+    }
+    s
+}
+
+/// #39580: a chamfer longer than the wall it is on is cut off level with the wall's top. A hole in
+/// the wall made it run on as if the wall did, and end square to it: 609.430 mm³ instead of
+/// 524.840.
+///
+/// By hand: the section is the triangle of the foot and the chamfer's two contacts, cut off at the
+/// wall's top. Of that times 30 the hole takes its column: from the wall to the chamfer or to the
+/// level of the wall's top, whichever is nearer, summed over the hole in strips across the wall.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_its_foot_s_chamfer() {
+    let added = volume(&mut low_wall_chamfered(true)) - volume(&mut low_wall_chamfered(false));
+    let (d, top, lean) = (8.354_408_082_430_478_f64, 2.752_345_528_833_103_6, std::f64::consts::FRAC_1_SQRT_2);
+    // the triangle's height at the wall's far contact, and what is left of it over the wall's top
+    let high = d * lean;
+    let section = d * high / 2.0 * (1.0 - (1.0 - top / high).det_powi(2));
+    let (radius, up) = (0.963_629_768_102_755_5_f64, (3.834_301_201_226_921_3 - 0.408_339_485_892_363_9) * lean);
+    let slope = (PI / 8.0).det_tan();
+    let strips = 20_000_u32;
+    let hole: f64 = (0..strips)
+        .map(|i| {
+            let a = PI * (f64::from(i) + 0.5) / f64::from(strips);
+            let u = up - radius * a.det_cos();
+            let long = ((d - u) * slope).min((top - u * lean) / lean);
+            long * 2.0 * (radius * a.det_sin()).det_powi(2) * PI / f64::from(strips)
+        })
+        .sum();
+    assert!((added - (30.0 * section - hole)).abs() < 1e-4, "{added} against {}", 30.0 * section - hole);
+}

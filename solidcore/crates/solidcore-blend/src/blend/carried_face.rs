@@ -94,6 +94,23 @@ pub struct CarriedFace {
     pub other_turns: Option<[f64; 2]>,
 }
 
+impl CarriedFace {
+    /// This face, found for a blend that reaches `distance` from the edge, as one for the chamfer
+    /// that takes `distance` along both faces: its contact line lies that far from the edge
+    /// whatever the angle, and it stands [`LEDGE`] of the distance over the face's plane
+    /// `LEDGE / t` of the distance short of that line, `t` being the slope of its flat.
+    #[must_use]
+    pub fn for_chamfer(self, distance: f64) -> Self {
+        // the tangent of half the angle between the two normals: a round's contact at this reach,
+        // and the slope of the chamfer over either face
+        let slope = self.contact[0] / distance;
+        CarriedFace {
+            contact: [distance, distance - LEDGE * distance / slope],
+            ..self
+        }
+    }
+}
+
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
 pub(crate) fn plane_normal(k: &Kernel, b: &Brep, face: FaceId, tol: f64) -> Result<Option<Vec3>> {
     let Some(surface) = b.face(face)?.surface.as_ref() else {
