@@ -261,6 +261,9 @@ pub struct OffsetExecutive {
 
     /// (not upstream, solidcraft#37182) Which gaps in the offset faces' loops are closed.
     pub(super) loop_gaps: super::step_gaps::LoopGaps,
+    /// (not upstream, #34749) Whether a corner's tolerance was grown over a short gap in a loop
+    /// instead of a bridge across it (`close_loop_gap`).
+    pub(super) corner_grown_over_gap: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -340,6 +343,9 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Not upstream (solidcraft#34749): the vertices of the original where a strip was split
+    /// (`closing_strips`), each with the corner of the three offsets beside it.
+    pub(super) strip_corners: BTreeMap<VertexId, crate::math::Point3>,
     /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
     /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
     /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
@@ -464,6 +470,7 @@ impl OffsetExecutive {
             shell_cavity: false,
 
             loop_gaps: super::step_gaps::LoopGaps::default(),
+            corner_grown_over_gap: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
@@ -495,6 +502,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            strip_corners: BTreeMap::new(),
             eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
@@ -703,6 +711,20 @@ impl OffsetExecutive {
                 self.band_opposites.insert(b, a);
             }
         }
+    }
+
+    /// Not upstream (solidcraft#34749): the strips whose inset is closed along their whole
+    /// length (`closing_strips`), each with its rails: they join [`Self::collapsed_faces`],
+    /// get no offset face, and the faces beside them are mated across them.
+    /// The edges at a split's ends end at the corner worked out for it.
+    pub(super) fn set_closed_strips(&mut self, splits: &super::closing_strips::Splits) {
+        for &(face, rails) in &splits.closed {
+            if !self.collapsed_faces.contains(&face) {
+                self.collapsed_faces.push(face);
+            }
+            self.eliminated_strips.insert(face, rails);
+        }
+        self.strip_corners.extend(splits.corners.iter().copied());
     }
 
     /// Not upstream: in a local operation, records the edges of `original` that keep their
@@ -5920,7 +5942,7 @@ fn rim_vertex_move_fits(
 /// An enclosure of `curve`'s true point at `t`: the evaluated point widened on each
 /// coordinate by the curve's bound on its evaluation error ([`Curve::point_error_bound`]);
 /// `None` for a kind without that bound.
-fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
+pub(super) fn curve_point_enclosure(k: &Kernel, curve: &Curve, t: f64) -> Result<Option<[Ivl; 3]>> {
     let Some(error) = curve
         .point_error_bound(t)
         .filter(|e| e.is_finite() && *e >= 0.0)
@@ -5936,7 +5958,7 @@ fn point_intervals(p: Vec3) -> [Ivl; 3] {
     [p.x, p.y, p.z].map(Ivl::from)
 }
 
-fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
+pub(super) fn point_gap_upper(point: Vec3, other: [Ivl; 3]) -> f64 {
     let [x, y, z] = point_intervals(point);
     let [a, b, c] = other;
     let square = |d: Ivl| {

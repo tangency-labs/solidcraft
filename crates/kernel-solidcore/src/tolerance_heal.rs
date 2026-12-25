@@ -206,7 +206,7 @@ fn curve_cusp_heal_of(body: &Body, own: Option<&CheckFailure>) -> Result<Option<
         None => heal(),
     };
     let (healed, report) = healed.map_err(|e| match e {
-        solidcore_ops::Error::Cancelled => KernelError::Heal(HealFailure::Stopped),
+        e if crate::body::ops_stopped(&e) => KernelError::Heal(HealFailure::Stopped),
         solidcore_ops::Error::Internal(m) => KernelError::Internal(format!("curve cusp heal: {m}")),
         _ if stopped() => KernelError::Heal(HealFailure::Stopped),
         e => KernelError::Heal(HealFailure::CouldNotRun(e.to_string())),

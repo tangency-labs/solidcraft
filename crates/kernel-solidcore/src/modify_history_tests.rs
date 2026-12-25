@@ -18,6 +18,38 @@ use crate::history::BodyHistory;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude};
 
+/// #34749 review: a shell's cusp heal is taken only where it keeps the result's numbering, and
+/// equal counts do not show that. A cube's record keeps its own numbering; the same record with
+/// two edges swapped, or with two vertices swapped, has every count equal and is refused.
+#[test]
+fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken() {
+    let cube = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let record = cube.kernel_record().as_ref().clone();
+    assert!(crate::offset_backend::records_keep_numbering_for_tests(&record, &record));
+    let mut edges = record.clone();
+    edges.edges.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &edges), "two edges swapped");
+    let mut vertices = record.clone();
+    vertices.vertices.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
+}
+
+/// #34749 review: a wall refused for its shape is drawn once more (#36869). Where that second
+/// drawing fails inside the kernel, the failure is the answer; before, the first refusal hid it.
+/// An internal failure of the first drawing still lets the second one try.
+#[test]
+fn an_internal_failure_of_a_walls_second_drawing_is_its_answer() {
+    use crate::KernelError::{Failed, Internal, Stopped};
+    use crate::offset_backend::answers;
+    let [refused, inside, stopped] = [Failed("the walls fold".into()), Internal("index".into()), Stopped("shell".into())];
+    assert!(answers(Some(&inside), true), "lost behind the first refusal");
+    assert!(!answers(Some(&inside), false), "the second drawing was not tried");
+    for redrawn in [false, true] {
+        assert!(answers(None, redrawn) && answers(Some(&stopped), redrawn), "redrawn {redrawn}");
+        assert!(!answers(Some(&refused), redrawn), "redrawn {redrawn}");
+    }
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {
@@ -1388,6 +1420,20 @@ mod smlib {
         assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
+    /// (#34749 review) A stop while the shell's cusp heal runs reaches the shell as its own stop
+    /// (`KernelError::Stopped`), the one kind the second try with mated edges and the search for a
+    /// thinner wall pass on at once, not as the heal's `Heal(Stopped)`, which the second try's
+    /// catch-all replaced with the first wall's refusal and the search took for a wall that fails.
+    /// The stop is set before the call, so the heal's run is refused at its start.
+    #[test]
+    fn a_stop_in_the_cusp_heal_reaches_the_shell_as_a_stop() {
+        let b = ell();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let e = stop.within(|| offset_backend::cusps_healed("shell", &b, "SmBSplineCurve::Test #13 Bad CurveCusp")).unwrap_err();
+        assert!(matches!(e, crate::KernelError::Stopped(_)), "{e:?}");
+    }
+
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
     /// wall (kernel-cases shell/4010). The cavity is the plate inset by 2.5 less the hole's
     /// cylinder, open to the hole.
@@ -1775,13 +1821,8 @@ mod smlib {
     }
 
     /// #18239's S0711 in small: a 30 long prism whose section is a 20 wide base rising in
-    /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10. Shelled closed,
-    /// the crest's offset shortens by about 0.89 of the wall and closes to nothing past about
-    /// 2.25: at 3 an edge of the offset vanishes (the kernel's `EdgeVanishes`), and the hint
-    /// names that, never a face curving too tightly (the crest's radius is 20) nor a body that
-    /// is not a solid. A wall of 1.5 keeps the crest and builds.
-    #[test]
-    fn a_closed_shell_whose_crest_closes_says_an_edge_closes_to_nothing() {
+    /// straight flanks to a 2 wide crest, an arc of radius 20, at height 10.
+    fn crested_prism() -> Body {
         use solidcore_record::profile::Seg2;
         let top = 399f64.sqrt();
         let start = top.det_atan2(1.0);
@@ -1793,8 +1834,46 @@ mod smlib {
                 Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
             ],
         };
-        let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
-        let refusal = closed_shell_refusal(&b, 3.0);
+        extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap()
+    }
+
+    /// #18239, #39522: shelled closed, [`crested_prism`]'s crest shortens by about 0.89 of the wall
+    /// and closes to nothing past about 2.2. The insets of the two flanks meet under it then, and the
+    /// cavity is a prism of a triangle: the flanks `10 |x| + 9 y = 100` moved in by `t` and the base
+    /// at `y = t` leave the height `h = (100 - sqrt(181) t) / 9 - t` and the area `0.9 h^2`. At 3 such
+    /// a shell was refused, as an edge that closes to nothing. Its volume and its number of faces are
+    /// those, and as the section is convex, a cavity whose edges all keep the wall keeps it everywhere.
+    #[test]
+    fn a_closed_shell_whose_crest_closes_builds_without_the_crest() {
+        let b = crested_prism();
+        let long = 181f64.sqrt();
+        for t in [2.5, 3.0, 4.0] {
+            let made = offset_backend::shell(&b, &[], t).unwrap();
+            assert!(made.validity().is_empty(), "{t}: {:?}", made.validity());
+            assert_eq!((made.shell_count(), made.face_count()), (2, 11), "{t}: six faces outside, five of the cavity");
+            let h = (100.0 - long * t) / 9.0 - t;
+            let want = volume(&b) - 0.9 * h * h * (30.0 - 2.0 * t);
+            assert!((volume(&made) - want).abs() < 1e-6, "{t}: {} not {want}", volume(&made));
+            // how far a point is from the nearest of the six faces, inward
+            let deep = |p: Vec3| {
+                let flank = (100.0 - 10.0 * p.x.abs() - 9.0 * p.y) / long;
+                let crest = 20.0 - (Vec2::new(p.x, p.y - 10.0 + 399f64.sqrt())).length();
+                [p.y, flank, crest, p.z, 30.0 - p.z].into_iter().fold(f64::INFINITY, f64::min)
+            };
+            let edges = made.edge_faces_and_points();
+            let cavity: Vec<f64> = edges.iter().flat_map(|(_, points)| points).map(|p| deep(*p)).filter(|d| *d > 0.1).collect();
+            assert!(cavity.len() >= 9 && cavity.iter().all(|d| *d > t - 1e-6), "{t}: {cavity:?}");
+        }
+    }
+
+    /// Shelled closed at 8.5, the L of [`ell`] keeps a cavity less than 1 mm across at its inner
+    /// corner, where its legs' insets no longer reach: an edge of the offset vanishes (the kernel's
+    /// `EdgeVanishes`), and the hint names that, never a face curving too tightly nor a body that is
+    /// not a solid. Half that wall builds.
+    #[test]
+    fn a_closed_shell_whose_legs_close_says_an_edge_closes_to_nothing() {
+        let b = ell();
+        let refusal = closed_shell_refusal(&b, 8.5);
         let vanishes = |r: &solidcore_ops::Error| {
             matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
         };
@@ -1802,13 +1881,13 @@ mod smlib {
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"
         );
-        let e = offset_backend::shell(&b, &[], 3.0).unwrap_err().to_string();
-        assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
+        let e = offset_backend::shell(&b, &[], 8.5).unwrap_err().to_string();
+        assert!(e.contains("shell: the kernel refused a wall of 8.5 mm: an edge of the wall closes to nothing"), "{e}");
         assert!(!e.contains("curves") && !e.contains("do not close into a solid"), "{e}");
-        assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+        assert!(e.contains("a wall of 4.25 mm builds"), "{e}");
     }
 
-    /// The crest above refused in a fast run that the evaluation runs again certified: the
+    /// The L above refused in a fast run that the evaluation runs again certified: the
     /// refusal is dropped for the certified run's, so no thinner wall is tried for it (each is a
     /// whole shell); it is the kernel's own refusal, with the same failure code, and the run says
     /// its wording depends on its rigor, so the evaluation runs the certified run whatever the
@@ -1818,22 +1897,11 @@ mod smlib {
     #[test]
     fn a_fast_shell_refusal_run_again_certified_tries_no_thinner_wall() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
-        use solidcore_record::profile::Seg2;
-        let top = 399f64.sqrt();
-        let start = top.det_atan2(1.0);
-        let section = Loop2 {
-            segs: vec![
-                Seg2::Line { a: Vec2::new(-10.0, 0.0), b: Vec2::new(10.0, 0.0) },
-                Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(1.0, 10.0) },
-                Seg2::Arc { center: Vec2::new(0.0, 10.0 - top), radius: 20.0, start, sweep: std::f64::consts::PI - 2.0 * start },
-                Seg2::Line { a: Vec2::new(-1.0, 10.0), b: Vec2::new(-10.0, 0.0) },
-            ],
-        };
-        let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
-        let hinted = offset_backend::shell(&b, &[], 3.0).unwrap_err();
+        let b = ell();
+        let hinted = offset_backend::shell(&b, &[], 8.5).unwrap_err();
         let hinted_code = crate::failure::code_for(&hinted);
         let retry = CertifiedRetry::follows(true);
-        let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 3.0)).unwrap_err();
+        let bare = with_rigor(Rigor::Fast, || offset_backend::shell(&b, &[], 8.5)).unwrap_err();
         assert!(retry.worded_by_rigor(), "{bare}");
         drop(retry);
         let e = bare.to_string();
@@ -1842,11 +1910,11 @@ mod smlib {
         assert_eq!(crate::failure::code_for(&bare), hinted_code, "{e}");
         for (rigor, retried) in [(Rigor::Certified, true), (Rigor::Fast, false)] {
             let retry = CertifiedRetry::follows(retried);
-            let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 3.0)).unwrap_err().to_string();
+            let e = with_rigor(rigor, || offset_backend::shell(&b, &[], 8.5)).unwrap_err().to_string();
             assert_eq!(retry.worded_by_rigor(), rigor == Rigor::Fast, "{e}");
             drop(retry);
-            assert!(e.contains("shell: the kernel refused a wall of 3 mm: an edge of the wall closes to nothing"), "{e}");
-            assert!(e.contains("a wall of 1.5 mm builds"), "{e}");
+            assert!(e.contains("shell: the kernel refused a wall of 8.5 mm: an edge of the wall closes to nothing"), "{e}");
+            assert!(e.contains("a wall of 4.25 mm builds"), "{e}");
         }
     }
 

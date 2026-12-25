@@ -278,7 +278,7 @@ fn chord_angle_lo(c: f64) -> f64 {
 /// of the box may be from the surface at the clamped point; 0 for `lk` 0 or a box inside
 /// the net). Knot lines are crossed where the net is C^1 for `lk` 2, C^0 otherwise. `None`
 /// where the net refuses the box.
-fn partials_over(
+pub(super) fn partials_over(
     net: &NetSurface,
     u: Ivl,
     v: Ivl,

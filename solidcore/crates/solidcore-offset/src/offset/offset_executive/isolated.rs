@@ -13,19 +13,23 @@ use super::p2::{
     configured_shell_executive, OffsetNotifications, ShellOptions, SolidOffsetOptions,
 };
 use super::step_gaps::LoopGaps;
-use crate::error::{EntityRef, Result};
+use crate::error::offset::OffsetFailure;
+use crate::error::{EntityRef, Failure, Result};
 use crate::geom::attribute::AttributeStore;
 use crate::kernel::Kernel;
 use crate::topology::brep::p3;
 use crate::topology::{Brep, BrepId, FaceId, NamingScheme};
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn shell_offset(
     kernel: &mut Kernel,
     source: &mut Brep,
     options: ShellOptions,
     open: &[FaceId],
     recharted_shell_triangles: bool,
+    splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
     caller: &mut OffsetNotifications<'_>,
 ) -> Result<Brep> {
     let cavity = private_cavity(
@@ -34,26 +38,34 @@ pub(super) fn shell_offset(
         options,
         open,
         recharted_shell_triangles,
+        splits,
         loop_gaps,
+        grown,
     )?;
     adopt(cavity, caller)
 }
 
 /// The cavity of `source` (`open` kept) under private notifications: it carries the
 /// source's attributes and names its geometry by its own private identities, and is not
-/// yet registered with any caller ([`adopt`]).
+/// yet registered with any caller ([`adopt`]). `grown` is set where a corner was grown over a
+/// short gap ([`OffsetExecutive::corner_grown_over_gap`](super::OffsetExecutive)), also where the
+/// offset is then refused.
 ///
 /// # Errors
 ///
 /// Those of the offset and of the attribute stores.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn private_cavity(
     kernel: &mut Kernel,
     source: &mut Brep,
     options: ShellOptions,
     open: &[FaceId],
     recharted_shell_triangles: bool,
+    splits: &super::closing_strips::Splits,
     loop_gaps: LoopGaps,
+    grown: &mut bool,
 ) -> Result<Brep> {
+    let wall = -options.offset.distance;
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -84,7 +96,7 @@ pub(super) fn private_cavity(
         result_brep: attributes::result_key(EntityRef::Brep(BrepId::from_index(0))),
         merge_identities: Some(&attributes::SimpleIdentities),
     };
-    let outcome = (|| {
+    let outcome: Result<Brep> = (|| {
         attributes::seed_attributes(source, private.original_key_of, private.attributes)?;
         attributes::clear_offset_roles_in_store(
             source,
@@ -95,15 +107,26 @@ pub(super) fn private_cavity(
         executive.recharted_shell_triangles = recharted_shell_triangles;
         executive.loop_gaps = loop_gaps;
         executive.use_creator_tangency_tol(kernel);
-        executive.do_solid_offset(
+        executive.set_closed_strips(splits);
+        let made = executive.do_solid_offset(
             kernel,
             Some(&mut *source),
             SolidOffsetOptions::default(),
             &mut private,
-        )
+        );
+        *grown |= executive.corner_grown_over_gap;
+        made
     })();
     source.set_key(saved_key);
     let mut cavity = outcome?;
+    // (not upstream, solidcraft#34749 review) with a strip left out, the cavity has to keep the wall
+    // from it and from every face that stays
+    if !splits.closed.is_empty()
+        && !super::closing_strips::keeps_wall(kernel, source, &mut cavity, open, wall)?
+    {
+        let near = OffsetFailure::LoopGapUncertified { face: None };
+        return Err(Failure::new(super::closing_strips::OP, near).into_error());
+    }
     attributes::write_back_attributes(&mut cavity, &attributes::result_key, &store)?;
     attributes::record_result_owners(&mut cavity, &attributes::result_key)?;
     Ok(cavity)

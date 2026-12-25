@@ -20,6 +20,7 @@
 //! 1. (retired with the committed goldens: the row is no longer compared with a stored line);
 //! 2. the bodies are sound exactly where main's are, with main's manifold result and check
 //!    line counts, with the tolerance reports of four small box shells checked explicitly.
+//!    The five [`SEAMS_MATED`] rows are sound where main's are not.
 //!    Their counts are main's, except in [`ONE_CIRCLE`]. There, main split an inner circle
 //!    into two arcs at a degree-2 vertex. This branch keeps it as one closed
 //!    circle, like the outer circles, so it has one edge and one vertex fewer and every circle
@@ -96,6 +97,12 @@ const ONE_CIRCLE: [&str; 3] = [
     "api_shell_cylinder_top_extend_merge_in",
     "api_shell_cylinder_top_face",
 ];
+
+/// The offset rows whose edges main left wider than the body allows (21 lines of the check, tests
+/// #59 and #82). `mate_wide_seams` (tangency-labs/solidcraft#34749) gives each such edge one curve
+/// between its two faces and the tolerance proved for it, so these bodies are sound now, with
+/// main's faces, edges and vertices and a volume that overlaps main's.
+const SEAMS_MATED: [&str; 5] = ["gen0005", "gen0010", "gen0162", "gen0187", "gen0218"];
 
 /// The offset rows that main built and that are now refused (tangency-labs/solidcraft#21674):
 /// unmerged extended insets of a body with a blind hole whose floor is thinner than twice the
@@ -365,9 +372,9 @@ fn outward_box_shell_volume(unit: &str, case: &str) -> Option<f64> {
 }
 
 /// The copied-edge proof from #29349 brings the eight original box edges off the opening
-/// rim and the four far-side corners within the result's tolerance limit. Test #59 still
-/// reports the twelve outer edges and the four edges on the original rim. Test #82 still
-/// reports the eight outer corners and four original rim corners. Those reports stop the
+/// rim and the four far-side corners within the result's tolerance limit, and
+/// `mate_wide_seams` (tangency-labs/solidcraft#34749) twelve more edges and eight more corners.
+/// Test #59 still reports four edges, and test #82 four corners. Those reports stop the
 /// check before `AssertValid`, which supplies the last line.
 fn outward_box_shell_checks(lines: &[String]) -> bool {
     let edges = lines
@@ -382,7 +389,7 @@ fn outward_box_shell_checks(lines: &[String]) -> bool {
         .iter()
         .filter(|line| line.as_str() == "AssertValid skipped: ValidatePointers failed")
         .count();
-    (edges, vertices, skipped) == (16, 12, 1) && lines.len() == edges + vertices + skipped
+    (edges, vertices, skipped) == (4, 4, 1) && lines.len() == edges + vertices + skipped
 }
 
 /// Asserts each of `rows` of unit `id` (module docs, steps 1 to 4).
@@ -401,14 +408,20 @@ fn assert_rows(id: &str, rows: &[Row]) {
             }
             (Some(main), [now]) => {
                 let box_shell_volume = outward_box_shell_volume(id, case);
-                let checks_match = if box_shell_volume.is_some() {
+                let mated = SEAMS_MATED.contains(&case);
+                let checks_match = if mated {
+                    now.check.as_ref().is_ok_and(Vec::is_empty)
+                } else if box_shell_volume.is_some() {
                     now.check
                         .as_ref()
                         .is_ok_and(|lines| outward_box_shell_checks(lines))
                 } else {
                     now.check.as_ref().ok().map(Vec::len) == main.lines
                 };
-                if now.sound() != main.sound || !checks_match || now.manifold != main.manifold {
+                if now.sound() != (main.sound || mated)
+                    || !checks_match
+                    || now.manifold != main.manifold
+                {
                     failures.push(format!("{case}: soundness {}", now.line()));
                 }
                 let mut counts = main.counts;

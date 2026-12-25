@@ -292,6 +292,10 @@ pub struct TsectPnt {
     pub tangent_plane_angle_rad: f64,
     /// `m_dDeviation`: largest distance to each surface.
     pub deviation: f64,
+    /// (#34749 review) The gap measured between the two surfaces at a start point taken on a
+    /// boundary (0 elsewhere): the trace keeps it as the start's deviation, so the curve's
+    /// reported deviation covers it.
+    pub start_gap: f64,
     /// `m_adUserDoubles`: per-algorithm scratch values.
     pub user_doubles: [f64; MAX_USER_DOUBLES],
     /// `m_apUserPointer[0..2]` (`None`: `NULL`). SMLib's only writer
@@ -346,6 +350,7 @@ impl TsectPnt {
             curve_parameter: 0.0,
             tangent_plane_angle_rad: 0.0,
             deviation: 0.0,
+            start_gap: 0.0,
             user_doubles: [0.0; MAX_USER_DOUBLES],
             user_pointer: [None, None],
             corner: false,
@@ -372,6 +377,7 @@ impl TsectPnt {
         self.curve_parameter = other.curve_parameter;
         self.tangent_plane_angle_rad = other.tangent_plane_angle_rad;
         self.deviation = other.deviation;
+        self.start_gap = other.start_gap;
         self.user_doubles = other.user_doubles;
         self.user_pointer.clone_from(&other.user_pointer);
         self.corner = other.corner;

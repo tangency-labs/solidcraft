@@ -69,6 +69,11 @@ use crate::topology::face::p2::faceuses;
 use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId, ShellId};
 use crate::{EntityRef, Result, SolidError};
 
+mod clearance;
+mod own_inset;
+mod parts;
+pub use clearance::{Clear, FaceClearance, FaceInside};
+
 const OP: &str = "query::contact::meets";
 
 /// The most piece pairs made for a distance-reporting answer.
@@ -107,6 +112,8 @@ struct FacePieces {
     /// Its form's certified distance from its definition, lost from every bound.
     slack: f64,
     pieces: Vec<Piece>,
+    /// The bound of their weights alone ([`BezierPatches::weight_err`]).
+    weight_err: f64,
     /// The decomposition reused for the many interior-point bounds in a depth query.
     depth_patches: Option<BezierPatches>,
     /// The parts of its own UV trim curves; `None` when a trim curve or its box is missing
@@ -522,6 +529,80 @@ fn planar_trim_box(
     Ok(any.then_some((lo, hi)))
 }
 
+/// The surface of face `f` of `b`.
+fn surface_of(b: &Brep, f: FaceId) -> Result<Surface> {
+    let surface = b.face(f)?.surface.clone();
+    surface.ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))
+}
+
+/// What a face's pieces are made for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PiecesFor {
+    /// Whether two bodies meet.
+    Meeting,
+    /// A depth query: it keeps the patches and polls the kernel's work limit.
+    Depth,
+    /// The proof of a wall ([`clearance`]): the weights' error apart
+    /// ([`BezierPatches::weights_apart`]).
+    Wall,
+}
+
+impl FacePieces {
+    /// Face `f` of `b`, with the pieces about `origin` of `surface`: its own, or one with the same
+    /// parameters.
+    fn of(
+        k: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        surface: Surface,
+        origin: Point3,
+        purpose: PiecesFor,
+    ) -> Result<Self> {
+        let keep_patches = purpose == PiecesFor::Depth;
+        let poll = || {
+            if keep_patches {
+                k.check_cancelled("query::contact::penetration")?;
+            }
+            Ok(())
+        };
+        poll()?;
+        let mut patches = BezierPatches::of_with_poll(k, &surface, poll)?;
+        if purpose == PiecesFor::Wall {
+            patches = patches.weights_apart();
+        }
+        let (pieces, slack) =
+            patches.pieces_about_with_poll(Some(&b.face(f)?.uv_domain), origin, poll)?;
+        let trims = trim_parts(k, b, f, keep_patches, poll)?;
+        let planar_box = if keep_patches {
+            None
+        } else {
+            planar_trim_box(b, f, &surface, origin)?
+        };
+        Ok(Self {
+            planar_box,
+            face: f,
+            surface,
+            slack,
+            pieces,
+            weight_err: patches.weight_err(),
+            depth_patches: keep_patches.then_some(patches),
+            trims,
+        })
+    }
+
+    /// Whether a part of a trim curve may meet the piece's rectangle ([`TrimPart::may_meet`]); so it
+    /// counts where the parts are missing.
+    fn trimmed_in(&self, p: &Piece) -> bool {
+        self.crossed(p.uv)
+    }
+
+    /// The same of any rectangle of the parameters.
+    fn crossed(&self, uv: [f64; 4]) -> bool {
+        let parts = self.trims.as_ref();
+        parts.is_none_or(|parts| parts.iter().any(|t| t.may_meet(uv)))
+    }
+}
+
 impl Prepared {
     /// Body `b`'s faces' pieces about `origin`.
     ///
@@ -530,47 +611,18 @@ impl Prepared {
     /// `InvalidInput` for a body without faces or a face without a surface; those of the
     /// pieces ([`crate::query::distance_bound`]) and the trim curves' boxes.
     pub fn new(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, false)
+        Self::prepare(k, b, origin, PiecesFor::Meeting)
     }
 
     fn for_depth(k: &Kernel, b: &Brep, origin: Point3) -> Result<Self> {
-        Self::prepare(k, b, origin, true)
+        Self::prepare(k, b, origin, PiecesFor::Depth)
     }
 
-    fn prepare(k: &Kernel, b: &Brep, origin: Point3, keep_patches: bool) -> Result<Self> {
-        let poll = || {
-            if keep_patches {
-                k.check_cancelled("query::contact::penetration")?;
-            }
-            Ok(())
-        };
+    fn prepare(k: &Kernel, b: &Brep, origin: Point3, purpose: PiecesFor) -> Result<Self> {
         let mut faces = Vec::new();
         for &f in b.face_list() {
-            poll()?;
-            let face = b.face(f)?;
-            let surface = face
-                .surface
-                .as_ref()
-                .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
-                .clone();
-            let patches = BezierPatches::of_with_poll(k, &surface, poll)?;
-            let (pieces, slack) =
-                patches.pieces_about_with_poll(Some(&face.uv_domain), origin, poll)?;
-            let trims = trim_parts(k, b, f, keep_patches, poll)?;
-            let planar_box = if keep_patches {
-                None
-            } else {
-                planar_trim_box(b, f, &surface, origin)?
-            };
-            faces.push(FacePieces {
-                planar_box,
-                face: f,
-                surface,
-                slack,
-                pieces,
-                depth_patches: keep_patches.then_some(patches),
-                trims,
-            });
+            let surface = surface_of(b, f)?;
+            faces.push(FacePieces::of(k, b, f, surface, origin, purpose)?);
         }
         if faces.is_empty() {
             return Err(SolidError::invalid_input(OP, "a body without faces"));
@@ -610,9 +662,10 @@ fn pair_lower(
     // its bore), the hulls' extents along it close in on the gap quadratically as the pieces
     // shrink, where the boxes, tilted against the surfaces, close in only linearly. Any
     // direction bounds the distance, so the normals need not be exact.
-    let by_normals = gap_along(a, b, chord_normal(a))?.max(gap_along(a, b, chord_normal(b))?);
+    let by_normals =
+        pieces_gap_along(a, b, chord_normal(a))?.max(pieces_gap_along(a, b, chord_normal(b))?);
     let by_axis = match axis {
-        Some(u) => gap_along(a, b, u)?,
+        Some(u) => pieces_gap_along(a, b, u)?,
         None => 0.0,
     };
     Ok(by_box.max(by_normals).max(by_axis))
@@ -636,18 +689,26 @@ fn chord_normal(p: &Piece) -> [f64; 3] {
     ]
 }
 
-/// The gap between two pieces' hulls along the direction `u` (any length), rounded down:
-/// a lower bound of their distance; 0 for a direction not finite and nonzero.
-fn gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
-    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
-    if !(len > 0.0 && len.is_finite()) {
+/// [`gap_along`] of two pieces' hulls along the direction `u` (any length): a lower bound of their
+/// distance; 0 for a direction not finite and nonzero.
+fn pieces_gap_along(a: &Piece, b: &Piece, u: [f64; 3]) -> Result<f64> {
+    if !u.iter().all(|x| x.is_finite()) {
         return Ok(0.0);
     }
-    let ((a0, a1), (b0, b1)) = (a.extent_along(u)?, b.extent_along(u)?);
+    Ok(gap_along(u, a.extent_along(u)?, b.extent_along(u)?))
+}
+
+/// The gap between two hulls' extents along the direction `u` over its length, rounded down: no
+/// more than the hulls' distance, whatever the direction. 0 for one without a length.
+fn gap_along(u: [f64; 3], (a0, a1): (f64, f64), (b0, b1): (f64, f64)) -> f64 {
+    let len = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt() * (1.0 + gamma(4));
+    if !(len > 0.0 && len.is_finite()) {
+        return 0.0;
+    }
     let gap = (b0 - a1).max(a0 - b1).max(0.0);
     // (the difference rounded down by gamma_1 of its terms, then over the length)
     let gap = (gap - gamma(1) * (a0.abs() + a1.abs() + b0.abs() + b1.abs())).max(0.0);
-    Ok(gap / len * (1.0 - gamma(2)))
+    gap / len * (1.0 - gamma(2))
 }
 
 /// The distance of two boxes, each its low and high corner, rounded down: the length of their
@@ -680,11 +741,17 @@ const SQUARES_ROUND_BY_SHARE: f64 = f64::MIN_POSITIVE / f64::EPSILON;
 /// at its centre, `Some(false)` proved off it (no trim curve's box meets its rectangle and
 /// its centre is outside), `None` not decided.
 fn piece_on_face(k: &Kernel, b: &mut Brep, fp: &FacePieces, p: &Piece) -> Result<Option<bool>> {
-    let [u0, u1, v0, v1] = p.uv;
-    let crosses = match &fp.trims {
-        None => true,
-        Some(parts) => parts.iter().any(|t| t.may_meet([u0, u1, v0, v1])),
-    };
+    uv_classified(k, b, fp, p.uv, fp.trimmed_in(p))
+}
+
+/// [`piece_on_face`], for a rectangle `uv` a trim curve may cross (`crosses`) or is proved not to.
+fn uv_classified(
+    k: &Kernel,
+    b: &mut Brep,
+    fp: &FacePieces,
+    [u0, u1, v0, v1]: [f64; 4],
+    crosses: bool,
+) -> Result<Option<bool>> {
     let centre = Point2::new(0.5 * (u0 + u1), 0.5 * (v0 + v1));
     let class = match face_classify_uv(k, b, fp.face, centre) {
         Ok(c) => c,

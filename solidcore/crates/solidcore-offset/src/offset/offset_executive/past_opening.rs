@@ -61,6 +61,7 @@
 
 use super::cancel::privately;
 use super::clip::{cutter_beyond, edge_hull, face_hull, projection};
+use super::closing_strips::Splits;
 use super::consumed::{plane, Plane};
 use super::p2::{inset_surface, OffsetNotifications, ShellOptions};
 use super::step_gaps::LoopGaps;
@@ -398,7 +399,16 @@ fn side_cavity(k: &mut Kernel, side: Side, options: ShellOptions) -> Result<Opti
         Err(_) => return Ok(None),
     }
     declined(as_it_came(k, |k| {
-        isolated::private_cavity(k, &mut part, options, &open, false, LoopGaps::default())
+        isolated::private_cavity(
+            k,
+            &mut part,
+            options,
+            &open,
+            false,
+            &Splits::default(),
+            LoopGaps::default(),
+            &mut false,
+        )
     }))
 }
 
