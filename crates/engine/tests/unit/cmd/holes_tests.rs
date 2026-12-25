@@ -802,7 +802,7 @@ fn a_direction_along_a_slanted_or_round_face_is_named_and_a_grazing_one_is_not()
     assert_eq!(said_along_face(&made), 0, "{made}");
     assert!((left - (24000.0 - 90.0 * pi)).abs() < 1e-6, "{left}");
     // Into the face at a small angle: a hole someone means, not a direction along the face.
-    for degrees in [0.01, 1.0, 5.0, 45.0] {
+    for degrees in [0.01_f64, 1.0, 5.0, 45.0] {
         let a = (30.0 + degrees).to_radians();
         let (made, _) = slanted(json!([a.det_cos(), 0, -a.det_sin()]));
         assert_eq!(said_along_face(&made), 0, "{degrees} degrees: {made}");
