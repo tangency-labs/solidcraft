@@ -1041,12 +1041,13 @@ fn parametric_plate_reevaluates() {
 
 /// #33175: a half disc of radius 20 over a corner at (0, -10), its points fixed with the arc's end
 /// off the circle its start gives it, so the solve can't mend it. The outline has a gap there, and
-/// the extrude says at which arc and how wide instead of only passing on the kernel's words. With the end on the circle the extrude builds: half of 400π and the triangle's
-/// 200, 10 high.
+/// the extrude says at which arc and how wide after the kernel's own words, in the design's unit.
+/// With the end on the circle the extrude builds: half of 400π and the triangle's 200, 10 high.
 #[test]
 fn an_extrude_of_an_arc_that_ends_off_its_circle_names_the_arc() {
-    let build = |off: f64| {
+    let build = |off: f64, units: &str| {
         let mut doc = Document::new("half disc");
+        doc.units = units.into();
         let mut sk = Sketch::new();
         let [c, a, b, corner] = [(0.0, 0.0), (20.0, 0.0), (off - 20.0, 0.0), (0.0, -10.0)].map(|(x, y)| {
             let p = sk.add_point(Vec2::new(x, y), None).unwrap();
@@ -1062,7 +1063,7 @@ fn an_extrude_of_an_arc_that_ends_off_its_circle_names_the_arc() {
             thin: None,
             sketch: SketchId(sketch),
             profiles: ProfileSel::All,
-            extent: serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap(),
+            extent: serde_json::from_value(serde_json::json!({"distance": "10 mm"})).unwrap(),
             operation: Operation::NewBody,
             targets: vec![],
             target_features: vec![],
@@ -1072,13 +1073,13 @@ fn an_extrude_of_an_arc_that_ends_off_its_circle_names_the_arc() {
         m.evaluate(&doc);
         (m, extrude, id)
     };
-    for (off, shown) in [(0.005, "0.0050"), (0.03, "0.0300")] {
-        let (m, extrude, id) = build(off);
+    for (off, units, shown) in [(0.005, "mm", "0.005 mm"), (0.03, "mm", "0.03 mm"), (0.0254, "in", "0.001 in")] {
+        let (m, extrude, id) = build(off, units);
         let error = m.result(extrude).unwrap().error.clone().unwrap();
-        assert!(error.contains(&format!("arc {id} ends {shown} mm off its own circle")), "{off}: {error}");
-        assert!(!error.contains("SMLib"), "{off}: {error}");
+        assert!(error.contains(&format!("arc {id} ends {shown} off its own circle")), "{off}: {error}");
+        assert!(error.contains("SMLib extrude"), "the kernel's own words stay ({off}): {error}");
     }
-    let (m, _, _) = build(0.0);
+    let (m, _, _) = build(0.0, "mm");
     no_errors(&m);
     let volume = measure(&m.state().bodies[0].body).unwrap().volume;
     assert!(rel(volume, (200.0 * std::f64::consts::PI + 200.0) * 10.0) < 1e-9, "{volume}");

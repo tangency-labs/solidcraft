@@ -18,7 +18,7 @@ fn shared_square(sk: &mut Sketch) -> Vec<usize> {
 
 /// #33175: a half disc of radius 20 over a corner at (0, -10), its arc's end point `off` mm inside
 /// the circle the arc's start gives it, is still one profile. The arc is named with that distance,
-/// and only for a region it bounds; an exact one is not named.
+/// and only for a region it bounds; an exact one is not named, nor one elsewhere on that circle.
 #[test]
 fn an_arc_whose_end_is_off_its_circle_is_named_for_its_region() {
     for off in [0.0, 0.005, 0.03] {
@@ -32,6 +32,9 @@ fn an_arc_whose_end_is_off_its_circle_is_named_for_its_region() {
         let arc = sk.add_curve(CurveKind::Arc { c, a, b }, None).unwrap();
         sk.add_line_pts(b, corner, None).unwrap();
         sk.add_line_pts(corner, a, None).unwrap();
+        // On the same circle, below the half disc's lines and off it by as much, but open: no side.
+        let [start, end] = [v(12.0, -16.0), v(16.0 - off, -12.0)].map(|p| sk.add_point(p, None).unwrap());
+        sk.add_curve(CurveKind::Arc { c, a: start, b: end }, None).unwrap();
         let profiles = find_profiles(&sk);
         assert_eq!(profiles.len(), 2, "{off}");
         let id = sk.curves[arc].id.clone();

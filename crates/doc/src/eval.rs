@@ -23746,36 +23746,43 @@ struct SliverRetry {
     taken: std::cell::Cell<bool>,
 }
 
-/// Why the kernel could not build an extrude or a revolve, when an arc round one of its profiles
-/// ends off its own circle ([`solidcraft_sketch::arc_ends_off`]). The next curve starts at the
-/// arc's end point and the arc is built on its circle, so the outline has a gap there that a solid
-/// can't have, and the kernel's words name no curve (#33175). Only a sketch whose constraints
-/// don't hold keeps such an arc, as it was before the solve. Only after a failure, so a design
-/// that builds keeps its result. `None` where the failure is not the operation's own or no arc is
-/// off.
-fn arc_off_its_circle(doc: &Document, f: &Feature, st: &ModelState, failure: &DocError) -> Option<DocError> {
+/// The most arcs [`with_arc_gap_hint`] lists; the others are counted.
+const GAP_ARCS_SHOWN: usize = 5;
+
+/// An extrude's or a revolve's failure in the kernel, when an arc round one of its profiles ends
+/// off its own circle ([`solidcraft_sketch::arc_ends_off`]): it names the arc and the gap after
+/// the kernel's words, which name no curve (#33175). The next curve starts at the arc's end point
+/// and the arc is built on its circle, so the outline has a gap there. The kernel bridges a small
+/// one, and then fails for a reason of its own (a draft that closes a wall), so its words stay.
+/// Only a sketch whose constraints don't hold keeps such an arc. Any other failure stays as it is,
+/// and so does a thin extrude's, which follows curves and not profiles.
+fn with_arc_gap_hint(doc: &Document, f: &Feature, st: &ModelState, failure: DocError) -> DocError {
     use kernel::KernelError as K;
-    let (FeatureKind::Extrude { sketch, profiles, .. } | FeatureKind::Revolve { sketch, profiles, .. }) = &f.kind else { return None };
+    let (FeatureKind::Extrude { sketch, profiles, thin: None, .. } | FeatureKind::Revolve { sketch, profiles, .. }) = &f.kind else {
+        return failure;
+    };
     if !matches!(failure, DocError::Kernel(K::Failed(_) | K::Wrapper { .. })) || kernel::watch::cancelled() || crate::progress::cancelled() {
-        return None;
+        return failure;
     }
-    let ss = require_sketch(doc, st, sketch.0, "sketch").ok()?;
-    let picked = select_profiles(ss, profiles).ok()?;
+    let Ok(ss) = require_sketch(doc, st, sketch.0, "sketch") else { return failure };
+    let Ok(picked) = select_profiles(ss, profiles) else { return failure };
     let arcs: Vec<String> = solidcraft_sketch::arc_ends_off(&ss.sketch, &picked)
         .into_iter()
-        .filter_map(|(arc, gap)| {
-            // At least one of the last place shown, so a small gap doesn't read 0.
-            ss.sketch.curves.get(arc).map(|c| format!("arc {} ends {:.4} mm off its own circle", c.id, gap.max(1e-4)))
-        })
+        .filter_map(|(arc, gap)| ss.sketch.curves.get(arc).map(|c| format!("arc {} ends {} off its own circle", c.id, doc.design_length(gap).1)))
         .collect();
     if arcs.is_empty() {
-        return None;
+        return failure;
     }
-    Some(DocError::Invalid(format!(
-        "the outline in {} has a gap: {}; edit the sketch so that all its constraints hold, or draw the arc again",
-        ss.name,
-        arcs.join(", ")
-    )))
+    let list = arcs.iter().take(GAP_ARCS_SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+    let more = if arcs.len() > GAP_ARCS_SHOWN { format!(" and {} more", arcs.len() - GAP_ARCS_SHOWN) } else { String::new() };
+    let hint = format!(
+        " (the outline in {} has a gap, which may be what fails: {list}{more}; edit the sketch so that all its constraints hold, or draw the arc again)",
+        ss.name
+    );
+    match failure {
+        DocError::Kernel(e) => DocError::Kernel(kernel::failure::and_said(e, &hint)),
+        e => e,
+    }
 }
 
 thread_local! {
@@ -37560,7 +37567,7 @@ fn eval_feature_kind(
                 Ok(tools) => tools,
                 Err(e) => match with_slivers(doc, vals, f, st, &mut constructor, &mut to_body, warning, &e) {
                     Some(tools) => tools?,
-                    None => return Err(arc_off_its_circle(doc, f, st, &e).unwrap_or(e)),
+                    None => return Err(with_arc_gap_hint(doc, f, st, e)),
                 },
             };
             // #9969: a cut whose tool lies clear of the body (a profile drawn beside it, a
