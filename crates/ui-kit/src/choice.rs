@@ -575,7 +575,9 @@ pub fn line_picker(ui: &mut Ui, key: &str, text: &str, selected: bool) -> egui::
     let width = super::metrics::dimension(ui.available_width());
     let galley = ui.painter().layout(text.to_owned(), egui::FontId::proportional(t.font_label), t.form_ink, width);
     let (id, line) = ui.allocate_space(vec2(width, galley.size().y));
+    // The fill reaches past the text; the line keeps its height and its place among the others.
     let back = line.expand2(vec2(t.space_6, t.space_3));
+    ui.expand_to_include_rect(back);
     let response = ui.interact(back, id, egui::Sense::click());
     if selected {
         // As a chosen table row: the fill with the accent bar at its start.
