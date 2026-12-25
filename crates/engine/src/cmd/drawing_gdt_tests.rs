@@ -1179,7 +1179,7 @@ fn a_surface_texture_refuses_what_it_cannot_hold_and_says_why() {
     }
 }
 
-/// STEP has no agreed form for a surface texture as data: an export with PMI writes the rest and
+/// No public STEP practice holds a surface texture as data: an export with PMI writes the rest and
 /// says so for each one, whether or not it has other PMI to write.
 #[test]
 fn step_export_with_pmi_lists_the_surface_textures_it_leaves_out() {
@@ -1188,7 +1188,7 @@ fn step_export_with_pmi_lists_the_surface_textures_it_leaves_out() {
     let dir = std::env::temp_dir().join(format!("solidcraft-pmi-texture-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("Textured.step");
-    let left_out = |id: &Value| format!("surface texture {id} on Front: STEP has no agreed form for it as data");
+    let left_out = |id: &Value| format!("surface texture {id} on Front: no public STEP practice for it as data");
     let reply = run(&mut s, "file.export_step", json!({"path": path.to_string_lossy(), "pmi": true}));
     assert_eq!(reply["pmi"], json!({"datums": 0, "tolerances": 0, "dimensions": 0, "not_written": [left_out(&first["id"])]}));
     run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [40, 20, 0]}, "at": [0, -10]}));

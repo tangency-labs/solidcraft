@@ -222,7 +222,7 @@ impl Annotations {
 
     /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
     /// PMI can hold. An empty annotation plane and a note are not, and neither is a surface texture,
-    /// for which there is no agreed form as data in STEP.
+    /// for which there is no public STEP practice as data.
     pub fn has_pmi(&self) -> bool {
         self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
     }

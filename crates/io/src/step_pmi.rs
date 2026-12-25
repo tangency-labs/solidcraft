@@ -426,12 +426,12 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
         }
     }
-    // A surface texture has no agreed form as data in STEP, only as a drawing: each is listed, so
+    // No public practice says how STEP holds a surface texture as data: each is listed, so
     // that none is dropped unseen (#36560).
     for plane in &annotations.planes {
         report
             .not_written
-            .extend(plane.textures.iter().map(|t| format!("surface texture {} on {}: STEP has no agreed form for it as data", t.id, plane.name)));
+            .extend(plane.textures.iter().map(|t| format!("surface texture {} on {}: no public STEP practice for it as data", t.id, plane.name)));
     }
     report.datums = letters.len();
     report.tolerances = pmi.tolerances.len();
