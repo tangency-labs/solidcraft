@@ -185,8 +185,11 @@ pub(crate) struct TrackpadCoast {
     keeps: Option<bool>,
     /// The coast's mode changed: the rest of its moves are dropped.
     stopped: bool,
-    /// When the last swipe of the fingers ended, and whether its last move orbited.
-    lifted: Option<(f64, bool)>,
+    /// The swipe has moved sideways or with a key held, so `Always zoom` leaves the rest of it,
+    /// exactly vertical moves too, to panning or orbiting.
+    pans: bool,
+    /// When the last swipe of the fingers ended, whether its last move orbited, and its `pans`.
+    lifted: Option<(f64, bool, bool)>,
 }
 
 impl TrackpadCoast {
@@ -194,12 +197,12 @@ impl TrackpadCoast {
     const GAP: f64 = 0.1;
 
     fn start(&mut self, now: f64) {
-        let lifted = self.lifted.take().filter(|(at, _)| !cfg!(target_arch = "wasm32") && now >= *at && now - *at <= Self::GAP);
-        *self = TrackpadCoast { keeps: lifted.map(|(_, orbit)| orbit), ..Default::default() };
+        let lifted = self.lifted.take().filter(|(at, ..)| !cfg!(target_arch = "wasm32") && now >= *at && now - *at <= Self::GAP);
+        *self = TrackpadCoast { keeps: lifted.map(|(_, orbit, _)| orbit), pans: lifted.is_some_and(|(.., pans)| pans), ..Default::default() };
     }
 
     fn end(&mut self, now: f64) {
-        let lifted = if self.keeps.is_none() { self.last_orbit.map(|orbit| (now, orbit)) } else { None };
+        let lifted = if self.keeps.is_none() { self.last_orbit.map(|orbit| (now, orbit, self.pans)) } else { None };
         *self = TrackpadCoast { lifted, ..Default::default() };
     }
 
@@ -312,12 +315,13 @@ pub(crate) fn immediate_wheel(
         }
         // `Always zoom` routes bare vertical point moves to zoom even when the platform brackets
         // them like a trackpad swipe, e.g. macOS smooth-scrolling wheels (#20825).
-        if always_zoom && point && *gesture && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
+        if always_zoom && point && *gesture && !coast.pans && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
             out.zoom += route_wheel_vertical(points, *modifiers, options);
             out.bracketed_zoom = true;
             continue;
         }
         if point && *gesture {
+            coast.pans = true;
             if shift {
                 if points.is_finite() {
                     out.shift_pan += points.clamp(vec2(-1e4, -1e4), vec2(1e4, 1e4));
@@ -3810,6 +3814,65 @@ mod tests {
         frame(&mut app, 0.016, vec![bare_ev(TouchPhase::Start), bare_ev(TouchPhase::Move), bare_ev(TouchPhase::End)]);
         assert!(app.cam.half_height() < before_zoom, "Move + End in one frame must still zoom: before={before_zoom} after={}", app.cam.half_height());
         assert_eq!(app.cam.target, before_target, "bare vertical scroll must not pan");
+    }
+
+    /// Once a swipe has moved sideways it pans until it ends, coast included, though single moves
+    /// of it are exactly vertical. A new swipe chooses again (#20825).
+    #[test]
+    fn a_swipe_that_moved_sideways_keeps_panning_under_always_zoom() {
+        use egui::{Modifiers, MouseWheelSource, MouseWheelUnit::Point, TouchPhase, Vec2, vec2};
+        let wheel = |events: Vec<egui::Event>, time: f64, gesture: &mut bool, bracketed: &mut bool, coast: &mut super::TrackpadCoast| {
+            let mut input = egui::InputState::default();
+            input.time = time;
+            input.events = events;
+            super::immediate_wheel(
+                &input,
+                egui::InputOptions::default(),
+                600.0,
+                gesture,
+                bracketed,
+                coast,
+                crate::prefs::TrackpadScroll::Pans,
+                Some(Modifiers::COMMAND),
+                crate::prefs::FreeOrbitKey::Off,
+                true,
+            )
+        };
+        let swipe = [vec2(3.0, 1.0), vec2(0.0, 2.0), vec2(2.0, 0.0), vec2(0.0, 3.0)];
+        // The browser, then Windows: `update` brackets the swipe.
+        for mut state in [super::WebWheelGestures::default(), super::WebWheelGestures::every_point_swipes()] {
+            let (mut gesture, mut bracketed, mut coast) = (false, false, super::TrackpadCoast::default());
+            let mut frame = |time: f64, delta: Vec2| {
+                let mut raw = egui::RawInput { time: Some(time), events: vec![web_wheel(Point, delta, Modifiers::NONE)], ..Default::default() };
+                state.update(&mut raw, time, crate::prefs::BrowserScrollWheel::AlwaysZoom);
+                let out = wheel(raw.events, time, &mut gesture, &mut bracketed, &mut coast);
+                (out.pan, out.zoom)
+            };
+            for (index, delta) in (0u8..).zip(swipe) {
+                assert_eq!(frame(f64::from(index) * 0.016, delta), (delta, 0.0), "move {index}");
+            }
+            assert_eq!(frame(0.5, vec2(0.0, 3.0)), (Vec2::ZERO, 3.0), "a new vertical swipe zooms");
+        }
+        // macOS: the platform brackets the fingers' swipe and then its coast.
+        let (mut gesture, mut bracketed, mut coast) = (false, false, super::TrackpadCoast::default());
+        let mut frame = |time: f64, source: MouseWheelSource, phase: TouchPhase, delta: Vec2| {
+            let event = egui::Event::MouseWheel { source, unit: Point, delta, modifiers: Modifiers::NONE, phase };
+            let out = wheel(vec![event], time, &mut gesture, &mut bracketed, &mut coast);
+            (out.pan, out.zoom)
+        };
+        frame(0.0, MouseWheelSource::Trackpad, TouchPhase::Start, Vec2::ZERO);
+        for (index, delta) in (1u8..).zip(swipe) {
+            let moved = frame(f64::from(index) * 0.016, MouseWheelSource::Trackpad, TouchPhase::Move, delta);
+            assert_eq!(moved, (delta, 0.0), "macOS move {index}");
+        }
+        frame(0.08, MouseWheelSource::Trackpad, TouchPhase::End, Vec2::ZERO);
+        frame(0.09, MouseWheelSource::Momentum, TouchPhase::Start, Vec2::ZERO);
+        let coasting = frame(0.1, MouseWheelSource::Momentum, TouchPhase::Move, vec2(0.0, 2.0));
+        assert_eq!(coasting, (vec2(0.0, 2.0), 0.0), "the coast of a pan pans");
+        frame(0.12, MouseWheelSource::Momentum, TouchPhase::End, Vec2::ZERO);
+        frame(1.0, MouseWheelSource::Trackpad, TouchPhase::Start, Vec2::ZERO);
+        let fresh = frame(1.016, MouseWheelSource::Trackpad, TouchPhase::Move, vec2(0.0, 3.0));
+        assert_eq!(fresh, (Vec2::ZERO, 3.0), "a new vertical swipe zooms");
     }
 
     #[test]
