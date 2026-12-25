@@ -8004,6 +8004,68 @@ mod tests {
         assert!(!grown_into(o, 1e-4, o, 2e154, nan, 1.0));
     }
 
+    /// A scrap 3e-4 long at a vertex and a ring that runs 7.5e-3 out from that vertex and back
+    /// to it. The scrap's midpoint is within the capture distance (1e-3) of the ring, but not the
+    /// ring's of the scrap: they are two edges, whichever comes first (#39719). The ring is found
+    /// again as itself.
+    #[test]
+    fn a_scrap_and_a_ring_at_one_vertex_are_two_proto_edges() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let ring = NlCurve::new(
+            vec![
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+                CPoint::new(1e-2, 1e-2, 0.0, NOW),
+                CPoint::new(-1e-2, 1e-2, 0.0, NOW),
+                CPoint::new(0.0, 0.0, 0.0, NOW),
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let k = Kernel::default();
+        let curves = [
+            line([0.0, 0.0, 0.0], [3e-4, 0.0, 0.0]),
+            Curve::from(BSplineCurve::from_nurb(ring, 3, false)),
+        ];
+        let handles = [H(0, ClassObjectKind::Curve), H(1, ClassObjectKind::Curve)];
+        for (made, asked, same) in [(0, 1, false), (1, 0, false), (1, 1, true)] {
+            let mut geo = Geo::default();
+            for c in &curves {
+                geo.curves.push(c.copy(&k).unwrap());
+            }
+            let mut m = manager();
+            let pv = m
+                .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+                .unwrap();
+            m.add_proto_vertex(pv);
+            let mut cc = CurveClassification::new(&k);
+            cc.set_curve(Some(handles[made]), false);
+            let ivl = curves[made].natural_interval();
+            let mut ci1 = CurveInterval::with_interval(&k, &ivl, Some(&cc));
+            ci1.mid = region_pc(R0);
+            let mut ci2 = CurveInterval::with_interval(&k, &ivl, Some(&cc));
+            ci2.mid = region_pc(R1);
+            let pe = m
+                .create_proto_edge(&k, &mut geo, Some(pv), Some(pv), &cc, &ci1, &cc, &ci2)
+                .unwrap();
+            let (found, _) = m
+                .find_proto_edge(
+                    &k,
+                    &geo,
+                    Some(pv),
+                    Some(pv),
+                    &region_pc(R0),
+                    &region_pc(L0),
+                    Some(handles[asked]),
+                    &curves[asked].natural_interval(),
+                )
+                .unwrap();
+            assert_eq!(found, same.then_some(pe), "{made} then {asked}");
+        }
+    }
+
     #[test]
     fn proto_edges_create_add_combine_resolve() {
         let k = Kernel::default();
