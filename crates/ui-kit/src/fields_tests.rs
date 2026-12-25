@@ -2699,7 +2699,7 @@ fn number_fields_show_a_minus_sign_at_rest_and_a_hyphen_to_edit() {
         ("length", "dialog:length:Value", &|ui, value| length_field(ui, value, "mm", 2), ["-5.12", "0.00"]),
         ("scalar", "dialog:scalar:Value", &|ui, value| mixed_slider(ui, value, -10.0..=10.0, None), ["-5.12", "0.00"]),
         ("angle", "dialog:angle:Value", &|ui, value| angle_field(ui, value), ["-5.12", "0.00"]),
-        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, -10.0..=10.0, 0.5, ""), ["-5.1", "0.0"]),
+        ("number", "dialog:widget:Value", &|ui, value| number_field(ui, value, -10.0..=10.0, 0.5, ""), ["-5.123", "-0.001"]),
     ];
     for (name, handle, add, texts) in cases {
         for (exact, text) in [-5.123, -0.001].into_iter().zip(texts) {
