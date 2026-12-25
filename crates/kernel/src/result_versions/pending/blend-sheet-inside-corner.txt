@@ -1,0 +1,1 @@
+blend: a chamfer or fillet that fills an inside corner of a sheet metal panel is kept, where the chamfer was dropped without a word (#37307)
