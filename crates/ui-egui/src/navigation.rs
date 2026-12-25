@@ -149,6 +149,8 @@ pub(crate) struct RawWheel {
     modifier_zoom: f32,
     /// Modifier input was consumed, including horizontal-only or zero-sum scroll.
     modifier_scroll: bool,
+    /// Bracketed bare vertical scroll was routed to zoom under `Always zoom`.
+    bracketed_zoom: bool,
     /// Bracketed two-finger scroll in points (pans when panning is on).
     pan: egui::Vec2,
     shift_pan: egui::Vec2,
@@ -235,6 +237,7 @@ pub(crate) fn immediate_wheel(
         point_zoom: 0.0,
         modifier_zoom: 0.0,
         modifier_scroll: false,
+        bracketed_zoom: false,
         pan: egui::Vec2::ZERO,
         shift_pan: egui::Vec2::ZERO,
         mouse_pan: egui::Vec2::ZERO,
@@ -300,17 +303,18 @@ pub(crate) fn immediate_wheel(
             out.modifier_zoom += points.y;
             continue;
         }
-        // `Always zoom` routes bare vertical point moves to zoom even when the platform brackets
-        // them like a trackpad swipe, e.g. macOS smooth-scrolling wheels (#20825).
-        if always_zoom && point && *gesture && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
-            out.zoom += route_wheel_vertical(points, *modifiers, options);
-            continue;
-        }
         let own = level_key.released(*modifiers);
         let shift = own.shift && !own.ctrl && !own.command && !own.alt;
         // The gesture the preset gives this scroll: orbiting or panning.
         let orbit = scroll.orbits(shift);
         if point && *gesture && !coast.moves(orbit) && scroll.modes_differ() {
+            continue;
+        }
+        // `Always zoom` routes bare vertical point moves to zoom even when the platform brackets
+        // them like a trackpad swipe, e.g. macOS smooth-scrolling wheels (#20825).
+        if always_zoom && point && *gesture && *modifiers == egui::Modifiers::NONE && points.x == 0.0 {
+            out.zoom += route_wheel_vertical(points, *modifiers, options);
+            out.bracketed_zoom = true;
             continue;
         }
         if point && *gesture {
@@ -1238,8 +1242,9 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
             always_zoom,
         )
     });
-    if raw.modifier_scroll {
-        // Apply modifier scroll once, without egui's scroll smoothing or its tail.
+    if raw.modifier_scroll || raw.bracketed_zoom {
+        // Apply modifier or bracketed Always-zoom scroll once, without egui's scroll smoothing
+        // (which clears its accumulator when `End` shares the frame) or its tail (#20825).
         app.viewport.wheel_zoom_raw_until_idle = true;
     }
     if trackpad_pan && (raw.pan != egui::Vec2::ZERO || raw.shift_pan != egui::Vec2::ZERO) {
@@ -3723,8 +3728,88 @@ mod tests {
                 always_zoom,
             );
             assert_eq!(wheel.zoom != 0.0, zooms, "bracketed {always_zoom} {delta:?} {modifiers:?}");
+            assert_eq!(wheel.bracketed_zoom, zooms, "bracketed flag {always_zoom} {delta:?} {modifiers:?}");
             assert_eq!(wheel.pan == egui::Vec2::ZERO && wheel.shift_pan == egui::Vec2::ZERO, zooms, "bracketed pan");
         }
+        // Releasing Shift during an orbit coast stops the coast instead of zooming (#20825).
+        let mut coast = super::TrackpadCoast::default();
+        let mut gesture = false;
+        let mut bracketed = false;
+        let shift_ev = |phase| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Trackpad,
+            unit: Point,
+            delta: vec2(0.0, 6.0),
+            modifiers: Modifiers::SHIFT,
+            phase,
+        };
+        let bare_ev = |phase| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Momentum,
+            unit: Point,
+            delta: vec2(0.0, 6.0),
+            modifiers: Modifiers::NONE,
+            phase,
+        };
+        let mut input = egui::InputState::default();
+        input.time = 0.0;
+        input.events = vec![shift_ev(TouchPhase::Start), shift_ev(TouchPhase::Move), shift_ev(TouchPhase::End)];
+        let _ = super::immediate_wheel(
+            &input,
+            egui::InputOptions::default(),
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+            true,
+        );
+        let mut input = egui::InputState::default();
+        input.time = 0.02;
+        input.events = vec![bare_ev(TouchPhase::Start), bare_ev(TouchPhase::Move)];
+        let stopped = super::immediate_wheel(
+            &input,
+            egui::InputOptions::default(),
+            600.0,
+            &mut gesture,
+            &mut bracketed,
+            &mut coast,
+            crate::prefs::TrackpadScroll::ShiftOrbits,
+            None,
+            crate::prefs::FreeOrbitKey::Off,
+            true,
+        );
+        assert_eq!(stopped.zoom, 0.0, "releasing Shift during orbit coast must not zoom");
+        assert!(!stopped.bracketed_zoom);
+        assert_eq!(stopped.pan, egui::Vec2::ZERO);
+        assert_eq!(stopped.shift_pan, egui::Vec2::ZERO);
+        // Consumer check: `Move` + `End` in one frame still zooms with `smooth_wheel_zoom` on (#20825).
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        crate::prefs::set(&mut app, &serde_json::json!({"smooth_wheel_zoom": true, "zoom_to_cursor": false, "browser_scroll_wheel": "always_zoom"}))
+            .unwrap();
+        let ctx = crate::fonts::test_context();
+        let frame = |app: &mut crate::SolveApp, time, events| {
+            let raw = egui::RawInput {
+                time: Some(time),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(raw, |ui| {
+                let rect = ui.max_rect();
+                let resp = ui.interact(rect, ui.scope_id().with("always-zoom-end"), egui::Sense::click_and_drag());
+                super::handle(app, ui, rect, &resp, super::NavCaps::MODEL);
+            })
+            .textures_delta
+            .clear();
+        };
+        frame(&mut app, 0.0, vec![egui::Event::PointerMoved(egui::pos2(400.0, 300.0))]);
+        let before_zoom = app.cam.half_height();
+        let before_target = app.cam.target;
+        frame(&mut app, 0.016, vec![bare_ev(TouchPhase::Start), bare_ev(TouchPhase::Move), bare_ev(TouchPhase::End)]);
+        assert!(app.cam.half_height() < before_zoom, "Move + End in one frame must still zoom: before={before_zoom} after={}", app.cam.half_height());
+        assert_eq!(app.cam.target, before_target, "bare vertical scroll must not pan");
     }
 
     #[test]

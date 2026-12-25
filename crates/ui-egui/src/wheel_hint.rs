@@ -1,16 +1,16 @@
-//! The one-time question for users with a smooth-scrolling mouse wheel.
+//! The one-time question for browser users with a smooth-scrolling mouse wheel.
 //!
-//! Browsers and some desktop drivers expose no device identity, and a smooth wheel sends the small,
-//! evenly spaced vertical steps a two-finger swipe does, so the viewport pans where the user expects
-//! a zoom. The default stays two-finger pan (what trackpad users expect). When the first scrolls in
-//! the viewport look like a steady vertical wheel, a small notice asks once whether to make the
-//! wheel zoom (Preferences › Navigation › Scroll wheel, Always zoom), or never to ask again.
-//! Nothing here changes how the view moves until the user says so.
+//! Browsers expose no device identity, and a smooth wheel sends the small, evenly spaced vertical
+//! steps a two-finger swipe does, so the viewport pans where the user expects a zoom. The default
+//! stays two-finger pan (what trackpad users expect). When the first scrolls in the viewport look
+//! like a steady vertical wheel, a small notice asks once whether to make the wheel zoom
+//! (Preferences › Navigation › Scroll wheel, Always zoom), or never to ask again. Nothing here
+//! changes how the view moves until the user says so.
 //!
 //! The browser's own hints decide first (`hint`): a wheel that reports `wheelDeltaY` in multiples
 //! of 120 (or fractional high-resolution steps) that differ from `-3 × deltaY` is a mouse wheel. A
 //! line-mode wheel and steps of at least 40 points already zoom, so they are never asked about.
-//! What is left is the step-timing check.
+//! What is left is the step-timing check (using the browser's per-event timestamps).
 
 use crate::SolveApp;
 use crate::prefs::BrowserScrollWheel;

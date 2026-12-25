@@ -453,31 +453,6 @@ impl eframe::App for App {
                 ctx.request_repaint_after(delay);
             }
         }
-        // Desktop smooth-scrolling wheels send point deltas too; feed them to the one-time notice (#20825).
-        #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
-        {
-            let now = raw.time.unwrap_or_else(|| ctx.input(|i| i.time));
-            let samples: Vec<solidcraft_ui_egui::wheel_hint::WheelSample> = raw
-                .events
-                .iter()
-                .filter_map(|event| match event {
-                    egui::Event::MouseWheel { source, unit: egui::MouseWheelUnit::Point, delta, modifiers, phase: egui::TouchPhase::Move }
-                        if !matches!(source, egui::MouseWheelSource::Trackpad) && delta.is_finite() && *delta != egui::Vec2::ZERO =>
-                    {
-                        Some(solidcraft_ui_egui::wheel_hint::WheelSample {
-                            line: false,
-                            delta_x: f64::from(delta.x),
-                            delta_y: f64::from(delta.y),
-                            wheel_delta_y: None,
-                            bare: *modifiers == egui::Modifiers::NONE,
-                            time: now,
-                        })
-                    }
-                    _ => None,
-                })
-                .collect();
-            solidcraft_ui_egui::wheel_hint::feed(&mut self.solve, ctx, &samples);
-        }
         // Wayland shows the last program's cursor until the window sets its own again (#16581).
         solidcraft_ui_egui::window_chrome::reapply_cursor_on_return(ctx, raw);
         #[cfg(target_os = "macos")]
