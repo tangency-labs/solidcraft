@@ -7943,6 +7943,15 @@ impl PlacementReads {
             | L::Iso { body, .. }
             | L::Helix { body, .. }
             | L::Spun { body, .. } => self.body(doc, st, body),
+            L::FeatureBodies { feature } => {
+                if let Some(st) = st {
+                    for name in st.feature_body_names(*feature) {
+                        self.body(doc, Some(st), name);
+                    }
+                } else {
+                    self.all = true;
+                }
+            }
             L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
@@ -8562,8 +8571,8 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
             body(b, read)?;
             link_reads(st, from, read)
         }
-        // Kept in its own component's frame, which these reads do not follow: key on the whole model.
-        L::ConstructionPoint { .. } => None,
+        // Kept in its own component's frame, or dynamic feature body set: key on the whole model.
+        L::ConstructionPoint { .. } | L::FeatureBodies { .. } => None,
         // In the sketch's own frame (construction axes it names are in its key), or text. A view
         // edge is refused in a model sketch, whatever the model holds.
         L::Origin

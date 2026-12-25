@@ -1180,6 +1180,37 @@ fn resolve_uncached(
                 }
             }
         }
+        LinkSource::FeatureBodies { feature } => {
+            let src_feat = doc.feature(*feature).ok_or_else(|| lost(&format!("feature #{feature}")))?;
+            if src_feat.suppressed {
+                return Err(lost(&format!("suppressed feature {}", src_feat.name)));
+            }
+            let names: Vec<String> = st.feature_body_names(*feature).into_iter().map(str::to_string).collect();
+            if names.is_empty() {
+                return Err(lost(&format!("bodies of {}", src_feat.name)));
+            }
+            let mut all_geom = Vec::new();
+            for name in &names {
+                let Some(b) = st.body(name) else { continue };
+                match kind {
+                    LinkKind::Intersect => {
+                        let (geometry, fallback_faces) = body_section(b, plane, || b.mesh(), scan_fit)?;
+                        section_mesh_faces += fallback_faces;
+                        used_scan_fit |= scan_fit && shaded_flat(b);
+                        all_geom.extend(geometry);
+                    }
+                    _ => {
+                        let mesh = b.mesh();
+                        let g = match exact_silhouette(b, plane) {
+                            Some(g) if !g.is_empty() => g,
+                            _ => silhouette(plane, &mesh, Some(&b.body)),
+                        };
+                        all_geom.extend(g);
+                    }
+                }
+            }
+            all_geom
+        }
         LinkSource::Vertex { body, at } => {
             let (bi, mesh) = body_mesh(st, body, *at)?;
             let size = mesh.bounds().diagonal().max(1e-9);
