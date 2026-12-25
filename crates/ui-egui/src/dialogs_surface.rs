@@ -2077,16 +2077,16 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let mut p =
                 Map::from_iter([("body".into(), json!(body)), ("keep".into(), keep.ok_or_else(|| tr!(app, "ui.trim_select_keep").to_string())?)]);
             let others = items(inputs, TRIM_OTHERS).body_names();
+            // A point keeps a piece of the surface it was picked on, so one on any other is
+            // named instead of being sent for the wrong surface, or left out where none is picked.
+            let stray = items(inputs, TRIM_OTHER_KEEPS).iter().find_map(|x| match x {
+                Sel::Face { body, .. } if !others.contains(body) => Some(body),
+                _ => None,
+            });
+            if let Some(stray) = stray {
+                return Err(tr!(app, "ui.trim_keep_on_no_pick", surface = stray));
+            }
             if !others.is_empty() {
-                // A point keeps a piece of the surface it was picked on, so one on any other is
-                // named instead of being sent for the wrong surface.
-                let stray = items(inputs, TRIM_OTHER_KEEPS).iter().find_map(|x| match x {
-                    Sel::Face { body, .. } if !others.contains(body) => Some(body),
-                    _ => None,
-                });
-                if let Some(stray) = stray {
-                    return Err(tr!(app, "ui.trim_keep_on_no_pick", surface = stray));
-                }
                 let keeps = others
                     .iter()
                     .map(|name| {

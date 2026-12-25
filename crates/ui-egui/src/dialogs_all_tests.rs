@@ -3329,6 +3329,30 @@ fn trim_names_the_points_left_by_a_surface_clicked_again() {
     }
 }
 
+/// The last other surface clicked again leaves its point too, beside a plane that could trim by
+/// itself: the window names that surface until the point is taken out, and never trims by the plane
+/// with the point silently left out.
+#[test]
+fn trim_names_the_point_left_by_the_only_other_surface() {
+    let mut h = Harness::new();
+    crossing_sheets(&mut h);
+    let face = |h: &Harness, name: &str, p: [f64; 3]| crate::dialogs::face_sel_on(&h.app.session, Some(name), Vec3::new(p[0], p[1], p[2])).unwrap();
+    let (on_z, on_x) = (face(&h, "Z0", [5.0, 5.0, 0.0]), face(&h, "X0", [0.0, 5.0, 5.0]));
+    h.app.start("surface.trim");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Z0".into() }];
+    d.inputs[1].items = vec![Sel::Plane { name: "YZ".into(), feature: None }];
+    d.inputs[2].items = vec![on_z];
+    d.inputs[4].items = vec![on_x];
+    h.frames(3);
+    assert_eq!(trim_sent(&h), Err(tr!("ui.trim_keep_on_no_pick", surface = "X0")));
+    assert!(scenario::rect_of("dialog:trim_missing_input").is_some(), "the window says why");
+    h.app.dialog.as_mut().unwrap().inputs[4].items.clear();
+    h.frames(3);
+    let sent = trim_sent(&h).unwrap();
+    assert!(sent.get("plane").is_some() && sent.get("with").is_none(), "{sent}");
+}
+
 /// Edit Feature of a trim of three surfaces shows all of them with their points. OK without a
 /// change saves the feature as it was, also with a point that lies off its surface; a new point on
 /// one surface leaves the others' alone; and a surface taken out stays out.
