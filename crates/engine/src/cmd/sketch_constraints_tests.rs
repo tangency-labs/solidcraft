@@ -3,7 +3,7 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
-use solidcraft_sketch::ConstraintKind;
+use solidcraft_sketch::{ConstraintKind, CurveKind};
 
 use crate::Session;
 
@@ -384,6 +384,55 @@ fn auto_constrain_fully_constrains_a_rough_sketch() {
     assert!(r["added"].as_array().unwrap().len() >= 3, "{r}");
 }
 
+/// #40053: judged in groups, the lengths and radii kept are the ones that trying each by itself
+/// keeps, and the dimensions come in the order of the curves and then of the points.
+#[test]
+fn auto_constrain_keeps_the_dimensions_that_one_at_a_time_keeps() {
+    let mut s = new_sketch();
+    // A rectangle, a triangle at the origin, a slanted four-sided shape, an arc on a line, a circle.
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [30, 10], [30, 25], [10, 25]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [-20, 3], [-9, 17]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[40, 0], [55, 4], [60, 21], [43, 16]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -30], [25, -26]], "infer": false}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [30, -10], "start": [38, -10], "end": [30, -2]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [70, -20], "radius": 6}));
+    run(&mut s, "sketch.auto_constrain", json!({"dimensions": false}));
+    let drawn = sketch(&s);
+
+    let mut alone = drawn.clone();
+    let mut dof = solidcraft_sketch::solve(&mut alone).dof;
+    let mut expected = Vec::new();
+    for (i, c) in drawn.curves.iter().enumerate() {
+        let k = match c.kind {
+            CurveKind::Circle { r, .. } => ConstraintKind::Diameter { c: i, value: 2.0 * r },
+            CurveKind::Arc { .. } => ConstraintKind::Radius { c: i, value: drawn.radius(i).unwrap() },
+            CurveKind::Line { a, b } => ConstraintKind::Length { l: i, value: drawn.point(a).unwrap().dist(drawn.point(b).unwrap()) },
+            _ => continue,
+        };
+        let mut trial = alone.clone();
+        trial.add_constraint(k, None).unwrap();
+        let rep = solidcraft_sketch::solve(&mut trial);
+        if rep.ok() && rep.dof < dof {
+            (alone, dof) = (trial, rep.dof);
+            expected.push(i);
+        }
+    }
+    assert!(expected.len() < drawn.curves.len(), "the rectangle's third and fourth sides are implied");
+
+    let r = run(&mut s, "sketch.auto_constrain", json!({}));
+    assert_eq!(r["dof"], 0, "{r}");
+    let after = sketch(&s);
+    let added = &after.constraints[drawn.constraints.len()..];
+    let sized: Vec<usize> = added.iter().flat_map(|c| c.kind.indices().1).collect();
+    assert_eq!(sized, expected);
+    let placed: Vec<usize> = added.iter().filter_map(|c| c.kind.indices().0.last().copied()).collect();
+    assert!(placed.is_sorted(), "{placed:?}");
+    assert!(added.iter().all(|c| c.param.is_some()));
+    for i in 0..drawn.points.len() {
+        assert!(drawn.point(i).unwrap().dist(after.point(i).unwrap()) < 1e-9, "point {i}");
+    }
+}
+
 #[test]
 fn auto_constrain_dimensions_keep_the_measured_values() {
     for units in ["mm", "in", "m", "km"] {
@@ -486,16 +535,15 @@ fn internal_freedom_queries_skip_redundancy_and_keep_constraint_acceptance() {
     assert_eq!(dof, 1);
     assert_eq!(profile.counters.redundancy_checks, 0);
 
-    let mut doc = solidcraft_doc::Document::default();
-    let before = sk.clone();
-    let (rejected, profile) = capture(|| super::try_add(&mut sk, &mut doc, k, dof, false));
-    assert_eq!(rejected.unwrap(), None, "a duplicate must not be accepted as a DOF reduction");
-    assert_eq!(sk, before);
+    let (rejected, profile) = capture(|| super::solved_with(&sk, [&k]));
+    assert_eq!(rejected.unwrap().1, dof, "a duplicate is no DOF reduction");
     assert_eq!(profile.counters.redundancy_checks, 0);
 
-    let (accepted, profile) = capture(|| super::try_add(&mut sk, &mut doc, ConstraintKind::DistanceX { p: 0, q, value: 6.0 }, dof, false));
-    assert_eq!(accepted.unwrap(), Some(0));
+    let (accepted, profile) = capture(|| super::solved_with(&sk, [&ConstraintKind::DistanceX { p: 0, q, value: 6.0 }]));
+    let (solved, left) = accepted.unwrap();
+    assert_eq!(left, 0);
     assert_eq!(profile.counters.redundancy_checks, 0);
+    sk = solved;
     let full = solidcraft_sketch::solve(&mut sk);
     assert!(full.ok());
     assert_eq!(full.dof, 0);
@@ -4892,5 +4940,69 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         }
     } else {
         panic!("expected spline");
+    }
+}
+
+/// At the limit of solves a group's count is not handed to a half that nobody judged: it would
+/// keep both sizes of one circle and report the other's freedom as gone (#40053).
+#[test]
+fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 20], "radius": 5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 20], "radius": 7}));
+    let sk = sketch(&s);
+    let circles: Vec<usize> = (0..sk.curves.len()).filter(|i| matches!(sk.curves[*i].kind, CurveKind::Circle { .. })).collect();
+    let group = [
+        (0, ConstraintKind::Diameter { c: circles[1], value: 14.0 }),
+        (1, ConstraintKind::Diameter { c: circles[0], value: 10.0 }),
+        (2, ConstraintKind::Radius { c: circles[0], value: 5.0 }),
+    ];
+    let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
+    let kept = |trials: usize| {
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        dims.keep(&group, None);
+        (dims.kept.iter().map(|(at, _)| *at).collect::<Vec<_>>(), dims.dof)
+    };
+    assert_eq!(kept(0), (vec![0, 1], dof - 2));
+    assert_eq!(kept(super::MAX_TRIALS - 1), (vec![], dof));
+}
+
+/// Wherever the limit of solves is met, the freedom counted is what a fresh solve of the sketch
+/// with the kept dimensions finds.
+#[test]
+fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 4], [26, 25], [-3, 19]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [80, 20]}));
+    let sk = sketch(&s);
+    let group: Vec<(usize, ConstraintKind)> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c.kind {
+            CurveKind::Line { a, b } => {
+                let (p, q) = (sk.point(a)?, sk.point(b)?);
+                Some([
+                    (2 * i, ConstraintKind::Distance { p: a, q: b, value: p.dist(q) }),
+                    (2 * i + 1, ConstraintKind::Length { l: i, value: p.dist(q) }),
+                ])
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
+    let judge = |trials: usize| {
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        dims.keep(&group, None);
+        let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
+        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
+        (dims.kept.len(), dims.trials - trials)
+    };
+    let (all, needed) = judge(0);
+    assert!(all == 6 && needed > 2, "{all} {needed}");
+    for solves in 0..=needed {
+        let (kept, _) = judge(super::MAX_TRIALS - solves);
+        assert!(kept <= all, "{solves}: {kept}");
     }
 }
