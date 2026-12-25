@@ -11,7 +11,7 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use super::check::whole;
 use super::control_net::Uv;
@@ -19,14 +19,17 @@ use super::features::FeatureResult;
 use super::net_edits::{RebuildFace, rebuild_faces};
 use super::types::{FeatureCommon, PointExpr3, feature_common};
 use crate::doc::Expr;
+use crate::forms_prototype::NetPick;
 use crate::kernel::nets::{FieldLock, FieldLocks};
 use crate::params;
 
-/// The most control points one Edit Face moves: a whole net of the largest a face's net is.
+/// The most moves one Edit Face is given, each a point, a line or a region of points.
 pub const MAX_MOVES: usize = 4096;
+/// The most points those moves name, a point counted in each move that names it.
+pub(crate) const MAX_MOVED_POINTS: usize = 1 << 20;
 
 pub(crate) const FACE: &str = "`face` must be a point [x,y,z] on the face or {\"name\": its name}";
-pub(crate) const MOVES: &str = "`moves` must list 1 to 4096 moves, each {\"at\": [i, j] (the point's u and v index in the face's net), \"by\": [x, y, z] (each a number in mm or a length expression, in the body's frame)}";
+pub(crate) const MOVES: &str = "`moves` must list 1 to 4096 moves, each {\"at\": [i, j] (the point's u and v index in the face's net) or \"row\": i, \"column\": j or \"region\": [[i, j], [i, j]] (every point between two corners), \"by\": [x, y, z] (each a number in mm or a length expression, in the body's frame)}";
 pub(crate) const LOCKS: &str = "`locks` must be {\"u_min\"?, \"u_max\"?, \"v_min\"?, \"v_max\"?}, each \"free\", \"g0\", \"g1\" or \"g2\"";
 pub(crate) const BODY: &str = super::net_edits::BODY;
 
@@ -36,11 +39,11 @@ pub(crate) fn edit_face_pick(v: Option<&Value>) -> Option<RebuildFace> {
     rebuild_faces(Some(&one))?.into_iter().next()
 }
 
-/// One control point's move, as given.
+/// One move, as given.
 #[derive(Clone, Debug, PartialEq)]
 pub struct EditMove {
-    /// The point's u and v index in the face's net.
-    pub at: [usize; 2],
+    /// The points of the face's net that move.
+    pub pick: NetPick,
     pub by: MoveBy,
 }
 
@@ -98,12 +101,27 @@ impl JsonSchema for MoveBy {
     }
 }
 
-/// `v` as one move: `{"at": [i, j], "by": [x, y, z]}`.
+/// `v` as one move: the points (`at`, `row`, `column` or `region`) and `by`.
 fn point_move(v: &Value) -> Option<EditMove> {
     let o = v.as_object().filter(|o| o.len() == 2)?;
-    let at = o.get("at")?.as_array().filter(|a| a.len() == 2)?;
-    let index = |k: usize| at.get(k)?.as_u64().and_then(|n| usize::try_from(n).ok());
-    Some(EditMove { at: [index(0)?, index(1)?], by: move_by(o.get("by")?)? })
+    let by = move_by(o.get("by")?)?;
+    let index = |v: &Value| v.as_u64().and_then(|n| usize::try_from(n).ok());
+    let point = |v: &Value| match v.as_array()?.as_slice() {
+        [i, j] => Some([index(i)?, index(j)?]),
+        _ => None,
+    };
+    let (key, picked) = o.iter().find(|(key, _)| key.as_str() != "by")?;
+    let pick = match key.as_str() {
+        "at" => NetPick::Point(point(picked)?),
+        "row" => NetPick::Row(index(picked)?),
+        "column" => NetPick::Column(index(picked)?),
+        "region" => match picked.as_array()?.as_slice() {
+            [a, b] => NetPick::Region([point(a)?, point(b)?]),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some(EditMove { pick, by })
 }
 
 /// `v` as the moves: 1 to [`MAX_MOVES`] of them.
@@ -187,21 +205,28 @@ impl JsonSchema for EditMoves {
     }
 
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
-        let point = generator.subschema_for::<PointExpr3>();
+        let by = generator.subschema_for::<PointExpr3>();
+        let index_pair = json!({"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2});
+        let one = |key: &str, pick: Value, what: &str| {
+            json!({
+                "type": "object",
+                "description": what,
+                "properties": {key: pick, "by": &by},
+                "required": [key, "by"],
+                "additionalProperties": false
+            })
+        };
         json_schema!({
-            "description": "The control points moved: each its u and v index in the face's net (inspect.control_net) and its displacement, in the body's frame. A displacement given as text is kept as length expressions and follows the design's parameters.",
+            "description": "The control points moved: one point, a whole row or column, or a region of the face's net (inspect.control_net), and its displacement, in the body's frame. A point in two moves takes both. A displacement given as text is kept as length expressions and follows the design's parameters.",
             "type": "array",
             "minItems": 1,
             "maxItems": MAX_MOVES,
-            "items": {
-                "type": "object",
-                "properties": {
-                    "at": {"type": "array", "items": {"type": "integer", "minimum": 0}, "minItems": 2, "maxItems": 2},
-                    "by": point
-                },
-                "required": ["at", "by"],
-                "additionalProperties": false
-            }
+            "items": {"oneOf": [
+                one("at", index_pair.clone(), "One point: its u and v index."),
+                one("row", json!({"type": "integer", "minimum": 0}), "Every point of one u index."),
+                one("column", json!({"type": "integer", "minimum": 0}), "Every point of one v index."),
+                one("region", json!({"type": "array", "items": index_pair, "minItems": 2, "maxItems": 2}), "Every point between two corners, both included, by index: it does not go on over a closed face's seam.")
+            ]}
         })
     }
 }
