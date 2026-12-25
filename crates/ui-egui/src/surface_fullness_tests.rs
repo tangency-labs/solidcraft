@@ -214,6 +214,68 @@ fn boundary_fullness_shows_for_a_loop_and_is_not_sent_for_a_network() {
     assert_eq!(sent(&h), Value::Null);
 }
 
+/// Continuities and points an edited feature keeps, because its window cannot show them, decide
+/// whether Fullness shows as those in the rows do: they are what is built.
+#[test]
+fn fullness_follows_what_an_edited_feature_keeps_unseen() {
+    // Two curves of a sketch, one at Position and one Tangent: the row says the first one's.
+    for (orders, shows) in [(["g0", "g1"], true), (["g1", "g0"], true), (["g0", "g0"], false)] {
+        let mut h = sketched_loop();
+        h.app.run("surface.boundary", json!({"sketch":"Loop","curves":["s1","s3"],"continuity":orders,"name":"Skin"})).unwrap();
+        edit(&mut h);
+        assert_eq!(dialog(&mut h).extra.contains_key("continuity"), shows, "{orders:?}: kept when they differ");
+        assert_eq!(shown("ui.fullness"), shows, "{orders:?}");
+        if shows {
+            let before = saved(&h).0;
+            type_in(&mut h, "ui.fullness", "0.5");
+            ok(&mut h);
+            assert_eq!(saved(&h), (before, vec![0.5]), "{orders:?}");
+        }
+    }
+    // A point to pass through that lies on no face is kept, not listed among the picks.
+    for (g, shows) in [("g0", false), ("g1", true)] {
+        let mut h = walls();
+        let through = json!({"body":"Walls","edges":RIM,"continuity":g,"points":[[20,15,24]],"name":"Skin"});
+        h.app.run("surface.patch", through).unwrap();
+        // As when the face it was picked on is gone: the patch itself passes through it.
+        edit(&mut h);
+        let d = dialog(&mut h);
+        d.inputs[1].items.clear();
+        d.extra.insert("points".into(), json!([[20, 15, 24]]));
+        h.frames(2);
+        assert_eq!(shown("ui.fullness"), shows, "{g}");
+        if !shows {
+            choose(&mut h, "Continuity", "Tangent (G1)");
+            assert!(shown("ui.fullness"), "every edge Tangent now");
+        }
+    }
+}
+
+/// A new Boundary Surface starts at the Fullness the last loop was made with, not at one typed
+/// before the picks made a network, which takes none.
+#[test]
+fn a_network_leaves_the_remembered_fullness_of_a_loop() {
+    let mut h = sketched_loop();
+    h.app.preferences.remember_dialog_values = true;
+    let crown_of = |d: &Dialog| match &d.kind {
+        Kind::Surface(Surf::Boundary { crown, .. }) => *crown,
+        other => panic!("{other:?}"),
+    };
+    let apply = |h: &mut Harness, value: f64, along: &[&str], across: &[&str]| {
+        let mut d = Dialog::for_command(&h.app, "surface.boundary").unwrap();
+        d.inputs[0].items = curves(along);
+        d.inputs[1].items = curves(across);
+        if let Kind::Surface(Surf::Boundary { crown, .. }) = &mut d.kind {
+            *crown = value;
+        }
+        crate::dialogs::remember(&mut h.app, &d);
+        crown_of(&Dialog::for_command(&h.app, "surface.boundary").unwrap())
+    };
+    assert_eq!(apply(&mut h, 0.9, &["s1", "s3"], &["s2", "s4"]), 0.0, "no loop yet");
+    assert_eq!(apply(&mut h, 0.4, &["s1", "s2", "s3", "s4"], &[]), 0.4);
+    assert_eq!(apply(&mut h, 0.9, &["s1", "s3"], &["s2", "s4"]), 0.4);
+}
+
 /// Fullness on a flat loop makes a dome; OK after an edit back to 0 makes it flat again.
 #[test]
 fn boundary_fullness_makes_a_dome_and_goes_back_to_flat() {

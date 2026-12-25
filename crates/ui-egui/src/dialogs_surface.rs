@@ -479,14 +479,43 @@ fn patch_edge_rows(host: &mut impl ToolBody, all: Continuity, own: &mut Vec<Patc
     }
 }
 
+/// What an edited Patch or Boundary Surface keeps in the dialog's `extra` because its rows cannot
+/// show it, where that decides Fullness: it is sent in place of what the rows say.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct KeptShape {
+    /// Points to pass through are kept.
+    points: bool,
+    /// Continuities are kept: whether one of the sides is Tangent or higher.
+    smooth: Option<bool>,
+}
+
+impl KeptShape {
+    /// What `extra` keeps for a surface on `sides` picks.
+    pub(crate) fn of(extra: &Map<String, Value>, sides: usize) -> KeptShape {
+        let smooth = |g: Continuity| g != Continuity::G0;
+        let of_kept = |kept: &Value| {
+            // A boundary's are a list, one for each side; a patch's one for all, and edges with their own.
+            if let Ok(orders) = serde_json::from_value::<Vec<Continuity>>(kept.clone()) {
+                return Some(orders.into_iter().any(smooth));
+            }
+            let kept: solidcraft_engine::doc::PatchContinuity = serde_json::from_value(kept.clone()).ok()?;
+            Some(kept.edges.iter().any(|e| smooth(e.g)) || smooth(kept.all) && kept.edges.len() < sides)
+        };
+        KeptShape {
+            points: extra.get("points").and_then(Value::as_array).is_some_and(|points| !points.is_empty()),
+            smooth: extra.get("continuity").and_then(of_kept),
+        }
+    }
+}
+
 /// Whether Fullness shapes a patch on `picks`: one on a loop of a body's edges (a sketch's profiles
 /// and loops are filled flat), and with points to pass `through` only where one of its edges is
 /// Tangent or higher, as the command takes it.
-fn patch_takes_fullness(picks: &[Sel], through: &[Sel], all: Continuity, own: &[PatchEdge]) -> bool {
+fn patch_takes_fullness(picks: &[Sel], through: &[Sel], all: Continuity, own: &[PatchEdge], kept: &KeptShape) -> bool {
     let order = |x: &Sel| own.iter().find(|e| patch_edge_holds(e, x)).map_or(all, |e| e.g);
     !picks.is_empty()
         && picks.iter().all(|x| matches!(x, Sel::Edge { .. }))
-        && (through.is_empty() || picks.iter().any(|x| order(x) != Continuity::G0))
+        && (through.is_empty() && !kept.points || kept.smooth.unwrap_or_else(|| picks.iter().any(|x| order(x) != Continuity::G0)))
 }
 
 fn blend_orders() -> Vec<Continuity> {
@@ -962,7 +991,7 @@ pub(crate) fn rows(
             continuity_row_noted(host, "Continuity", "pa_cont", continuity, &patch_orders(), Some(&patch_corner_note()));
             patch_edge_rows(host, *continuity, edges, items(inputs, 0));
             // A value a script saved where it shapes nothing stays in view, as it is sent again.
-            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, edges) || *crown != 0.0 {
+            if patch_takes_fullness(items(inputs, 0), items(inputs, 1), *continuity, edges, &drafts.kept_shape) || *crown != 0.0 {
                 enter |= fullness_row(host, "pa_fullness", "ui.fullness", crown, tr!("ui.fullness_patch_tip"));
             }
         }
@@ -993,7 +1022,8 @@ pub(crate) fn rows(
             let mut op = usize::from(*join);
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
-            if boundary_shows_fullness(*join, inputs, *continuity, *crown) {
+            let smooth = drafts.kept_shape.smooth.unwrap_or(*continuity != Continuity::G0);
+            if boundary_shows_fullness(*join, inputs, smooth, *crown) {
                 enter |= fullness_row(host, "bo_fullness", "ui.fullness", crown, tr!("ui.fullness_boundary_tip"));
             }
         }
@@ -1506,13 +1536,14 @@ fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
 }
 
 /// Whether Boundary Surface shows Fullness: for a loop of three or four curves of one sketch, and
-/// for two where the surface leaves them Tangent or higher (at Position it runs straight from one
-/// to the other). A saved value on two curves at Position stays in view. A network takes none.
-fn boundary_shows_fullness(join: bool, inputs: &[SelInput], continuity: Continuity, crown: f64) -> bool {
+/// for two where the surface leaves one Tangent or higher (`smooth`; with both at Position it runs
+/// straight from one to the other). A saved value on two curves at Position stays in view. A network
+/// takes none.
+fn boundary_shows_fullness(join: bool, inputs: &[SelInput], smooth: bool, crown: f64) -> bool {
     let picks = items(inputs, 0);
     let mut named = picks.iter().filter_map(pick_sketch);
     let one_sketch = named.next().is_none_or(|first| named.all(|k| k == first));
-    boundary_loop_shape(join, inputs) && one_sketch && (picks.len() > 2 || continuity != Continuity::G0 || crown != 0.0)
+    boundary_loop_shape(join, inputs) && one_sketch && (picks.len() > 2 || smooth || crown != 0.0)
 }
 
 pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
