@@ -1139,10 +1139,10 @@ fn an_outline_drawn_twice_saved_by_0_70_0_keeps_its_area_without_the_crumbs() {
 
 /// `splines-across-a-block-0.70.0.sc` was saved by SolidCraft 0.70.0: a 66.796 x 42.579 rectangle with
 /// a spline drawn twice across it, up to 0.003 mm apart, extruded 1 mm with every area. 0.70.0 missed
-/// an area and saved one body of 1355.84042 mm3. Now the whole rectangle is found, under other names.
-/// The saved body stays as it was, and the body more is shown and named.
+/// an area and saved one body of 1355.84042 mm3. Now the whole rectangle is found, as one body.
+/// The saved body stays as it was, with no other beside it, and Undo shows the whole one.
 #[test]
-fn a_block_missing_an_area_saved_by_0_70_0_keeps_its_body_and_names_the_new_one() {
+fn a_block_missing_an_area_saved_by_0_70_0_keeps_its_body_and_undo_shows_it_whole() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/splines-across-a-block-0.70.0.sc");
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
@@ -1152,17 +1152,16 @@ fn a_block_missing_an_area_saved_by_0_70_0_keeps_its_body_and_names_the_new_one(
     assert_eq!(s.model.state().bodies.len(), 1);
     let said = s.settle_recheck(true).join(" ");
     assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
-    assert!(said.contains("Body1 (2) (2844.107 mm³) was not in the design when it was saved"), "{said}");
+    assert!(!said.contains("was not in the design when it was saved"), "{said}");
     let state = s.model.state();
     assert_eq!(crate::cmd::open_saved_model::difference(&saved, state.body("Body1")), None);
-    assert_eq!(state.bodies.len(), 2);
+    assert_eq!(state.bodies.len(), 1);
     // The rectangle 1 mm high.
     let whole = 66.796 * 42.579;
-    let new = size(state.body("Body1 (2)").unwrap());
-    assert!((new - whole).abs() < 1e-2, "{new} for {whole}");
     run(&mut s, "edit.undo", json!({}));
     let rebuilt = volume(&mut s);
     assert!((rebuilt - whole).abs() < 1e-2, "{rebuilt} for {whole}");
+    assert_eq!(s.model.state().bodies.len(), 1);
 }
 
 #[test]
