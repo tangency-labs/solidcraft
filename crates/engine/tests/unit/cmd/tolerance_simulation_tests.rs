@@ -94,7 +94,8 @@ fn a_refused_run_names_the_command_and_the_row() {
     };
     assert_eq!(refusal(&with("trials", json!(0))), "`trials` must be 1 to 500000");
     assert_eq!(refusal(&with("trials", json!(500_001))), "`trials` must be 1 to 500000");
-    assert_eq!(refusal(&with("confidence", json!(1))), "`confidence` must be at least 0.5 and at most 0.999999");
+    assert_eq!(refusal(&with("confidence", json!(1))), "`confidence` must be at least 0.8 and at most 0.999999");
+    assert_eq!(refusal(&with("confidence", json!(0.79))), "`confidence` must be at least 0.8 and at most 0.999999");
 
     let mut p = gap(json!({"lower": "0 mm"}));
     p["definition"]["variables"][1]["process"] = json!("limits_only");
@@ -106,5 +107,8 @@ fn a_refused_run_names_the_command_and_the_row() {
     p["definition"]["variables"][1]["nominal"] = json!({"expression": "1 deg"});
     assert!(refusal(&p).starts_with("row 2 `Insert`: `nominal`: "));
     p = gap(json!({"lower": "2 mm", "upper": "1 mm"}));
+    let mut huge = gap(json!(null));
+    huge["definition"]["variables"][0]["nominal"] = json!({"expression": "1e305 mm"});
+    assert_eq!(refusal(&huge), "measure `gap`: the values overflowed finite double precision");
     assert_eq!(refusal(&p), "measure `gap`: `requirement`: the lower limit (2) must be <= the upper limit (1)");
 }

@@ -12,7 +12,7 @@ use cad_geom::scatter::{mean_and_std_dev, quantile};
 pub use cad_geom::trial_counts::{FailureLimits, RateRange, TrialCounts};
 use thiserror::Error;
 
-use super::{Closing, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
+use super::{Closing, ClosingRefusal, EquationKind, Limit, Range, Requirement, Spread, Study, StudyRefusal, Unbuilt, row};
 
 /// Attempts of a run that does not say.
 pub const DEFAULT_TRIALS: u64 = 10_000;
@@ -24,6 +24,9 @@ pub const GENERATOR: &str = "splitmix64-by-draw-number-1";
 pub const QUANTILES: [f64; 5] = [0.01, 0.05, 0.5, 0.95, 0.99];
 /// Confidence of the failure limits when a run does not say.
 pub const DEFAULT_CONFIDENCE: f64 = 0.95;
+/// The lowest and the highest confidence a run takes. Which ends of the range share the doubt is chosen
+/// after counting, which costs little at a high confidence and much at a low one.
+const CONFIDENCE: std::ops::RangeInclusive<f64> = 0.8..=0.999_999;
 /// Most attempts between two looks at whether to stop.
 const MAX_BATCH: usize = 1024;
 /// Most steps of one run, about a few seconds; [`EquationKind::steps`] says what a step is.
@@ -66,7 +69,7 @@ pub enum SimulationRefusal {
     Trials,
     #[error("`trials`: a study of this size takes at most {most}")]
     TooMuchWork { most: u64 },
-    #[error("`confidence` must be at least 0.5 and at most 0.999999")]
+    #[error("`confidence` must be at least 0.8 and at most 0.999999")]
     Confidence,
     #[error("{}: draws the same random values as row {}: give one of them another `draw_number`", row(*.index, .name), .first + 1)]
     SharedDraws { index: usize, name: String, first: usize },
@@ -132,7 +135,7 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
     if !(1..=MAX_TRIALS).contains(&plan.trials) {
         return Err(SimulationRefusal::Trials);
     }
-    if !(0.5..=0.999_999).contains(&plan.confidence) {
+    if !CONFIDENCE.contains(&plan.confidence) {
         return Err(SimulationRefusal::Confidence);
     }
     super::check(study)?;
@@ -152,14 +155,22 @@ pub fn simulate(study: &Study, plan: &Plan, stop: &dyn Fn() -> bool) -> Result<S
         return Err(SimulationRefusal::TooMuchWork { most });
     }
 
-    run(plan, &drawn, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
+    let result = run(plan, &drawn, study.variables.iter().map(|v| v.nominal).collect(), closings.len(), stop, &|sizes, attempts| {
         for ((attempt, dimension), closing) in attempts.iter_mut().zip(&study.closing_dimensions).zip(&closings) {
             *attempt = match dimension.equation.value(sizes) {
                 Ok(value) => judge(value, dimension.requirement, closing.rounding),
                 Err(why) => Attempt::Unbuilt(why),
             };
         }
-    })
+    })?;
+    // The sum of many large values, or of their squares, can pass a double although each one does not.
+    let overflowed = |trials: &ClosingTrials| trials.values.is_some_and(|v| !(v.mean.is_finite() && v.sigma.is_finite()));
+    if let Some((index, dimension)) =
+        result.closing_dimensions.iter().zip(&study.closing_dimensions).enumerate().find_map(|(i, (t, d))| overflowed(t).then_some((i, d)))
+    {
+        return Err(StudyRefusal::Closing { index, name: dimension.name.clone(), why: ClosingRefusal::Overflow }.into());
+    }
+    Ok(result)
 }
 
 /// A variable to draw.
