@@ -1323,6 +1323,8 @@ fn a_construction_plane_on_the_cut_face_of_a_split_body_finds_its_half() {
     }
 }
 
+mod setback_corner_saved;
+
 /// A box touching a cylinder along the cylinder's seam: the seam is not an edge to blend, so the
 /// box's edge there is cut.
 #[test]
