@@ -44,7 +44,7 @@ A STEP file can state the volume, surface area and centre each of its parts had 
 | Key | Content |
 |---|---|
 | `matches`, `differs`, `not_checked` | how many values ended each way |
-| `not_stated` | how many parts and assemblies the file states no value for; nothing about them was checked |
+| `not_stated` | how many parts and assemblies the file states no such value for; nothing about them was checked |
 | `rows` | one entry per value: `scope` (`part`, `assembly`, `placement`, `geometry`, `unknown`) and `path` (product names from the root), `quantity`, `stated`, `measured`, `deviation` and `limit` in mm, mm² or mm³, `status`, and for `not_checked` a `reason` |
 | `rows_left_out` | how many entries a long list leaves out: over 200, those that match, and everything past 1000 |
 

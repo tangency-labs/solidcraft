@@ -199,7 +199,8 @@ pub struct Values {
     pub stated: Vec<Stated>,
     /// Every other value, not checked.
     pub unchecked: Vec<Row>,
-    /// The products it states a value for (their `PRODUCT_DEFINITION`s), compared or not.
+    /// The products (their `PRODUCT_DEFINITION`s) it states a value for, compared or not: a value of
+    /// a drawn annotation, an attribute or a mesh is none of the product's.
     pub products: BTreeSet<u64>,
 }
 
@@ -249,10 +250,6 @@ pub fn read(ex: &Exchange) -> Values {
     };
     for (property, representation) in links {
         let Some((name, target)) = ex.get(property).and_then(validation_property) else { continue };
-        let subject = subject(ex, target);
-        if let Subject::Product(product) | Subject::Geometry(product) = subject {
-            out.products.insert(product);
-        }
         let Some(rep) = representation else { continue };
         if !representations.contains_key(&rep) {
             let Some(found) = ex.get(rep).and_then(topology::representation).filter(|(items, _)| !items.is_empty()) else { continue };
@@ -265,6 +262,10 @@ pub fn read(ex: &Exchange) -> Values {
             // Values of drawn annotations, attributes, meshes…: one row for each such property name.
             other(Subject::Unknown, Kind::Other(cut(name)), Reason::Kind, items.len());
             continue;
+        }
+        let subject = subject(ex, target);
+        if let Subject::Product(product) | Subject::Geometry(product) = subject {
+            out.products.insert(product);
         }
         let length = context.and_then(|c| *lengths.entry(c).or_insert_with(|| units::context_length_mm(ex, c)));
         for (k, item) in items.iter().enumerate() {

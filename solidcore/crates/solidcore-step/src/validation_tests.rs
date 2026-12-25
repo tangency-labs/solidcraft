@@ -178,7 +178,8 @@ fn values_of_other_kinds_are_counted_as_not_checked() {
     assert_eq!(read(&part(MM, &assembly)).unchecked, expected);
     let pmi = property(13, &[102, 103], children).replace("'geometric", "'pmi");
     let pmi_row = unchecked(Subject::Unknown, Kind::Other("pmi validation property".into()), Reason::Kind, 2);
-    assert_eq!(read(&part(MM, &pmi)).unchecked, [pmi_row]);
+    let pmi = read(&part(MM, &pmi));
+    assert_eq!((pmi.unchecked, pmi.products.len()), (vec![pmi_row], 0), "nothing is stated for the part itself");
     let long = format!("#102=CARTESIAN_POINT('{}',(0.,0.,0.));\n", "é".repeat(500));
     assert_eq!(read(&part(MM, &property(13, &[102], &long))).unchecked, [unchecked(part_12, Kind::Other("é".repeat(60)), Reason::Kind, 1)]);
 }
