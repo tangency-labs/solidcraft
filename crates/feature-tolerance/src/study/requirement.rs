@@ -82,9 +82,9 @@ impl Requirement {
         }
     }
 
-    /// The limits `closing` passes, and those it is not known to keep or to pass. Reaching a limit meets it, also where rounding puts the
-    /// computed value a hair past it: 30 ±0.2 less 29.6 ±0.2 leaves 0 on paper and -1.4e-15 in
-    /// doubles, which meets a minimum of 0.
+    /// The limits `closing` passes, and those it is not known to keep or to pass. Reaching a limit
+    /// meets it, also where rounding puts the computed value a hair past it: 30 ±0.2 less 29.6 ±0.2
+    /// leaves 0 on paper and -1.4e-15 in doubles, which meets a minimum of 0.
     pub(super) fn judge(self, closing: &Closing) -> (Vec<Violation>, Vec<Undecided>) {
         let (mut violations, mut undecided) = (Vec::new(), Vec::new());
         for (limit, required) in [(Limit::Lower, self.min), (Limit::Upper, self.max)] {
