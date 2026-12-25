@@ -32,10 +32,10 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 
 - **`variables`** are the input dimensions. Give `tolerance` for ±, or `plus` and `minus` with their
   signs: a shaft with -0.02/-0.05 has `"plus": -0.02, "minus": -0.05`.
-  A variable takes its nominal size from a number (`nominal`), a design parameter
-  (`"parameter": "bore"`) or a drawing dimension (`"drawing_dimension": {"drawing": id, "dimension":
-  id}`, with `member` for one of a chain). Linked sizes are read each time; `linked_values` in the
-  reply lists them.
+  A variable takes its nominal size from a number of millimetres (`nominal`), an `expression` or a
+  `drawing_dimension` (`{"drawing": id, "dimension": id}`, with `member` for one of a chain). An
+  expression is a length with its unit (`"30 mm"`), a design parameter (`"span"`) or a formula
+  (`"span / 2 + 1 mm"`). Linked sizes are read each time.
 - **`closing_dimensions`** are the dimensions that result. A study may have several over the same
   variables. A variable named twice in one equation is one dimension of one part, so its coefficients
   add up before its limits apply.
@@ -47,30 +47,68 @@ housing at 30.3 mm. The variable that moves the gap most comes first.
 A refusal names the row, counted from 0, and its name:
 ``closing_dimensions[0] (`Gap`): terms[1]: the study has no variable `Insrt` ``.
 
+The reply lists the `inputs` with the values used, the `method`, the `calculation_version` and an
+`input_checksum`. Two evaluations with the same checksum give the same result, so a saved report can be
+checked later.
+
 ## Saved studies
 
 `tolerance.study.create` takes the same `variables` and `closing_dimensions`, with a `name`, and saves
-them in the design. `tolerance.study.evaluate` then needs only `{"study": "Gap"}` (its name or id).
+them in the design. `tolerance.study.evaluate` then needs only `{"study": "Insert in housing"}` (its
+name or id). Every saved variable needs its tolerance: 0 for a size that does not vary.
 
 | Command | What it does |
 |---|---|
-| `tolerance.study.create` | saves a study; every source it names must give a length now |
-| `tolerance.study.edit` | changes the name, or replaces the whole list of variables or closing dimensions |
-| `tolerance.study.list` | lists the studies, each with the variables whose source the design no longer has |
+| `tolerance.study.create` | saves a study, or copies one (`copy_of`), and returns the ids |
+| `tolerance.study.edit` | makes a list of `changes`, all or none, and returns the ids of the changed rows |
+| `tolerance.study.list` | lists the studies and how many rows of each lost their source |
 | `tolerance.study.inspect` | shows one study and how each variable stands |
 | `tolerance.study.remove` | removes a study |
 
-Each create, edit and remove is one undo step.
+Each create, edit and remove is one undo step. None of them rebuilds the model.
+
+Every row has a permanent `id`, given or made from its name. Equations keep to the id, so a row can be
+renamed or moved. A row is named by its id or name:
+
+```json
+{
+  "study": "Insert in housing",
+  "changes": [
+    {"op": "edit_variable", "variable": "insert", "set": {"name": "Insert, ground", "tolerance": 0.2}},
+    {"op": "add_variable", "variable": {"name": "Shim", "nominal": 0.1, "tolerance": 0.01}}
+  ]
+}
+```
+
+The other changes are `rename`, `remove_variable`, `add_closing_dimension`, `edit_closing_dimension`,
+`remove_closing_dimension` and `move`.
+
+### Links
 
 The design saves where a linked size comes from, never the size, so a study cannot answer with an old
-one. `inspect` gives each variable a state: `fixed` (a number), `linked` (read now), `lost` (the
-design no longer has the source, or the geometry it measured) or `unreadable` (the source is there and
-gives no length, such as a parameter with an error). A study with a lost or unreadable variable is not
-evaluated, and the refusal names the row. It can still be edited, and the row linked again.
+one. `inspect` gives each variable a state:
+
+| State | Meaning |
+|---|---|
+| `fixed` | a typed value |
+| `linked` | read from the design now |
+| `lost` | the parameter, the drawing dimension or the geometry it measured is gone |
+| `suppressed` | the feature it measures is suppressed |
+| `ambiguous`, `inexact` | the dimension's reference fits several places, or none exactly |
+| `other_state` | the dimension's view is fixed to another configuration, position or exploded view |
+| `unreadable` | the source gives no length, such as a parameter with an error |
+
+Only `fixed` and `linked` rows can be evaluated. Otherwise the refusal names the study, the row and what
+to do. The study can still be edited, and choosing another source repairs the row.
+
+All rows are read in one state of the design. A view fixed to another state would mix two assemblies in
+one sum, so its dimensions are refused.
 
 Renaming a parameter renames it in the studies that read it. A parameter a study reads is not deleted:
-the refusal names the study and the variable.
+the refusal names the study and the variable. When a feature is deleted, its own parameters (`d5`) go
+with it, and the row is lost. The name stays reserved while the study reads it, so the row never follows
+another dimension by accident.
 
-A design holds at most 200 studies, and every saved number is below 1e9.
+A design holds at most 200 studies. Every saved length is below 1e9 mm and is saved with its unit.
 
 [`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with coatings and statistics.

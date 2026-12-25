@@ -18,7 +18,7 @@ fn request(requirement: &Value) -> Value {
 
 #[test]
 fn schema_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["closing_dimensions", "variables"]);
+    assert_keys(input_schema_for::<ToleranceStudyParams>(), &["closing_dimensions", "study", "variables"]);
 }
 
 #[test]
@@ -43,7 +43,7 @@ fn tolerance_study_replies_with_its_schema() {
 #[test]
 fn the_saved_study_commands_reply_with_their_schemas() {
     use crate::schema::tolerance_study_saved as saved;
-    assert_keys(input_schema_for::<saved::ToleranceStudyCreateParams>(), &[]);
+    assert_keys(input_schema_for::<saved::ToleranceStudyCreateParams>(), &["closing_dimensions", "copy_of", "name", "variables"]);
     assert_keys(input_schema_for::<saved::ToleranceStudyEditParams>(), &["changes", "study"]);
     assert_keys(input_schema_for::<saved::ToleranceStudyKeyParams>(), &["study"]);
     let mut s = session_at(ParamCheck::Strict);
