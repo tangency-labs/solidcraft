@@ -170,8 +170,8 @@ pub enum NodeEnds {
 /// Whether a trace that stops just short of the boundary point it was to end on is closed onto
 /// it (not upstream, tangency-labs/solidcraft#36057), and one that leaves across a side of both
 /// surfaces' domains where the two sides only touch ends there (#38700); and whether one was left
-/// that could be. A clone notes into the same record, so what an operation's worker threads trace is known
-/// to the caller that made it.
+/// that could be. A clone notes into the same record, so what an operation's worker threads trace
+/// is known to the caller that made it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TraceEnds {
     /// Such a trace is closed onto its end point or ends there; else it is left as it is, and noted.
