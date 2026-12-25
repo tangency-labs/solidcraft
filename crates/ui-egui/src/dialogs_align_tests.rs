@@ -860,6 +860,6 @@ fn a_component_and_a_joint_origin_are_frames_with_a_position_and_a_direction() {
         let v = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
         assert!(v(m[3]).dist(at) < 1e-9, "{pick:?}: {:?}", m[3]);
         assert!(v(m[2]).dist(z) < 1e-9 && v(m[0]).dist(Vec3::new(1., 0., 0.)) < 1e-9, "{pick:?}: {m:?}");
-        assert_eq!(crate::pick_frame::owner(&h.app, &pick), path, "{pick:?}");
+        assert_eq!(crate::pick_frame::owner(s, &pick), path, "{pick:?}");
     }
 }

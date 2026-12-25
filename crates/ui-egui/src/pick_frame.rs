@@ -8,8 +8,8 @@ use crate::dialogs_align::is_circle;
 use crate::dialogs_assembly as assembly;
 use crate::selection::{Accept, SelInput, point_value as pt};
 use serde_json::{Value, json};
-use solidcraft_engine::Sel;
 use solidcraft_engine::doc::Mat;
+use solidcraft_engine::{Sel, Session};
 
 /// Is the active field one for a frame?
 pub(crate) fn picking(d: &Dialog) -> bool {
@@ -24,8 +24,7 @@ pub(crate) fn takes(d: &Dialog, kind: Accept) -> bool {
 
 /// The placement a pick belongs to, where the pick itself says it. Kept until after the moving
 /// paths have been determined: a frame in world coordinates no longer has it.
-pub(crate) fn owner(app: &SolveApp, pick: &Sel) -> Option<Vec<u64>> {
-    let s = &app.session;
+pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
     match pick {
         Sel::Occurrence { path } => Some(path.clone()),
         Sel::JointOrigin { name } => {
