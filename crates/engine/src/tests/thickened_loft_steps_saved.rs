@@ -88,7 +88,7 @@ fn a_thicken_across_an_open_seam_saved_by_0_72_0_says_why_it_no_longer_builds() 
     let saved = volume(&mut opened);
     assert!(rel(saved, 50.0) < 1e-6, "{saved}");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("no longer builds") && said.contains("still open along a seam"), "{said}");
+    assert!(said.contains("Thicken1 can't be rebuilt in this version (") && said.contains("still open along a seam"), "{said}");
     let kept = volume(&mut opened);
     assert!(rel(kept, 50.0) < 1e-6, "{kept}: {said}");
 }
