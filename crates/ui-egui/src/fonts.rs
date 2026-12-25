@@ -1079,17 +1079,21 @@ mod tests {
         }
     }
 
-    /// Every character of an English message is in a face that is always loaded (#40335). The
-    /// Option key's sign is the one exception: only macOS shows it, where a system font has it.
+    /// Every character of an English message is in a face that is always loaded (#40335). The signs
+    /// of the Command and the Option key are left out: macOS has them in a system font, and egui's
+    /// emoji faces, which only some builds of these tests have, draw one of the two.
     #[test]
     fn the_bundled_faces_have_every_character_of_the_english_catalog() {
-        const OPTION_KEY: (&str, char) = ("prefs.trackpad_zoom_modifier.alt", '⌥');
+        const MAC_KEYS: [char; 2] = ['⌘', '⌥'];
         let english: std::collections::BTreeMap<String, String> =
             serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/locales/en.json"))).unwrap();
-        let missing = missing_from_bundled_faces(&english.values().map(String::as_str).collect::<String>());
+        let mut missing = missing_from_bundled_faces(&english.values().map(String::as_str).collect::<String>());
+        missing.retain(|c| !MAC_KEYS.contains(c));
         let shown: Vec<(&str, char)> =
             english.iter().flat_map(|(id, text)| missing.iter().filter(|c| text.contains(**c)).map(|c| (id.as_str(), *c))).collect();
-        assert_eq!(shown, [OPTION_KEY]);
+        assert!(shown.is_empty(), "{shown:?}");
+        let mac: Vec<&str> = english.iter().filter(|(_, text)| text.contains(MAC_KEYS)).map(|(id, _)| id.as_str()).collect();
+        assert_eq!(mac, ["prefs.trackpad_zoom_modifier.alt", "prefs.trackpad_zoom_modifier.cmd", "⌘Enter continues on GitHub."]);
         assert_eq!(missing_from_bundled_faces("ⓘ −×±°…≤⌀"), BTreeSet::from(['ⓘ']), "only the faces loaded on demand have the circled i");
     }
 
