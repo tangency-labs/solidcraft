@@ -1271,20 +1271,29 @@ pub fn model_axis_in(doc: Option<&Document>, st: &ModelState, g: &GeoRef, compon
 /// [`crate::name_lookup::pick_reach`], on its exact curve or trimmed surface). A feature takes the
 /// edge nearest its pick; a measurement whose edge is gone says so, rather than give the value
 /// about a neighbour. An edge or face kept by its name that several bodies have (a part placed
-/// twice) is the one the point is nearest to, on its exact curve or trimmed surface too.
+/// twice) is the one the point lies on and is nearest to, on its exact curve or trimmed surface too.
 pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec3, Vec3)> {
     let at = match g {
         GeoRef::Edge { at, name: None } => at,
         GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(st, *at, name),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
         GeoRef::Face { at, name: Some(name), body } => {
-            // As for a feature: on the body it was saved on, else on the one that has the face now.
+            // As for a feature: on the body it was saved on, else on the one that has the face now. There
+            // the point must lie on it, or it can be the face of another placement than the one picked.
             let on = body.as_ref().map(|b| b.0.as_str());
             let named = |on: Option<&str>| crate::name_lookup::named_face_at(st, on, name, *at);
-            if let Some((body, face)) = named(on).or_else(|| on.and_then(|_| named(None))) {
+            if let Some((body, face)) = named(on) {
                 return oriented_axis(line_of_face(body, face)?);
             }
-            if body.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
+            if let Some((body, face)) = on.and_then(|_| named(None)) {
+                let reach = crate::name_lookup::pick_reach(body);
+                if crate::name_lookup::face_distance(body, face, *at).is_none_or(|distance| distance > reach) {
+                    return Err(DocError::reselect(name));
+                }
+                return oriented_axis(line_of_face(body, face)?);
+            }
+            let owner = on.and_then(|on| st.body(on)).filter(|b| crate::name_lookup::body_has_face_named(b, name));
+            if owner.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
                 return Err(DocError::reselect(name));
             }
             return model_axis_in(Some(doc), st, g, 0);
@@ -1304,15 +1313,21 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
 }
 
 /// [`measured_axis`] for an edge kept by its name. A feature's lookup reads every edge of the name
-/// within its reach as holding the point, so it can't tell two placements that near apart.
+/// within its reach as holding the point, so it can't tell two placements that near apart. The one
+/// body with the edge has it wherever the point is now. Where several have it and the point lies on
+/// none of them, the placement picked is gone.
 fn measured_named_edge(st: &ModelState, at: Vec3, name: &str) -> Result<(Vec3, Vec3)> {
-    let (body, edge) = bodies(st)
+    let found: Vec<(&ModelBody, usize, f64)> = bodies(st)
         .filter_map(|b| {
             let edge = crate::name_lookup::locate_supporting_edge(b, name, at).ok()?.edge;
             Some((b, edge, kernel::edge_distance(&b.body, edge, at).ok().flatten().unwrap_or(f64::INFINITY)))
         })
+        .collect();
+    let several = found.len() > 1;
+    let (body, edge, _) = found
+        .into_iter()
+        .filter(|(b, _, distance)| !several || *distance <= crate::name_lookup::pick_reach(b))
         .min_by(|a, b| a.2.total_cmp(&b.2))
-        .map(|(body, edge, _)| (body, edge))
         .ok_or_else(|| DocError::reselect(name))?;
     oriented_axis(line_of_edge(body, edge)?)
 }

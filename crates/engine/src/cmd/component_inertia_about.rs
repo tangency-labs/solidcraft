@@ -258,7 +258,10 @@ impl Place<'_> {
                 Err(GeoFormError::Saved(why)) => return Err(self.refuse(why)),
                 _ => return Err(self.refuse(construct::MODEL_AXIS_REFS)),
             };
-            return construct::measured_axis(&self.s.doc, &*self.picked_on(axis)?, &pick).map_err(|e| self.lost(e, what));
+            // A face kept by its name is looked for on the body it was saved on first, then on the one
+            // that has it now: that body may have another name since, or be joined to another.
+            let placed = if matches!(pick, GeoRef::Face { name: Some(_), .. }) { self.world()? } else { self.picked_on(axis)? };
+            return construct::measured_axis(&self.s.doc, &placed, &pick).map_err(|e| self.lost(e, what));
         }
         if let Some(name) = stored_axis_key(axis).as_deref().or_else(|| axis.as_str()) {
             return self.named_axis(name);

@@ -1904,6 +1904,77 @@ fn a_saved_pick_is_the_exact_one_of_two_placements_that_nearly_touch() {
     }
 }
 
+/// #10998: a saved round face is still found where the body it was saved on has another name now, or
+/// was joined to another body.
+#[test]
+fn a_saved_face_is_found_on_the_body_that_has_it_now() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "body_name": "Pin"}));
+    let mut wall = solidcraft_doc::construct::GeoRef::Face { at: Vec3::new(5.0, 0.0, 10.0), name: None, body: None };
+    wall.name_picks(&s.world_state().unwrap());
+    let mut wall = serde_json::to_value(&wall).unwrap();
+    assert!(wall["name"].is_string(), "{wall}");
+    wall["body"] = json!("Pin");
+    let found = |s: &mut Session, when: &str| {
+        let about = run(s, "component.properties", json!({"component": "root", "about": {"axis": wall}}))["total"]["inertia_about"].clone();
+        let axis = &about["axis"];
+        assert!(axis["origin"][0].as_f64().unwrap().abs() < 1e-9 && axis["origin"][1].as_f64().unwrap().abs() < 1e-9, "{when}: {about}");
+        assert!((axis["direction"][2].as_f64().unwrap() - 1.0).abs() < 1e-12, "{when}: {about}");
+    };
+    found(&mut s, "as it was saved");
+    run(&mut s, "body.rename", json!({"body": "Pin", "name": "Dowel"}));
+    found(&mut s, "renamed");
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [-20, -20, -10], "operation": "new", "body_name": "Plate"}));
+    run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Dowel"], "operation": "join"}));
+    assert!(s.world_state().unwrap().body("Dowel").is_none());
+    found(&mut s, "joined to the plate");
+}
+
+/// #10998: a saved edge or round face of a placement that was deleted is not read as that of another
+/// placement of the part.
+#[test]
+fn a_saved_pick_of_a_deleted_placement_is_refused() {
+    use solidcraft_doc::construct::GeoRef;
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.cylinder", json!({"base": [20, 50, 0], "radius": 5, "height": 20, "operation": "new", "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let world = s.world_state().unwrap();
+    let saved = |mut pick: GeoRef, at: [f64; 3], body: Option<&str>| {
+        pick.name_picks(&world);
+        let mut pick = serde_json::to_value(&pick).unwrap();
+        assert!(pick["name"].is_string(), "{pick}");
+        pick["at"] = serde_json::to_value(Vec3::from(at)).unwrap();
+        if let Some(body) = body {
+            pick["body"] = json!(body);
+        }
+        pick
+    };
+    // Each on the placement 100 mm along X, the one that is deleted.
+    let edge = saved(GeoRef::Edge { at: Vec3::new(0.0, 10.0, 0.0), name: None }, [100.0, 10.0, 0.0], None);
+    let wall = |body| saved(GeoRef::Face { at: Vec3::new(25.0, 50.0, 10.0), name: None, body: None }, [125.0, 50.0, 10.0], body);
+    let copy =
+        |s: &mut Session, x: f64| run(s, "occurrence.copy", json!({"component": part["component"], "translate": [x, 0, 0]}))["occurrence"].clone();
+    let second = copy(&mut s, 100.0);
+    let third = copy(&mut s, 300.0);
+    let about = |axis: &Value| json!({"component": "root", "about": {"axis": axis}});
+    let picks = [(edge, "edge", 100.0), (wall(None), "face", 120.0), (wall(Some("Pin (Part:2)")), "face", 120.0)];
+    for (pick, _, x) in &picks {
+        let found = run(&mut s, "component.properties", about(pick))["total"]["inertia_about"]["axis"].clone();
+        close(&found["origin"][0], *x);
+    }
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    for (pick, what, _) in &picks {
+        let error = s.execute("component.properties", &about(pick)).unwrap_err().to_string();
+        assert!(error.contains(&format!("the {what} picked is no longer there")), "{pick}: {error}");
+    }
+    // With one placement left the body it was saved on still tells that the face is another one.
+    run(&mut s, "selection.delete", json!({"occurrences": [third]}));
+    let error = s.execute("component.properties", &about(&picks[2].0)).unwrap_err().to_string();
+    assert!(error.contains("the face picked is no longer there"), "{error}");
+}
+
 /// #10998: a sketch line and a construction axis of a part placed twice are those of the placement
 /// measured, whichever one is active. For the whole design they are where the view draws them.
 #[test]
