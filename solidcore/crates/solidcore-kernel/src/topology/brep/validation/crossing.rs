@@ -484,8 +484,8 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
             let reach = reach.max(*own_reach);
             if let (Some(x), Some(y)) = (own_box, bbox) {
                 if x.are_disjoint(y, reach)
-                    || on_one_side(own_plane, y, reach)
-                    || on_one_side(plane, x, reach)
+                    || on_one_side(own_plane.as_ref(), y, reach)
+                    || on_one_side(plane.as_ref(), x, reach)
                 {
                     continue;
                 }
@@ -513,8 +513,8 @@ pub fn faces_through_others(k: &Kernel, b: &Brep, faces: &[FaceId]) -> Result<Fa
 
 /// Whether box `x` stays on one side of `plane`, but for `reach`: what it holds may touch a face
 /// in the plane, and does not pass through it.
-fn on_one_side(plane: &Option<(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool {
-    let Some((at, n)) = *plane else { return false };
+fn on_one_side(plane: Option<&(Point3, Vec3)>, x: &Extent3d, reach: f64) -> bool {
+    let Some(&(at, n)) = plane else { return false };
     let corners = x.corners();
     let mut side = corners.iter().map(|&c| (c - at).dot(n));
     side.clone().all(|d| d >= -reach) || side.all(|d| d <= reach)
