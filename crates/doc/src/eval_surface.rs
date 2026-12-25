@@ -203,7 +203,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                stitched(&resolved_bodies, &refs, *stays_surface, |bodies| {
+                let surfaces: Vec<bool> = idx.iter().map(|&i| st.bodies.get(i).is_some_and(ModelBody::is_surface)).collect();
+                stitched(&resolved_bodies, &refs, stays_surface.then_some(&surfaces), |bodies| {
                     if *stays_surface { kernel::stitch_as_surface(bodies, tol, true) } else { kernel::stitch_at_requested_tolerance(bodies, tol) }
                 })?
             };
@@ -2885,15 +2886,19 @@ fn from_shown<T>(doc: &Document, st: &ModelState, f: &Feature, shown_pick: bool,
 /// `bodies` (called `names`) sewn by `sew`. Refused where two solids share material: sewing only
 /// joins surfaces along their edges, so it would leave both skins in one body that runs through
 /// itself, the shared part counted twice (#38986). Solids that touch, stand apart or lie loose in
-/// another's void are sewn. A result that `stays_surface` holds no material, so its shells may cross.
+/// another's void are sewn. `surfaces` is given when the result stays a surface body, and says which
+/// of `bodies` are surface bodies, closed ones too: none of those holds material, and neither does
+/// the result, so they may cross.
 pub(super) fn stitched(
     names: &[crate::BodyName],
     bodies: &[&kernel::Body],
-    stays_surface: bool,
+    surfaces: Option<&Vec<bool>>,
     sew: impl FnOnce(&[&kernel::Body]) -> kernel::Result<kernel::Body>,
 ) -> Result<kernel::Body> {
-    if let Some([i, j]) = kernel::first_overlap(bodies)? {
-        let name = |k: usize| names.get(k).map_or("", |n| n.0.as_str());
+    let is_surface = |k: usize| surfaces.is_some_and(|s| s.get(k).copied().unwrap_or(false));
+    let (at, compared): (Vec<usize>, Vec<&kernel::Body>) = bodies.iter().copied().enumerate().filter(|(k, _)| !is_surface(*k)).unzip();
+    if let Some([i, j]) = kernel::first_overlap(&compared)? {
+        let name = |k: usize| at.get(k).and_then(|k| names.get(*k)).map_or("", |n| n.0.as_str());
         return Err(DocError::Invalid(format!(
             "`{}` and `{}` are solids that overlap, so stitching them would make a body that runs through itself: use Combine with Join instead",
             name(i),
@@ -2902,7 +2907,7 @@ pub(super) fn stitched(
     }
     let made = sew(bodies)?;
     // Surfaces that close make solids of their own.
-    if !stays_surface && bodies.iter().any(|b| b.is_surface()) && kernel::pieces_overlap(&made)? {
+    if surfaces.is_none() && bodies.iter().any(|b| b.is_surface()) && kernel::pieces_overlap(&made)? {
         return Err(DocError::Invalid(
             "the surfaces close into solids that overlap, so stitching them would make a body that runs through itself: \
              stitch the surfaces of each solid on their own, then use Combine with Join"
