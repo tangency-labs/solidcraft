@@ -366,3 +366,20 @@ fn chamfers_over_a_pin_and_a_hole_saved_by_0_69_0_rebuild_as_they_were() {
         assert!((volume_of(&mut s, name) - want).abs() < 1e-5, "{name} rebuilt: {} against {want}", volume_of(&mut s, name));
     }
 }
+
+/// A chamfer of 2.03 up a wall at 69 degrees to it reaches `2.03 tan 69` = 5.29 along the floor. It
+/// covers part of the top of a pin 3 from the wall, past 2.03, and part of that pin's blind bore. The
+/// kernel refuses it, naming the pin. The try after that, on the block with a face carried on, looked
+/// only about 2.03 along both faces for what it lost: it filled the bore with no message, and before
+/// that removed the pin too.
+#[test]
+fn a_chamfer_by_an_angle_is_refused_for_a_pin_past_its_distance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -20, -12], "length": 30, "width": 35, "height": 12, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 15, "height": 20, "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.57, "height": 1.948, "base": [15, -2.987, -1], "axis": [0, 0, 1], "operation": "join"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 0.2, "height": 40, "base": [15, -2.987, 0.389], "axis": [0, 0, 1], "operation": "cut"}));
+    let chamfer = json!({"edges": [[3, 0, 0]], "distance": 2.03, "angle": "69 deg", "flip": true});
+    let e = s.execute("solid.chamfer", &chamfer).unwrap_err().to_string();
+    assert!(e.contains("the chamfer would remove the boss inside its band"), "{e}");
+}
