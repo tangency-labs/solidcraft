@@ -350,10 +350,6 @@ pub(in crate::blend) struct EdgeSection {
     pub(in crate::blend) wedge: f64,
     /// How far each face bends towards the other ([`section_bends`]).
     pub(in crate::blend) bends: [f64; 2],
-    /// The edge's use on each face.
-    uses: [EdgeuseId; 2],
-    /// The edge's parameter at its middle.
-    middle: f64,
 }
 
 /// The section across `id`, `first` its first face; `None` where it is not exact
@@ -393,26 +389,7 @@ pub(in crate::blend) fn edge_section(
         into: [own.binormal.unitize()?, other.binormal.unitize()?],
         wedge: wedge_at(k, b, u0, u1, middle)?,
         bends,
-        uses,
-        middle,
     }))
-}
-
-impl EdgeSection {
-    /// Whether each face really holds the point `arcs` along it from the edge's middle.
-    pub(in crate::blend) fn on_faces(
-        &self,
-        k: &Kernel,
-        b: &mut crate::Brep,
-        arcs: [f64; 2],
-    ) -> Result<bool> {
-        let [u, v] = self.uses;
-        let ([bend, other], [arc, far]) = (self.bends, arcs);
-        Ok(
-            face_reaches(k, b, [u, v], self.middle, bend, arc)?.is_some()
-                && face_reaches(k, b, [v, u], self.middle, other, far)?.is_some(),
-        )
-    }
 }
 
 /// The offsets, in the order of the edge uses `u0`, `u1`, of the chamfer of distances `distances`

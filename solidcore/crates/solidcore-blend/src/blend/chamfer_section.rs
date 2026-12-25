@@ -357,9 +357,7 @@ fn feet(
 /// A chamfer on the section of a convex edge, as the line that cuts it off ([`cut`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Cut {
-    /// The arc length along each face from the edge to the chamfer's end there.
-    pub(crate) arcs: [f64; 2],
-    /// Those ends, from the edge, along support 1 and square to it towards support 2.
+    /// The chamfer's end on each face, from the edge, along support 1 and square to it towards support 2.
     pub(crate) feet: [V; 2],
     /// A point between the chamfer's line and the edge, off both faces, straight across the
     /// line from its middle.
@@ -407,7 +405,6 @@ pub(crate) fn cut(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Opti
         let inside = add(middle, scale(to_edge, step));
         if off(&a, inside) > 0.0 && off(&b, inside) > 0.0 {
             return Ok(Some(Cut {
-                arcs: [fa, fb],
                 feet: [p, q],
                 inside,
                 held,

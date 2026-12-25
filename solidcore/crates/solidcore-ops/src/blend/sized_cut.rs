@@ -7,20 +7,21 @@
 //! it takes is the chamfer's alone, and cuts it. Where the cut is not made, the executives'
 //! answer stands.
 
-use solidcore::blend::run_out::{
-    beside_a_round_face, plan_sized_chamfer_cut, RunOut, SizedChamferCut,
-};
+use solidcore::blend::run_out::{beside_a_round_face, plan_sized_chamfer_cut, SizedChamferCut};
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
 
-use super::{blend_expect, blend_pieces, done, first_faces, without_run_out_marks, Along, Prism};
+use super::{
+    blend_expect, blend_pieces, done, first_faces, run_out_mark, without_run_out_marks, Along,
+    Prism,
+};
 use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
 use crate::session::{code_back, code_now, note, note_back, read_body, with_body};
 use crate::{BooleanOp, Error, PointClass, Result};
 
-/// The faces of the piece a chamfer takes off an edge: the edge's two, the chamfer's and the flat
-/// one at each end.
-const PIECE_FACES: usize = 5;
+/// The faces of the piece a chamfer takes off an edge that are neither the edge's walls nor the
+/// chamfer's own: the one at each end.
+const ENDS: usize = 2;
 
 /// The chamfer asked for: `body`'s edges `edges` (through `order`, or the body's own edge order),
 /// the first size along the face `along` names.
@@ -60,7 +61,7 @@ pub(super) fn at_the_size_asked(
             asked.body,
             planned.snapshot,
             planned.seen,
-            &planned.cut.run,
+            &planned.cut,
             planned.expect,
             asked.contract,
         )? {
@@ -76,7 +77,7 @@ pub(super) fn at_the_size_asked(
                     asked.body,
                     planned.snapshot,
                     seen,
-                    &planned.cut.run,
+                    &planned.cut,
                     planned.expect,
                     asked.contract,
                 )?;
@@ -97,7 +98,7 @@ pub(super) fn at_the_size_asked(
                     asked.body,
                     again.snapshot,
                     again.seen,
-                    &again.cut.run,
+                    &again.cut,
                     again.expect,
                     asked.contract,
                 )? {
@@ -194,13 +195,13 @@ fn cut_and_installed(
     body: &Body,
     snapshot: Body,
     seen: u64,
-    run: &RunOut,
+    cut: &SizedChamferCut,
     expect: Expect,
     contract: Contract,
 ) -> Result<bool> {
     let (noted, code) = (note(), code_now());
     let made = solidcore::attempts::run_opt("ops.chamfer_sides.cut_to_size", || {
-        cut_from(snapshot, run, expect, contract)
+        cut_from(snapshot, cut, expect, contract)
     });
     let Some(out) = or_none(made)? else {
         note_back(noted);
@@ -213,14 +214,25 @@ fn cut_and_installed(
     Ok(true)
 }
 
-/// `part` less the piece of it `run`'s section holds beside the edge. `None` where that piece is
+/// `part` less the piece of it `cut`'s section holds beside the edge. `None` where that piece is
 /// not the chamfer's alone: another face bounds it (a hole's, a pin's, a step's), or it has more
-/// than one part.
+/// than one part; and where an end of the chamfer is not on the part (a wall too short for it).
 ///
 /// # Errors
 /// The kernel's errors from the prism, the booleans and the pieces; the contract's refusals.
-fn cut_from(part: Body, run: &RunOut, expect: Expect, contract: Contract) -> Result<Option<Body>> {
+fn cut_from(
+    part: Body,
+    cut: &SizedChamferCut,
+    expect: Expect,
+    contract: Contract,
+) -> Result<Option<Body>> {
     let solids = part.solid_count()?;
+    let run = &cut.run;
+    for p in run.backs {
+        if part.classify_point([p.x, p.y, p.z])? != PointClass::OnBoundary {
+            return Ok(None);
+        }
+    }
     let prism = Prism::of(run).body(run)?;
     let Some(within) = boolean(part.copy()?, prism, BooleanOp::Intersect)? else {
         return Ok(None);
@@ -229,10 +241,19 @@ fn cut_from(part: Body, run: &RunOut, expect: Expect, contract: Contract) -> Res
     let (Some(piece), true) = (pieces.pop(), pieces.is_empty()) else {
         return Ok(None);
     };
-    let faces = read_body("chamfer_at_size", &piece, |_, b| {
-        Ok(Some(b.face_list().len()))
+    let alone = read_body("chamfer_at_size", &piece, |_, b| {
+        let mut ends = 0;
+        let mut own = false;
+        for &f in b.face_list() {
+            if run_out_mark(b, f).is_some() {
+                own = true;
+            } else if !cut.on_a_wall(b, f)? {
+                ends += 1;
+            }
+        }
+        Ok(Some(own && ends == ENDS))
     })?;
-    if faces != Some(PIECE_FACES) {
+    if alone != Some(true) {
         return Ok(None);
     }
     let Some(out) = boolean(part, piece, BooleanOp::Subtract)? else {

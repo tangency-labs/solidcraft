@@ -3262,9 +3262,63 @@ pub struct SizedChamferCut {
     pub run: RunOut,
     /// Points of the chamfer's face, across it at the edge's middle.
     pub on_chamfer: [Point3; 3],
+    /// The surfaces of the edge's two faces.
+    walls: [Implicit; 2],
     /// Whether the executives have offsets for this chamfer
     /// ([`crate::blend::chamfer_section::offsets`]); where not, they build another size.
     pub held: bool,
+}
+
+/// The plane, cylinder or other analytic surface `f` is on, where its surface is of that kind.
+fn implicit_on(b: &Brep, f: FaceId) -> Result<Option<Implicit>> {
+    Ok(crate::topology::face::p2::surface(b, f)?
+        .and_then(AnalyticSupport::of)
+        .map(|a| a.implicit()))
+}
+
+impl SizedChamferCut {
+    /// Whether face `f` of `b` lies on the surface of one of the edge's two faces: that face, or
+    /// one it goes on into where the wall is split along the edge's direction (a cylinder's seam).
+    ///
+    /// # Errors
+    /// The kernel's error from the topology walk.
+    pub fn on_a_wall(&self, b: &Brep, f: FaceId) -> Result<bool> {
+        let Some(found) = implicit_on(b, f)? else {
+            return Ok(false);
+        };
+        let near = self.run.tolerance.max(1e-7);
+        let same = |wall: Implicit| match (wall, found) {
+            (
+                Implicit::Plane { origin, normal },
+                Implicit::Plane {
+                    origin: o,
+                    normal: n,
+                },
+            ) => normal.cross(n).length() <= 1e-9 && (o - origin).dot(normal).abs() <= near,
+            (
+                Implicit::Cone {
+                    origin,
+                    axis,
+                    radius,
+                    tan_angle,
+                },
+                Implicit::Cone {
+                    origin: o,
+                    axis: a,
+                    radius: r,
+                    tan_angle: t,
+                },
+            ) => {
+                tan_angle == 0.0
+                    && t == 0.0
+                    && axis.cross(a).length() <= 1e-9
+                    && (radius - r).abs() <= near
+                    && (o - origin).cross(axis).length() <= near
+            }
+            _ => false,
+        };
+        Ok(self.walls.into_iter().any(same))
+    }
 }
 
 /// Whether `edge` lies between two faces, one of them a cylinder's and neither of another kind
@@ -3276,10 +3330,7 @@ pub fn beside_a_round_face(b: &Brep, edge: EdgeId) -> Result<bool> {
     let mut round = false;
     let faces = edge::faces(b, edge, None)?;
     for &f in &faces {
-        match crate::topology::face::p2::surface(b, f)?
-            .and_then(AnalyticSupport::of)
-            .map(|a| a.implicit())
-        {
+        match implicit_on(b, f)? {
             Some(Implicit::Cone { tan_angle, .. }) if tan_angle == 0.0 => round = true,
             Some(Implicit::Plane { .. }) => {}
             _ => return Ok(false),
@@ -3362,9 +3413,14 @@ pub fn plan_sized_chamfer_cut(
     let Some(cut) = chamfer_section::cut(section.wedge, section.bends, size)? else {
         return Ok(None);
     };
-    if !section.on_faces(k, b, cut.arcs)? {
+    let faces = edge::faces(b, edge, None)?;
+    let &[f, g] = faces.as_slice() else {
         return Ok(None);
-    }
+    };
+    let (Some(f), Some(g)) = (implicit_on(b, f)?, implicit_on(b, g)?) else {
+        return Ok(None);
+    };
+    let walls = [f, g];
     let [x, other] = section.into;
     let across = other - x * other.dot(x);
     let wide = across.length();
@@ -3428,6 +3484,7 @@ pub fn plan_sized_chamfer_cut(
     Ok(Some(SizedChamferCut {
         run,
         on_chamfer: [on(0.25), on(0.5), on(0.75)],
+        walls,
         held: cut.held,
     }))
 }
