@@ -1739,6 +1739,25 @@ impl JointIssues {
     }
 }
 
+/// Only an ordinary placement solve that changed nothing can provide a fixed point
+/// for a free drag. A drive or reach may have held a value or used a different seed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DragProof {
+    Unverified,
+    Unchanged,
+    /// Only a free occurrence moved. Recheck the document after evaluation and capture sync.
+    Moved,
+    /// The same move also wrote a Capture Position marker.
+    Captured,
+}
+
+#[derive(Clone)]
+struct SettledJoints {
+    doc: Arc<Document>,
+    model: Weak<ModelState>,
+    drag: DragProof,
+}
+
 /// Pre-key document and model snapshot retained across consecutive `motion.play` steps on a
 /// model-keyed study so stepping backward restores parameters and configurations cleanly.
 #[derive(Clone)]
@@ -2057,7 +2076,7 @@ pub struct Session {
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
-    joints_settled: Option<(Arc<Document>, std::sync::Weak<solidcraft_doc::ModelState>)>,
+    joints_settled: Option<SettledJoints>,
     /// What that solve said of the joints in error and in conflict ([`Session::joint_issues`]).
     joint_issues: Arc<JointIssues>,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
@@ -4981,16 +5000,37 @@ impl Session {
     /// find every occurrence where it is.
     fn solve_joints(&mut self) -> Option<solidcraft_doc::joints::Solution> {
         let state = self.model.state();
-        let settled = self.joints_settled.as_ref().is_some_and(|(doc, model)| {
-            std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
+        // Capture Position can produce a new model state. The free drag checked that its
+        // joints read only explicit frames. Any subsequent write (including capture sync or
+        // a changed placement) detaches the document and invalidates that proof.
+        if let Some(placed) = &self.joints_settled
+            && matches!(placed.drag, DragProof::Moved | DragProof::Captured)
+            && Arc::ptr_eq(&placed.doc, &self.doc)
+            && (placed.model.as_ptr() == Arc::as_ptr(&state) || (placed.drag == DragProof::Captured && self.assembling()))
+            && self.can_keep_drag_solution()
+        {
+            self.remember_placement(DragProof::Unchanged);
+            return None;
+        }
+        let settled = self.joints_settled.as_ref().is_some_and(|SettledJoints { doc, model, drag }| {
+            matches!(drag, DragProof::Unverified | DragProof::Unchanged)
+                && std::sync::Weak::as_ptr(model) == Arc::as_ptr(&state)
                 && (Arc::ptr_eq(doc, &self.doc)
                     || (same_but_features(doc, &self.doc) && doc.inactive_pattern_occurrences() == self.doc.inactive_pattern_occurrences()))
         });
         if settled {
             return None;
         }
+        let generation = self.doc_generation;
         let solved = cmd::joints::place(self);
         self.record_joints_placed(&solved);
+        if self.doc_generation == generation
+            && self.joint_issues.is_empty()
+            && !self.stop.is_stopped()
+            && let Some(placed) = &mut self.joints_settled
+        {
+            placed.drag = DragProof::Unchanged;
+        }
         Some(solved)
     }
 
@@ -5005,7 +5045,11 @@ impl Session {
     /// changes (see [`Session::solve_joints`]). `joint.reach` says so after its own solve, which
     /// every frame of a joint drag runs.
     pub(crate) fn joints_placed(&mut self) {
-        self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+        self.remember_placement(DragProof::Unverified);
+    }
+
+    fn remember_placement(&mut self, drag: DragProof) {
+        self.joints_settled = Some(SettledJoints { doc: self.doc.clone(), model: Arc::downgrade(&self.model.state()), drag });
     }
 
     /// Like [`Session::joints_placed`], and also records the solve's errors and conflicts so
@@ -5927,7 +5971,7 @@ impl Session {
             {
                 cache.doc = self.doc.clone();
             }
-            if let Some((doc, _)) = self.joints_settled.as_mut()
+            if let Some(SettledJoints { doc, .. }) = self.joints_settled.as_mut()
                 && Arc::as_ptr(doc) as usize == before_ptr
             {
                 *doc = self.doc.clone();
