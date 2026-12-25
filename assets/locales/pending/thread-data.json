@@ -17,7 +17,7 @@
     "thread.data": "Gewindedaten",
     "thread.data.angle": "Flankenwinkel",
     "thread.data.effective_length": "Nutzbare Gewindelänge (L2)",
-    "thread.data.lead": "Steigung",
+    "thread.data.lead": "Steigung je Umdrehung",
     "thread.data.major": "Außendurchmesser",
     "thread.data.minor": "Kerndurchmesser",
     "thread.data.pitch": "Steigung",
