@@ -14,7 +14,13 @@ mod trim;
 pub use trim::FreeformOffsetOutput;
 
 pub const OFFSET_TOLERANCE: f64 = 0.002;
+/// The most exact pieces of the one source of a linked offset. A trimmed offset of more
+/// ([`trim`]) is fitted as several splines.
 const MAX_PIECES: usize = 256;
+/// The most exact pieces of all the sources of a trimmed offset together. It bounds the samples,
+/// the crossing search and the proof; the certificates have [`MAX_OFFSET_WORK`] whatever the
+/// count.
+const MAX_CHAIN_PIECES: usize = 2048;
 const MAX_ASSOCIATIONS: usize = 128;
 /// The most curves one trimmed chain offset is made of, and the most sources it has.
 const MAX_CHAIN_SOURCES: usize = 512;
@@ -34,15 +40,15 @@ fn bad(message: &str) -> SketchError {
 }
 
 /// The refusal of an offset of `curves` curves with `pieces` exact pieces in all, more than
-/// [`MAX_PIECES`]: how many there are, the limit, and how to get under it.
-fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
+/// `limit`: how many there are, the limit, and how to get under it.
+fn too_many_pieces(pieces: usize, curves: usize, limit: usize) -> SketchError {
     const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
     if curves > 1 {
         bad(&format!(
-            "offset: the chain has {pieces} pieces in all, at most {MAX_PIECES} can be offset together; refit its splines with fewer points first ({REFIT}), or turn Chain off to offset one curve"
+            "offset: the chain has {pieces} pieces in all, and at most {limit} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
         ))
     } else {
-        bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
+        bad(&format!("offset: the curve has {pieces} pieces, at most {limit} can be offset; refit it with fewer points first ({REFIT})"))
     }
 }
 
@@ -463,9 +469,26 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
     // and only node refinement shrank it, so a smooth offset took 64 nodes per source
     // piece. The aligned proof measures the real distance at every split, so the nodes
     // stay as few as the tolerance allows (the trimmed offset's fit already does this).
-    let result = restricted.iter().zip(&cubics).try_for_each(|(h, c)| {
+    let result = restricted.iter().zip(&cubics).enumerate().try_for_each(|(i, (h, c))| {
         certify(h, c, d, Certificate { tolerance, align_midpoints: false }, 0, &mut budget)
             .or_else(|_| certify(h, c, d, Certificate { tolerance, align_midpoints: true }, 0, &mut budget))
+            .map_err(|error| {
+                // Each source piece contributed exactly `divisions` spans. Number the pieces
+                // from the start of the source curve, even when the offset walks it backwards.
+                let piece = i / divisions;
+                let span = if forward { piece + 1 } else { pieces.len() - piece };
+                let Some(curve) = sk.curves.get(source) else { return error };
+                let SketchError::Invalid(reason) = error else { return error };
+                let ends = if let CurveKind::Spline { pts, control: false, .. } = &curve.kind
+                    && let Some(a) = pts.get(span - 1).and_then(|i| sk.points.get(*i))
+                    && let Some(b) = pts.get(span).and_then(|i| sk.points.get(*i))
+                {
+                    format!(" (from `{}` to `{}`)", a.id, b.id)
+                } else {
+                    String::new()
+                };
+                SketchError::Invalid(format!("{reason} on span {span} of `{}`{ends}", curve.id))
+            })
     });
     *work -= allowance - budget;
     result?;
@@ -616,6 +639,11 @@ impl Sketch {
         if self.freeform_chain_offsets.len() >= MAX_ASSOCIATIONS {
             return Err(bad("too many associative trimmed chain offsets"));
         }
+        // The same bound a saved sketch is checked against, so no offset is made that cannot open.
+        let curves = sources.len().max(outputs.len());
+        if curves > MAX_CHAIN_SOURCES {
+            return Err(bad(&format!("offset: {curves} curves in one chain, at most {MAX_CHAIN_SOURCES} can be offset together; pick fewer curves")));
+        }
         let sources = sources
             .iter()
             .map(|(index, forward)| {
@@ -638,7 +666,7 @@ impl Sketch {
         let source_id = self.curves.get(source).ok_or_else(|| bad("missing offset source"))?.id.clone();
         let source_pieces = self.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
         if source_pieces > MAX_PIECES {
-            return Err(too_many_pieces(source_pieces, 1));
+            return Err(too_many_pieces(source_pieces, 1, MAX_PIECES));
         }
         let mut result = None;
         let mut failure = None;
@@ -866,6 +894,50 @@ mod tests {
             let mut reopened: Sketch = serde_json::from_str(&saved).unwrap();
             reopened.refresh_offsets().unwrap();
             assert_eq!(reopened, sk);
+        }
+    }
+
+    /// #31983: turning the fifth handle of a closed spline makes one offset span fail.
+    #[test]
+    fn a_refused_offset_names_the_spline_and_the_source_span() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> =
+            [(60., 0.), (49., 24.), (19., 38.), (-19., 38.), (-49., 24.), (-60., 0.), (-49., -24.), (-19., -38.), (19., -38.), (49., -24.)]
+                .into_iter()
+                .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+                .collect();
+        pts.push(pts[0]);
+        let source =
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        sk.add_spline_handles(source).unwrap();
+        // The rounded handle positions in the report, before turning the fifth one.
+        let positions = [
+            (60., 8.),
+            (42.17, 30.33),
+            (7.67, 40.33),
+            (-30.33, 35.67),
+            (-55.83, 17.67),
+            (-60., -8.),
+            (-42.17, -30.33),
+            (-7.67, -40.33),
+            (30.33, -35.67),
+            (55.83, -17.67),
+        ];
+        let CurveKind::Spline { handles, .. } = &sk.curves[source].kind else { panic!("fit spline") };
+        for (&handle, (x, y)) in handles.iter().zip(positions) {
+            sk.points[handle].pos = Vec2::new(x, y);
+        }
+        let fifth = handles[4];
+        sk.clone().offset_freeform(source, true, -2.0).unwrap();
+        sk.points[fifth].pos = Vec2::new(-59.0, 24.0);
+        let before = sk.clone();
+        // Both directions name the original span at the moved handle, not a subdivision
+        // number or a span counted from the opposite end of the spline.
+        for (forward, distance) in [(true, -2.0), (false, 2.0)] {
+            let error = sk.offset_freeform(source, forward, distance).unwrap_err().to_string();
+            assert_eq!(sk, before);
+            assert!(error.contains("endpoint error certificate"), "{error}");
+            assert!(error.contains("span 4 of `s1` (from `p4` to `p5`)") || error.contains("span 5 of `s1` (from `p5` to `p6`)"), "{error}");
         }
     }
 

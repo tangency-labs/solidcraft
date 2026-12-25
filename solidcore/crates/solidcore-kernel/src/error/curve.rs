@@ -187,6 +187,24 @@ pub enum CurveFailure {
     /// The offset curve's interval is not within its base curve's natural interval.
     /// The caller's curve: [`ErrorKind::InvalidInput`].
     IntervalOutsideBase,
+    /// The outer endpoints of a line join coincide within the kernel's zero or overflow,
+    /// leaving a chord of length `length` with no unit direction.
+    /// [`ErrorKind::InvalidInput`].
+    JoinChordDegenerate {
+        /// The outer-endpoint chord length (zero, sub-zero, or non-finite).
+        length: f64,
+    },
+    /// One of the curves to join has a non-finite endpoint.
+    /// [`ErrorKind::InvalidInput`].
+    JoinEndpointNonFinite,
+    /// The joined line's extended parameter interval is non-finite or not above the kernel's
+    /// zero. [`ErrorKind::InvalidInput`].
+    JoinIntervalInvalid {
+        /// The parameter extension computed for the joined curve.
+        delta_param: f64,
+        /// The resulting parameter domain length.
+        domain_len: f64,
+    },
     /// The curve to join on differs from this one by `off` in `check`, more than the
     /// tolerance `tolerance`: the two are not pieces of one curve.
     /// [`ErrorKind::NotWithinTolerance`].
@@ -204,6 +222,28 @@ pub enum CurveFailure {
     /// [`ErrorKind::NotWithinTolerance`].
     JoinOtherNotStraight {
         /// The tolerance.
+        tolerance: f64,
+    },
+    /// The joined line's refitted scale `scale` is non-finite or not positive.
+    /// [`ErrorKind::InvalidInput`].
+    JoinScaleInvalid {
+        /// The scale computed for the joined line.
+        scale: f64,
+    },
+    /// A segment or STEP interval length on a line join is non-finite or not above the
+    /// kernel's zero. [`ErrorKind::InvalidInput`].
+    JoinSegmentLengthInvalid {
+        /// The 3D length of the line being extended.
+        this_len: f64,
+        /// The 3D length of the other curve being joined.
+        other_len: f64,
+        /// The STEP parameter interval length of the line being extended.
+        step_len: f64,
+    },
+    /// The join gap tolerance `tolerance` is negative or non-finite.
+    /// [`ErrorKind::InvalidInput`].
+    JoinToleranceInvalid {
+        /// The tolerance given.
         tolerance: f64,
     },
     /// The knot `knot` the caller gave lies past the curve's last cached break.
@@ -791,6 +831,12 @@ impl CurveFailure {
             | Self::TargetDistanceMissing => SM_ERR_NULL_POINTER,
             Self::ZeroDirection(_)
             | Self::AuxiliaryAlongProjection
+            | Self::JoinChordDegenerate { .. }
+            | Self::JoinEndpointNonFinite
+            | Self::JoinIntervalInvalid { .. }
+            | Self::JoinScaleInvalid { .. }
+            | Self::JoinSegmentLengthInvalid { .. }
+            | Self::JoinToleranceInvalid { .. }
             | Self::OffsetCurveOutsideModel => SM_ERR_INVALID_INPUT,
         }
     }
@@ -800,7 +846,7 @@ impl CurveFailure {
     /// failure, the kind the status it replaced had ([`ErrorKind::Failed`],
     /// [`ErrorKind::Missing`], [`ErrorKind::InvalidInput`]), named per variant;
     /// [`ErrorKind::StageFailed`] for a stage that failed, reviewed or not, a defect;
-    /// [`ErrorKind::PortInvariant`] for a piece outside its span, a port invariant broken;
+    /// [`ErrorKind::StageFailed`] for a piece outside its span, a stage the kernel got wrong;
     /// [`ErrorKind::InvalidInput`] for a check of the caller's argument or curve,
     /// [`ErrorKind::Unsupported`] for what the routine does not do,
     /// [`ErrorKind::Degenerate`] for a curve, arc or offset with no extent to work on,
@@ -835,6 +881,12 @@ impl CurveFailure {
             | Self::CurveNodeWithoutChild
             | Self::CurveNodeWithoutData
             | Self::IntervalOutsideBase
+            | Self::JoinChordDegenerate { .. }
+            | Self::JoinEndpointNonFinite
+            | Self::JoinIntervalInvalid { .. }
+            | Self::JoinScaleInvalid { .. }
+            | Self::JoinSegmentLengthInvalid { .. }
+            | Self::JoinToleranceInvalid { .. }
             | Self::KnotPastBreaks { .. }
             | Self::LineDistanceNotAboveTolerance { .. }
             | Self::NoEvaluationSlots
@@ -886,8 +938,9 @@ impl CurveFailure {
             | Self::StartsApart { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
             Self::Missing(_) => ErrorKind::Missing,
-            Self::PieceOutsideSpan { .. } => ErrorKind::PortInvariant,
-            Self::StageFailed | Self::Defect { .. } => ErrorKind::StageFailed,
+            Self::PieceOutsideSpan { .. } | Self::StageFailed | Self::Defect { .. } => {
+                ErrorKind::StageFailed
+            }
             Self::TargetDidNotDrop => ErrorKind::NotFound,
         }
     }
@@ -975,7 +1028,13 @@ impl CurveFailure {
             | Self::ZeroDirection(_)
             | Self::ZeroScale { .. }
             | Self::ZeroTangent { .. } => true,
-            Self::LengthBelowFloor { .. }
+            Self::JoinChordDegenerate { .. }
+            | Self::JoinEndpointNonFinite
+            | Self::JoinIntervalInvalid { .. }
+            | Self::JoinScaleInvalid { .. }
+            | Self::JoinSegmentLengthInvalid { .. }
+            | Self::JoinToleranceInvalid { .. }
+            | Self::LengthBelowFloor { .. }
             | Self::LengthPastPieceCap { .. }
             | Self::LengthNotEnclosed { .. }
             | Self::PieceOutsideSpan { .. }
@@ -1143,6 +1202,20 @@ impl core::fmt::Display for CurveFailure {
                 f,
                 "the offset circle's radius would be {offset_radius:e}, below zero by more than the tolerance {tolerance:e}"
             ),
+            Self::JoinChordDegenerate { length } => write!(
+                f,
+                "the joined line's outer endpoints give a degenerate chord of length {length:e}"
+            ),
+            Self::JoinEndpointNonFinite => {
+                f.write_str("a curve to join has a non-finite endpoint")
+            }
+            Self::JoinIntervalInvalid {
+                delta_param,
+                domain_len,
+            } => write!(
+                f,
+                "the joined line's parameter extension {delta_param:e} gives an invalid domain length {domain_len:e}"
+            ),
             Self::JoinOtherKind => {
                 f.write_str("the curve to join on is not of this curve's kind")
             }
@@ -1157,6 +1230,21 @@ impl core::fmt::Display for CurveFailure {
             Self::JoinOtherNotStraight { tolerance } => write!(
                 f,
                 "the curve to join on is not straight within the tolerance {tolerance:e}"
+            ),
+            Self::JoinScaleInvalid { scale } => {
+                write!(f, "the joined line's refitted scale {scale:e} is not valid")
+            }
+            Self::JoinSegmentLengthInvalid {
+                this_len,
+                other_len,
+                step_len,
+            } => write!(
+                f,
+                "the line join has an invalid length (this={this_len:e}, other={other_len:e}, step={step_len:e})"
+            ),
+            Self::JoinToleranceInvalid { tolerance } => write!(
+                f,
+                "the join tolerance {tolerance:e} is not finite and non-negative"
             ),
             Self::OffsetWithoutBase => f.write_str("the offset curve has no base curve"),
             Self::NoOffsetDirection { t } => write!(
@@ -1288,6 +1376,15 @@ mod tests {
     /// recorded with (#21871).
     #[test]
     fn curve_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            CurveFailure::PieceOutsideSpan {
+                a: 0.0,
+                b: 2.0,
+                span_start: 0.0,
+                span_end: 1.0,
+            },
+            ErrorKind::StageFailed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (CurveFailure::Failed("x"), ErrorKind::Failed),
             (CurveFailure::InfiniteTangent { t: 0.25 }, ErrorKind::Failed),
@@ -1446,6 +1543,19 @@ mod tests {
             assert_eq!(e.to_string(), text);
             assert_eq!(e.curve_failure(), Some(&refusal));
         }
+        // solidcore-side port failure, and it replaced no status either
+        let piece = CurveFailure::PieceOutsideSpan {
+            a: 0.0,
+            b: 2.0,
+            span_start: 0.0,
+            span_end: 1.0,
+        };
+        let e = Failure::new("curve::length_bound", piece).into_error();
+        assert_eq!(e.sm_status(), Some(SM_ERR));
+        assert_eq!(e.kind(), ErrorKind::StageFailed);
+        assert!(!piece.replaces_upstream_status());
+        assert!(e.is_defect() && !e.is_refusal());
+        assert!(!e.is_port_failure());
     }
 
     /// The named causes keep the status of the phrase they replace, and `upstream_status`
@@ -1819,6 +1929,50 @@ mod tests {
             .to_string(),
             "curve::op: 4 derivatives were asked, more than the 3 the routine evaluates"
         );
+    }
+
+    /// Solidcore's own join-input guards report typed `InvalidInput` records with
+    /// `SM_ERR_INVALID_INPUT` and no upstream status (they replaced none).
+    #[test]
+    fn join_validation_causes_report_typed_invalid_input() {
+        let cases = [
+            CurveFailure::JoinToleranceInvalid { tolerance: -1.0 },
+            CurveFailure::JoinEndpointNonFinite,
+            CurveFailure::JoinChordDegenerate { length: 0.0 },
+            CurveFailure::JoinSegmentLengthInvalid {
+                this_len: 0.0,
+                other_len: 1.0,
+                step_len: 1.0,
+            },
+            CurveFailure::JoinIntervalInvalid {
+                delta_param: f64::INFINITY,
+                domain_len: f64::INFINITY,
+            },
+            CurveFailure::JoinScaleInvalid { scale: 0.0 },
+        ];
+        for cause in cases {
+            let e = SolidError::curve("curve::line::join_with", cause);
+            assert_eq!(e.sm_status(), Some(SM_ERR_INVALID_INPUT), "{cause:?}");
+            assert_eq!(e.upstream_status(), None, "{cause:?}");
+            assert_eq!(super::super::upstream_status(&e), None, "{cause:?}");
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{cause:?}");
+            assert!(!cause.replaces_upstream_status(), "{cause:?}");
+            assert!(!e.is_defect(), "{cause:?}");
+            assert!(e.is_status_answer(), "{cause:?}");
+            assert_eq!(e.curve_failure(), Some(&cause));
+            assert!(!e.to_string().is_empty(), "{cause:?}");
+        }
+        let nan_err = SolidError::curve(
+            "curve::line::join_with",
+            CurveFailure::JoinToleranceInvalid {
+                tolerance: f64::NAN,
+            },
+        );
+        assert_eq!(nan_err.sm_status(), Some(SM_ERR_INVALID_INPUT));
+        assert!(matches!(
+            nan_err.curve_failure(),
+            Some(CurveFailure::JoinToleranceInvalid { tolerance }) if tolerance.is_nan()
+        ));
     }
 
     /// The curve routines describe their failures: their library code builds no bare

@@ -188,12 +188,25 @@ pub trait Curves: Backend {
     /// Sample `curve` over `interval` (or its natural range when `None`) at `distance` arc length
     /// from its start (or from its end when `from_end` is `true`).
     fn point_at_arc_length(&self, curve: &Curve, interval: Option<[f64; 2]>, from_end: bool, distance: f64) -> Result<CurveSample, CurveRefused>;
+    /// `curve`'s arc length over `interval` (or its natural range when `None`) and the point
+    /// halfway along it, as [`Curves::arc_length`] and [`Curves::point_at_arc_length`] give
+    /// them. `None` where either refuses, the length is not finite and positive, or the point
+    /// is not finite.
+    fn length_and_midpoint(&self, curve: &Curve, interval: Option<[f64; 2]>) -> Option<(f64, [f64; 3])>;
     /// `curve` at the parameter `t`, differentiated as far as `order` asks, exactly: closed form
     /// on a line or conic, the basis functions' own on a spline (weights divided out), the
     /// segment's on a polyline. `None` where it has no such value there: `t` not finite, a
     /// vanishing tangent ([`CurveOrder::Jet`]), a traced intersection's derivative
     /// ([`CurveOrder::Velocity`]). Refused where the kernel cannot evaluate the record.
     fn curve_at(&self, curve: &Curve, t: f64, order: CurveOrder) -> Result<Option<CurveAt>, CurveRefused>;
+    /// `curve`'s point and its derivatives up to `order` (at most the fourth) at the parameter `t`,
+    /// in its own parameter (element `k` the `k`-th), exactly: closed form on a line or conic, the
+    /// basis functions' own on a spline (weights divided out), straight on a polyline's segment.
+    /// `None` where it has no such value: `t` not finite, an order above the fourth, a traced
+    /// intersection past its first derivative. Where `t` is a spline's knot, `below` takes the
+    /// knot span that ends there (the curve arriving at `t`: for a piece of it that ends at `t`),
+    /// else the one that starts there. Refused where the kernel cannot evaluate the record.
+    fn curve_derivatives(&self, curve: &Curve, t: f64, order: usize, below: bool) -> Result<Option<Vec<Vec3>>, CurveRefused>;
     /// What a fit spline of cubic `pieces` certifies against the points `near` its fit points.
     fn fit_spline_bounds(&self, pieces: &[[[f64; 3]; 4]], near: &[(usize, [f64; 3])]) -> Result<FitSplineBounds, CurveRefused>;
     /// How far apart the spline curves `a` and `b` are at the same parameter, at most, over their

@@ -94,7 +94,9 @@ pub struct PlainPoint(pub Vec2);
 
 impl<'de> Deserialize<'de> for PlainPoint {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        params::vec2(&Value::deserialize(d)?).map(PlainPoint).ok_or_else(|| D::Error::custom("must be a point [x, y]"))
+        params::vec2(&Value::deserialize(d)?)
+            .map(PlainPoint)
+            .ok_or_else(|| D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -208,7 +210,11 @@ impl<'de> Deserialize<'de> for PointOrSnap {
             };
             return if coordinate(x) && coordinate(y) { Ok(PointOrSnap(v)) } else { Err(D::Error::custom(whole(POINT_MUST))) };
         }
-        if params::vec2(&v).is_some() { Ok(PointOrSnap(v)) } else { Err(D::Error::custom("must be a point [x, y]")) }
+        if params::vec2(&v).is_some() {
+            Ok(PointOrSnap(v))
+        } else {
+            Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
+        }
     }
 }
 
@@ -317,7 +323,7 @@ fn size_form(v: &Value, key: &str) -> Result<(), String> {
         Value::Number(n) if n.as_f64().and_then(params::finite).is_some() => Ok(()),
         Value::String(_) if params::expr(&json!({ "v": v }), "v").is_some() => Ok(()),
         Value::String(_) => Err(format!("`{key}` {}", params::expr_problem(Some(v)))),
-        _ => Err(format!("`{key}` must be a number")),
+        _ => Err(format!("`{key}` {}", params::number_problem(Some(v)))),
     }
 }
 
@@ -416,6 +422,11 @@ pub struct PointParams {
     /// An id for the point. Default: one of the sketch's own. Ignored when `point` is a snap.
     /// The point keeps it when it lands on an existing point: it is never merged into that point.
     /// With `connect` on and a point not placed by expressions, it is made coincident with it.
+    /// An `id` that names a point already held in place (fixed, placed by expressions, or with a
+    /// Fix constraint; not the origin or a projection) puts that point at `point`, or on its
+    /// expressions, instead of drawing one: it keeps its id and its constraints. That point is
+    /// not joined to a point it lands on, whatever `connect` says, and plain numbers take its
+    /// expressions off and leave it fixed there.
     #[serde(default)]
     pub id: Option<DrawId>,
     /// Join the new point to an existing point it lands exactly on (the origin too): merged into
@@ -437,7 +448,7 @@ pub struct CircleCenterParams {
     /// The centre. A point's id or `{ref}` makes that point the centre, so the circle follows it.
     pub center: SnapPoint,
     /// The radius, in mm: a number, or an expression over the design's parameters, which makes
-    /// the radius a dimension driven by them. Wins over `diameter`. Give one of the two.
+    /// the radius a dimension driven by them. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<CircleRadius>,
     /// The diameter, in mm, as `radius` is given. Used when `radius` is not.
@@ -716,7 +727,7 @@ impl<'de> Deserialize<'de> for CornerPoint {
         if typed {
             return crate::cmd::point_arg_form(&v, false).map(|()| CornerPoint(v)).map_err(|why| D::Error::custom(whole(why)));
         }
-        Err(D::Error::custom("must be a point [x, y]"))
+        Err(D::Error::custom("must be a point [x, y] of numbers (each below 1e9 in size)"))
     }
 }
 
@@ -782,7 +793,8 @@ pub struct PlainNumber(pub f64);
 
 impl<'de> Deserialize<'de> for PlainNumber {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        Value::deserialize(d)?.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom("must be a number"))
+        let v = Value::deserialize(d)?;
+        v.as_f64().and_then(params::finite).map(PlainNumber).ok_or_else(|| D::Error::custom(params::number_problem(Some(&v))))
     }
 }
 
@@ -966,8 +978,7 @@ pub struct PolygonInscribedParams {
     /// design's parameters fixes the centre where they put it, so the polygon follows them. A
     /// point's id or a snap is not taken.
     pub center: CornerPoint,
-    /// The distance from the centre to each corner, in mm. Positive. Wins over `diameter`. Give
-    /// one of the two.
+    /// The distance from the centre to each corner, in mm. Positive. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<PlainNumber>,
     /// Twice the distance from the centre to each corner, in mm. Used when `radius` is not.
@@ -999,7 +1010,7 @@ pub struct PolygonCircumscribedParams {
     pub center: CornerPoint,
     /// The distance from the centre to the middle of each side, in mm: a number, or an
     /// expression over the design's parameters, which makes the size a dimension driven by them
-    /// so the polygon follows them. Positive. Wins over `diameter`. Give one of the two.
+    /// so the polygon follows them. Positive. Give one of the two. Given both, they must name the same size (the diameter twice the radius, to 1e-4 of it) or the call is refused; a number beside an expression is not compared and `radius` is used.
     #[serde(default)]
     pub radius: Option<CircleRadius>,
     /// Twice the distance from the centre to the middle of each side (the width across flats), in

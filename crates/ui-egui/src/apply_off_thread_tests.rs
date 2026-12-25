@@ -89,6 +89,31 @@ fn ok_computes_off_the_window_thread_saying_so_then_applies() {
 }
 
 #[test]
+fn pipe_keeps_its_path_while_ok_computes() {
+    let mut h = Harness::new();
+    let mut sketch = || {
+        let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[0,40]],"ids":["path"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        id
+    };
+    let (first, second) = (sketch(), sketch());
+    h.app.start("solid.pipe");
+    assert!(crate::browser::pick_sketch_into_dialog(&mut h.app, first));
+    let prepared = result(&h);
+    let finish = hold_result(&mut h, false);
+    h.app.viewport.hover =
+        Some(crate::viewport::Hit::SketchCurve { sketch: first, id: "path".into(), straight: true, point: cad_values::Vec3::ZERO, ink_frame: None });
+    assert!(!crate::sketch_modify_ui::double_click_entities(&mut h.app));
+    assert!(!crate::browser::pick_sketch_into_dialog(&mut h.app, second));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [crate::selection::curve_pick("path", first, None)]);
+    finish.send(prepared).ok().unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn cancel_while_computing_applies_nothing() {
     let mut h = square_on_a_block();
     let prepared = result(&h);
@@ -646,6 +671,150 @@ fn a_result_warmed_for_a_new_display_quality_is_adopted_while_another_window_dra
     h.step(&json!({"expect":{"bodies":1,"volume":13000}})).unwrap();
 }
 
+/// The open design in tab `tab`.
+fn slot(h: &mut Harness, tab: u64) -> &mut crate::documents::DocSlot {
+    h.app.docs.slot_for_tab_mut(tab).expect("the first design's tab")
+}
+
+/// The desktop app, an agent's design change running here, with a 10 mm box in a tab that went
+/// to the background with its SMLib checks running. Its document id, tab and revision, the closure
+/// that ends the checks, and the channel the agent's requests come on. Only the test ends the
+/// checks: a frame that waits for them on the window thread hangs, and the test runner's timeout
+/// fails the test.
+fn a_background_design_being_checked()
+-> (Harness, String, u64, serde_json::Value, Box<dyn FnOnce() + Send>, std::sync::mpsc::Sender<crate::ControlRequest>) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = false;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let doc_a = h.app.session.document_id.clone();
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.frames(1);
+    assert_ne!(h.app.session.document_id, doc_a);
+    let before = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    // Boxed: the closure is `'static`, but it comes from a borrow of the harness, which an
+    // `impl FnOnce` returned from here could not name.
+    let end: Box<dyn FnOnce() + Send> = Box::new(slot(&mut h, tab_a).session.model.running_feature_checks_for_tests(Duration::ZERO));
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    (h, doc_a, tab_a, before, end, tx)
+}
+
+/// An agent's design change on the background design `doc`: a second, separate 5 mm box.
+fn second_box(doc: &str) -> (crate::ControlRequest, std::sync::mpsc::Receiver<serde_json::Value>) {
+    crate::ControlRequest::new(
+        "engine.execute",
+        json!({
+            "document": doc,
+            "command": "solid.box",
+            "params": {"corner": [20, 0, 0], "length": 5, "width": 5, "height": 5, "operation": "new_body"}
+        }),
+    )
+}
+
+/// Frames until `reply` comes.
+fn frames_until_answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value>) -> serde_json::Value {
+    for _ in 0..3000 {
+        h.frames(1);
+        if let Ok(got) = reply.try_recv() {
+            return got;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("not answered once the check ended")
+}
+
+/// Like #29136, for a design in a tab in the background: the agent's requests on it that come
+/// while that design's SMLib checks run (it went to the background with them running) wait for
+/// them held in its tab's queue, not on the window thread. Frames return with the check still
+/// running and nothing answered; once it ends, the requests run in the order they came, with the
+/// answers they got when the window waited, every feature checked.
+#[test]
+fn requests_for_a_background_tab_wait_held_for_its_running_feature_checks() {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let revision = || json!({"document": doc_a, "command": "document.revision", "params": {}});
+    let (first_read, first_reply) = crate::ControlRequest::new("engine.execute", revision());
+    let (change, change_reply) = second_box(&doc_a);
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", revision());
+    for req in [first_read, change, read] {
+        tx.send(req).unwrap();
+    }
+    h.frames(2);
+    assert!(slot(&mut h, tab_a).session.model.checking_features(), "no frame waited for the background design's check");
+    assert!(
+        first_reply.try_recv().is_err() && change_reply.try_recv().is_err() && read_reply.try_recv().is_err(),
+        "nothing answered before the check ends"
+    );
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 3, "the requests wait held in the tab's queue");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 1, "the design is as it was");
+    end();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let first_got = first_reply.try_recv().expect("the first read was answered");
+    let change_got = change_reply.try_recv().expect("the design change was answered");
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert!(slot(&mut h, tab_a).jobs.chat_jobs.held.is_empty());
+    assert_eq!(first_got["ok"], true, "{first_got}");
+    assert_eq!(first_got["result"], before, "the first read came before the change");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2);
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+    assert_ne!(h.app.session.document_id, doc_a, "the shown tab stayed");
+}
+
+/// A design change held for a background design's checks, the checks ended before a frame has run
+/// it, then the agent's read `command` on that design. The app, the design's tab, its revision
+/// before the change and the read's answer, the change answered before it.
+fn a_read_after_a_change_held_for_the_checks(command: &str, params: serde_json::Value) -> (Harness, u64, serde_json::Value, serde_json::Value) {
+    let (mut h, doc_a, tab_a, before, end, tx) = a_background_design_being_checked();
+    let (change, change_reply) = second_box(&doc_a);
+    tx.send(change).unwrap();
+    h.frames(2);
+    assert!(change_reply.try_recv().is_err(), "the design change waits for the check");
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1);
+    // The checks end, as a frame finds them, before the read comes.
+    end();
+    slot(&mut h, tab_a).session.settle_feature_checks(true);
+    assert!(!slot(&mut h, tab_a).session.model.checking_features());
+    assert_eq!(slot(&mut h, tab_a).jobs.chat_jobs.held.len(), 1, "no frame has run the design change yet");
+    let (read, read_reply) = crate::ControlRequest::new("engine.execute", json!({"document": doc_a, "command": command, "params": params}));
+    tx.send(read).unwrap();
+    let read_got = frames_until_answered(&mut h, &read_reply);
+    let change_got = change_reply.try_recv().expect("the design change was answered before the read");
+    assert_eq!(change_got["ok"], true, "{change_got}");
+    assert_eq!(slot(&mut h, tab_a).session.model.state().bodies.len(), 2, "the second box is in");
+    (h, tab_a, before, read_got)
+}
+
+/// A design change held for a background design's checks keeps its place once they end: a read
+/// that comes before a frame has run it waits behind it in the tab's queue and reads the design
+/// changed, as when the window waited for the checks.
+#[test]
+fn a_read_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (mut h, tab_a, before, read_got) = a_read_after_a_change_held_for_the_checks("document.revision", json!({}));
+    let after = slot(&mut h, tab_a).session.execute("document.revision", &json!({})).unwrap();
+    assert_ne!(after, before);
+    assert_eq!(read_got["ok"], true, "{read_got}");
+    assert_eq!(read_got["result"], after, "the read came after the change and read it");
+}
+
+/// The same for a read answered on a copy of the design (`model.faces`): it waits behind the held
+/// change too, so the copy it reads has the second box.
+#[test]
+fn a_read_on_a_copy_after_a_change_held_for_a_background_tabs_checks_reads_the_change() {
+    let (_h, _tab_a, _before, read_got) = a_read_after_a_change_held_for_the_checks("model.faces", json!({"body": "Body2"}));
+    assert_eq!(read_got["ok"], true, "the read found the second box's body: {read_got}");
+    assert_eq!(read_got["result"]["body"], "Body2", "{read_got}");
+    let areas: Vec<f64> = read_got["result"]["faces"].as_array().expect("its faces").iter().filter_map(|f| f["area"].as_f64()).collect();
+    assert!(areas.len() == 6 && areas.iter().all(|a| (a - 25.0).abs() < 1e-6), "the six 5 x 5 faces of the second box: {areas:?}");
+}
+
 /// #2698: Section Stack fits a sketch for every plane, which takes seconds on a large scan, so OK
 /// computes it beside the window though the dialog has no live preview, and adopts it as one
 /// undo step.
@@ -891,6 +1060,43 @@ fn answered(h: &mut Harness, reply: &std::sync::mpsc::Receiver<serde_json::Value
         std::thread::sleep(Duration::from_millis(10));
     }
     reply.try_recv().expect("answered")
+}
+
+/// #13480: the reported plate must be built beside the window, including adoption of each
+/// successive modelled thread. Count evaluations on the window instead of timing frames.
+/// Priming reuses feature results while still visiting the timeline. The cumulative
+/// recomputed counter counts actual feature builds, unlike Progress::features(), which
+/// counts visits even when a primed result supplies the exact geometry.
+#[test]
+fn four_modelled_plate_threads_do_not_evaluate_on_the_window() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.preferences.agent_off_thread = true;
+    let mut commands = vec![("solid.box", json!({"length": "60", "width": "40", "height": "5"}))];
+    for (x, y) in [(15, 10), (45, 10), (15, 30), (45, 30)] {
+        commands.push(("solid.hole", json!({"position": [x, y, 5], "diameter": "5"})));
+    }
+    for (x, y) in [(12.5, 10), (42.5, 10), (12.5, 30), (42.5, 30)] {
+        commands.push(("solid.thread", json!({"face": [x, y, 2.5], "designation": "M6", "modeled": true})));
+    }
+    for (index, (command, params)) in commands.into_iter().enumerate() {
+        let built_before = h.app.session.model.recomputed;
+        {
+            let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"command": command, "params": params}));
+            assert!(req.ticket.take());
+            let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+            assert!(left.is_none(), "{command} computes beside the window");
+            let response = answered(&mut h, &reply);
+            assert_eq!(response["ok"], true, "{command}: {response}");
+        }
+        // Model::evaluate increments recomputed only on a cache/primed miss that builds
+        // a feature. Progress counts every timeline visit, so its nonzero count cannot
+        // establish window-thread geometry work. No feature needs rebuilding on adoption.
+        assert_eq!(h.app.session.model.recomputed, built_before, "{command}: adoption must reuse the worker's geometry");
+        assert_eq!(h.app.session.doc.features.len(), index + 1);
+    }
+    h.step(&json!({"expect": {"bodies": 1}})).unwrap();
 }
 
 /// A reply without its times (`ms`, `*_ms`), which differ from one run to the next.
@@ -1257,14 +1463,15 @@ fn a_timed_batch_of_readings_is_answered_beside_the_window() {
 /// window too, as there.
 #[test]
 fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let arm = base.assembly.joints[0].id;
     let request = |document: &str| {
-        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
-        let mut request = timed_readings(slide, "timings");
+        let sweep = json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30});
+        let mut request = timed_readings(sweep, "timings");
         request["document"] = json!(document);
         request
     };
-    let (mut h, tx, document) = mechanism_behind(true);
-    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
     let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
     tx.send(req).unwrap();
     h.app.drain_control(&h.ctx);
@@ -1346,4 +1553,499 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(untimed(&acted["result"]), untimed(&at_once["result"]));
     assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
+}
+
+/// An agent's `engine.batch` sent through the control channel, run as `run_control` runs it: at
+/// once on the window thread in a headless app (`apply_off_thread` unset), otherwise with the save
+/// it ends with written on the save worker, as that save sent alone is (#29137). Its reply.
+fn batch_ending_with_a_save(h: &mut Harness, steps: serde_json::Value, off_thread: bool) -> serde_json::Value {
+    h.app.apply_off_thread = off_thread.then_some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps, "param_check": "warn"}));
+    h.app.run_control(&h.ctx, req);
+    if off_thread {
+        // The steps before the save ran here. The save is under way on the worker, and only the
+        // window's tick takes it up and answers the batch.
+        assert_eq!(h.app.saving.as_ref().map(crate::save_job::Saving::command), Some("file.save"), "the save is written on the worker");
+        assert!(reply.try_recv().is_err(), "answered once the save is taken up");
+        crate::save_job::tick(&mut h.app, true);
+    }
+    assert!(h.app.saving.is_none());
+    reply.try_recv().expect("the batch is answered")
+}
+
+/// A batch's reply, status line (text, error) and last echo, and whether the design is unsaved,
+/// with the file it saved to written `<file>`.
+type LeftByBatch = (serde_json::Value, Option<(String, bool)>, Option<String>, bool);
+
+fn left_by_batch(h: &Harness, reply: &serde_json::Value, path: &std::path::Path) -> LeftByBatch {
+    let path = path.to_string_lossy();
+    let named = |text: &str| text.replace(path.as_ref(), "<file>");
+    let mut reply = reply.clone();
+    if let Some(save) = reply.pointer_mut("/result/results/1")
+        && save.get("path").and_then(serde_json::Value::as_str) == Some(path.as_ref())
+    {
+        save["path"] = json!("<file>");
+    }
+    if let Some(err) = reply.pointer_mut("/result/failed/error")
+        && let Some(s) = err.as_str()
+    {
+        *err = json!(named(s));
+    }
+    let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
+    (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
+}
+
+/// The entries of two `.sc` files that differ, apart from the saved model's manifest
+/// (`cache/model.json`), which two saves by the same path already write differently (#28896).
+/// Both files have the same entries.
+fn sc_entries_differing(a: &std::path::Path, b: &std::path::Path) -> Vec<String> {
+    use std::io::Read as _;
+    let entries = |path: &std::path::Path| {
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(path).unwrap())).unwrap();
+        (0..zip.len())
+            .map(|i| {
+                let mut entry = zip.by_index(i).unwrap();
+                let name = entry.name().unwrap().into_owned();
+                let mut bytes = Vec::new();
+                entry.read_to_end(&mut bytes).unwrap();
+                (name, bytes)
+            })
+            .collect::<std::collections::BTreeMap<String, Vec<u8>>>()
+    };
+    let (a, b) = (entries(a), entries(b));
+    assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>(), "the same entries");
+    a.iter().filter(|(name, bytes)| name.as_str() != "cache/model.json" && b.get(*name) != Some(*bytes)).map(|(name, _)| name.clone()).collect()
+}
+
+/// An agent's batch that sets the design's properties and then saves it held the window while
+/// the file was written, 3.5 to 4.7 s on a large assembly: a `file.save` sent alone is written on
+/// the save worker (#29137), but one ending a batch was written on the window thread. The steps
+/// before the save still run here; the save is now written on the worker, and the batch is
+/// answered once it is taken up, with the reply, file, design, history, echo and status line of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_ending_with_a_save_writes_it_on_the_save_worker() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    // The design gets its name and a file; each batch below writes it again to another file.
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    let worker_left = left_by_batch(&h, &worker, &worker_file);
+    assert_eq!(h.app.session.path.as_deref(), worker_file.to_str());
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    // The same batch from the same design, at once on the window thread.
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+    let here_left = left_by_batch(&h, &here, &here_file);
+    assert_eq!(worker["ok"], true, "{worker}");
+    assert_eq!(worker["result"]["completed"], 2, "{worker}");
+    assert_eq!(worker["param_check"], "warn", "{worker}");
+    assert_eq!(worker_left, here_left);
+    assert!(!worker_left.3, "saved");
+    assert_eq!(h.app.session.doc.to_json(), doc);
+    assert_eq!(h.app.session.undo.len(), history);
+    assert_eq!(sc_entries_differing(&worker_file, &here_file), Vec::<String>::new());
+}
+
+/// A batch whose save, written on the save worker, fails answers as the batch run at once on the
+/// window thread: failed at the save's step, its design back at the batch's checkpoint, nothing
+/// written, and the same status line and echo.
+#[test]
+fn a_batch_whose_save_fails_on_the_save_worker_rolls_back_as_on_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-100"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    let here = batch_ending_with_a_save(&mut h, steps.clone(), false);
+    let here_left = left_by_batch(&h, &here, &bad);
+    let (doc, history) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    h.app.status = None;
+    let worker = batch_ending_with_a_save(&mut h, steps, true);
+    assert_eq!(worker["result"]["failed"]["index"], 1, "{worker}");
+    assert_eq!(worker["result"]["rolled_back"], true, "{worker}");
+    assert_eq!(left_by_batch(&h, &worker, &bad), here_left);
+    assert!(here_left.1.as_ref().is_some_and(|(_, error)| *error), "{here_left:?}");
+    assert_eq!(h.app.session.doc.to_json(), doc, "back at the checkpoint, as at once");
+    assert_eq!(h.app.session.undo.len(), history);
+    assert!(!bad.exists());
+}
+
+#[test]
+fn a_batch_save_preserves_design_also_export_and_error_as_on_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.app.run("document.metadata.set", json!({"key": "also_export", "value": ["stl"]})).unwrap();
+    let file = |h: &Harness, folder: &str| {
+        let dir = h.dir.join(folder);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("Plate.sc")
+    };
+    h.app.run("file.save", json!({"path": file(&h, "first")})).unwrap();
+    let steps = |path: &std::path::Path| {
+        json!([
+            {"command": "document.metadata.set", "params": {"values": {"part_number": "P-101"}}},
+            {"command": "file.save", "params": {"path": path}},
+        ])
+    };
+    let (worker_file, here_file) = (file(&h, "worker"), file(&h, "here"));
+    let worker = batch_ending_with_a_save(&mut h, steps(&worker_file), true);
+    assert!(h.app.also_exports.is_empty(), "worker batch must write also_export inline, not start after_save twice");
+    assert!(worker_file.with_extension("stl").is_file(), "STL export must exist when batch save answers");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let here = batch_ending_with_a_save(&mut h, steps(&here_file), false);
+
+    let norm_export = |v: &serde_json::Value, dir: &std::path::Path| -> serde_json::Value {
+        let unquote = |p: std::path::PathBuf| {
+            let j = serde_json::to_string(&p).unwrap();
+            j[1..j.len() - 1].to_string()
+        };
+        let s = v.to_string().replace(&unquote(dir.join("Plate.sc")), "<sc>").replace(&unquote(dir.join("Plate.stl")), "<stl>");
+        serde_json::from_str(&s).unwrap()
+    };
+    let w_save = &worker["result"]["results"][1];
+    let h_save = &here["result"]["results"][1];
+    assert!(w_save["also_exported"].as_array().is_some_and(|a| !a.is_empty()), "{worker}");
+    assert_eq!(norm_export(w_save, worker_file.parent().unwrap()), norm_export(h_save, here_file.parent().unwrap()));
+
+    // Directory blocking the STL export path reports `also_exported[0].error` identically to inline.
+    let worker_bad = file(&h, "worker_bad");
+    std::fs::create_dir_all(worker_bad.with_extension("stl")).unwrap();
+    let here_bad = file(&h, "here_bad");
+    std::fs::create_dir_all(here_bad.with_extension("stl")).unwrap();
+    let wb_reply = batch_ending_with_a_save(&mut h, steps(&worker_bad), true);
+    h.app.run("edit.undo", json!({})).unwrap();
+    let hb_reply = batch_ending_with_a_save(&mut h, steps(&here_bad), false);
+    assert!(wb_reply["result"]["results"][1]["also_exported"][0]["error"].as_str().is_some_and(|e| !e.is_empty()), "{wb_reply}");
+    assert_eq!(
+        norm_export(&wb_reply["result"]["results"][1], worker_bad.parent().unwrap()),
+        norm_export(&hb_reply["result"]["results"][1], here_bad.parent().unwrap()),
+    );
+}
+
+#[test]
+fn a_batch_whose_save_fails_rolls_back_even_when_file_load_is_queued() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.preferences.agent_off_thread = true;
+    h.app.preferences.file_operations_wait = true;
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    let other_file = h.dir.join("other.sc");
+    h.app.run("file.save", json!({"path": other_file})).unwrap();
+    let before_doc = h.app.session.doc.to_json();
+    let before_history = h.app.session.undo.len();
+
+    let bad = h.dir.join("missing").join("Plate.sc");
+    let steps = json!([
+        {"command": "document.metadata.set", "params": {"values": {"part_number": "P-202"}}},
+        {"command": "file.save", "params": {"path": bad}},
+    ]);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    let (req, reply) = crate::control::ControlRequest::new("engine.batch", json!({"commands": steps}));
+    h.app.run_control(&h.ctx, req);
+    assert!(h.app.saving.is_some());
+
+    // Queue a file load while the batch's save is in flight (`file_operations_wait` holds it).
+    crate::file_load::begin(&mut h.app, other_file.to_str().unwrap(), false);
+    assert!(h.app.file_load.busy(), "load queued while save is in flight");
+
+    crate::save_job::tick(&mut h.app, true);
+    let got = reply.try_recv().expect("batch answers after save fails");
+    assert_eq!(got["result"]["rolled_back"], json!(true), "{got}");
+    assert_eq!(h.app.session.doc.to_json(), before_doc);
+    assert_eq!(h.app.session.undo.len(), before_history);
+    assert!(h.app.file_load.busy(), "queued load stays queued after rollback");
+}
+
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not or hidden
+/// for that picture only, and of a design in a background tab: the desktop app draws it beside
+/// the window. The frames that take it answer nothing, the render waiting beside the window; its
+/// answer, once in, is the one the window gave drawing it itself, and so is its picture.
+#[test]
+fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let undo = h.app.session.undo.len();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    // The reply without the file it names.
+    let unnamed = |mut v: Value| {
+        if let Some(r) = v.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("path");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("path");
+        }
+        v
+    };
+    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
+    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
+    let cases = [
+        ("active", json!({})),
+        ("labelled", json!({"labels": "bodies"})),
+        ("hidden", json!({"hide": ["Body1"]})),
+        ("background", json!({"document": design})),
+    ];
+    for (case, extra) in cases {
+        if case == "background" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let ask = |name: &str| {
+            let mut p = json!({"path": dir.join(format!("{case}-{name}.png")).to_string_lossy(), "width": 32, "height": 32});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            p
+        };
+        for attempt in 0.. {
+            let drawn_by = renderer();
+            // Drawn on the window's thread, in the frame that takes it, as before.
+            h.app.apply_off_thread = None;
+            h.app.apply_gate = None;
+            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+            tx.send(req).unwrap();
+            h.frames(1);
+            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+            // The desktop app, the render held beside the window until the test lets it go on.
+            h.app.apply_off_thread = Some(Duration::ZERO);
+            let (go_on, gate) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+            tx.send(req).unwrap();
+            h.frames(2);
+            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+            go_on.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let beside = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            h.app.apply_gate = None;
+            if renderer() != drawn_by && attempt < 5 {
+                continue;
+            }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
+            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
+            break;
+        }
+        if case == "hidden" {
+            // Left out of that picture only: the design still shows it, with no undo step.
+            let picture = |case: &str| std::fs::read(dir.join(format!("{case}-here.png"))).unwrap();
+            assert!(picture("hidden") != picture("active"), "the hidden body is drawn");
+            assert!(h.app.session.body_visible("Body1") && h.app.session.undo.len() == undo, "{:?}", h.app.session.visibility.hidden_bodies);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
+}
+
+/// Frames until nothing computes off the window thread (a few seconds at most).
+fn until_computed(h: &mut Harness) {
+    for _ in 0..1000 {
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.frames(1);
+}
+
+/// Ticket 7072: a kernel switch (Preferences' Kernel) builds the shown design again off the
+/// window thread, as Compute All does, so a kernel that never answers leaves the window working:
+/// the switch returns with the rebuild computing and the window's model as it was, and the
+/// design is built anew once it is in. The design in another tab is not built on the window
+/// thread either: it is built anew, off the window thread, when it is next shown.
+#[test]
+fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let shown = h.app.session.model.state();
+    let hidden = slot(&mut h, tab_a).session.model.state();
+    let hidden_evaluations = slot(&mut h, tab_a).session.evaluation_count();
+
+    crate::prefs::rebuild_open_designs(&mut h.app);
+    assert!(std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the window thread built the shown design");
+    assert!(h.app.computing_since().is_some(), "the rebuild computes off the window thread");
+    assert_eq!(slot(&mut h, tab_a).session.evaluation_count(), hidden_evaluations, "the hidden design was built on the window thread");
+    assert!(slot(&mut h, tab_a).kernel_rebuild_owed);
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the shown design was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":2000}})).unwrap();
+
+    assert!(crate::documents::select_tab(&mut h.app, tab_a));
+    assert!(std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "showing the design built it on the window thread");
+    assert!(h.app.computing_since().is_some(), "the design shown again is built anew off the window thread");
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
+}
+
+/// A 40 × 30 × 20 block with its bottom face picked, and Parting Draft started on it: the bottom
+/// is its plane (a flat-back pattern), so every side is a wall to draft.
+fn parting_draft_on_a_block() -> Harness {
+    use solidcraft_engine::Sel;
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, 0], "body_name": "Part"})).unwrap();
+    let state = h.app.session.model.state();
+    let part = state.body("Part").unwrap();
+    let point = cad_values::Vec3::new(0.0, 0.0, 0.0);
+    let name = naming::face_name_at_body(part, point).unwrap();
+    let (index, _) = naming::face_on_body(part, &name, point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "Part".into(), index, point }];
+    h.app.start("solid.parting_draft");
+    h
+}
+
+/// C56: OK pressed on a Parting Draft while its preview is still computing does what OK does on
+/// every dialog with a preview: it computes the feature itself, as one transaction beside the
+/// window, and applies it once it is in. It doesn't wait for the preview, and it doesn't apply a
+/// half-done one.
+#[test]
+fn ok_on_a_parting_draft_while_its_preview_computes_computes_and_applies_it() {
+    let mut h = parting_draft_on_a_block();
+    h.frames(1);
+    assert!(matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::PartingDraft { .. })));
+    let features = h.app.session.doc.features.len();
+    // the preview still computing, as on a slow body
+    h.app.preview.busy = true;
+    h.step(&json!({"key": "Enter"})).unwrap();
+    until_applied(&mut h);
+    assert!(h.app.dialog.is_none(), "OK applied the feature and closed the dialog");
+    assert_eq!(h.app.session.doc.features.len(), features + 1);
+    assert!(matches!(h.app.session.doc.features.last().map(|f| &f.kind), Some(solidcraft_engine::doc::FeatureKind::PartingDraft { .. })));
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// An Undo offered by an earlier notice is dropped when OK adopts a computed result: left up, its
+/// button would undo what the dialog just made.
+#[test]
+fn ok_that_adopts_a_computed_result_drops_an_earlier_notices_undo() {
+    for wait in [None, Some(Duration::ZERO)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = wait;
+        h.app.start("gear.insert");
+        h.frames(2);
+        h.app.set_status("an earlier move", false);
+        h.app.status_undo = true;
+        h.step(&json!({"key": "Enter"})).unwrap();
+        until_applied(&mut h);
+        assert!(h.app.dialog.is_none(), "{wait:?}: OK did not apply: {:?}", h.app.dialog);
+        h.step(&json!({"expect": {"bodies": 1}})).unwrap();
+        assert!(!h.app.status_undo, "{wait:?}: the earlier Undo is still offered: {:?}", h.app.status);
+        assert!(!h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("an earlier move")), "{wait:?}: {:?}", h.app.status);
+    }
 }

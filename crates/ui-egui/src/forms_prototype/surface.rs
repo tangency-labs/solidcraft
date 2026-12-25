@@ -39,9 +39,16 @@ pub(super) fn visible(app: &SolveApp, proj: &Proj, point: Vec3) -> bool {
     let (context_origin, context_direction, context_depth) = visibility.context_ray();
     visibility.own_surface_visible(hit.map(|(depth, _)| depth)) && !context::occludes(app, context_origin, context_direction, context_depth)
 }
+/// The element under `pos` that a press picks: of the control cage with Cage chosen, else of the
+/// surface.
 pub(super) fn nearest(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<Element> {
+    if cage::on(app) {
+        return cage::nearest(app, proj, pos);
+    }
     nearest_with(app, proj, pos, app.forms_prototype.pick)
 }
+/// The element of the surface under `pos`, whatever the panel's choice: what the tools that work on
+/// the surface pick.
 pub(super) fn nearest_with(app: &SolveApp, proj: &Proj, pos: Pos2, mode: Pick) -> Option<Element> {
     let form = app.session.forms_prototype.as_ref()?;
     let retained_collapse = form.hierarchy.as_ref().is_some_and(|h| h.has_boundary_collapse());
@@ -172,6 +179,10 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
         app.forms_prototype.projected.clear();
         return;
     }
+    if cage::on(app) && !(form.pipe.is_some() && tool_panel::active(app)) {
+        cage::overlay(app, ui, proj);
+        return;
+    }
     app.forms_prototype.projected = form
         .surface
         .vertices
@@ -183,16 +194,6 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
             visible(app, proj, p).then(|| proj.to_screen(p).map(|screen| (i, p, screen))).flatten()
         })
         .collect();
-    if app.forms_prototype.cage {
-        for ([a, b], _) in &form.surface.boundaries {
-            if let (Some(a), Some(b)) = (
-                form.logical.points.get(*a).and_then(|p| proj.to_screen(form.world_point(*p))),
-                form.logical.points.get(*b).and_then(|p| proj.to_screen(form.world_point(*p))),
-            ) {
-                ui.painter().line_segment([a, b], Stroke::new(0.8, tokens.grid_major));
-            }
-        }
-    }
     for (i, (edge, initial)) in form.surface.boundaries.iter().enumerate() {
         let curve = boundary_curve(app, i, initial);
         let selected = app.forms_prototype.elements.contains(&Element::Edge(*edge));
@@ -213,12 +214,22 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     for &(i, _, p) in &app.forms_prototype.projected {
         let selected = app.forms_prototype.selected.contains(&i);
         let hover = app.forms_prototype.hover == Some(Element::Vertex(i));
+        // Frozen points always show, in the colour of locked sketch geometry.
+        let frozen = form.frozen.contains(&i);
         if !(form.pipe.is_some() && tool_panel::active(app))
-            && (selected || hover || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
+            && (selected || hover || frozen || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
         {
-            let color = if selected { tokens.sel_vertex } else { tokens.body_edge };
-            ui.painter().circle_filled(p, if selected || hover { 5.0 } else { 3.5 }, color);
-            ui.painter().circle_stroke(p, if selected || hover { 5.0 } else { 3.5 }, Stroke::new(1.0, tokens.viewport_top));
+            let color = if selected {
+                tokens.sel_vertex
+            } else if frozen {
+                tokens.sketch_locked
+            } else {
+                tokens.body_edge
+            };
+            let radius = if selected || hover { 5.0 } else { 3.5 };
+            let ring = if frozen && selected { Stroke::new(2.0, tokens.sketch_locked) } else { Stroke::new(1.0, tokens.viewport_top) };
+            ui.painter().circle_filled(p, radius, color);
+            ui.painter().circle_stroke(p, radius, ring);
         }
     }
 }

@@ -362,6 +362,9 @@ pub struct WorkspacePanelHost {
     menu_opener: Option<egui::Id>,
     menu_entry: Option<egui::Id>,
     menu_items: Vec<egui::Id>,
+    /// Menu dismissed by a primary pointer press while it was open, suppressed from reopening
+    /// until that press ends so clicking the same launcher button toggles it closed (#34983).
+    dismissed_menu_on_press: Option<HostMenu>,
     keyboard_shortcuts: Vec<(ContextualPanelAction, egui::KeyboardShortcut)>,
     pending: Option<PendingHostCommands>,
     last_capacity: Option<LogicalRect>,
@@ -616,6 +619,7 @@ impl WorkspacePanelHost {
             menu_opener: None,
             menu_entry: None,
             menu_items: Vec::new(),
+            dismissed_menu_on_press: None,
             keyboard_shortcuts: [
                 (ContextualPanelAction::ResizeLeft, egui::Key::ArrowLeft),
                 (ContextualPanelAction::ResizeRight, egui::Key::ArrowRight),
@@ -865,6 +869,7 @@ impl WorkspacePanelHost {
         self.pending = None;
         self.frame = None;
         self.clear_menu();
+        self.dismissed_menu_on_press = None;
         self.overlays.clear();
         self.preview_started = None;
         self.pending_escape = false;
@@ -1514,6 +1519,7 @@ impl WorkspacePanelHost {
             commands.clear();
             pointer_events.clear();
             self.clear_menu();
+            self.dismissed_menu_on_press = None;
             self.pending_escape = false;
             self.carried_events.clear();
             self.preview_started = None;
@@ -1650,7 +1656,8 @@ impl WorkspacePanelHost {
             }
             // A desktop window's landing is outside the app; the desktop host shows it.
             if preview.window.is_none() {
-                ui_kit::panel_host_preview(ui, egui_rect(preview.bounds), true, None, opacity);
+                let switch = range_switch_label(runtime, preview);
+                ui_kit::panel_host_preview(ui, egui_rect(preview.bounds), true, switch.as_deref(), opacity);
             }
             if let Some(marker) = preview.tab_marker {
                 ui_kit::panel_host_tab_insertion(ui, egui_rect(marker), opacity);
@@ -1711,7 +1718,11 @@ impl WorkspacePanelHost {
                     (HostCommand::Scroll { horizontal, offset, source }, Some(source))
                 }
                 HostCommand::OpenMenu { menu, anchor, source, secondary } => {
-                    if !allow_actions || dismiss_menu || !(owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source)) {
+                    if !allow_actions
+                        || dismiss_menu
+                        || (!secondary && self.dismissed_menu_on_press.as_ref() == Some(&menu))
+                        || !(owns_menu_action(ui.ctx(), source, secondary) || keyboard_menu_action(source))
+                    {
                         continue;
                     }
                     (HostCommand::OpenMenu { menu, anchor, source, secondary }, Some(source))
@@ -1854,6 +1865,11 @@ impl WorkspacePanelHost {
                         // live root launcher for Escape while tracking the row
                         // separately for the next menu's keyboard entry.
                         let nested = self.menu.is_some() && self.menu_items.contains(&source);
+                        if !secondary && !nested && self.menu.as_ref() == Some(&menu) {
+                            self.clear_menu();
+                            ui.ctx().request_repaint();
+                            continue;
+                        }
                         if !nested {
                             self.menu_opener = Some(source);
                         }
@@ -1866,6 +1882,9 @@ impl WorkspacePanelHost {
                 }
                 HostCommand::Layout(_) | HostCommand::WidgetLayout(_, _) | HostCommand::Prepared(_) | HostCommand::Contextual(_, _) => {}
             }
+        }
+        if !ui.input(|input| input.pointer.primary_down()) {
+            self.dismissed_menu_on_press = None;
         }
         if painted_move_source.as_ref() != self.interaction.move_source() {
             ui.ctx().request_repaint();
@@ -2251,6 +2270,7 @@ impl WorkspacePanelHost {
                                 continue;
                             }
                             if self.menu.is_some() {
+                                self.dismissed_menu_on_press = self.menu.clone();
                                 self.clear_menu();
                             }
                             if body_press || content_control || other_overlay_press {
@@ -2431,6 +2451,16 @@ fn pointer_instance(target: &HostPointerTarget) -> Option<&InstanceId> {
         | HostPointerTarget::Menu { instance } => Some(instance),
         _ => None,
     }
+}
+
+/// The label of the header action a Bottom resize preview amounts to, when it lands in another of
+/// the panel's height intervals (the 1D/2D timeline switch).
+fn range_switch_label(runtime: &PanelRuntime, preview: &HostPreview) -> Option<String> {
+    let Some(LayoutAction::Apply { mutations, .. }) = &preview.action else { return None };
+    let [Mutation::SetBottomHeight { section, height }] = mutations.as_slice() else { return None };
+    let service = runtime.layout();
+    let (instance, action) = bottom_range_action(service.layout(), service.registry(), section, *height).ok()??;
+    runtime.instance_presentation(&instance).ok()?.actions.into_iter().find(|binding| binding.id == action).map(|binding| binding.label)
 }
 
 fn chrome_label(
@@ -3630,6 +3660,7 @@ impl WorkspacePanelHost {
             ui_kit::Menu::dismiss(ui.ctx(), id);
             let opener = self.menu_opener;
             self.clear_menu();
+            self.dismissed_menu_on_press = None;
             self.pending_escape = false;
             if let Some(opener) = opener {
                 ui.memory_mut(|memory| memory.request_focus(opener));
@@ -3708,6 +3739,9 @@ impl WorkspacePanelHost {
             }
         } else if output.close {
             let opener = self.menu_opener;
+            if ui.input(|input| input.pointer.primary_pressed()) {
+                self.dismissed_menu_on_press = self.menu.clone();
+            }
             frame.controls.retain(|control| !self.menu_items.contains(&control.id));
             frame.menu_bounds = None;
             self.clear_menu();

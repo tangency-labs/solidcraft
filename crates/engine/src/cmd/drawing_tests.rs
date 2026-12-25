@@ -43,7 +43,8 @@ fn a_drawing_profile_is_set_and_inspected_as_an_independent_copy() {
     own["length_decimals"] = json!(4);
     let own_reply = run(&mut s, "drawing.set", json!({"profile":own}));
     assert_eq!(own_reply["profile"], own);
-    assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":1}));
+    // The built-in ASME profile is at version 2 since it gives the border's zones.
+    assert_eq!(own_reply["profile_differs_from_library"], json!({"saved_version":7,"library_version":2}));
     run(&mut s, "drawing.open", json!({"drawing":second_id}));
     assert_eq!(run(&mut s, "drawing.inspect", json!({}))["profile"], second["profile"]);
     assert_eq!(s.evaluations, evaluations);
@@ -5707,6 +5708,124 @@ fn a_drawing_file_opens_on_the_design_it_draws_and_saves_back_to_its_file() {
     assert_eq!((opened.doc.drawings.len(), &again["drawing"]), (1, &made["id"]));
 }
 
+/// Save As leaves the drawing file alone (#39388): it still draws the original, also when that was
+/// opened read-only. The new file holds the drawing itself, with what was changed since, and its
+/// later saves don't touch the original's drawing file either. The reply names the drawing.
+#[test]
+fn save_as_leaves_the_drawing_file_drawing_the_original() {
+    for read_only in [false, true] {
+        let folder = Folder::new(if read_only { "drawing-file-save-as-read-only" } else { "drawing-file-save-as" });
+        let (part, file, copy) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("variant.scprt"));
+        let mut s = design();
+        run(&mut s, "file.save_as", json!({"path": part}));
+        run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+        run(&mut s, "drawing.save_file", json!({"path": file}));
+        run(&mut s, "file.save", json!({}));
+        let (part_before, file_before) = (std::fs::read(&part).unwrap(), std::fs::read(&file).unwrap());
+
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": file, "read_only": read_only}));
+        run(&mut opened, "drawing.set", json!({"name": "Variant drawing"}));
+        let saved = run(&mut opened, "file.save_as", json!({"path": copy}));
+        assert_eq!(saved["drawings_moved_in"], json!(["Variant drawing"]), "{saved}");
+        assert!(!opened.is_dirty() && opened.drawing_files.is_empty(), "read_only {read_only}");
+        run(&mut opened, "drawing.set", json!({"name": "Later"}));
+        let saved = run(&mut opened, "file.save", json!({}));
+        assert!(saved.get("drawings_moved_in").is_none(), "{saved}");
+        assert!(std::fs::read(&file).unwrap() == file_before, "the drawing file is as it was, read_only {read_only}");
+        assert!(std::fs::read(&part).unwrap() == part_before, "the original is as it was, read_only {read_only}");
+        let names: Vec<String> =
+            solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings.iter().map(|d| d.name.clone()).collect();
+        assert_eq!(names, ["Later"], "the new file holds the drawing");
+
+        let mut original = Session::default();
+        run(&mut original, "doc.open", json!({"path": file}));
+        assert_eq!(original.path.as_deref(), Some(part.as_str()), "the drawing file opens the original");
+        assert_eq!(open_one(&original).name, "Bracket drawing");
+        // The copy's drawing can go to a drawing file of its own again.
+        run(&mut opened, "drawing.save_file", json!({"path": folder.path("variant.scdwg")}));
+        run(&mut opened, "file.save", json!({}));
+        assert!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings.is_empty());
+    }
+}
+
+/// Only another file counts as Save As: the design's own file under another spelling still writes
+/// the drawing to its drawing file. A Save As that fails changes neither the drawing file nor
+/// where the drawing is kept.
+#[test]
+fn the_designs_own_file_and_a_failed_save_as_keep_the_drawing_file() {
+    let folder = Folder::new("drawing-file-save-own");
+    let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&file).unwrap();
+
+    let taken = folder.path("taken.scprt");
+    std::fs::create_dir(&taken).unwrap();
+    refused(&mut s, "file.save_as", json!({"path": taken}));
+    assert!(std::fs::read(&file).unwrap() == before, "a failed Save As leaves the drawing file");
+    assert_eq!((s.path.as_deref(), s.drawing_files.len()), (Some(part.as_str()), 1));
+
+    run(&mut s, "drawing.set", json!({"name": "Second"}));
+    let own = std::path::Path::new(&part);
+    let spelt = own.parent().unwrap().join(".").join("bracket.scprt").to_string_lossy().into_owned();
+    let saved = run(&mut s, "file.save_as", json!({"path": spelt}));
+    assert!(saved.get("drawings_moved_in").is_none(), "{saved}");
+    assert_eq!(solidcraft_io::read_drawing_file(&file).unwrap().name, "Second");
+    assert!(solidcraft_io::read_design(&std::fs::read(&part).unwrap()).unwrap().drawings.is_empty());
+    assert_eq!(s.drawing_files.len(), 1);
+}
+
+/// The window saves on a copy of the session and takes the result up: after Save As its drawing
+/// files are the original's there too, and after a plain save they are kept.
+#[test]
+fn a_save_as_taken_up_from_a_copy_forgets_the_drawing_file() {
+    let folder = Folder::new("drawing-file-save-adopt");
+    let (part, file) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "First"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    let saved_beside = |s: &mut Session, command: &str, params: Value| {
+        let mut copy = s.scratch();
+        copy.path.clone_from(&s.path);
+        copy.disk = s.disk;
+        run(&mut copy, command, params);
+        s.adopt_save(&copy);
+    };
+    saved_beside(&mut s, "file.save", json!({}));
+    assert_eq!(s.drawing_files.len(), 1, "its own file");
+    let before = std::fs::read(&file).unwrap();
+    let copy = folder.path("variant.scprt");
+    saved_beside(&mut s, "file.save_as", json!({"path": copy}));
+    assert!(s.drawing_files.is_empty() && !s.is_dirty());
+    run(&mut s, "drawing.set", json!({"name": "Second"}));
+    run(&mut s, "file.save", json!({}));
+    assert!(std::fs::read(&file).unwrap() == before, "the original's drawing file is as it was");
+    assert_eq!(solidcraft_io::read_design(&std::fs::read(&copy).unwrap()).unwrap().drawings[0].name, "Second");
+}
+
+/// The web app renames a stored drawing file: the design that keeps its drawing there saves to
+/// the new file from then on, not to the old name again.
+#[test]
+fn a_renamed_drawing_file_is_the_one_saved() {
+    let folder = Folder::new("drawing-file-renamed");
+    let (part, file, renamed) = (folder.path("bracket.scprt"), folder.path("bracket.scdwg"), folder.path("sheet.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    std::fs::rename(&file, &renamed).unwrap();
+    s.follow_file_rename(&file, &renamed);
+    run(&mut s, "drawing.set", json!({"name": "After the rename"}));
+    run(&mut s, "file.save", json!({}));
+    assert_eq!(solidcraft_io::read_drawing_file(&renamed).unwrap().name, "After the rename");
+    assert!(!std::path::Path::new(&file).exists(), "the old name does not come back");
+}
+
 /// A design recovered after a crash still keeps its drawing in the drawing file: saving writes it
 /// there and leaves it out of the design's file.
 #[test]
@@ -5763,4 +5882,33 @@ fn a_drawing_file_opens_only_on_the_design_it_draws() {
     run(&mut other, "file.save_as", json!({"path": folder.path("other.scasm")}));
     let why = refused(&mut other, "drawing.open_file", json!({"path": file}));
     assert!(why.contains("not this design") && other.doc.drawings.is_empty(), "{why}");
+}
+
+/// The design a drawing file names is judged like a linked design's path before it is opened: a
+/// network location not allowed, or a device, is refused, and nothing opens. The same drawing
+/// naming a design beside it still opens it.
+#[test]
+fn a_drawing_file_never_opens_a_design_on_a_refused_path() {
+    let folder = Folder::new("drawing-file-refused");
+    let (part, file) = (folder.path("plate.scprt"), folder.path("plate.scdwg"));
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.save_file", json!({"path": file}));
+    let saved = solidcraft_io::read_drawing_file(&file).unwrap();
+    for (named, why) in
+        [(r"\\server\share\plate.scprt", "network location"), ("//server/share/plate.scprt", "network location"), (r"\\.\pipe\plate.scprt", "device")]
+    {
+        let mut drawing = saved.clone();
+        drawing.sources[0].path = Some(named.into());
+        let crafted = folder.path("crafted.scdwg");
+        std::fs::write(&crafted, drawing.to_json().unwrap()).unwrap();
+        let mut opened = Session::default();
+        let error = refused(&mut opened, "doc.open", json!({"path": crafted}));
+        assert!(error.contains(why), "{named}: {error}");
+        assert!(opened.path.is_none() && opened.doc.drawings.is_empty(), "{named}: nothing opens");
+    }
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": file}));
+    assert_eq!(opened.path.as_deref(), Some(part.as_str()), "a design beside the drawing still opens");
 }

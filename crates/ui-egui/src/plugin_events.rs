@@ -28,6 +28,7 @@ struct Notification {
 pub(crate) struct State {
     observed_uid: Option<u64>,
     observed: Option<DesignToken>,
+    observed_sketch: Option<u64>,
     observed_links: Arc<BTreeMap<u64, LinkChange>>,
     pending: Option<(Notification, f64)>,
     job: Option<Job>,
@@ -40,6 +41,16 @@ impl State {
             return;
         }
         self.invalidate(token, now);
+    }
+
+    /// Opening a sketch, or finishing one right after drawing in it, can leave the token as it was,
+    /// yet a listener reads another answer from the design.
+    fn observe_sketch(&mut self, sketch: Option<u64>, now: f64) {
+        if self.observed_sketch == sketch {
+            return;
+        }
+        self.observed_sketch = sketch;
+        self.invalidate(self.observed.clone(), now);
     }
 
     fn invalidate(&mut self, token: Option<DesignToken>, now: f64) {
@@ -100,9 +111,11 @@ pub(crate) fn observe(app: &mut SolveApp) {
         app.plugins.events.observed_uid = Some(app.session.uid);
         app.plugins.events.pending = None;
         app.plugins.events.observed_links = Default::default();
+        app.plugins.events.observed_sketch = app.session.active_sketch;
         app.plugins.events.invalidate(Some(token), app.now);
     } else {
         app.plugins.events.observe(Some(token), app.now);
+        app.plugins.events.observe_sketch(app.session.active_sketch, app.now);
     }
     app.plugins.events.observe_links(app.session.plugin_state.link_changes.clone(), app.now);
 }
@@ -231,14 +244,33 @@ pub(crate) fn drain(app: &mut SolveApp) -> Result<(), String> {
 }
 
 pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
+    tick_on(app, ctx, !cfg!(target_arch = "wasm32"));
+}
+
+/// [`tick`], on a platform with worker `threads` or (the web) without.
+pub(crate) fn tick_on(app: &mut SolveApp, ctx: &egui::Context, threads: bool) {
     tick_with_spawner(app, ctx, |mut scratch, notification| {
-        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        crate::control_job::spawn(None, progress, move || {
+        let run = move || {
             let links: Vec<_> = notification.links.into_values().collect();
             solidcraft_engine::plugin::design_notifications(&mut scratch, notification.token, notification.design_changed, &links);
             scratch.plugin_state
-        })
+        };
+        // Without worker threads (the web) the listeners run here, on the window's frame. A
+        // spawn there always fails, and retrying it kept the window repainting at rest (15 frames
+        // a second) without ever delivering the change.
+        if !threads {
+            return Some(answered(run()));
+        }
+        let progress = Arc::new(solidcraft_engine::doc::progress::Progress::default());
+        crate::control_job::spawn(None, progress, run)
     });
+}
+
+/// A worker's answer that is already in.
+fn answered(state: AppState) -> mpsc::Receiver<AppState> {
+    let (tx, rx) = mpsc::channel();
+    let _ = tx.send(state);
+    rx
 }
 
 #[cfg(test)]
@@ -265,7 +297,12 @@ fn tick_with_spawner(
     }
     if let Some(job) = app.plugins.events.job.take() {
         match job.done.try_recv() {
-            Ok(state) => completed(app, job, state),
+            Ok(state) => {
+                completed(app, job, state);
+                // This frame's panels are drawn already, so the answer needs one more frame: at
+                // rest the next would come only with the next input.
+                ctx.request_repaint();
+            }
             Err(mpsc::TryRecvError::Empty) => app.plugins.events.job = Some(job),
             Err(mpsc::TryRecvError::Disconnected) => {
                 log::error!("design-changed command worker disconnected");

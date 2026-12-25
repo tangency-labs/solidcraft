@@ -6,6 +6,7 @@ use solidcraft_doc::{BodyName, Expr, FacePick, FeatureKind, MorphMapMode, MorphP
 
 use super::CommandSpec;
 use super::features::add_feature;
+use super::surface::pick_on_body;
 use crate::params::{bad, direction3, expr, str_, vec3};
 use crate::schema::features::FeatureResult;
 use crate::schema::surface_morph::MorphSurfaceParams;
@@ -84,11 +85,28 @@ fn morph_surface(s: &mut Session, p: &Value) -> Result<Value> {
 
     let scale = expr(p, "scale").unwrap_or_else(|| Expr::from("1"));
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| Expr::from("0.01 mm"));
+    for (key, e) in [("scale", &scale), ("tolerance", &tolerance)] {
+        super::features::typed(e).map_err(|why| bad(cmd, format!("{key}: {why}")))?;
+    }
     let flip_u = p.get("flip_u").and_then(Value::as_bool).unwrap_or(false);
     let flip_v = p.get("flip_v").and_then(Value::as_bool).unwrap_or(false);
     let swap_uv = p.get("swap_uv").and_then(Value::as_bool).unwrap_or(false);
     let keep_original = p.get("keep_original").and_then(Value::as_bool).unwrap_or(false);
 
+    // Each operand's points are read on that operand as it is modelled.
+    let (mut faces, mut base_face, mut control_face) = (faces, base_face, control_face);
+    if let Some(m) = pick_on_body(s, &body, cmd)? {
+        for f in &mut faces {
+            *f = solidcraft_doc::apply_point(&m, *f);
+        }
+    }
+    for (operand, point) in [(&base, &mut base_face), (&control, &mut control_face)] {
+        if let Some(m) = pick_on_body(s, operand, cmd)?
+            && let Some(at) = point
+        {
+            at.0 = solidcraft_doc::apply_point(&m, at.0);
+        }
+    }
     add_feature(
         s,
         p,

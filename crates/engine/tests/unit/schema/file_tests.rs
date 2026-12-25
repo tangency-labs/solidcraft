@@ -15,15 +15,30 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<ExportStepParams>(), &["bodies", "face_names", "path", "persistent_face_names", "pmi", "stamp"]);
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(
+        input_schema_for::<ExportStepParams>(),
+        &[
+            "ap242_edition",
+            "bodies",
+            "face_names",
+            "instance_suffix",
+            "named_selections",
+            "path",
+            "persistent_face_names",
+            "pmi",
+            "stamp",
+            "structure",
+            "visible_only",
+        ],
+    );
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -31,9 +46,23 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ExportSdfParams>(),
-        &["bodies", "chord", "expand_linked", "gravity", "kinematics", "model_uris", "name", "path", "pose", "quality", "static"],
+        &[
+            "bodies",
+            "chord",
+            "expand_linked",
+            "gravity",
+            "kinematics",
+            "mesh_uris",
+            "model_uris",
+            "name",
+            "path",
+            "pose",
+            "quality",
+            "simple_collisions",
+            "static",
+        ],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
@@ -48,9 +77,11 @@ fn schemas_and_the_key_check_agree() {
             "gravity",
             "hierarchy",
             "images",
+            "instance_suffix",
             "kinematics",
             "lay_on_print_faces",
             "mesh_prefix",
+            "mesh_uris",
             "mimic",
             "model_threads",
             "model_uris",
@@ -65,10 +96,13 @@ fn schemas_and_the_key_check_agree() {
             "purpose",
             "quality",
             "render_setup",
+            "simple_collisions",
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );
@@ -77,6 +111,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -92,14 +127,18 @@ fn schemas_and_the_key_check_agree() {
             "origin",
             "overwrite",
             "path",
+            "pmi",
             "read_only",
             "reader",
             "representation",
             "reuse_import",
             "silkscreen",
+            "solder_mask",
             "split_folder",
             "split_to_files",
+            "stackup",
             "structure",
+            "svg_placement",
             "tab",
             "thickness",
             "units",
@@ -110,6 +149,17 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RecoveryListParams>(), &["dir"]);
     assert_keys(input_schema_for::<RecoverParams>(), &["dir", "discard", "id", "linked_bodies"]);
     assert_keys(input_schema_for::<RecoveryDiscardParams>(), &["all", "dir", "id"]);
+}
+
+/// The schema lists the AP242 editions the type reads: a number each, and nothing else.
+#[test]
+fn the_step_edition_schema_lists_what_the_type_reads() {
+    let schema = input_schema_for::<ExportStepParams>();
+    assert_eq!(schema.as_value()["$defs"]["StepEditionParam"]["enum"], json!([1, 3, 4]));
+    for (edition, reads) in [(json!(1), true), (json!(3), true), (json!(4), true), (json!(null), true), (json!(2), false), (json!("3"), false)] {
+        let read = serde_json::from_value::<ExportStepParams>(json!({"path": "a.step", "ap242_edition": edition}));
+        assert_eq!(read.is_ok(), reads, "{edition}");
+    }
 }
 
 /// The words the open contract takes are the ones the handler's readers take, and its limits
@@ -231,6 +281,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: Some(OpenElsewhere { host: "h".into(), user: "u".into(), app: "1".into(), opened: 7 }),
         newer_file: None,
         warnings: None,
@@ -248,6 +299,7 @@ fn replies_match_the_output_schema() {
         errors: 0,
         name: "a".into(),
         read_only: None,
+        read_only_on_disk: None,
         open_elsewhere: None,
         newer_file: Some(NewerFileReport {
             format: 99,
@@ -336,6 +388,17 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
     for (key, value) in [("static", json!("yes")), ("model_uris", json!(1)), ("name", json!("a/b")), ("bodies", json!(["Nope"]))] {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key) || e.contains("Nope") || e.contains("a/b"), "{key}: {e}");
+    }
+    // Mesh paths that are none of the four, a tick that is not true or false, and simple
+    // collision shapes for a model of one link, which has no links to fit them to (#35273).
+    for (key, value) in [("mesh_uris", json!("ftp")), ("simple_collisions", json!("yes")), ("simple_collisions", json!(true))] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
+        assert!(e.contains(key), "{key}: {e}");
+    }
+    // The older `model_uris` is `mesh_uris: model` when true and `relative` when false.
+    for (model_uris, mesh_uris) in [(true, "file"), (false, "file"), (false, "model"), (true, "relative")] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": model_uris, "mesh_uris": mesh_uris})).unwrap_err().to_string();
+        assert!(e.contains("disagree"), "{model_uris} {mesh_uris}: {e}");
     }
     assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
@@ -634,6 +697,28 @@ fn a_misspelt_or_wrong_typed_export_key_is_reported() {
     assert!(e.contains("qualty"), "{e}");
     assert!(!dir.join("c.stl").exists(), "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The window can answer from a tab without loading the file. The counts then describe the
+/// in-memory design. A fresh load has its own fields, such as `print_faces_left_out`.
+#[test]
+fn doc_open_describes_a_reused_tab() {
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    let described = s.execute("engine.describe", &json!({"command": "doc.open"})).unwrap();
+    let output = &described["output"];
+    let mut reused = json!({
+        "path": "plate.sc", "name": "Plate", "features": 2, "errors": 0,
+        "already_open": true, "reloaded": false, "dirty": true
+    });
+    assert!(conforms(output, output, &reused), "{reused}");
+    reused["dirty"] = json!(false);
+    reused["read_only"] = json!(true);
+    assert!(conforms(output, output, &reused), "{reused}");
+    for key in ["already_open", "reloaded", "dirty"] {
+        let mut bad = reused.clone();
+        bad[key] = json!("true");
+        assert!(!conforms(output, output, &bad), "{bad}");
+    }
 }
 
 /// The keys the desktop window adds to a `doc.open` reply when the design opened behind the shown

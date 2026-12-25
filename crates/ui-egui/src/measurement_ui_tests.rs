@@ -459,7 +459,7 @@ fn hovering_an_offset_row_draws_only_that_offset() {
         h.frames(4);
         let drawn = || ["x", "y", "z"].map(|axis| crate::scenario::rect_of(&format!("measure:label:{axis}")).is_some());
         assert_eq!(drawn(), [true; 3]);
-        let row = if dual { "dialog:report:measure_value_ΔY" } else { "dialog:report:ΔY" };
+        let row = "dialog:report:ΔY";
         let at = crate::scenario::rect_of(row).unwrap().center();
         h.call("ui.move", json!({"x": at.x, "y": at.y}));
         h.frames(3);
@@ -670,12 +670,18 @@ fn dual_measure_toggle_updates_panel_and_viewport_and_can_be_turned_off() {
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     let text = painted_text(&mut h);
-    assert!(text.iter().filter(|s| s.contains("13.00 mm [0.5118 in]")).count() >= 2, "panel and viewport: {text:?}");
+    assert!(text.iter().any(|s| s.contains("13.00 mm [0.5118 in]")), "viewport: {text:?}");
+    assert!(text.iter().any(|s| s == "13.00 mm"), "panel primary column: {text:?}");
+    assert!(text.iter().any(|s| s == "0.5118 in"), "panel secondary column: {text:?}");
+    let value_col = crate::scenario::rect_of("dialog:column:measure_results:Value").expect("Value column");
+    let dual_col = crate::scenario::rect_of("dialog:column:measure_results:in").expect("secondary unit column");
+    assert!(dual_col.left() >= value_col.right(), "secondary column sits right of Value");
     assert_eq!(h.app.session.doc.units, units);
     assert_eq!(*result(&h), before);
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
-    assert!(!painted_text(&mut h).iter().any(|s| s.contains("[0.5118 in]")));
+    assert!(crate::scenario::rect_of("dialog:column:measure_results:in").is_none());
+    assert!(!painted_text(&mut h).iter().any(|s| s.contains("0.5118 in")));
     h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
     h.frames(3);
     dual_measure_evidence(&mut h, "dual-measure-distance.png");
@@ -819,7 +825,7 @@ fn measure_spacing_option_lists_the_gaps_of_a_row_of_holes() {
     let sp = result(&h)["spacing"].clone();
     assert_eq!((&sp["pattern"], &sp["even"]), (&json!("line"), &json!(true)), "{sp}");
     // Picked 200, 22.5, 111.25: items 1, 2, 3. The row runs from the end picked first: 1, 3, 2.
-    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  Ø  3.00 mm"] {
+    for want in ["Row of 3", "Gap 1–3  88.75 mm", "Gap 3–2  88.75 mm", "Span  177.50 mm", "Even spacing  88.75 mm", "Item 3  ⌀  3.00 mm"] {
         assert!(text.iter().any(|s| s == want), "{want}: {text:?}");
     }
     assert_eq!(text.iter().filter(|s| *s == "88.75 mm").count(), 2, "each gap is labelled in the view: {text:?}");

@@ -26,6 +26,7 @@ pub(crate) use meshes::placed;
 pub(crate) use meshes::prepare;
 pub(crate) use meshes::prepare_placed;
 pub(crate) use meshes::prepare_placed_kept;
+pub(crate) use meshes::{every_core, heaviest_first};
 pub(crate) use progress::Stage;
 pub(crate) use projection::Origin;
 pub(crate) use projection::Owner;
@@ -34,6 +35,7 @@ pub(crate) use projection::Path;
 pub(crate) use projection::View;
 pub(crate) use projection::clip;
 pub(crate) use scene::Index;
+pub(crate) use scene::Intervals;
 pub(crate) use scene::drawing;
 pub(crate) use scene::drawing_from;
 #[cfg(test)]

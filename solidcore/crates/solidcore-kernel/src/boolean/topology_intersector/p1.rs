@@ -230,6 +230,7 @@ use crate::surface::surface_cache::face_context::{
 };
 use crate::surface::surface_cache::{SurfaceCache, SurfaceCacheState};
 use crate::surface::trim_srf_cache::TrimSrfCache;
+use crate::topology::brep::p2::is_closed_manifold;
 use crate::topology::proto_topology::p2::exactly_placed;
 use crate::topology::proto_topology::{ProtoBrep, ProtoTopologyManager, VertexDefId};
 use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
@@ -320,6 +321,34 @@ pub(super) fn split_soft<T>(r: Result<T>) -> Result<core::result::Result<T, Soli
 /// `SmTArray::FindElement`.
 pub(super) fn contains<O: PartialEq>(list: &[O], item: &O) -> bool {
     list.iter().any(|x| x == item)
+}
+
+/// Update `processed_faces` when `del_face` is merged into `sav_face`: replace the first
+/// occurrence of `del_face` (if present) with `sav_face`, then append `sav_face`. Backed by
+/// `positions` (`face -> sorted indices`) so lookup stays O(log P) while preserving exact
+/// `Vec` contents.
+fn record_coincident_survivor<O: Ord + Copy>(
+    processed_faces: &mut Vec<O>,
+    positions: &mut BTreeMap<O, BTreeSet<usize>>,
+    del_face: O,
+    sav_face: O,
+) {
+    let (first_pos, remove_key) = match positions.get_mut(&del_face) {
+        Some(set) => (set.pop_first(), set.is_empty()),
+        None => (None, false),
+    };
+    if remove_key {
+        positions.remove(&del_face);
+    }
+    if let Some(pos) = first_pos {
+        if let Some(slot) = processed_faces.get_mut(pos) {
+            *slot = sav_face;
+        }
+        positions.entry(sav_face).or_default().insert(pos);
+    }
+    let push_pos = processed_faces.len();
+    processed_faces.push(sav_face);
+    positions.entry(sav_face).or_default().insert(push_pos);
 }
 
 /// `SmTArray::AddUnique`.
@@ -1343,6 +1372,12 @@ pub struct TopologyIntersector<O> {
     /// (`coincident_line_edges`), as `(B-rep 1's edge, B-rep 2's edge, threshold)` where
     /// `threshold` is the exact `xsect_tol_3d_from_zones` that mated the pair.
     pub(super) coincident_line_edges: Vec<(O, O, f64)>,
+    /// Not upstream (#35699): the first failure of an edge definition that
+    /// [`TopologyIntersector::intersect_insert_relate`] left out and went on past (an
+    /// imprint that stopped before its first edit: [`ImprintOutcome::dropped`]), kept so
+    /// that a merge that fails later can name it as the cause
+    /// ([`TopologyIntersector::take_dropped_definition`]).
+    pub(super) dropped_definition: Option<SolidError>,
 }
 
 /// Not upstream: the tolerances vertex `v` and its edges need to cover the gaps between
@@ -1749,6 +1784,9 @@ pub struct ImprintOutcome<O> {
     /// `MakeEdgeInFace` that finds no vertex sector), which leaves the B-reps as they
     /// were, or a failing `GlueCoincidentBrepVertices`, which upstream goes on past.
     pub failure_edited: bool,
+    /// Not upstream (#35699): the first failure of an edge definition that edited nothing
+    /// and was left out (its curves deleted, the imprint going on), or `None`.
+    pub dropped: Option<SolidError>,
 }
 
 /// What [`TopologyIntersector::vertex_face_intersect`] returns.
@@ -1839,6 +1877,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             proto_topo_mgr: None,
             vertices_on_edges: Vec::new(),
             coincident_line_edges: Vec::new(),
+            dropped_definition: None,
         }
     }
 
@@ -2341,6 +2380,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         }
     }
 
+    /// Not upstream (#35699): the first edge definition failure the last
+    /// [`TopologyIntersector::intersect_insert_relate`] left out and went on past, taken out
+    /// of the intersector (`None` when every definition was imprinted or the imprint
+    /// refused).
+    pub fn take_dropped_definition(&mut self) -> Option<SolidError> {
+        self.dropped_definition.take()
+    }
+
     /// `SetSubset(crSubsetGeometry)`: the subset of the other B-rep's geometry objects
     /// to intersect (a surface per face, a curve per edge, a vertex per vertex),
     /// replacing any previous subset; an empty list clears it. Always `SM_SUCCESS`.
@@ -2493,6 +2540,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted.extend(d);
         }
 
+        // Not upstream (tangency-labs/solidcraft#30859): where both operands are closed and
+        // manifold, their intersection is closed loops, and a piece of a face pair's curve on
+        // an edge and in a face that ends where nothing else does is no part of one. Other
+        // bodies' curves may end on an open boundary, so there the pieces stay.
+        let closed = match (self.brep, self.other) {
+            (Some(a), Some(b)) => {
+                is_closed_manifold(brep.brep_arena(a)?)? && is_closed_manifold(brep.brep_arena(b)?)?
+            }
+            _ => false,
+        };
+        if closed {
+            deleted.extend(mgr.drop_loose_edge_in_face_pieces(k)?);
+        }
+
         // all done
         Ok(deleted)
     }
@@ -2535,6 +2596,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let mut ret: Result<()> = Ok(());
         let mut deleted = Vec::new();
         let mut failure_edited = false;
+        let mut dropped = None;
 
         let this_brep = self.brep.ok_or(dangling("no B-rep"))?;
         let other_brep = self.other.ok_or(dangling("no other B-rep"))?;
@@ -2543,7 +2605,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let old_doing_boolean = k.context.doing_boolean();
         k.context.set_doing_boolean(true);
 
-        let result = self.imprint_body(k, brep, &mut ret, &mut deleted, &mut failure_edited);
+        let result = self.imprint_body(
+            k,
+            brep,
+            &mut ret,
+            &mut deleted,
+            &mut failure_edited,
+            &mut dropped,
+        );
 
         // SmTemporaryChangeValue destructors
         k.context.set_doing_boolean(old_doing_boolean);
@@ -2555,6 +2624,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             deleted,
             status: ret,
             failure_edited,
+            dropped,
         })
     }
 
@@ -2567,6 +2637,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         ret: &mut Result<()>,
         deleted: &mut Vec<O>,
         failure_edited: &mut bool,
+        dropped: &mut Option<SolidError>,
     ) -> Result<()> {
         let mgr = self
             .proto_topo_mgr
@@ -2659,10 +2730,17 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             {
                 k.check_cancelled("boolean::topology_intersector::p1::imprint_intersections")?;
                 let (result, edited) = mgr.imprint_edge_definition_reporting_edits(k, brep, ed);
+                let left_out = match &result {
+                    Err(e) if !edited => Some(e.clone()),
+                    _ => None,
+                };
                 if record(result, ret)? {
                     jj += 1;
                 } else {
                     *failure_edited |= edited;
+                    if dropped.is_none() {
+                        *dropped = left_out;
+                    }
                     // Delete its curves, which would have been consumed if Imprint() had worked.
                     mgr.proto_edge_mut(pe)
                         .ok_or(dangling("proto edge is deleted"))?
@@ -4094,6 +4172,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
 
         // Locals
         let mut gap = 0.0;
+        let faces_to_delete_set: BTreeSet<O> = faces_to_delete.iter().copied().collect();
+        let mut processed_positions: BTreeMap<O, BTreeSet<usize>> = BTreeMap::new();
 
         for &edge in input_edges {
             let Some(edge) = edge else {
@@ -4201,7 +4281,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         // Delete one face, and add pointers to lists.
                         let mut del_face = face1;
                         let mut sav_face = face2;
-                        if contains(faces_to_delete, &face2) {
+                        if faces_to_delete_set.contains(&face2) {
                             del_face = face2;
                             sav_face = face1;
                         }
@@ -4235,13 +4315,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         // In the case of three or more faces all coincident (or
                         // certain error conditions), pDelFace could be contained in
                         // rProcessedFaces.  In that case, set that entry to pSavFace.
-                        if let Some(pos) = out.processed_faces.iter().position(|f| *f == del_face) {
-                            if let Some(slot) = out.processed_faces.get_mut(pos) {
-                                *slot = sav_face;
-                            }
-                        }
-
-                        out.processed_faces.push(sav_face);
+                        record_coincident_survivor(
+                            &mut out.processed_faces,
+                            &mut processed_positions,
+                            del_face,
+                            sav_face,
+                        );
                         out.deleted_faces.push(del_face);
 
                         brep.update_object_tolerance(
@@ -7245,5 +7324,30 @@ mod tests {
         );
         assert!(r.is_ok(), "{r:?}");
         assert!(vertex::tolerance(&b, v).unwrap() >= 1.001e-3);
+    }
+
+    #[test]
+    fn record_coincident_survivor_matches_linear_position_across_chains() {
+        let steps = [
+            (1u32, 2u32),
+            (2, 3),
+            (4, 3),
+            (3, 5),
+            (3, 6),
+            (5, 7),
+            (6, 7),
+            (7, 8),
+        ];
+        let mut fast = Vec::new();
+        let mut positions: BTreeMap<u32, BTreeSet<usize>> = BTreeMap::new();
+        let mut reference = Vec::new();
+        for (del, sav) in steps {
+            record_coincident_survivor(&mut fast, &mut positions, del, sav);
+            if let Some(pos) = reference.iter().position(|&f| f == del) {
+                reference[pos] = sav;
+            }
+            reference.push(sav);
+            assert_eq!(fast, reference);
+        }
     }
 }

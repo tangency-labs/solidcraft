@@ -230,6 +230,24 @@ fn a_boards_folder_is_inserted_as_one_set() {
     let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
 }
 
+/// A folder with more drill files than one insert reads (16) still inserts, and the reply names
+/// the drill files left out, so their missing holes are not a surprise.
+#[test]
+fn drill_files_past_the_most_one_insert_reads_are_named() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-board-drills-{}", std::process::id())).join("Many");
+    let _ = std::fs::create_dir_all(&dir);
+    std::fs::write(dir.join("Gerber_BoardOutlineLayer.GKO"), RECTANGLE_GERBER).unwrap_or_else(|e| panic!("{e}"));
+    for i in 0..18 {
+        std::fs::write(dir.join(format!("Drill_{i:02}.DRL")), CORNER_DRILLS).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let picked = dir.join("Gerber_BoardOutlineLayer.GKO").to_string_lossy().into_owned();
+    let mut s = Session::default();
+    let r = s.execute("file.insert_gerber", &json!({"set": picked})).unwrap_or_else(|e| panic!("{e}"));
+    let warnings = r["warnings"].to_string();
+    assert!(warnings.contains("18 drill files") && warnings.contains("Drill_16.DRL") && warnings.contains("Drill_17.DRL"), "{warnings}");
+    let _ = std::fs::remove_dir_all(dir.parent().unwrap_or(&dir));
+}
+
 /// `thickness` is how far the board is extruded.
 #[test]
 fn the_thickness_is_the_boards() {
@@ -585,6 +603,34 @@ fn a_kicad_board_is_inserted_and_linked_to_its_file() {
     assert_eq!(s.doc.components.len(), components);
     assert!(s.doc.links.is_empty(), "{:?}", s.doc.links);
     let _ = std::fs::remove_dir_all(path.parent().unwrap_or(&path));
+}
+
+#[test]
+fn a_linked_board_outside_the_design_folder_explains_how_to_update_a_copy() {
+    let board = kicad_board("update-copy");
+    let project = board.parent().unwrap();
+    let designs = project.join("designs");
+    std::fs::create_dir(&designs).unwrap();
+    let original = designs.join("assembly.sc");
+    let copy = project.join("copy.sc");
+    {
+        let mut s = Session::default();
+        s.execute("file.insert_gerber", &json!({"set": board})).unwrap();
+        s.execute("file.save_as", &json!({"path": original, "cache": false})).unwrap();
+    }
+
+    // Reopening the design no longer carries the permission from choosing the board.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": original})).unwrap();
+    let listed = s.execute("component.links", &json!({})).unwrap();
+    assert_eq!(listed["links"][0]["state"], "not_allowed", "{listed}");
+    let refused = s.execute("component.update_links", &json!({})).unwrap_err().to_string();
+    assert!(refused.contains("Save As") && refused.contains("project folder"), "{refused}");
+
+    s.execute("file.save_as", &json!({"path": copy, "cache": false})).unwrap();
+    let result = s.execute("component.update_links", &json!({})).unwrap();
+    assert_eq!(result["unchanged"], json!(["amp"]), "{result}");
+    let _ = std::fs::remove_dir_all(project);
 }
 
 /// A board's thickness reads the same with the parameter check on and off, and the check names the

@@ -1856,6 +1856,78 @@ fn hook_dialog_harness() -> crate::scenario::Harness {
     h
 }
 
+#[test]
+fn restore_entry_defaults_clears_edits_and_refreshes_the_hook_once() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, update));
+    set_input(dialog.fields.as_mut().unwrap(), "width", Input::Number(42.0));
+    set_input(dialog.fields.as_mut().unwrap(), "size", Input::Choice(Some(0)));
+    restore_defaults(dialog);
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":1.0,"size":"large"}));
+    assert!(dialog.fields.as_ref().unwrap().iter().all(|(field, _)| !field.edited));
+    let generation = dialog.hook.as_ref().unwrap().generation;
+    assert_eq!(generation, 1, "restore requests exactly one new hook generation");
+    let stale = computed_hook_reply(dialog);
+    assert!(!apply_hook_reply(dialog, 0, stale), "pre-reset suggestions cannot return");
+    let update = computed_hook_reply(dialog);
+    let (send, receive) = std::sync::mpsc::channel();
+    let hook = dialog.hook.as_mut().unwrap();
+    hook.pending = Some((generation, receive));
+    hook.submitted = Some(generation);
+    send.send(Ok(update)).unwrap();
+    poll_hooks(&mut h.app, &h.ctx);
+    poll_hooks(&mut h.app, &h.ctx);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":24.0,"size":"large"}));
+    let hook = dialog.hook.as_ref().unwrap();
+    assert_eq!(hook.generation, generation);
+    assert_eq!(hook.submitted, Some(generation));
+    assert!(hook.pending.is_none(), "the suggestion does not schedule another hook");
+    assert!(dialog.running.is_none(), "restore never runs the entry");
+}
+
+#[test]
+fn restore_entry_defaults_preserves_declared_field_order() {
+    let command: solidcraft_engine::plugin::Entry = serde_json::from_str(
+        r#"{"name":"make","input_schema":{
+            "type":"object","x-solidcraft-field-order":"declared","properties":{
+            "zeta":{"type":"number","default":1},
+            "alpha":{"type":"number","default":2}
+        }}}"#,
+    )
+    .unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("ordered", vec![command])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    set_input(dialog.fields.as_mut().unwrap(), "zeta", Input::Number(42.0));
+    restore_defaults(dialog);
+    let fields = dialog.fields.as_ref().unwrap();
+    let keys: Vec<&str> = fields.iter().map(|(field, _)| field.key.as_str()).collect();
+    assert_eq!(keys, ["zeta", "alpha"], "restoring values must not reorder the dialog");
+    assert_eq!(params(fields).unwrap(), json!({"zeta":1.0,"alpha":2.0}));
+    assert!(fields.iter().all(|(field, _)| !field.edited));
+}
+
+#[test]
+fn restore_entry_defaults_is_available_even_without_changes() {
+    let mut h = hook_dialog_harness();
+    // No hook work is needed to exercise the unchanged form's button.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook = None;
+    // The floating window first measures its contents; exercise its first visible frame,
+    // as the importer defaults test does, without editing any input in between.
+    h.frames(2);
+    assert!(crate::scenario::handle_at("plugin_dialog:defaults").is_some(), "the unchanged form exposes Restore defaults before any click");
+    h.step(&json!({"click":{"handle":"plugin_dialog:defaults"}})).unwrap();
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert_eq!(params(dialog.fields.as_ref().unwrap()).unwrap(), json!({"width":1.0,"size":"large"}));
+    assert!(dialog.fields.as_ref().unwrap().iter().all(|(field, _)| !field.edited));
+    assert!(dialog.running.is_none());
+}
+
 fn computed_hook_reply(dialog: &EntryDialog) -> solidcraft_engine::plugin::dialog::Update {
     let hook = dialog.hook.as_ref().unwrap();
     solidcraft_engine::plugin::dialog::apply(
@@ -1921,6 +1993,154 @@ fn export_save_callback_queues_for_the_dialogs_original_session() {
     h.app.plugin_menu.dialogs.clear();
     queue(&mut h.app, id, json!({"command":"file.export","params":{}}), None);
     assert!(h.app.control_held.is_empty(), "a dismissed dialog cannot queue an export");
+}
+
+/// Run pressed before the dialog hook has answered waits for it and sends the values it gives, not
+/// those the form opened with (a plugin's 5 mm depth became 1.5 mm, with no message). A hook that
+/// fails stops the run with a message, and pressed again it uses the values shown. Cancel runs nothing.
+#[test]
+fn run_waits_for_the_dialog_hooks_answer() {
+    for (answer, width) in [(Some(true), Some(24.0)), (Some(false), Some(1.0)), (None, None)] {
+        let mut h = hook_dialog_harness();
+        let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+        let update = computed_hook_reply(dialog);
+        let (send, receive) = std::sync::mpsc::channel();
+        let hook = dialog.hook.as_mut().unwrap();
+        hook.submitted = Some(hook.generation);
+        hook.pending = Some((hook.generation, receive));
+        // Never "still computing": that line, due after 500 ms, moves the buttons.
+        hook.changed_at = f64::INFINITY;
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"plugin_dialog:run"}})).unwrap();
+        h.frames(2);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.run_when_settled && dialog.running.is_none() && dialog.error.is_none());
+        assert!(h.app.control_held.is_empty(), "nothing runs before the hook answers");
+        let Some(answered) = answer else {
+            h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+            assert!(h.app.plugin_menu.dialogs.is_empty() && h.app.control_held.is_empty(), "Cancel gives up the waiting run");
+            continue;
+        };
+        send.send(if answered { Ok(update) } else { Err("the hook failed".into()) }).unwrap();
+        poll_hooks(&mut h.app, &h.ctx);
+        run_settled(&mut h.app);
+        if !answered {
+            let dialog = h.app.plugin_menu.dialog().unwrap();
+            assert_eq!(dialog.error.as_deref(), Some(tr!(h.app, "ui.plugin_hook_no_answer")), "the form says why nothing ran");
+            assert!(!dialog.busy() && h.app.control_held.is_empty(), "the values from before the hook are not used unseen");
+            run(&mut h.app).unwrap();
+        }
+        let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+        assert_eq!(request.params["params"]["params"]["width"].as_f64(), width, "{}", request.params);
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(dialog.running.is_some() && !dialog.run_when_settled);
+        run_settled(&mut h.app);
+        assert!(h.app.control_held.is_empty(), "it runs once");
+    }
+}
+
+/// The line that says a slow hook is still computing comes in 500 ms after the last change and moves
+/// the buttons down. When that is between finding Cancel and pressing it, the press is still on Cancel.
+#[test]
+fn cancel_is_pressed_where_the_waiting_line_moved_it() {
+    let mut h = hook_dialog_harness();
+    let (_send, receive) = std::sync::mpsc::channel();
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    hook.changed_at = f64::INFINITY;
+    h.frames(3);
+    let before = crate::scenario::handle_at("plugin_dialog:cancel").unwrap();
+    // Due from the next frame on.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = crate::now_ms() - 500.0;
+    h.step(&json!({"move":{"handle":"plugin_dialog:cancel"}})).unwrap();
+    let after = crate::scenario::handle_at("plugin_dialog:cancel").unwrap();
+    assert!(after.y > before.y + 10.0, "the line moves the buttons: {before:?} {after:?}");
+    // The same with a click.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = f64::INFINITY;
+    h.frames(3);
+    assert_eq!(crate::scenario::handle_at("plugin_dialog:cancel"), Some(before));
+    h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap().changed_at = crate::now_ms() - 500.0;
+    h.step(&json!({"click":{"handle":"plugin_dialog:cancel"}})).unwrap();
+    assert!(h.app.plugin_menu.dialogs.is_empty(), "Cancel closes the form");
+}
+
+/// The values the hook gives are checked in the background before they can run: a waiting Run waits
+/// for that too, instead of taking "checking" for a refusal and never running.
+#[test]
+fn a_waiting_run_outlasts_the_check_of_the_hooks_values() {
+    let mut h = hook_dialog_harness();
+    let guard =
+        solidcraft_engine::schema::plugin::FormGuard { document_id: h.app.session.document_id.clone(), revision: h.app.session.design_revision() };
+    h.app.plugin_menu.dialogs.last_mut().unwrap().form_guard = Some(guard);
+    checked_prefill(&h.app);
+    let (send, receive) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    let hook = dialog.hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = dialog.id;
+    run_dialog(&mut h.app, id).unwrap();
+    h.app.plugin_menu.dialogs.last_mut().unwrap().validation_gate = Some(Arc::new(std::sync::Mutex::new(wait)));
+    send.send(Ok(update)).unwrap();
+    poll_hooks(&mut h.app, &h.ctx);
+    run_settled(&mut h.app);
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    assert!(dialog.checking() && dialog.run_when_settled && dialog.error.is_none(), "still waiting: {:?}", dialog.error);
+    assert!(h.app.control_held.is_empty());
+    release.send(()).unwrap();
+    checked_prefill(&h.app);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the values are checked");
+    assert_eq!(request.params["params"]["params"]["width"].as_f64(), Some(24.0), "{}", request.params);
+}
+
+/// Run waits with the picks it was pressed with: picking in the view stops at once, so a later click
+/// cannot change what runs.
+#[test]
+fn a_waiting_run_keeps_the_picks_it_was_pressed_with() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].dialog_hook = true;
+    h.app.plugin_menu.listed[0].entries[0].input_schema["required"] = json!(["edges"]);
+    open_dialog(&mut h);
+    let (_send, receive) = std::sync::mpsc::channel();
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.submitted = Some(hook.generation);
+    hook.pending = Some((hook.generation, receive));
+    let id = h.app.plugin_menu.dialog().unwrap().id;
+    assert_eq!(picking(&h.app), Some(id));
+    h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    let picked = picks(&h);
+    assert_eq!(picked[0].len(), 1, "one edge is picked: {picked:?}");
+    run(&mut h.app).unwrap();
+    assert_eq!(picking(&h.app), None, "picking stops when Run is pressed");
+    h.step(&json!({"click":{"world":[20,10,10]}})).unwrap();
+    h.frames(2);
+    let dialog = h.app.plugin_menu.dialog().unwrap();
+    assert!(dialog.run_when_settled && dialog.error.is_none() && h.app.control_held.is_empty());
+    assert_eq!(picks(&h), picked, "a click while it waits is not a pick");
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
+    let request = h.app.control_held.pop_back().expect("the run is sent once the hook has answered");
+    assert_eq!(request.params["params"]["params"]["edges"].as_array().map(Vec::len), Some(1), "{}", request.params);
+}
+
+/// A value typed right before Run is one the hook has not seen: Run waits for that answer too.
+#[test]
+fn run_waits_for_the_dialog_hook_to_see_the_last_edit() {
+    let mut h = hook_dialog_harness();
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    let update = computed_hook_reply(dialog);
+    assert!(apply_hook_reply(dialog, 0, update));
+    assert!(!dialog.hook_unsettled());
+    set_input(dialog.fields.as_mut().unwrap(), "width", Input::Number(42.0));
+    run(&mut h.app).unwrap();
+    assert!(h.app.plugin_menu.dialog().unwrap().run_when_settled && h.app.control_held.is_empty());
 }
 
 #[test]
@@ -2331,6 +2551,15 @@ fn dialog_hook_pending_rejects_invalid_current_inputs_instead_of_cached_paramete
     set_input(h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap(), "width", Input::Number(18.0));
     assert_eq!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).unwrap()["width"], 18.0);
     run_dialog(&mut h.app, id).unwrap();
+    assert_eq!(h.app.control_held.len(), queued, "the hook has not seen width 18 yet");
+    // The hook answers for the values shown, without a change of its own.
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    poll_hooks(&mut h.app, &h.ctx);
+    let hook = h.app.plugin_menu.dialogs.last_mut().unwrap().hook.as_mut().unwrap();
+    hook.pending = None;
+    hook.submitted = Some(hook.generation);
+    run_settled(&mut h.app);
     assert_eq!(h.app.control_held.len(), queued + 1);
     assert_eq!(h.app.control_held.back().unwrap().params["params"]["params"]["width"], 18.0);
     assert!(h.app.plugin_menu.dialog().unwrap().running.is_some());
@@ -2551,7 +2780,7 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
 
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
-    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
+    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
     assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
@@ -2564,6 +2793,26 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         matches!(form(&every).unwrap()[0].0.kind, Kind::Selection { accept, .. } if accept == PROFILES | EDGES | FACES | BODIES | EXTERNAL_POINTS | SKETCH_LINES),
         "each category is its pick kind"
     );
+    let points = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert_eq!(
+        form(&points).unwrap()[0].0.kind,
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
+    );
+    // What the field's own picker takes is what the engine's check accepts: a point on no body
+    // (the origin, a sketch line's middle) as a vertex with an empty body, never a component's
+    // origin as a construction point.
+    let field = &form(&points).unwrap()[0].0;
+    let input = selection_input(field, &[]);
+    let loose = crate::viewport::Hit::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    assert_eq!(
+        input.accepts(&loose, None, |_, _| false),
+        Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) }),
+        "a point on no body is taken as a vertex"
+    );
+    let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
+    assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});
@@ -3437,6 +3686,71 @@ fn a_docked_plugin_dialog_widens_for_its_longest_choice() {
     }
 }
 
+/// #32575: the card widens for its longest choice also when a long field label widens the label
+/// column. The width settles, stays within its limit and the window, and needs no more frames at
+/// rest than a form without the label; a form with a short label keeps the width it has without it.
+#[test]
+fn a_docked_plugin_dialog_widens_for_its_longest_choice_beside_a_long_label() {
+    let place = ["centred on the drawing", "corner at the sketch origin"];
+    let long = ["Carve into the face of the body, all the way to the far side of it", "Raise"];
+    let t = solidcraft_theme::Tokens::get();
+    // The settled card, its dropdown's width and the frames drawn in a second at rest.
+    let drawn = |size: [f32; 2], label: Option<&str>, choices: [&str; 2]| {
+        let mut properties = json!({"place":{"type":"string","title":"Stock position","enum":choices,"default":choices[0]}});
+        if let Some(label) = label {
+            properties["safe_z"] = json!({"type":"number","title":label,"default":10,"unit":"mm"});
+        }
+        let mut form = entry("pocket", "edit", json!([]));
+        form.input_schema = json!({"type":"object","properties":properties});
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":size[0],"height":size[1]}));
+        h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+        h.app.plugin_menu.loaded = true;
+        open_entry(&mut h.app, 0, 0);
+        // The live preview asks for frames until its worker answers, in real time: how many are
+        // drawn at rest would depend on how fast the machine is.
+        h.app.plugin_menu.dialogs[0].preview = false;
+        h.frames(6);
+        let window = dialog_window_id(&h.app.plugin_menu.dialogs[0], false);
+        let card = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.area_rect(window)).expect("the dialog is drawn");
+        let field = || crate::scenario::rect_of("plugin_dialog:field:place").expect("the dropdown is drawn").width();
+        let settled = (card(&h), field());
+        for _ in 0..8 {
+            h.frame();
+            let now = (card(&h), field());
+            assert!(
+                (now.0.width() - settled.0.width()).abs() < 0.5 && (now.1 - settled.1).abs() < 0.5,
+                "{size:?} {label:?}: the width settles: {settled:?}, then {now:?}"
+            );
+        }
+        let window = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(size[0], size[1]));
+        assert!(settled.0.left() >= window.left() && settled.0.right() <= window.right(), "{size:?} {label:?}: within the window: {settled:?}");
+        (settled.0.width(), settled.1, h.frames_at_rest(1.0, 0.016))
+    };
+    for size in [[1600.0, 1000.0], [1280.0, 720.0], [640.0, 480.0], [420.0, 700.0]] {
+        let (card, full, rest) = drawn(size, None, place);
+        assert!(rest <= 2, "{size:?}: no endless redraw without a label either: {rest} frames at rest");
+        let (short_card, short_field, _) = drawn(size, Some("Safe height"), place);
+        assert!((short_card - card).abs() < 0.5 && (short_field - full).abs() < 0.5, "{size:?}: a short label changes nothing: {short_card}, {card}");
+        for label in ["Safe height above stock", "Safe height above the raw stock"] {
+            let (wide, field, frames) = drawn(size, Some(label), place);
+            // In the narrowest window the card already fills the window beside its margins.
+            let fills = wide > size[0] - t.space_24 - 4.0;
+            assert!(field > full - 0.5 || fills, "{size:?} {label}: the dropdown ({field}) has the room it has without the label ({full}): {wide}");
+            assert!(wide > card, "{size:?} {label}: the card also has room for the label: {wide}, {card} without it");
+            assert!(frames <= rest + 2, "{size:?} {label}: no endless redraw: {frames} frames at rest, {rest} without the label");
+            let (widest, cut, _) = drawn(size, Some(label), long);
+            assert!(widest <= t.form_card_width * 2.0 + t.form_label_width, "{size:?} {label}: within the limit: {widest}");
+            assert!(cut > field - 0.5, "{size:?} {label}: a longer choice gets at least as much room: {cut}, {field}");
+        }
+        // A long label and a short choice: the label's growth alone, and no endless redraw.
+        for label in ["Safe height above stock", "Safe height above the top of the raw"] {
+            let (_, _, frames) = drawn(size, Some(label), ["In", "Out"]);
+            assert!(frames <= rest + 2, "{size:?} {label}: {frames} frames at rest, {rest} without the label");
+        }
+    }
+}
+
 /// While Redefine Sketch Plane's card holds the docked place, a plugin dialog floats beside it
 /// rather than over it.
 #[test]
@@ -3467,6 +3781,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -3498,17 +3815,21 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
 /// A 20 x 20 x 10 box in the home view, with a plugin whose one command has [`pick_schema`].
 fn box_and_pick_plugin() -> crate::scenario::Harness {
     let mut h = crate::scenario::Harness::new();
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
-    h.app.run("select.clear", json!({})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
-    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
-    h.settle();
+    box_in_home_view(&mut h);
     let mut seats = entry("seats", "edit", json!([]));
     seats.input_schema = pick_schema();
     h.app.plugin_menu.listed = vec![listed("inserts", vec![seats])];
     // The test's own list: the installed plugins are not read over it.
     h.app.plugin_menu.loaded = true;
     h
+}
+
+fn box_in_home_view(h: &mut Harness) {
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0]})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"home"}})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
 }
 
 /// Open the plugin's dialog. Its window is in the middle of the view: the picks below are made
@@ -3524,6 +3845,204 @@ fn open_dialog(h: &mut crate::scenario::Harness) {
 fn picks(h: &crate::scenario::Harness) -> Vec<Vec<Sel>> {
     let dialog = h.app.plugin_menu.dialog().unwrap();
     dialog.fields.iter().flatten().filter_map(|(_, input)| if let Input::Selection(p) = input { Some(p.clone()) } else { None }).collect()
+}
+
+fn conditional_pick_plugin(condition: &str) -> crate::scenario::Harness {
+    let mut h = box_and_pick_plugin();
+    let schema = &mut h.app.plugin_menu.listed[0].entries[0].input_schema;
+    schema["properties"]["pick"] = json!({"type":"boolean","default":false});
+    for field in ["edges", "body"] {
+        schema["properties"][field][condition] = json!({"field":"pick","eq":true});
+    }
+    h
+}
+
+#[test]
+fn conditional_selection_fields_take_unclaimed_picks_when_they_become_available() {
+    for condition in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+        for state in ["empty", "existing", "scalar_hook", "reveal_before_first_frame"] {
+            let mut h = conditional_pick_plugin(condition);
+            let early_reveal = state == "reveal_before_first_frame";
+            h.app.plugin_menu.listed[0].entries[0].dialog_hook = state == "scalar_hook" || early_reveal;
+            h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+            h.frames(2);
+            let Some(edge @ Sel::Edge { body, .. }) = h.app.session.selection.first() else { panic!("an edge is selected") };
+            let edge = edge.clone();
+            h.app.session.selection.push(Sel::Body { name: body.clone() });
+            open_entry(&mut h.app, 0, 0);
+            let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+            dialog.preview = false;
+            let id = dialog.id;
+            if state == "scalar_hook" || early_reveal {
+                let reply = if early_reveal { r#"{"pick":{"value":true}}"# } else { r#"{"depth":{"hint":"Computed depth"}}"# };
+                let update = solidcraft_engine::plugin::dialog::apply(
+                    &dialog.hook.as_ref().unwrap().schema,
+                    &hook_values(dialog.fields.as_ref().unwrap()),
+                    &Default::default(),
+                    Some(reply),
+                    false,
+                )
+                .unwrap();
+                let (send, receive) = std::sync::mpsc::channel();
+                send.send(Ok(update)).unwrap();
+                let hook = dialog.hook.as_mut().unwrap();
+                hook.submitted = Some(0);
+                hook.pending = Some((0, receive));
+                poll_hooks(&mut h.app, &h.ctx);
+                let dialog = h.app.plugin_menu.dialogs.last().unwrap();
+                assert!(dialog.picked_on.is_some(), "a scalar hook records document provenance");
+                if early_reveal {
+                    let fields = dialog.fields.as_ref().unwrap();
+                    let (_, input) = fields.iter().find(|(field, _)| field.key == "pick").unwrap();
+                    assert!(matches!(input, Input::Boolean(true)), "the hook updates the displayed controller before drawing");
+                    let (edges, _) = fields.iter().find(|(field, _)| field.key == "edges").unwrap();
+                    assert!(edges.visible && edges.enabled, "the hook reveals the field before drawing");
+                }
+            }
+            if !early_reveal {
+                h.frames(2);
+                assert_eq!(picking(&h.app), None, "{condition}: unavailable fields do not pick");
+                let fields = h.app.plugin_menu.dialogs.last_mut().unwrap().fields.as_mut().unwrap();
+                set_input(fields, "pick", Input::Boolean(true));
+                if state == "existing" {
+                    set_input(fields, "edges", Input::Selection(vec![edge.clone()]));
+                }
+            }
+            h.frames(2);
+            assert_eq!(picking(&h.app), Some(id), "{condition}/{state}: the newly usable field starts picking");
+            assert_eq!(h.app.dialog.as_ref().unwrap().active, 0);
+            let [edges, bodies] = &picks(&h)[..] else { panic!() };
+            assert_eq!(edges, std::slice::from_ref(&edge), "current selection is accepted once, and existing picks are preserved");
+            assert!(bodies.is_empty(), "one viewport selection never fills two fields");
+            h.frames(2);
+            assert_eq!(picks(&h)[0], vec![edge], "drawing again does not repeat the prefill");
+            let picker = h.app.dialog.take().unwrap();
+            stop_picking(&mut h.app, picker);
+            h.frames(2);
+            assert_eq!(picking(&h.app), None, "an unchanged available field does not restart a stopped picker");
+        }
+    }
+}
+
+#[test]
+fn conditional_selection_fields_leave_active_pickers_in_charge() {
+    for condition in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+        for owner in ["native", "another_plugin", "this_dialog"] {
+            let mut h = conditional_pick_plugin(condition);
+            if owner == "this_dialog" {
+                let schema = &mut h.app.plugin_menu.listed[0].entries[0].input_schema;
+                schema["properties"]["extra"] = schema["properties"]["edges"].clone();
+                schema["properties"]["extra"]["title"] = json!("Other edges");
+                for key in ["edges", "body"] {
+                    schema["properties"][key].as_object_mut().unwrap().remove(condition);
+                }
+            }
+            h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+            h.frames(2);
+            open_entry(&mut h.app, 0, 0);
+            h.app.plugin_menu.dialogs[0].preview = false;
+            h.frames(2);
+            match owner {
+                "native" => {
+                    h.step(&json!({"start":"solid.fillet"})).unwrap();
+                }
+                "another_plugin" => {
+                    let mut other = entry("other", "edit", json!([]));
+                    other.input_schema = pick_schema();
+                    h.app.plugin_menu.listed[0].entries.push(other);
+                    open_entry(&mut h.app, 0, 1);
+                    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
+                }
+                _ => {
+                    h.step(&json!({"click":{"handle":"plugin_dialog:field:body"}})).unwrap();
+                }
+            }
+            h.frames(2);
+            let before_owner = picking(&h.app);
+            let before_active = h.app.dialog.as_ref().map(|dialog| dialog.active);
+            if owner == "this_dialog" {
+                let dialog = &h.app.plugin_menu.dialogs[0];
+                assert_eq!(before_active, dialog.selection_keys().iter().position(|key| key == "body"));
+            }
+            let picks_of = |dialog: &EntryDialog| {
+                dialog
+                    .fields
+                    .iter()
+                    .flatten()
+                    .filter_map(|(_, input)| if let Input::Selection(picks) = input { Some(picks.clone()) } else { None })
+                    .collect::<Vec<_>>()
+            };
+            let before_picks = picks_of(&h.app.plugin_menu.dialogs[0]);
+            set_input(h.app.plugin_menu.dialogs[0].fields.as_mut().unwrap(), "pick", Input::Boolean(true));
+            h.frames(2);
+            if owner == "native" {
+                assert!(
+                    matches!(h.app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Fillet { .. })),
+                    "the native picker stays active"
+                );
+            } else {
+                assert_eq!(picking(&h.app), before_owner, "{condition}/{owner}: the active field keeps priority");
+                assert_eq!(h.app.dialog.as_ref().map(|dialog| dialog.active), before_active, "the chosen slot keeps priority");
+            }
+            assert_eq!(picks_of(&h.app.plugin_menu.dialogs[0]), before_picks, "a busy viewport does not prefill another field");
+            if owner != "this_dialog" {
+                if let Some(picker) = h.app.dialog.take() {
+                    stop_picking(&mut h.app, picker);
+                }
+                h.frames(2);
+                assert_eq!(picking(&h.app), None, "releasing another picker alone does not claim the viewport");
+            }
+        }
+    }
+}
+
+#[test]
+fn newly_available_selection_field_does_not_take_over_a_paused_plugin_picker() {
+    let mut h = conditional_pick_plugin("x-solidcraft-visible-when");
+    h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.session.selection.first(), Some(Sel::Edge { .. })));
+    open_dialog(&mut h);
+    assert!(h.app.dialog.is_none() && h.app.tool.is_none());
+    assert!(picks(&h).iter().all(Vec::is_empty));
+
+    let dialog = h.app.plugin_menu.dialogs.last_mut().unwrap();
+    dialog.sketch_faces = Some(SketchFaces::new());
+    set_input(dialog.fields.as_mut().unwrap(), "pick", Input::Boolean(true));
+    start_newly_available_picking(&mut h.app);
+
+    assert_eq!(picking(&h.app), None);
+    assert!(picks(&h).iter().all(Vec::is_empty));
+    assert!(!h.app.plugin_menu.dialogs.last().unwrap().selection_used);
+}
+
+#[test]
+fn conditional_selection_fields_do_not_reuse_selection_after_another_field_was_cleared() {
+    for condition in ["x-solidcraft-visible-when", "x-solidcraft-enabled-when"] {
+        let mut h = conditional_pick_plugin(condition);
+        h.app.plugin_menu.listed[0].entries[0].input_schema["properties"]["edges"].as_object_mut().unwrap().remove(condition);
+        h.step(&json!({"click":{"world":[10,0,10]}})).unwrap();
+        h.frames(2);
+        let Some(Sel::Edge { body, .. }) = h.app.session.selection.first().cloned() else { panic!("an edge is selected") };
+        h.app.session.selection.push(Sel::Body { name: body });
+        open_entry(&mut h.app, 0, 0);
+        h.app.plugin_menu.dialogs[0].preview = false;
+        h.frames(2);
+        assert_eq!(picks(&h)[0].len(), 1, "the opening field took the edge");
+        h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        h.frames(2);
+        let picker = h.app.dialog.take().unwrap();
+        stop_picking(&mut h.app, picker);
+        h.frames(2);
+        assert!(picks(&h).iter().all(Vec::is_empty));
+        assert!(h.app.session.selection.iter().any(|pick| matches!(pick, Sel::Body { .. })), "the viewport still offers a body");
+        set_input(h.app.plugin_menu.dialogs[0].fields.as_mut().unwrap(), "pick", Input::Boolean(true));
+        h.frames(2);
+        let dialog = &h.app.plugin_menu.dialogs[0];
+        assert_eq!(picking(&h.app), Some(dialog.id));
+        assert_eq!(h.app.dialog.as_ref().map(|p| p.active), dialog.selection_keys().iter().position(|key| key == "body"));
+        assert!(picks(&h).iter().all(Vec::is_empty), "the same viewport selection must not fill Body after Edges was cleared");
+    }
 }
 
 #[test]
@@ -3585,6 +4104,106 @@ fn the_selection_fills_only_the_first_field_and_a_design_change_clears_the_picks
     h.settle();
     assert_eq!(picks(&h)[0].len(), 1, "the camera is not the design");
     assert!(!h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+fn sketch_with_plugin_face(h: &mut Harness) -> Vec<Vec<Sel>> {
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({
+        "type":"object","required":["face"],"properties":{
+            "face":{"type":"array","title":"Face","minItems":1,"maxItems":1,
+                "x-solidcraft-selection":{"version":1,"accept":["face"]}}
+        }
+    });
+    open_dialog(h);
+    h.step(&json!({"click":{"world":[20,10,5]}})).unwrap();
+    h.frames(2);
+    let before = picks(h);
+    assert!(matches!(&before[0][..], [Sel::Face { .. }]), "{before:?}");
+    h.app.run("sketch.create", json!({"plane":{"face":[20,10,5]},"project_edges":false})).unwrap();
+    h.frames(2);
+    assert!(picking(&h.app).is_none());
+    assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_none());
+    assert!(h.app.plugin_menu.dialog().unwrap().ready(&h.app).is_err());
+    before
+}
+
+#[test]
+fn plugin_face_pick_checks_pending_position_after_sketch_cancel() {
+    let mut h = box_and_pick_plugin();
+    h.app.run("component.from_bodies", json!({"bodies":["Body1"]})).unwrap();
+    let occurrence = h.app.session.doc.occurrences[0].id;
+    h.app.run("select.clear", json!({})).unwrap();
+    h.settle();
+    sketch_with_plugin_face(&mut h);
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"translate":[10,0,0],"move_grounded":true,"capture":false})).unwrap();
+    h.app.run("sketch.cancel", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.pending_moves.contains_key(&occurrence));
+    assert!(picks(&h)[0].is_empty());
+    assert!(h.app.plugin_menu.dialog().unwrap().picks_cleared);
+}
+
+#[test]
+fn closing_a_design_drops_its_paused_plugin_dialog_but_switching_keeps_it() {
+    let mut h = box_and_pick_plugin();
+    sketch_with_plugin_face(&mut h);
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    h.frames(2);
+    assert!(h.app.plugin_menu.dialog().unwrap().sketch_faces.is_some());
+    box_in_home_view(&mut h);
+    sketch_with_plugin_face(&mut h);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 2);
+    crate::documents::close(&mut h.app, 0, true);
+    assert_eq!(h.app.plugin_menu.dialogs.len(), 1);
+    assert_eq!(h.app.plugin_menu.dialog().unwrap().session, h.app.session.uid);
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(h.app.plugin_menu.dialogs.is_empty());
+}
+
+#[test]
+fn closing_a_design_leaves_a_running_plugin_dialog_to_finish() {
+    let mut h = box_and_pick_plugin();
+    h.app.plugin_menu.listed[0].entries[0].input_schema = json!({"type":"object","properties":{}});
+    open_entry(&mut h.app, 0, 0);
+    run(&mut h.app).unwrap();
+    let request = h.app.control_held.pop_front().unwrap();
+    check_dispatch(&mut h.app, &request).unwrap();
+    request.ticket.computing(false);
+
+    crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+    let other = h.app.session.doc.clone();
+    crate::documents::close(&mut h.app, 0, true);
+    assert!(request.ticket.back(), "closing the original tab must not stop the worker");
+    request.reply.send(json!({"ok":true,"result":{}})).unwrap();
+    poll(&mut h.app);
+    assert_eq!(h.app.session.doc, other, "the reply must not change the other design");
+}
+
+/// #29075: drawing a sketch on the selected face should not cost the plugin
+/// its selection. A different body under the same name must still lose it.
+#[test]
+fn plugin_face_pick_waits_for_a_sketch_and_checks_the_body_before_returning() {
+    for move_body in [false, true] {
+        let mut h = box_and_pick_plugin();
+        let before = sketch_with_plugin_face(&mut h);
+        let [Sel::Face { body, .. }] = &before[0][..] else { panic!("{before:?}") };
+        h.app.run("sketch.circle.center", json!({"center":[3,3],"radius":1})).unwrap();
+        h.frames(2);
+        h.app.run("sketch.finish", json!({})).unwrap();
+        if move_body {
+            h.app.run("solid.move", json!({"bodies":[body],"axis":[0,1,0],"angle":"30 deg"})).unwrap();
+        }
+        h.settle();
+        let dialog = h.app.plugin_menu.dialog().unwrap();
+        assert!(crate::scenario::handle_at("plugin_dialog:field:face").is_some());
+        assert_eq!(dialog.picks_cleared, move_body);
+        if move_body {
+            assert!(picks(&h)[0].is_empty());
+            assert!(dialog.ready(&h.app).is_err());
+        } else {
+            assert_eq!(picks(&h), before);
+            assert_eq!(dialog.ready(&h.app).unwrap()["face"][0]["type"], "face");
+        }
+    }
 }
 
 #[test]
@@ -4234,6 +4853,49 @@ mod native {
     /// #22032: a form a docked panel's action asks for with `forms.open` opens once the run has
     /// succeeded, as a Plugins-menu entry's does, against the design the action ran on. A reply
     /// that comes while another design is in front waits for its own design.
+    /// A quick run of a panel shows no row and no chip, waiting or running (#33497); one under way
+    /// for half a second does, and so does another client's command from the start.
+    #[test]
+    fn a_panel_run_shows_as_an_operation_after_half_a_second() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        let folder = h.dir.join("sample");
+        write_panel_plugin(&folder);
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":folder.to_string_lossy()})).unwrap();
+        h.frames(3);
+        let keys = |h: &crate::scenario::Harness| crate::operations::current(&h.app).into_iter().map(|r| r.key).collect::<Vec<_>>();
+        // The runs' times are set, not waited for: a slow machine changes nothing.
+        let asked = |h: &mut crate::scenario::Harness, at: web_time::Instant| {
+            for run in &mut h.app.plugin_menu.panel_runs {
+                run.asked = at;
+            }
+        };
+        let recent = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now() + std::time::Duration::from_secs(600));
+        let age = |h: &mut crate::scenario::Harness| asked(h, web_time::Instant::now().checked_sub(PANEL_RUN_SHOWN_AFTER).unwrap());
+        run_panel(&mut h.app, "sample.make".into(), json!({"approval":inspected["approval"],"params":{}})).unwrap();
+        recent(&mut h);
+        let (other, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":"solid.box","params":{}}));
+        let others = format!("agent:held:{}", other.serial);
+        let panels = format!("agent:held:{}", h.app.plugin_menu.panel_runs[0].serial);
+        h.app.control_held.push_back(other);
+        assert_eq!(keys(&h), std::slice::from_ref(&others), "only the other client's command shows while both wait");
+        age(&mut h);
+        assert_eq!(keys(&h), [panels, others], "a panel's run that waited long shows");
+        h.app.control_held.pop_back();
+
+        recent(&mut h);
+        h.frames(1);
+        assert!(h.app.agent_computing().is_some(), "the run is on its worker");
+        assert!(keys(&h).is_empty(), "a quick run shows no row");
+        assert!(crate::scenario::rect_of("agent:chip").is_none(), "nor the chip that stands in for one");
+        age(&mut h);
+        assert_eq!(keys(&h), ["agent"], "a long one does");
+        settle(&mut h);
+        assert!(h.app.plugin_menu.panel_runs.is_empty() && keys(&h).is_empty());
+    }
+
     #[test]
     fn a_form_a_panel_action_asks_for_opens_after_the_run() {
         let root = package("panel-form");
@@ -4271,6 +4933,144 @@ mod native {
         assert!(opened(&h).is_some(), "opens when its design is back in front");
         assert!(h.app.plugin_menu.panel_runs.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_and_applies_once() {
+        panel_press_after_feature_in_view(false, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_on_home_and_applies_once() {
+        panel_press_after_feature_in_view(true, false);
+    }
+
+    #[test]
+    fn a_panel_press_waits_for_the_finishing_feature_in_clean_view_and_applies_once() {
+        panel_press_after_feature_in_view(false, true);
+    }
+
+    fn panel_press_after_feature_in_view(home: bool, clean: bool) {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let root = package("panel-after-feature");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let inspected = h.app.run("plugin.inspect", json!({"path":root.join("boxes")})).unwrap();
+        h.app.start("solid.box");
+        h.frames(2);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let prepared = h.app.session.scratch().compute_commands(&commands, None).unwrap();
+        let (finish, done) = std::sync::mpsc::channel();
+        h.app.applying = Some(crate::dialogs::Applying {
+            done,
+            ready: None,
+            seen: true,
+            started: crate::now_ms(),
+            cmds: commands,
+            progress: Default::default(),
+            quality: Default::default(),
+        });
+        run_panel(&mut h.app, "boxes.make".into(), json!({"approval":inspected["approval"],"params":{"length":2,"width":3,"height":4}})).unwrap();
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1, "the press waits before taking its source snapshot");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        h.app.home.open = home;
+        if clean {
+            h.app.run("tab.window.clean", json!({"on":true})).unwrap();
+            assert!(crate::view_windows::is_clean(&h.app));
+        }
+        // A hidden dialog still holds the press until the feature commits.
+        h.frames(1);
+        assert_eq!(h.app.control_held.len(), 1);
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        finish.send(Ok(prepared)).unwrap();
+        h.frames(1);
+        assert!(h.app.applying.is_none(), "the hidden apply is adopted before the next control drain");
+        assert_eq!(h.app.session.doc.features.len(), 1, "only the committed feature exists before the panel starts");
+        assert!(h.app.plugin_menu.panel_runs[0].source_guard.is_none());
+        assert_eq!(h.app.home.open, home, "adopting the feature preserves Home");
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean, "adopting the feature preserves the clean view");
+        settle(&mut h);
+        h.frames(3);
+        assert!(h.app.applying.is_none() && h.app.dialog.is_none());
+        assert!(h.app.control_held.is_empty());
+        assert_eq!(h.app.home.open, home);
+        assert_eq!(crate::view_windows::is_clean(&h.app), clean);
+        assert_eq!(h.app.session.doc.features.len(), 2, "both the finishing feature and exactly one panel edit apply");
+    }
+
+    /// What a docked panel's event sends to [`run_panel`].
+    fn panel_call(event: &str, path: &str, value: Value) -> Value {
+        let event = json!({"panel": "setup", "event": event, "path": path, "row": null, "value": value});
+        json!({"approval": "reviewed", "params": event, "ui_event": event})
+    }
+
+    /// The waiting panel runs in the order they run: the event's path and its value.
+    fn waiting_panel_calls(h: &crate::scenario::Harness) -> Vec<(String, Value)> {
+        let event = |r: &solidcraft_control::ControlRequest| r.params["params"]["params"].clone();
+        h.app.control_held.iter().map(|r| (event(r)["path"].as_str().unwrap().to_owned(), event(r)["value"].clone())).collect()
+    }
+
+    /// #33497: while a change of a panel's field waits its turn, a newer change of that field
+    /// replaces it, so quick changes run the plugin once, for the latest value, and never fill
+    /// the queue.
+    #[test]
+    fn quick_changes_of_a_panel_field_wait_as_one_run_for_the_latest_value() {
+        let mut h = crate::scenario::Harness::new();
+        for step in 0..40 {
+            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step))).expect("the queue never fills");
+        }
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(39))]);
+        assert_eq!((h.app.plugin_menu.panel_runs.len(), h.app.plugin_menu.pending.len()), (1, 1));
+        let request = h.app.control_held.front().unwrap();
+        assert_eq!(request.params["params"]["ui_event"], request.params["params"]["params"], "the run and its event agree");
+        // Once the run has left the queue, the next change waits as a run of its own.
+        let started = h.app.control_held.pop_front().unwrap();
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40))).unwrap();
+        assert_eq!(started.params["params"]["params"]["value"], json!(39));
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(40))]);
+        assert_eq!(h.app.plugin_menu.panel_runs.len(), 2);
+    }
+
+    /// #33497: only a change waiting last in the queue is replaced, by a change of the same
+    /// field: presses, other fields, other panels, other entries, other approvals and anything
+    /// queued in between keep their runs and their order.
+    #[test]
+    fn a_panel_change_replaces_no_other_waiting_run() {
+        let mut h = crate::scenario::Harness::new();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params).unwrap();
+        let depth = |value: i32| panel_call("change", "/depth", json!(value));
+        send(&mut h, "sample.set", depth(1));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.set", depth(2));
+        send(&mut h, "sample.set", panel_call("change", "/width", json!(3)));
+        send(&mut h, "sample.set", depth(4));
+        let expected =
+            [("/depth", json!(1)), ("go", Value::Null), ("go", Value::Null), ("/depth", json!(2)), ("/width", json!(3)), ("/depth", json!(4))];
+        assert_eq!(waiting_panel_calls(&h), expected.map(|(path, value)| (path.to_owned(), value)));
+        let mut other_panel = depth(5);
+        other_panel["params"]["panel"] = json!("tools");
+        other_panel["ui_event"]["panel"] = json!("tools");
+        send(&mut h, "sample.set", other_panel);
+        send(&mut h, "sample.other", depth(6));
+        let mut other_approval = depth(7);
+        other_approval["approval"] = json!("updated");
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 9);
+        // A request of someone else's came in between.
+        let (request, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        h.app.control_held.push_back(request);
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 11);
+        // A cancelled run is answered as cancelled: it takes no new value.
+        h.app.control_held.back().unwrap().ticket.cancel();
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 12);
+        // Another design's change is a run of its own.
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        send(&mut h, "sample.other", other_approval);
+        assert_eq!(h.app.control_held.len(), 13);
     }
 
     /// #29069: a plugin panel action whose entry returns `invalid-input` (such as clicking an
@@ -4561,6 +5361,110 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #35773: a prefilled form runs on its first Apply when the design is as it was when the form
+    /// opened, after an undo too.
+    #[test]
+    fn prefilled_form_runs_on_the_first_apply_with_and_without_an_undo_before_it() {
+        for undone in [false, true] {
+            let root = package(if undone { "prefill-undone" } else { "prefill-first" });
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+            if undone {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            let undo = h.app.session.undo.len();
+            open_form(&mut h.app, "boxes", "make", &json!({"length":30,"width":10,"height":3})).unwrap();
+            h.frames(3);
+            checked_prefill(&h.app);
+            assert!(!h.app.plugin_menu.dialog().unwrap().changed, "undone {undone}: nothing changed yet");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "undone {undone}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "undone {undone}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    /// #37179: a form an entry asks for after it changed the design opens against the design that
+    /// entry left, so nothing has changed yet and the first Apply runs it. The entry runs from its
+    /// dialog or from a docked panel.
+    #[test]
+    fn a_form_asked_for_by_an_entry_that_edits_runs_on_the_first_apply() {
+        let root = package("form-after-edit");
+        let dir = root.join("boxes");
+        let (name, version) = solidcraft_engine::plugin::API.rsplit_once('@').unwrap();
+        let source = include_str!("plugin_menu_form_fixture.wat").replace("PLUGIN_PACKAGE", name).replace("PLUGIN_VERSION", version);
+        std::fs::write(dir.join("plugin.wasm"), wat::parse_str(&source).unwrap()).unwrap();
+        let mut manifest: Value = serde_json::from_slice(&std::fs::read(dir.join("plugin.json")).unwrap()).unwrap();
+        let mut adjust = manifest["runtime"]["entries"][0].clone();
+        adjust["name"] = json!("adjust");
+        manifest["runtime"]["entries"].as_array_mut().unwrap().push(adjust);
+        manifest["capabilities"] = json!(["commands@0.2", "forms@0.1"]);
+        std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
+        for panel in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            let undo = h.app.session.undo.len();
+            if panel {
+                let plugin = &h.app.plugin_menu.listed[0];
+                let params = json!({"path":plugin.path,"approval":plugin.approval,"entry":"make","params":{"length":20,"width":10,"height":3}});
+                run_panel(&mut h.app, "plugin.run".into(), params).unwrap();
+            } else {
+                open_entry(&mut h.app, 0, 0);
+                run(&mut h.app).unwrap();
+            }
+            settle(&mut h);
+            assert_eq!(h.app.session.undo.len(), undo + 1, "panel {panel}: the entry's own edit is in");
+            h.frames(3);
+            checked_prefill(&h.app);
+            let form = h.app.plugin_menu.dialog().expect("the requested form opens");
+            assert_eq!(form.entry, "adjust", "panel {panel}");
+            assert!(!form.changed, "panel {panel}: nothing changed since the entry's own edit");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "panel {panel}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 2, "panel {panel}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// #37179: a requested form still asks for a review when the design changed after its run's
+    /// result went in, or before it. A panel action's run follows the same rule.
+    #[test]
+    fn a_form_asked_for_by_a_run_that_edits_reports_only_other_changes() {
+        let root = package("form-other-edits");
+        let edit = |h: &mut crate::scenario::Harness| {
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+        };
+        for (edited_before, edited_after) in [(false, false), (true, false), (false, true)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            run_panel(&mut h.app, "sample.make".into(), json!({})).unwrap();
+            let request = h.app.control_held.pop_back().unwrap();
+            check_dispatch(&mut h.app, &request).unwrap();
+            if edited_before {
+                edit(&mut h);
+            }
+            let before = h.app.session.design_revision();
+            // The run's own edit.
+            edit(&mut h);
+            run_landed(&mut h.app, request.serial, before);
+            if edited_after {
+                edit(&mut h);
+            }
+            request.reply.send(json!({"ok":true,"result":{"forms":[{"plugin":"boxes","entry":"make","params":{"length":7}}],"result":{}}})).unwrap();
+            poll(&mut h.app);
+            let form = h.app.plugin_menu.dialog().expect("the requested form opens");
+            assert_eq!(form.changed, edited_before || edited_after, "edited before {edited_before}, after {edited_after}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn running_the_dialog_matches_plugin_run_with_the_same_params_as_one_undo_step() {
         let root = package("same");
@@ -4798,8 +5702,9 @@ mod native {
 
     /// A package with `home` (a box, then view.home), `edit` (a box and no view command),
     /// `fail`, `place` (a new component moved 100 mm along X), `move` (only the move), and
-    /// `both` (move the existing component, then make another box), and `fit` (a box from the
-    /// fields, then view.home followed by view.fit).
+    /// `both` (move the existing component, then make another box), `fit` (a box from the
+    /// fields, then view.home followed by view.fit), and `glass` (a box named Stock from
+    /// (-3, -3, -3) to (33, 23, 13), then an amber look at 35% opacity on it).
     fn view_package(tag: &str) -> std::path::PathBuf {
         let root = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-plugin-view-{}-{tag}", std::process::id()));
         let dir = root.join("frames");
@@ -4820,10 +5725,53 @@ mod native {
         zero["name"] = json!("zero");
         let manifest = json!({"id":"frames","name":"Frames","version":"0.1.0","capabilities":["commands@0.1"],"runtime":{
             "module":"plugin.wasm",
-            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed")],
-            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude"]}});
+            "entries":[entry("home", "Home"), entry("edit", "Edit"), entry("fail", "Fail"), entry("place", "Place"), entry("move", "Move"), entry("both", "Both"), fit, sketch, zero, entry("consumed", "Consumed"), entry("glass", "Glass")],
+            "commands":["solid.box", "view.fit", "view.home", "component.create", "occurrence.move", "sketch.create", "sketch.rectangle.two_point", "sketch.finish", "sketch.line", "solid.extrude", "appearance.assign"]}});
         std::fs::write(dir.join("plugin.json"), manifest.to_string()).unwrap();
         root
+    }
+
+    /// A body a run makes see-through is previewed see-through, in the colour and at the
+    /// opacity Run leaves it with (#33150): a CAM plugin's stock box around the part was drawn
+    /// opaque, hiding the part inside it until Run.
+    #[test]
+    fn a_see_through_body_a_run_makes_is_previewed_see_through() {
+        let root = view_package("glass");
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 30, "width": 20, "height": 10, "body_name": "Part"})).unwrap();
+        h.app.plugin_menu.listed = list(&h.app, Some(&root));
+        h.app.plugin_menu.loaded = true;
+        let entry = h.app.plugin_menu.listed[0].entries.iter().position(|entry| entry.name == "glass").unwrap();
+        open_entry(&mut h.app, 0, entry);
+        previewed(&mut h);
+        assert!(h.app.preview.active, "the stock is drawn: {:?}", h.app.preview.error);
+
+        let (_, id, cmds) = preview_commands(&h.app).expect("the dialog is previewed");
+        let mut scratch = h.app.session.scratch();
+        dry_run(&mut scratch, &id);
+        let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+        let built = crate::preview::compute(&scratch, &cmds, colors).unwrap();
+        assert!(built.error.is_none(), "{:?}", built.error);
+        // #f59e0b at 35%: 0.35 × 255 = 89.25.
+        let stock = [245, 158, 11, 89];
+        let (glass, rest) = built.scene.glass.as_chunks::<{ crate::gpu::TRI_SIZE }>();
+        assert!(rest.is_empty() && !glass.is_empty(), "the stock is drawn see-through");
+        for v in glass {
+            let index = u32::from_le_bytes([v[24], v[25], v[26], v[27]]);
+            assert_eq!(built.scene.palette.get(crate::gpu::PaletteIndex(index)), Some(stock), "in its colour, at its opacity");
+        }
+        // The part inside is the design's own, untouched: nothing opaque is drawn over it.
+        assert!(built.scene.tris.is_empty() && built.replaced.is_empty(), "the part stays as the model draws it");
+
+        // Run leaves the stock as it was previewed.
+        run(&mut h.app).unwrap();
+        settle(&mut h);
+        let model = h.app.session.model.state();
+        let body = model.body("Stock").expect("the run made the stock");
+        let look = h.app.session.doc.model_display_look(body).expect("the stock has its look");
+        assert_eq!(look.color, [245, 158, 11]);
+        assert!((look.opacity - 0.35).abs() < 1e-9, "{}", look.opacity);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     /// A run that makes a component and moves it is previewed where the run leaves it, also in
@@ -5963,4 +6911,34 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+/// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
+/// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
+/// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the
+/// harness's simulated second, so the dialog redrew every frame of it (21 frames at rest) and the
+/// count varied with load.
+#[test]
+fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
+    let mut form = entry("pocket", "edit", json!([]));
+    form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    // The form previews, so the dialog first waits for its inputs to stand still: without that
+    // wait the settle check below would pass with nothing to settle.
+    let waiting = (0..6).filter(|_| {
+        h.frame();
+        h.app.preview.busy
+    });
+    assert!(waiting.count() > 0, "the plugin preview waits for its inputs to stand still");
+    // Each frame waits for the preview worker's answer, so only the quiet wait counts.
+    let busy = (0..30).take_while(|_| {
+        h.frames_after_preview(1);
+        h.app.preview.busy
+    });
+    assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
+    let rest = h.frames_at_rest(1.0, 0.016);
+    assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }

@@ -157,7 +157,7 @@ fn check_expression(value: Option<&Value>) -> Result<()> {
 /// these checks, as the design opens. A rule naming no parameter fails when it is evaluated.
 fn check_parameter(value: Option<&Value>) -> Result<()> {
     let name = value.and_then(Value::as_str).ok_or_else(|| invalid("parameter name required"))?;
-    if name.len() > 64 || !expr::is_name_shaped(name) {
+    if name.len() > 64 || !expr::parameter_path(name) {
         return Err(invalid("invalid parameter name"));
     }
     Ok(())
@@ -238,9 +238,9 @@ fn condition(doc: &Document, values: &BTreeMap<String, expr::Value>, value: &Rul
             Ok(match operator {
                 RuleOperator::Eq => close(a, b),
                 RuleOperator::Ne => !close(a, b),
-                RuleOperator::Lt => a < b,
+                RuleOperator::Lt => a < b && !close(a, b),
                 RuleOperator::Le => a <= b || close(a, b),
-                RuleOperator::Gt => a > b,
+                RuleOperator::Gt => a > b && !close(a, b),
                 RuleOperator::Ge => a >= b || close(a, b),
             })
         }
@@ -480,15 +480,30 @@ impl ConfigRule {
         references
     }
     /// Rename parameter `old` to `new`, renaming it in expressions with `rename`
-    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them).
-    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) {
+    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them), and
+    /// refusing any rewritten expression that exceeds the 4,096-byte saved-rule limit.
+    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<()> {
+        self.rename_parameters(&|name| (name == old).then_some(new), &|text| rename(text, old, new))
+    }
+
+    pub(crate) fn rename_parameters<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>, rewrite: &dyn Fn(&str) -> String) -> Result<()> {
+        let mut err = None;
         self.visit_parameters(&mut |text, expression| {
+            if err.is_some() {
+                return;
+            }
             if expression {
-                *text = rename(text, old, new);
-            } else if text == old {
+                let rewritten = rewrite(text);
+                if rewritten != *text && rewritten.len() > 4096 {
+                    err = Some(invalid("expression is empty or too long"));
+                    return;
+                }
+                *text = rewritten;
+            } else if let Some(new) = lookup(text) {
                 *text = new.to_string();
             }
         });
+        err.map_or(Ok(()), Err)
     }
     pub(super) fn clone_for_targets(&self, maps: &super::ConfigCloneMaps) -> Option<Self> {
         let mapped = match &self.effect {
@@ -604,6 +619,25 @@ mod tests {
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
         ConfigRule { id: id.into(), name: id.into(), enabled: true, length_unit: None, enforce_on_edit: false, condition, effect }
     }
+    /// #39409: 3 in comes out as 76.19999999999999 mm, so at 76.2 mm the two are equal.
+    #[test]
+    fn the_six_comparisons_agree_at_the_limit_in_mixed_units() {
+        let mut doc = design();
+        doc.set_param("width", "76.2 mm", None, None).unwrap();
+        let values = doc.param_values().0;
+        for (operator, holds) in [
+            (RuleOperator::Eq, true),
+            (RuleOperator::Ne, false),
+            (RuleOperator::Lt, false),
+            (RuleOperator::Le, true),
+            (RuleOperator::Gt, false),
+            (RuleOperator::Ge, true),
+        ] {
+            let c = RuleCondition::Parameter { parameter: "width".into(), operator, expression: "3 in".into() };
+            assert_eq!(condition(&doc, &values, &c, None).unwrap(), holds, "{operator:?}");
+        }
+    }
+
     #[test]
     fn suppression_without_column_depends_only_on_new_row() {
         let mut doc = design();
