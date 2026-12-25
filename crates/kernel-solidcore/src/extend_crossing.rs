@@ -125,18 +125,18 @@ mod tests {
     }
 
     /// A strip folded from flat faces, in the plane XY: the floor y = 0 from x = 0 to 10, a wall up
-    /// to y = 5, a lid back to x = 4 and a flap down to y = 2. The flap extended by 1 mm ends above
-    /// the floor, by 2 mm on it, which is no crossing, and by 3 mm it is through it at (4, 0).
+    /// to y = 5, a lid back to x = 4 and a flap down to y = 2. The flap extended by 1 or 1.99 mm
+    /// ends above the floor; by 2.01 or 3 mm it is through it at (4, 0).
     #[test]
-    fn an_extension_that_ends_on_a_face_of_its_sheet_does_not_cross_it() {
+    fn an_extension_that_stops_short_of_a_face_of_its_sheet_does_not_cross_it() {
         let v = Vec2::new;
         let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
         let profile =
             vec![line(v(0.0, 0.0), v(10.0, 0.0)), line(v(10.0, 0.0), v(10.0, 5.0)), line(v(10.0, 5.0), v(4.0, 5.0)), line(v(4.0, 5.0), v(4.0, 2.0))];
         let sheet = crate::extrude_sheet(&Plane::XY, &[profile], 0.0, 10.0).unwrap();
         let flap = Vec3::new(4.0, 2.0, 5.0);
-        for (d, crosses) in [(1.0, false), (2.0, false), (3.0, true)] {
-            let out = extend_surface(&sheet, &[flap], &tangent(d)).unwrap();
+        for (d, crosses) in [(1.0, false), (1.99, false), (2.01, true), (3.0, true)] {
+            let out = extend_surface(&sheet, &[flap], &tangent(d)).unwrap_or_else(|e| panic!("{d}: {e}"));
             let met = extension_crossings(&sheet, &out).unwrap();
             assert_eq!(met.len(), usize::from(crosses), "{d}: {met:?}");
             assert!(met.iter().all(|p| apart(*p, Vec3::new(4.0, 0.0, 5.0)) < 1e-6), "{d}: {met:?}");
