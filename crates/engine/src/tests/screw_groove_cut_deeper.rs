@@ -180,55 +180,63 @@ fn a_disc_along_a_groove_s_roof_or_floor_cuts_it_deeper() {
     }
 }
 
-/// Through a third of a turn.
+/// Through a third of a turn, each on its own: these take the longest.
 #[test]
-fn a_disc_along_a_longer_groove_s_roof_or_floor_cuts_it_deeper() {
-    for g in [
-        Groove {
-            angle: 120.0,
-            ring: [10.595257025060842, 14.099813906416856, 3.6595267622564025],
-            groove: [12.622, 0.8093327238417739, 0.6139919659159616],
-            pitch: 3.617,
-            turns: 0.577,
-            start: -1.2510690857525075,
-            dir: [-0.5666780963777297, -0.8239392787613129],
-            wall: Wall::Roof,
-            over: 0.0,
-        },
-        Groove {
-            angle: 120.0,
-            ring: [8.983745761360284, 14.491403316632631, 4.394552997930393],
-            groove: [11.312, 1.0713324175814831, 0.6007783425312945],
-            pitch: 1.666,
-            turns: 0.646,
-            start: -0.578969769255524,
-            dir: [-0.5751125306276165, -0.818074310264721],
-            wall: Wall::Roof,
-            over: 0.0,
-        },
-        Groove {
-            angle: 120.0,
-            ring: [1.167145923287292, 6.178032224456716, 2.7583956519807833],
-            groove: [4.154, 0.7688663432731241, 0.23594391191160768],
-            pitch: 0.838,
-            turns: 0.929,
-            start: -0.478875046400764,
-            dir: [-0.9009106161833479, 0.43400467929290854],
-            wall: Wall::Floor,
-            over: 0.0,
-        },
-        Groove {
-            angle: 120.0,
-            ring: [6.635621578072255, 11.055660694627282, 3.8640887835042097],
-            groove: [9.609, 0.7383778267884797, 0.3667574391164675],
-            pitch: 1.406,
-            turns: 0.857,
-            start: -0.6051527913916271,
-            dir: [-0.9059139591836906, -0.42346180294818864],
-            wall: Wall::Roof,
-            over: 0.0,
-        },
-    ] {
-        cuts_deeper(&g);
-    }
+fn a_disc_along_a_steep_groove_s_roof_through_a_third_of_a_turn_cuts_it_deeper() {
+    cuts_deeper(&Groove {
+        angle: 120.0,
+        ring: [10.595257025060842, 14.099813906416856, 3.6595267622564025],
+        groove: [12.622, 0.8093327238417739, 0.6139919659159616],
+        pitch: 3.617,
+        turns: 0.577,
+        start: -1.2510690857525075,
+        dir: [-0.5666780963777297, -0.8239392787613129],
+        wall: Wall::Roof,
+        over: 0.0,
+    });
+}
+
+#[test]
+fn a_disc_along_a_wide_groove_s_roof_through_a_third_of_a_turn_cuts_it_deeper() {
+    cuts_deeper(&Groove {
+        angle: 120.0,
+        ring: [8.983745761360284, 14.491403316632631, 4.394552997930393],
+        groove: [11.312, 1.0713324175814831, 0.6007783425312945],
+        pitch: 1.666,
+        turns: 0.646,
+        start: -0.578969769255524,
+        dir: [-0.5751125306276165, -0.818074310264721],
+        wall: Wall::Roof,
+        over: 0.0,
+    });
+}
+
+#[test]
+fn a_disc_along_a_groove_s_floor_through_a_third_of_a_turn_cuts_it_deeper() {
+    cuts_deeper(&Groove {
+        angle: 120.0,
+        ring: [1.167145923287292, 6.178032224456716, 2.7583956519807833],
+        groove: [4.154, 0.7688663432731241, 0.23594391191160768],
+        pitch: 0.838,
+        turns: 0.929,
+        start: -0.478875046400764,
+        dir: [-0.9009106161833479, 0.43400467929290854],
+        wall: Wall::Floor,
+        over: 0.0,
+    });
+}
+
+#[test]
+fn a_disc_along_a_groove_s_roof_through_a_third_of_a_turn_cuts_it_deeper() {
+    cuts_deeper(&Groove {
+        angle: 120.0,
+        ring: [6.635621578072255, 11.055660694627282, 3.8640887835042097],
+        groove: [9.609, 0.7383778267884797, 0.3667574391164675],
+        pitch: 1.406,
+        turns: 0.857,
+        start: -0.6051527913916271,
+        dir: [-0.9059139591836906, -0.42346180294818864],
+        wall: Wall::Roof,
+        over: 0.0,
+    });
 }

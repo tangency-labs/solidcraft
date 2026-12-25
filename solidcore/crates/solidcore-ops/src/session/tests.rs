@@ -1427,5 +1427,10 @@ fn an_operation_refused_or_wrong_with_a_step_past_a_side_is_done_again_without()
         run(false, [refused(), Ok(2)]),
         (Err(Error::Empty), 1, false)
     ));
-    assert!(!PAST_SIDES.with(|c| c.borrow().any()));
+    // (an operation around it is told, for it took the step too)
+    for step in [true, false] {
+        let around = StepsPastSides::default();
+        stepping_past_sides(around.clone(), || run(step, [Ok(1), Ok(2)]));
+        assert_eq!(around.any(), step);
+    }
 }
