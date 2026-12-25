@@ -401,7 +401,7 @@ fn a_gap_tolerance_finds_the_least_gap_between_the_positions() {
         let close = stretches(p);
         assert!(close.len() == 1 && encloses(close[0], [53.0 - half - 10.0, 53.0 + half], 0.01), "step {step}: {p}");
         assert_eq!((&r["certain"], &p["certain"], &r["unchecked"]), (&json!(true), &json!(true), &json!([])), "step {step}: {r}");
-        assert!(p.get("exact").is_none() && p.get("uncertain").is_none(), "step {step}: {p}");
+        assert!(["exact", "uncertain", "min_clearance_at_most"].iter().all(|k| p.get(*k).is_none()), "step {step}: {p}");
         let runs = intervals(p);
         assert!(runs.len() == 1 && (f(&p["first_contact"]) - 38.877).abs() <= 0.02, "the runs and the first contact know it too: {p}");
     }
@@ -570,24 +570,30 @@ fn boxes_stl(boxes: &[[[i32; 3]; 2]]) -> String {
     stl + "endsolid boxes\n"
 }
 
-/// The cube `Block` on the origin in the component `Carriage`, and a mesh body of `boxes` in the
-/// component `Scan`; the mesh body's name too.
-fn carriage_and_scan(test: &str, boxes: &[[[i32; 3]; 2]]) -> (Session, String) {
+/// Adds a mesh body of `boxes` in the component `Scan` to `s`, and gives its name.
+fn scan(s: &mut Session, test: &str, boxes: &[[[i32; 3]; 2]]) -> String {
     let dir = std::env::temp_dir().join(format!("solidcraft-sweep-{test}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("boxes.stl");
     std::fs::write(&path, boxes_stl(boxes)).unwrap();
-    let mut s = crate::session();
-    block(&mut s, "Carriage", "Block", 0.0);
-    run(&mut s, "component.activate", json!({"component": 0}));
-    run(&mut s, "component.create", json!({"name": "Scan"}));
-    run(&mut s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
-    run(&mut s, "component.activate", json!({"component": 0}));
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.create", json!({"name": "Scan"}));
+    run(s, "file.insert_mesh", json!({"path": path.to_string_lossy()}));
+    run(s, "component.activate", json!({"component": 0}));
     let _ = std::fs::remove_dir_all(&dir);
     let meshes: Vec<String> = s.world_state().unwrap().bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.name.clone()).collect();
     assert_eq!(meshes.len(), 1, "one mesh body holds all the boxes: {meshes:?}");
-    (s, meshes[0].clone())
+    meshes[0].clone()
+}
+
+/// The cube `Block` on the origin in the component `Carriage`, and a mesh body of `boxes` in the
+/// component `Scan`; the mesh body's name too.
+fn carriage_and_scan(test: &str, boxes: &[[[i32; 3]; 2]]) -> (Session, String) {
+    let mut s = crate::session();
+    block(&mut s, "Carriage", "Block", 0.0);
+    let mesh = scan(&mut s, test, boxes);
+    (s, mesh)
 }
 
 /// One mesh body of two cubes far apart: `Block`, x 36 to 46 at the first position and 42 to 52 at
@@ -608,7 +614,8 @@ fn a_mesh_with_one_part_inside_a_body_overlaps_it() {
 /// A mesh bar (x 43 to 45, y 4 to 6, z -5 to 15) goes right through `Block` at every position:
 /// the overlap is one of triangles, and the reply says so. `Block`'s own stand off its faces by a
 /// twentieth of its display tolerance at least (its diagonal of 17.3 mm / 1000 / 20 = 0.00087),
-/// which is more than half of a `gap_tolerance` of 0.0005: the pair is then not certain.
+/// which is more than half of a `gap_tolerance` of 0.0005: the pair is then not certain. With 0.1
+/// they stand off by that display tolerance, 0.0173, and the true gap is no more than that.
 #[test]
 fn an_overlap_of_triangles_is_not_exact() {
     let (mut s, mesh) = carriage_and_scan("bar", &[[[43, 4, -5], [45, 6, 15]]]);
@@ -618,11 +625,34 @@ fn an_overlap_of_triangles_is_not_exact() {
     let p = pair(&r, "Block", &mesh);
     assert_eq!((f(&p["min_clearance"]), stretches(p)), (0.0, vec![[36.0, 42.0]]), "{p}");
     assert_eq!((&p["exact"], &p["certain"]), (&json!(false), &json!(true)), "{p}");
+    assert!((f(&p["min_clearance_at_most"]) - 300.0_f64.sqrt() / 1000.0).abs() <= 2e-6, "{p}");
     (call["to"], call["step"], call["gap_tolerance"]) = (json!(36.004), json!(0.004), json!(0.0005));
     let r = run(&mut s, SWEEP, call);
     let p = pair(&r, "Block", &mesh);
     assert_eq!((&p["exact"], &p["certain"], &r["certain"]), (&json!(false), &json!(false), &json!(false)), "{r}");
     assert!(p["uncertain"].as_str().unwrap_or_default().contains("triangles"), "{p}");
+}
+
+/// A square mesh bar in a round bore: its edges, at (±3, ±4), are √(3² + 4²) = 5 mm from the axis
+/// of the bore of radius 6, so 1 mm from its wall all along the slide. The triangles of the wall
+/// have their corners on the circle and their sides nearer the axis, so they measure less. The
+/// range the reply gives holds the 1 mm all the same: from less than a tolerance below what was
+/// measured to at most half a tolerance above it.
+#[test]
+fn the_range_of_a_gap_measured_on_triangles_holds_the_true_one() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Sleeves"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 4, "corner": [-10, -10, 0], "body_name": "Sleeve"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, -1], "radius": 6, "height": 6, "operation": "cut", "targets": ["Sleeve"]}));
+    let bar = scan(&mut s, "bore", &[[[-3, -4, -5], [3, 4, 15]]]);
+    let o = occurrence(&s, "Sleeves");
+    let r = run(&mut s, SWEEP, json!({"occurrence": o, "direction": [0, 0, 1], "from": 0, "to": 1, "step": 1, "gap_tolerance": 0.1}));
+    let p = pair(&r, "Sleeve", &bar);
+    let [least, floor, most] = ["min_clearance", "min_clearance_at_least", "min_clearance_at_most"].map(|k| f(&p[k]));
+    assert!(least < 1.0 - 1e-5, "the triangles measure less than there is: {p}");
+    assert!(floor <= 1.0 && 1.0 <= most, "{p}");
+    assert!(least - floor <= 0.1 + 1e-5 && most - least <= 0.05 + 1e-5, "{p}");
+    assert_eq!((&p["exact"], &p["certain"], stretches(p).len()), (&json!(false), &json!(true), 0), "{p}");
 }
 
 /// A 0.5 mm slat (x 1 to 1.5) slid through a beam (x 0 to 131) is free only in the beam's slot,

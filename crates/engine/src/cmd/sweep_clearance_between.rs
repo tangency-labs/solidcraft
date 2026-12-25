@@ -20,13 +20,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 
-use cad_geom::affine::{IDENTITY, translation_of};
-use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, moved_apart, slide_per_unit};
+use cad_geom::travel_bound::{box_over_slide, gap_ceiling, gap_floor, off_the_slide, slide_apart, slide_per_unit};
 use cad_geom::triangle_parts::{TrianglePart, triangle_parts};
 use solidcraft_doc::joints::JointKind;
-use solidcraft_doc::{Mat, ModelBody, mat_inverse, mat_mul};
+use solidcraft_doc::{Mat, ModelBody, mat_inverse};
+use solidcraft_geom::Aabb3;
 use solidcraft_geom::mesh_distance::{TriangleSet, box_gap};
-use solidcraft_geom::{Aabb3, Vec3Geom};
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::api::record::Vec3;
 
@@ -61,12 +60,18 @@ const MAX_WINDOWS: usize = 32;
 /// not a simple fraction, so that it falls on no position of an even step.
 const PROBE: f64 = 0.381_966_011_250_105;
 
+/// What a body is held against its course in when no box is known to hold it (mm).
+const ANYWHERE: Aabb3 = Aabb3 { min: Vec3::new(-1e3, -1e3, -1e3), max: Vec3::new(1e3, 1e3, 1e3) };
+
 /// What a pair's gap is over the whole sweep.
 pub(super) struct Between {
     /// The least gap measured, the first position it is reached at and the nearest points there.
     pub least: Option<(f64, f64, Option<[Vec3; 2]>)>,
     /// The gap is nowhere less than this.
     pub at_least: Option<f64>,
+    /// The least gap is no more than this. `None` where that is `least` itself, measured on exact
+    /// faces.
+    pub at_most: Option<f64>,
     /// The stretches where the pair is closer than the clearance, in sweep order.
     pub too_close: Vec<[f64; 2]>,
     /// Why the least gap or a stretch is not known to the tolerance. `None`: it is.
@@ -165,21 +170,19 @@ impl Course {
         slide_per_unit(sweep.moving.iter().filter_map(|name| Some([self.bodies.get(name)?.back, *placed.get(name)?])), x - self.from)
     }
 
+    /// What a body that `goes` so is moved by for each unit of the sweep. `None`: not known.
+    fn slide(&self, goes: Goes) -> Option<Vec3> {
+        match goes {
+            Goes::Still => Some(Vec3::ZERO),
+            Goes::Along => Some(self.along),
+            Goes::Astray => None,
+        }
+    }
+
     /// Whether body `name` is, at position `x`, where it is when it `goes` so.
     fn stands(&self, name: &str, goes: Goes, x: f64, placed: &HashMap<String, Mat>) -> bool {
-        let (Some(body), Some(now)) = (self.bodies.get(name), placed.get(name)) else { return false };
-        let went = mat_mul(now, &body.back);
-        let should = match goes {
-            Goes::Still => IDENTITY,
-            Goes::Along => {
-                let d = self.along * (x - self.from);
-                translation_of([d.x, d.y, d.z])
-            }
-            Goes::Astray => return false,
-        };
-        // A body without a box is held against a box of its own about where it is placed.
-        let reach = body.bounds.unwrap_or(Aabb3 { min: Vec3::new(-1e3, -1e3, -1e3), max: Vec3::new(1e3, 1e3, 1e3) });
-        moved_apart(&reach, &went, &should) <= SLACK
+        let (Some(body), Some(now), Some(slide)) = (self.bodies.get(name), placed.get(name), self.slide(goes)) else { return false };
+        off_the_slide(&body.bounds.unwrap_or(ANYWHERE), &body.back, now, slide, x - self.from) <= SLACK
     }
 
     /// Marks the bodies that `t`, posed at `x`, has elsewhere than the course does. True when
@@ -203,23 +206,14 @@ impl Course {
     /// The farthest any point of one body of the pair moves against the other for each unit of the
     /// sweep. `None`: not known.
     fn rate(&self, a: &str, b: &str) -> Option<f64> {
-        let (a, b) = (self.bodies.get(a)?, self.bodies.get(b)?);
-        match (a.goes, b.goes) {
-            (Goes::Astray, _) | (_, Goes::Astray) => None,
-            (x, y) if x == y => Some(0.0),
-            _ => Some(self.along.len()),
-        }
+        let slide = |name: &str| self.slide(self.bodies.get(name)?.goes);
+        Some(slide_apart(slide(a)?, slide(b)?))
     }
 
     /// The box that holds body `name` everywhere from position `x` to `y`.
     fn bounds_over(&self, name: &str, x: f64, y: f64) -> Option<Aabb3> {
         let body = self.bodies.get(name)?;
-        let bounds = body.bounds?;
-        match body.goes {
-            Goes::Still => Some(bounds),
-            Goes::Along => Some(box_over_slide(&bounds, self.along, x - self.from, y - self.from)),
-            Goes::Astray => None,
-        }
+        Some(box_over_slide(&body.bounds?, self.slide(body.goes)?, x - self.from, y - self.from))
     }
 
     /// How far apart the pair is at least from position `x` to `y`, by its boxes alone: 0 where
@@ -527,15 +521,19 @@ impl Track {
         } else {
             None
         };
+        let exact = !self.points.iter().any(Point::on_triangles);
+        // Faces may stand farther apart than the triangles they were measured on.
+        let most = self.points.iter().filter(|p| p.distance().is_some()).map(|p| p.hi).min_by(f64::total_cmp);
         Between {
             least: least.and_then(|least| {
                 let p = self.points.get(self.first_least(least)?)?;
                 Some((least, p.at, if let Some(Seen::Gap(g)) = p.seen { g.near } else { None }))
             }),
             at_least: least.map(|least| if floor.is_nan() { 0.0 } else { floor.clamp(0.0, least) }),
+            at_most: most.filter(|_| !exact),
             too_close,
             uncertain,
-            exact: !self.points.iter().any(Point::on_triangles),
+            exact,
         }
     }
 }
@@ -861,7 +859,7 @@ fn holds(outer: &ModelBody, bounds: &Side, inner: &Side) -> Option<bool> {
         return Some(false);
     }
     let mut told = true;
-    for part in inner.parts().iter().filter(|part| out.union(&part.bounds) == out) {
+    for part in inner.parts().iter().filter(|part| part.within(&out)) {
         if !outer.is_closed() || solidcraft_kernel::watch::cancelled() {
             return None;
         }

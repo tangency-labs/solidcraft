@@ -279,9 +279,16 @@ pub struct SweepPair {
     /// How many positions could not be measured for this pair.
     pub unchecked_steps: usize,
     /// With `gap_tolerance`: nowhere on the sweep are they closer than this, in mm. Within
-    /// `gap_tolerance` of `min_clearance` when `certain`; else the least gap lies between the two.
+    /// `gap_tolerance` of `min_clearance` when `certain`. The least gap lies between the two, or
+    /// between this and `min_clearance_at_most` where that is given.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_clearance_at_least: Option<f64>,
+    /// With `gap_tolerance`, where `exact` is false: the least gap is no more than this, in mm.
+    /// `min_clearance` is then the least distance of the triangles, and the faces may be farther
+    /// apart, by as much as the triangles stand off them. Absent where every gap was measured on
+    /// exact faces: `min_clearance` is then the most it can be.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_clearance_at_most: Option<f64>,
     /// With `gap_tolerance`: every stretch of the sweep where they overlap or are closer than
     /// `clearance`, `[first, last]` in sweep order. Each end is the clear position next to it, at
     /// most `gap_tolerance` of travel outside the true one. Two that are less than ten times

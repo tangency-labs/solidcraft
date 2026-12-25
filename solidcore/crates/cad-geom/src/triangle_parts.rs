@@ -19,6 +19,14 @@ pub struct TrianglePart {
     pub corner: Vec3,
 }
 
+impl TrianglePart {
+    /// Whether its box lies in `b`, on its sides too.
+    #[must_use]
+    pub fn within(&self, b: &Aabb3) -> bool {
+        b.union(&self.bounds) == *b
+    }
+}
+
 /// The connected parts of `triangles`, in the order of their first triangles.
 ///
 /// Triangles are connected through corners at exactly the same place, whichever they share: one,
@@ -119,6 +127,12 @@ mod tests {
         let mixed = far.iter().zip(&near).flat_map(|(a, b)| [*a, *b]);
         assert_eq!(triangle_parts(mixed), both);
         assert_eq!(triangle_parts(near), both[1..]);
+        // The far one reaches from (30, 0, 0) to (32, 2, 2).
+        let least = Vec3::new(1.0, 0.0, 0.0);
+        let held = |max: Vec3| both.map(|part| part.within(&Aabb3 { min: least, max }));
+        assert_eq!(held(Vec3::new(32.0, 6.0, 7.0)), [true, true]);
+        assert_eq!(held(Vec3::new(31.9, 6.0, 7.0)), [false, true]);
+        assert_eq!(held(Vec3::new(32.0, 5.9, 7.0)), [true, false]);
         assert!(triangle_parts([]).is_empty());
     }
 

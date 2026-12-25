@@ -19,7 +19,7 @@ use std::f64::consts::{FRAC_PI_4, TAU};
 
 use cad_values::Vec3;
 
-use crate::affine::{Matrix, apply_point, concat, rotation};
+use crate::affine::{Matrix, apply_point, concat, rotation, translation_of};
 use crate::det;
 use crate::values::Aabb3;
 use crate::vec_geom::{Vec3Geom, line_point_distance};
@@ -95,6 +95,28 @@ pub fn slide_per_unit(placed: impl IntoIterator<Item = [Matrix; 2]>, travel: f64
         .map(|way| way * (1.0 / travel))
 }
 
+/// The farthest any point of a body is from where a slide by `slide` for each unit of a travel
+/// has it after `travel`. The box `b` holds the body at the start; `back` is the inverse of its
+/// placement there and `now` its placement after the travel. A `slide` of nothing asks how far it
+/// is from where it started.
+#[must_use]
+pub fn off_the_slide(b: &Aabb3, back: &Matrix, now: &Matrix, slide: Vec3, travel: f64) -> f64 {
+    let way = slide * travel;
+    moved_apart(
+        b,
+        &concat(back, now),
+        &translation_of([way.x, way.y, way.z]),
+    )
+}
+
+/// The farthest any point of one body moves against another for each unit of a travel, the two
+/// sliding by `a` and `b` for each: a slide moves every point alike, so against the other body it
+/// goes the difference of the two.
+#[must_use]
+pub fn slide_apart(a: Vec3, b: Vec3) -> f64 {
+    a.distance(b)
+}
+
 /// The box holding every point of `b` while it slides along `along` from `from` to `to` (in
 /// lengths of `along`): of a box moved straight, the box of its two ends.
 #[must_use]
@@ -154,7 +176,7 @@ pub fn box_over_turn(b: &Aabb3, on_axis: Vec3, axis: Vec3, from: f64, to: f64) -
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::affine::{IDENTITY, translation_of};
+    use crate::affine::IDENTITY;
 
     fn cube(lo: [f64; 3], size: f64) -> Aabb3 {
         let min = Vec3::new(lo[0], lo[1], lo[2]);
@@ -250,6 +272,39 @@ mod tests {
         assert_eq!(slide_per_unit([], 3.0), None);
         assert_eq!(slide_per_unit([gone], 0.0), None);
         assert_eq!(slide_per_unit([gone], f64::NAN), None);
+    }
+
+    /// A 10 mm cube placed at (5, 0, 0) and turned there, then at (8, 4, 0) turned alike, slid by
+    /// (3, 4, 0). A slide of (0.6, 0.8, 0) for each unit takes it there in 5; after 4 it expects
+    /// it at (2.4, 3.2, 0), 1 mm short. From where it started it is 5 mm. A cube turned by a
+    /// quarter about z where it stands is off by 10·√2·√2 = 20 mm, at its corner (10, 10).
+    #[test]
+    fn a_body_is_held_against_its_slide() {
+        let b = cube([0.0, 0.0, 0.0], 10.0);
+        let quarter = |way: f64| {
+            rotation([0.0; 3], [0.0, 0.0, 1.0], way * std::f64::consts::FRAC_PI_2).unwrap()
+        };
+        let back = concat(&translation_of([-5.0, 0.0, 0.0]), &quarter(-1.0));
+        let now = concat(&quarter(1.0), &translation_of([8.0, 4.0, 0.0]));
+        let slide = Vec3::new(0.6, 0.8, 0.0);
+        for (slide, travel, off) in [(slide, 5.0, 0.0), (slide, 4.0, 1.0), (Vec3::ZERO, 5.0, 5.0)] {
+            let got = off_the_slide(&b, &back, &now, slide, travel);
+            assert!((got - off).abs() < 1e-12, "{slide:?} for {travel}: {got}");
+        }
+        let turned = off_the_slide(&b, &IDENTITY, &quarter(1.0), Vec3::ZERO, 0.0);
+        assert!((turned - 20.0).abs() < 1e-12, "{turned}");
+        let nowhere = off_the_slide(&b, &IDENTITY, &IDENTITY, Vec3::new(f64::NAN, 0.0, 0.0), 1.0);
+        assert_eq!(nowhere, f64::INFINITY);
+    }
+
+    /// Slides at right angles, 3 and 4 mm for each unit, part by √(3² + 4²) = 5. The same slide
+    /// parts nothing, and against a body that stands still it counts in full.
+    #[test]
+    fn two_slides_part_by_their_difference() {
+        let (a, b) = (Vec3::new(3.0, 0.0, 0.0), Vec3::new(0.0, 4.0, 0.0));
+        assert_eq!(slide_apart(a, b), 5.0);
+        assert_eq!(slide_apart(b, b), 0.0);
+        assert_eq!(slide_apart(Vec3::ZERO, b), 4.0);
     }
 
     #[test]

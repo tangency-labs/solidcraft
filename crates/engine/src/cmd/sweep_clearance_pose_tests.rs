@@ -1464,6 +1464,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             first_contact,
             unchecked_steps: st.unchecked,
             min_clearance_at_least: None,
+            min_clearance_at_most: None,
             too_close: None,
             certain: None,
             uncertain: None,
