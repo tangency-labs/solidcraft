@@ -125,3 +125,163 @@ fn a_round_boss_grown_over_a_feature_keeps_it() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// The top of the base is an arc with half chord 42.5 and rise 4.
+/// Translate the whole part by `y_shift` to vary the rounding of the offsets.
+fn curved_base(y_shift: f64) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::FRAC_PI_2;
+
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+    let line = |start, end| Curve::Line { start, end };
+    let x = [1.0, 0.0, 0.0];
+    let radius: f64 = (42.5 * 42.5 + 4.0 * 4.0) / 8.0;
+    #[allow(clippy::disallowed_methods)] // the sketch arc from its half chord
+    let half_angle = solidcore::math::det::asin(42.5 / radius);
+    let yz = |y, z| [-40.0, y + y_shift, z];
+    let base = [
+        line(yz(-45.0, 0.0), yz(40.0, 0.0)),
+        line(yz(40.0, 0.0), yz(40.0, 20.0)),
+        Curve::Arc {
+            center: yz(-2.5, 24.0 - radius),
+            axis: x,
+            reference: [0.0, 1.0, 0.0],
+            radius,
+            start: FRAC_PI_2 - half_angle,
+            end: FRAC_PI_2 + half_angle,
+        },
+        line(yz(-45.0, 20.0), yz(-45.0, 0.0)),
+    ];
+    extrude(&base, x, 140.0, 0.0, DraftCorner::default(), true).unwrap()
+}
+
+/// An optional bow in the front follows the arc through the end centres,
+/// offset outwards by the end radius. For a 60 chord and 2.5 rise the
+/// centres lie on a circle of radius 181.25, centred at (30, 183.75).
+fn round_ended_boss(y_shift: f64, bowed: bool) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    use std::f64::consts::{FRAC_PI_2, PI};
+
+    let base = curved_base(y_shift);
+    let xy = |x, y| [x, y + y_shift, 10.0];
+    let z = [0.0, 0.0, 1.0];
+    let arc = |cx, cy, radius, start, end| Curve::Arc {
+        center: xy(cx, cy),
+        axis: z,
+        reference: [1.0, 0.0, 0.0],
+        radius,
+        start,
+        end,
+    };
+    let line = |start, end| Curve::Line { start, end };
+    let (front, angle) = if bowed {
+        #[allow(clippy::disallowed_methods)] // half the angle subtended by the chord
+        let a = solidcore::math::det::asin(30.0 / 181.25);
+        (arc(30.0, 183.75, 186.25, -FRAC_PI_2 - a, -FRAC_PI_2 + a), a)
+    } else {
+        (line(xy(0.0, 0.0), xy(60.0, 0.0)), 0.0)
+    };
+    let boss = [
+        front,
+        arc(60.0, 5.0, 5.0, -FRAC_PI_2 + angle, FRAC_PI_2),
+        line(xy(60.0, 10.0), xy(0.0, 10.0)),
+        arc(0.0, 5.0, 5.0, FRAC_PI_2, PI + FRAC_PI_2 - angle),
+    ];
+    let post = extrude(&boss, z, 25.0, 0.0, DraftCorner::default(), true).unwrap();
+    joined(base, post, BooleanOp::Union)
+}
+
+/// Independent volume calculation for all three profiles. At y (before translation)
+/// the post above the base is H(y) = 11 + R - sqrt(R² - (y + 2.5)²) high.
+/// By Green's theorem integrate (x - 30) H(y) dy around the outline, then subtract
+/// the integral at d = 0. On each arc use (x, y) = centre + (r + d)(cos t, sin t)
+/// with unchanged end angles. Values below use Simpson's rule with 4096 panels.
+fn check_boss(b: &Body, picks: &[[f64; 2]], d: f64, want: f64) {
+    let before = b.volume(1e-10).unwrap();
+    let order = b.to_record().unwrap().1;
+    let walls: Vec<_> = picks
+        .iter()
+        .map(|&[x, y]| b.face_at(&order, [x, y, 30.0], 1e-6).unwrap().unwrap())
+        .collect();
+    let result = offset_faces(b, &order, &walls, d);
+    assert!(result.is_ok(), "{d}: {result:?}");
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{d}: {}", report.text);
+    let got = b.volume(1e-10).unwrap() - before;
+    assert!((got - want).abs() < 1e-6, "{d}: {got} against {want}");
+}
+
+#[test]
+fn rounded_boss_walls_move_together_on_a_curved_base() {
+    let picks = [[30.0, 0.0], [65.0, 5.0], [30.0, 10.0], [-5.0, 5.0]];
+    for (d, want) in [
+        (-0.5, -836.752_399_508),
+        (-0.05, -84.495_526_596),
+        (0.5, 855.014_671_114),
+    ] {
+        check_boss(&round_ended_boss(0.0, false), &picks, d, want);
+    }
+}
+
+#[test]
+fn translated_boss_on_a_curved_base() {
+    let picks = [[30.0, 95.0], [65.0, 100.0], [30.0, 105.0], [-5.0, 100.0]];
+    for (d, want) in [
+        (-0.1, -168.808_524_411),
+        (0.1, 169.539_006_948),
+        (-0.3, -504.237_054_511),
+    ] {
+        check_boss(&round_ended_boss(95.0, false), &picks, d, want);
+    }
+}
+
+#[test]
+fn arc_front_and_round_ends_on_a_curved_base() {
+    let picks = [[30.0, -2.5], [65.0, 5.0], [30.0, 10.0], [-5.0, 5.0]];
+    for (d, want) in [
+        (-0.5, -837.889_518_926),
+        (-0.05, -84.614_204_372),
+        (0.5, 856.262_307_620),
+    ] {
+        check_boss(&round_ended_boss(0.0, true), &picks, d, want);
+    }
+}
+
+#[test]
+fn filleted_rectangle_on_a_curved_base() {
+    // Four quarter circles centred at x = -3 or 63, y = 2 or 8.
+    let s = std::f64::consts::SQRT_2;
+    let picks = [
+        [30.0, 0.0],
+        [63.0 + s, 2.0 - s],
+        [65.0, 5.0],
+        [63.0 + s, 8.0 + s],
+        [30.0, 10.0],
+        [-3.0 - s, 8.0 + s],
+        [-5.0, 5.0],
+        [-3.0 - s, 2.0 - s],
+    ];
+    for (d, want) in [
+        (-0.5, -865.573_285_103),
+        (-0.05, -87.379_391_458),
+        (0.5, 883.876_588_397),
+    ] {
+        let base = curved_base(0.0);
+        let post = make_box([-5.0, 0.0, 10.0], [70.0, 10.0, 25.0]).unwrap();
+        let b = joined(base, post, BooleanOp::Union);
+        let corners = [
+            [-5.0, 0.0, 30.0],
+            [65.0, 0.0, 30.0],
+            [65.0, 10.0, 30.0],
+            [-5.0, 10.0, 30.0],
+        ];
+        let edges = solidcore_ops::pick::edges(&b, &corners, 1e-6)
+            .unwrap()
+            .unwrap();
+        blend(&b, Blend::Round, &edges, &[2.0; 4], &[], Corners::Filled).unwrap();
+        check_boss(&b, &picks, d, want);
+    }
+}

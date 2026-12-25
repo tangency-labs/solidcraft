@@ -1558,7 +1558,7 @@ impl Net {
     /// # Errors
     ///
     /// A cancel.
-    fn foot(&self, x: Vec3, start: Option<[f64; 2]>) -> Result<Option<[f64; 2]>> {
+    pub(super) fn foot(&self, x: Vec3, start: Option<[f64; 2]>) -> Result<Option<[f64; 2]>> {
         let [(u0, u1), (v0, v1)] = self.range;
         let on = |u: f64, v: f64| -> Result<Option<(Vec3, Vec3, Vec3)>> {
             let (Some(us), Some(vs)) = (self.parts(0, u, u), self.parts(1, v, v)) else {
