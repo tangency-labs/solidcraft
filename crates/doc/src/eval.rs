@@ -40258,8 +40258,9 @@ fn moved_copy(source: &ModelBody, copy: Body, instance: usize) -> Traced {
     Traced::step(copy, &[&source.before_as(crate::lineage::Operand::Copy { body: source.name.clone(), instance })])
 }
 
-/// The body `f` makes of `copy`, a moved copy of `source` ([`moved_copy`]): the one place every
-/// copy of a whole body is made, so a copy is the kind of body its source is (#39649).
+/// The body `f`, a Pattern, a Mirror or a Move with Copy, makes of `copy`, a moved copy of the whole
+/// body `source` ([`moved_copy`]): the kind of body its source is (#39649), except in designs saved
+/// before that ([`Feature::keeps_closed_surfaces`]).
 fn copied_body(f: &Feature, source: &ModelBody, name: String, copy: Traced) -> ModelBody {
     let mut body = ModelBody::traced_new(name, copy, f.id);
     body.sheet = f.keeps_as_surface(source);
