@@ -3874,7 +3874,8 @@ fn background_sketch_batch_request(
 
 fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, steps: &[Value]) -> bool {
     let given = |params: &Value, keys: &[&str]| keys.iter().any(|k| params.get(k).is_some_and(|v| !v.is_null()));
-    let mut sketch_open = false;
+    // The sketch open at this step: whether it is one that was there before (`sketch.edit`).
+    let mut open: Option<bool> = None;
     let mut finished = false;
     for step in steps {
         let Some(raw) = crate::control::command(step) else { return false };
@@ -3905,13 +3906,18 @@ fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, step
         {
             return false;
         }
-        if sketch_open {
-            if id == "sketch.finish" {
+        if let Some(reopened) = open {
+            if matches!(id, "sketch.finish" | "sketch.finish_auto_constrain") {
+                // Finish with AutoConstrain leaves a reopened sketch's place in the timeline as it is:
+                // that batch stays on the window thread.
+                if reopened && id != "sketch.finish" {
+                    return false;
+                }
                 if given(&params, &["live", "restore_marker"]) {
                     return false;
                 }
                 finished = true;
-                sketch_open = false;
+                open = None;
             } else if id.starts_with("sketch.") && !matches!(id, "sketch.edit" | "sketch.create") && !given(&params, &["view", "live"]) {
                 // Keep drawing, constraint, fillet, delete and solve inside the open sketch.
             } else {
@@ -3921,15 +3927,15 @@ fn batch_finishes_a_sketch_for_worker(session: &solidcraft_engine::Session, step
             if given(&params, &["view", "live", "restore_marker"]) {
                 return false;
             }
-            sketch_open = true;
+            open = Some(true);
         } else if id == "sketch.create" {
             if given(&params, &["view", "live", "activate_part"]) {
                 return false;
             }
-            sketch_open = true;
+            open = Some(false);
         }
     }
-    finished && !sketch_open
+    finished && open.is_none()
 }
 
 fn sync_background_batch_session(session: &mut solidcraft_engine::Session, preferences: &crate::prefs::Prefs, cam_up: solidcraft_viewport::UpAxis) {
@@ -6091,15 +6097,23 @@ mod tests {
     }
 
     /// A batch that draws a new sketch and extrudes it is computed off the window thread too, with
-    /// the reply, the design and the undo steps it has when run there.
+    /// the reply, the design and the undo steps it has when run there, whichever command finishes
+    /// the sketch.
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn background_sketch_create_batch_matches_the_window_thread() {
+        for finish in ["sketch.finish", "sketch.finish_auto_constrain"] {
+            sketch_create_batch_matches(finish);
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn sketch_create_batch_matches(finish: &str) {
         let request = json!({
             "commands": [
                 {"command": "sketch.create", "params": {"plane": "XY", "name": "Rib"}},
                 {"command": "sketch.line", "params": {"points": [[50, 5], [60, 5], [60, 20], [50, 20]], "closed": true, "ids": ["r1", "r2", "r3", "r4"], "infer": false}},
-                {"command": "sketch.finish", "params": {}},
+                {"command": finish, "params": {}},
                 {"command": "solid.extrude", "params": {"sketch": "Rib", "distance": 8, "operation": "new_body", "body_name": "RibBody"}}
             ]
         });
@@ -6109,11 +6123,11 @@ mod tests {
         h.app.docs.slot_for_tab_mut(bg_tab).unwrap().jobs.chat_jobs.held.push_back(req);
         h.app.drain_background_chat_jobs(&h.ctx);
         let job = h.app.docs.slot_for_tab(bg_tab).and_then(|s| s.jobs.chat_jobs.job.as_ref());
-        assert!(job.is_some_and(|j| matches!(j.work, Work::BackgroundSketchBatch { .. })), "a new sketch's batch is computed beside");
+        assert!(job.is_some_and(|j| matches!(j.work, Work::BackgroundSketchBatch { .. })), "{finish}: a new sketch's batch is computed beside");
         finish_slot_worker_for_test(&mut h.app, bg_tab);
         h.app.poll_control_jobs(&h.ctx);
         let beside = reply.try_recv().expect("answered after adoption");
-        assert_eq!(beside["ok"], true, "{beside}");
+        assert_eq!(beside["ok"], true, "{finish}: {beside}");
 
         let (mut twin, twin_tab) = sketch_edit_design_on_background_tab(false);
         let (req, sync_reply) = ControlRequest::new("engine.batch", request);
