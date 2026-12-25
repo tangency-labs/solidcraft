@@ -2131,11 +2131,16 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
 fn mark_kept(b: &mut Brep, picked: &[FaceId]) -> solidcore::Result<Vec<i64>> {
     let mut marked = Vec::new();
     for (i, f) in b.face_list().to_vec().into_iter().enumerate() {
-        let Ok(place) = i64::try_from(i) else { continue };
+        let Ok(place) = i64::try_from(i) else {
+            continue;
+        };
         if picked.contains(&f) {
             continue;
         }
-        b.add_attribute(EntityRef::Face(f), Attribute::long(ids::DRAFT_KEPT, place, Behavior::Copy))?;
+        b.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(ids::DRAFT_KEPT, place, Behavior::Copy),
+        )?;
         marked.push(place);
     }
     Ok(marked)
@@ -2479,7 +2484,11 @@ fn draft_once(
         // local operation loses (a hole through a wall beside the round, crossing the line where
         // the wall met it: bherbruck's rib, #34515's review of 12-25) is found after it, and the
         // draft runs again with the rounds kept
-        let kept_marks = if following { mark_kept(b, &picked)? } else { Vec::new() };
+        let kept_marks = if following {
+            mark_kept(b, &picked)?
+        } else {
+            Vec::new()
+        };
         mark_moved(b, &picked)?;
         // the tangent blends on the drafted faces follow them: taken off, the faces drafted,
         // put back (the kernel's face move whose blends follow; with none, the local operation)

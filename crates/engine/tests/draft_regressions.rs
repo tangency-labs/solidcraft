@@ -249,6 +249,38 @@ fn a_refused_taper_of_a_profile_with_a_hole_names_the_outline() {
     assert!(e.contains("a distance of 1.9042 mm builds") && e.ends_with("(for one outline of the profile only)"), "{e}");
 }
 
+/// bherbruck's lost-hole rib (review of tangency-labs/solidcraft#34515, 12-25, his
+/// lost-hole.json): a box 8 × 44 × 30 (x −4 to 4, y 0 to 44) with a cylinder r 4 along y joined
+/// on its top (a full round about z = 30), a hole 5.62 along x through both walls about y = 22,
+/// z = 28.839, then its walls drafted 5° about XY. The hole crosses the line where the walls met
+/// the round (z = 30) and lies wholly below the line where the drafted walls meet the round that
+/// follows them (z = 32.98). The draft built a closed body without the hole, at the drafted rib's
+/// 7,498.741 mm³, and said nothing; 0.72.0 refuses it. Now the hole is kept, at the volume of the
+/// rib drafted first and cut after (his lost-hole-drafted-first.json, 7,425.466), or the draft is
+/// refused.
+#[test]
+fn a_hole_beside_a_round_that_follows_is_kept_or_the_draft_refused() {
+    let rib = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [-4, 0, 0], "length": 8, "width": 44, "height": 30, "operation": "new"}));
+        run(s, "solid.cylinder", json!({"base": [0, 0, 30], "radius": 4, "height": 44, "axis": [0, 1, 0], "operation": "join"}));
+    };
+    let hole = json!({"base": [-9, 22.0, 28.838700477890015], "radius": 2.81, "height": 18, "axis": [1, 0, 0], "operation": "cut"});
+    let draft = json!({"faces": [[4, 5.5, 0.4], [-4, 5.5, 0.4]], "neutral": "XY", "angle": 5});
+    let mut first = crate::session();
+    rib(&mut first);
+    run(&mut first, "solid.draft", draft.clone());
+    run(&mut first, "solid.cylinder", hole.clone());
+    let want = volume(&first);
+    assert!((want - 7425.466).abs() < 1e-2, "drafted first, then cut: {want}");
+    let mut s = crate::session();
+    rib(&mut s);
+    run(&mut s, "solid.cylinder", hole);
+    if s.execute("solid.draft", &draft).is_ok() {
+        let got = volume(&s);
+        assert!((got - want).abs() < 1e-2, "the hole kept: {got} against {want} (7,498.741 is the rib without it)");
+    }
+}
+
 /// Two tapered extrudes saved by the SolidCraft 0.71.0 release CLI, each a wrong body it gave
 /// without a message (#38852):
 ///
