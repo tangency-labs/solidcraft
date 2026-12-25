@@ -8324,6 +8324,38 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #34951: a part placed twice goes into a slicer project as two meshes, not as one mesh placed
+    /// twice as in a plain 3MF (#34441). The move onto the bed is measured on the meshes, so with the
+    /// second placement a mere reference the pair would stand off the middle. Two 20 × 10 × 5 mm
+    /// plates, the second 60 mm along X, span 80 × 10 mm: on a 256 mm bed they reach from (88, 123)
+    /// to (168, 133), standing on z = 0.
+    #[test]
+    fn a_part_placed_twice_stands_in_the_middle_of_a_slicer_projects_bed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-3mf-preset-placed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        write_slicer_project(&path("project.3mf"));
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        s.execute("occurrence.copy", &json!({"component": "Part", "translate": [60, 0, 0]})).unwrap();
+
+        s.execute("file.export_3mf", &json!({"path": path("plain.3mf")})).unwrap();
+        assert_eq!(zip_part(&path("plain.3mf"), "3D/3dmodel.model").matches("<mesh>").count(), 1);
+        s.execute("file.export_3mf", &json!({"path": path("bed.3mf"), "preset": path("project.3mf")})).unwrap();
+        assert_eq!(zip_part(&path("bed.3mf"), "3D/3dmodel.model").matches("<mesh>").count(), 2);
+        let (objects, _) = solidcraft_io::read_3mf(&std::fs::read(path("bed.3mf")).unwrap()).unwrap();
+        let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+        for p in objects.iter().flat_map(|o| &o.positions) {
+            for (k, v) in [p.x, p.y, p.z].into_iter().enumerate() {
+                (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
+            }
+        }
+        assert_eq!((objects.len(), lo, hi), (2, [88.0, 123.0, 0.0], [168.0, 133.0, 5.0]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The print settings of [`write_slicer_project`]'s project.
     const PROJECT_SETTINGS: &str = r#"{"printable_area": ["0x0", "256x0", "256x256", "0x256"], "layer_height": "0.12"}"#;
 
