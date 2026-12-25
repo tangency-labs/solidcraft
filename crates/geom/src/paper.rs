@@ -201,6 +201,7 @@ impl ObjectKind {
             | ObjectKind::SheetImage
             | ObjectKind::FeatureFrame
             | ObjectKind::DatumFeature
+            | ObjectKind::WeldAnnotation
             | ObjectKind::Provenance => false,
         }
     }
