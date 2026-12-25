@@ -253,7 +253,7 @@ fn far_parts_refused_on_the_written_cylinders_build() {
         ("rounds of 19999.99998", large, large_v, large_v),
         ("Viviani's window", viviani, 1205.504877342545, 1205.5048801738303),
         ("hole onto a round", round_then_hole, 0.056515044407846125, 0.05651504440787247),
-        ("bore inside a boss's top round", boss, 0.048161542267132681, 0.048161542267132681),
+        ("bore inside a boss's top round", boss, 0.04816154226713268, 0.04816154226713268),
     ] {
         let script = json!({ "commands": commands });
         let mut s = crate::session();
