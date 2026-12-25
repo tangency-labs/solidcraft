@@ -2037,6 +2037,80 @@ fn a_hole_whose_axis_misses_an_equal_crossing_holes_by_a_hair_cuts() {
     }
 }
 
+/// A round loft with a G3 end cut along its own axis (tangency-labs/solidcraft#38677): circles of
+/// radius 7 and 2, 12 apart, the wall leaving free and arriving at the last square to it. With
+/// u = (1 - t)⁴, S = 1 - u and the straight way's length c = √(5² + 12²) = 13, the wall is
+/// r = 2 + 5 u, z = 12 S + 13 (t - S), turned about the axis (z' ≥ 48 - 39 = 9 at the wide end, so
+/// it never turns back). Its volume is
+///
+/// π ∫ r² dz = π ((12 - 13) ∫ r² dS + 13 ∫ r² dt) = π (-(7³ - 2³)/15 + 13 (4 + 20/5 + 25/9))
+///           = π (-67/3 + 1261/9) = 1060 π/9.
+///
+/// A tool of radius 1 about the same axis lies inside the wall everywhere (r ≥ 2), so right
+/// through it takes 12 π and from 1 above the wide end 11 π. So does one 1e-7, 1e-3 or 0.1 beside
+/// the axis. Upright and leaning.
+#[test]
+fn a_round_loft_with_a_g3_end_is_cut_along_and_beside_its_axis() {
+    use solidcore_ops::sweep::{loft_with_ends, LoftEnd};
+    all_fixes();
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    for (axis, reference) in [
+        ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+        ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6]),
+    ] {
+        let ring = |z: f64, beside: f64, radius: f64| {
+            let mut center = [0.0; 3];
+            for ((c, a), x) in center.iter_mut().zip(axis).zip(reference) {
+                *c = a * z + x * beside;
+            }
+            vec![Curve::Arc {
+                center,
+                axis,
+                reference,
+                radius,
+                start: 0.0,
+                end: TAU,
+            }]
+        };
+        let sections = [ring(0.0, 0.0, 7.0), ring(12.0, 0.0, 2.0)];
+        let loft = || loft_with_ends(&sections, true, [LoftEnd::Free, end], false).unwrap();
+        let whole = 1060.0 * PI / 9.0;
+        assert!(
+            near(volume(&loft()), whole),
+            "{axis:?}: {}",
+            volume(&loft())
+        );
+        for beside in [0.0, 1e-7, 1e-3, 0.1] {
+            for (from, taken) in [(-1.0, 12.0 * PI), (1.0, 11.0 * PI)] {
+                let case = format!("{axis:?}, {beside} beside, from {from}");
+                let tool = extrude(
+                    &ring(from, beside, 1.0),
+                    axis,
+                    14.0,
+                    0.0,
+                    DraftCorner::Curvature,
+                    true,
+                )
+                .unwrap();
+                let cut = boolean(loft(), tool, BooleanOp::Subtract)
+                    .unwrap_or_else(|e| panic!("{case}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{case}: {}", report.text);
+                assert!(
+                    near(volume(&cut), whole - taken),
+                    "{case}: {}",
+                    volume(&cut)
+                );
+            }
+        }
+    }
+}
+
 /// A hole of radius 1 along y beside a hole of radius 2.5 along z, its axis 3.5 − ε from the
 /// first's, so that its wall dips ε into the first hole across their axes' common
 /// perpendicular (tangency-labs/solidcraft#31988: a hole crossing the start of a round, 2e-6

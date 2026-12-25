@@ -59,6 +59,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
 use crate::nurbs::b_spline_surface_n_lib::p2::SkinnedSurfaceOptions;
 use crate::nurbs::knots::MAX_DEGREE;
+use crate::nurbs::math::CPoint;
 use crate::nurbs::nurbs_srf::split_srf;
 use crate::nurbs::srf_basic::Direction;
 use crate::primitive::primitive_creation::model::PrimitiveModel;
@@ -237,10 +238,13 @@ pub fn create_skin_primitive_with_ends(
 }
 
 /// Build a Loft skin and refuse one whose walls pass through each other where a straight wall
-/// between them reverses. General skin constructors retain their geometry and acceptance rules.
+/// between them reverses, or whose whole outline shrinks to a point between two sections and
+/// opens again turned about it. General skin constructors retain their geometry and acceptance
+/// rules.
 ///
 /// # Errors
-/// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross.
+/// Those of [`create_skin_primitive_with_ends`], or `InvalidInput` when walls cross or meet in
+/// one point.
 pub fn create_loft_primitive(
     k: &mut Kernel,
     curves_in_each_profile: &[usize],
@@ -274,6 +278,10 @@ pub fn create_loft_primitive(
     // Flat walls too: a wall lying in one plane still reverses where its ends pass each other.
     for net in &nets {
         refuse_crossing_walls(k, net, &nets, near)?;
+    }
+    // (a wall that is no spline says nothing about its outline)
+    if nets.len() == skin.side_faces.len() {
+        refuse_outline_through_a_point(k, &nets, near)?;
     }
     Ok(skin)
 }
@@ -626,6 +634,130 @@ fn refuse_crossing_walls(
         }
     }
     Ok(())
+}
+
+/// Refuse the skin when its whole outline passes through one point between two sections: circles
+/// about one axis whose radius the interpolation takes below zero, a section turned half round
+/// against the one before.
+///
+/// Where every control row of every wall is the first row's shape, moved and scaled by one signed
+/// number for the whole outline ([`outline_scales`]), so is the outline at every parameter u
+/// across the sections, with a scale that is a mean of the rows' scales and continuous in u. The
+/// first section's scale is 1. A station where the outline is turned about its centre, its scale
+/// below zero and its size clear of `near`, therefore has a place before it where the scale is
+/// zero: there all walls meet in one point, and the solid is pinched in two. Rows that are not one
+/// shape prove nothing, and their skin is kept.
+fn refuse_outline_through_a_point(k: &Kernel, nets: &[BSplineSurface], near: f64) -> Result<()> {
+    let mut outline: Option<Vec<f64>> = None;
+    for net in nets {
+        let Some((scales, size)) = outline_scales(net, near) else {
+            return Ok(());
+        };
+        match &outline {
+            None => outline = Some(scales),
+            Some(first) => {
+                let same = first.len() == scales.len()
+                    && first
+                        .iter()
+                        .zip(&scales)
+                        .all(|(a, b)| (a - b).abs() * size <= near);
+                if !same {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    // (a mean of positive scales is positive)
+    if outline.is_none_or(|scales| scales.iter().all(|&r| r > 0.0)) {
+        return Ok(());
+    }
+    for station in 1..WALL_STATIONS {
+        k.check_cancelled(OP_SKIN_PRIMITIVE)?;
+        if nets.iter().all(|net| turned_at(net, station, near)) {
+            return Err(SolidError::invalid_input(
+                OP_SKIN_PRIMITIVE,
+                "loft walls pass through one point between sections: lower the continuity at the ends, space the sections more evenly or add an intermediate section",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The offsets of a control row from its first point.
+fn row_shape(row: &[Vec3]) -> Option<Vec<Vec3>> {
+    let &first = row.first()?;
+    Some(row.iter().map(|&p| p - first).collect())
+}
+
+/// The scale that takes the offsets `shape` nearest to `row`, by least squares, and the root of
+/// the sum of `shape`'s squares. `None` for a shape of no size.
+fn scale_of(shape: &[Vec3], row: &[Vec3]) -> Option<(f64, f64)> {
+    let size2: f64 = shape.iter().map(|d| d.dot(*d)).sum();
+    if size2.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return None;
+    }
+    let along: f64 = shape.iter().zip(row).map(|(d, e)| d.dot(*e)).sum();
+    Some((along / size2, size2.sqrt()))
+}
+
+/// The signed scale of each control row of `s` (a row runs along the profile) against the first
+/// row, and the first row's size. `None` unless each row is the first moved and scaled, every
+/// point within `near`, and its weights are the first row's times one number, within what moves
+/// no point of the row by more than `near`: the row's curve is then the first section's, moved
+/// and scaled.
+fn outline_scales(s: &BSplineSurface, near: f64) -> Option<(Vec<f64>, f64)> {
+    let rational = s.is_rational();
+    let net = s.gw_nurb()?;
+    let mut rows = net.rows();
+    let first = rows.next()?;
+    let points = |row: &[CPoint]| row_shape(&row.iter().map(|p| p.to_euclid()).collect::<Vec<_>>());
+    let shape = points(first)?;
+    let (_, size) = scale_of(&shape, &shape)?;
+    let lead = first.first()?.w;
+    let mut scales = vec![1.0];
+    for row in rows {
+        let offsets = points(row)?;
+        if offsets.len() != shape.len() {
+            return None;
+        }
+        let (scale, _) = scale_of(&shape, &offsets)?;
+        let one_shape = shape
+            .iter()
+            .zip(&offsets)
+            .all(|(d, e)| (*e - *d * scale).length() <= near);
+        if !one_shape {
+            return None;
+        }
+        if rational {
+            let own = row.first()?.w;
+            let reach = offsets.iter().map(Vec3::length).fold(0.0, f64::max);
+            let one_ratio = row
+                .iter()
+                .zip(first)
+                .all(|(p, q)| ((p.w * lead) / (own * q.w) - 1.0).abs() * reach <= near);
+            if !one_ratio {
+                return None;
+            }
+        }
+        scales.push(scale);
+    }
+    Some((scales, size))
+}
+
+/// Whether the profile curve of `s` at `station` is the first section's turned about a point: its
+/// scale against that section below zero, its size clear of `near` and of the rounding.
+fn turned_at(s: &BSplineSurface, station: i32, near: f64) -> bool {
+    let domain = s.natural_uv_domain();
+    let whole = (domain.min().y, domain.max().y);
+    let shape = |at: i32| {
+        let (row, slack) = station_row(s, whole, at)?;
+        Some((row_shape(&row)?, slack))
+    };
+    let Some(((first, _), (row, slack))) = shape(0).zip(shape(station)) else {
+        return false;
+    };
+    first.len() == row.len()
+        && scale_of(&first, &row).is_some_and(|(scale, size)| scale * size < -4.0 * near.max(slack))
 }
 
 /// [`create_skin_primitive`], also returning which of `curves_3d` each side face was

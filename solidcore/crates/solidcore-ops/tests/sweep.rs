@@ -3919,6 +3919,40 @@ fn a_loft_with_square_ends_between_coaxial_circles_is_round() {
     assert!((before - 107.528_526).abs() < 1e-5, "{before}");
 }
 
+/// Circles of radius 8, 3 and 4 about one axis, 10 and then 2 apart, the last end G3
+/// (tangency-labs/solidcraft#38677). The straight ways are 5 √5 and √5 long, so the middle
+/// section lies at t = 5/6, and the wall arrives at the last one at the speed √5 / (1/6) = 13.4,
+/// square to its plane, with no bend: over the last sixth that is 2.2 of height where the
+/// sections are 2 apart. The one quartic through the middle section that does so (its knot at
+/// (5/6 + 3)/4 = 23/24) turns far back before it: solving its six conditions, its radius falls
+/// through 0 after the first section, is -32.1 at t = 1/4 and comes back through 0 at t = 0.74.
+/// The wall passes through its own axis twice, so the loft is refused and says why, upright and
+/// leaning. Free at both ends the radius is the parabola through (0, 8), (5/6, 3) and (1, 4),
+/// 8 - 16 t + 12 t², least 8/3 at t = 2/3, and with the sections spaced evenly, 8, 6 and 5 at 0,
+/// 10 and 20, the G3 end keeps the radius between 5 and 8: both build.
+#[test]
+fn a_loft_whose_wall_passes_through_its_axis_is_refused() {
+    let end = LoftEnd::Square {
+        weight: 1.0,
+        order: 3,
+        by_control_points: false,
+    };
+    for (axis, reference) in [(Z, [1.0, 0.0, 0.0]), ([0.6, 0.0, 0.8], [0.8, 0.0, -0.6])] {
+        let rings = |sections: [(f64, f64); 3]| {
+            sections.map(|(z, r)| vec![circle(axis.map(|a| a * z), axis, reference, r)])
+        };
+        let near = rings([(0.0, 8.0), (10.0, 3.0), (12.0, 4.0)]);
+        let message = loft_with_ends(&near, true, [LoftEnd::Free, end], false)
+            .expect_err("the wall passes through the axis")
+            .to_string();
+        assert!(message.contains("through one point"), "{axis:?}: {message}");
+        let free = solidcore_ops::sweep::loft(&near, 2, true).unwrap();
+        assert!(free.check(CheckLevel::All).unwrap().is_valid());
+        let even = rings([(0.0, 8.0), (10.0, 6.0), (20.0, 5.0)]);
+        lofted(&even, [LoftEnd::Free, end]);
+    }
+}
+
 /// A square end that fixes more derivatives (G2 and G3, #20545): where the straight way from
 /// each point to the next section is square to the planes, it leaves at the straight way's speed
 /// with no bend and no change of bend, so it meets every condition, and the interpolant of each
