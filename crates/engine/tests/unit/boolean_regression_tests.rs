@@ -2987,6 +2987,27 @@ fn joined_loft_frames_reference_mesh_covers_each_face_once() {
     }
 }
 
+/// A bicycle frame of four lofted tubes joined to a cylinder is hollowed, open at the end of its
+/// head tube. The down tube's flat end stands out of the head tube, and the strip of its rounded
+/// side left between the two was read as the last piece of a varying round, whose hollow is left
+/// out: the shell was refused at every wall and opening. The volumes are SolidCraft 0.71.0's. A
+/// thin wall's volume is the frame's area times the wall, less a part that grows with its square:
+/// the volume per wall must fall by the same amount from 0.3 to 0.5 as from 0.5 to 0.7.
+#[test]
+fn a_frame_of_lofted_tubes_is_hollowed_open_at_its_head() {
+    let mut per_wall = Vec::new();
+    for (wall, want) in [(0.3, 103_992.251_1), (0.5, 172_713.483_8), (0.7, 240_949.443)] {
+        let mut s = replay(include_str!("../../../../examples/regressions/front_triangle_hull_triangle.json"));
+        s.execute("solid.shell", &json!({"faces": [[452.6996427211344, 15.383256196922314, 634.9373942556024]], "thickness": wall})).unwrap();
+        let m = s.execute("inspect.measure", &json!({})).unwrap();
+        let got = m["bodies"][0]["volume_mm3"].as_f64().unwrap();
+        assert!((got - want).abs() < 1e-6 * want, "wall {wall}: {got} against {want}");
+        per_wall.push(got / wall);
+    }
+    let [thin, middle, thick] = per_wall[..] else { panic!("three walls") };
+    assert!(((thin - middle) - (middle - thick)).abs() < 0.01 * (thin - middle), "{per_wall:?}");
+}
+
 /// The block of #2040 with `extra` run after it.
 fn rounded_block_and(extra: Value) -> Session {
     let mut script: Value = serde_json::from_str(include_str!("../../../../examples/regressions/extrude_face_rounded_by_fillets.json")).unwrap();
