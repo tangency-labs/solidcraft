@@ -406,7 +406,7 @@ fn side_tangent(k: &Kernel, surface: &Surface, uv: Point2, along_v: bool) -> Res
 /// loft, #36577), the trace goes through the point where they do and runs along at most one of
 /// them, so it leaves the domain of the other there: the corner is its end.
 ///
-/// With [`Kernel::with_trace_ends_across`], a trace that leaves across two sides that only touch
+/// With [`Kernel::with_trace_ends_closed`], a trace that leaves across two sides that only touch
 /// ends there too: the end section of a round along a straight edge and the round of the corner
 /// after it, whose rails, a line and an arc, touch where the edge turns, leaves both domains
 /// there (#38700). Without, it runs on and is noted; one that only grazes them always runs on.
@@ -545,7 +545,7 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             // and the side runs on along it: two sides that only touch at this point (a round's
             // foot circle that just reaches the foot of the boss beside it) are no boundary the
             // surfaces share, and the trace crosses there
-            let ends_across = k.caches.trace_ends.across;
+            let ends_across = k.caches.trace_ends.closed;
             let mut runs_on = crosses || (leaves && ends_across);
             for step in [-SHARED_SIDE_STEP, SHARED_SIDE_STEP] {
                 if runs_on {
@@ -583,7 +583,7 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
             }
             if !runs_on {
                 if leaves {
-                    k.caches.trace_ends.note_ran_on();
+                    k.caches.trace_ends.note_left_short();
                 }
                 continue;
             }

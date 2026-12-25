@@ -795,7 +795,7 @@ const CIRCLE_SAMPLES: usize = 64;
 /// wherever the spline lies) plus the rounding of deciding it. The angle it sweeps is read at
 /// [`CIRCLE_SAMPLES`] + 1 samples a fraction of a turn apart. A non-finite sample, point or
 /// weight refuses.
-pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
+pub(crate) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64)> {
     let weights = b.weights.as_ref()?;
     let (t0, t1) = b.domain()?;
     let at = |s: f64| b.point(t0 + (t1 - t0) * s).map(v3);
@@ -1044,7 +1044,10 @@ fn map_surface_in(
             if !(*radius >= 0.0) || semi_angle.abs() >= FRAC_PI_2 {
                 return Err(unsupported(format!("a cone of radius {radius} and semi-angle {semi_angle}")));
             }
-            BSurface::Cone { frame: frame(position), radius_at_origin: *radius, half_angle: *semi_angle }
+            // Not under an offset: near the apex the offset's boundary can lie past the basis's
+            // apex, and does not say which nappe the basis is meant on.
+            let position = if composed { *position } else { on_boundary_nappe(position, *radius, *semi_angle, ext) };
+            BSurface::Cone { frame: frame(&position), radius_at_origin: *radius, half_angle: *semi_angle }
         }
         Surface::Sphere { position, radius } => BSurface::Sphere { frame: frame(position), radius: *radius },
         Surface::Torus { position, major_radius, minor_radius } => {
@@ -1195,6 +1198,36 @@ fn round_cone(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent, 
     }
     *reversed ^= (radius + h * tan) < 0.0;
     Some(BSurface::Cylinder { frame: frame(position), radius })
+}
+
+/// The placement of a cone with its face's boundary on the nappe the record's cone is read on.
+/// STEP's cone is both nappes (ISO 10303-42: its radius `radius + v tan a` is negative past the
+/// apex, `v` unbounded), the record's the one where that radius is positive: a boundary on the
+/// other nappe projects onto the apex, so the face had no box and was left out (#35860). A cone
+/// is its own point reflection through its apex, so there the placement is that reflection: the
+/// origin `2 radius cot a` back along the axis, the axis and reference direction reversed, the
+/// radius and semi-angle as they are. STEP's normal, `(radius + v tan a)(e - k tan a)` with `e`
+/// the parameter's radial, points off the axis and to the same side along it on either
+/// statement, so the face's sense stands. The nappe is the one its widest boundary point is on
+/// (the parameter radius keeps one sign off the apex); a placement on it already is unchanged.
+fn on_boundary_nappe(position: &Placement, radius: f64, semi_angle: f64, ext: &Extent) -> Placement {
+    let as_is = *position;
+    let (o, Some(k)) = (v3(position.origin), v3(position.axis).normalized()) else { return as_is };
+    let tan = det::tan(semi_angle);
+    let mut widest: Option<(f64, f64)> = None;
+    for p in &ext.points {
+        let d = *p - o;
+        let h = d.dot(k);
+        let r = (d - k * h).len();
+        if widest.is_none_or(|(w, _)| r > w) {
+            widest = Some((r, h));
+        }
+    }
+    let reflected = o - k * (2.0 * radius / tan);
+    if !widest.is_some_and(|(_, h)| radius + h * tan < 0.0) || !p3(reflected).iter().all(|c| c.is_finite()) {
+        return as_is;
+    }
+    Placement { origin: p3(reflected), axis: position.axis.map(|x| -x), ref_direction: position.ref_direction.map(|x| -x) }
 }
 
 /// How deeply an intersection curve's leaders are followed for a height bound before the bound

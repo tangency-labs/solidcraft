@@ -2786,6 +2786,10 @@ fn span_has_tight_3d_curvature(
 /// coincident control points and tight-curvature kinks (`SmBSplineCurve::Test #13/#14/#15`),
 /// and passes `test_span_accuracy`.
 ///
+/// Only with [`Kernel::with_trace_ends_closed`]: a round that builds without gets edges up to
+/// 5e-4 mm away, which a later Shell can fail on. Without, the trace is left as it is and noted,
+/// so a refused blend is tried once more with it closed.
+///
 /// Any trailing sub-pole shrinking steps immediately before `last` (which would otherwise
 /// become internal `Bad Repeated CPts` spans) are folded into the closing span by stepping
 /// the anchor back when the resulting span passes the guards and `test_span_accuracy`.
@@ -2911,6 +2915,11 @@ fn close_to_boundary_end_point<'s, V: IntersectorVirtuals<'s> + ?Sized>(
         };
         if !span_ok {
             continue;
+        }
+        // only where the caller asks for it: closed, a trace that builds without moves its edges
+        if !k.caches.trace_ends.closed {
+            k.caches.trace_ends.note_left_short();
+            return Ok(());
         }
         v.intersector_mut().curve_points.truncate(anchor_idx + 1);
         v.intersector_mut().add_point_to_curve(closing_id)?;
@@ -4152,7 +4161,9 @@ mod tests {
     /// while refusing points behind the trace's end or past the tolerance band.
     #[test]
     fn close_to_boundary_end_point_appends_certified_span_only_ahead_on_boundary() {
-        let k = &Kernel::default();
+        let mut kernel = Kernel::default();
+        kernel.caches.trace_ends.closed = true;
+        let k = &kernel;
         let (a, b) = two_planes();
         let make_pt = |si: &SurfaceIntersector<'_>, x: f64, param: f64| -> TsectPnt {
             let mut p = TsectPnt::new();
@@ -4181,6 +4192,21 @@ mod tests {
         let last = si.point(*si.curve_points().last().unwrap()).unwrap();
         assert!((last.crv_pos().x - 1.0).abs() < 1e-12);
         assert!(si.point(ep).unwrap().curve_parameter >= 0.0);
+
+        // The same, where the caller does not ask for it: left as traced, and noted.
+        let (closed, left_short) = Kernel::default().with_trace_ends_closed(false, |k| {
+            let mut si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+            si.this_approx_tol_3d = tol;
+            let p0 = si.alloc_point(make_pt(&si, 0.5, 0.0));
+            let p1 = si.alloc_point(make_pt(&si, 1.0 - 0.5 * tol, 0.5 - 0.5 * tol));
+            let ep = si.alloc_point(make_pt(&si, 1.0, -1.0));
+            si.add_point_to_curve(p0).unwrap();
+            si.add_point_to_curve(p1).unwrap();
+            si.end_point = Some(ep);
+            close_to_boundary_end_point(&mut si, k).unwrap();
+            si.curve_points().len() == 3
+        });
+        assert!(!closed && left_short);
 
         // Behind the trace's end: must not append.
         let mut si_behind = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
