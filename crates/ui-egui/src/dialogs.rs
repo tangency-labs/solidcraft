@@ -2213,7 +2213,7 @@ impl Dialog {
             // A sketch line drawn over a body edge is what a click there picks; a command that
             // takes edges and no sketch curves takes it as that edge (#8927).
             let as_edge = (!d.inputs.iter().any(|i| fits(i.accept, sel)) && d.inputs.iter().any(|i| i.accept & EDGES != 0))
-                .then(|| sketch_curve_edge(s, sel))
+                .then(|| sketch_curve_edge(s, sel, None))
                 .flatten();
             let sel = as_edge.as_ref().unwrap_or(sel);
             // A face or edge of a body hidden since it was picked can't be seen: not taken (#38788).
@@ -5111,6 +5111,18 @@ mod face_snap_tests {
         let mut p = json!({});
         put_path(&h.app, &[edge.clone(), line("l1")], &mut p).unwrap();
         assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some("Box"), Some(2)), "{p}");
+        // A second body with that edge too: the line is still taken as the picked body's.
+        h.app
+            .run("solid.box", json!({"length": 60, "width": 10, "height": 20, "corner": [0, -10, 0], "body_name": "Other", "operation": "new"}))
+            .unwrap();
+        h.frames(2);
+        for body in ["Box", "Other"] {
+            let y = if body == "Box" { 20.0 } else { -5.0 };
+            let edge = Sel::Edge { body: body.into(), index: 0, point: Vec3::new(60.0, y, 0.0) };
+            let mut p = json!({});
+            put_path(&h.app, &[edge, line("l1")], &mut p).unwrap();
+            assert_eq!((p["path_body"].as_str(), p["path_edges"].as_array().map(Vec::len)), (Some(body), Some(2)), "{p}");
+        }
         let refused = put_path(&h.app, &[edge, line("l2")], &mut json!({})).unwrap_err();
         assert!(refused.contains("either the curves of a sketch"), "{refused}");
     }
@@ -5138,7 +5150,7 @@ fn profiles_used(s: &Session, sketch: u64) -> bool {
 /// The plane of a planar body face: (point on it, unit normal).
 /// The body edge a sketch curve lies on from end to end, if any: a sketch on a face draws its
 /// lines over the face's edges.
-fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
+fn sketch_curve_edge(s: &Session, sel: &Sel, of: Option<&str>) -> Option<Sel> {
     let (sketch, id) = match sel {
         Sel::SketchCurve { id, sketch } => ((*sketch).or(s.active_sketch)?, id),
         Sel::ExternalSketchCurve { sketch, id } => (*sketch, id),
@@ -5163,7 +5175,8 @@ fn sketch_curve_edge(s: &Session, sel: &Sel) -> Option<Sel> {
             .fold(f64::INFINITY, f64::min)
     };
     let mut best: Option<(f64, Sel)> = None;
-    for body in &st.bodies {
+    // Only the body asked for, when one is: two bodies may share an edge.
+    for body in st.bodies.iter().filter(|b| of.is_none_or(|of| of == b.name)) {
         let (m, place) = body.mesh_in_place();
         for (index, e) in m.edges.iter().enumerate() {
             if !m.edge_pickable(index) {
@@ -5192,7 +5205,7 @@ pub(crate) fn path_picks<'a>(s: &Session, picks: &'a [Sel]) -> std::borrow::Cow<
     };
     let mut out: Vec<Sel> = Vec::with_capacity(picks.len());
     for pick in picks {
-        let edge = sketch_curve_edge(s, pick).filter(|e| matches!(e, Sel::Edge { body, .. } if body == of));
+        let edge = sketch_curve_edge(s, pick, Some(of.as_str()));
         let pick = edge.unwrap_or_else(|| pick.clone());
         // The edge may be picked itself too: it goes into the path once.
         let held = |x: &Sel| matches!((x, &pick), (Sel::Edge { body: a, index: i, .. }, Sel::Edge { body: b, index: j, .. }) if a == b && i == j);
