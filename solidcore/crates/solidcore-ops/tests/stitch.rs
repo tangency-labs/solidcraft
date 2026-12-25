@@ -87,19 +87,23 @@ fn two_squares_sharing_an_edge_sew_into_one_open_sheet() {
 /// Identify sheets by their outer corners, independent of record order. Record
 /// each shared stretch with the sheet traversing it upwards first. This also
 /// catches flipping the entire result when the orientation vote ties.
-fn directed_seams(body: &Body, levels: &[f64]) -> Vec<(usize, usize, usize)> {
+fn directed_seams(body: &Body, levels: &[f64], outer: &[(f64, f64)]) -> Vec<(usize, usize, usize)> {
     let (record, _) = body.to_record().unwrap();
     let point = |v: u32| record.vertices.get(v as usize).unwrap().point;
     let mut sheet = std::collections::BTreeMap::new();
-    let outer = [(30., 0.), (0., 30.), (-30., 0.), (0., -30.)];
     for edge in &record.edges {
         for v in edge.vertices {
             let [x, y, _] = point(v);
-            if let Some(id) = outer.iter().position(|&p| p == (x, y)) {
+            // Extruding an oblique line can round its far endpoint.
+            if let Some(id) = outer
+                .iter()
+                .position(|&(u, v)| (x - u).abs() < 1e-9 && (y - v).abs() < 1e-9)
+            {
                 sheet.insert(edge.uses.first().unwrap().face, id);
             }
         }
     }
+    assert_eq!(sheet.len(), outer.len(), "{sheet:?}");
     let mut seams = Vec::new();
     for edge in &record.edges {
         if let [a, b] = edge.uses.as_slice() {
@@ -135,6 +139,7 @@ fn directed_seams(body: &Body, levels: &[f64]) -> Vec<(usize, usize, usize)> {
 #[test]
 fn four_sheets_on_one_line_sew_in_every_order() {
     all_fixes();
+    let outer = [(30., 0.), (0., 30.), (-30., 0.), (0., -30.)];
     let common = &[0., 11., 14., 20., 24.][..];
     for (starts, heights, counts, area, levels) in [
         ([0.; 4], [20., 14., 24., 11.], [4, 18, 13], 2070., common),
@@ -149,7 +154,7 @@ fn four_sheets_on_one_line_sew_in_every_order() {
         ),
     ] {
         let sheets = std::array::from_fn::<_, 4, _>(|i| {
-            let (x, y) = [(30., 0.), (0., 30.), (-30., 0.), (0., -30.)][i];
+            let (x, y) = outer[i];
             let z = starts[i];
             extrude(
                 &[Curve::Line {
@@ -180,7 +185,7 @@ fn four_sheets_on_one_line_sew_in_every_order() {
                     let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
                     assert!(check.is_valid(), "{order:?}: {}", check.text);
 
-                    let seams = directed_seams(&body, levels);
+                    let seams = directed_seams(&body, levels, &outer);
                     assert_eq!(seams.len(), if levels.len() == 5 { 4 } else { 6 });
                     assert_eq!(reference.get_or_insert_with(|| seams.clone()), &seams);
                     order.swap(2, 3);
@@ -189,6 +194,124 @@ fn four_sheets_on_one_line_sew_in_every_order() {
             }
             order.rotate_left(1);
         }
+    }
+}
+
+/// B and D both join E at the ends. They therefore traverse the axis
+/// alike. On [3, 4] C must oppose them, forcing A to oppose E on [1, 2].
+#[test]
+fn stitch_preserves_both_even_fans_in_every_order() {
+    all_fixes();
+    let outer = [
+        (30., 0.),
+        (10., 30.),
+        (-30., 20.),
+        (-30., -20.),
+        (10., -30.),
+    ];
+    let sheets = std::array::from_fn::<_, 5, _>(|i| {
+        let (x, y) = outer[i];
+        let (lo, hi) = [(1., 3.), (0., 4.), (1., 4.), (2., 5.), (0., 5.)][i];
+        extrude(
+            &[Curve::Line {
+                start: [0., 0., lo],
+                end: [x, y, lo],
+            }],
+            [0., 0., 1.],
+            hi - lo,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    });
+    let mut reference = None;
+    let mut order = [0, 1, 2, 3, 4];
+    for _ in 0..5 {
+        for _ in 0..4 {
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    let sewn = sew(&order.map(|i| &sheets[i]), 1e-6).unwrap();
+                    let body = sewn.body;
+                    assert!(!sewn.closed);
+                    let seams = directed_seams(&body, &[0., 1., 2., 3., 4., 5.], &outer);
+                    let spans: Vec<_> = seams.iter().map(|s| s.0).collect();
+                    assert_eq!(spans, [0, 1, 1, 2, 2, 3, 3, 4], "{order:?}: {seams:?}");
+                    assert_eq!(reference.get_or_insert_with(|| seams.clone()), &seams);
+                    let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+                    assert!(check.is_valid(), "{order:?}: {}", check.text);
+                    order.swap(3, 4);
+                }
+                order[2..].rotate_left(1);
+            }
+            order[1..].rotate_left(1);
+        }
+        order.rotate_left(1);
+    }
+}
+
+/// Coupled four-sheet fans with tied sheet degrees and interleaved discovery fans produce
+/// identical seam pairings regardless of input body order or sheet extrusion direction.
+#[test]
+fn coupled_fans_keep_identical_seams_across_vertex_orders() {
+    all_fixes();
+    let outer = [
+        (30., 0.),
+        (10., 30.),
+        (-30., 20.),
+        (-30., -20.),
+        (10., -30.),
+        (30., -10.),
+    ];
+    // Six sheets across three stretches [0,1], [1,2], [2,3]:
+    // F0 = [0,1]: {0, 1, 2, 3}
+    // F1 = [1,2]: {0, 2, 4, 5}
+    // F2 = [2,3]: {1, 3, 4, 5}
+    // Every sheet participates in two four-sheet fans (equal degree 2), with interleaved discovery.
+    let intervals = [
+        (0., 2., 1.),
+        (0., 1., -1.),
+        (0., 2., -1.),
+        (0., 1., 1.),
+        (1., 3., 1.),
+        (1., 3., -1.),
+    ];
+    let sheets = std::array::from_fn::<_, 6, _>(|i| {
+        let (x, y) = outer[i];
+        let (lo, hi, dir) = intervals[i];
+        let z0 = if dir > 0. { lo } else { hi };
+        extrude(
+            &[Curve::Line {
+                start: [0., 0., z0],
+                end: [x, y, z0],
+            }],
+            [0., 0., dir],
+            hi - lo,
+            0.,
+            DraftCorner::Curvature,
+            false,
+        )
+        .unwrap()
+    });
+    let orders = [
+        [0, 1, 2, 3, 4, 5],
+        [5, 4, 3, 2, 1, 0],
+        [4, 0, 5, 2, 1, 3],
+        [3, 5, 1, 4, 2, 0],
+        [2, 4, 0, 5, 3, 1],
+    ];
+    let mut reference = None;
+    for order in orders {
+        let sewn = sew(&order.map(|i| &sheets[i]), 1e-6).unwrap();
+        let body = sewn.body;
+        let seams = directed_seams(&body, &[0., 1., 2., 3.], &outer);
+        assert_eq!(
+            reference.get_or_insert_with(|| seams.clone()),
+            &seams,
+            "{order:?}"
+        );
+        let check = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{order:?}: {}", check.text);
     }
 }
 
@@ -311,7 +434,7 @@ fn a_tube_closed_by_a_union_of_caps_stitches_to_a_solid() {
     assert!((made.volume(1e-6).unwrap() - v).abs() < 1e-9);
 }
 
-/// Sheets sewn across a gap near the stitch tolerance (#17295: `surface.stitch` at 0.05 and
+/// Sheets sewn across a gap near the stitch tolerance (`surface.stitch` at 0.05 and
 /// 0.1), a body at the default tolerance of 1e-5 (a limit of 0.01): the seam edge carries about
 /// the gap, which is past 1000 times the body's tolerance, and the check refused it (`SmBrep`
 /// Test #59, "Edge tolerance relative to brep tolerance"). The sewn body's tolerance is raised
@@ -384,7 +507,7 @@ fn trimmed_square(x0: f64) -> Body {
     Body::from_kernel(brep)
 }
 
-/// #31023: a modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
+/// A modelled unit square (tolerance 1e-5) and a trimmed one beside it (0.01) sew into
 /// the same body, with the same face, edge and vertex tolerances, whichever comes first, and it
 /// passes the check. With the trimmed sheet first the sewn body took its 0.01, which left the
 /// modelled square's items far under it, and the check refused them (`SmBrep` Tests #6, #60,

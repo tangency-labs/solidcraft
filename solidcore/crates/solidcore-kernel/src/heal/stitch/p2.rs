@@ -30,12 +30,14 @@
 //!   HANG-33/HANG-24);
 //!   `SplitEdgesWithVertices` splits at most as many edges per vertex as the edge list
 //!   held when that vertex started (a split puts the vertex at both new edge ends).
+//!   Coupled fan orientation search (`balance`) explores at most [`MAX_BALANCE_STEPS`]
+//!   search nodes once a full assignment has been recorded and checks cancellation.
 //!   Past a bound the port returns [`SolidError::InvalidInput`].
 //! - `DoStitching`'s edge gluing skips a lamina pair that crosses another lamina edge on
 //!   the same curve round it, where each face there meets that curve once (`RadialGlue`;
-//!   #2506, not upstream). At a split shared by several sheets the manifold stitch
+//!   not upstream). At a split shared by several sheets the manifold stitch
 //!   takes the unambiguous joins first, then pairs the remaining edges consistently
-//!   with the sides already connected (`Fan`).
+//!   with the sides already connected and the balance of the other stretches (`Fan`).
 //! - `DoStitching`'s region nesting sets the void flags by nesting
 //!   (`SM_VS_NESTEDSOLID`) where the faces came in loose (no region but the infinite
 //!   one), no lamina edge is left, every shell is closed and there are more than two
@@ -144,7 +146,7 @@ fn at<T: Copy>(list: &[T], i: usize) -> Result<T> {
         .ok_or_else(|| SolidError::invalid_input(OP, "index outside the list"))
 }
 
-/// (not upstream, #2506) A lamina edge pair the edge gluing is about to glue, seen round
+/// A lamina edge pair the edge gluing is about to glue, seen round
 /// the curve they share: more than two lamina edges lie on one curve where several faces
 /// end on a common line, such as the side faces of a sweep at a corner its profile passes
 /// twice. Upstream glues the first pair that matches in the vertex's edge order, so the
@@ -167,6 +169,8 @@ struct RadialGlue {
     /// The stitch tolerance (`Stitch::stitch_tol_3d`), the floor of every pair's gluing
     /// tolerance.
     tolerance: f64,
+    /// Whether to ignore the individual edge tolerances.
+    strict: bool,
     /// `Stitch::fast_edge_compare`: whether the coincidence test stops at five samples.
     fast: bool,
 }
@@ -207,7 +211,6 @@ impl RadialGlue {
         first: (EdgeId, f64),
         second: EdgeId,
         others: &[EdgeId],
-        require_continuation: bool,
     ) -> Result<Vec<(EdgeId, f64)>> {
         let mut on_curve = Vec::new();
         for &o in others {
@@ -230,9 +233,6 @@ impl RadialGlue {
                 faces.push(f);
             }
         }
-        if require_continuation && !Self::continues(b, first.0, &faces)? {
-            return Ok(Vec::new());
-        }
         Ok(on_curve)
     }
 
@@ -250,7 +250,7 @@ impl RadialGlue {
         second: (EdgeId, f64),
         others: &[EdgeId],
     ) -> Result<bool> {
-        let on_curve = self.neighbors(k, b, first, second.0, others, false)?;
+        let on_curve = self.neighbors(k, b, first, second.0, others)?;
         if on_curve.is_empty() {
             return Ok(false);
         }
@@ -287,10 +287,14 @@ impl RadialGlue {
         (e, t): (EdgeId, f64),
         o: EdgeId,
     ) -> Result<Option<f64>> {
-        let tol = smos_max(
-            self.tolerance,
-            edge::tolerance(b, o)? + edge::tolerance(b, e)?,
-        );
+        let tol = if self.strict {
+            self.tolerance
+        } else {
+            smos_max(
+                self.tolerance,
+                edge::tolerance(b, o)? + edge::tolerance(b, e)?,
+            )
+        };
         let o_ivl = edge::interval(b, o)?;
         let o_curve = curve_of(b, o)?;
         let dropped = match o_curve.drop_point(
@@ -347,13 +351,19 @@ impl RadialGlue {
     }
 }
 
-/// Lamina edges meeting one curve, each from a different face. Store the face use
-/// traversing the curve in a common direction. Two such uses on the same connected
-/// side cannot be sewn together: a seam must be traversed in opposite directions.
+/// A connected component of the pairwise coincidence graph. Its members
+/// share endpoints but need not all be within tolerance of one another.
 struct Fan {
     vertex: VertexId,
     point: Vec3,
-    members: Vec<(EdgeId, FaceuseId)>,
+    members: Vec<Member>,
+}
+
+struct Member {
+    edge: EdgeId,
+    /// Face use traversing the boundary from the common vertex.
+    side: FaceuseId,
+    partners: Vec<EdgeId>,
 }
 
 fn compare_xyz(a: Vec3, b: Vec3) -> core::cmp::Ordering {
@@ -363,75 +373,94 @@ fn compare_xyz(a: Vec3, b: Vec3) -> core::cmp::Ordering {
 }
 
 impl Fan {
-    fn new(
-        k: &Kernel,
+    /// Grow from both ends of the first eligible pair. In particular a
+    /// neighbor of the second edge need not be a neighbor of the first.
+    fn collect(
+        k: &mut Kernel,
         b: &mut Brep,
         vertex: VertexId,
         glue: &RadialGlue,
-        edges: &[(EdgeId, f64)],
-    ) -> Result<Self> {
+        pair: [EdgeId; 2],
+        others: &[EdgeId],
+        candidates: Option<&[EdgeId]>,
+    ) -> Result<Option<Self>> {
+        let [first, second] = pair;
+        let mut graph = BTreeMap::from([(first, vec![second]), (second, vec![first])]);
+        let mut queue = std::collections::VecDeque::from(pair);
+        let mut remaining: BTreeSet<_> = others.iter().copied().collect();
+        let mut faces = Vec::new();
+        while let Some(e) = queue.pop_front() {
+            remaining.remove(&e);
+            for f in edge::faces(b, e, None)? {
+                // Seams and slivers have no unique radial order.
+                if faces.contains(&f) {
+                    return Ok(None);
+                }
+                faces.push(f);
+            }
+            let t = edge::interval(b, e)?.mid();
+            let point = curve_of(b, e)?.evaluate_point(k, t)?;
+            let probe = RadialGlue { point, ..*glue };
+            for &other in &remaining {
+                if candidates.is_some_and(|c| !c.contains(&e) && !c.contains(&other)) {
+                    continue;
+                }
+                if probe.coincident(k, b, (e, t), other)?.is_some() {
+                    if !graph.contains_key(&other) {
+                        queue.push_back(other);
+                    }
+                    graph.entry(e).or_default().push(other);
+                    graph.entry(other).or_default().push(e);
+                }
+            }
+        }
+        if graph.len() < 3 || !RadialGlue::continues(b, first, &faces)? {
+            return Ok(None);
+        }
+        // Canonicalize the fan vertex to the lexicographically smaller endpoint so
+        // member traversal senses and coupled-fan tie-breaking do not depend on
+        // B-rep vertex arena order.
+        let vertex = match edge::other_vertex(b, first, Some(vertex))? {
+            Some(other)
+                if compare_xyz(vertex::point(b, other)?, vertex::point(b, vertex)?)
+                    == core::cmp::Ordering::Less =>
+            {
+                other
+            }
+            _ => vertex,
+        };
         let mut members = Vec::new();
-        for &(e, t) in edges {
-            let pv = curve_of(b, e)?.evaluate(k, t, 1, true, true)?;
-            let forward = tangent(&pv)?.dot(glue.axis) >= 0.;
+        for (e, partners) in graph {
+            let t = edge::interval(b, e)?.mid();
+            let point = curve_of(b, e)?.evaluate_point(k, t)?;
             let mut eu =
                 edge::same_oriented_edgeuse(b, e)?.ok_or_else(|| deref("missing edge use"))?;
-            if !forward {
+            if edge::start_end_vertices(b, e)?.0 != Some(vertex) {
                 eu = eu1::mate(b, eu)?.ok_or_else(|| deref("missing mate"))?;
             }
             let side = eu1::faceuse(b, eu)?.ok_or_else(|| deref("missing face use"))?;
-            members.push((RadialGlue::into_face(k, b, (e, t))?, (e, side)));
+            let member = Member {
+                edge: e,
+                side,
+                partners,
+            };
+            members.push((RadialGlue::into_face(k, b, (e, t))?, point, member));
         }
-        // Break ties between admissible joins by the direction into each sheet.
-        members.sort_by(|a, b| compare_xyz(a.0, b.0));
-        Ok(Self {
+        // A boundary with just one possible partner must take it before a
+        // more flexible boundary consumes it. Break ties by geometry.
+        members.sort_by(|a, b| {
+            a.2.partners
+                .len()
+                .cmp(&b.2.partners.len())
+                .then_with(|| compare_xyz(a.0, b.0))
+                .then_with(|| compare_xyz(a.1, b.1))
+        });
+        let point = members.first().ok_or_else(|| deref("empty fan"))?.1;
+        Ok(Some(Self {
             vertex,
-            point: glue.point,
-            members: members.into_iter().map(|(_, member)| member).collect(),
-        })
-    }
-
-    /// Use the same radial walk as `OrientTrimmedSurfaces`. Recompute after each
-    /// glue: a join can connect two previously independent sheets. Take the most
-    /// constrained sheets first, leaving independent ones free to face either way.
-    fn order(
-        &self,
-        k: &Kernel,
-        b: &mut Brep,
-        edges: &mut Vec<EdgeId>,
-    ) -> Result<BTreeMap<EdgeId, FaceuseId>> {
-        let mut sides = BTreeMap::new();
-        let mut active = Vec::new();
-        for &(e, side) in &self.members {
-            if edges.contains(&e) && edge::is_lamina(b, e)? {
-                let mate = eu1::faceuse_mate(b, side)?.ok_or_else(|| deref("missing face mate"))?;
-                active.push((e, side, mate));
-            }
-        }
-        let mut groups = Vec::new();
-        for &(e, side, mate) in &active {
-            if sides.contains_key(&e) {
-                continue;
-            }
-            let mut adjacent = vec![side];
-            eu1::faceuse_collect_adjacent(k, b, side, &mut adjacent, None)?;
-            let mut group = Vec::new();
-            for &(other, fu, opposite) in &active {
-                if adjacent.contains(&fu) {
-                    sides.insert(other, side);
-                } else if adjacent.contains(&opposite) {
-                    sides.insert(other, mate);
-                } else {
-                    continue;
-                }
-                group.push(other);
-            }
-            groups.push(group);
-        }
-        groups.sort_by_key(|group| core::cmp::Reverse(group.len()));
-        edges.clear();
-        edges.extend(groups.into_iter().flatten());
-        Ok(sides)
+            point,
+            members: members.into_iter().map(|(_, _, m)| m).collect(),
+        }))
     }
 }
 
@@ -441,9 +470,160 @@ struct PendingFans {
     fans: Vec<Fan>,
 }
 
+/// Each connected sheet has one free flip. The bit on each boundary
+/// records which side of the sheet traverses it from the fan vertex.
+#[derive(Default)]
+struct Sheet {
+    fans: Vec<usize>,
+    boundaries: Vec<(EdgeId, bool)>,
+}
+
+impl PendingFans {
+    /// Follow the same radial links as `OrientTrimmedSurfaces` after the
+    /// unambiguous joins. All the face uses reached together must flip together.
+    fn orientations(&self, k: &Kernel, b: &mut Brep) -> Result<BTreeMap<EdgeId, bool>> {
+        let mut sides = BTreeMap::new();
+        let mut sheets = BTreeMap::<_, Sheet>::new();
+        for (i, fan) in self.fans.iter().enumerate() {
+            for m in &fan.members {
+                if !sides.contains_key(&m.side) {
+                    let mut adjacent = vec![m.side];
+                    eu1::faceuse_collect_adjacent(k, b, m.side, &mut adjacent, None)?;
+                    for side in adjacent {
+                        let mate = eu1::faceuse_mate(b, side)?
+                            .ok_or_else(|| deref("missing face mate"))?;
+                        sides.insert(side, (m.side, false));
+                        sides.insert(mate, (m.side, true));
+                    }
+                }
+                let &(sheet, reversed) =
+                    sides.get(&m.side).ok_or_else(|| deref("missing sheet"))?;
+                let sheet = sheets.entry(sheet).or_default();
+                sheet.fans.push(i);
+                sheet.boundaries.push((m.edge, reversed));
+            }
+        }
+
+        // Independent sets of stretches have independent choices. Visit
+        // sheets in geometric order, never in arena allocation order.
+        let mut seen = BTreeSet::new();
+        let mut directions = BTreeMap::new();
+        for i in 0..self.fans.len() {
+            if !seen.insert(i) {
+                continue;
+            }
+            let mut stack = vec![i];
+            let mut fans = Vec::new();
+            let mut variables = Vec::new();
+            while let Some(j) = stack.pop() {
+                let fan = self.fans.get(j).ok_or_else(|| deref("missing fan"))?;
+                fans.push(fan);
+                for m in &fan.members {
+                    let &(side, _) = sides.get(&m.side).ok_or_else(|| deref("missing sheet"))?;
+                    if let Some(sheet) = sheets.remove(&side) {
+                        stack.extend(sheet.fans.iter().copied().filter(|&idx| seen.insert(idx)));
+                        variables.push(sheet);
+                    }
+                }
+            }
+            // Decide the sheets constraining the most stretches first.
+            variables.sort_by_key(|s| core::cmp::Reverse(s.fans.len()));
+            directions.extend(balance(k, &fans, &variables)?);
+        }
+        Ok(directions)
+    }
+}
+
+/// Cap on search nodes explored by [`balance`] after at least one complete
+/// assignment has been recorded, so coupled fans never blow up exponentially.
+const MAX_BALANCE_STEPS: usize = 65_536;
+
+/// Each join consumes one traversal in each direction. Count the edges
+/// already stranded by a partial assignment, either by an excess on one
+/// side or because all their possible partners run the same way. In a
+/// complete fan, balance suffices: there is always an adjacent opposite
+/// pair, and removing it preserves balance. Odd fans may leave one free.
+fn stranded(fans: &[&Fan], directions: &BTreeMap<EdgeId, bool>) -> (usize, usize) {
+    let mut loss = (0, 0);
+    for fan in fans {
+        let (mut up, mut down, mut isolated) = (0_usize, 0_usize, 0_usize);
+        for m in &fan.members {
+            if let Some(&sense) = directions.get(&m.edge) {
+                if sense {
+                    up += 1;
+                } else {
+                    down += 1;
+                }
+                if m.partners.len() + 1 < fan.members.len()
+                    && m.partners.iter().all(|e| directions.get(e) == Some(&sense))
+                {
+                    isolated += 1;
+                }
+            }
+        }
+        let n = fan.members.len();
+        let excess = up.max(down).saturating_sub(n - up.max(down));
+        let unmatched = excess.max(isolated);
+        if n & 1 == 0 {
+            loss.0 += unmatched;
+        } else {
+            loss.1 += unmatched.saturating_sub(1);
+        }
+    }
+    loss
+}
+
+/// Search sheet flips before making any topology edits. A partial loss
+/// cannot decrease, so prune it as soon as it cannot improve the best
+/// assignment. Prefer complete even stretches, then the odd stretches.
+/// Fix the first sheet by symmetry. The explicit stack holds at most one
+/// decision per sheet, including on wasm.
+fn balance(k: &Kernel, fans: &[&Fan], sheets: &[Sheet]) -> Result<BTreeMap<EdgeId, bool>> {
+    let mut best = BTreeMap::new();
+    let mut least = (usize::MAX, usize::MAX);
+    let mut directions = BTreeMap::new();
+    let mut stack = Vec::new();
+    let mut steps = 0_usize;
+    loop {
+        steps = steps.saturating_add(1);
+        if steps.trailing_zeros() >= 8 {
+            k.check_cancelled(OP)?;
+        }
+        if !best.is_empty() && steps >= MAX_BALANCE_STEPS {
+            return Ok(best);
+        }
+        let loss = stranded(fans, &directions);
+        if loss < least {
+            if let Some(sheet) = sheets.get(stack.len()) {
+                directions.extend(sheet.boundaries.iter().copied());
+                stack.push((sheet, false));
+                continue;
+            }
+            if loss == (0, 0) {
+                return Ok(directions);
+            }
+            least = loss;
+            best.clone_from(&directions);
+        }
+        while let Some((sheet, flipped)) = stack.pop() {
+            if !flipped && !stack.is_empty() {
+                directions.extend(sheet.boundaries.iter().map(|&(e, sense)| (e, !sense)));
+                stack.push((sheet, true));
+                break;
+            }
+            for (e, _) in &sheet.boundaries {
+                directions.remove(e);
+            }
+        }
+        if stack.is_empty() {
+            return Ok(best);
+        }
+    }
+}
+
 enum Pairing<'a> {
     Collect(&'a mut PendingFans),
-    Fan(&'a Fan),
+    Fan(&'a Fan, &'a BTreeMap<EdgeId, bool>),
 }
 
 /// `SmCurve::CalculateBoundingBox(ivl, &box)` of the edge's curve over its interval.
@@ -523,7 +703,7 @@ pub struct VertexList {
     pub min_unstitched_vert_gap: f64,
 }
 
-/// What the stitcher closed, as the entities it glued (solidcore#2975).
+/// What the stitcher closed, as the entities it glued.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ClosedGapKind {
     /// A vertex pair glued into the kept vertex.
@@ -556,7 +736,7 @@ pub enum ClosedGapKind {
     },
 }
 
-/// A closure's certified geometry bound and tolerance accounting (solidcore#2975).
+/// A closure's certified geometry bound and tolerance accounting.
 /// The bound includes floating-point rounding. For edges it bounds both directed
 /// Hausdorff distances via an endpoint-to-endpoint parameter correspondence; it
 /// need not be the tightest Hausdorff bound. Unsupported enclosures return an
@@ -596,7 +776,7 @@ pub struct SplitEdges {
 
 /// Not upstream: whether an edge of the body runs from `v`, or from a vertex standing on it,
 /// to `other` or a vertex standing on it, the edge as long as its own tolerance or longer; or two edges
-/// meeting at a vertex between the two, at least one of them that long (#32548).
+/// meeting at a vertex between the two, at least one of them that long.
 /// Between them is no farther from either than they are from each other. `gap` is the
 /// distance from `v` to `other`, and `near` the vertices the stitch found within its tolerance
 /// of `v` with their distances from it; a vertex stands on `v` (on `other`) within a quarter of
@@ -715,7 +895,7 @@ impl Stitch<'_> {
         let old_doing_boolean = k.context.doing_boolean();
         k.context.set_doing_boolean(true);
         let r = self.do_stitching_body(k, b, candidate_vertices, candidate_edges, &mut out);
-        // (not upstream, #18166: the joins' covers, on the final trims and faces, while
+        // (not upstream: the joins' covers, on the final trims and faces, while
         // editing is still enabled)
         let r = self.finish_joins(k, b, r);
         k.context.set_doing_boolean(old_doing_boolean);
@@ -1202,7 +1382,7 @@ impl Stitch<'_> {
                             continue;
                         }
 
-                        // (not upstream, #2975) capture the closure record's operands
+                        // (not upstream) capture the closure record's operands
                         // before nothing else deflects them, and read the surviving
                         // entity's tolerance after.
                         let kept = if choice.keep_first { v } else { cv };
@@ -1294,7 +1474,7 @@ impl Stitch<'_> {
             // (not upstream) in one run, as the vertices' (`EdgeGlues`)
             let vertices = bp1::vertices(b, None)?;
             let mut run = self.edits.is_none().then(|| EdgeGlues::begin(k, b));
-            let mut glue = |v, pairing: Pairing<'_>| {
+            let mut glue = |k: &mut Kernel, b: &mut Brep, v, pairing: Pairing<'_>| {
                 self.glue_edges_at_vertex(
                     k,
                     b,
@@ -1310,17 +1490,12 @@ impl Stitch<'_> {
             let glued = (|| {
                 let mut pending = PendingFans::default();
                 for v in vertices {
-                    glue(v, Pairing::Collect(&mut pending))?;
+                    glue(k, b, v, Pairing::Collect(&mut pending))?;
                 }
-                // A stretch with an even number of sheets must pair every one.
-                // An odd stretch can leave one free, so decide it last.
-                pending.fans.sort_by(|a, b| {
-                    (a.members.len() % 2)
-                        .cmp(&(b.members.len() % 2))
-                        .then_with(|| compare_xyz(a.point, b.point))
-                });
+                pending.fans.sort_by(|a, b| compare_xyz(a.point, b.point));
+                let directions = pending.orientations(k, b)?;
                 for fan in &pending.fans {
-                    glue(fan.vertex, Pairing::Fan(fan))?;
+                    glue(k, b, fan.vertex, Pairing::Fan(fan, &directions))?;
                 }
                 Ok::<_, SolidError>(())
             })();
@@ -1437,13 +1612,18 @@ impl Stitch<'_> {
             done_with_vertex = true;
 
             let mut edges = vertex::edges(b, v, None)?;
-            let sides = match &pairing {
-                Pairing::Collect(pending) => {
-                    edges.retain(|e| !pending.edges.contains(e));
-                    BTreeMap::new()
+            match &pairing {
+                Pairing::Collect(pending) => edges.retain(|e| !pending.edges.contains(e)),
+                Pairing::Fan(fan, _) => {
+                    let mut active = Vec::new();
+                    for m in &fan.members {
+                        if edges.contains(&m.edge) && edge::is_lamina(b, m.edge)? {
+                            active.push(m.edge);
+                        }
+                    }
+                    edges = active;
                 }
-                Pairing::Fan(fan) => fan.order(k, b, &mut edges)?,
-            };
+            }
             let mut v_edges: Vec<Option<EdgeId>> = edges.into_iter().map(Some).collect();
 
             // for every vertex->edge[jj]
@@ -1471,8 +1651,10 @@ impl Stitch<'_> {
                         continue;
                     }
 
-                    if sides.contains_key(&e) && sides.get(&e) == sides.get(&test_e) {
-                        continue;
+                    if let Pairing::Fan(_, sides) = &pairing {
+                        if sides.get(&e) == sides.get(&test_e) {
+                            continue;
+                        }
                     }
 
                     // skip edges that don't share common vertices on both ends
@@ -1616,17 +1798,21 @@ impl Stitch<'_> {
                             point: mid_pnt,
                             axis: tangent(&pv)?,
                             tolerance: tol_3d,
+                            strict: self.strict_tolerance,
                             fast: self.fast_edge_compare,
                         };
                         if self.making_manifold_solid && !others.is_empty() {
                             if let Pairing::Collect(pending) = &mut pairing {
-                                let first = (e, e_ivl.evaluate(0.5));
-                                let mut group =
-                                    glue.neighbors(k, b, first, test_e, &others, true)?;
-                                if !group.is_empty() {
-                                    group.extend([first, (test_e, dropped.parameter)]);
-                                    let fan = Fan::new(k, b, v, &glue, &group)?;
-                                    pending.edges.extend(group.iter().map(|m| m.0));
+                                if let Some(fan) = Fan::collect(
+                                    k,
+                                    b,
+                                    v,
+                                    &glue,
+                                    [e, test_e],
+                                    &others,
+                                    restricted.then_some(cand_edges.as_slice()),
+                                )? {
+                                    pending.edges.extend(fan.members.iter().map(|m| m.edge));
                                     pending.fans.push(fan);
                                     for slot in &mut v_edges {
                                         if slot.is_some_and(|id| pending.edges.contains(&id)) {
@@ -1680,7 +1866,7 @@ impl Stitch<'_> {
                     for f in edge::faces(b, delete, None)? {
                         add_unique(modified_faces, f);
                     }
-                    // (not upstream, #2975) capture the closure's operands before the
+                    // (not upstream) capture the closure's operands before the
                     // glue, and the kept edge's tolerance after.
                     let edge_report = if self.report_gaps.is_some() {
                         Some((
@@ -2479,7 +2665,7 @@ fn find_and_set_infinite_region_with_identity(
 /// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
 /// sphere or torus, that takes its infinite region from a known outside face use fires no
 /// such search, and its seams keep the trims it would have left: a Boolean takes an
-/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
+/// operand face's exact trims over whole, and a seam check
 /// reads them. A trim that cannot be made stays missing, as the search's own failure
 /// leaves it.
 pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
@@ -2672,7 +2858,7 @@ mod tests {
         assert_eq!(void_count(&build()), 2);
     }
 
-    /// (#21540) The same twelve loose faces sewn by `SmBrep::StitchFaces`, the cavity's
+    /// The same twelve loose faces sewn by `SmBrep::StitchFaces`, the cavity's
     /// faces turned either way and given before or after the cube's: both shells close
     /// (twelve edges glued on each cube), and the region inside the inner shell is a void,
     /// so every face lies between material and a void. The infinite region holds the outer
@@ -2786,7 +2972,84 @@ mod tests {
         }
     }
 
-    /// (#2506) Four loose faces end on the z axis from the origin to (0, 0, 1): two half
+    /// A quadratic with middle control point at twice the bulge has displacement
+    /// 4 h t (1 - t). Only consecutive curves are within tolerance. All four
+    /// continue up the same straight edge, so both stretches need two joins.
+    #[test]
+    fn stitch_keeps_both_pairs_in_a_chain_of_coincident_curves() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+
+        let tol = 0.01;
+        let mut order = [1, 0, 2, 3];
+        for _ in 0..4 {
+            for _ in 0..3 {
+                for _ in 0..2 {
+                    let mut k = Kernel::default();
+                    let mut b = crate::topology::brep::p3::new_brep(
+                        &mut k,
+                        crate::geom::tol::USE_DEFAULT,
+                        crate::geom::tol::USE_DEFAULT,
+                    )
+                    .unwrap();
+                    let mut labels = BTreeMap::new();
+                    for i in order {
+                        let h = [-0.6, 0., 0.6, 1.2][i] * tol;
+                        let (x, y, inset) =
+                            [(-2., 0., 0.), (0., 2., 0.), (1., 0., 0.3), (2., 0., 0.)][i];
+                        let mut curves = polygon(&[
+                            Vec3::new(0., 0., 0.),
+                            Vec3::new(0., 0., 1.),
+                            Vec3::new(0., 0., 2.),
+                            Vec3::new(x, y, 2. - inset),
+                            Vec3::new(x, y, inset),
+                        ]);
+                        let pw = vec![
+                            CPoint::new(0., 0., 0., NOW),
+                            CPoint::new(2. * h, 0., 0.5, NOW),
+                            CPoint::new(0., 0., 1., NOW),
+                        ];
+                        let curve = NurbCurve::new(pw, 2, vec![0., 0., 0., 1., 1., 1.]).unwrap();
+                        curves[0] = Curve::from(BSplineCurve::from_nurb(curve, 3, false));
+                        add_planar_face(&mut k, &mut b, &curves);
+                        for f in bp1::faces(&b, None).unwrap() {
+                            labels.entry(f).or_insert(i);
+                        }
+                    }
+                    let mut callback = DefaultStitchCallback::new();
+                    let mut stitch = Stitch::new(&mut callback, tol, false, false);
+                    let result = stitch
+                        .do_stitching(&mut k, &mut b, None, None, MinGapRequest::default())
+                        .unwrap();
+                    let mut pairs = Vec::new();
+                    for e in bp1::edges(&b, None).unwrap() {
+                        if curve_of(&b, e).unwrap().degree().unwrap() == 2 {
+                            let mut pair: Vec<_> = edge::faces(&b, e, None)
+                                .unwrap()
+                                .iter()
+                                .map(|f| labels[f])
+                                .collect();
+                            pair.sort_unstable();
+                            pairs.push(pair);
+                        }
+                    }
+                    pairs.sort();
+                    assert_eq!(pairs, [[0, 1], [2, 3]], "{order:?}");
+                    assert_eq!(
+                        (result.stitched_edges, result.lamina_edges),
+                        (4, 12),
+                        "{order:?}"
+                    );
+                    order.swap(2, 3);
+                }
+                order[1..].rotate_left(1);
+            }
+            order.rotate_left(1);
+        }
+    }
+
+    /// Four loose faces end on the z axis from the origin to (0, 0, 1): two half
     /// squares in y = 0, leaving it along +x and -x, and two half squares in x = 0
     /// bounded there by the bumps (0, ±8 t (1 - t) (t - 1/2)^2, t), leaving it along +y
     /// and -y. The bumps have the axis's end points and touch it at its mid point, but
@@ -2848,7 +3111,7 @@ mod tests {
         assert_eq!((edges.len(), lamina), (15, 14), "{r:?}");
     }
 
-    /// (#2506) A strip 0.02 wide in y = 0, from x = 0 to 0.02, and two faces leaving its
+    /// A strip 0.02 wide in y = 0, from x = 0 to 0.02, and two faces leaving its
     /// long sides almost in its plane, one 0.01 above it and one 0.01 below (the
     /// T-junction sliver of the difftest case `cov_tjunc11`). At a stitch tolerance of
     /// 0.1 the strip's two long sides are one curve, and gluing them collapses the strip.
@@ -2924,6 +3187,7 @@ mod tests {
             point: pv[0],
             axis: pv[1],
             tolerance: 0.1,
+            strict: false,
             fast: true,
         };
         let crosses = glue
@@ -2938,7 +3202,7 @@ mod tests {
         assert!(!crosses);
     }
 
-    /// (#2506) Four half squares end on the z axis from the origin to (0, 0, 1) or near
+    /// Four half squares end on the z axis from the origin to (0, 0, 1) or near
     /// it, leaving it along +x, +y, -x and -y; the one along -y ends on the line x = 0.05,
     /// and its edge there has tolerance 0.1. At a stitch tolerance of 0.01 the gluing
     /// would glue that edge to the edge along +x, since their own tolerance (the sum of
@@ -3015,6 +3279,7 @@ mod tests {
             point: pv[0],
             axis: pv[1],
             tolerance: 0.01,
+            strict: false,
             fast: true,
         };
         let crosses = glue
