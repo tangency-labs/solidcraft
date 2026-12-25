@@ -356,7 +356,7 @@ fn the_point_window_changes_to_the_center_of_mass_and_takes_bodies() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     for (name, x) in [("A", 0), ("B", 80)] {
-        h.app.run("solid.box", json!({"origin":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
+        h.app.run("solid.box", json!({"corner":[x,0,0],"length":20,"width":20,"height":20,"body_name":name})).unwrap();
     }
     let corner = Sel::Vertex { body: "A".into(), point: Vec3::new(20.0, 20.0, 20.0) };
     h.app.session.selection = vec![corner.clone()];
