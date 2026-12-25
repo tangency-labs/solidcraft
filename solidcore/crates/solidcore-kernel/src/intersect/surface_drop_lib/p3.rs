@@ -1719,6 +1719,14 @@ pub(in crate::intersect) struct TraceOptions {
 /// to its curve than the one without that refinement to be taken.
 const REFINEMENT_GAIN: f64 = 0.01;
 
+/// Whether the error of the second trace, as before the proof, ends a drop whose first trace gave
+/// curves: a cancellation, and where those curves are `bent` (the check of a trim refuses them) also
+/// the work limit, at which the drop ended before. The bent trim of a long curve would only be
+/// checked and fitted again in full, to no better trim.
+fn ends_the_drop(error: &SolidError, bent: bool) -> bool {
+    error.is_cancelled() || (bent && error.is_drop_work_limit())
+}
+
 /// The largest distance measured between `curve` and the surface at `uv` at one parameter, at
 /// 16 steps in each knot span of the UV curves.
 fn largest_gap(k: &Kernel, surface: &Surface, curve: &Curve, uv: &[BSplineCurve]) -> Result<f64> {
@@ -2375,7 +2383,7 @@ impl Surface {
             },
         );
         let better = match (&first, &second) {
-            (Ok(_), Err(e)) => e.is_cancelled(),
+            (Ok(a), Err(e)) => ends_the_drop(e, bends(a) != (0, 0)),
             (Err(_), Err(e)) => e.is_unported_or_cancelled(),
             (Err(_), Ok(_)) => true,
             (Ok(a), Ok(b)) if a.uv_curves.len() != b.uv_curves.len() => false,
@@ -4543,6 +4551,18 @@ mod tests {
             let expected = Vec3::new(0.25 + 0.5 * t, 0.5 + 0.5 * t * (1. - t), 0.);
             assert!(at.distance(expected) * size <= tol);
         }
+    }
+
+    #[test]
+    fn a_second_trace_out_of_work_ends_only_a_bent_drop() {
+        let spent = SolidError::NotConverged {
+            operation: crate::error::OP_DROP_SHORT_SPANS,
+            iterations: 8001,
+        };
+        assert!(ends_the_drop(&spent, true));
+        assert!(!ends_the_drop(&spent, false));
+        let refused = SolidError::intersect(OP, IntersectFailure::BoundaryFixRefused);
+        assert!(!ends_the_drop(&refused, true));
     }
 
     /// A discontinuity flushes the pending polygon. A previously finished
