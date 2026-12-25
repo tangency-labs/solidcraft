@@ -624,43 +624,67 @@ fn directed_rib(
     depth: Option<f64>,
     draft: RibDraft,
 ) -> Result<Traced> {
-    let missed = || DocError::Invalid(format!("the rib direction does not reach a support across `{id}`. Flip the direction or choose another one"));
-    let travel = match depth {
-        Some(d) => d,
-        None if supports.is_empty() => return Err(missed()),
-        None => {
-            // Size the prism against the bodies that can stop it. A distant,
-            // excluded body could otherwise push it beyond the extrusion limit.
-            let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
-            through_all_distance(st, &wall.start, 0.0, &names)?
-        }
-    };
+    let Some(travel) = depth else { return directed_rib_to_next(st, supports, wall, id, thickness, draft) };
     extrude_within_reach([0.0, travel])?;
     let half = thickness / 2.0;
     let region = wall.region(travel);
-    let tool = if draft.angle == 0.0 {
-        centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?
-    } else {
-        let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?
-            .into_iter()
-            .next()
-            .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;
-        let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
-        draft.wall(body, &profile, &wall.plane, wall.draft_section(), false)?
-    };
-    if depth.is_some() {
-        return Ok(tool);
+    let none = || DocError::Invalid("the rib made no solid".into());
+    if draft.angle == 0.0 {
+        return centered_extrude(&wall.plane, &region, -half, half, None, None, CapRoles::ByHeight, None)?.into_iter().next().ok_or_else(none);
     }
+    let body = kernel::extrude(&wall.plane, std::slice::from_ref(&region), -half, half)?.into_iter().next().ok_or_else(none)?;
+    let profile = crate::lineage::ProfileRoles::swept(None, Some(&region));
+    draft.wall(body, &profile, &wall.plane, wall.draft_section(), false)
+}
+
+/// [`directed_rib`] with no depth: the wall from the sketch to the first face of `supports`.
+fn directed_rib_to_next(
+    st: &ModelState,
+    supports: &[&ModelBody],
+    wall: &cad_geom::plane_geom::DirectedWall,
+    id: &str,
+    thickness: f64,
+    draft: RibDraft,
+) -> Result<Traced> {
+    use cad_geom::plane_geom::WallFace;
+    let missed = || DocError::Invalid(format!("the rib direction does not reach a support across `{id}`. Flip the direction or choose another one"));
+    if supports.is_empty() {
+        return Err(missed());
+    }
+    // Size the wall against the bodies that can stop it. A distant,
+    // excluded body could otherwise push it beyond the extrusion limit.
+    let names: Vec<_> = supports.iter().map(|b| b.name.clone()).collect();
+    let travel = through_all_distance(st, &wall.start, 0.0, &names)?;
+    extrude_within_reach([0.0, travel])?;
+    let turn = (draft.angle != 0.0).then(|| draft.turn(&wall.plane, wall.draft_section(), false)).transpose()?;
+    let lean = turn.as_ref().map(|(neutral, pull)| (neutral, *pull, draft.angle));
     let bodies: Vec<_> = supports.iter().map(|b| &b.body).collect();
-    match kernel::extrude_to_next(&tool.body, &bodies, wall.start.normal())? {
+    let (body, faces, end) = kernel::wall_to_next(&wall.planes(travel, thickness), lean, &bodies)?;
+    // The long sides answer to the names the same wall gives them with a depth.
+    let ([low, high], [also_low, also_high]) = if draft.angle == 0.0 {
+        extrude_cap_names(CapRoles::ByHeight, -thickness / 2.0, thickness / 2.0, None)
+    } else {
+        let swept = crate::lineage::ProfileRoles::swept(None, None);
+        (swept.caps, swept.cap_synonyms)
+    };
+    let roles = faces
+        .iter()
+        .map(|face| match face {
+            WallFace::Below => low.iter().chain(&also_low).cloned().collect(),
+            WallFace::Above => high.iter().chain(&also_high).cloned().collect(),
+            WallFace::Start | WallFace::Far | WallFace::End => Vec::new(),
+        })
+        .collect();
+    let tool = Traced::made(body, Some(roles));
+    match end {
         kernel::ToNextEnd::Stopped { body, .. } => {
             let operands: Vec<_> = supports.iter().map(|b| b.traced()).collect();
             let inputs: Vec<_> = std::iter::once(&tool).chain(&operands).collect();
             Ok(Traced::step(*body, &inputs))
         }
+        kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } if !faces.contains(&WallFace::Far) => Err(DocError::Invalid(format!(
+            "the rib direction does not reach a support across `{id}` before the draft closes the rib. Reduce the draft angle, flip the direction or choose another one"
+        ))),
         kernel::ToNextEnd::NoBody | kernel::ToNextEnd::Missed { .. } | kernel::ToNextEnd::RunsOnPast { .. } => Err(missed()),
         kernel::ToNextEnd::Unproved { .. } => Err(DocError::Invalid(format!("cannot verify where the rib on `{id}` first meets the support"))),
         kernel::ToNextEnd::Mixed => Err(DocError::Invalid(format!("the rib on `{id}` starts partly inside a support"))),
@@ -841,6 +865,13 @@ struct RibDraft {
 }
 
 impl RibDraft {
+    /// The neutral plane and the pull the sides of a wall lean about.
+    fn turn(self, plane: &Plane, section: WallSection, both: bool) -> Result<(Plane, Vec3)> {
+        section
+            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
+            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))
+    }
+
     fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection, both: bool) -> Result<Traced> {
         if self.angle == 0.0 {
             return Ok(profile.tool(body, None));
@@ -864,9 +895,7 @@ impl RibDraft {
         if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
             return Err(unknown());
         }
-        let (neutral, pull) = section
-            .draft_plane(plane, self.pull.or(self.both_sides.filter(|_| both)))
-            .ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let (neutral, pull) = self.turn(plane, section, both)?;
         let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
         Ok(Traced::made(body, Some(roles)).then(drafted))
     }
