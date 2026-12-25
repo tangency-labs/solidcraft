@@ -145,14 +145,13 @@ const HERMITE_WEIGHT: f64 = 0.05;
 /// but rounding decides those points and the fill comes out wrinkled: one refused only because it
 /// folds is asked again at the first of these ([`iso_fill`]).
 const HEAVIER_FAIRING: [f64; 2] = [1e4, 1e6];
-/// How much heavier than its least the fairing is where it is weighed by the middle control
-/// point's energy ([`Weigh::Typical`]): at the least itself one round hole in 1400 still came out
-/// 5 % too large (#38491).
-const TYPICAL_FAIRING: f64 = 10.0;
-
 /// How far rounding may move a fill's free points, against the farthest of them, before the fill
-/// is solved again more exactly ([`Weigh::Refined`]).
+/// is weighed or solved another way ([`Weigh`]).
 const ROUNDED: f64 = 1e-2;
+/// The largest jump in curvature across the edge ([`Achieved::jumps`], 1/mm) with which a fill
+/// weighed or solved another way stands in for the plain one: a hundredth of what the app's edge
+/// continuity tool takes for G2, as the jump between the stations can be larger.
+const CURVATURE_KEPT: f64 = 1e-4;
 
 /// What the fairing of a fill is weighed by, and how exactly its points are solved for.
 #[derive(Clone, Copy, PartialEq)]
@@ -164,9 +163,24 @@ enum Weigh {
     Refined,
     /// The same sum with all of them as the middle one, for a fill where a few narrow spans make up
     /// most of the sum ([`solidcore_nurbs::form_fill::typical_energy`]); other fills are refused.
-    /// Refined too.
-    Typical,
+    /// The fairing is this many times its least then. Refined too.
+    Typical(f64),
 }
+
+impl Weigh {
+    /// What to try in turn where rounding decides the plain fill of `order` or that is refused
+    /// (#38491). Measured on 1,404 holes in curved sheets: the exact solution of the plain sum comes
+    /// nearest to a G1 hole's sheet, and the middle point's weight fills the G2 holes the sum refuses.
+    fn others(order: usize) -> &'static [Self] {
+        match order {
+            0 | 1 => &[Self::Refined, Self::Typical(100.0)],
+            2 => &[Self::Typical(10.0), Self::Refined],
+            // (these hold the neighbours' curvature change and its rate less closely)
+            _ => &[],
+        }
+    }
+}
+
 /// Rounds of relinearising the rows of order two and up and relocating the points, per order
 /// above one (each order's right-hand side reads the lower derivatives of the last solution).
 const ROUNDS_PER_ORDER: usize = 2;
@@ -1656,10 +1670,8 @@ pub fn iso_fill(
     // `heavier` as in [`solve`]: above one, the spaces are not refined.
     let only_folds = std::cell::Cell::new(false);
     let rounding = std::cell::Cell::new(0.0);
-    // Whether the last fill made holds every order asked for, and whether the last one asked for
-    // had narrow spans to weigh apart.
-    let held = std::cell::Cell::new(false);
-    let narrow = std::cell::Cell::new(false);
+    // The largest jump in curvature across the edge of the last fill made.
+    let curvature = std::cell::Cell::new(0.0);
     let mut attempt = |align: bool, heavier: f64, weigh: Weigh| -> SplineResult<IsoFill> {
         let mut extra: [Vec<f64>; 2] = [Vec::new(), Vec::new()];
         let mut spans = [1usize; 2];
@@ -1679,9 +1691,7 @@ pub fn iso_fill(
                 halve(&mut extra, &mut spans, &spaces, cramped, shared);
                 continue;
             }
-            narrow.set(false);
             let (quilt, report, along) = solve(quilt, &stations, spec, heavier, (weigh, &rounding))?;
-            narrow.set(true);
             let folded = quilt.patches.iter().any(folds);
             let mut wanted = along.missing(order, size, spec.angle_tol);
             if folded || report.point_deviation > spec.tol {
@@ -1692,7 +1702,7 @@ pub fn iso_fill(
             let must = !folded && report.point_deviation <= spec.tol && along.angle.iter().all(|a| *a <= spec.angle_tol);
             let refine = refinable(&spans, wanted, shared, quilt.unknowns);
             if !wanted.iter().any(|w| *w) || (must && !refine) {
-                held.set(!wanted.iter().any(|w| *w));
+                curvature.set(along.jumps.iter().filter_map(|j| j.get(2)).copied().fold(0.0, f64::max));
                 let quilt = crowned(quilt, &stations, spec.crown, size)?;
                 let report = if spec.crown == 0.0 {
                     report
@@ -1726,37 +1736,20 @@ pub fn iso_fill(
             halve(&mut extra, &mut spans, &spaces, wanted, shared);
         }
     };
-    // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
-    // rounding, and the fill wrinkles without being refused (#38491). Where the better weight finds
-    // no fill, or one that holds the curvature less closely, the plain one still may do better.
-    // Above G2 it would hold the neighbours' curvature change and its rate less closely, so those
-    // orders keep the plain one.
-    let mut better = None;
-    if order <= 2
-        && let Ok(made) = attempt(false, 1.0, Weigh::Typical)
-    {
-        if held.get() {
-            return Ok(made);
-        }
-        better = Some(made);
-    }
-    let weighed = narrow.get();
     // Near breaks are kept while the fit works with them: making them one changes the fill.
     let first = attempt(false, 1.0, Weigh::Sum);
     let folds_only = only_folds.get();
-    let (rounded, first_held) = (rounding.get() > ROUNDED, held.get());
-    if let Some(better) = better {
-        // Both hold the tangent plane; the curvature only the plain one, if any.
-        return if rounded || !first_held { Ok(better) } else { first.or(Ok(better)) };
+    if first.is_ok() && rounding.get() <= ROUNDED {
+        return first;
     }
-    // Rounding can decide a fill without narrow spans too: solved more exactly, where that works.
-    // (Where the better weight failed, the plain one's more exact fill fails too.)
-    if order <= 2
-        && rounded
-        && (first.is_ok() || !weighed)
-        && let Ok(made) = attempt(false, 1.0, Weigh::Refined)
-    {
-        return Ok(made);
+    // On an edge with narrow spans the fairing's plain weight leaves the points of the others to
+    // rounding, and the fill wrinkles without being refused (#38491).
+    for weigh in Weigh::others(order) {
+        if let Ok(made) = attempt(false, 1.0, *weigh)
+            && (first.is_err() || curvature.get() <= CURVATURE_KEPT)
+        {
+            return Ok(made);
+        }
     }
     let first = match first {
         Err(first) => first,
@@ -1981,8 +1974,8 @@ fn solve(
     // The energy the fairing's weight is a share of, over the three coordinates.
     let energy_scale = match weigh.0 {
         Weigh::Sum | Weigh::Refined => own.sum::<f64>(),
-        Weigh::Typical => match solidcore_nurbs::form_fill::typical_energy(own.collect()) {
-            Some(typical) => typical / TYPICAL_FAIRING,
+        Weigh::Typical(times) => match solidcore_nurbs::form_fill::typical_energy(own.collect()) {
+            Some(typical) => typical / times,
             None => return invalid("no narrow spans to weigh apart"),
         },
     };
