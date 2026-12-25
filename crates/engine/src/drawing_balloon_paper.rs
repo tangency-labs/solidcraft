@@ -252,19 +252,106 @@ impl Placement {
     }
 }
 
-/// Choose a complete set of placements, one per row in the caller's preference order.
-/// Backtrack over tip and slot together. Exhaustion or a bounded search ending early
-/// yields no placements, so the caller never receives a partial edit.
-pub fn choose_placements(rows: &[Vec<Placement>], existing: &[Placement], mut budget: usize) -> Option<Vec<usize>> {
+/// Why [`choose_placements`] has no layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoLayout {
+    /// Every combination was ruled out: there is no room.
+    NoRoom,
+    /// The search ended at its limit. There may still be room.
+    SearchLimit,
+}
+
+/// Choose a complete set of placements, one per row, each row's in the caller's preference order.
+/// Exhaustion or a bounded search ending early yields no placements, so the caller never receives
+/// a partial edit. The row with the least room left goes first ([`fewest_first`]); should that
+/// search reach `budget` comparisons, the rows are gone through once more in their own order
+/// ([`in_order`]), with as many.
+pub fn choose_placements(rows: &[Vec<Placement>], existing: &[Placement], budget: usize) -> std::result::Result<Vec<usize>, NoLayout> {
+    match fewest_first(rows, existing, budget) {
+        Err(NoLayout::SearchLimit) => in_order(rows, existing, budget),
+        done => done,
+    }
+}
+
+/// A row given one of its places, the next of them to try, and every row's places still clear before it was.
+struct Step {
+    row: usize,
+    next: usize,
+    left: Vec<Vec<usize>>,
+}
+
+/// [`choose_placements`], taking next the row with the fewest places still clear, and dropping the
+/// other rows' places a choice blocks as soon as it is made. A row that keeps losing its last
+/// place counts as having fewer, so the choices it depends on come before it is lost again.
+fn fewest_first(rows: &[Vec<Placement>], existing: &[Placement], mut budget: usize) -> std::result::Result<Vec<usize>, NoLayout> {
+    let mut left = Vec::with_capacity(rows.len());
+    for row in rows {
+        budget = budget.checked_sub(row.len().saturating_mul(existing.len().max(1))).ok_or(NoLayout::SearchLimit)?;
+        let clear: Vec<usize> = row.iter().enumerate().filter(|(_, p)| existing.iter().all(|e| p.clear_of(e))).map(|(at, _)| at).collect();
+        if clear.is_empty() {
+            return Err(NoLayout::NoRoom);
+        }
+        left.push(clear);
+    }
+    let mut chosen: Vec<Option<usize>> = vec![None; rows.len()];
+    let mut lost = vec![1_u64; rows.len()];
+    // The least of places left over times lost, without the division.
+    let tightest = |left: &[Vec<usize>], chosen: &[Option<usize>], lost: &[u64]| {
+        let open = left.iter().zip(lost).zip(chosen).enumerate().filter(|(_, (_, chosen))| chosen.is_none());
+        let rows = open.map(|(row, ((left, lost), _))| (row, left.len() as u64, *lost));
+        rows.min_by(|(_, a, lost_a), (_, b, lost_b)| a.saturating_mul(*lost_b).cmp(&b.saturating_mul(*lost_a))).map(|(row, ..)| row)
+    };
+    let Some(row) = tightest(&left, &chosen, &lost) else { return Ok(Vec::new()) };
+    let mut steps = vec![Step { row, next: 0, left }];
+    while let Some(step) = steps.last_mut() {
+        let row = step.row;
+        let place = step.left.get(row).and_then(|left| left.get(step.next)).copied();
+        step.next += 1;
+        if let Some(slot) = chosen.get_mut(row) {
+            *slot = place;
+        }
+        let Some(placed) = place.and_then(|at| rows.get(row)?.get(at)) else {
+            steps.pop();
+            continue;
+        };
+        let mut left = Vec::with_capacity(rows.len());
+        let mut blocked = None;
+        for (other, (places, before)) in rows.iter().zip(&step.left).enumerate() {
+            if chosen.get(other).is_some_and(Option::is_some) {
+                left.push(Vec::new());
+                continue;
+            }
+            budget = budget.checked_sub(before.len()).ok_or(NoLayout::SearchLimit)?;
+            let clear: Vec<usize> = before.iter().copied().filter(|at| places.get(*at).is_some_and(|p| p.clear_of(placed))).collect();
+            if clear.is_empty() {
+                blocked = Some(other);
+                break;
+            }
+            left.push(clear);
+        }
+        if let Some(lost) = blocked.and_then(|other| lost.get_mut(other)) {
+            *lost += 1;
+            continue;
+        }
+        match tightest(&left, &chosen, &lost) {
+            Some(row) => steps.push(Step { row, next: 0, left }),
+            None => return chosen.into_iter().collect::<Option<Vec<_>>>().ok_or(NoLayout::NoRoom),
+        }
+    }
+    Err(NoLayout::NoRoom)
+}
+
+/// [`choose_placements`], taking the rows in their own order and stepping back one row at a time.
+fn in_order(rows: &[Vec<Placement>], existing: &[Placement], mut budget: usize) -> std::result::Result<Vec<usize>, NoLayout> {
     let mut selected: Vec<(usize, &Placement)> = Vec::new();
     let mut next = 0;
     while let Some(row) = rows.get(selected.len()) {
         let mut found = None;
         for (index, candidate) in row.iter().enumerate().skip(next) {
-            budget = budget.checked_sub(1)?;
+            budget = budget.checked_sub(1).ok_or(NoLayout::SearchLimit)?;
             let mut clear = true;
             for other in existing.iter().chain(selected.iter().map(|&(_, placement)| placement)) {
-                budget = budget.checked_sub(1)?;
+                budget = budget.checked_sub(1).ok_or(NoLayout::SearchLimit)?;
                 if !candidate.clear_of(other) {
                     clear = false;
                     break;
@@ -279,10 +366,10 @@ pub fn choose_placements(rows: &[Vec<Placement>], existing: &[Placement], mut bu
             selected.push(index);
             next = 0;
         } else {
-            next = selected.pop()?.0 + 1;
+            next = selected.pop().ok_or(NoLayout::NoRoom)?.0 + 1;
         }
     }
-    Some(selected.into_iter().map(|(index, _)| index).collect())
+    Ok(selected.into_iter().map(|(index, _)| index).collect())
 }
 
 #[cfg(test)]

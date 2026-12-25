@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
@@ -1541,6 +1542,139 @@ fn auto_balloons_on_an_exploded_view_number_its_moved_parts() {
     assert!(on_bolt.is_some(), "the moved bolt is numbered: {reply}");
     let [_, y, z] = tip(&mut s, &on_bolt.unwrap_or_default());
     assert!((y - 27.0).abs() < 1e-6 && (z - 75.0).abs() < 1e-6, "{y} {z}");
+}
+
+/// A component `name` holding what `solid` makes, placed where it is made: its occurrence.
+fn part(s: &mut Session, name: &str, solid: &str, mut p: Value) -> u64 {
+    let occurrence = run(s, "component.create", json!({"name": name}))["occurrence"].as_u64().unwrap();
+    p["operation"] = json!("new");
+    p["body_name"] = json!(name);
+    run(s, solid, p);
+    run(s, "component.activate", json!({"component": "root"}));
+    occurrence
+}
+
+/// A drawing of the design with a front view at 1:1 round (210, 150) on its sheet, and a parts list.
+fn front_sheet(s: &mut Session) -> u64 {
+    run(s, "drawing.create", json!({}));
+    let made = run(s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [210, 150]}));
+    list(s, json!({}));
+    ids::decode(made["view"].as_str().unwrap()).unwrap()
+}
+
+/// A flange 80 mm across and `bolts` different bolts, 6 mm across, on a circle of radius 30 round it.
+fn flange(bolts: u32) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Flange", "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 1, 0], "radius": 40, "height": 10}));
+    for i in 0..bolts {
+        let turn = std::f64::consts::TAU * f64::from(i) / f64::from(bolts);
+        let base = [30.0 * turn.det_cos(), -5.0, 30.0 * turn.det_sin()];
+        part(&mut s, &format!("B{i}"), "solid.cylinder", json!({"base": base, "axis": [0, 1, 0], "radius": 3, "height": 20}));
+    }
+    s
+}
+
+/// A rail 200 mm long and `blocks` different blocks in a row on it.
+fn rail(blocks: u32) -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Rail", "solid.box", json!({"length": 200, "width": 20, "height": 8, "corner": [0, 0, 0]}));
+    let pitch = 200.0 / f64::from(blocks);
+    for i in 0..blocks {
+        let size = json!({"length": pitch * 0.8, "width": 10, "height": 20 + i % 3 * 5, "corner": [pitch * f64::from(i), 5, 8]});
+        part(&mut s, &format!("K{i}"), "solid.box", size);
+    }
+    s
+}
+
+/// The sheet's balloon `balloon` as the page draws it.
+fn on_the_page(s: &mut Session, balloon: &str) -> crate::drawing_scene::BalloonState {
+    let d = s.drawing("test").unwrap().clone();
+    let page = crate::drawing_scene::as_shown(s, &d, d.sheets[0].id).unwrap();
+    let id = ids::decode(balloon).unwrap();
+    page.balloons.into_iter().find(|b| b.balloon == id).unwrap()
+}
+
+/// A balloon's arrow ends on a stroke the view shows of the balloon's own part.
+#[track_caller]
+fn arrow_on_its_part(s: &mut Session, view: u64, added: &Value) {
+    let state = on_the_page(s, added["balloon"].as_str().unwrap());
+    assert!(state.drawn && state.why.is_none(), "{state:?}");
+    let centre = s.drawing("test").unwrap().view_centre(view).unwrap();
+    let tip = state.tip_mm.unwrap() - centre;
+    let path = saved_balloon(s, added).occurrence().to_vec();
+    let shown = view_edges(s, view, "test").unwrap();
+    let near = shown.edges.iter().filter(|e| e.body.path == path).flat_map(|e| e.visible.iter().flatten()).map(|seg| seg.distance_to(tip));
+    let near = near.fold(f64::INFINITY, f64::min);
+    assert!(near < 1e-6, "{near} mm off its part, {added}");
+}
+
+/// A drawing keeps no balloon on a broken view yet, placed by hand or not, so the command says that
+/// and not that a part has no edge to point at. Nothing changes.
+#[test]
+fn auto_balloons_on_a_broken_view_are_refused_as_not_supported_yet() {
+    let mut s = Session::default();
+    part(&mut s, "Plate", "solid.box", json!({"length": 300, "width": 60, "height": 10, "corner": [0, 0, 0]}));
+    let bolt = part(&mut s, "Bolt", "solid.box", json!({"length": 6, "width": 6, "height": 30, "corner": [280, 27, 10]}));
+    let view = front_sheet(&mut s);
+    let v = ids::encode(view);
+    let breaks = json!([{"start": 60, "end": 220, "gap_mm": 5}]);
+    run(&mut s, "drawing.view.break", json!({"view": v, "angle_rad": -std::f64::consts::FRAC_PI_2, "breaks": breaks}));
+    let before = saved(&s);
+    let why = refused(&mut s, AUTO, json!({"view": v}));
+    assert!(why.contains("not supported yet: balloons on a broken view"), "{why}");
+    let by_hand = refused(&mut s, ADD, json!({"view": v, "edge": {"point": [283, 27, 40], "path": [bolt]}, "at": [0, 60]}));
+    assert!(by_hand.contains("not supported yet"), "{by_hand}");
+    assert_eq!(saved(&s), before);
+}
+
+/// A detail view whose window, x 24 to 45 and z -8 to 12, shows a short arc of a flange's 80 mm rim
+/// and one of its four bolts whole. Both get a balloon, and the flange's ends on the arc the window
+/// leaves: on the rim, 40 mm from the flange's axis, and inside the window.
+#[test]
+fn an_auto_balloon_ends_on_the_arc_a_detail_leaves_of_a_rim() {
+    let mut s = flange(4);
+    let parent = front_sheet(&mut s);
+    let window = json!({"rectangle": {"min": [24, -8], "max": [45, 12]}});
+    let place = json!({"at": [400.0, 150.0]});
+    let made = run(&mut s, "drawing.view.detail", json!({"parent": ids::encode(parent), "boundary": window, "scale": "1:1", "place": place}));
+    let view = ids::decode(made["view"].as_str().unwrap()).unwrap();
+    let reply = auto(&mut s, view);
+    let added = reply["added"].as_array().unwrap().clone();
+    assert_eq!(added.len(), 2, "{reply}");
+    let mut from_axis = Vec::new();
+    for a in &added {
+        arrow_on_its_part(&mut s, view, a);
+        let [x, _, z] = tip(&mut s, a);
+        assert!((24.0..=45.0).contains(&x) && (-8.0..=12.0).contains(&z), "outside the window: {x} {z}");
+        from_axis.push(Vec2::new(x, z).length());
+    }
+    // The bolt's circle is 27 to 33 mm from the axis.
+    from_axis.sort_by(f64::total_cmp);
+    assert!((27.0..=33.0).contains(&from_axis[0]) && (from_axis[1] - 40.0).abs() < 1e-6, "{from_axis:?}");
+}
+
+/// Rows of parts for which there is room get all their balloons, whatever order their items come
+/// in: a balloon for the rail or the flange and one for each part on it.
+#[test]
+fn auto_balloons_number_long_rails_and_full_flanges() {
+    let made = [12, 16, 20].map(|n| (rail(n), n)).into_iter().chain([12, 16, 24].map(|n| (flange(n), n)));
+    for (mut s, parts) in made {
+        let view = front_sheet(&mut s);
+        let reply = auto(&mut s, view);
+        let added = reply["added"].as_array().unwrap();
+        let items: HashSet<&str> = added.iter().map(|a| a["item"].as_str().unwrap()).collect();
+        assert_eq!((added.len(), items.len()), (parts as usize + 1, parts as usize + 1), "{reply}");
+        assert_eq!(auto(&mut s, view)["added"], json!([]));
+    }
+}
+
+/// A search that ends at its limit doesn't say there is no room.
+#[test]
+fn a_layout_search_that_ends_early_says_so() {
+    let full = no_layout(NoLayout::NoRoom, "1, 2");
+    assert!(full.contains("items 1, 2") && full.contains("make room"), "{full}");
+    let early = no_layout(NoLayout::SearchLimit, "1, 2");
+    assert!(early.contains("items 1, 2") && early.contains("limit") && early.contains("may still be room"), "{early}");
 }
 
 #[test]

@@ -1084,6 +1084,44 @@ impl Document {
         Some([fraction(a)?, fraction(b)?])
     }
 
+    /// How far along the curved edge `pick` names, as a part of its length from its start, a view
+    /// looking along `sight` shows it at each of `at` (points on its lines of sight, in the
+    /// design's frame). A place is `None` where the edge isn't found, or isn't in line with it.
+    pub fn edge_fractions_seen_at(&self, model: &Model, pick: &EdgePick, path: &[u64], at: &[Vec3], sight: Vec3) -> Vec<Option<f64>> {
+        let on_edge = || {
+            let mut picker = Picker::new(self, model, path);
+            let (i, index) = picker.edge(pick).ok()?;
+            let body = picker.state.bodies.get(i)?;
+            let exact = body.body.edge_exact(index)?;
+            let curve = &exact.curve;
+            let [start, end] = solidcraft_kernel::curves::curve_interval(curve, exact.form.as_ref(), exact.interval)?;
+            let total = solidcraft_kernel::curves::arc_length(curve, Some([start, end])).ok().filter(|total| *total > 0.0)?;
+            let to_body = mat_inverse(&self.body_frame_at(body, path).ok()?)?;
+            let tolerance = pick_tolerance(body);
+            let seen = |at: &Vec3| {
+                let from = apply_point(&to_body, *at);
+                let toward = apply_point(&to_body, *at + sight) - from;
+                // The kernel looks one way from the point, and the edge may be on either side of it.
+                let nearest = [toward, -toward]
+                    .into_iter()
+                    .filter_map(|way| solidcraft_kernel::curves::closest_to_ray(curve, from.into(), way.into(), tolerance).ok()?)
+                    .min_by(|a, b| a.distance.total_cmp(&b.distance))
+                    .filter(|found| found.distance <= tolerance)?;
+                let mut t = nearest.parameter;
+                if matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) && !(start..=end).contains(&t) {
+                    t = start + (t - start).rem_euclid(std::f64::consts::TAU);
+                }
+                if !(start..=end).contains(&t) {
+                    return None;
+                }
+                let fraction = if t == start { 0.0 } else { solidcraft_kernel::curves::arc_length(curve, Some([start, t])).ok()? / total };
+                (0.0..=1.0).contains(&fraction).then_some(fraction)
+            };
+            Some(at.iter().map(seen).collect())
+        };
+        on_edge().unwrap_or_else(|| vec![None; at.len()])
+    }
+
     /// The face `pick` names, by its persistent name, as [`Document::edge_reference`] names an edge:
     /// a point must be on one face of one body (to the body's pick tolerance).
     pub fn face_reference(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Result<ModelFace> {

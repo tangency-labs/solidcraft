@@ -27,7 +27,7 @@ use super::CommandSpec;
 use super::drawing_dimension::{Slot, repair_reference, status_words};
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_balloon_paper::{MAX_FRAMED, frame, one_size};
-use crate::drawing_balloon_paper::{Placement, choose_placements};
+use crate::drawing_balloon_paper::{NoLayout, Placement, choose_placements};
 use crate::drawing_scene::{ViewEdges, row_why, view_edges};
 use crate::drawing_view::{Room, ViewSessions};
 use crate::params::bad;
@@ -187,7 +187,12 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     let request: AutoParams = crate::schema::read(AUTO, p)?;
     let view = request.view.resolve(s, AUTO)?;
     let record = s.drawing(AUTO)?.clone();
-    let sheet = record.view(view).ok_or_else(|| bad(AUTO, format!("the drawing has no view {}", ids::encode(view))))?.sheet;
+    let on = record.view(view).ok_or_else(|| bad(AUTO, format!("the drawing has no view {}", ids::encode(view))))?;
+    let sheet = on.sheet;
+    // No drawing keeps a balloon on one (`Drawing::check`), so none is looked for a place there.
+    if on.breaks.is_some() {
+        return Err(bad(AUTO, "not supported yet: balloons on a broken view; remove its break, or number the parts on another view"));
+    }
     let named = request.parts_list.map(|list| list.0);
     if let Some(id) = named.filter(|id| !record.tables.by_id(*id).is_some_and(|t| matches!(t.kind, Kind::PartsList(_)))) {
         return Err(bad(AUTO, format!("table {} isn't one of the drawing's parts lists", ids::encode(id))));
@@ -265,8 +270,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     let mut choices = Vec::new();
     let mut placements = Vec::new();
     let mut budget = MAX_WORK;
-    let failure =
-        || bad(AUTO, format!("no complete clear layout for items {}: make room on the sheet", groups.keys().copied().collect::<Vec<_>>().join(", ")));
+    let failure = |why| bad(AUTO, no_layout(why, &groups.keys().copied().collect::<Vec<_>>().join(", ")));
     for ((item, group), preferred) in groups.iter().zip(&slots) {
         let mut options = Vec::new();
         let mut paths = Vec::new();
@@ -274,7 +278,7 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
         for c in group {
             let alternatives = crate::drawing_balloon_paper::sides(c.tip, shown.boundary, radius, GAP_MM);
             for at in std::iter::once(*preferred).chain(alternatives) {
-                budget = budget.checked_sub(1 + obstacles.len()).ok_or_else(failure)?;
+                budget = budget.checked_sub(1 + obstacles.len()).ok_or_else(|| failure(NoLayout::SearchLimit))?;
                 let Some(place) = Placement::new(c.tip, at, size, &c.stroke, centre) else { continue };
                 if !place.fits(&room, &obstacles) {
                     continue;
@@ -284,16 +288,16 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         if options.is_empty() {
-            return Err(failure());
+            return Err(failure(NoLayout::NoRoom));
         }
         choices.push(options);
         placements.push(paths);
     }
-    let selected = choose_placements(&placements, &[], budget).ok_or_else(failure)?;
+    let selected = choose_placements(&placements, &[], budget).map_err(failure)?;
     let mut balloons = Vec::new();
     let mut added = Vec::new();
     for ((item, options), index) in groups.keys().zip(&choices).zip(selected) {
-        let &(c, at) = options.get(index).ok_or_else(failure)?;
+        let &(c, at) = options.get(index).ok_or_else(|| failure(NoLayout::NoRoom))?;
         let id = record.allocate_id(&mut s.ids).map_err(|e| bad(AUTO, e.to_string()))?;
         balloons.push(Arc::new(Balloon {
             id,
@@ -314,12 +318,24 @@ fn auto(s: &mut Session, p: &Value) -> Result<Value> {
     reply(added)
 }
 
+/// Why no balloons were placed for the rows `items`, and what to do about it.
+fn no_layout(why: NoLayout, items: &str) -> String {
+    match why {
+        NoLayout::NoRoom => format!("no complete clear layout for items {items}: make room on the sheet"),
+        NoLayout::SearchLimit => format!(
+            "the search for a clear layout of items {items} reached its limit before it finished, so there may still be room: add some of these balloons with {ADD}, then run it again"
+        ),
+    }
+}
+
 /// Project the directed endpoints of a straight edge. Each exposed run then supplies an
 /// interior fraction even when both its ends and its midpoint are behind another part.
-/// Curved edges use length stations, verified against their own visible strokes.
+/// Curved edges use length stations, verified against their own visible strokes. Where a detail's
+/// window leaves only a part of a run, the stations are read back from what is left of it.
 fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
     let mut asks = Vec::new();
     let mut work = MAX_WORK;
+    let basis = shown.frame.basis();
     for e in &shown.edges {
         let pick = EdgePick::Index { body: e.body.body.clone(), index: e.edge };
         let edge = from.doc.edge_reference(&from.model, &pick, &e.body.path).map_err(|why| bad(AUTO, why.to_string()))?;
@@ -335,6 +351,12 @@ fn candidates(from: &Session, shown: &ViewEdges) -> Result<Vec<Candidate>> {
             for piece in &pieces {
                 stations.extend([0.5, 0.25, 0.75].map(|f| line.closest_param(piece.point_at(f))));
             }
+        } else if shown.view.detail.is_some() {
+            let drawn = pieces.iter().flat_map(|piece| [0.5, 0.25, 0.75].map(|f| piece.point_at(f)));
+            let on_plane = drawn.filter_map(|paper| solidcraft_feature_drawing::view_break::model_point(&shown.frame, None, paper).ok().flatten());
+            let at: Vec<_> = on_plane.map(|p| basis.to_world(p)).collect();
+            work = work.checked_sub(at.len()).ok_or_else(|| bad(AUTO, "too many visible edge pieces"))?;
+            stations.extend(from.doc.edge_fractions_seen_at(&from.model, &pick, &e.body.path, &at, basis.normal()).into_iter().flatten());
         }
         let shows_mm = pieces.iter().map(|p| p.length()).sum::<f64>();
         work = work.checked_sub(stations.len().saturating_mul(pieces.len())).ok_or_else(|| bad(AUTO, "too many visible edge pieces"))?;
