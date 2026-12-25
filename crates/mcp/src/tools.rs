@@ -1257,11 +1257,23 @@ pub struct CallContext {
     pub step_log: Option<crate::StepLog>,
     /// Named milestone bookmarks (`name -> engine checkpoint id`).
     pub checkpoints: crate::conjure::CheckpointStore,
+    /// Pending warning set when a rollback / dry-run restore fails and must be surfaced on the next call.
+    pub unrestored_dry_run: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 impl CallContext {
     pub fn is_cancelled(&self) -> bool {
         self.cancel.as_ref().is_some_and(|flag| flag.load(Ordering::SeqCst))
+    }
+
+    pub(crate) fn record_unrestored_dry_run(&self, message: String) {
+        if let Ok(mut slot) = self.unrestored_dry_run.lock() {
+            *slot = Some(message);
+        }
+    }
+
+    pub(crate) fn take_unrestored_dry_run(&self) -> Option<String> {
+        self.unrestored_dry_run.lock().ok().and_then(|mut slot| slot.take())
     }
 
     pub fn report_progress(&self, progress: f64, total: Option<f64>, message: Option<&str>) {
@@ -3373,10 +3385,13 @@ impl Undo {
 
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
-    /// for (#3242).
+    /// for (#3242). Clears the out-of-band cancellation flag before restoring so cancelling a slow
+    /// call does not cancel its own rollback, and retries via a side channel if the primary socket
+    /// is still settling an un-cancellable step.
     pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+        b.set_cancel_flag(None);
         match self {
-            Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
+            Undo::Checkpoint(id) => match restore_checkpoint_with_fallback(b, id) {
                 Ok(_) => (true, steps as u64),
                 Err(_) => (false, 0),
             },
@@ -3398,8 +3413,25 @@ impl Undo {
 
     /// The batch went through: forget the checkpoint.
     pub(crate) fn finish(self, b: &mut dyn Backend) {
+        b.set_cancel_flag(None);
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
+        }
+    }
+}
+
+/// Restore `checkpoint_id`, falling back to a fresh side channel when the primary connection fails
+/// or is still settling an un-cancellable request in the app.
+pub(crate) fn restore_checkpoint_with_fallback(b: &mut dyn Backend, checkpoint_id: u64) -> Result<Value, String> {
+    b.set_cancel_flag(None);
+    let params = json!({"checkpoint": checkpoint_id});
+    match exec(b, "edit.restore_checkpoint", params.clone()) {
+        Ok(v) => Ok(v),
+        Err(first_err) => {
+            if let Some(mut side) = b.side_channel() {
+                return exec(&mut side, "edit.restore_checkpoint", params);
+            }
+            Err(first_err)
         }
     }
 }
@@ -3536,10 +3568,11 @@ fn finish_dry_run(
     // is dropped, not restored, so the design is not evaluated again.
     let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
     let back = if discarded {
+        b.set_cancel_flag(None);
         forget_checkpoint(b, Some(checkpoint_id));
         Ok(Value::Null)
     } else {
-        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+        restore_checkpoint_with_fallback(b, checkpoint_id)
     };
     match back {
         Ok(_) => {
