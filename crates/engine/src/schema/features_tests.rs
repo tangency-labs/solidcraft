@@ -29,6 +29,7 @@ fn schemas_and_the_key_check_agree() {
             "body_names",
             "carry",
             "copy",
+            "follow_bodies",
             "leave",
             "matrix",
             "name",
@@ -1115,6 +1116,7 @@ fn feature_result_serializes_like_the_old_reply() {
             notice: None,
             note: None,
             picks: vec![],
+            error: None,
         };
         assert_eq!(serde_json::to_value(&new).ok(), Some(old));
     }
