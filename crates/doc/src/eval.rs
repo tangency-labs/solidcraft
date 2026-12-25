@@ -26678,7 +26678,7 @@ fn edge_path_body<'a>(doc: &Document, st: &'a ModelState, comp: u64, body: &crat
     Ok(if crate::is_identity(&m) { Cow::Borrowed(found) } else { Cow::Owned(st.body_in_frame(found, &m)?) })
 }
 
-/// The persistent name of each edge a Sweep, Surface Sweep or Pipe follows (`FeatureKind::edge_path`),
+/// The persistent name of each edge a Sweep, Surface Sweep, Pipe or Pattern on Path follows (`FeatureKind::edge_path`),
 /// the edge each of its points picks on the path's body (#35212), in the order of the points. Empty
 /// when `kind` follows no body's edges or no edge has a name (a mesh).
 pub fn edge_path_names(doc: &Document, st: &ModelState, comp: u64, kind: &FeatureKind) -> Vec<String> {
@@ -26714,7 +26714,7 @@ fn path_points_by_name(b: &ModelBody, points: &[Vec3], names: &[String]) -> Vec<
     points.iter().enumerate().map(|(i, p)| found(i, *p).unwrap_or(*p)).collect()
 }
 
-/// The points of the path of `f`, a Sweep, Surface Sweep or Pipe along a body's edges, where its
+/// The points of the path of `f`, a Sweep, Surface Sweep, Pipe or Pattern on Path along a body's edges, where its
 /// edges are in `st` now, in the order of its `path_edges`: what a window that edits the feature
 /// shows as picked, and sends back. Empty for any other feature.
 pub fn edge_path_points(doc: &Document, st: &ModelState, f: &Feature) -> Vec<Vec3> {
@@ -28664,7 +28664,8 @@ pub fn pattern_marker_info_within(
     copier: Option<usize>,
 ) -> Result<crate::PatternMarkerInfo> {
     let vals = doc.evaluation_values();
-    let sources = PatternSources { features, bodies, placements, seed: None, copier, closed_path: None };
+    let path_names = pattern_path_names(copier.and_then(|i| doc.features.get(i)), pattern);
+    let sources = PatternSources { features, bodies, placements, seed: None, path_names, copier, closed_path: None };
     let transforms = source_pattern_transforms(doc, &vals, st, component, pattern, sources)?;
     let slots = pattern_slots(&vals, &transforms, Some(pattern), FeatureId::DANGLING, true)?;
     let groups = slots.iter().map(|slot| crate::PatternGroupChoice { number: slot.number, address: slot.address(0) }).collect();
@@ -29202,7 +29203,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
                 .and_then(|l| occurrence_origin(doc, feature_component, components, seeds, l)),
             ComponentPatternPlan::Chained { features } => chained_pattern_seed_origin(doc, feature_component, features),
         };
-        let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
+        let path_names = pattern_path_names(doc.feature(feature_id), &pattern);
+        let sources = PatternSources { seed, path_names, ..Default::default() };
+        let mats = match source_pattern_transforms(doc, &vals, st, feature_component, &pattern, sources) {
             Ok(mats) => mats,
             Err(e) => {
                 kept.insert(feature_id);
@@ -29447,6 +29450,9 @@ struct PatternSources<'a> {
     bodies: &'a [crate::BodyName],
     placements: &'a [Vec<u64>],
     seed: Option<Vec3>,
+    /// The edge names a Pattern on Path along a body's edges was saved with
+    /// ([`pattern_path_names`]); empty to read its points alone.
+    path_names: &'a [String],
     /// The timeline index of the Pattern that copies these sources, when it is one in the
     /// timeline: its seed follows only the Moves before it. `None` for a new Pattern, previewed
     /// at the end of the timeline.
@@ -29454,6 +29460,19 @@ struct PatternSources<'a> {
     /// Set by a Pattern on Path whose copies move along a closed path: where the original sits,
     /// and how near it a copy counts as on it (mm). See [`looped_copies`].
     closed_path: Option<&'a std::cell::Cell<Option<(Vec3, f64)>>>,
+}
+
+/// The names of the edges `pattern` follows, as the Pattern feature `f` saved them: only while
+/// `pattern` still has that body and those points, so picks not saved yet are read where they are.
+pub(crate) fn pattern_path_names<'a>(f: Option<&'a Feature>, pattern: &crate::PatternKind) -> &'a [String] {
+    let Some(f) = f else { return &[] };
+    match (&f.kind, pattern) {
+        (
+            FeatureKind::Pattern { pattern: crate::PatternKind::Path { path_body: was, path_edges: saved, .. }, .. },
+            crate::PatternKind::Path { path_body, path_edges, .. },
+        ) if was == path_body && saved == path_edges => &f.edge_names,
+        _ => &[],
+    }
 }
 
 fn pattern_transforms(
@@ -29477,7 +29496,7 @@ fn source_pattern_transforms(
 ) -> Result<Vec<Mat>> {
     let resolved = pattern_total_extent(doc, vals, st, component, &sources, p)?;
     let p = &resolved;
-    let PatternSources { features, bodies, placements, seed, copier, closed_path } = sources;
+    let PatternSources { features, bodies, placements, seed, path_names, copier, closed_path } = sources;
     let count = |e: &str| pattern_count(vals, e);
     let mut out = Vec::new();
     match p {
@@ -29600,7 +29619,7 @@ fn source_pattern_transforms(
             let (mut segs, normal) = match path_body {
                 Some(body) => {
                     let start = path_edges.first().map(|p| p.0).unwrap_or(Vec3::new(f64::NAN, f64::NAN, f64::NAN));
-                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, &[], start, None)?);
+                    let segs = kernel::PathSeg::flattened(&edge_path_segments(doc, st, component, body, path_edges, path_names, start, None)?);
                     let normal = kernel::path_plane_normal(&segs, 1e-6);
                     if *orient && normal.is_none() {
                         return Err(DocError::Invalid("copies turn with the path only along a path in one plane".into()));
@@ -31484,7 +31503,8 @@ fn own_copies_noting(
                 (components.is_empty() && doc.is_component_pattern(f.id)).then(|| chained_pattern_seed_origin(doc, f.component, features)).flatten()
             });
             let copier = doc.feature_index(f.id);
-            let sources = PatternSources { features, bodies, placements, seed, copier, closed_path };
+            let path_names = pattern_path_names(Some(f), pattern);
+            let sources = PatternSources { features, bodies, placements, seed, path_names, copier, closed_path };
             source_pattern_transforms(doc, vals, st, f.component, pattern, sources)
         }
         FeatureKind::Mirror { plane, .. } => Ok(vec![mirror_copy(doc, vals, st, f, plane)?]),
