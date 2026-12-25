@@ -24137,8 +24137,8 @@ fn block_with_a_hollow_wall(angle: f64, wall: f64) -> Body {
 }
 
 /// The upright inside corner between a flat wall and a hollow cylindrical wall, rounded together
-/// with the flat wall's top edge (a 3x2 mixed-convexity corner), builds at every bend of the
-/// wall. The corner patch's side along the cylinder's rim is two curves joined at the corner,
+/// with the flat wall's top edge (a 3x2 mixed-convexity corner), builds where the two walls
+/// meet at 95 to 157 degrees. The corner patch's side along the cylinder's rim is two curves joined at the corner,
 /// one of them traced; where their parameters ran at different speeds (twentyfold at the
 /// smaller bends) the patch's net folded and the result was refused as invalid.
 ///
