@@ -683,9 +683,10 @@ fn offset_curve_link_edit_drops_the_constraints_of_a_piece_it_no_longer_makes() 
 }
 
 /// The link of [`offset_curve_link_edit_drops_the_constraints_of_a_piece_it_no_longer_makes`] repaired
-/// onto the plate's bottom edge itself, which is one curve. The first piece's id goes on to it with its
-/// constraint. The second is gone, and with it the constraint that held a 3D point to its start and the
-/// one that holds a 3D blend to its end, which the reply names; the blend stays and follows no more.
+/// onto the plate's bottom edge itself, which lies in the sketch's plane and is one sketch line, no 3D
+/// curve. Both pieces are gone, and with them the constraints that held a 3D point to the start of each
+/// and the one that holds a 3D blend to the second's end, which the reply names; the blend stays and
+/// follows no more.
 #[test]
 fn a_repaired_link_drops_what_named_a_piece_it_no_longer_makes() {
     let mut s = Session::default();
@@ -711,10 +712,10 @@ fn a_repaired_link_drops_what_named_a_piece_it_no_longer_makes() {
     let held = [on(&s, &pieces[0]), on(&s, &pieces[1])];
     assert_eq!(held.each_ref().map(Vec::len), [1, 2]);
     let r = run(&mut s, "sketch.repair_link", json!({"link": made["link"], "ref": {"edge": [5, 0, 0], "body": "Plate"}}));
-    assert_eq!(r["dropped_constraints"], json!(held[1]), "{r}");
-    assert_eq!([on(&s, &pieces[0]), on(&s, &pieces[1])], [held[0].clone(), Vec::new()]);
+    assert_eq!(r["dropped_constraints"], json!(held.concat()), "{r}");
+    assert_eq!([on(&s, &pieces[0]), on(&s, &pieces[1])], [Vec::<String>::new(), Vec::new()]);
     let mut sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap().clone();
-    assert_eq!(sk.link_wires(made["link"].as_str().unwrap()).len(), 1);
+    assert!(sk.link_wires(made["link"].as_str().unwrap()).is_empty());
     assert_eq!(sk.wires[sk.wire_index(&blend).unwrap()].blend, None);
     assert_eq!(sk.prune_wire_constraints(), 0, "every 3D constraint left names a curve the sketch has");
     run(&mut s, "sketch.finish", json!({}));
@@ -1793,12 +1794,17 @@ fn a_frozen_offset_curve_picked_anew_after_a_change_gives_no_id_to_another_curve
 /// 7 (w1, w3) and from 12 on (w2, w4), so `One` is 2 · 7 and `Two` 2 (28 + 5 π).
 /// - With the second cut from x = -1 on, nothing is left of the first curves there: `One` has lost them,
 ///   or, with the links frozen, stays as it was.
-/// - By 4 and by 3 the offsets pass below that cut and the first curves are there again, from 0 to 8.
-///   They are w1 and w3, nothing is said to be gone, and the lofts, 1 high, are 8 and 28 + 5 π.
+/// - By 4, or by 3, the one edited passes below that cut and its first curve is there again, from 0 to
+///   8. It is w1, or w3, and nothing is said to be gone. `Two` is 6, or 5, high now, and so is the
+///   frozen `One`, between that curve and the other link's, 7 long.
+///
+/// Each link is edited in a design of its own: an edit stores the whole sketch as the model has it, and
+/// with it what the other link has lost.
 #[test]
 fn an_offset_curve_that_is_there_again_at_another_distance_keeps_its_id() {
     let on = 28.0 + 5.0 * std::f64::consts::PI;
-    for frozen in [false, true] {
+    let edits = [("j1", 4, ["w1", "w2"], 6.0), ("j2", 3, ["w3", "w4"], 5.0)];
+    for (frozen, (link, distance, wires, high)) in [false, true].into_iter().flat_map(|frozen| edits.map(|edit| (frozen, edit))) {
         let mut s = crate::session();
         let s = &mut s;
         run(s, "parameters.add", json!({"name": "a0", "expression": 7}));
@@ -1833,16 +1839,16 @@ fn an_offset_curve_that_is_there_again_at_another_distance_keeps_its_id() {
         assert_eq!(has_body(s, "One"), frozen);
         is(s, "Two", 2.0 * on);
         run(s, "sketch.edit", json!({"sketch": "C"}));
-        for (link, distance, wires) in [("j1", 4, ["w1", "w2"]), ("j2", 3, ["w3", "w4"])] {
-            let mut edit = at(distance);
-            edit["link"] = json!(link);
-            let r = run(s, "surface.offset_curve", edit);
-            assert_eq!(r["wires"], json!(wires), "{frozen} {r}");
-            assert!(r.get("warnings").is_none(), "{frozen} {r}");
-        }
+        let mut edit = at(distance);
+        edit["link"] = json!(link);
+        let r = run(s, "surface.offset_curve", edit);
+        assert_eq!(r["wires"], json!(wires), "{frozen} {r}");
+        assert!(r.get("warnings").is_none(), "{frozen} {r}");
         run(s, "sketch.finish", json!({}));
-        is(s, "One", 8.0);
-        is(s, "Two", on);
+        is(s, "Two", high * on);
+        if frozen {
+            is(s, "One", high * (8.0 + 7.0) / 2.0);
+        }
     }
 }
 
