@@ -1,0 +1,80 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 17
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     7.0
+    ],
+    "turn": "mitre"
+   }
+  }
+ ],
+ "case": "30466-round-taller-than-its-step-r7-keeps-the-foot",
+ "expected": {
+  "body_count": 1,
+  "edges": 18,
+  "faces": 8,
+  "method": "V0 = 60 x 60 x 20 + 60 x 30 x 5 = 81000. The ball's centre is r under the top and passes through the foot, r - h = 2 over the foot's height, so its contact on the top is w = sqrt(r^2 - (r - h)^2) = sqrt(45) = 6.70820 from the side. The section removed is the rectangle w x h less what lies under the arc, w h - int_0^w (sqrt(r^2 - t^2) - (r - h)) dt = 8.86363, along the 60 long edge: 531.81782. V = 80468.18218; the interval is that within about 1e-9. Faces, edges and vertices are the step's (8, 18, 12): the round replaces the side, its edges are the side's.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "https://github.com/tangency-labs/solidcraft/issues/30466"
+  ],
+  "vertices": 12,
+  "volume_mm3": [
+   80468.1821,
+   80468.1823
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "30466-round-taller-than-its-step-r7-keeps-the-foot.bodies.json.gz",
+ "result": [
+  {
+   "body": "part",
+   "made": "b3"
+  }
+ ],
+ "sources": [
+  "https://github.com/tangency-labs/solidcraft/issues/30466"
+ ],
+ "ungraded": [],
+ "what": "An R7 round of the convex top edge of a step 5 high: a 60 x 60 x 20 block with a 60 x 30 x 5 step on its half y < 30, the edge at y = 30, z = 25. The round is taller than the step, so the ball stays tangent to the step's top and passes through the concave edge at the step's foot (y = 30, z = 20), which stays an edge of the body: the round takes the step's side's place and the floor keeps its 30 x 60. It was refused as running off the side into the material.",
+ "why_not": []
+}

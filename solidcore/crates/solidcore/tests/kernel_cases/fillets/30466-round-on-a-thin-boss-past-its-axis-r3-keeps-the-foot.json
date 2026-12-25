@@ -1,0 +1,80 @@
+{
+ "area": "fillets",
+ "bodies": {
+  "b1": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [
+    "b1"
+   ],
+   "op": "tagged",
+   "outputs": [
+    "b2"
+   ],
+   "params": {
+    "operand": 0
+   }
+  },
+  {
+   "inputs": [
+    "b2"
+   ],
+   "op": "blend_dropping",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "edges": {
+     "kind": "edge",
+     "picked": [
+      {
+       "at": [],
+       "index": 5
+      }
+     ]
+    },
+    "kind": "round",
+    "sizes": [
+     3.0
+    ],
+    "turn": "mitre"
+   }
+  }
+ ],
+ "case": "30466-round-on-a-thin-boss-past-its-axis-r3-keeps-the-foot",
+ "expected": {
+  "body_count": 1,
+  "edges": 6,
+  "faces": 5,
+  "method": "V0 = pi (40^2 x 10 + 3.25^2 x 2). r 3, h 2: w = sqrt(r^2 - (r - h)^2) = sqrt(8) = 2.82843 from the side, the section w h - int_0^w (sqrt(r^2 - t^2) - (r - h)) dt, its arc's centre R - w = 0.42157 from the axis; turned about the axis it removes 2 pi ((R - w) A + r w^2 / 2 - (r^3 - (r^2 - w^2)^(3/2)) / 3) = 25.00128. V = 50306.84732; the interval is that within about 2e-9. 5 faces, 6 edges and 4 vertices, as the operand.",
+  "outcome": "solid",
+  "source": "analytic",
+  "sources": [
+   "https://github.com/tangency-labs/solidcraft/issues/30466"
+  ],
+  "vertices": 4,
+  "volume_mm3": [
+   50306.8472,
+   50306.8474
+  ]
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "30466-round-on-a-thin-boss-past-its-axis-r3-keeps-the-foot.bodies.json.gz",
+ "result": [
+  {
+   "body": "part",
+   "made": "b3"
+  }
+ ],
+ "sources": [
+  "https://github.com/tangency-labs/solidcraft/issues/30466"
+ ],
+ "ungraded": [],
+ "what": "An R3 round of the top rim of a thin round boss R3.25, 2 high, on a disc R40, 10 high. The round is taller than the boss and its ball reaches past the boss's axis: only its centre has to be clear of the axis. The ball stays tangent to the boss's top and passes through the circle at the boss's foot, which stays an edge, leaving a flat of radius 0.42 on the top. Such a thin boss was left out, refused as running off its side.",
+ "why_not": []
+}
