@@ -1,0 +1,1 @@
+blend: a chamfer on one rim of an off-centre bore through a ball ends on that rim, not on the far one, so sizes that were refused build (#39297)

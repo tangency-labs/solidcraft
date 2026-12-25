@@ -3964,3 +3964,22 @@ fn a_sheet_round_with_three_faces_off_saved_by_0_71_0_is_said_and_refused_when_r
     let total: f64 = rebuilt.iter().sum();
     assert!(rel(total, 1200.0 + 76.0 * PI) < 1e-6, "{total}");
 }
+
+/// #39297: one rim of an off-centre bore through a ball, chamfered beside the ball's pole. 0.71.0
+/// refused 5.622 after minutes, and 0.70.0 already 5.3: the chamfer's end was looked for from a
+/// section at the bore's other rim and found there. The volumes are integrated apart from the
+/// kernel, from the ball of radius `d tan(a / 2)` that touches both faces at each angle about the
+/// bore, `a` the angle between them at its contacts; how is written at the kernel's own test,
+/// `a_chamfer_on_a_bored_ball_ends_on_its_own_rim`.
+#[test]
+fn a_chamfer_on_a_bored_ball_builds_beside_the_pole() {
+    for (size, want) in [(5.622034728324515, 158934.1323), (5.3, 159042.2553)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 34.638, "operation": "new", "body_name": "P"}));
+        let bore = json!({"base": [16.3529, 0, -69.276], "radius": 8.7103, "height": 138.552, "axis": [0, 0, 1], "operation": "cut", "targets": ["P"]});
+        run(&mut s, "solid.cylinder", bore);
+        run(&mut s, "solid.chamfer", json!({"body": "P", "edges": [[16.3529, 8.7103, 29.266096075493223]], "distance": size}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 0.01, "chamfer {size}: {got} against {want}");
+    }
+}

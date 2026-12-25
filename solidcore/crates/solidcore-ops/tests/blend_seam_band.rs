@@ -1469,3 +1469,60 @@ fn a_round_ending_beside_a_seam_sliver_equals_its_twin() {
         );
     }
 }
+
+/// solidcraft#39297: a chamfer round the upper rim of an off-centre bore through a ball, the bore's
+/// seam ending on the rim at -90 degrees. The section at that vertex touches the bore's wall just
+/// past the seam, outside the wall's own parameter range, so the solve found none in the vertex's
+/// plane and moved off to one at the lower rim. The rail's end was looked for from there, along
+/// the bore's seam, which runs from rim to rim: it was found at the lower rim, the trace followed
+/// that rim to the end of the faces in ever smaller steps, and the chamfer was refused after
+/// minutes as not certified.
+///
+/// The volumes are integrated apart from the kernel. At each angle about the bore the ball of
+/// radius `r` that touches the bore's wall and the ball's skin from inside has `r = d tan(a / 2)`,
+/// `a` the angle between the faces at its two contacts, so that each contact lies `d` from the line
+/// where the faces' tangent planes there meet. The chamfer's section joins the two contacts, and
+/// what it takes lies between those chords and the ball's skin: the integral of the height between
+/// them over the plan of the chords (1200 angles, 24 Gauss points a chord; half as many angles
+/// give the same digits).
+#[test]
+fn a_chamfer_on_a_bored_ball_ends_on_its_own_rim() {
+    all_fixes();
+    let (ball, x0, bore) = (34.638_f64, 16.3529, 8.7103);
+    let whole = {
+        let b = make_sphere([0.0; 3], ball).unwrap();
+        let tool = seam_at(
+            make_cylinder([0.0, 0.0, -2.0 * ball], bore, 4.0 * ball).unwrap(),
+            -90.0,
+        );
+        tool.transform(&translation([x0, 0.0, 0.0]).unwrap())
+            .unwrap();
+        boolean(b, tool, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let mut rim = Vec::new();
+    for i in 0..24 {
+        let t = f64::from(15 * i + 7).to_radians();
+        let (x, y) = (x0 + bore * t.cos(), bore * t.sin());
+        let e = edge_within(&whole, [x, y, (ball * ball - x * x - y * y).sqrt()], 1e-4);
+        if !rim.contains(&e) {
+            rim.push(e);
+        }
+    }
+    for (size, want) in [
+        (3.0, 159_615.2099),
+        (5.3, 159_042.2553),
+        (5.622_034_728_324_515, 158_934.1323),
+        (5.64, 158_927.8944),
+        (5.8, 158_871.3755),
+        (6.0, 158_798.2850),
+    ] {
+        let b = whole.copy().unwrap();
+        let got = blended_counts(&b, Blend::Chamfer, size, &rim)
+            .unwrap_or_else(|e| panic!("chamfer {size}: {e}"));
+        assert!(
+            (got.0 - want).abs() < 0.01,
+            "chamfer {size}: volume {} against {want}",
+            got.0
+        );
+    }
+}
