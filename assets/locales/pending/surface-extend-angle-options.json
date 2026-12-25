@@ -1,0 +1,82 @@
+{
+  "en": {
+    "ui.extend_corners_tip": "How two strips meet at a sharp outside corner of the edges.\nMitre: both run on until they meet.\nRound: a round piece joins them.\nAt an inside corner they are cut back where they meet, with either.",
+    "ui.extend_direction_tip": "The strip runs along this direction from every edge: pick an axis, a straight sketch line or an edge. The direction is kept as it is now: it doesn't follow what you picked if that changes later. Flip turns it round.",
+    "ui.extend_measure_from": "Measure from",
+    "ui.extend_measure_from_auto": "Automatic",
+    "ui.extend_measure_from_body": "Pick the face to measure from on the body of the picked edges",
+    "ui.extend_measure_from_tip": "The face the strip leaves and its angle is measured from. An edge between two faces can take either. Automatic: the face beside the most picked edges.",
+    "ui.extend_set_by": "Set by",
+    "ui.extend_set_by_tip": "Angle: the strip leaves the edges at an angle to the surface.\nDirection: the strip runs along one fixed direction from every edge, however the surface lies there."
+  },
+  "ar": {
+    "ui.extend_corners_tip": "كيف يلتقي شريطان عند ركن خارجي حاد للحواف.\nتقاطع مائل: يمتد كلاهما حتى يلتقيا.\nدائري: تصل بينهما قطعة مستديرة.\nعند الركن الداخلي يُقصّان حيث يلتقيان، مع أي من الخيارين.",
+    "ui.extend_direction_tip": "يمتد الشريط في هذا الاتجاه من كل حافة: اختر محورًا أو خط رسم مستقيمًا أو حافة. يُحفظ الاتجاه كما هو الآن: لا يتبع ما اخترته إذا تغيّر لاحقًا. يعكسه خيار القلب.",
+    "ui.extend_measure_from": "القياس من",
+    "ui.extend_measure_from_auto": "تلقائي",
+    "ui.extend_measure_from_body": "اختر الوجه الذي يُقاس منه على جسم الحواف المختارة",
+    "ui.extend_measure_from_tip": "الوجه الذي يغادره الشريط وتُقاس زاويته منه. الحافة بين وجهين يمكن أن تأخذ أيًّا منهما. تلقائي: الوجه المجاور لأكثر الحواف المختارة.",
+    "ui.extend_set_by": "التحديد بواسطة",
+    "ui.extend_set_by_tip": "الزاوية: يغادر الشريط الحواف بزاوية مع السطح.\nالاتجاه: يمتد الشريط في اتجاه ثابت واحد من كل حافة، مهما كان وضع السطح هناك."
+  },
+  "de": {
+    "ui.extend_corners_tip": "Wie sich zwei Streifen an einer scharfen Außenecke der Kanten treffen.\nGehrung: Beide laufen weiter, bis sie sich treffen.\nRund: Ein rundes Stück verbindet sie.\nAn einer Innenecke werden sie in beiden Fällen dort gekürzt, wo sie sich treffen.",
+    "ui.extend_direction_tip": "Der Streifen läuft von jeder Kante aus in diese Richtung: Wählen Sie eine Achse, eine gerade Skizzenlinie oder eine Kante. Die Richtung bleibt, wie sie jetzt ist: Sie folgt der Auswahl nicht, wenn diese sich später ändert. Umkehren dreht sie um.",
+    "ui.extend_measure_from": "Messen von",
+    "ui.extend_measure_from_auto": "Automatisch",
+    "ui.extend_measure_from_body": "Wählen Sie die Fläche, von der aus gemessen wird, am Körper der gewählten Kanten",
+    "ui.extend_measure_from_tip": "Die Fläche, die der Streifen verlässt und von der aus sein Winkel gemessen wird. Bei einer Kante zwischen zwei Flächen geht jede der beiden. Automatisch: die Fläche neben den meisten gewählten Kanten.",
+    "ui.extend_set_by": "Festlegen durch",
+    "ui.extend_set_by_tip": "Winkel: Der Streifen verlässt die Kanten in einem Winkel zur Fläche.\nRichtung: Der Streifen läuft von jeder Kante aus in eine feste Richtung, egal wie die Fläche dort liegt."
+  },
+  "he": {
+    "ui.extend_corners_tip": "איך שתי רצועות נפגשות בפינה חיצונית חדה של הקצוות.\nמיטר: שתיהן נמשכות עד שהן נפגשות.\nעגול: חלק עגול מחבר ביניהן.\nבפינה פנימית הן נחתכות במקום המפגש, בשתי האפשרויות.",
+    "ui.extend_direction_tip": "הרצועה נמשכת בכיוון הזה מכל קצה: בחרו ציר, קו סקיצה ישר או קצה. הכיוון נשמר כפי שהוא עכשיו: הוא לא עוקב אחר מה שבחרתם אם זה משתנה בהמשך. היפוך הופך אותו.",
+    "ui.extend_measure_from": "מדידה מ־",
+    "ui.extend_measure_from_auto": "אוטומטי",
+    "ui.extend_measure_from_body": "בחרו את הפאה למדידה על הגוף של הקצוות שנבחרו",
+    "ui.extend_measure_from_tip": "הפאה שהרצועה יוצאת ממנה ושממנה נמדדת הזווית. קצה בין שתי פאות יכול לקחת כל אחת מהן. אוטומטי: הפאה שליד רוב הקצוות שנבחרו.",
+    "ui.extend_set_by": "קביעה לפי",
+    "ui.extend_set_by_tip": "זווית: הרצועה יוצאת מהקצוות בזווית למשטח.\nכיוון: הרצועה נמשכת בכיוון קבוע אחד מכל קצה, בלי קשר למצב המשטח שם."
+  },
+  "ja": {
+    "ui.extend_corners_tip": "エッジの鋭い外側の角で 2 つの帯がどうつながるか。\n留め継ぎ: 両方を、出会うまで延ばします。\n丸め: 丸い面でつなぎます。\n内側の角では、どちらの場合も出会う位置で切り詰めます。",
+    "ui.extend_direction_tip": "帯はどのエッジからもこの方向に延びます。軸、直線のスケッチ線、またはエッジを選択してください。方向は今の向きのまま保存され、選んだものが後で変わっても追従しません。反転で逆向きになります。",
+    "ui.extend_measure_from": "測定の基準",
+    "ui.extend_measure_from_auto": "自動",
+    "ui.extend_measure_from_body": "測定の基準にする面は、選んだエッジと同じボディから選択してください",
+    "ui.extend_measure_from_tip": "帯が離れる面で、角度はこの面から測ります。2 つの面の間のエッジでは、どちらの面でも選べます。自動: 選んだエッジに最も多く隣接する面。",
+    "ui.extend_set_by": "設定方法",
+    "ui.extend_set_by_tip": "角度: 帯はサーフェスに対する角度でエッジから離れます。\n方向: サーフェスの向きにかかわらず、帯はどのエッジからも 1 つの固定した方向に延びます。"
+  },
+  "ko": {
+    "ui.extend_corners_tip": "모서리의 날카로운 바깥쪽 코너에서 두 띠 면이 만나는 방식입니다.\n연귀: 둘 다 만날 때까지 이어집니다.\n둥글게: 둥근 조각이 둘을 잇습니다.\n안쪽 코너에서는 어느 쪽이든 만나는 곳에서 잘립니다.",
+    "ui.extend_direction_tip": "띠 면이 모든 모서리에서 이 방향으로 뻗습니다. 축, 직선 스케치 선 또는 모서리를 선택하세요. 방향은 지금 그대로 저장되며, 선택한 대상이 나중에 바뀌어도 따라가지 않습니다. 뒤집기를 켜면 반대로 향합니다.",
+    "ui.extend_measure_from": "측정 기준 면",
+    "ui.extend_measure_from_auto": "자동",
+    "ui.extend_measure_from_body": "측정 기준 면은 선택한 모서리와 같은 바디에서 선택하세요",
+    "ui.extend_measure_from_tip": "띠 면이 떠나는 면이며, 각도를 이 면에서 잽니다. 두 면 사이의 모서리는 어느 쪽이든 고를 수 있습니다. 자동: 선택한 모서리와 가장 많이 맞닿은 면.",
+    "ui.extend_set_by": "설정 기준",
+    "ui.extend_set_by_tip": "각도: 띠 면이 서피스에 대한 각도로 모서리를 떠납니다.\n방향: 서피스가 어떻게 놓여 있든 띠 면이 모든 모서리에서 하나의 고정된 방향으로 뻗습니다."
+  },
+  "vi": {
+    "ui.extend_corners_tip": "Cách hai dải gặp nhau tại một góc ngoài sắc của các cạnh.\nGóc vát chéo (Mitre): cả hai chạy tiếp cho đến khi gặp nhau.\nBo tròn: một mảnh tròn nối chúng lại.\nTại góc trong, chúng được cắt ngắn ở chỗ gặp nhau, với cả hai lựa chọn.",
+    "ui.extend_direction_tip": "Dải chạy theo hướng này từ mọi cạnh: chọn một trục, một đường phác thảo thẳng hoặc một cạnh. Hướng được giữ như hiện tại: nó không đi theo đối tượng đã chọn nếu đối tượng đó thay đổi về sau. Lật mặt sẽ đảo ngược hướng.",
+    "ui.extend_measure_from": "Đo từ",
+    "ui.extend_measure_from_auto": "Tự động",
+    "ui.extend_measure_from_body": "Hãy chọn mặt để đo trên khối của các cạnh đã chọn",
+    "ui.extend_measure_from_tip": "Mặt mà dải rời đi và từ đó đo góc của dải. Cạnh nằm giữa hai mặt có thể dùng mặt nào cũng được. Tự động: mặt nằm cạnh nhiều cạnh đã chọn nhất.",
+    "ui.extend_set_by": "Đặt theo",
+    "ui.extend_set_by_tip": "Góc: dải rời các cạnh theo một góc so với mặt cong.\nHướng: dải chạy theo một hướng cố định từ mọi cạnh, bất kể mặt cong ở đó nằm thế nào."
+  },
+  "zh": {
+    "ui.extend_corners_tip": "两个条带在边的尖锐外角处如何相接。\n斜接：两者都延伸到相交为止。\n圆角：用一块圆弧面连接两者。\n在内角处，无论选哪一种，都在相交处截短。",
+    "ui.extend_direction_tip": "条带从每条边沿此方向延伸：请选择轴、直的草图线或边。方向按现在的样子保存：所选对象以后改变时，方向不会随之改变。“翻转”可使其反向。",
+    "ui.extend_measure_from": "测量基准面",
+    "ui.extend_measure_from_auto": "自动",
+    "ui.extend_measure_from_body": "请在所选边所在的实体上选择测量基准面",
+    "ui.extend_measure_from_tip": "条带离开的面，其角度也从该面量起。位于两个面之间的边可以取其中任一面。自动：与所选边相邻最多的面。",
+    "ui.extend_set_by": "设定方式",
+    "ui.extend_set_by_tip": "角度：条带以与曲面所成的角度离开边。\n方向：无论该处曲面如何，条带都从每条边沿同一固定方向延伸。"
+  }
+}
