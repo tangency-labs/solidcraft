@@ -15074,8 +15074,9 @@ fn a_recess_inside_an_unfolded_bend_is_refused_whatever_the_bends_angle() {
 /// sheet is the base and the 120 area of each unit of length of the 60 wide strip past it: the
 /// bend's 11 · 120° on the neutral surface and the flange less its outside setback
 /// (R + t) tan 60° = 12√3: 19470.45 mm³. 0.69.0 folded the recess nearly full, the file holding
-/// 19470.44 mm³ on 14 faces against the plain sheet's 10. The recess is refused now, so the saved
-/// body is kept and said, and Undo shows the sheet without it.
+/// 19470.44 mm³ on 14 faces against the plain sheet's 10, as `inspect.measure` counts them (a face
+/// stored in several pieces is one). The recess is refused now, so the saved body is kept and
+/// said, and Undo shows the sheet without it.
 #[test]
 #[allow(clippy::disallowed_methods, reason = "the expected volume, by hand")]
 fn a_recess_lost_in_a_bend_saved_by_0_69_0_keeps_its_saved_shape() {
@@ -15083,7 +15084,6 @@ fn a_recess_lost_in_a_bend_saved_by_0_69_0_keeps_its_saved_shape() {
     let path = dir.path().join("recess-lost-in-a-bend.sc");
     std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recess-lost-in-a-bend-0.69.0.sc")).unwrap();
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
-    let faces = |s: &Session| s.model.state().bodies.first().map(|b| b.body.face_count());
     let strip = 11.0 * 120.0_f64.to_radians() + 60.0 - 12.0 * 3.0f64.sqrt();
     let whole = 100.0 * 60.0 * 2.0 + 60.0 * 2.0 * strip;
     let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -15093,10 +15093,10 @@ fn a_recess_lost_in_a_bend_saved_by_0_69_0_keeps_its_saved_shape() {
     assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
     assert!(said.contains("Cylinder1 can't be rebuilt") && said.contains("it reaches a bend or a seam"), "{said:?}");
     assert!((volume(&mut s) - 19470.44).abs() < 0.005, "kept as saved: {}", volume(&mut s));
-    assert_eq!(faces(&s), Some(14), "kept as saved");
+    assert_eq!(faces(&mut s).0, 14, "kept as saved");
     run(&mut s, "edit.undo", json!({}));
     assert!((volume(&mut s) - whole).abs() < 0.002, "rebuilt without the recess: {}", volume(&mut s));
-    assert_eq!(faces(&s), Some(10), "rebuilt without the recess");
+    assert_eq!(faces(&mut s).0, 10, "rebuilt without the recess");
 }
 
 /// `sheet-hole-beside-sharp-bend-0.70.0.sc` is the 100 x 60 x 2 flange (R 4, K = 0.5) with a 70
