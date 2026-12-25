@@ -5393,7 +5393,7 @@ mod tests {
         // Editing a sketch's own dimension in the viewport keeps the note on the status line
         // rather than replacing it with "Dimension applied".
         let mut h = crate::scenario::Harness::new();
-        let (r, c, l) = (12.5, 100.0, 0.5);
+        let (r, l, c) = (12.5, 100.0, 0.5);
         h.app.run("sketch.create", json!({"plane": "XY", "name": "Profile"})).unwrap();
         let drawn = h.app.run("sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true})).unwrap();
         let lines: Vec<String> =
