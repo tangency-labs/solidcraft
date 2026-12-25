@@ -104,7 +104,7 @@ writes the file, with the same model and PMI: only the schema identifier and yea
 
 SolidCraft's own writer writes hidden bodies to STEP too, marked hidden: a program that reads the
 mark, SolidCraft included, opens them hidden. The status line says how many there are, and so does
-`hidden` in the reply of `file.export_step`. To leave them out, turn on File › Export › Visible
+`hidden_in_file` in the reply of `file.export_step`. To leave them out, turn on File › Export › Visible
 bodies only, or pass `"visible_only": true`. In a file with components, a body is hidden when it is
 hidden in every placement of its component; hidden in some of them only, it is written shown and
 named in a warning.

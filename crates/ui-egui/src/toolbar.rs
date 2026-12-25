@@ -1444,7 +1444,7 @@ pub(crate) fn exported(app: &mut SolveApp, path: &str, result: &Value, visible_o
         line.push_str(tr!(language, "ui.exported_visible_only"));
     }
     // Hidden bodies are in a STEP file all the same, which someone may not want to send.
-    if let Some(hidden) = result.get("hidden").and_then(Value::as_u64) {
+    if let Some(hidden) = result.get("hidden_in_file").and_then(Value::as_u64) {
         line.push_str(" · ");
         line.push_str(&tr!(language, "ui.exported_hidden", count = &hidden.to_string()));
     }

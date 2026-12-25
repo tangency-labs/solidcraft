@@ -127,7 +127,7 @@ fn a_hidden_body_is_exported_hidden_and_comes_back_hidden() {
         (reply, std::fs::read_to_string(&path).unwrap())
     };
     let (reply, before) = export(&mut s, "file.export_step", json!({}));
-    assert!(reply.get("hidden").is_none() && !before.contains("INVISIBILITY"), "{reply}");
+    assert!(reply.get("hidden_in_file").is_none() && !before.contains("INVISIBILITY"), "{reply}");
 
     run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": false}));
     let ways = [
@@ -139,7 +139,7 @@ fn a_hidden_body_is_exported_hidden_and_comes_back_hidden() {
     ];
     for (command, more) in ways {
         let (reply, _) = export(&mut s, command, more.clone());
-        assert_eq!(reply["hidden"], json!(1), "{command} {more}: {reply}");
+        assert_eq!(reply["hidden_in_file"], json!(1), "{command} {more}: {reply}");
         let mut read = Session::default();
         run(&mut read, "file.insert_step", json!({"path": path}));
         assert_eq!(read.model.state().bodies.len(), 2, "{command} {more}");
@@ -149,13 +149,13 @@ fn a_hidden_body_is_exported_hidden_and_comes_back_hidden() {
     }
     for more in [json!({"visible_only": true}), json!({"bodies": ["Shown"]})] {
         let (reply, text) = export(&mut s, "file.export_step", more.clone());
-        assert!(reply.get("hidden").is_none() && !text.contains("INVISIBILITY"), "{more}: {reply}");
+        assert!(reply.get("hidden_in_file").is_none() && !text.contains("INVISIBILITY"), "{more}: {reply}");
         assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{more}");
     }
 
     run(&mut s, "browser.visibility", json!({"items": ["Hidden"], "visible": true}));
     let (reply, after) = export(&mut s, "file.export_step", json!({}));
-    assert!(reply.get("hidden").is_none(), "{reply}");
+    assert!(reply.get("hidden_in_file").is_none(), "{reply}");
     assert_eq!(after, before, "shown again: the same file, byte for byte");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -184,7 +184,7 @@ fn a_component_body_is_exported_hidden_when_every_placement_hides_it() {
         let listed = reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str);
         let warnings: Vec<String> = listed.filter(|w| w.contains("placements of its component")).map(str::to_string).collect();
         let hidden: Vec<bool> = read.bodies.iter().map(|b| b.hidden).collect();
-        (reply.get("hidden").cloned(), warnings, hidden)
+        (reply.get("hidden_in_file").cloned(), warnings, hidden)
     };
     assert_eq!(export(&mut s), (None, vec![], vec![false; 3]));
 

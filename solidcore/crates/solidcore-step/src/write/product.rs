@@ -458,13 +458,16 @@ fn products_naming(
                 return Err(ExportError::NotFinite { name: b.name.clone() });
             }
             let items: Vec<u64> = written.solids.iter().copied().chain(written.sheets).chain(written.closed_sheets).collect();
-            if b.color.is_some() || b.hidden {
-                let own: Vec<u64> =
-                    items.iter().map(|item| b.color.as_ref().map_or_else(|| null_style(&mut w, *item), |c| style(&mut w, *item, c))).collect();
+            for item in &items {
+                let own = match &b.color {
+                    Some(c) => style(&mut w, *item, c),
+                    None if b.hidden => null_style(&mut w, *item),
+                    None => continue,
+                };
+                styled.push(own);
                 if b.hidden {
-                    invisible.extend(&own);
+                    invisible.push(own);
                 }
-                styled.extend(own);
             }
             let layer = b.layer.trim();
             if !layer.is_empty() && !items.is_empty() {

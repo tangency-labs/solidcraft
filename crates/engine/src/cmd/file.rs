@@ -5319,10 +5319,10 @@ fn hide_component_bodies(s: &Session, state: &mut solidcraft_doc::ModelState) ->
     (hidden, warnings)
 }
 
-/// `reply` with how many bodies the STEP file has hidden, as `hidden`; left out when it has none.
+/// `reply` with how many bodies the STEP file has hidden, as `hidden_in_file`; left out when it has none.
 fn with_hidden(mut reply: Value, hidden: usize) -> Value {
     if hidden > 0 {
-        reply["hidden"] = json!(hidden);
+        reply["hidden_in_file"] = json!(hidden);
     }
     reply
 }
