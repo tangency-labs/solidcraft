@@ -83,10 +83,16 @@ pub(crate) struct State {
     previewed: Option<u64>,
 }
 
-/// A docked panel's action in the control queue (#22032): the design it was queued on, and that
-/// design's revision when it ran, which a form the action asks for with `forms.open` opens against.
+/// How long a panel's run is under way before it shows as an operation: a quick one (most field
+/// changes) would only flash a row (#33497).
+const PANEL_RUN_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// A docked panel's action in the control queue (#22032): the design it was queued on, and the
+/// revision the run left it at, which a form the action asks for with `forms.open` opens against.
 struct PanelRun {
     serial: u64,
+    /// When the panel asked for it ([`quiet_panel_run`]).
+    asked: web_time::Instant,
     session: u64,
     reply: std::sync::mpsc::Receiver<Value>,
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
@@ -1833,7 +1839,8 @@ pub(crate) struct Running {
     ticket: std::sync::Arc<solidcraft_control::Ticket>,
     /// A successful reply waits here while another design tab is active.
     received: Option<Value>,
-    /// The design copied by the worker at dispatch, retained with any deferred reply.
+    /// The design copied by the worker at dispatch, then the one the run left once its result is in
+    /// ([`run_landed`]). Retained with any deferred reply.
     source_guard: Option<solidcraft_engine::schema::plugin::FormGuard>,
 }
 
@@ -3218,14 +3225,32 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     }
     let (request, reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command":command,"params":params}));
     app.plugin_menu.pending.push((request.serial, app.session.uid));
-    app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
+    app.plugin_menu.panel_runs.push(PanelRun {
+        serial: request.serial,
+        asked: web_time::Instant::now(),
+        session: app.session.uid,
+        reply,
+        source_guard: None,
+        received: None,
+    });
     app.control_held.push_back(request);
     Ok(())
+}
+
+/// Whether this queued request came from a panel in the active design.
+pub(crate) fn is_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.session == app.session.uid)
 }
 
 /// Whether a request is a run the user started from the Plugins menu, not an agent's.
 pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
     app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
+}
+
+/// Whether the request with this serial is a panel's run asked for too recently to show as an
+/// operation, waiting or running.
+pub(crate) fn quiet_panel_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.panel_runs.iter().any(|run| run.serial == serial && run.asked.elapsed() < PANEL_RUN_SHOWN_AFTER)
 }
 
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if
@@ -3249,6 +3274,19 @@ pub(crate) fn check_dispatch(app: &mut SolveApp, req: &solidcraft_control::Contr
         app.plugin_menu.pending.remove(at);
         app.plugin_menu.folder_consents.remove(&req.serial);
         Err(tr!(app, "ui.plugin_dialog_other_design").into())
+    }
+}
+
+/// A menu or panel run's result is in the design: the forms it asked for open against the design
+/// it left, not the one it started from (#37179). `before` is the design's revision just before the
+/// result went in. When that is not the design the run was computed on, the run keeps its guard, so
+/// its forms ask for a review.
+pub(crate) fn run_landed(app: &mut SolveApp, serial: u64, before: u64) {
+    let State { dialogs, panel_runs, .. } = &mut app.plugin_menu;
+    let dialog = dialogs.iter_mut().filter_map(|d| d.running.as_mut()).find(|run| run.serial == serial).map(|run| &mut run.source_guard);
+    let panel = panel_runs.iter_mut().find(|run| run.serial == serial).map(|run| &mut run.source_guard);
+    if let Some(guard) = dialog.or(panel).and_then(Option::as_mut).filter(|guard| guard.revision == before) {
+        guard.revision = app.session.design_revision();
     }
 }
 

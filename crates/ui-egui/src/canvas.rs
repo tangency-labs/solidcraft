@@ -676,7 +676,9 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || crate::browser_canvas::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
-        || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::triad(app).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || crate::tspline_edit::owns_pointer(app, proj, p)
+        || crate::dialogs_tspline::owns_pointer(app, proj, p)
         || app
             .dialog
             .as_ref()
@@ -750,14 +752,28 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     if matches!(d.kind, Kind::TsplineEdit(_)) {
-        crate::tspline_edit::canvas(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
+        crate::tspline_edit::canvas(app, ui, painter, proj);
+        crate::tspline_edit::marks_menu(app, ui, proj);
         return;
+    }
+    if matches!(d.kind, Kind::Align { .. }) && crate::dialogs_align::frames::enabled(&d) {
+        crate::dialogs_align::frames::overlay(app, painter, proj, &d);
     }
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::overlay(app, painter, proj, &d);
         app.dialog = Some(d);
         return;
+    }
+    // An Opening's layout, from its preview's reply: over the canvas, as the other picks show.
+    if matches!(d.kind, Kind::Tspline(_)) {
+        crate::dialogs_tspline::overlay(app, ui, painter, proj, &mut d);
+        app.dialog = Some(d);
+        crate::dialogs_tspline::marks_menu(app, ui);
+        match app.dialog.take() {
+            Some(open) => d = open,
+            None => return,
+        }
     }
     if crate::dialogs_sheet::overlay(app, painter, proj.rect, &d) {
         app.dialog = Some(d);
@@ -2489,7 +2505,8 @@ fn value_box_full(
     // Held in place while the pointer is over it and value stepping is on (see `value_box`): by
     // its pivot, the point of the box that sits at `at`, which is not always its top-left corner.
     let pointer = ui.ctx().pointer_hover_pos();
-    let held = ui.ctx().memory(|m| m.area_rect(area)).filter(|r| crate::value_step::enabled(ui.ctx()) && pointer.is_some_and(|p| r.contains(p)));
+    let held =
+        ui.ctx().memory(|m| m.area_rect(area)).filter(|r| pointer.is_some_and(|p| r.contains(p)) && crate::value_step::holds_box(ui.ctx(), id));
     let at = held.map_or(at, |r| pivot.pos_in_rect(&r));
     let place = if held.is_some() { BoxPlace { handles: None, handle_obstacles: &[], ..place } } else { place };
     // #6608: the box moves out of the command window it would otherwise cover, and out of the
@@ -4707,16 +4724,20 @@ fn angle_plane_turn(app: &SolveApp, d: &Dialog) -> Option<AngleTurn> {
 
 /// Plane at Angle from one sketch line (#17274): the plane it turns from and the axis it turns
 /// about, read as the saved plane reads them (`PlaneRef::from_one_line`): at 0 degrees the plane
-/// goes through the line square to the line's sketch, and it turns about the line, pointing as
-/// a model edge does.
-fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
+/// goes through the line square to the line's sketch, and it turns about the line, the way an
+/// edited plane keeps on it (#38476), else pointing as a model edge does.
+pub(crate) fn one_line_turn(app: &SolveApp, d: &Dialog) -> Option<(solidcraft_kernel::api::Plane, (Vec3, Vec3))> {
     use solidcraft_engine::doc::construct::{GeoRef, model_axis_in, sketch_line_plane};
     let pick = d.inputs.get(1)?.items.first()?;
     let Sel::SketchCurve { id, sketch } = pick else { return None };
     let sketch = sketch.or_else(|| crate::dialogs::picks_sketch(app, std::slice::from_ref(pick), None))?;
     let st = crate::open_meshing::session_world(&app.session);
     let line = GeoRef::SketchCurve { sketch, curve: id.clone() };
-    let axis = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let (origin, dir) = model_axis_in(Some(&app.session.doc), &st, &line, 0).ok()?;
+    let axis = match crate::dialogs::axis_of(app, pick) {
+        Some((_, drawn)) => (origin, crate::dialogs::turning_dir(app, d, pick, drawn)),
+        None => (origin, dir),
+    };
     let square = solidcraft_engine::doc::PlaneRef::Perpendicular { plane: Box::new(sketch_line_plane(&st, &line).ok()?), line: Box::new(line) };
     let base = app.session.doc.resolve_plane_in(&Default::default(), &square, 0, 0, Some(&st)).ok()?;
     Some((base, axis))

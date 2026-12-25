@@ -39,21 +39,6 @@ why a launch is in safe graphics mode. A full-graphics
 launch that runs a minute without losing its device clears the failures. To try it yourself, tick
 Preferences › Graphics › **Start in safe graphics mode**; it applies to the next launch only.
 
-## The window misbehaves after an update (window runner)
-
-SolidCraft now runs its window on its own window runner, which keeps pop-out windows smooth.
-Safe graphics mode, and the software renderer it falls back to, use the earlier runner. If
-the window misbehaves in a way it didn't before (a key or text input that no longer works, a
-pop-out window, the title bar, the window's size or place), start SolidCraft with
-`SOLIDCRAFT_WINDOW_RUNNER=eframe` to run the earlier runner, and please report what you saw:
-
-```sh
-SOLIDCRAFT_WINDOW_RUNNER=eframe solidcraft
-```
-
-On Windows, run it once from PowerShell in a PowerShell of its own, so the setting doesn't stay for
-later launches: `powershell -NoProfile -Command '$env:SOLIDCRAFT_WINDOW_RUNNER="eframe"; & "C:\Program Files\SolidCraft\solidcraft.exe"'`.
-
 ## "Using software rendering because the graphics driver failed a start-up test"
 
 Before the window opens, SolidCraft tests the graphics driver in a separate, hidden process: it
@@ -153,6 +138,11 @@ Linux. Without a graphics driver it falls back to the system's software renderer
 Windows, llvmpipe or lavapipe on Linux), which is slow but works. From 0.10.2, if no window can
 be opened at all, SolidCraft tries the software renderer once and otherwise shows a message
 saying what failed (earlier versions closed without a word).
+
+The 32-bit Windows app can't draw with Direct3D 12 on current Windows, so it starts on OpenGL
+instead. It runs the start-up test in safe mode and with the software renderer too. If OpenGL
+doesn't work either, a message says so and, on 64-bit Windows, links the 64-bit download, which
+is the one to install there.
 
 On Windows, if the graphics API cannot create the window's renderer, SolidCraft tries the
 remaining APIs in order: Vulkan → Direct3D 12 → OpenGL, then software rendering. The status
@@ -285,9 +275,8 @@ The API switch does not reduce shader compiler memory use.
 
 With OpenGL on Windows, SolidCraft presents the OpenGL surface inside a borderless child window
 so the application bar stays the window's title bar without older Intel drivers shifting the
-picture down by a system title bar's height. If the eframe runner is used
-(`SOLIDCRAFT_WINDOW_RUNNER=eframe`) or the child surface cannot be created, the window falls back
-to the Windows title bar above SolidCraft's application bar.
+picture down by a system title bar's height. If the child surface cannot be created, the window
+falls back to the Windows title bar above SolidCraft's application bar.
 
 ## SolidCraft restarted, saying the graphics device was reset
 
