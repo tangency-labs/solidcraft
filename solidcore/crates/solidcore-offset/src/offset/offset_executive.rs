@@ -42,6 +42,7 @@ mod patch_solid;
 mod patch_walls;
 mod periodic_boundary;
 pub mod reach;
+mod round_end;
 mod short_wall;
 mod spline_seams;
 mod spurs;
