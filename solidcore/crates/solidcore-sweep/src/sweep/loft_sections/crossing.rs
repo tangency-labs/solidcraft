@@ -482,4 +482,68 @@ mod tests {
         // More than half a turn is not judged.
         assert!(Piece::new(&arc(0.0, 3.2), Vec2::new(0.0, 0.0), OWN, false).is_none());
     }
+
+    /// A comb of three teeth with pointed tips, each of two arcs that leave the tooth's sides
+    /// tangent, and the angles its corners have on a circle of radius 17.5 about (13.5, 9.1) by the
+    /// shares of the comb's perimeter. By the pieces' own parameters the right tooth's first arc
+    /// crosses its inner side, by less than the parameter the skin gives them beside the tip's joints
+    /// may take back: no proof. The surfaces 0.72.0 made of this loft, 40 high, cross at none of 301
+    /// heights round that one.
+    #[test]
+    fn walls_beside_a_rounded_tip_that_only_seem_to_cross_are_no_proof() {
+        // Each tooth's left side and width, and the height its sides end at.
+        let teeth: [(f64, f64, f64); 3] = [
+            (0.0, 3.38, 17.61),
+            (10.43, 4.21, 17.466),
+            (21.11, 3.36, 17.61),
+        ];
+        let (floor, right) = (3.21, 24.47);
+        let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line {
+            a: Vec2::new(a.0, a.1),
+            b: Vec2::new(b.0, b.1),
+        };
+        let mut comb = vec![line((0.0, 0.0), (right, 0.0))];
+        let mut from = (right, 0.0);
+        for (k, &(x, wide, high)) in teeth.iter().enumerate().rev() {
+            comb.push(line(from, (x + wide, high)));
+            // Two arcs of 0.7 of the width, about points level with the sides' ends.
+            let radius = 0.7 * wide;
+            let sweep = det::acos((radius - 0.5 * wide) / radius);
+            for (centre, start) in [
+                (x + wide - radius, 0.0),
+                (x + radius, std::f64::consts::PI - sweep),
+            ] {
+                comb.push(Seg2::Arc {
+                    center: Vec2::new(centre, high),
+                    radius,
+                    start,
+                    sweep,
+                });
+            }
+            if k == 0 {
+                comb.push(line((x, high), (0.0, 0.0)));
+            } else {
+                let (before, width, _) = teeth[k - 1];
+                from = (before + width, floor);
+                comb.push(line((x, high), (x, floor)));
+                comb.push(line((x, floor), from));
+            }
+        }
+        let angles = [
+            4.7603, 5.4971, 5.6232, 5.7493, 0.0686, 0.3394, 0.9359, 1.0938, 1.2518, 1.8483, 2.1433,
+            2.7459, 2.8727, 2.9995, 3.7364,
+        ];
+        assert_eq!(comb.len(), angles.len());
+        let circle: Vec<Seg2> = (0..angles.len())
+            .map(|i| Seg2::Arc {
+                center: Vec2::new(13.5, 9.1),
+                radius: 17.5,
+                start: angles[i],
+                sweep: (angles[(i + 1) % angles.len()] - angles[i])
+                    .rem_euclid(2.0 * std::f64::consts::PI),
+            })
+            .collect();
+        let found = walls_cross(&comb, Vec2::new(0.0, 0.0), OWN, &circle, &[]);
+        assert_eq!(found, Walls::Near);
+    }
 }
