@@ -284,7 +284,10 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   (`CLASSIFY_RAYS`). `bp2::ray_fire_with_bbox_and_solver` (`topology/brep/p2.rs`) solves the ray
   against the body's cache trees (`SolverOperation::Rayfire`), takes the closest hit and, among hits
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
-  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
+  classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A face
+  hit within the body's tolerance of the face's boundary is taken for a hit on that edge or vertex:
+  the ray may pass the edge farther off than its own tolerance (1e-12 here), and near enough for the
+  solve to take it for meeting one of the edge's faces and not the other. A hit
   closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
   ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
   in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
