@@ -91,6 +91,13 @@ pub enum Error {
         /// The second operand's vertex inside the result.
         at: [f64; 3],
     },
+    /// A difference or intersection of solids that lost a whole piece: the vertex `at` of an
+    /// operand, clear of the other and on the side the operation keeps, lies on a piece that the
+    /// result marks as void (tangency-labs/solidcraft#39048).
+    PieceLost {
+        /// The operand's vertex on the lost piece.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -895,6 +902,7 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::UnionLostMaterial { .. } => "UnionLostMaterial",
             Error::ToolMissed { .. } => "ToolMissed",
+            Error::PieceLost { .. } => "PieceLost",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -1027,6 +1035,7 @@ impl Error {
             Error::EmptyRefuted { .. }
             | Error::UnionLostMaterial { .. }
             | Error::ToolMissed { .. }
+            | Error::PieceLost { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1145,7 +1154,9 @@ impl Error {
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
-                | OffsetRefusal::DraftConeCloses => SOME_SIZE,
+                | OffsetRefusal::DraftConeCloses
+                | OffsetRefusal::DraftBeyondHinge { .. }
+                | OffsetRefusal::DraftLeansPastSquare { .. } => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
                 OffsetRefusal::NotCertified { .. }
@@ -1213,7 +1224,7 @@ impl Error {
 }
 
 /// What shows a Boolean's intersection loop is left open across the cut ([`Error::LoopLeftOpen`]).
-/// Both read the same message; which a cut reaches first can differ by platform.
+/// The first two read the same message; which a cut reaches first can differ by platform.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum OpenLoop {
@@ -1231,6 +1242,13 @@ pub enum OpenLoop {
         /// Whether the Boolean left out an edge of the intersection it could not place on
         /// its faces before it refused ([`OpenLoop::edge_left_out`]).
         edge_left_out: bool,
+    },
+    /// The loop closes, but round one piece of the cut only: a separate piece of one operand is
+    /// on the wrong side of the other, and the result is wrong at `at`
+    /// (tangency-labs/solidcraft#39067). It has its own message.
+    PieceMisplaced {
+        /// The point, on the piece.
+        at: [f64; 3],
     },
     /// Closing the loop along an edge would cover a measured gap past the bound an edge or a
     /// face imprint certifies, or give the edge a tolerance that covers its length (the
@@ -1264,6 +1282,7 @@ impl OpenLoop {
         match *self {
             OpenLoop::SectorsDisagree { edge_left_out, .. }
             | OpenLoop::EdgeOverreaches { edge_left_out, .. } => edge_left_out,
+            OpenLoop::PieceMisplaced { .. } => false,
         }
     }
 }
@@ -1380,6 +1399,24 @@ pub enum OffsetRefusal {
     /// A drafted cone whose neutral plane is at or past its apex, so its radius on the neutral
     /// plane is not positive and there is no hinge circle.
     DraftNeutralPlanePastApex,
+    /// A drafted plane whose line on the neutral plane (its hinge) makes too small an angle
+    /// with the pull for the draft: no turn about it gives the face its own lean plus the
+    /// draft angle. `largest` is the largest draft angle it can turn by, radians, signed as
+    /// asked: an upper limit for the face, not shown to build the body.
+    DraftBeyondHinge {
+        /// The largest draft angle the face can turn by about its hinge, radians, signed as
+        /// asked.
+        largest: f64,
+    },
+    /// A drafted plane whose own lean plus the draft angle reaches a right angle to the pull,
+    /// so the face would tip past square to it. `largest` is the largest draft angle that
+    /// keeps it below, radians, signed as asked: an upper limit for the face, not shown to
+    /// build the body.
+    DraftLeansPastSquare {
+        /// The largest draft angle that keeps the face below square to the pull, radians,
+        /// signed as asked.
+        largest: f64,
+    },
     /// How far the surfaces beside an edge or at a vertex of the face must be extended to
     /// meet has no certified bound (a pair or corner of kinds it does not bound yet): refused
     /// before anything changed.
@@ -1689,6 +1726,16 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::DraftNeutralPlanePastApex => {
                 write!(f, "the neutral plane is at or past a drafted cone's apex")
             }
+            OffsetRefusal::DraftBeyondHinge { largest } => write!(
+                f,
+                "a drafted plane's line on the neutral plane is too near the pull for the draft \
+                 angle; the face can turn by at most {largest} rad"
+            ),
+            OffsetRefusal::DraftLeansPastSquare { largest } => write!(
+                f,
+                "a drafted plane's own lean plus the draft angle reaches a right angle to the \
+                 pull; a draft angle of at most {largest} rad keeps it below"
+            ),
             OffsetRefusal::ReachUncertified => {
                 write!(
                     f,
@@ -2178,6 +2225,10 @@ impl std::fmt::Display for Error {
                 f,
                 "the result is the first body unchanged, but the second body's vertex ({x}, {y}, {z}) lies inside it: an intersection was missed"
             ),
+            Error::PieceLost { at: [x, y, z] } => write!(
+                f,
+                "the result lost a whole piece: the corner ({x}, {y}, {z}) belongs in it. Turn one of the bodies very slightly and try again"
+            ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
@@ -2433,7 +2484,11 @@ impl std::fmt::Display for Error {
                 "the body was changed by another call while this one was built: nothing was changed"
             ),
             Error::Mesh(why) => write!(f, "mesh conversion: {why}"),
-            // one message for both: which a cut reaches first can differ by platform
+            Error::LoopLeftOpen(OpenLoop::PieceMisplaced { at: [x, y, z] }) => write!(
+                f,
+                "a separate piece of one body was put on the wrong side of the other, at ({x:.4}, {y:.4}, {z:.4}): the result would keep or lose it whole. Move one of the bodies very slightly and try again"
+            ),
+            // one message for both others: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(open) => {
                 f.write_str(solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN)?;
                 if open.edge_left_out() {
@@ -2793,6 +2848,12 @@ fn typed(e: SolidError) -> Error {
                         edge_left_out,
                     })
                 }
+                Some(&BooleanFailure::LoopLeftOpenAcrossCut {
+                    misplaced: Some(at),
+                    ..
+                }) => Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [at.x, at.y, at.z],
+                }),
                 Some(&BooleanFailure::LoopLeftOpenAcrossCut {
                     face,
                     edge,
@@ -3832,6 +3893,8 @@ mod remedy_tests {
             (Error::UnionLostMaterial { at: p }, REPORT),
             // an intersection was missed: the kernel's fault
             (Error::ToolMissed { at: p }, REPORT),
+            // a piece was marked as void: the kernel's fault
+            (Error::PieceLost { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
@@ -4205,6 +4268,12 @@ mod remedy_tests {
             ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (
+                Error::LoopLeftOpen(OpenLoop::PieceMisplaced {
+                    at: [1.0, 2.0, 3.0],
+                }),
+                None,
+            ),
+            (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
                     needed: 0.1,
                     limit: 0.01,
@@ -4366,6 +4435,14 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::DraftConeCloses), SOME_SIZE),
+            (
+                offset(OffsetRefusal::DraftBeyondHinge { largest: 0.1 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::DraftLeansPastSquare { largest: 0.2 }),
+                SOME_SIZE,
+            ),
             (offset(OffsetRefusal::DraftNeutralPlanePastApex), None),
             (offset(OffsetRefusal::ReachUncertified), UNSUPPORTED),
             (offset(OffsetRefusal::LoopGapUncertified), UNSUPPORTED),
