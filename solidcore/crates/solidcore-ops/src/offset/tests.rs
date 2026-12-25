@@ -24408,7 +24408,7 @@ fn a_flat_moved_in_leaves_the_strip_of_a_rod_along_the_side() {
 ///   wider one stays, less 1.2 4 pi.
 ///
 /// The layer's Booleans took a cavity's floor for a step of the body's outside and refused the
-/// first and the last; the general move left a cavity in the layer standing as a loose piece.
+/// first and the last.
 #[test]
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_flat_moved_past_a_bevel_takes_the_cavities_in_the_layer() {

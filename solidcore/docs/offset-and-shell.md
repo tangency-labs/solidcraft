@@ -1034,7 +1034,9 @@ thinner shaft, which is simply round again there. Whether a plane face moved alo
 such an event is decided on the shape before either construction is begun (`flat_event`). Inward it
 is read off the body: the room test finds the layer behind the face not filled, an edge of a face
 beside it begins, ends or turns in the layer or on the new plane, or the cylinder or sphere beside
-it ends there. Not where a face beside it rises from it (a pocket's floor), where a plane face at
+it ends there. Not where the face runs into one beside it tangentially (a round on one of its edges
+or on a piece of one, also at the foot of a leg on it or at the rim of a hole; the local operation
+carries or refuses it), where a face beside it rises from it (a pocket's floor), where a plane face at
 the faces beside it (one of them, or one with an edge on one) already lies in the new plane, nor
 where a part of the body that is not behind the face reaches into the layer (a flat on a bolt's head
 alone, past the top of the shaft; a rod or an arm that stands out of a side), which the local
