@@ -256,7 +256,7 @@ fn refs_mut(d: &mut Dialog) -> Option<&mut Refs> {
 }
 
 /// The place: the cylinder's base, else the hole's first face pick.
-fn place(d: &Dialog) -> Option<Vec3> {
+pub(crate) fn place(d: &Dialog) -> Option<Vec3> {
     if let Kind::Primitive { at, .. } = &d.kind {
         return at.map(|(p, _)| p);
     }
