@@ -162,6 +162,22 @@ fn a_common_rigid_move_changes_no_width() {
     }
 }
 
+/// Points along a slanted line, and one beside its middle, which sticks out in none of the ways
+/// tried first: still a flat set. Without it they are on one line.
+#[test]
+fn one_point_beside_a_line_is_found() {
+    let mut points: Vec<[f64; 3]> = (0..9)
+        .map(|i| [2.0 * f64::from(i), f64::from(i), 0.0])
+        .collect();
+    assert_eq!(solve(&points, UP, Facing::Any), Err(NoWidth::OnOneLine));
+    points.insert(4, [8.0, 4.001, 0.0]);
+    let found = proven(&points, UP, Facing::Any);
+    assert!(
+        found.width < NEAR && (found.normal[2] - 1.0).abs() < NEAR,
+        "{found:?}"
+    );
+}
+
 /// Points at random in a flat box, and in a cube, where many ways compete: none of 20,000 ways the
 /// planes can face is narrower than the answer.
 #[test]

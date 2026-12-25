@@ -113,7 +113,17 @@ pub fn least_width(
             .collect();
         let (at_least, facing) = match &turn {
             Some(turn) => turn.least_of_few(&few, normal),
-            None => least_of_few(&few).ok_or(NoWidth::OnOneLine)?,
+            None => match least_of_few(&few) {
+                Some(least) => least,
+                // The few are on one line: the point farthest from it settles whether all are.
+                None => match farthest_off_line(&points, &few) {
+                    Some(i) if !chosen.contains(&i) => {
+                        chosen.push(i);
+                        continue;
+                    }
+                    _ => return Err(NoWidth::OnOneLine),
+                },
+            },
         };
         let facing = if dot(facing, normal) < 0.0 {
             scaled(facing, -1.0)
@@ -187,6 +197,22 @@ fn width_below(points: &[[f64; 3]], direction: [f64; 3], limit: f64) -> Option<f
         }
     }
     (far >= near).then_some(far - near)
+}
+
+/// The one of `points` farthest from the line the points `on` lie on; `None` when those are all one
+/// point.
+fn farthest_off_line(points: &[[f64; 3]], on: &[[f64; 3]]) -> Option<usize> {
+    let longest = |a: &[f64; 3], b: &[f64; 3]| length(*a).total_cmp(&length(*b));
+    let (from, along) = (*on.first()?, lines_between(on).into_iter().max_by(longest)?);
+    let along = unit(along)?;
+    let off = |p: &[f64; 3]| length(cross(sub(*p, from), along));
+    let farther = |a: &(usize, f64), b: &(usize, f64)| a.1.total_cmp(&b.1);
+    points
+        .iter()
+        .map(off)
+        .enumerate()
+        .max_by(farther)
+        .map(|(i, _)| i)
 }
 
 /// The lines from each point to each later one.
