@@ -234,6 +234,13 @@ fn a_chamfer_along_a_patched_rim_builds_between_the_sizes_that_did() {
         assert!((volume - want).abs() < within, "{distance} mm: {volume} for {want}");
         assert_eq!(faces, 19, "{distance} mm");
     }
+    // Two distances, and a distance and an angle, refused too: the volumes follow the same way from
+    // 0.2 to 0.7 and 2.4 to 3 times 0.8 x 0.6 mm, and from 0.09 to 0.252 mm at 60 degrees.
+    for (sizes, want) in [(json!({"distance": 0.8, "distance2": 0.6}), 32050.31378), (json!({"distance": 0.36, "angle": 60}), 32055.9318)] {
+        let (volume, faces) = on_the_patched_rim(&mut s, "solid.chamfer", &pick, &sizes);
+        assert!((volume - want).abs() < 1e-3, "{sizes}: {volume} for {want}");
+        assert_eq!(faces, 19, "{sizes}");
+    }
     // Part of the chain, three edges picked one by one: refused at 0.6 mm too, and built up to
     // 0.45 mm. Its volume follows from the ones at 0.1 to 0.4 mm the same way.
     let middle = [[199.63968, 5.49858, -19.0], [202.47505, 20.18541, -16.25163], [203.81821, 34.93566, -13.43503]];
