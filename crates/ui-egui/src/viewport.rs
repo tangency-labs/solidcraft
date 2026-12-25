@@ -8893,12 +8893,7 @@ fn section_preview_state(app: &SolveApp, d: &crate::dialogs::Dialog) -> solidcra
     }
     #[cfg(test)]
     app.viewport.section_previews.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let mut scratch = app.session.scratch();
-    scratch.set_section_state(on_show.clone());
-    let state = match scratch.execute("inspect.section", &p) {
-        Ok(_) => scratch.section_state(),
-        Err(_) => on_show.clone(),
-    };
+    let state = app.session.section_preview(on_show.clone(), &p);
     if let Ok(mut kept) = app.viewport.section_preview.lock() {
         *kept = Some(SectionPreview::new(app, p, on_show, state.clone()));
     }

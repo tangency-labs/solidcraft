@@ -178,7 +178,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sign?: bool (the app's own Save only: sign the save with GnuPG, appending a provenance record; container only; a script or agent is refused); ",
             "signing_key?: fingerprint or user id (default: GnuPG's default signing key) → signature: {method, fingerprint, user_id?} when signed; ",
             "also_export?: [stl|3mf|step] (once the design is written, also export it beside the design file with the same base name, part.sc → part.stl, part.3mf, part.step, as file.export with nothing selected and its default options; an existing file of that name is replaced, each written atomically; default: the design's own choice, its `also_export` property set in Design Properties or with document.metadata.set, none when it has none; [] writes none; an export that fails does not fail the save → also_exported: [{format, path, error?}]; a design with no bodies writes none); ",
-            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise",
+            "→ print_faces_left_out: the bodies the design shows, by their shown names, whose print faces the file was written without, because they are not kept (the app's Keep print faces preference, off by default; the design keeps them); empty otherwise; drawings_moved_in as file.save_as",
         )),
     CommandSpec::new("file.save_as", "Save As", crate::checked!("file.save_as", save_as)).any_part()
         .icon("save")
@@ -196,7 +196,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "preview?: bool (saved display meshes, default: false); ",
             "overwrite?: bool (as file.save, when `path` is the design's own file); ",
             "sign?: bool and signing_key? (as file.save, and likewise only from the app's own Save); ",
-            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save",
+            "also_export?: [stl|3mf|step] (as file.save: also export the design beside the new file, part.sc → part.stl, part.3mf, part.step; default: the design's own also_export property → also_exported) → print_faces_left_out as file.save; drawings_moved_in: the drawings the design kept in drawing files (.scdwg), by name, when it is saved to another file: the new file holds them itself, and the drawing files are not changed and still draw the original",
         )),
     CommandSpec::new("file.package", "Package", crate::checked!("file.package", package)).any_part()
         .icon("save")
@@ -496,7 +496,17 @@ pub(super) fn import_cache() -> Option<solidcraft_io::ImportCache> {
 /// kernel and the evaluation source are the same, even when the file kept no model cache. For the
 /// app and the CLI at start, after the kernel is chosen; `SOLIDCRAFT_NO_MODEL_CACHE` keeps none.
 pub fn use_step_import_store() {
-    let store = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none()).and_then(|cache| cache.step_store());
+    let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none());
+    let store = cache.as_ref().and_then(solidcraft_io::ImportCache::step_store);
+    #[cfg(not(target_arch = "wasm32"))]
+    if store.is_some()
+        && let Some(cache) = cache
+    {
+        // Drop dead earlier-build entries in `imports/` without blocking startup (#35637).
+        let _ = std::thread::Builder::new().name("import-cache-prune".into()).spawn(move || {
+            let _ = cache.prune_stale();
+        });
+    }
     solidcraft_kernel::set_import_store(store);
 }
 
@@ -2852,7 +2862,7 @@ impl OpenedEvaluation {
         if has_model {
             return None;
         }
-        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS);
+        let cache = import_cache().filter(|_| solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none())?.within(OPENED_DESIGNS).keep_other_builds();
         let file = super::design_link::absolute(std::path::Path::new(path));
         let key = solidcraft_io::ImportCache::design_key(content?, &file.to_string_lossy());
         let (model, current) = match cache.read_design(&key) {
@@ -3348,7 +3358,7 @@ fn default_name_for(name: &str, path: &str) -> Option<String> {
 /// a borrowed one — taken from the file it was saved as before (#1710), from a sample, or from
 /// a file that stored another design's name — follows a Save As to the new file's name, so
 /// after Save As the open design *is* the new file (#4907). A plain Save to the same file
-/// never renames.
+/// never renames, however its path is spelt (`dir/./part.sc`, #27594).
 fn saved_name(name: &str, old_path: Option<&str>, path: &str, user_named: bool) -> Option<String> {
     if let Some(stem) = default_name_for(name, path) {
         return Some(stem);
@@ -3358,7 +3368,8 @@ fn saved_name(name: &str, old_path: Option<&str>, path: &str, user_named: bool) 
     }
     let stem = |p: &str| std::path::Path::new(p).file_stem().map(|x| x.to_string_lossy().trim().to_string()).filter(|x| !x.is_empty());
     let new = stem(path)?;
-    (old_path != Some(path) && name.trim() != new).then_some(new)
+    let own_file = old_path.is_some_and(|old| solidcraft_io::vfs::same_path_text(old, path));
+    (!own_file && name.trim() != new).then_some(new)
 }
 
 /// Rename the design, and the undo and redo states that still carry the old name, so undo
@@ -3712,7 +3723,8 @@ fn host_saving(s: &Session) -> bool {
 /// version the design replaces (its `.bak`). Worked out before anything is written, since the
 /// `.bak` can replace a link one of them is. `None` when a link can't be followed.
 pub(super) fn files_to_write(s: &Session, path: &str) -> Option<Vec<std::path::PathBuf>> {
-    let drawings = s.drawing_files.iter().filter(|(id, _)| s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
+    let writes = s.writes_drawing_files(path);
+    let drawings = s.drawing_files.iter().filter(|(id, _)| writes && s.doc.drawing(**id).is_some()).map(|(_, file)| file.as_str());
     let mut files = Vec::new();
     for given in drawings.chain([path]) {
         let given = std::path::Path::new(given);
@@ -3873,6 +3885,8 @@ fn write_bytes(
     let host_save = host_saving(s);
     // What a host writes later is not known here: every cached digest is forgotten.
     let to_write = if host_save { None } else { files_to_write(s, path) };
+    // Another file than the one the drawing files draw: they stay the original's.
+    let to_another_file = !s.drawing_files.is_empty() && !s.writes_drawing_files(path);
     // The drawings kept in files of their own go first: a drawing file that can't be written
     // stops the save, so the design's file never leaves out a drawing that is nowhere.
     if !host_save {
@@ -3891,6 +3905,12 @@ fn write_bytes(
         })?
     };
     super::component_link::forget_file_digests(measure_written(to_write).as_deref());
+    // The new file holds the drawings from now on.
+    let mut drawings_moved_in = Vec::new();
+    if to_another_file {
+        let files = std::mem::take(&mut s.drawing_files);
+        drawings_moved_in.extend(files.keys().filter_map(|id| s.doc.drawing(*id)).map(|drawing| drawing.name.clone()));
+    }
     s.path = Some(path.to_string());
     s.disk = disk;
     s.read_only = false;
@@ -3914,6 +3934,7 @@ fn write_bytes(
         warnings: cache_not_saved.as_ref().filter(|_| s.active_sketch.is_none()).map(|message| vec![message.clone()]),
         link_warning: None,
         cache_not_saved,
+        drawings_moved_in,
         // The file's copy left them out (`design_at`); the session keeps them (#11512).
         print_faces_left_out: if s.keep_print_faces { Vec::new() } else { super::print_face::bodies_with_print_faces(s) },
         not_kept: None,
@@ -4470,9 +4491,13 @@ impl Session {
         if !self.linked_bodies {
             super::component_link::leave_out_linked_bodies(&mut design, &self.doc, self.path.as_deref());
         }
-        // A drawing kept in a drawing file of its own is written there, not here. A browser's
-        // save writes the design alone, so the design keeps it there.
-        if !host_saving(self) && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id)) {
+        // A drawing kept in a drawing file of its own is written there, not here, unless this is
+        // a copy saved to another file. A browser's save writes the design alone, so the design
+        // keeps it there.
+        if !host_saving(self)
+            && path.is_none_or(|path| self.writes_drawing_files(path))
+            && design.drawings.iter().any(|d| self.drawing_files.contains_key(&d.id))
+        {
             design.to_mut().drawings.retain(|d| !self.drawing_files.contains_key(&d.id));
         }
         // The kernel route it is saved on, when not all solidcore (`kernel_stamp`): what the
@@ -4521,6 +4546,10 @@ impl Session {
                 self.doc = done.doc.clone();
                 self.refresh();
             }
+        }
+        // Saved to another file: the drawing files stay the original's, as in the save itself.
+        if done.path.as_deref().is_some_and(|path| !self.writes_drawing_files(path)) {
+            self.drawing_files.clear();
         }
         self.path.clone_from(&done.path);
         self.disk = done.disk;
@@ -5733,7 +5762,13 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad(cmd, "`options` applies to formats an exporter plugin writes"));
     }
-    let format = Format::from_name(named.unwrap_or(path))?;
+    let format = match Format::from_name(named.unwrap_or(path)) {
+        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
+        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
+            return Err(bad(cmd, no_extension(path)));
+        }
+        format => format?,
+    };
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
     // rather than ignored.
     if format == Format::USD
@@ -5841,6 +5876,15 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     export_to_stamped(s, cmd, path, format, &bodies, &parts, quality, hierarchy(p, cmd, format)?, stamp, instance_suffix)
+}
+
+/// What `file.export` says of a path with no file extension (a folder, `part`, `part.`): the
+/// format is not known. Before, it said `unsupported format` and named the whole path, or the
+/// end of a folder's name (`my.dir/part` gave `dir/part`), as the format.
+fn no_extension(path: &str) -> String {
+    format!(
+        "`{path}` has no file extension, so the format is not known: give a file name ending .stl, .obj, .step, .igs, .3mf, .glb, .usd or .3dm, or name the format with `format`"
+    )
 }
 
 /// `hierarchy` (GLB only, not read for the other formats): true, the default, writes each
@@ -7293,6 +7337,26 @@ mod tests {
         }
         assert!(std::path::Path::new(&at("five/six/part.mtl")).is_file(), "the OBJ's material library is beside it");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path with no file extension says so, rather than naming the path (or the end of a folder's
+    /// name) as an unsupported format; an extension that is not one still names it.
+    #[test]
+    fn an_export_path_without_an_extension_says_it_has_none() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut wrong = Vec::new();
+        for path in ["part", "out/my.dir/part", "out/my.dir/", "out\\my.dir\\", "part.", "/"] {
+            let err = s.execute("file.export", &json!({"path": path})).unwrap_err().to_string();
+            if !err.contains(&format!("`{path}` has no file extension")) || err.contains("unsupported format") {
+                wrong.push(format!("{path}: {err}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+        let err = s.execute("file.export", &json!({"path": "part.xyz"})).unwrap_err().to_string();
+        assert!(err.contains("unsupported format `xyz`"), "{err}");
+        let err = s.execute("file.export", &json!({"path": "part", "format": "xyz"})).unwrap_err().to_string();
+        assert!(err.contains("unsupported format `xyz`"), "{err}");
     }
 
     /// File > Revert to Saved without a dialog (#16629): the design is read again from its file,
@@ -8812,6 +8876,34 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("file.export", &json!({"path": path("part.obj"), "hierarchy": "yes"})).unwrap();
         assert!(std::fs::metadata(path("part.obj")).is_ok_and(|m| m.len() > 0));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A see-through body exported as 3MF comes back see-through: the alpha the export writes
+    /// is read as the body's opacity. An opaque body gets no appearance of its own.
+    #[test]
+    fn a_see_through_body_comes_back_see_through_from_3mf() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-3mf-alpha-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pane.3mf").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 2, "body_name": "Pane"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 2, "corner": [20, 0, 0], "body_name": "Frame", "operation": "new_body"}))
+            .unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Pane"], "color": "#2040c0", "opacity": 0.5})).unwrap();
+        s.execute("appearance.assign", &json!({"bodies": ["Frame"], "color": "#ff0000"})).unwrap();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+
+        let mut t = Session::default();
+        t.execute("file.insert_mesh", &json!({"path": path})).unwrap();
+        let pane = t.doc.appearances.bodies.get("Pane").cloned();
+        assert_eq!(pane.map(|l| (l.color, (l.opacity * 100.0).round())), Some(([32, 64, 192], 50.0)));
+        assert!(!t.doc.appearances.bodies.contains_key("Frame"), "{:?}", t.doc.appearances.bodies);
+        // And the imported design writes it see-through again.
+        t.execute("file.export", &json!({"path": path})).unwrap();
+        let (read, _) = solidcraft_io::read_3mf(&std::fs::read(&path).unwrap()).unwrap();
+        let alpha: Vec<_> = read.iter().map(|o| (o.name.as_str(), (o.transparency * 10.0).round())).collect();
+        assert_eq!(alpha, [("Pane", 5.0), ("Frame", 0.0)]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// #1553, #5296: a GLB material has the look's colour (linear, as glTF's factors are),
@@ -11334,17 +11426,15 @@ Shape { geometry Box { size 2 2 2 } }",
         drop(waiting);
         let mut before: Value = serde_json::from_str(&unsettled).unwrap();
         assert_eq!(before.as_object_mut().unwrap().remove("pieces_named_before"), Some(json!(true)));
-        if let Some(pending) = before["format_pending"].as_array_mut() {
-            pending.retain(|name| name != "join-piece-names-settled");
-            for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
-                let file = dir.path().join(file);
-                std::fs::write(&file, text).unwrap();
-                let mut s = Session::default();
-                let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
-                assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
-                stored(&s);
-                assert!(!s.is_dirty() && s.undo.is_empty());
-            }
+        crate::format_test_util::saved_without(&mut before, "join-piece-names-settled");
+        for (file, text) in [("this-build.json", unsettled), ("the-build-before.json", before.to_string())] {
+            let file = dir.path().join(file);
+            std::fs::write(&file, text).unwrap();
+            let mut s = Session::default();
+            let reply = s.execute("doc.open", &json!({"path": file})).unwrap();
+            assert_eq!(reply["warnings"].to_string().matches("check that Mv, made on one of them").count(), 1, "{reply}");
+            stored(&s);
+            assert!(!s.is_dirty() && s.undo.is_empty());
         }
         let hub = on_the_hub(&opened);
         let again = dir.path().join("again.json");
@@ -13251,6 +13341,16 @@ Shape { geometry Box { size 2 2 2 } }",
         // version before #1710): Save As names the design after the new file, while a plain
         // Save to the file it has leaves the name alone.
         let odd = dir.join("renamed.solidcraft");
+        // The same file spelled another way is still the file it has (#27594).
+        let alias = format!("{}/./renamed.solidcraft", dir.display());
+        let kept = ["file.save", "file.save_as"].map(|command| {
+            std::fs::write(&odd, solidcraft_io::write_design(&Document::new("Sample Plate")).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path":odd})).unwrap();
+            s.execute(command, &json!({"path":alias,"overwrite":true})).unwrap();
+            (command, s.doc.name.clone())
+        });
+        assert_eq!(kept, ["file.save", "file.save_as"].map(|command| (command, "Sample Plate".to_string())), "saved to its own file as {alias}");
         std::fs::write(&odd, solidcraft_io::write_design(&Document::new("Sample Plate")).unwrap()).unwrap();
         let mut s = Session::default();
         s.execute("doc.open", &json!({"path":odd})).unwrap();
