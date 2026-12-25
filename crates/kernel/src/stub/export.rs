@@ -47,6 +47,14 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
     refused("STEP export")
 }
 
+/// Products and their placements as STEP text, each product with the semantic PMI on its own bodies.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn step_export_products_with_pmi(products: &[ExportProduct], root: usize, header: &StepHeader, pmi: &[StepPmi]) -> Result<String> {
+    refused("STEP export")
+}
+
 /// Bodies as IGES text.
 ///
 /// # Errors
@@ -97,6 +105,7 @@ mod tests {
         let header = StepHeader::default();
         assert!(step_export_bodies(&[], &header).is_err_and(|e| e.to_string().contains(NO_KERNEL)));
         assert!(step_export_products(&[], 0, &header).is_err());
+        assert!(step_export_products_with_pmi(&[], 0, &header, &[]).is_err());
         assert!(step_export_bodies_with_pmi(&[], &header, |_, _| String::new(), &StepPmi::default()).is_err());
         assert!(iges_export_bodies(&[], &header).is_err());
         assert!(iges_to_step_bytes(b"", &|_| String::new()).is_err_and(|e| e.contains(NO_KERNEL)));

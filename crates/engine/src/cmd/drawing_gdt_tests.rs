@@ -1376,6 +1376,21 @@ fn two_part_fixture() -> (Session, [u64; 2]) {
     (s, planes)
 }
 
+/// On each of [`two_part_fixture`]'s planes: datum A on the bottom face of its part, and a
+/// parallelism frame on the top face that names it. The frames' ids.
+fn own_datum_frames(s: &mut Session, planes: [u64; 2]) -> [u64; 2] {
+    [(planes[0], 5), (planes[1], 105)].map(|(plane, x)| {
+        run(s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [x, 5, 0]}, "at": [x, -5], "letters": "A"}));
+        run(
+            s,
+            "annotation.frame.add",
+            json!({"plane": plane, "controls": {"face": [x, 5, 10]}, "at": [x, 45], "characteristic": "parallelism", "tolerance_mm": 0.2, "datums": [{"letters": "A"}]}),
+        )["id"]
+            .as_u64()
+            .unwrap()
+    })
+}
+
 /// Exports `s` to STEP with PMI: the reply's `pmi` and the file's text.
 fn export_pmi(s: &mut Session, mut params: Value) -> (Value, String) {
     let dir = std::env::temp_dir().join(format!("solidcraft-pmi-parts-{}-{:?}", std::process::id(), std::thread::current().id()));
@@ -1430,16 +1445,7 @@ fn parallelism_ties(text: &str) -> Vec<(String, Vec<String>, Vec<(String, String
 #[test]
 fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum() {
     let (mut s, planes) = two_part_fixture();
-    let frames = [(planes[0], 5), (planes[1], 105)].map(|(plane, x)| {
-        run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [x, 5, 0]}, "at": [x, -5], "letters": "A"}));
-        run(
-            &mut s,
-            "annotation.frame.add",
-            json!({"plane": plane, "controls": {"face": [x, 5, 10]}, "at": [x, 45], "characteristic": "parallelism", "tolerance_mm": 0.2, "datums": [{"letters": "A"}]}),
-        )["id"]
-            .as_u64()
-            .unwrap()
-    });
+    let frames = own_datum_frames(&mut s, planes);
     let plane_face = |body: &str| (body.to_owned(), "PLANE".to_owned());
     let (pmi, text) = export_pmi(&mut s, json!({"visible_only": true}));
     assert_eq!(parallelism_ties(&text), [(frames[0].to_string(), vec!["BodyA".to_owned()], vec![plane_face("BodyA")])], "{text}");
@@ -1491,6 +1497,128 @@ fn step_export_with_pmi_never_ties_a_tolerance_to_another_components_datum_on_a_
     assert_eq!((pmi["datums"].as_u64(), pmi["tolerances"].as_u64(), pmi["dimensions"].as_u64()), (Some(1), Some(1), Some(2)), "{pmi}");
     let left_out = format!("∥ frame {} on Top: it names datum A of its own component", frames[1]);
     assert!(pmi["not_written"].as_array().unwrap().iter().any(|line| line.as_str().unwrap().starts_with(&left_out)), "{pmi}");
+}
+
+/// How many products, placements, solids, datums and geometric tolerances a STEP file has.
+fn tree_counts(text: &str) -> [usize; 5] {
+    let ex = solidcraft_kernel::api::record::step::p21::parse(text).unwrap();
+    ["PRODUCT", "NEXT_ASSEMBLY_USAGE_OCCURRENCE", "MANIFOLD_SOLID_BREP", "DATUM", "PARALLELISM_TOLERANCE"]
+        .map(|kind| ex.entities.values().filter(|e| e.name() == kind).count())
+}
+
+/// `text` is `plain`, the same export without PMI, with records added after its last: the same
+/// products, names, placements and bodies.
+fn assert_only_adds_pmi(text: &str, plain: &str) {
+    let end = plain.rfind("ENDSEC;").unwrap();
+    assert!(text[..end] == plain[..end] && text.ends_with(&plain[end..]), "{plain}\n----\n{text}");
+}
+
+/// The file `file.export_step` writes for `s` without PMI.
+fn export_plain(s: &mut Session, mut params: Value) -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Parts.step");
+    params["path"] = json!(path);
+    run(s, "file.export_step", params);
+    std::fs::read_to_string(&path).unwrap()
+}
+
+/// #36565: PartA and PartB, PartB placed twice, each part with a datum A and a tolerance to it.
+/// The export with PMI is the assembly the export without it writes, and both requirements are in
+/// it, once, each on its own part and with its own part's datum A. The solids and requirements read
+/// back. `visible_only` still writes the one flat part it wrote before.
+#[test]
+fn step_export_with_pmi_keeps_the_component_tree() {
+    let (mut s, planes) = two_part_fixture();
+    let frames = own_datum_frames(&mut s, planes);
+    run(&mut s, "occurrence.copy", json!({"component": "PartB", "translate": [0, 100, 0]}));
+    let plain = export_plain(&mut s, json!({}));
+    assert_eq!(tree_counts(&plain), [3, 3, 2, 0, 0]);
+    let (pmi, text) = export_pmi(&mut s, json!({}));
+    assert_eq!(tree_counts(&text), [3, 3, 2, 2, 2]);
+    assert_eq!(pmi, json!({"datums": 2, "tolerances": 2, "dimensions": 0}));
+    assert_only_adds_pmi(&text, &plain);
+    let own = |frame: u64, body: &str| (frame.to_string(), vec![body.to_owned()], vec![(body.to_owned(), "PLANE".to_owned())]);
+    assert_eq!(parallelism_ties(&text), [own(frames[0], "BodyA"), own(frames[1], "BodyB")], "{text}");
+    let read = solidcraft_kernel::step_import(&text).unwrap();
+    assert!(read.bodies.len() == 3 && read.warnings.is_empty(), "{:?}", read.warnings);
+    let back = solidcraft_kernel::step_read_pmi(&text, &read.bodies).unwrap();
+    assert!(back.not_read.is_empty(), "{:?}", back.not_read);
+    assert_eq!(back.pmi.datums.iter().map(|d| d.label.as_str()).collect::<Vec<_>>(), ["A", "A"]);
+    assert_eq!(back.pmi.tolerances.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), frames.map(|f| f.to_string()));
+
+    let (pmi, flat) = export_pmi(&mut s, json!({"visible_only": true}));
+    assert_eq!((tree_counts(&flat), pmi["not_written"].as_array().map(Vec::len)), ([1, 0, 3, 1, 1], Some(2)), "{pmi}");
+    // What needs a flat file, or repeats a part, is still refused without `bodies`.
+    for params in [json!({"persistent_face_names": true}), json!({"face_names": {"BodyA": {"F2:top": "seat"}}}), json!({"structure": "products"})] {
+        let mut params = params;
+        params["path"] = json!("never-written.step");
+        params["pmi"] = json!(true);
+        refused(&mut s, "file.export_step", params);
+    }
+}
+
+/// #36565 in a nested assembly: PartB is placed in a unit twice, once turned. With and without PMI
+/// the whole design and the unit alone (`structure: component`) are the same assembly, and each
+/// requirement is in both files once.
+#[test]
+fn step_export_with_pmi_keeps_a_nested_assembly_with_a_turned_part() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Unit"}));
+    run(&mut s, "component.create", json!({"name": "Pin", "parent": "Unit"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 30, "body_name": "PinBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let pin = s.doc.components.iter().find(|c| c.name == "Pin").unwrap().id;
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": pin, "on": {"view": "top"}}))["plane"].clone();
+    run(&mut s, "annotation.datum.add", json!({"plane": plane, "controls": {"face": [5, 5, 0]}, "at": [0, -5]}));
+    run(
+        &mut s,
+        "annotation.frame.add",
+        json!({"plane": plane, "controls": {"face": [5, 5, 30]}, "at": [0, 45], "characteristic": "parallelism", "tolerance_mm": 0.02, "datums": [{"letters": "A"}]}),
+    );
+    let copy = run(&mut s, "occurrence.copy", json!({"component": "Pin", "parent": "Unit", "translate": [50, 0, 0]}))["occurrence"].clone();
+    run(&mut s, "occurrence.move", json!({"occurrence": copy, "axis": [1, 0, 0], "angle": "90 deg"}));
+    for (params, products, placements) in [(json!({}), 3, 3), (json!({"structure": "component"}), 2, 2)] {
+        let plain = export_plain(&mut s, params.clone());
+        let (pmi, text) = export_pmi(&mut s, params.clone());
+        assert_eq!(tree_counts(&text), [products, placements, 1, 1, 1], "{params}");
+        assert_eq!(pmi, json!({"datums": 1, "tolerances": 1, "dimensions": 0}), "{params}");
+        assert_only_adds_pmi(&text, &plain);
+    }
+}
+
+/// #36565: what reaches another component is listed with the body it is on, and is on neither part.
+/// On a plane of the design: a datum on PartA, PartB's parallelism to it and the distance between
+/// the two. On a plane of PartA: a flatness of PartB's top. PartA's own flatness is written.
+#[test]
+fn step_export_with_pmi_lists_what_reaches_another_component() {
+    let (mut s, planes) = two_part_fixture();
+    let root = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}, "name": "Fit"}))["plane"].as_u64().unwrap();
+    run(&mut s, "annotation.datum.add", json!({"plane": root, "controls": {"face": [5, 5, 0]}, "at": [0, -5]}));
+    let mut frame = |plane: u64, x: i64, characteristic: &str, datums: Value| {
+        let controls = json!({"face": [x, 5, 10]});
+        let params =
+            json!({"plane": plane, "controls": controls, "at": [x, 45], "characteristic": characteristic, "tolerance_mm": 0.2, "datums": datums});
+        run(&mut s, "annotation.frame.add", params)["id"].as_u64().unwrap()
+    };
+    let between = frame(root, 105, "parallelism", json!([{"letters": "A"}]));
+    let strayed = frame(planes[0], 105, "flatness", json!([]));
+    let own = frame(planes[0], 5, "flatness", json!([]));
+    let ends = json!([{"edge": [40, 5, 10], "body": "BodyA"}, {"edge": [100, 5, 10], "body": "BodyB"}]);
+    run(&mut s, "sketch.dimension", json!({"sketch": root, "entities": ends, "text_at": [70, 50]}));
+    let gap = s.doc.annotations.plane(root).unwrap().sketch.constraints.iter().find(|c| c.kind.is_dimension()).unwrap().id.clone();
+    let (pmi, text) = export_pmi(&mut s, json!({}));
+    let on = |body: &str, part: &str| format!("it is on body `{body}` of {part}; a requirement on another component's body is not written yet");
+    assert_eq!(
+        pmi,
+        json!({"datums": 0, "tolerances": 1, "dimensions": 0, "not_written": [
+            format!("PartA: ⏥ frame {strayed} on Top: {}", on("BodyB", "PartB")),
+            format!("the design: datum A on Fit: {}", on("BodyA", "PartA")),
+            format!("the design: ∥ frame {between} on Fit: {}", on("BodyB", "PartB")),
+            format!("the design: dimension {gap} on Fit: {}", on("BodyA", "PartA")),
+        ]})
+    );
+    assert_eq!((tree_counts(&text), text.matches("SHAPE_ASPECT(").count()), ([3, 2, 2, 0, 0], 1), "{text}");
+    assert!(text.contains(&format!("FLATNESS_TOLERANCE('{own}',")), "{text}");
 }
 
 /// RFC 0025 S3: `file.export_step {pmi: true}` writes an angle between two projected model edges

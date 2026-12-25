@@ -1,6 +1,11 @@
-//! Model annotations (RFC 0025) as AP242 semantic PMI for a flat STEP export: which datum and
-//! which frame becomes which record. The kernel's STEP writer writes the entities
-//! (`solidcraft_kernel::step_export_bodies_with_pmi`).
+//! Model annotations (RFC 0025) as AP242 semantic PMI for a STEP export: which datum and which
+//! frame becomes which record. The kernel's STEP writer writes the entities
+//! (`solidcraft_kernel::step_export_bodies_with_pmi` for a flat file,
+//! `solidcraft_kernel::step_export_products_with_pmi` for a component tree).
+//!
+//! In a component tree ([`step_pmi_by_component`]) each component's annotations are written on its
+//! own part, with its own datum letters, once however often it is placed. One that reaches another
+//! component, or one placed copy, is listed with why.
 //!
 //! - A datum on a face, or on a Ø or R dimension's cylinder, cone or sphere, becomes a datum
 //!   feature and its datum.
@@ -18,11 +23,13 @@
 //! - A datum or a frame on a model edge is written on that edge's `EDGE_CURVE`.
 //! - Not written yet, each listed with why: a frame on a dimension
 //!   that is not a Ø or R of a model circle, a projected zone, annotations on parts placed in an
-//!   assembly, a datum whose letter another component's datum took (the file holds each letter
-//!   once), frames naming a datum of their component that is not written, frames the standard's
+//!   assembly, in a flat file a datum whose letter another component's datum took (one part holds
+//!   each letter once), frames naming a datum of their component that is not written, frames the standard's
 //!   grammar refuses,
 //!   an angle from the sketch's own axes, arc sweeps and other dimension kinds, distances from a circle's centre, counts
 //!   of like features, a basic dimension with a tolerance, and a fit between two classes.
+
+use std::collections::HashMap;
 
 use solidcraft_doc::ModelBody;
 use solidcraft_doc::annotations::{AnnotationPlane, Annotations, ModelControls, annotated_face};
@@ -430,4 +437,107 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
     report.tolerances = pmi.tolerances.len();
     report.dimensions = pmi.dimensions.len();
     (pmi, report)
+}
+
+/// The parts of a component tree that PMI goes on.
+pub(crate) struct Tree<'a> {
+    /// The exact bodies of each component in the file, in export order, in the component's frame.
+    pub(crate) bodies: HashMap<u64, Vec<&'a ModelBody>>,
+    /// The component each body of the design belongs to, by body name.
+    pub(crate) owners: HashMap<&'a str, u64>,
+    pub(crate) doc: &'a solidcraft_doc::Document,
+}
+
+/// What a report calls `component`, whose datum letters are its own: its name, or `the design` for
+/// what belongs to no component.
+pub fn pmi_component(doc: &solidcraft_doc::Document, component: u64) -> String {
+    match doc.components.iter().find(|c| c.id == component) {
+        Some(c) => c.name.clone(),
+        None if component == 0 => "the design".into(),
+        None => format!("component {component}"),
+    }
+}
+
+impl Tree<'_> {
+    /// Why what `controls` names on `plane` is not the plane's own component's alone: it is on
+    /// another component's body, or on one placed copy of a part.
+    fn reaches_out(&self, plane: &AnnotationPlane, controls: &ModelControls) -> Option<String> {
+        // Each body it is on, and whether as one placed copy.
+        let on: Vec<(&str, bool)> = match controls {
+            ModelControls::Face { face, .. } => vec![(&face.body, !face.path.is_empty())],
+            ModelControls::Edge { edge, .. } => vec![(&edge.body, !edge.path.is_empty())],
+            ModelControls::Dimension { constraint } => {
+                let c = plane.sketch.constraints.iter().find(|c| c.id == *constraint)?;
+                let links = plane.sketch.constraint_links(&c.kind);
+                links.into_iter().flat_map(|l| l.source.bodies().into_iter().map(|b| (b, l.placement.is_some()))).collect()
+            }
+        };
+        let elsewhere = on.iter().find_map(|(body, _)| self.owners.get(body).filter(|owner| **owner != plane.component).map(|owner| (body, owner)));
+        if let Some((body, owner)) = elsewhere {
+            return Some(format!(
+                "it is on body `{body}` of {}; a requirement on another component's body is not written yet",
+                pmi_component(self.doc, *owner)
+            ));
+        }
+        on.iter()
+            .find(|(_, copy)| *copy)
+            .map(|(body, _)| format!("it is on one placed copy of `{body}`; a requirement on one copy is not written yet"))
+    }
+}
+
+/// Takes every datum, frame and dimension `why_not` has a reason against off `plane`, with a line
+/// for each.
+fn take_off(plane: &mut AnnotationPlane, why_not: impl Fn(&AnnotationPlane, &ModelControls) -> Option<String>) -> Vec<String> {
+    let whole = plane.clone();
+    let mut lines = Vec::new();
+    let mut keeps = |what: String, controls: &ModelControls| match why_not(&whole, controls) {
+        Some(why) => {
+            lines.push(format!("{what} on {}: {why}", whole.name));
+            false
+        }
+        None => true,
+    };
+    plane.datums.retain(|d| keeps(format!("datum {}", d.letters), &d.controls));
+    plane.frames.retain(|f| keeps(format!("{} frame {}", f.characteristic.text(), f.id), &f.controls));
+    plane
+        .sketch
+        .constraints
+        .retain(|c| !c.kind.is_dimension() || keeps(format!("dimension {}", c.id), &ModelControls::Dimension { constraint: c.id.clone() }));
+    lines
+}
+
+/// The PMI of each component of `tree` for `annotations`, on that component's own bodies as
+/// [`step_pmi`] writes it, and the report of all of them: each annotation is counted once, and each
+/// line of what is left out names its component.
+pub(crate) fn step_pmi_by_component(annotations: &Annotations, units: &str, tree: &Tree) -> (HashMap<u64, StepPmi>, PmiReport) {
+    let mut written = HashMap::new();
+    let mut report = PmiReport::default();
+    let mut components: Vec<u64> = Vec::new();
+    for plane in &annotations.planes {
+        if !components.contains(&plane.component) {
+            components.push(plane.component);
+        }
+    }
+    for component in components {
+        let mut own = Annotations {
+            standards: annotations.standards.clone(),
+            planes: annotations.planes.iter().filter(|p| p.component == component).cloned().collect(),
+        };
+        let bodies = tree.bodies.get(&component);
+        let mut lines = Vec::new();
+        for plane in &mut own.planes {
+            lines.extend(take_off(plane, |plane, controls| {
+                let out = tree.reaches_out(plane, controls);
+                out.or_else(|| bodies.is_none().then(|| "its component is not in the export".to_owned()))
+            }));
+        }
+        let (pmi, of) = step_pmi(&own, units, bodies.map(Vec::as_slice).unwrap_or_default());
+        report.datums += of.datums;
+        report.tolerances += of.tolerances;
+        report.dimensions += of.dimensions;
+        let name = pmi_component(tree.doc, component);
+        report.not_written.extend(lines.into_iter().chain(of.not_written).map(|line| format!("{name}: {line}")));
+        written.insert(component, pmi);
+    }
+    (written, report)
 }

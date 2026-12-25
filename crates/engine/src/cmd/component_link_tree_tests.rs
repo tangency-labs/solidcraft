@@ -1367,6 +1367,41 @@ fn no_command_puts_this_designs_work_into_a_component_a_link_keeps() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #36565: a subassembly posed differently in two places is two products in a STEP file. Its own
+/// requirement, on a foot it holds beside its parts, is on both of them and counted once, and the
+/// file is otherwise the one written without PMI.
+#[test]
+fn a_requirement_of_a_subassembly_in_two_poses_is_on_both_products_and_counted_once() {
+    let dir = scratch("posed-pmi");
+    let hinge = save_hinge(&dir);
+    let mut design = open(&hinge);
+    run(&mut design, "component.activate", json!({"component": "root"}));
+    run(&mut design, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0], "operation": "new", "body_name": "Foot"}));
+    run(&mut design, "file.save", json!({}));
+    let mut s = Session::default();
+    let top = run(&mut s, "component.insert_design", json!({"path": hinge, "structure": true, "flexible": true}))["component"].as_u64().unwrap();
+    let plane = run(&mut s, "annotation.plane.add", json!({"component": top, "on": {"view": "top"}}))["plane"].clone();
+    let controls = json!({"face": [62, 2, 5]});
+    let frame = json!({"plane": plane, "controls": controls, "at": [60, 20], "characteristic": "flatness", "tolerance_mm": 0.05, "datums": []});
+    run(&mut s, "annotation.frame.add", frame);
+    let copy = run(&mut s, "component.insert_design", json!({"path": hinge, "reuse": true, "translate": [0, 100, 0]}))["occurrence"].clone();
+    run(&mut s, "component.link_mode", json!({"component": top, "occurrence": copy, "flexible": true}));
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    run(&mut s, "joint.drive", json!({"joint": "hinge:2: Hinge", "value": -90}));
+    let file = dir.join("line.step");
+    let mut write = |pmi: bool| {
+        let reply = run(&mut s, "file.export_step", json!({"path": file, "pmi": pmi}));
+        (reply["pmi"].clone(), std::fs::read_to_string(&file).unwrap())
+    };
+    let ((_, plain), (pmi, text)) = (write(false), write(true));
+    assert_eq!(pmi, json!({"datums": 0, "tolerances": 1, "dimensions": 0}));
+    let count = |entity: &str| text.matches(entity).count();
+    assert_eq!(["PRODUCT(", "FLATNESS_TOLERANCE("].map(|e| count(&format!("={e}"))), [5, 2], "the line, two hinges, base and arm: {text}");
+    let end = plain.rfind("ENDSEC;").unwrap();
+    assert!(text[..end] == plain[..end] && text.ends_with(&plain[end..]));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A linked design that has a flexible hinge inside it, saved with the arm a quarter turn up,
 /// shows that way where it is linked: the link keeps the pose the design has for it, and a STEP
 /// assembly has it too.
