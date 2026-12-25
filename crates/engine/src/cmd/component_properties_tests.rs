@@ -1601,10 +1601,232 @@ fn a_body_of_unknown_inertia_keeps_the_total_null_and_reports_the_partial_tensor
         assert_eq!(r["total"][key], Value::Null, "{key}");
     }
     assert_eq!(r["total"]["inertia_about"]["inertia_g_mm2"], Value::Null);
+    // Nor is there a moment about an axis: the known bodies' alone would read as the whole's (#10998).
+    let axis = run(&mut s, "component.properties", json!({"component": component, "about": {"axis": "X"}}));
+    assert_eq!(axis["total"]["inertia_omitted_bodies"], json!(["TinyShell"]), "{axis}");
+    for key in ["moment_g_mm2", "radius_of_gyration_mm"] {
+        assert_eq!(axis["total"]["inertia_about"][key], Value::Null, "{key}");
+    }
     // The cube's own tensor, about the centre of mass of all the closed bodies (the tiny one weighs nothing).
     assert_eq!(r["total"]["inertia_omitted_bodies"], json!(["TinyShell"]), "{r}");
     let each = m * 200.0 / 12.0;
     tensor_close(&r["total"]["partial_inertia_g_mm2"], [[each, 0.0, 0.0], [0.0, each, 0.0], [0.0, 0.0, each]], 1e-9);
     let schema = output_schema_for::<PropertiesResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r} doesn't match {}", schema.as_value());
+}
+
+/// A part of its own holding a 40 × 20 × 10 mm block, one corner at the origin: 10.32 g of the
+/// default material. Its occurrence.
+fn inertia_block(s: &mut Session) -> u64 {
+    let c = run(s, "component.create", json!({"name": "Block", "grounded": false}));
+    run(s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "body_name": "Block"}));
+    run(s, "component.activate", json!({"component": "root"}));
+    c["occurrence"].as_u64().unwrap()
+}
+
+/// The design's moment about `axis` and its radius of gyration.
+fn about_axis(s: &mut Session, axis: Value) -> (f64, f64) {
+    let r = run(s, "component.properties", json!({"component": "root", "about": {"axis": axis}}));
+    let about = &r["total"]["inertia_about"];
+    (about["moment_g_mm2"].as_f64().unwrap(), about["radius_of_gyration_mm"].as_f64().unwrap())
+}
+
+fn near(got: f64, want: f64) {
+    assert!((got - want).abs() <= 1e-9 * want.abs().max(1.0), "{got} != {want}");
+}
+
+/// #10998: a 40 × 20 × 10 mm block of 10.32 g about its bottom edge along X (m (20² + 10²) / 3 =
+/// 1720 g·mm²), about the diagonal of its bottom face (894.4) and about a corner. The values about
+/// the centre of mass stay what they were.
+#[test]
+fn a_blocks_moments_about_its_edge_its_diagonal_and_its_corner_match_the_closed_forms() {
+    let mut s = Session::default();
+    inertia_block(&mut s);
+    let r = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": {"edge": [20, 0, 0]}}}));
+    let total = &r["total"];
+    close(&total["mass_g"], 10.32);
+    tensor_close(&total["inertia_g_mm2"], [[430.0, 0.0, 0.0], [0.0, 1462.0, 0.0], [0.0, 0.0, 1720.0]], 1e-9);
+    let about = &total["inertia_about"];
+    near(about["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+    near(about["radius_of_gyration_mm"].as_f64().unwrap(), (500.0f64 / 3.0).sqrt());
+    assert_eq!(about["axis"]["direction"], json!([1.0, 0.0, 0.0]), "{about}");
+    assert_eq!((&about["axis"]["origin"][1], &about["axis"]["origin"][2]), (&json!(0.0), &json!(0.0)), "{about}");
+    assert!(about.get("point").is_none() && about.get("inertia_g_mm2").is_none(), "{about}");
+
+    // The same line by other names, and the line through the centre of mass along Z.
+    for axis in [json!("X"), json!({"dir": [3, 0, 0]}), json!({"origin": ["2 cm", 0, 0], "dir": [-1, 0, 0]})] {
+        near(about_axis(&mut s, axis).0, 1720.0);
+    }
+    near(about_axis(&mut s, json!({"origin": [20, 10, -7], "dir": [0, 0, 1]})).0, 1720.0);
+    near(about_axis(&mut s, json!({"origin": [20, 10, -7], "dir": [1, 0, 0]})).0, 430.0 + 10.32 * 144.0);
+
+    // The diagonal, either way along it.
+    let (moment, radius) = about_axis(&mut s, json!({"dir": [40, 20, 0]}));
+    near(moment, 894.4);
+    near(radius, (894.4f64 / 10.32).sqrt());
+    assert_eq!(about_axis(&mut s, json!({"dir": [-40, -20, 0]})), (moment, radius));
+
+    // A corner gives the whole tensor, as the same point given in mm does.
+    let point = run(&mut s, "component.properties", json!({"component": "root", "about": [40, 20, 10]}));
+    let diagonal = |a: f64, b: f64| 10.32 * (a * a + b * b) / 3.0;
+    let product = |a: f64, b: f64| -10.32 * a * b / 4.0;
+    let want = [
+        [diagonal(20.0, 10.0), product(40.0, 20.0), product(40.0, 10.0)],
+        [product(40.0, 20.0), diagonal(40.0, 10.0), product(20.0, 10.0)],
+        [product(40.0, 10.0), product(20.0, 10.0), diagonal(40.0, 20.0)],
+    ];
+    tensor_close(&point["total"]["inertia_about"]["inertia_g_mm2"], want, 1e-9);
+    for about in [json!({"point": {"vertex": [40, 20, 10]}}), json!({"point": [40, 20, 10]}), json!({"point": {"point": [40, 20, 10]}})] {
+        let picked = run(&mut s, "component.properties", json!({"component": "root", "about": about}));
+        assert_eq!(picked["total"]["inertia_about"], point["total"]["inertia_about"], "{about}");
+    }
+}
+
+/// #10998: a round face or a circular edge gives its axis; a construction axis or point and a
+/// component's origin give theirs, by name or as a design saves them, and none when suppressed.
+#[test]
+fn inertia_about_a_round_face_and_construction_geometry() {
+    let mut s = Session::default();
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 10, "body_name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": pin["occurrence"], "translate": [30, 0, 0]}));
+    let r = run(&mut s, "component.properties", json!({"component": "root"}));
+    let m = r["total"]["mass_g"].as_f64().unwrap();
+    let origin = format!("o:{}/origin/Z", pin["occurrence"]);
+    for axis in [json!({"face": [38, 0, 5]}), json!({"edge": [30, 8, 10]}), json!(origin), json!({"type": "datum", "datum": origin})] {
+        let (moment, radius) = about_axis(&mut s, axis);
+        near(moment, m * 32.0);
+        near(radius, 32.0f64.sqrt());
+    }
+
+    let axis = run(&mut s, "construct.axis.two_points", json!({"a": {"point": [0, 0, 0]}, "b": {"point": [0, 0, 5]}, "name": "Hinge"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [30, 0, 5]}, "name": "Middle"}));
+    near(about_axis(&mut s, json!("Hinge")).0, m * (32.0 + 900.0));
+    near(about_axis(&mut s, json!({"type": "axis", "feature": axis["feature"]})).0, m * (32.0 + 900.0));
+    for about in [json!({"point": "Middle"}), json!({"point": {"construct_point": "Middle"}}), json!({"point": {"type": "point", "p": [30, 0, 5]}})] {
+        let r = run(&mut s, "component.properties", json!({"component": "root", "about": about}));
+        assert_eq!(r["total"]["inertia_about"]["point"], json!([30.0, 0.0, 5.0]), "{about}");
+        let (got, own) = (tensor(&r["total"]["inertia_about"]["inertia_g_mm2"]), tensor(&r["total"]["inertia_g_mm2"]));
+        near(got[2][2], own[2][2]);
+    }
+    run(&mut s, "timeline.suppress", json!({"features": ["Hinge"], "suppressed": true}));
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": "Hinge"}})).unwrap_err().to_string();
+    assert!(error.contains("`Hinge` is not in the model now"), "{error}");
+}
+
+/// #10998: the moment about a part's own edge stays when the part is moved or turned, captured or
+/// not. An exploded view moves nothing: picks and values stay where the design has the part.
+#[test]
+fn a_moved_and_turned_part_keeps_its_moment_about_its_own_edge() {
+    let mut s = Session::default();
+    let block = inertia_block(&mut s);
+    // A second part for the exploded view, which needs two placements.
+    run(&mut s, "component.create", json!({"name": "Other", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let edge = |s: &mut Session, at: [f64; 3]| {
+        let r = run(s, "occurrence.properties", json!({"occurrence": block, "about": {"axis": {"edge": at}}}));
+        near(r["total"]["inertia_about"]["moment_g_mm2"].as_f64().unwrap(), 1720.0);
+        near(r["total"]["inertia_about"]["radius_of_gyration_mm"].as_f64().unwrap(), (500.0f64 / 3.0).sqrt());
+        r["total"]["inertia_about"]["axis"]["direction"].clone()
+    };
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [300, -70, 25], "capture": false}));
+    assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": block, "translate": [0, 0, 60]}]}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": view}));
+    assert_eq!(edge(&mut s, [320.0, -70.0, 25.0]), json!([1.0, 0.0, 0.0]));
+    run(&mut s, "explode.show", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "translate": [-300, 70, -25]}));
+    // A quarter turn about Z puts the edge along Y.
+    run(&mut s, "occurrence.move", json!({"occurrence": block, "axis": [0, 0, 1], "angle": "90 deg"}));
+    let along = edge(&mut s, [0.0, 20.0, 0.0]);
+    assert!((along[1].as_f64().unwrap() - 1.0).abs() < 1e-12, "{along}");
+}
+
+/// #10998: a part placed twice has every edge twice. A pick is the edge of the placement it lies
+/// on; where an edge of each passes through the point, `body` says which one was picked.
+#[test]
+fn an_edge_picked_on_the_second_placement_is_that_placements() {
+    let mut s = Session::default();
+    let first = inertia_block(&mut s);
+    let component = s.doc.occurrences.iter().find(|o| o.id == first).unwrap().component;
+    let copy = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [100, 0, 0]}));
+    let second = copy["occurrence"].clone();
+    let about = |s: &mut Session, occurrence: Value, axis: Value| {
+        run(s, "occurrence.properties", json!({"occurrence": occurrence, "about": {"axis": axis}}))["total"]["inertia_about"].clone()
+    };
+    // The second one's edge along Y at x = 100: its own part about it, and the first part, whose
+    // centre is 80 mm from it along X.
+    let edge = json!({"edge": [100, 10, 0]});
+    let own = 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0;
+    let got = about(&mut s, second.clone(), edge.clone());
+    near(got["moment_g_mm2"].as_f64().unwrap(), own);
+    assert!((got["axis"]["origin"][0].as_f64().unwrap() - 100.0).abs() < 1e-9, "{got}");
+    near(about(&mut s, json!(first), edge)["moment_g_mm2"].as_f64().unwrap(), 1462.0 + 10.32 * (80.0 * 80.0 + 25.0));
+
+    // Turned and put under the first, so its edge along Y crosses the first one's edge along X.
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [-100, 0, 0]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [20, -10, -10]}));
+    let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(bodies.len(), 2, "{bodies:?}");
+    for (body, along) in bodies.iter().zip([0, 1]) {
+        let got = about(&mut s, json!(first), json!({"edge": [20, 0, 0], "body": body}));
+        assert!((got["axis"]["direction"][along].as_f64().unwrap() - 1.0).abs() < 1e-12, "{body}: {got}");
+    }
+    // The same corner of each part, on the part named.
+    for (body, vertex, found) in [(&bodies[0], [0, 0, 0], true), (&bodies[1], [0, 0, 0], false), (&bodies[1], [20, -10, 0], true)] {
+        let params = json!({"occurrence": first, "about": {"point": {"vertex": vertex, "body": body}}});
+        assert_eq!(s.execute("occurrence.properties", &params).is_ok(), found, "{body} {vertex:?}");
+    }
+}
+
+/// #10998: `about` that finds nothing, or something with no axis, is refused with the reason and
+/// gives no value: never the one about a neighbour.
+#[test]
+fn inertia_about_something_gone_or_without_an_axis_gives_the_reason() {
+    let mut s = Session::default();
+    let block = inertia_block(&mut s);
+    let world = s.world_state().unwrap();
+    let named = |mut pick: solidcraft_doc::construct::GeoRef| {
+        pick.name_picks(&world);
+        serde_json::to_value(&pick).unwrap()
+    };
+    let edge = named(solidcraft_doc::construct::GeoRef::Edge { at: Vec3::new(20.0, 0.0, 0.0), name: None });
+    let vertex = named(solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None });
+    assert!(edge["name"].is_string() && vertex["edges"].is_array(), "{edge} {vertex}");
+    near(about_axis(&mut s, edge.clone()).0, 1720.0);
+    run(&mut s, "component.properties", json!({"component": "root", "about": {"point": vertex}}));
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Oval"}));
+    run(&mut s, "sketch.ellipse", json!({"center": [100, 0], "major": [110, 0], "minor_radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Oval", "distance": 10, "body_name": "Oval"}));
+    // A small round takes the edge and its corners away: its own edges are 0.3 mm from there.
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 0.3}));
+    let refused = |s: &mut Session, about: Value, reason: &str| {
+        for (command, params) in [
+            ("component.properties", json!({"component": "root", "about": about})),
+            ("occurrence.properties", json!({"occurrence": block, "about": about})),
+        ] {
+            let error = s.execute(command, &params).unwrap_err().to_string();
+            assert!(error.contains(reason), "{about}: {error}");
+        }
+    };
+    refused(&mut s, json!({"axis": {"edge": [20, 0, 0]}}), "`about`: no edge at [20, 0, 0]");
+    refused(&mut s, json!({"axis": edge}), "`about`: the edge picked is no longer there: pick it again");
+    refused(&mut s, json!({"point": {"vertex": [0, 0, 0]}}), "`about`: no vertex at [0, 0, 0]");
+    refused(&mut s, json!({"point": vertex}), "`about`: the vertex picked is no longer there: pick it again");
+    refused(&mut s, json!({"axis": {"edge": [100, 5, 10]}}), "`about`: the edge is neither straight nor circular");
+    refused(&mut s, json!({"axis": {"face": [20, 10, 10]}}), "`about`: the face is not a cylinder, cone or torus");
+    refused(&mut s, json!({"axis": {"face": [20, 10, 50]}}), "`about`: no face at [20, 10, 50]");
+    refused(&mut s, json!({"axis": {"edge": [20, 20, 0], "body": "Lid"}}), "`about`: no body `Lid`");
+    refused(&mut s, json!({"axis": "Hinge"}), "`about`: no axis `Hinge`");
+    refused(&mut s, json!({"point": "Middle"}), "`about`: no construction point `Middle`");
+    refused(&mut s, json!({"axis": {"dir": [0, 0, 0]}}), "axis needs a non-zero `dir`");
+    refused(&mut s, json!({"axis": 7}), "`about.axis` must be X, Y, Z, a construction axis");
+    refused(&mut s, json!({"point": {"edge": [20, 20, 0]}}), "`about.point` must be a vertex");
+    refused(&mut s, json!({"axis": "X", "point": [0, 0, 0]}), "`about` takes `axis` or `point`, not both");
+    refused(&mut s, json!({"frame": "CS1"}), "`about` must be a point [x, y, z] in mm, {\"axis\": …} or {\"point\": …}");
+    refused(&mut s, json!([0, 0]), "`about` must be a point [x, y, z] in mm");
 }

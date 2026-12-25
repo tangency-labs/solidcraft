@@ -13,8 +13,10 @@ use solidcraft_doc::Occurrence;
 use super::check::{located, whole};
 use super::component_link::{ComponentRef, component_key, require};
 use super::edit::FailingFeature;
-use super::types::{AngleExpr, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, present};
-use crate::cmd::{MirrorAs, mirror_as_form, mirror_symmetry_form};
+use super::types::{
+    AngleExpr, AxisLine, Direction3, IdOrName, LengthExpr, Move3, Point3, PointExpr3, StringList, not_blank_pattern, picked_at, present,
+};
+use crate::cmd::{AboutForm, MirrorAs, about_form, mirror_as_form, mirror_symmetry_form};
 use crate::params;
 
 /// Edit a linked component's design in place. In the app window: open the design it links in a

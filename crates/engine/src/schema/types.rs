@@ -2071,7 +2071,7 @@ const SAVED_REFS: &[&str] = &[
 ];
 
 /// `{key: point}`, unless it has `type` (then it is a saved reference).
-fn picked_at(key: &str, point: &Schema) -> Value {
+pub(super) fn picked_at(key: &str, point: &Schema) -> Value {
     json!({"type": "object", "properties": {key: point}, "required": [key], "not": {"required": ["type"]}})
 }
 
