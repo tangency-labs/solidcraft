@@ -106,7 +106,7 @@ use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, CornerShap
 use crate::error::{ignored, EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_NULL_POINTER};
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE};
+use crate::math::{rad_to_deg, Point3, Vec3, BIG_DOUBLE, EFF_ZERO};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{BlendNeighbour, OrientType};
@@ -2206,6 +2206,10 @@ impl FilletCorner {
         let mut curve1 = bspline_curve(env.pseudo, fe_on_extended_edge)?;
         let mut curve2 = bspline_curve(env.pseudo, fe_on_edge)?;
 
+        // Not upstream: the patch takes the joined curve's parameter as its own, so the pieces
+        // meet at one speed
+        match_speed_at_join(&curve1, &mut curve2)?;
+
         // join the 2 curves (JoinWith is virtual: SmLine and SmEllipse override it)
         join_with(&*env.k, &mut curve1, true, &mut curve2, false)?;
         // upstream joins the edges' curve objects in place: the edits go back into the
@@ -2958,6 +2962,41 @@ impl FilletCorner {
         // all done
         Ok(())
     }
+}
+
+/// Not upstream: rescales `next`'s parameter so that it starts at the speed `first` ends at;
+/// neither curve's shape changes. A join shifts the second piece's parameter to follow on the
+/// first's but keeps its scale. The two pieces of a 3x2 mixed corner's side edge come from
+/// different places (the traced intersection of its extended faces, and the body's own edge),
+/// so their speeds can differ twentyfold at the corner's vertex. A patch filled along a side
+/// with such a jump has the faster piece in a sliver of its domain, and its control net folds
+/// back on itself there. Two ellipses are left alone (their own join makes one of them), and
+/// so is a piece without a speed at the join.
+///
+/// # Errors
+/// Those of the evaluations.
+fn match_speed_at_join(first: &Curve, next: &mut Curve) -> Result<()> {
+    let CurveKind::BSpline(first) = first.kind() else {
+        return Ok(());
+    };
+    if let Some(net) = bspline_part(next) {
+        *next = Curve::from(net);
+    }
+    let CurveKind::BSpline(next) = next.kind_mut() else {
+        return Ok(());
+    };
+    let speed = |c: &BSplineCurve, t: f64, from_left: bool| -> Result<f64> {
+        let at = c.evaluate(t, 1, from_left, false)?;
+        Ok(at.get(1).map_or(0.0, |d| d.length()))
+    };
+    let span = next.natural_interval();
+    let ends_at = speed(first, first.natural_interval().max(), true)?;
+    let starts_at = speed(next, span.min(), false)?;
+    let length = span.length() * (starts_at / ends_at);
+    if length.is_finite() && length > EFF_ZERO {
+        next.scale_knot_vector(span.min(), span.min() + length)?;
+    }
+    Ok(())
 }
 
 /// `SmBSplineCurve::JoinWith` (virtual) on an edge's curve: the `SmLine` and `SmEllipse`
