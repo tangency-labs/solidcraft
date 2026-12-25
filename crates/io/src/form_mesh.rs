@@ -33,8 +33,10 @@ pub fn kind(path: &str) -> Option<&'static str> {
 /// Read the meshes of an OBJ, STL or 3MF file (by the extension of `path`) named in `objects`,
 /// or every mesh when it is empty, as editable cages in millimetres. An STL's or OBJ's
 /// coordinates are in units of `mm_per_unit` millimetres; a 3MF file states its own and is read
-/// in it. A mesh that cannot be a cage is in `rejected` with the reason, and so is what the
-/// reader left out of the file and what merging close corners changed.
+/// in it. `bytes` is the whole file, read within the limits its format has in a mesh import; the
+/// limits of a cage and of one import are checked only after that. A mesh that cannot be a cage is
+/// in `rejected` with the reason, and so is what the reader left out of the file and what merging
+/// close corners changed.
 pub fn read(bytes: &[u8], path: &str, mm_per_unit: f64, objects: &[String]) -> Result<Import> {
     if !mm_per_unit.is_finite() || mm_per_unit <= 0.0 {
         return Err(bad("the unit must be a positive number of millimetres"));
@@ -135,6 +137,7 @@ fn shortened(text: &str, bytes: usize) -> &str {
 fn unique(names: Vec<String>) -> Vec<String> {
     let real: std::collections::HashSet<String> = names.iter().cloned().collect();
     let mut taken = std::collections::HashSet::new();
+    // Long names that are cut to one prefix share its count, so no number is tried twice.
     let mut next: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut out = Vec::with_capacity(names.len());
     for name in names {
@@ -142,7 +145,7 @@ fn unique(names: Vec<String>) -> Vec<String> {
             out.push(name);
             continue;
         }
-        let k = next.entry(name.clone()).or_insert(2);
+        let k = next.entry(shortened(&name, 256 - " (99999999)".len()).to_string()).or_insert(2);
         loop {
             let suffix = format!(" ({k})");
             *k += 1;
@@ -509,6 +512,16 @@ mod tests {
         assert_eq!(names[4], format!("{} (2)", "a".repeat(252)));
         let picked = read(text.as_bytes(), "clips.obj", 1.0, &["Clip (3)".into()]).unwrap();
         assert_eq!(picked.objects.iter().map(|o| o.cage.points[0].x).collect::<Vec<_>>(), [1.0]);
+    }
+
+    /// Names that share the bytes a numbered name keeps share their count too: each number is tried
+    /// once, however many such names a file has.
+    #[test]
+    fn long_names_cut_to_one_prefix_share_their_numbers() {
+        let (b, c) = (format!("{}{}", "a".repeat(245), "b".repeat(11)), format!("{}{}", "a".repeat(245), "c".repeat(11)));
+        let out = unique(vec![b.clone(), c.clone(), b.clone(), c.clone()]);
+        // 256 bytes in all, four of them the number.
+        assert_eq!(out, [b.clone(), c.clone(), format!("{} (2)", &b[..252]), format!("{} (3)", &c[..252])]);
     }
 
     #[test]

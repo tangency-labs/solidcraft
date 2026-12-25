@@ -108,6 +108,10 @@ pub(super) fn stage(
     }
     let definitions = objects.iter().map(|o| (o.name.clone(), definition(o, &path), o.levels)).collect();
     let mut next = crate::forms_prototype::Form::from_import(definitions)?;
+    // The first Form opens in the editor, at a level its preview can show.
+    if let Some(first) = objects.first_mut() {
+        first.levels = next.levels;
+    }
     next.authoring_component = s.active_component;
     next.authoring_path = s.active_occurrence_path.clone();
     if let Some(current) = &mut s.forms_prototype {

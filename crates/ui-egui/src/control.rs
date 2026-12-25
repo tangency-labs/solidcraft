@@ -412,9 +412,9 @@ fn script_step_params(script: &Value, step: &Value) -> Result<Value, String> {
 pub(crate) const MAX_BATCH: usize = 10_000;
 
 /// Commands that load a file: through `engine.execute` they go to the app's file loader
-/// (`file_load::control`: off the window thread, with progress and Cancel), which a batch would
-/// bypass.
-const LOADS_A_FILE: [&str; 5] = ["doc.open", "file.insert_step", "file.insert_mesh", "pointcloud.insert", "pointcloud.reload"];
+/// (`file_load::control`: off the window thread, with progress and Cancel), or for Import Mesh as
+/// Form to a worker of its own (`control_job::runs_whole`), which a batch would bypass.
+const LOADS_A_FILE: [&str; 6] = ["doc.open", "file.insert_step", "file.insert_mesh", "form.mesh.import", "pointcloud.insert", "pointcloud.reload"];
 
 /// Edit in Place, Finish Edit, the next or previous tab, Show Design and Close design change the
 /// active design tab: a batch's rollback, or a script's later steps, would land in the wrong design.
@@ -6768,6 +6768,8 @@ pub(crate) mod tests {
         assert_eq!(inspect(&mut h)["bodies"].as_array().map(Vec::len), Some(0), "nothing may run before the refusal");
         let v = batch(&mut h, json!({"commands": [{"command": "pointcloud.reload", "params": {"cloud": 1}}]}));
         assert_eq!(v["error"], "engine.batch unavailable: step 0 (pointcloud.reload) loads a file", "{v}");
+        let v = batch(&mut h, json!({"commands": [{"command": "form.mesh.import", "params": {"path": "cage.obj"}}]}));
+        assert_eq!(v["error"], "engine.batch unavailable: step 0 (form.mesh.import) loads a file", "{v}");
         // In any spelling the engine takes.
         let v = batch(&mut h, json!({"commands": [{"command": "POINTCLOUD.RELOAD", "params": {"cloud": 1}}]}));
         assert_eq!(v["error"], "engine.batch unavailable: step 0 (pointcloud.reload) loads a file", "{v}");

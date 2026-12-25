@@ -2453,6 +2453,38 @@ mod tests {
         let _ = std::fs::remove_file(folder.join("export.blend.bak"));
         std::fs::remove_dir(folder).unwrap();
     }
+    /// A sheet of 44 by 44 quads: 1936 faces, 7744 at level 1 and 30976 at level 2, more than the
+    /// 30000 a preview may have. It opens at level 1, and the reply says so; the part staged
+    /// beside it keeps its level 2.
+    #[test]
+    fn an_import_replies_with_the_level_its_first_form_opens_at() {
+        let folder = std::env::temp_dir().join(format!(
+            "solidcraft-form-level-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let mut text = String::from("o Sheet\n");
+        for i in 0..45 * 45 {
+            text.push_str(&format!("v {} {} 0\n", i % 45, i / 45));
+        }
+        for i in (0..44 * 45).filter(|i| i % 45 != 44) {
+            text.push_str(&format!("f {} {} {} {}\n", i + 1, i + 2, i + 47, i + 46));
+        }
+        text.push_str("o Tile\nv 60 0 0\nv 61 0 0\nv 61 1 0\nv 60 1 0\nf 2026 2027 2028 2029\n");
+        let cages = solidcraft_io::form_mesh::read(text.as_bytes(), "sheet.obj", 1.0, &[]).unwrap().objects;
+        let (obj, blend) = (folder.join("sheet.obj"), folder.join("sheet.blend"));
+        std::fs::write(&obj, text).unwrap();
+        std::fs::write(&blend, solidcraft_io::blend::write(&cages).unwrap()).unwrap();
+        for (command, path) in [("form.mesh.import", obj), ("form.blend.import", blend)] {
+            let mut s = Session::default();
+            let reply = s.execute(command, &json!({"path":path})).unwrap();
+            let expected = json!([{"name":"Sheet","points":2025,"faces":1936,"levels":1},{"name":"Tile","points":4,"faces":1,"levels":2}]);
+            assert_eq!(reply["objects"], expected, "{command}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().levels, 1, "{command}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
     #[test]
     fn mesh_import_stages_obj_polygons_and_stl_triangles_as_forms_that_finish() {
         let folder = std::env::temp_dir().join(format!(

@@ -444,7 +444,7 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
     {
         return false;
     }
-    let (stops, off_thread_break_link): (VecDeque<_>, bool) = match method {
+    let (stops, off_thread): (VecDeque<_>, bool) = match method {
         "engine.execute" | "command" => {
             let Some(cmd) = params.get("command").or(params.get("id")).and_then(Value::as_str) else { return false };
             // External code is handed to its own transaction worker, never replayed synchronously
@@ -453,14 +453,14 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
                 return false;
             }
             let spec = solidcraft_engine::find_command(cmd);
-            let off_thread_break_link = cfg!(not(target_arch = "wasm32"))
+            let off_thread = cfg!(not(target_arch = "wasm32"))
                 && app.apply_off_thread.is_some()
                 && app.preferences.agent_off_thread
-                && spec.is_some_and(|spec| spec.id == "component.break_link");
+                && spec.is_some_and(|spec| crate::control_job::runs_whole(spec.id));
             let inner = params.get("params").cloned().unwrap_or(json!({}));
             let label = spec.map_or("", |c| c.label);
             let stops = stops(app, cmd, &inner).into_iter().map(|(at, world)| (at, label, world)).collect();
-            (stops, off_thread_break_link)
+            (stops, off_thread)
         }
         // A batch is acted out as one request; one the app refuses is answered at once.
         "engine.batch" => match params.get("commands").and_then(Value::as_array) {
@@ -471,9 +471,9 @@ pub fn intercept(app: &mut SolveApp, req: &crate::control::ControlRequest) -> bo
         },
         _ => return false,
     };
-    if s.speed == Speed::Instant || off_thread_break_link {
-        // No animation: the command runs now (or on the off-thread Break Link worker, which is
-        // never replayed synchronously on the window thread); the pointer jumps to where it acted.
+    if s.speed == Speed::Instant || off_thread {
+        // No animation: the command runs now (or whole on its worker, which is never replayed
+        // synchronously on the window thread); the pointer jumps to where it acted.
         if let Some((last, _, world)) = stops.back() {
             app.agent.pos = Some(*last);
             app.agent.anchor = *world;
@@ -1059,6 +1059,27 @@ mod tests {
         assert_eq!((Speed::Times(1.0).label(), Speed::Times(2.5).label(), Speed::Instant.label()), ("1×".into(), "2.5×".into(), "Instant".into()));
         // Faster glides take less time.
         assert!(Speed::Times(5.0).times().0 < Speed::Times(1.0).times().0);
+    }
+
+    /// Off-thread Import Mesh as Form queues no cursor job: the cursor's own run would read the file
+    /// on the window thread.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn off_thread_mesh_import_as_form_queues_no_job() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.agent_off_thread = true;
+        assert_eq!(h.call("ui.agent_cursor", json!({"show": true, "speed": 1}))["ok"], true);
+        h.frames(3);
+        crate::scenario::publish_handle("toolbar:form.mesh.import", pos2(50.0, 50.0));
+        let (probe, _reply) =
+            crate::control::ControlRequest::new("engine.execute", json!({"command": "form.mesh.import", "params": {"path": "cage.obj"}}));
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        assert!(!intercept(&mut h.app, &probe) && !h.app.agent.busy());
+        assert_eq!(h.app.agent.pos, Some(pos2(50.0, 50.0)), "the pointer still goes to the button");
+        // Without a worker to run on, the cursor acts it out.
+        h.app.apply_off_thread = None;
+        assert!(intercept(&mut h.app, &probe) && h.app.agent.busy());
     }
 
     /// Off-thread `component.break_link` never queues a synchronous cursor `Job`, but still

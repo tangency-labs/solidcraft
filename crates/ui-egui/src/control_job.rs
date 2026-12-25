@@ -344,7 +344,7 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
     // Break Link reads linked `.sc` files relative to `session.path` and replaces the import with
     // their full history via `accept_computed`. Running it through `Work::Ahead` only warmed
     // `KeptResults` on a pathless scratch copy and re-ran `bring_history` synchronously on the
-    // window thread (#35347); it uses its own off-thread transaction worker (`Work::BreakLink`).
+    // window thread (#35347); it uses its own off-thread transaction worker (`Work::Whole`).
     if id == "component.break_link" {
         return false;
     }
@@ -359,18 +359,23 @@ pub(crate) fn computes_ahead(command: &str, params: &Value) -> bool {
         && (!names_a_file(params) || only_reads_a_design(id, params))
 }
 
-/// An `engine.execute` / `command` request for `component.break_link`: returns its validated
-/// parameters object so it executes whole on a worker with the design's `path` and lands via
-/// `accept_commands` without re-running `bring_history` on the window thread (#35347).
-fn break_link_request(req: &ControlRequest) -> Option<Value> {
+/// Commands that execute whole on a worker with the design's `path` and land via `accept_commands`:
+/// Break Link, without re-running `bring_history` on the window thread (#35347), and Import Mesh as
+/// Form, which reads its file there.
+pub(crate) fn runs_whole(id: &str) -> bool {
+    matches!(id, "component.break_link" | "form.mesh.import")
+}
+
+/// An `engine.execute` / `command` request for such a command ([`runs_whole`]): its id and its
+/// validated parameters object.
+fn whole_request(req: &ControlRequest) -> Option<(&'static str, Value)> {
     if !matches!(req.method.as_str(), "engine.execute" | "command") {
         return None;
     }
     let (command, _) = executed(&req.params)?;
-    if spec_id(command) != Some("component.break_link") {
-        return None;
-    }
-    crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok().map(crate::control_params::Execute::params)
+    let id = spec_id(command).filter(|id| runs_whole(id))?;
+    let params = crate::control_params::parse::<crate::control_params::Execute>(&req.params).ok()?.params();
+    Some((id, params))
 }
 
 /// The command an `engine.execute` request (its `params`) runs and its parameters.
@@ -658,9 +663,10 @@ enum Work {
     /// Read an immutable Form input. A cancelled read keeps its slot until the worker drains.
     #[cfg(not(target_arch = "wasm32"))]
     FormValidation { replied: bool },
-    /// `component.break_link` executes whole on a worker with the design's `path` and folder scope,
-    /// then lands via `accept_commands` once checked against the live session (#35347).
-    BreakLink {
+    /// A command ([`runs_whole`]) executes whole on a worker with the design's `path` and folder
+    /// scope, then lands via `accept_commands` once checked against the live session (#35347).
+    Whole {
+        id: &'static str,
         prepared: Receiver<solidcraft_engine::Result<solidcraft_engine::ComputedCommands>>,
         params: Value,
         level: Option<solidcraft_engine::schema::ParamCheck>,
@@ -782,7 +788,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::Whole { progress, .. } = &self.work {
             progress.cancel();
         }
         if self.req.ticket.wait_again() {
@@ -805,7 +811,7 @@ impl ControlJob {
         if let Some(steps) = &self.steps {
             steps.progress.cancel();
         }
-        if let Work::Plugin { progress, .. } | Work::BreakLink { progress, .. } = &self.work {
+        if let Work::Plugin { progress, .. } | Work::Whole { progress, .. } = &self.work {
             progress.cancel();
         }
         let reply = if self.req.chat_turn.is_some() {
@@ -817,7 +823,7 @@ impl ControlJob {
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
-    /// tab switch: keep an in-flight `Ahead` or `BreakLink` job aligned with the new view revision.
+    /// tab switch: keep an in-flight `Ahead` or `Whole` job aligned with the new view revision.
     pub(crate) fn view_changed(&mut self, before: u64, after: u64) {
         match &mut self.work {
             Work::Ahead { revision, answers, .. } if *revision == before => {
@@ -826,7 +832,7 @@ impl ControlJob {
                     let _ = answers.revision.compare_exchange(before, after, Ordering::Relaxed, Ordering::Relaxed);
                 }
             }
-            Work::BreakLink { revision, .. } if *revision == before => {
+            Work::Whole { revision, .. } if *revision == before => {
                 *revision = after;
             }
             _ => {}
@@ -1046,13 +1052,13 @@ fn begin_ahead_for(
     Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
 }
 
-/// Start computing `component.break_link` whole on a worker thread, preserving `session.path` so
-/// relative linked `.sc` files resolve against the owning design's folder (#35347).
+/// Start computing command `id` whole on a worker thread, preserving `session.path` so relative
+/// linked `.sc` files resolve against the owning design's folder (#35347).
 #[allow(clippy::too_many_arguments)]
-fn start_break_link_worker(
+fn start_whole_worker(
     session: &solidcraft_engine::Session,
     req: &ControlRequest,
-    params: Value,
+    (id, params): (&'static str, Value),
     level: Option<solidcraft_engine::schema::ParamCheck>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
     tries: u8,
@@ -1077,7 +1083,7 @@ fn start_break_link_worker(
         {
             let _ = guard.recv();
         }
-        let result = copy.compute_commands(&[("component.break_link".into(), work_params)], None);
+        let result = copy.compute_commands(&[(id.into(), work_params)], None);
         if let Ok(computed) = &result {
             let _ = warm_plugin_display(computed, quality, &warm_progress);
         }
@@ -1085,7 +1091,8 @@ fn start_break_link_worker(
         None
     })?;
     Some((
-        Work::BreakLink {
+        Work::Whole {
+            id,
             prepared,
             params,
             level,
@@ -2046,13 +2053,14 @@ impl SolveApp {
         if is_read_only_request(&req) {
             return Some(req);
         }
-        // `component.break_link`: runs whole on a worker with `session.path` preserved so relative
-        // linked `.sc` files resolve properly and `bring_history` never freezes the window (#35347).
+        // Break Link and Import Mesh as Form ([`runs_whole`]): whole on a worker with `session.path`
+        // preserved so relative linked `.sc` files resolve properly and neither `bring_history` nor
+        // reading a mesh freezes the window (#35347).
         if cfg!(not(target_arch = "wasm32"))
             && self.saving.is_none()
             && !crate::edit_in_place::saving_finish_host(self)
             && !self.session.provisional
-            && let Some(params) = break_link_request(&req)
+            && let Some((id, params)) = whole_request(&req)
         {
             if job_busy {
                 let held = match target {
@@ -2067,7 +2075,7 @@ impl SolveApp {
                 return Some(req);
             }
             self.session.set_validation(self.preferences.validation);
-            if crate::workspace::command_receiver(self, "component.break_link", &params).is_err() {
+            if crate::workspace::command_receiver(self, id, &params).is_err() {
                 return Some(req);
             }
             crate::print_face_ui::sync(&mut self.session, &self.preferences);
@@ -2075,10 +2083,10 @@ impl SolveApp {
             let quality = crate::prefs::drawn_quality(self);
             #[cfg(test)]
             let gate = self.apply_gate.clone();
-            let Some((work, done)) = start_break_link_worker(
+            let Some((work, done)) = start_whole_worker(
                 &self.session,
                 &req,
-                params,
+                (id, params),
                 level,
                 quality,
                 0,
@@ -2087,9 +2095,9 @@ impl SolveApp {
             ) else {
                 return Some(req);
             };
-            let job = ControlJob { label: label(self, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+            let job = ControlJob { label: label(self, id), req, work, done, started: crate::now_ms(), steps: None };
             if within_wait(self, &job.done).is_some() {
-                self.finish_break_link_job(ctx, job, target, false);
+                self.finish_whole_job(ctx, job, target, false);
                 return None;
             }
             job.req.ticket.computing(false);
@@ -2312,14 +2320,14 @@ impl SolveApp {
         // The design it computes for has left the window (closed, another tab, a file opened):
         // refused now, however long its computation has left, so the requests behind it, which
         // are for the design shown, don't wait for it.
-        let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&self.session, doc));
+        let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::Whole { doc, .. } if !shows_design(&self.session, doc));
         if left {
             let taken = match target {
                 JobTarget::App => self.control_job.take(),
                 JobTarget::Chat => self.chat_jobs.job.take(),
             };
             if let Some(job) = taken {
-                if let Work::BreakLink { progress, .. } = &job.work {
+                if let Work::Whole { progress, .. } = &job.work {
                     progress.cancel();
                 }
                 let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2336,8 +2344,8 @@ impl SolveApp {
         };
         let Some(job) = taken else { return };
         ctx.request_repaint();
-        if matches!(job.work, Work::BreakLink { .. }) {
-            self.finish_break_link_job(ctx, job, target, true);
+        if matches!(job.work, Work::Whole { .. }) {
+            self.finish_whole_job(ctx, job, target, true);
             return;
         }
         if let Work::Plugin { prepared, disabled, grants, limits, level, .. } = &job.work {
@@ -2491,9 +2499,9 @@ impl SolveApp {
         self.forward_agent_replies();
     }
 
-    /// Apply a completed foreground `Work::BreakLink` job via `accept_commands`, or retry / fall
+    /// Apply a completed foreground `Work::Whole` job via `accept_commands`, or retry / fall
     /// back cleanly when the design moved concurrently while the worker ran (#35347).
-    fn finish_break_link_job(&mut self, ctx: &egui::Context, job: ControlJob, target: JobTarget, notify_operations: bool) {
+    fn finish_whole_job(&mut self, ctx: &egui::Context, job: ControlJob, target: JobTarget, notify_operations: bool) {
         if (self.file_load_holds() || self.file_picker.is_some() || self.saving.is_some() || crate::edit_in_place::saving_finish_host(self))
             && job.req.ticket.wait_again()
         {
@@ -2508,7 +2516,7 @@ impl SolveApp {
             return;
         }
         let ControlJob { req, work, started, label, .. } = job;
-        let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return };
+        let Work::Whole { id, prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return };
         if !shows_design(&self.session, &doc) {
             let _ = req.reply.send(design_replaced(&label));
             return;
@@ -2529,10 +2537,10 @@ impl SolveApp {
                 let quality = crate::prefs::drawn_quality(self);
                 #[cfg(test)]
                 let gate = self.apply_gate.clone();
-                if let Some((work, done)) = start_break_link_worker(
+                if let Some((work, done)) = start_whole_worker(
                     &self.session,
                     &req,
-                    params,
+                    (id, params),
                     level,
                     quality,
                     tries + 1,
@@ -2570,14 +2578,12 @@ impl SolveApp {
         let result = match worker {
             Ok(Ok(computed)) => crate::agent_chat::with_tool_request(self, req.chat_turn.as_ref(), |app| app.session.accept_commands(computed))
                 .map_err(|e| e.to_string())
-                .and_then(|replies| {
-                    replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
-                }),
+                .and_then(|replies| replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| format!("{id} returned no result"))),
             Ok(Err(error)) => Err(error.to_string()),
             Err(_) => Err(format!("`{label}` ended without a result")),
         };
         self.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
-        let result = self.after_command("component.break_link", &params, revision_before, selected_before, result);
+        let result = self.after_command(id, &params, revision_before, selected_before, result);
         if result.is_ok()
             && was_empty
             && self.session.forms_prototype.is_none()
@@ -2739,10 +2745,10 @@ impl SolveApp {
                     check_idle_release = true;
                     continue;
                 }
-                let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::BreakLink { doc, .. } if !shows_design(&slot.session, doc));
+                let left = matches!(&job.work, Work::Ahead { doc, .. } | Work::Whole { doc, .. } if !shows_design(&slot.session, doc));
                 if left {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
-                        if let Work::BreakLink { progress, .. } = &job.work {
+                        if let Work::Whole { progress, .. } = &job.work {
                             progress.cancel();
                         }
                         let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2757,9 +2763,9 @@ impl SolveApp {
                 let Some(job) = slot.jobs.chat_jobs.job.take() else { continue };
                 need_repaint = true;
                 check_idle_release = true;
-                if matches!(job.work, Work::BreakLink { .. }) {
+                if matches!(job.work, Work::Whole { .. }) {
                     let has_chat_turn = job.req.chat_turn.is_some();
-                    need_poll_repaint |= finish_background_break_link_job(
+                    need_poll_repaint |= finish_background_whole_job(
                         slot,
                         &mut bg,
                         shared_chat.as_deref_mut().filter(|_| has_chat_turn),
@@ -3589,7 +3595,8 @@ fn offload_background_chat_control(
     }
     if cfg!(not(target_arch = "wasm32"))
         && !slot.session.provisional
-        && let Some(params) = break_link_request(&req)
+        // A command that loads a file is refused on a background tab.
+        && let Some((id, params)) = whole_request(&req).filter(|(id, _)| *id == crate::break_links::COMMAND)
     {
         if slot.jobs.chat_jobs.job.is_some() {
             requeue_held(&mut slot.jobs.chat_jobs.held, req);
@@ -3602,10 +3609,10 @@ fn offload_background_chat_control(
         slot.session.set_validation(bg.preferences.validation);
         crate::print_face_ui::sync(&mut slot.session, bg.preferences);
         crate::dialogs_library::sync(&mut slot.session, bg.preferences);
-        let Some((work, done)) = start_break_link_worker(
+        let Some((work, done)) = start_whole_worker(
             &slot.session,
             &req,
-            params,
+            (id, params),
             level,
             quality,
             0,
@@ -3614,8 +3621,7 @@ fn offload_background_chat_control(
         ) else {
             return Some(req);
         };
-        let job =
-            ControlJob { label: label_for(&bg.preferences.language, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
+        let job = ControlJob { label: label_for(&bg.preferences.language, id), req, work, done, started: crate::now_ms(), steps: None };
         // Never block the active viewport for `APPLY_AT_ONCE` on a background tab; `poll_background_chat_jobs`
         // picks up the result once the worker finishes.
         job.req.ticket.computing(false);
@@ -3649,11 +3655,11 @@ fn offload_background_chat_control(
     None
 }
 
-/// Apply a completed background-tab `Work::BreakLink` job via `accept_commands`, or retry / fall
+/// Apply a completed background-tab `Work::Whole` job via `accept_commands`, or retry / fall
 /// back cleanly when the background design moved concurrently (#35347). Returns `true` if a retry
 /// worker was queued onto `slot.jobs.chat_jobs.job`.
 #[allow(clippy::too_many_arguments)]
-fn finish_background_break_link_job(
+fn finish_background_whole_job(
     slot: &mut crate::documents::DocSlot,
     bg: &mut crate::control::BackgroundContext<'_>,
     shared_chat: Option<&mut crate::agent_chat::AgentChat>,
@@ -3667,7 +3673,7 @@ fn finish_background_break_link_job(
         return false;
     }
     let ControlJob { req, work, started, label, .. } = job;
-    let Work::BreakLink { prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return false };
+    let Work::Whole { id, prepared, params, level, doc, revision, undo_len, path, tries, .. } = work else { return false };
     if !shows_design(&slot.session, &doc) {
         let _ = req.reply.send(design_replaced(&label));
         return false;
@@ -3686,10 +3692,10 @@ fn finish_background_break_link_job(
             slot.session.set_validation(bg.preferences.validation);
             crate::print_face_ui::sync(&mut slot.session, bg.preferences);
             crate::dialogs_library::sync(&mut slot.session, bg.preferences);
-            if let Some((work, done)) = start_break_link_worker(
+            if let Some((work, done)) = start_whole_worker(
                 &slot.session,
                 &req,
-                params,
+                (id, params),
                 level,
                 quality,
                 tries + 1,
@@ -3722,20 +3728,20 @@ fn finish_background_break_link_job(
             } else {
                 slot.session.accept_commands(computed)
             };
-            accepted.map_err(|e| e.to_string()).and_then(|replies| {
-                replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| "component.break_link returned no result".to_string())
-            })
+            accepted
+                .map_err(|e| e.to_string())
+                .and_then(|replies| replies.into_iter().last().map(|(_, reply)| reply).ok_or_else(|| format!("{id} returned no result")))
         }
         Ok(Err(error)) => Err(error.to_string()),
         Err(_) => Err(format!("`{label}` ended without a result")),
     };
     slot.big_operation |= crate::now_ms() - started >= crate::recovery_ui::BIG_OPERATION_MS;
-    crate::issue_report::ticket::log_command("component.break_link", &result, " on a background tab");
+    crate::issue_report::ticket::log_command(id, &result, " on a background tab");
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
     match &result {
         Ok(v) => {
             if v.get("continuous").and_then(Value::as_bool) != Some(true) {
-                let cmd_label = crate::agent_label::name_in(language, "component.break_link");
+                let cmd_label = crate::agent_label::name_in(language, id);
                 slot.session.echo(tr!(language, "ui.command_done", command = cmd_label.as_str()));
             }
             if was_empty
@@ -3753,7 +3759,7 @@ fn finish_background_break_link_job(
             }
         }
         Err(error) => {
-            slot.session.echo(crate::friendly_error("component.break_link", error));
+            slot.session.echo(crate::friendly_error(id, error));
         }
     }
     let mut reply = match result {
@@ -5226,6 +5232,77 @@ mod tests {
         (asm_path, comp)
     }
 
+    /// `form.mesh.import` over the control channel reads its file on a worker: the window's design
+    /// has no Form until the worker is done, then the same one, with the same reply, as a run on
+    /// the window thread; a cancelled one stages nothing, nor does one whose design was replaced.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mesh_import_as_forms_runs_off_thread() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let path = h.dir.join("tile.obj");
+        std::fs::write(&path, "o Tile\nv 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n").unwrap();
+        let request = json!({"command": "form.mesh.import", "params": {"path": path, "units": "cm"}});
+        let start = |h: &mut crate::scenario::Harness| {
+            let (gate_tx, gate_rx) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate_rx)));
+            let (req, reply) = ControlRequest::new("engine.execute", request.clone());
+            assert!(req.ticket.take());
+            let ticket = req.ticket.clone();
+            assert!(h.app.offload_control_into(&h.ctx, req, JobTarget::App).is_none(), "it leaves the window thread");
+            assert!(reply.try_recv().is_err() && h.app.session.forms_prototype.is_none(), "the worker has not read the file yet");
+            (gate_tx, reply, ticket)
+        };
+
+        let (gate, reply, ticket) = start(&mut h);
+        ticket.cancel();
+        gate.send(()).unwrap();
+        let stopped = frames_until(&mut h, &reply);
+        assert_eq!((&stopped["ok"], &stopped["stopped"]), (&json!(false), &json!(true)), "{stopped}");
+        assert!(h.app.session.forms_prototype.is_none(), "nothing staged");
+
+        let (gate, reply, _) = start(&mut h);
+        h.app.run("file.new", json!({})).unwrap();
+        gate.send(()).unwrap();
+        let replaced = frames_until(&mut h, &reply);
+        assert!(replaced["ok"] == false && replaced["error"].as_str().is_some_and(|e| e.contains("the design was replaced")), "{replaced}");
+        assert!(h.app.session.forms_prototype.is_none(), "nothing staged in the new design");
+
+        let (gate, reply, _) = start(&mut h);
+        gate.send(()).unwrap();
+        worker_done(&mut h.app);
+        h.app.poll_control_jobs(&h.ctx);
+        let beside = reply.try_recv().expect("answered once the worker is done");
+        assert_eq!(beside["result"]["objects"], json!([{"name": "Tile", "points": 4, "faces": 1, "levels": 2}]), "{beside}");
+        let mut twin = crate::scenario::Harness::new();
+        twin.app.home.open = false;
+        twin.app.apply_off_thread = None;
+        let here = twin.call("engine.execute", request);
+        assert_eq!(untimed(&beside), untimed(&here));
+        let cage = |h: &crate::scenario::Harness| h.app.session.forms_prototype.as_ref().map(|f| f.control_positions());
+        assert!(cage(&h).is_some_and(|points| points[2].x == 10.0), "one centimetre");
+        assert_eq!(cage(&h), cage(&twin));
+        assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len());
+    }
+
+    /// On a background tab it is refused, as the commands of the file loader are.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_mesh_import_as_forms_is_refused_on_a_background_tab() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let behind = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        h.app.preferences.agent_off_thread = true;
+        let request = json!({"document": behind, "command": "form.mesh.import", "params": {"path": "cage.obj"}});
+        let (v, _) = h.call_queued("engine.execute", request);
+        assert!(v["error"].as_str().is_some_and(|e| e.contains("`form.mesh.import` requires the design tab to be active")), "{v}");
+    }
+
     #[test]
     fn break_link_is_not_computed_ahead_and_runs_on_a_copy_in_a_dry_run() {
         let params = json!({"component": 2});
@@ -5261,8 +5338,8 @@ mod tests {
         let left = h.app.offload_control_into(&h.ctx, req, JobTarget::App);
         assert!(left.is_none(), "component.break_link leaves the window thread");
         assert!(
-            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { .. })),
-            "uses dedicated Work::BreakLink worker, not Work::Ahead"
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::Whole { .. })),
+            "uses dedicated Work::Whole worker, not Work::Ahead"
         );
         assert!(Arc::ptr_eq(&original_doc, &h.app.session.doc), "window doc stays untouched while worker runs");
         assert!(reply.try_recv().is_err());
@@ -5347,8 +5424,8 @@ mod tests {
         assert_eq!(h.app.session.document_id, doc_b, "foreground tab stayed on Tab B");
         assert!(reply.try_recv().is_err(), "worker is gated off-thread");
         let bg_job_is_break_link =
-            h.app.docs.slot(0).and_then(|slot| slot.jobs.chat_jobs.job.as_ref()).is_some_and(|job| matches!(job.work, Work::BreakLink { .. }));
-        assert!(bg_job_is_break_link, "background tab queued Work::BreakLink off-thread");
+            h.app.docs.slot(0).and_then(|slot| slot.jobs.chat_jobs.job.as_ref()).is_some_and(|job| matches!(job.work, Work::Whole { .. }));
+        assert!(bg_job_is_break_link, "background tab queued Work::Whole off-thread");
 
         h.app.apply_gate = None;
         let _ = gate_tx.send(());
@@ -5368,7 +5445,7 @@ mod tests {
         assert_eq!(h.app.session.doc.links.len(), 1, "background tab undo restores link");
     }
 
-    /// #35347: a concurrent user edit while `Work::BreakLink` computes on the worker must never be
+    /// #35347: a concurrent user edit while `Work::Whole` computes on the worker must never be
     /// overwritten; the stale worker result is discarded and retried against the updated session so
     /// both edits and their undo steps remain intact.
     #[cfg(not(target_arch = "wasm32"))]
@@ -5409,8 +5486,8 @@ mod tests {
         // Stale result must not be applied; a retry job (`tries == 1`) is queued instead.
         assert!(reply.try_recv().is_err(), "stale worker result must not reply");
         assert!(
-            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::BreakLink { tries: 1, .. })),
-            "retried BreakLink on the updated session"
+            matches!(h.app.control_job.as_ref().map(|j| &j.work), Some(Work::Whole { tries: 1, .. })),
+            "retried Break Link on the updated session"
         );
         assert!(h.app.session.world_state().unwrap().bodies.iter().any(|b| b.name == "ConcurrentBox"));
         assert_eq!(h.app.session.doc.links.len(), 1, "link not broken until retry lands");

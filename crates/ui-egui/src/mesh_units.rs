@@ -42,6 +42,13 @@ pub struct Ask {
     pub form: bool,
 }
 
+impl Ask {
+    /// The tab of the design the file opens as Forms in; none for an ordinary import.
+    pub(crate) fn form_tab(&self) -> Option<u64> {
+        self.tab.filter(|_| self.form)
+    }
+}
+
 /// Files that state no unit of their own and take one when imported.
 pub fn needs_unit(path: &str) -> bool {
     let lower = path.to_ascii_lowercase();
@@ -185,15 +192,8 @@ fn unit_at(choice: usize) -> &'static str {
 /// The dialog, while a file waits for its unit.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut ask) = app.mesh_units.clone() else { return };
-    // Forms open in the design they were asked for: the question waits while another design is
-    // shown, and goes with its design when that is closed.
-    if ask.form
-        && let Some(tab) = ask.tab
-        && tab != app.docs.current_tab()
-    {
-        if !app.docs.tab_open(tab) {
-            app.mesh_units = None;
-        }
+    // Forms open in the design they were asked for (`import_options::next_prompt`).
+    if ask.form_tab().is_some_and(|tab| tab != app.docs.current_tab()) {
         return;
     }
     let file = file_label(&ask);
@@ -464,7 +464,8 @@ mod tests {
         assert_ne!(second, first);
         h.frames(3);
         assert!(crate::scenario::handle_at("mesh_units:ok").is_none(), "asked for the first design only");
-        assert!(h.app.mesh_units.is_some() && !crate::forms_prototype::interchange_running(&h.app));
+        assert_eq!(h.app.import_options_waiting.len(), 1, "it still waits");
+        assert!(!crate::forms_prototype::interchange_running(&h.app));
         // Back in its design the question comes back, and OK starts the import there.
         assert!(crate::documents::select_tab(&mut h.app, first));
         h.frames(3);
@@ -480,8 +481,57 @@ mod tests {
         crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
         crate::documents::close_clean_tab(&mut h.app, first, &json!({}), None).unwrap();
         h.frames(3);
-        assert!(h.app.mesh_units.is_none(), "its design is gone");
+        assert!(h.app.mesh_units.is_none() && h.app.import_options_waiting.is_empty(), "its design is gone");
         assert!(!crate::forms_prototype::interchange_running(&h.app) && h.app.session.forms_prototype.is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn a_forms_question_does_not_hold_up_the_questions_of_another_design() {
+        let mut h = crate::scenario::Harness::new();
+        let (form, mesh) = (ascii_stl("held-form"), ascii_stl("other-mesh"));
+        let first = h.app.docs.active_tab();
+        assert!(ask_form(&mut h.app, &form.to_string_lossy()));
+        h.frames(2);
+        // Two questions in another design, a Form's and a mesh's: each is asked there, in order.
+        crate::documents::open_tab(&mut h.app, solidcraft_engine::Session::default()).unwrap();
+        h.app.home.open = false;
+        assert!(ask_form(&mut h.app, &mesh.to_string_lossy()));
+        assert!(ask(&mut h.app, &mesh.to_string_lossy(), true));
+        h.frames(3);
+        assert!(h.app.mesh_units.as_ref().is_some_and(|held| held.form && held.path == mesh.to_string_lossy()));
+        h.step(&json!({"click": {"handle": "mesh_units:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.mesh_units.as_ref().is_some_and(|held| held.insert), "the mesh is asked next");
+        h.step(&json!({"click": {"handle": "mesh_units:cancel"}})).unwrap();
+        h.frames(3);
+        assert!(h.app.mesh_units.is_none(), "the first design's question is not shown here");
+        assert!(!crate::import_options::asks_here(&h.app), "nor does it count as a question here");
+        assert!(h.app.imports_waiting(), "its file is still to be read");
+        // Back in the first design its question is still there, and opens the Form.
+        assert!(crate::documents::select_tab(&mut h.app, first));
+        h.frames(3);
+        assert!(h.app.mesh_units.as_ref().is_some_and(|held| held.path == form.to_string_lossy()));
+        assert!(crate::import_options::asks_here(&h.app));
+        h.step(&json!({"click": {"handle": "mesh_units:ok"}})).unwrap();
+        assert!(form_imported(&mut h), "the Form opens in its design");
+        let _ = (std::fs::remove_file(form), std::fs::remove_file(mesh));
+    }
+
+    #[test]
+    fn a_forms_question_goes_when_its_design_is_replaced_in_the_tab() {
+        let mut h = crate::scenario::Harness::new();
+        let path = ascii_stl("replaced");
+        let tab = h.app.docs.active_tab();
+        // One question shown and one waiting behind it.
+        assert!(ask_form(&mut h.app, &path.to_string_lossy()));
+        assert!(ask_form(&mut h.app, &path.to_string_lossy()));
+        h.frames(3);
+        assert!(h.app.mesh_units.is_some() && h.app.import_options_waiting.len() == 1);
+        h.app.run("file.new", json!({})).unwrap();
+        assert_eq!(h.app.docs.current_tab(), tab, "a new design in the same tab");
+        h.frames(3);
+        assert!(h.app.mesh_units.is_none() && h.app.import_options_waiting.is_empty(), "asked for the design before");
         let _ = std::fs::remove_file(path);
     }
 

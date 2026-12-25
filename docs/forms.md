@@ -742,7 +742,9 @@ meshes needs `objects` to name the ones to open; the panel cannot pick meshes by
 name. A closed mesh with a second shell inside it, wound inwards, finishes to
 one body with a cavity. Mesh files carry no creases or subdivision level: the
 cage opens with none, at level 2 or the highest level that fits the preview
-budget.
+budget. The file is read whole first, up to 256 MiB and within the limits its
+format has in a mesh import; the limits of a cage and of one import are checked
+only after that.
 
 Triangle faces smooth unevenly, and these tools take only four-sided faces:
 Insert Point, Insert Edge and Insert Edge Loop, Weld, Unweld, Match boundary,
