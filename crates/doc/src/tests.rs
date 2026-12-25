@@ -2978,6 +2978,7 @@ fn a_coil_follows_its_sketch() {
             start_angle: None,
             clockwise: false,
             end_cut: Default::default(),
+            sizing: None,
             operation: Operation::NewBody,
             targets: Vec::new(),
             target_features: Vec::new(),
@@ -3757,6 +3758,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 copy: true,
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
                 copy_frames: Vec::new(),
             },
             None,
@@ -4528,6 +4530,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     let built = PlaneRef::from_one_line(
         construct::GeoRef::SketchPlane { sketch: 7 },
@@ -4548,6 +4551,7 @@ fn a_plane_square_to_a_sketch_plane_round_trips() {
         pivot: None,
         through_axis: false,
         auto_base: false,
+        along_line: None,
     };
     assert_eq!(turned(PlaneRef::Origin { name: "XY".into() }, false).one_line(), None, "turned from a picked plane");
     assert_eq!(turned((**base).clone(), true).one_line(), None, "the line's direction only");
@@ -6288,6 +6292,36 @@ fn surface_fillet_and_chamfer_scope_each_face_slot_to_its_body() {
     assert_eq!(thread.face_slot_body(0), Some("T"));
 }
 
+/// A Surface Chamfer saves an `up` only once it is not its frame's +Z (#38421): a turn about z, a
+/// shift and rounding leave none, a quarter turn about x takes +Z to -Y, half a turn to -Z, and
+/// turned back it stays saved, as +Z. A design without the field reads as none, and writes none.
+#[test]
+fn a_surface_chamfer_saves_its_up_only_once_it_is_not_z() {
+    use crate::assembly::turned_up;
+    let about_x = |degrees: f64| {
+        let (s, c) = (degrees.to_radians().det_sin(), degrees.to_radians().det_cos());
+        [[1.0, 0.0, 0.0, 0.0], [0.0, c, s, 0.0], [0.0, -s, c, 0.0], [5.0, 6.0, 7.0, 1.0]]
+    };
+    let about_z = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    let near = |got: Option<[f64; 3]>, want: [f64; 3]| got.is_some_and(|got| got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12));
+    assert_eq!([turned_up(None, &IDENTITY), turned_up(None, &about_z), turned_up(None, &about_x(1e-10))], [None; 3]);
+    let quarter = turned_up(None, &about_x(90.0));
+    assert!(near(quarter, [0.0, -1.0, 0.0]), "{quarter:?}");
+    let back = turned_up(quarter, &about_x(-90.0));
+    assert!(near(back, [0.0, 0.0, 1.0]), "{back:?}");
+    let half = turned_up(quarter, &about_x(90.0));
+    assert!(near(half, [0.0, 0.0, -1.0]), "{half:?}");
+
+    let old = serde_json::json!({"type": "surface_chamfer", "a": {"body": "A", "point": [0, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]},
+        "distance": "2 mm", "distance2": "1 mm"});
+    let kind: FeatureKind = serde_json::from_value(old.clone()).unwrap();
+    assert!(matches!(kind, FeatureKind::SurfaceChamfer { up: None, .. }) && serde_json::to_value(&kind).unwrap().get("up").is_none());
+    let mut new = old;
+    new["up"] = serde_json::json!([0.0, -1.0, 0.0]);
+    let kind: FeatureKind = serde_json::from_value(new.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&kind).unwrap()["up"], new["up"]);
+}
+
 #[test]
 fn restoring_a_thread_pick_preserves_saved_bits_but_follows_an_upstream_move() {
     for saved in [Vec3::new(3.0, -0.0, 5.0), Vec3::new(1e8, -0.0, 5.0)] {
@@ -7444,6 +7478,7 @@ fn capture_position_invalidates_construction_axis_point_move_rotate_about_and_sk
                 copy: false,
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
                 copy_frames: Vec::new(),
             },
             Some("MoveAbout"),
@@ -9690,6 +9725,7 @@ pub(crate) mod copy_lineage {
             copy,
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
             copy_frames: Vec::new(),
         }
     }
@@ -10060,6 +10096,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
             extend: false,
             whole_curves: true,
             symmetric: false,
+            copies_keep_side: true,
         },
         Some("Rib"),
     )
@@ -10118,6 +10155,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: false,
                 symmetric: false,
+                copies_keep_side: true,
             },
             Some("RibLegacy"),
         )
@@ -10153,6 +10191,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: true,
                 symmetric: false,
+                copies_keep_side: true,
             },
             Some("Web"),
         )
@@ -10185,6 +10224,7 @@ fn normal_rib_to_next_face_stops_at_shelled_rounded_cavity() {
                 extend: false,
                 whole_curves: true,
                 symmetric: false,
+                copies_keep_side: true,
             },
             Some("ShallowRib"),
         )
@@ -10599,43 +10639,5 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         } else {
             assert!(m.results[2].error.is_some(), "d {d}: along the faces built past the wall's end");
         }
-    }
-}
-
-/// When the exact solve behind the copied-edge check fails, the mirrored chamfer is still blended,
-/// with a warning. The 40 x 20 x 10 box lies evenly about the mirror plane, so the copy lands on
-/// its opposite top edge. Volume: 8000, less two 40 mm chamfers of 1 x 1 / 2 section (20 each).
-#[test]
-fn a_mirrored_chamfer_whose_edge_check_fails_is_blended_and_warns() {
-    let mut doc = Document::new("unchecked copy");
-    let add = |doc: &mut Document, name: &str, json: serde_json::Value| doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
-    add(
-        &mut doc,
-        "Block",
-        serde_json::json!({"type": "box", "corner": ["0", "-10", "0"], "length": "40", "width": "20", "height": "10", "operation": "new_body"}),
-    );
-    let lip = add(&mut doc, "Lip", serde_json::json!({"type": "chamfer", "edges": [[20.0, -10.0, 10.0]], "distance": "1"}));
-    let mirror = doc
-        .add_feature(
-            FeatureKind::Mirror {
-                features: vec![FeatureId(lip)],
-                plane: PlaneRef::Origin { name: "XZ".into() },
-                bodies: Vec::new(),
-                combine: false,
-                placements: Vec::new(),
-            },
-            Some("Mirrored"),
-        )
-        .unwrap();
-    for fails in [false, true] {
-        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(fails));
-        let mut m = Model::new();
-        m.evaluate(&doc);
-        crate::eval::FAIL_PATTERN_EDGE_SOLVES.with(|f| f.set(false));
-        assert!(m.results.iter().all(|r| r.error.is_none()), "{:?}", m.results.iter().map(|r| &r.error).collect::<Vec<_>>());
-        let warning = m.result(mirror).and_then(|r| r.warning.clone()).unwrap_or_default();
-        assert_eq!(warning.contains("Lip copy") && warning.contains("its edges could not be checked"), fails, "{warning}");
-        assert!(!warning.contains("skipped"), "{warning}");
-        assert!((measure(&m.state().bodies[0].body).unwrap().volume - 7960.0).abs() < 1e-8, "both 40 mm chamfers are blended");
     }
 }

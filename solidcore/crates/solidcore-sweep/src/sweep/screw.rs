@@ -2356,8 +2356,13 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
-    let split_edges_with_vertices =
-        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
+    // Turns that overlap share stretches of wall. Where the sweep makes fewer turns than the
+    // section's height spans, those stretches are cut at different points, and the stitch joins
+    // them only by splitting each edge at the other's vertices.
+    let split_edges_with_vertices = match &meeting {
+        None => walls_layout == Walls::Joined,
+        Some(section) => section.needs_edge_splits(),
+    } || axial.iter().any(|&a| a);
     // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few
     // tolerances of touching) stitch strictly within `0.5 * tol_b` so separate turns never fuse
     // across `tol_a + tol_b`. Meeting turns with dropped cuts (`<= tol_b`) can leave up to

@@ -1,0 +1,1 @@
+offset: a chamfer or fillet put back by Move or Offset Faces that ends exactly where a boss on a curved face starts is built where it was refused as reaching the boss (#37905)
