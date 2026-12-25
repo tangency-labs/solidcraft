@@ -122,9 +122,9 @@ impl Draft {
     }
 }
 
-/// Whether `table` has a column that says where its parts came from.
+/// Whether `table` has all the columns that say where its parts came from.
 fn has_sources(table: &Table) -> bool {
-    source_columns().iter().any(|source| table.columns.iter().any(|column| column.name == source.name))
+    source_columns().iter().all(|source| table.columns.iter().any(|column| column.name == source.name))
 }
 
 /// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card

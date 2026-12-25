@@ -8981,6 +8981,32 @@ fn parts_list_panel_source_box_adds_and_removes_its_columns() {
     assert_eq!(table_of(&h, id), before);
 }
 
+/// A list with a column of the user's own named `source` shows the box unticked: ticking it adds the
+/// three columns beside that one, and unticking it gives the list back.
+#[test]
+fn parts_list_panel_source_box_leaves_a_column_of_the_same_name_alone() {
+    let mut h = assembly_sheet();
+    h.call("ui.resize", json!({"width": 1400, "height": 1600}));
+    let id = list_with_panel(&mut h);
+    let mut columns = table_of(&h, id).table.columns;
+    let mut own = columns[0].clone();
+    (own.name, own.heading) = ("source".into(), "BOUGHT AT".into());
+    columns.insert(0, own);
+    h.call("engine.execute", json!({"command": "drawing.table.edit", "params": {"table": ids::encode(id), "set": {"columns": columns}}}));
+    h.frames(3);
+    let before = table_of(&h, id);
+    assert_eq!(before.table.columns[0].heading, "BOUGHT AT");
+    for added in [3, 0] {
+        h.step(&json!({"click": {"handle": "drawing:parts_list:sources"}})).unwrap();
+        h.step(&json!({"widget": "Apply"})).unwrap();
+        h.frames(3);
+        let now = table_of(&h, id);
+        assert_eq!(now.table.columns.len(), before.table.columns.len() + added);
+        assert_eq!(now.table.columns[0], before.table.columns[0]);
+    }
+    assert_eq!(table_of(&h, id), before);
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]
