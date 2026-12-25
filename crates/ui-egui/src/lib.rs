@@ -5713,7 +5713,7 @@ impl SolveApp {
         } else if let Some(text) = left_out {
             print_face_ui::say_left_out(self, text, true);
         }
-        toolbar::say_pmi_read(self, &r, said);
+        toolbar::say_step_read(self, &r, said);
         self.say_newer_file();
         self.say_plugin_data();
         self.say_signature(&r);
@@ -5849,7 +5849,7 @@ impl SolveApp {
         if let Some(summary) = warning {
             self.set_status(summary, false);
         }
-        toolbar::say_pmi_read(self, &r, said);
+        toolbar::say_step_read(self, &r, said);
         Ok(())
     }
 

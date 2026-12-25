@@ -1446,7 +1446,9 @@ FILE_NAME('a');junk').;ENDSEC;DATA;ENDSEC;END-ISO-10303-21;"
         );
         for (short, long) in SHORT_NAMES {
             assert_eq!(long_name(short.to_string()), long);
+            assert!(is_listed_name(long));
         }
+        assert!(!is_listed_name("SOME_SHRT"));
     }
 
     /// #36579's names: the representation, the units of a complex instance and a cylinder's
