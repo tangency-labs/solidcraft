@@ -1136,8 +1136,12 @@ drawing and answering while it runs:
   The X answers `{"ok": false, "stopped": true, "error": "stopped: …; nothing was applied"}` and
   the requests waiting behind it go on. The computation stops before its next feature or boolean,
   in the background. The agent can do the same for its own request with `control.cancel` (above).
-- `file.export` and `file.save_mesh` change nothing in the design. They run on a copy of the
-  design as it was when they were asked for, and nothing waits behind them.
+- `file.export`, `file.save_mesh` and `motion.export_animation` change nothing in the design. They
+  run on a copy of the design as it was when they were asked for, and nothing waits behind them.
+  With the agent cursor shown, they and the readings answered on a copy are not acted out: the
+  pointer jumps to where they act.
+  `control.cancel` stops an animation at its next frame and leaves no part of it: a file or the
+  frames of an earlier export at the same path stay as they were.
 - In the native desktop host, `engine.execute` (or `command`) of
   `form.prototype.validate` runs the canonical read-only Form CAD checker on a prepared,
   immutable source, independently of `agent_off_thread`. It copies no editing session,
