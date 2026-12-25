@@ -6363,12 +6363,11 @@ pub(in crate::offset) fn shell_brep_of_half_walls(
     .shell;
     // the moved faces can touch the body's other cuts otherwise than the body's own do, and the
     // hollow then lose walls, or end in a face that is no inset: only one that keeps them all, each
-    // as thick as asked, and leaves none of the hollow solid is taken
+    // as thick as asked, is taken
     let distance = options.offset.distance;
     if walls_stand(kernel, original, &made, faces)?
         && wall_kept(kernel, original, &made, faces, -distance)?
         && hollow_of_insets(kernel, original, &made, faces, -distance)?
-        && !super::cavity::left_solid(kernel, original, faces, -distance, &made)?
     {
         return Ok(made);
     }
