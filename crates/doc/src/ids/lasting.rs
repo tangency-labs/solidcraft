@@ -103,7 +103,7 @@ pub enum NoLastingId {
     /// The name was worked out from geometry (`exact: false`), which an edit can fool.
     FromGeometry,
     /// A copy in a pattern that numbers its copies one after the other, row by row: another count
-    /// gives its name to another copy.
+    /// gives its name, or a placement's number, to another copy.
     PatternCopy,
     /// Another face or edge of the component has the same name.
     SameName,
@@ -119,7 +119,7 @@ impl fmt::Display for NoLastingId {
             NoLastingId::Linked => "it belongs to a linked design",
             NoLastingId::Counted => "only a number tells it apart, and an edit can give the number to another one",
             NoLastingId::FromGeometry => "its name was worked out from geometry, not from the design's history",
-            NoLastingId::PatternCopy => "it is a copy in a pattern whose count can give its name to another copy",
+            NoLastingId::PatternCopy => "it is a copy in a pattern, and another count can give its name or number to another copy",
             NoLastingId::SameName => "its name occurs more than once in the component",
         })
     }
@@ -231,8 +231,12 @@ impl DesignKey {
     }
 
     /// The id of a placement, which is not part of the ids of what it places: a bore of a bracket
-    /// placed twice has one id, and the placements have two.
-    pub fn placement(&self, occurrence: ObjectId) -> Result<LastingId, NoLastingId> {
+    /// placed twice has one id, and the placements have two. `renumbering` are the design's
+    /// [`renumbering_placements`].
+    pub fn placement(&self, occurrence: ObjectId, renumbering: &BTreeSet<u64>) -> Result<LastingId, NoLastingId> {
+        if occurrence.number().is_some_and(|number| renumbering.contains(&number)) {
+            return Err(NoLastingId::PatternCopy);
+        }
         self.object("placement", occurrence, None)
     }
 
@@ -350,6 +354,23 @@ pub fn renumbering_patterns(doc: &Document) -> BTreeSet<u64> {
     found
 }
 
+/// The placements of `doc` that can move to another copy's place when a count changes. A pattern of
+/// components keeps the placements it made and hands them out again in their order, so they move
+/// where the names of [`renumbering_patterns`] do: in a pattern in two directions and in a pattern
+/// of a pattern. A component listed twice is not certain either, because its two rows of copies are
+/// told apart only by their place in the list.
+pub fn renumbering_placements(doc: &Document) -> BTreeSet<u64> {
+    let made = doc.features.iter().filter_map(|feature| match &feature.kind {
+        FeatureKind::Pattern { pattern, components, occurrences, .. } => {
+            let rows = matches!(pattern, PatternKind::Rectangular { dir2: Some(_), .. });
+            let twice = components.iter().collect::<BTreeSet<_>>().len() < components.len();
+            (rows || twice || components.is_empty()).then_some(occurrences)
+        }
+        _ => None,
+    });
+    made.flatten().copied().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};
@@ -402,8 +423,8 @@ mod tests {
             (Ok(key.version(PART, "A")), "3035ffd8-d66d-55e7-87d1-70f6b13f9b7c"),
             (Ok(key.version(PART, "")), "c7b8842e-c320-5bcf-bab1-fdc2ede89a4c"),
             (Ok(key.version(PART, "Ä,1:β")), "108a220e-9aeb-5c53-a4c1-61f41d096337"),
-            (key.placement(n(8)), "930341b9-9123-5ad0-9f66-df2d729eb9cf"),
-            (key.placement(n(9)), "f0eb8644-3779-526a-bf7e-f14645d97dbb"),
+            (key.placement(n(8), &BTreeSet::new()), "930341b9-9123-5ad0-9f66-df2d729eb9cf"),
+            (key.placement(n(9), &BTreeSet::new()), "f0eb8644-3779-526a-bf7e-f14645d97dbb"),
             (key.requirement(Requirement::Frame(n(7))), "d2d0d9a1-47ba-58ea-87ec-f959dee85fc0"),
             (key.requirement(Requirement::Datum(n(7))), "b8b2d6d1-c3d3-5eb4-89f3-1a0574fac617"),
             (dimension(n(4), "k1"), "d0af1780-5ae9-5d44-ae4e-ba53b23469e4"),
@@ -457,7 +478,7 @@ mod tests {
         let (part, item) = (ObjectId::converted(ID_KEY, 5), ObjectId::converted(ID_KEY, 7));
         assert_eq!(key.product(part), key.product(PART));
         assert_eq!(key.version(part, "B"), key.version(PART, "B"));
-        assert_eq!(key.placement(item), key.placement(ObjectId::numbered(7)));
+        assert_eq!(key.placement(item, &BTreeSet::new()), key.placement(ObjectId::numbered(7), &BTreeSet::new()));
         assert_eq!(key.requirement(Requirement::Datum(item)), key.requirement(Requirement::Datum(ObjectId::numbered(7))));
         assert_eq!(key.faces(part, &exact(&["F2:top"]), &BTreeSet::new()), key.faces(PART, &exact(&["F2:top"]), &BTreeSet::new()));
 
@@ -491,7 +512,7 @@ mod tests {
             assert_eq!(DesignKey::renewed(ID_KEY, ObjectId::numbered(number)), Err(NoLastingId::NoKey));
         }
         let key = key();
-        assert_eq!(key.placement(ObjectId::NIL), Err(NoLastingId::NoObject));
+        assert_eq!(key.placement(ObjectId::NIL, &BTreeSet::new()), Err(NoLastingId::NoObject));
         assert_eq!(key.requirement(Requirement::Frame(ObjectId::NIL)), Err(NoLastingId::NoObject));
         assert_eq!(key.requirement(Requirement::Datum(ObjectId::NIL)), Err(NoLastingId::NoObject));
         assert_eq!(key.requirement(Requirement::Dimension { plane: ObjectId::NIL, constraint: "k1" }), Err(NoLastingId::NoObject));
@@ -765,7 +786,8 @@ mod tests {
         assert!(ids.values().all(|id| id.own.is_ok() && id.whole.is_none()), "{ids:?}");
         assert_eq!(ids["F2:bore:side:0"].own.unwrap().to_string(), "a75ca08d-a456-515b-a39e-bc4184fe5e28");
         assert_eq!(ids["F3:bore:side:0"].own.unwrap().to_string(), "64c04f91-9077-5c6c-a0c9-537aa5cc45d9");
-        let placed: BTreeSet<LastingId> = doc.occurrences.iter().map(|o| key().placement(ObjectId::numbered(o.id)).unwrap()).collect();
+        let placed: BTreeSet<LastingId> =
+            doc.occurrences.iter().map(|o| key().placement(ObjectId::numbered(o.id), &renumbering_placements(&doc)).unwrap()).collect();
         assert_eq!(placed.len(), 2);
     }
 
@@ -868,6 +890,74 @@ mod tests {
         let sides = |doc, model| face_ids(doc, model, false).into_iter().filter(|(name, _)| name.starts_with("F1:")).collect::<Vec<_>>();
         assert_eq!(sides(&doc, &model), sides(&more_doc, &more_model));
         assert!(sides(&doc, &model).iter().all(|(_, id)| id.own.is_ok()));
+    }
+
+    /// The placements' ids by where they are, to a whole millimetre.
+    fn placements(doc: &Document) -> BTreeMap<(i64, i64), Result<LastingId, NoLastingId>> {
+        let renumbering = renumbering_placements(doc);
+        let place = |o: &crate::Occurrence| (o.transform[3][0].round() as i64, o.transform[3][1].round() as i64);
+        doc.occurrences.iter().map(|o| (place(o), key().placement(ObjectId::numbered(o.id), &renumbering))).collect()
+    }
+
+    /// A bracket placed 2 × 2 by a pattern of components, then 2 × 3: its second copy moves from
+    /// (24, 0) to (0, 28), so the copies have a reason, and only the first placement an id. In one
+    /// direction every placement that stays keeps its id. The copies of a pattern of a pattern, and
+    /// of a component listed twice, have a reason too.
+    #[test]
+    fn placements_a_pattern_moves_give_a_reason() {
+        let placed = |patterns: Vec<Value>| {
+            let mut doc = Document::new("Assembly");
+            doc.components = serde_json::from_value(json!([{"id": 5, "name": "Bracket"}])).unwrap();
+            doc.occurrences = serde_json::from_value(json!([{"id": 8, "component": 5, "name": "Bracket:1"}])).unwrap();
+            doc.next_id = 100;
+            doc.features = serde_json::from_value(Value::Array(patterns)).unwrap();
+            assert!(crate::reconcile_component_patterns(&mut doc, &crate::ModelState::default()).unwrap().is_empty());
+            doc
+        };
+        let of_part = |mut pattern: Value| {
+            pattern["features"] = json!([]);
+            pattern["components"] = json!([5]);
+            pattern
+        };
+        let recounted = |doc: &Document, pattern: Value| {
+            let mut doc = doc.clone();
+            let changed: crate::Feature = serde_json::from_value(pattern).unwrap();
+            if let (FeatureKind::Pattern { pattern, .. }, FeatureKind::Pattern { pattern: new, .. }) = (&mut doc.features[0].kind, changed.kind) {
+                *pattern = new;
+            }
+            assert!(crate::reconcile_component_patterns(&mut doc, &crate::ModelState::default()).unwrap().is_empty());
+            doc
+        };
+        let at = |doc: &Document, id: u64| doc.occurrences.iter().find(|o| o.id == id).map(|o| (o.transform[3][0], o.transform[3][1]));
+
+        let four = placed(vec![of_part(grid(2, 2))]);
+        let six = recounted(&four, of_part(grid(2, 3)));
+        assert_eq!((four.occurrences.len(), six.occurrences.len()), (4, 6));
+        let second = four.occurrences[2].id;
+        assert_eq!((at(&four, second), at(&six, second)), (Some((24.0, 0.0)), Some((0.0, 28.0))));
+        for doc in [&four, &six] {
+            for (at, id) in placements(doc) {
+                let expected = if at == (0, 0) { key().placement(ObjectId::numbered(8), &BTreeSet::new()) } else { Err(NoLastingId::PatternCopy) };
+                assert_eq!(id, expected, "{at:?}");
+            }
+        }
+
+        let along = |count| of_part(row(3, &[], [1.0, 0.0, 0.0], count, 24.0));
+        let three = placed(vec![along(3)]);
+        let (before, after) = (placements(&three), placements(&recounted(&three, along(5))));
+        assert_eq!((before.len(), after.len()), (3, 5));
+        assert!(after.values().all(Result::is_ok), "{after:?}");
+        assert!(before.iter().all(|(at, id)| after.get(at) == Some(id)), "{before:?} {after:?}");
+
+        let again = placed(vec![along(2), row(4, &[3], [0.0, 1.0, 0.0], 2, 50.0)]);
+        let ids = placements(&again);
+        assert_eq!(ids.iter().filter(|(_, id)| id.is_ok()).map(|(at, _)| *at).collect::<Vec<_>>(), [(0, 0), (24, 0)], "{ids:?}");
+        assert_eq!(ids.len(), 4);
+
+        let mut twice = along(2);
+        twice["components"] = json!([5, 5]);
+        let ids: Vec<_> = renumbering_placements(&placed(vec![twice])).into_iter().collect();
+        assert_eq!(ids.len(), 2, "both copies");
     }
 
     /// Copies in one direction keep their numbers when the count changes, and a mirror of them does
