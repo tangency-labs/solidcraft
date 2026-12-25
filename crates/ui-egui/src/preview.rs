@@ -435,6 +435,9 @@ pub struct PreviewState {
     pub replaced: Vec<String>,
     /// What hovering one of them outlines (see [`Built::outlines`]).
     pub outlines: Vec<(String, Arc<Mesh>)>,
+    /// A section shows only the cut faces of the model, so of the preview too
+    /// ([`GpuScene::keep_cut_faces`]).
+    cut_faces_only: bool,
     /// The preview scene for the GPU and its key (changes whenever the scene does).
     pub slot: SceneSlot,
     pub key: u64,
@@ -787,7 +790,10 @@ impl PreviewState {
         self.base_revision = Some(revision);
     }
 
-    fn set_scene(&mut self, sc: GpuScene) {
+    fn set_scene(&mut self, mut sc: GpuScene) {
+        if self.cut_faces_only {
+            sc.keep_cut_faces();
+        }
         if let Ok(mut slot) = self.slot.lock() {
             *slot = Some(sc);
         }
@@ -1232,7 +1238,8 @@ pub(crate) fn colors(app: &SolveApp) -> Colors {
     }
     colors.tint_new = app.preferences.preview_tint_new_faces;
     colors.cut_tint = app.preferences.cut_preview_tint;
-    colors.style = app.ui.visual_style;
+    // Cut faces shown alone are drawn in every style, from the faces a wireframe leaves out.
+    colors.style = if crate::viewport::section_show::faces_only(app) { 0 } else { app.ui.visual_style };
     // Ghost Frame Members: this feature's new members see-through in the new-body tint, apart
     // from the grey other frame members are drawn in (#15705).
     if crate::viewport::frame_ghosting(app) {
@@ -1265,6 +1272,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::forms_prototype::open(app) {
         return;
     }
+    app.preview.cut_faces_only = crate::viewport::section_show::faces_only(app);
     crate::control_joint_drive::expire(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
@@ -1386,6 +1394,12 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(lit) = &lit {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         (key, "joined", lit).hash(&mut h);
+        key = h.finish();
+    }
+    // Made again when a section starts or stops showing only the cut faces.
+    if app.preview.cut_faces_only {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (key, "cut faces").hash(&mut h);
         key = h.finish();
     }
     let stream_key = stream_key(&cmds, app.session.revision, colors);

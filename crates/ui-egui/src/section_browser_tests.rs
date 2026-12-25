@@ -343,6 +343,37 @@ fn the_dialogs_show_choice_previews_and_is_saved() {
     assert_eq!(kept, [(saved.name.as_str(), SectionShow::Outline), ("Twin", SectionShow::Model)]);
 }
 
+/// An edit's preview follows the Show choice too (#40154): with Cut face the resized box is there
+/// only for its cut, its twelve triangles in the section's stream, and with the others whole again.
+#[test]
+fn a_preview_shows_only_its_cut_face_with_the_show_choice() {
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.edit_feature(id);
+    let Some(crate::dialogs::Kind::Primitive { fields, .. }) = h.app.dialog.as_mut().map(|d| &mut d.kind) else { panic!("the box's dialog") };
+    fields[0].1 = "50 mm".into();
+    let box_vertices = 12 * 3 * crate::gpu::TRI_SIZE;
+    for show in ["model", "face", "outline"] {
+        h.app.session.execute("inspect.section", &json!({"show_as": show})).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        h.frames(2);
+        while (h.app.preview.busy || !h.app.preview.active) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            h.frames(2);
+        }
+        assert!(h.app.preview.active && !h.app.preview.busy, "{show}: {:?}", h.app.preview.error);
+        let sc = h.app.preview.slot.lock().unwrap().clone().unwrap();
+        let (faces, edges) = (sc.tris.len() + sc.open_tris.len() + sc.glass.len() + sc.ghost.len(), sc.lines.len() + sc.hidden.len());
+        if show == "face" {
+            assert_eq!((faces, edges, sc.cut_glass.len()), (0, 0, box_vertices), "{show}");
+        } else {
+            assert_eq!((faces, sc.cut_glass.len()), (box_vertices, 0), "{show}");
+            assert!(edges > 0, "{show}");
+        }
+    }
+}
+
 /// A click goes to what the Show choice shows (#40154): the cut face where there is one, and
 /// under an outline the model, as if there were no section.
 #[test]

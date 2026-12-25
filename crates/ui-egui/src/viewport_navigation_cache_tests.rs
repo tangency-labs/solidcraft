@@ -463,6 +463,27 @@ fn wireframe_draws_no_silhouette_of_a_model_shown_as_its_cut_faces() {
     }
 }
 
+/// A model of which only the cut faces show casts no shadow on the ground, in either style; cut
+/// open or outlined it does.
+#[test]
+fn a_model_shown_as_its_cut_faces_casts_no_ground_shadow() {
+    let mut app = wireframe_cylinder();
+    app.ui.visual_style = 0;
+    app.ui.ground_shadow = true;
+    app.cam.pitch = 0.5;
+    app.session.execute("inspect.section", &json!({"plane": {"origin": [0, 0, 0], "normal": [0, 1, 0]}})).unwrap();
+    for style in [crate::prefs::GroundShadowStyle::Ellipse, crate::prefs::GroundShadowStyle::Projected] {
+        app.preferences.ground_shadow_style = style;
+        for (show, shadow) in [("model", true), ("face", false), ("outline", true)] {
+            app.session.execute("inspect.section", &json!({"show_as": show})).unwrap();
+            let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+            refresh_sketch_scene(&mut app, &proj);
+            let drawn = app.viewport.sketch_slot.lock().unwrap().as_ref().unwrap().clone();
+            assert_eq!(!drawn.shadow.is_empty() || drawn.projected_shadow.is_some(), shadow, "{style:?}, {show}");
+        }
+    }
+}
+
 #[test]
 fn wireframe_silhouettes_follow_orbit_without_changing_rims_or_model_buffers() {
     let mut app = wireframe_cylinder();

@@ -1709,7 +1709,9 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // Crossing the ground plane toggles ground shadow visibility even when no grid is shown.
     (app.cam.pitch > 0.0).hash(&mut h);
     // The ground shadow lies under the bodies where a joint drag draws them.
-    if ground_shadow_shown(app) {
+    let shadow = ground_shadow_shown(app);
+    shadow.hash(&mut h);
+    if shadow {
         joint_motions::key(app).hash(&mut h);
     }
     // The grid this scene draws follows the view when the preference says so (#1470): turning it
@@ -6020,9 +6022,11 @@ fn shadow_geometry(app: &SolveApp, st: &std::sync::Arc<solidcraft_engine::doc::M
 }
 
 /// Whether the view includes ground-shadow data. Projected shadows handle their visible side on the GPU.
+/// A model of which a section shows only the cut faces casts none.
 fn ground_shadow_shown(app: &SolveApp) -> bool {
     app.ui.ground_shadow
         && app.ui.visual_style != 2
+        && !section_show::faces_only(app)
         && (app.cam.pitch > 0.0 || app.preferences.ground_shadow_style == crate::prefs::GroundShadowStyle::Projected)
 }
 
@@ -12633,8 +12637,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
         // but outlined by what the preview draws for it where it says (a combine's result, or a
         // tool it ghosts).
         let stood_in = !previewing_joint && effective_replaced.contains(b.name.as_str());
-        let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> =
-            if stood_in { app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect() } else { Vec::new() };
+        let stand_ins: Vec<&std::sync::Arc<solidcraft_engine::geom::Mesh>> = if stood_in && !model_hidden {
+            app.preview.outlines.iter().filter(|(name, _)| *name == b.name).map(|(_, m)| m).collect()
+        } else {
+            Vec::new()
+        };
         if stood_in && stand_ins.is_empty() {
             // A body Move/Copy moves has no outline in the preview: its row in the Selection list
             // lights its edges where it stands, as picking outlines it (#35555).
