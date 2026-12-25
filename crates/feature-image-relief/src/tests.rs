@@ -857,7 +857,7 @@ fn points_the_shape_does_not_need_go_and_the_surface_stays() {
         for p in &raw.positions {
             let off = m.triangles.iter().map(|t| {
                 let [a, b, c] = t.map(|i| m.positions[i as usize]);
-                len3(solidcraft_geom::compare::closest_on_triangle(*p, a, b, c) - *p)
+                len3(cad_geom::simplify::closest_on_triangle(*p, a, b, c) - *p)
             });
             let off = off.fold(f64::MAX, f64::min);
             assert!(off <= 0.05 * r.resolution + 1e-12, "{off} mm off {p:?}");
