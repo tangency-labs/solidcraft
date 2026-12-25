@@ -43,6 +43,30 @@ fn deleting_ball_corner_rounds_saved_by_0_69_0_reopens_as_the_sharp_cube() {
     near(cube(&mut opened), "rebuilt");
 }
 
+/// #39921: `delete-face-imported-ball-corner-0.72.0.sc`, saved by SolidCraft 0.72.0
+/// (`solidcraft-cli run --save`): a box 60 x 40 x 20, its uprights and its top's edges rounded 5,
+/// read from the STEP file 0.72.0 wrote of it, and a Delete Face on the upright at the origin. The
+/// ball at its top came in as a spline and stayed over a flat step, (2/3 - pi / 6) 5^3 short of the
+/// right part: 48000 less (1 - pi / 4) 5^2 along the 205 of rounds left, (1 - pi / 6) 5^3 at each of
+/// the 3 balls left and 5^3 / 3 at the corner where two rounds meet. Opened, the rebuild says the
+/// body came out differently and keeps the saved one, and Undo shows the right one.
+#[test]
+fn a_round_of_an_imported_box_deleted_by_0_72_0_takes_its_ball_along_when_rebuilt() {
+    use std::f64::consts::PI;
+    let right = 48_000.0 - 25.0 * (1.0 - PI / 4.0) * 205.0 - 375.0 * (1.0 - PI / 6.0) - 125.0 / 3.0;
+    let stepped = right - 125.0 * (2.0 / 3.0 - PI / 6.0);
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/delete-face-imported-ball-corner-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!(rel(volume(&mut s), stepped) < 1e-8, "shown as 0.72.0 saved it: {} vs {stepped}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Undo"), "{said}");
+    assert!(rel(volume(&mut s), stepped) < 1e-8, "kept as saved: {}", volume(&mut s));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(rel(volume(&mut s), right) < 1e-8, "the rebuild: {} vs {right}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
+
 /// Box (0, 0, -10) to (20, 20, 0), the triangle (0, 0), (12, 8), (0, 18) extruded 5 on it (Rib),
 /// the rib's foot edges through (6, 13, 0) and then (6, 4, 0) rounded 1, and Delete Face of the
 /// first round.
