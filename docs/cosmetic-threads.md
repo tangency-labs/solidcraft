@@ -52,10 +52,26 @@ face's surface is asked for once, its threads are found in an index by where the
 each of its triangles is hatched for those threads only. The two triangles of a flat facet share
 one segment a stroke.
 
-Strokes have a fixed subpixel output width, like the existing edge renderer; very small holes
-may still require zooming in. A body too small on screen for its edges to be drawn (under two
-pixels) has no strokes either. A face must remain an analytic cylinder, coaxial with the stored
-thread and of its radius. Removed/replaced or unsupported surfaces are not marked. The viewport
+Strokes are 0.85 pixels wide at every zoom, like the existing edge renderer's lines; very small
+holes may still require zooming in. **They fade as they get small on the screen**, so a thread seen
+from far away neither turns its shaft black nor switches off all at once (#40707). The line shader
+(`hatch_fade` in `viewport.wgsl`) does this each frame, so zooming builds no scene again:
+
+- By the distance between the strokes: in full from 4 pixels, then in proportion down to nothing
+  at 0. Together they then cover about a fifth of the wall at any distance. A thread of both hands
+  counts as half as far apart, and a scene drawn at every second turn as twice as far.
+- By the diameter of the thread: in full from 10 pixels, down to nothing at 2. A body under two
+  pixels on screen, whose edges aren't drawn, has no strokes either, and by then none shows.
+
+The values were chosen by eye (2026-12-25), on shafts of M3 to M30, 64 studs of M3 x 100 and a plate
+with 100 tapped holes. Full strength from 3 pixels left too much black. From 6 or 8 a shaft looks
+brighter, but one has to zoom in to see that it has a thread. With the strokes gone at 0.5 pixels
+apart instead of 0, a far thread looks like a plain shaft; the faint moiré left without that helps to
+recognise it.
+
+Only the 3D view fades the strokes. A `ui.render` picture draws them in full at every size.
+
+A face must remain an analytic cylinder, coaxial with the stored thread and of its radius. Removed/replaced or unsupported surfaces are not marked. The viewport
 caches the scene across ordinary camera moves. This is not a thread inspection or dimension
 tool. There is no separate major-diameter entry circle. Physically modeled threads continue
 to display their actual geometry and do not receive this cosmetic hatch.

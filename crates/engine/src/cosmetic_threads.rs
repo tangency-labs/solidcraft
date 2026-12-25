@@ -56,16 +56,22 @@ impl<'a> Markings<'a> {
     /// fight the surface for the same pixels. They are depth tested and cut by a section as edges
     /// are. A schematic marking, not the manufactured thread's profile.
     pub fn segments(&mut self, body: &ModelBody, mesh: &Mesh) -> Vec<(Vec3, Vec3)> {
+        self.sized(body, mesh).into_iter().map(|([a, b], _)| (a.into(), b.into())).collect()
+    }
+
+    /// [`Self::segments`], each with its [`sizes`].
+    fn sized(&mut self, body: &ModelBody, mesh: &Mesh) -> Vec<([[f64; 3]; 2], [f64; 2])> {
         let Some(threads) = self.by_body.get(body.name.as_str()).filter(|_| !body.body.is_mesh()) else { return Vec::new() };
-        let mut hatches: Vec<HelixHatch> = threads.iter().flat_map(|t| hatches(t, self.every)).collect();
+        let (mut hatches, sizes): (Vec<HelixHatch>, Vec<[f64; 2]>) =
+            threads.iter().flat_map(|t| hatches(t, self.every).map(|hatch| (hatch, sizes(t, self.every)))).unzip();
         let out = hatch_mesh(mesh, &mut hatches, |face| face_wall(body, face), self.left);
         self.left -= out.len();
-        out.into_iter().map(|[a, b]| (a.into(), b.into())).collect()
+        out.into_iter().filter_map(|(i, stroke)| Some((stroke, *sizes.get(i)?))).collect()
     }
 }
 
-/// A stroke's ends as a window draws them.
-pub type Stroke = [[f32; 3]; 2];
+/// A stroke's ends as a window draws them, and its [`sizes`].
+pub type Stroke = ([[f32; 3]; 2], [f32; 2]);
 
 /// The strokes of the bodies in a window's scene, kept for its next one: dragging a section or
 /// changing a colour builds the scene again, and no stroke moves.
@@ -101,7 +107,8 @@ impl Strokes {
             return kept.strokes.clone();
         }
         let threads = threads.iter().map(|t| (*t).clone()).collect();
-        let strokes: Arc<Vec<Stroke>> = Arc::new(markings.segments(body, mesh).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect());
+        let strokes = markings.sized(body, mesh).into_iter().map(|(ends, sizes)| (ends.map(|p| p.map(|x| x as f32)), sizes.map(|x| x as f32)));
+        let strokes: Arc<Vec<Stroke>> = Arc::new(strokes.collect());
         // Strokes the scene's limit cut short are not this body's in another scene.
         if markings.left > 0
             && let Ok(mut map) = self.0.lock()
@@ -139,6 +146,13 @@ fn drawable(t: &ThreadInfo) -> bool {
 /// the pitch, or more where that gives over [`THREAD_TURNS`].
 fn spacing(t: &ThreadInfo, every: f64) -> f64 {
     t.pitch.max((t.end - t.start) / THREAD_TURNS) * every
+}
+
+/// What a window fades a thread's strokes by, in millimetres: how far apart they are along the axis,
+/// and the diameter of their wall. The strokes of two hands cross, so they cover twice as much of the
+/// wall, as if they were half as far apart.
+fn sizes(t: &ThreadInfo, every: f64) -> [f64; 2] {
+    [spacing(t, every) / hands(t.hand).len() as f64, 2.0 * t.radius]
 }
 
 /// The senses a thread's strokes turn in, 1 for a right hand: such a thread rises as it turns
@@ -419,6 +433,29 @@ mod tests {
         assert!(at.iter().all(|z| (0.0..=100.0).contains(z)));
     }
 
+    /// Each stroke a window keeps says how far apart its own thread's strokes are and how wide that
+    /// thread is, also where a body has several: a shaft of M12 with an M6 end of both hands, whose
+    /// crossing strokes count as half as far apart. Drawn at every second turn they are twice that.
+    #[test]
+    fn a_kept_stroke_says_its_threads_sizes() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":6,"height":20,"body_name":"Part"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,20],"radius":3,"height":20,"operation":"join"}));
+        run(&mut s, "solid.thread", json!({"face":[6,0,10],"designation":"M12"}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,30],"designation":"M6","hand":"both"}));
+        let st = s.world_state().unwrap();
+        let body = &st.bodies[0];
+        let hidden = |n: usize| (0..n).map(|i| ThreadInfo { body: format!("Hidden{i}"), pitch: 0.01, ..st.threads[0].clone() });
+        for (others, every) in [(0, 1.0), (9, 2.0)] {
+            let threads: Vec<_> = st.threads.iter().cloned().chain(hidden(others)).collect();
+            let strokes = Strokes::default().of(&mut Markings::new(&threads), body, &body.mesh());
+            let (low, high): (Vec<&Stroke>, Vec<&Stroke>) = strokes.iter().partition(|(ends, _)| ends[0][2] < 20.0);
+            assert!(low.len() > 50 && high.len() > 50, "{} {}", low.len(), high.len());
+            assert!(low.iter().all(|(_, sizes)| *sizes == [1.75 * every, 12.0]), "{:?}", low[0]);
+            assert!(high.iter().all(|(_, sizes)| *sizes == [0.5 * every, 6.0]), "{:?}", high[0]);
+        }
+    }
+
     /// Past the turns a scene draws one by one, every thread is drawn less densely, all alike, and
     /// none is left out. The other threads count shown or not, so hiding a part changes no stroke.
     #[test]
@@ -463,10 +500,10 @@ mod tests {
         let st = s.world_state().unwrap();
         let (body, mesh) = (&st.bodies[0], st.bodies[0].mesh());
         let kept = Strokes::default();
-        let fresh =
-            |threads: &[ThreadInfo]| -> Vec<Stroke> { segments(body, &mesh, threads).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect() };
+        let fresh = |threads: &[ThreadInfo]| -> Vec<_> { segments(body, &mesh, threads).iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect() };
+        let ends = |strokes: &[Stroke]| -> Vec<_> { strokes.iter().map(|(ends, _)| *ends).collect() };
         let first = kept.of(&mut Markings::new(&st.threads), body, &mesh);
-        assert_eq!(*first, fresh(&st.threads));
+        assert_eq!(ends(&first), fresh(&st.threads));
         let mut markings = Markings::new(&st.threads);
         assert!(Arc::ptr_eq(&first, &kept.of(&mut markings, body, &mesh)), "kept");
         assert_eq!(markings.left, MAX_SCENE_SEGMENTS - first.len(), "kept strokes count too");
@@ -477,7 +514,7 @@ mod tests {
         many.extend((0..1000).map(|i| ThreadInfo { body: format!("Hidden{i}"), ..st.threads[0].clone() }));
         for threads in [&left, &many] {
             let got = kept.of(&mut Markings::new(threads), body, &mesh);
-            assert_eq!(*got, fresh(threads));
+            assert_eq!(ends(&got), fresh(threads));
             assert_ne!(*got, *first);
         }
         // another mesh of the body

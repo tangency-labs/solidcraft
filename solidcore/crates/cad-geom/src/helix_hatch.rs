@@ -305,17 +305,19 @@ fn lengthen(earlier: &mut [[f64; 3]; 2], next: [[f64; 3]; 2], near: f64) -> bool
 
 /// The strokes of `hatches` on the triangles of `mesh`, at most `most` of them, in one pass:
 /// each triangle is given only to the hatches whose wall its face lies on. `cylinder` says which
-/// cylinder a face of the mesh lies on, and is asked once a face.
+/// cylinder a face of the mesh lies on, and is asked once a face. Each stroke comes with the place
+/// of its hatch in `hatches`.
 #[must_use]
 pub fn hatch_mesh(
     mesh: &Mesh,
     hatches: &mut [HelixHatch],
     mut cylinder: impl FnMut(u32) -> Option<Wall>,
     most: usize,
-) -> Vec<[[f64; 3]; 2]> {
+) -> Vec<(usize, [[f64; 3]; 2])> {
     let walls = WallIndex::new(hatches.iter().map(|h| h.wall));
     let mut on_face: HashMap<u32, Vec<usize>> = HashMap::new();
     let mut out = Vec::new();
+    let mut of = Vec::new();
     for (tri, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
         let on = on_face.entry(*face).or_insert_with(|| {
             cylinder(*face)
@@ -331,6 +333,7 @@ pub fn hatch_mesh(
         for i in on.iter() {
             if let Some(hatch) = hatches.get_mut(*i) {
                 hatch.draw(corners.map(Into::into), &mut out);
+                of.resize(out.len(), *i);
             }
         }
         if out.len() >= most {
@@ -338,7 +341,7 @@ pub fn hatch_mesh(
             break;
         }
     }
-    out
+    of.into_iter().zip(out).collect()
 }
 
 #[cfg(test)]
@@ -638,7 +641,8 @@ mod tests {
     }
 
     /// Two walls of one mesh and a face on no wall: each hatch draws on its own wall only, two on
-    /// one wall both draw, each face is asked about once, and the limit holds.
+    /// one wall both draw, each stroke names its hatch, each face is asked about once, and the
+    /// limit holds.
     #[test]
     fn a_mesh_is_hatched_wall_by_wall() {
         let mut mesh = Mesh::default();
@@ -670,11 +674,17 @@ mod tests {
         assert!(draw(0).is_empty());
         assert_eq!(asked[..3], [0, 1, 2]);
         let near = |x: f64| {
-            let own = all.iter().filter(|[a, _]| (a[0] - x).abs() < 3.0);
-            length(&own.copied().collect::<Vec<_>>())
+            let own = all.iter().filter(|(_, [a, _])| (a[0] - x).abs() < 3.0);
+            length(&own.map(|(_, stroke)| *stroke).collect::<Vec<_>>())
         };
         assert!(near(0.0) > 60.0, "{}", near(0.0));
         assert!((near(10.0) - 2.0 * near(0.0)).abs() < 1e-9);
         assert_eq!(near(20.0), 0.0);
+        for (hatch, x) in [(0, 0.0), (1, 10.0), (2, 10.0)] {
+            let own = all.iter().filter(|(i, _)| *i == hatch).map(|(_, s)| *s);
+            let own: Vec<_> = own.collect();
+            assert!((length(&own) - near(0.0)).abs() < 1e-9, "hatch {hatch}");
+            assert!(own.iter().flatten().all(|p| (p[0] - x).abs() < 3.0));
+        }
     }
 }
