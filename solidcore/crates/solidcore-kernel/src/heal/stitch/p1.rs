@@ -85,6 +85,8 @@
 //!   is `topology::brep::p2::notify` on an empty notify state (no B-rep cache, no
 //!   attribute state on the heal path).
 
+use std::collections::BTreeMap;
+
 use crate::boolean::merge::p1::MergeState;
 use crate::boolean::merge::p2::MergeOperand;
 use crate::boolean::topology_intersector::p1::TopologyIntersector;
@@ -1067,6 +1069,9 @@ pub struct Stitch<'c> {
     /// edges are not squeezed). For sheets that are each the image of a face of one valid
     /// body (the offset executive's), whose vertices an edge joins are two by construction.
     pub(crate) keep_edge_ends: bool,
+    /// Two loose copies of each known shared edge, in both directions. Only the
+    /// solid stitch uses these pairs: it neither splits nor squeezes the edges.
+    pub(crate) edge_pairs: Option<&'c BTreeMap<EdgeId, EdgeId>>,
     /// When `Some`, the stitch records what it closed: the entities, the gap it
     /// enclosed, and the tolerance growth its editing applied (not upstream,
     /// solidcore#2975). Nothing else changes.
@@ -1467,6 +1472,7 @@ impl<'c> Stitch<'c> {
             remove_laminar_slivers: false,
             strict_tolerance: false,
             keep_edge_ends: false,
+            edge_pairs: None,
             report_gaps: None,
             pending_covers: Vec::new(),
         }

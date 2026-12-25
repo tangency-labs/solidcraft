@@ -3011,7 +3011,13 @@ impl OffsetExecutive {
     ) -> Result<Brep> {
         self.mark_offset_roles(original, notifications.as_deref_mut())?;
         if !self.merge_results {
-            return self.stitch_assembled_offset(kernel, notifications, self.create_offset_solid);
+            let pairs = self.kept_edge_pairs(original)?;
+            return self.stitch_assembled_offset(
+                kernel,
+                notifications,
+                self.create_offset_solid,
+                pairs.as_ref(),
+            );
         }
 
         // Surfaces are face-owned concrete values. Face ids identify the two sides
@@ -3185,7 +3191,7 @@ impl OffsetExecutive {
         {
             if let Some(trimmed) = planar_inset_ready_for_stitch(kernel, result, &no_ssi)? {
                 self.offset_brep = Some(trimmed);
-                return self.stitch_assembled_offset(kernel, notifications, false);
+                return self.stitch_assembled_offset(kernel, notifications, false, None);
             }
         }
         self.clear_relations();
@@ -3286,11 +3292,66 @@ impl OffsetExecutive {
         Ok(pairs)
     }
 
+    /// Not upstream: keep the identity of the edges `restore_kept_edges` copied
+    /// onto both sheets before the stitch clears the relations. Two different
+    /// such edges can share both ends, e.g. the sides of a thin spherical patch
+    /// at a dip in a round's radius law (solidcraft#40434).
+    fn kept_edge_pairs(&self, original: &Brep) -> Result<Option<BTreeMap<EdgeId, EdgeId>>> {
+        if self.operation != OffsetOperation::LocalOperation
+            || self.create_offset_solid
+            || self.kept_edges.is_empty()
+            || !crate::topology::brep::p2::is_manifold_solid(original)?
+        {
+            return Ok(None);
+        }
+        let offset = self.required_offset_brep()?;
+        let mut pairs = BTreeMap::new();
+        'edges: for &e in &self.kept_edges {
+            // A manifold edge has four uses. One use on each face maps to
+            // the copy on that sheet. A split or shared copy is ambiguous.
+            let mut copies = Vec::with_capacity(2);
+            for &u in &original.edge(e)?.edgeuses {
+                let mapped = self.edgeuse_to_edgeuses.seconds(u);
+                if mapped.is_empty() {
+                    continue;
+                }
+                let &[v] = mapped.as_slice() else {
+                    continue 'edges;
+                };
+                let copy = edge_of(offset, v)?;
+                if !edge::is_lamina(offset, copy)?
+                    || self.edgeuse_to_edgeuses.firsts(v) != [u]
+                    || edge::interval(offset, copy)? != edge::interval(original, e)?
+                {
+                    continue 'edges;
+                }
+                let mate = present(eu::mate(offset, v)?, EU_NO_MATE)?;
+                if !self.edgeuse_to_edgeuses.firsts(mate).is_empty() {
+                    continue 'edges;
+                }
+                let (Some(from), Some(to)) = (eu::face(original, u)?, eu::face(offset, v)?) else {
+                    continue 'edges;
+                };
+                copies.push((from, to, copy));
+            }
+            let &[(a, sheet_a, first), (b, sheet_b, second)] = copies.as_slice() else {
+                continue;
+            };
+            // A seam's two sides belong to the same face.
+            if a != b && sheet_a != sheet_b && first != second {
+                pairs.insert(first, second);
+                pairs.insert(second, first);
+            }
+        }
+        Ok(Some(pairs))
+    }
+
     fn stitch_assembled_offset(
         &mut self,
         kernel: &mut Kernel,
         mut notifications: Option<&mut OffsetNotifications<'_>>,
         create_offset_solid: bool,
+        pairs: Option<&BTreeMap<EdgeId, EdgeId>>,
     ) -> Result<Brep> {
         self.clear_relations();
         let mut result = present(self.offset_brep.take(), NO_OFFSET)?;
@@ -3312,7 +3373,8 @@ impl OffsetExecutive {
                 // (not upstream) each sheet is the image of a face of the input body:
                 // two vertices an edge of a sheet joins stay two however near their
                 // tolerances put them ([`Stitch::keep_edge_ends`])
-                let stitched = stitch::stitch_into_solid_with(kernel, result, edits, true)?;
+                let stitched =
+                    stitch::stitch_into_solid_with_pairs(kernel, result, edits, true, pairs)?;
                 Ok(stitched.produces_a_solid)
             }
         };
