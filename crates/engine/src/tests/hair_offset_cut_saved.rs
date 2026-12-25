@@ -33,7 +33,7 @@ fn a_cut_by_a_hair_round_offset_saved_unchecked_by_0_71_0_rebuilds_under_the_che
     let side = |p: [f64; 2], q: [f64; 2]| ((q[0] - p[0]) * (q[0] - p[0]) + (q[1] - p[1]) * (q[1] - p[1])).sqrt();
     let perimeter = side([0.0, 0.0], b) + side(b, c) + side(c, [0.0, 0.0]);
     let grown = area * h + (2.0 * area + perimeter * h) * d + (PI * h + perimeter * PI / 2.0) * d * d + 4.0 * PI * d * d * d / 3.0;
-    let want = 120.0_f64.powi(3) - grown;
+    let want = 120.0 * 120.0 * 120.0 - grown;
     assert!(shown.lock().unwrap().is_some(), "the saved model is shown, view-only, while the design is evaluated");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let rebuilt = big(&mut s);
