@@ -67,8 +67,8 @@ fn put_table(s: &mut Session, id: u64, change: impl FnOnce(&mut SheetTable)) {
     s.doc_mut().put_drawing(Arc::new(d));
 }
 
-/// The new parts list starts as the plan says: top right, headings on top, QTY, rows of 7 mm, listing
-/// the design. A revision table starts at the bottom left. Each is one undo step, and reads back.
+/// The new parts list starts as the plan says: on the title block (#3874), headings on top, QTY, rows
+/// of 7 mm, listing the design. A revision table starts at the bottom left. Each is one undo step, and reads back.
 #[test]
 fn a_new_table_has_its_defaults_and_saves() {
     let mut s = assembly();
@@ -77,7 +77,8 @@ fn a_new_table_has_its_defaults_and_saves() {
     let list = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
     assert_eq!(s.undo.len(), steps + 1);
     let record = &list["record"];
-    assert_eq!(record["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}), "{record}");
+    let on_block = json!({"on_title_block": {"point": "top_right", "corner": "bottom_right", "offset_mm": [0.0, 0.0]}});
+    assert_eq!(record["place"], on_block, "{record}");
     assert_eq!((&record["table"]["heading"], &record["table"]["row_height_mm"]), (&json!("top"), &json!(7.0)));
     assert_eq!(record["table"]["columns"][1]["heading"], json!("QTY"));
     let names: Vec<_> = record["table"]["columns"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
@@ -105,8 +106,7 @@ fn a_new_table_has_its_defaults_and_saves() {
     assert_eq!(*s.drawing("test").unwrap().clone(), *d);
 }
 
-/// A parts list draws at the top right of the drawing space, its heading and two rows 7 mm each by
-/// the defaults; a revision table with no rows yet at the bottom left. Each is its own kind of object
+/// A parts list draws on the title block, its heading and two rows 7 mm each by the defaults; a revision table with no rows yet at the bottom left. Each is its own kind of object
 /// in the scene, and the scene and an export both say each one is drawn.
 #[test]
 fn a_table_draws_where_its_record_says() {
@@ -117,11 +117,12 @@ fn a_table_draws_where_its_record_says() {
     let list = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
     let revisions = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
     let drawing = space(&s);
+    let block = room(&s.drawing("test").unwrap().sheets[0]).block.unwrap();
 
     let (state, bounds) = on_sheet(&s, list);
     assert_eq!((state.drawn, state.failed, &state.why), (true, false, &None), "{state:?}");
     let bounds = bounds.unwrap();
-    assert!(near(bounds.max, drawing.max), "{bounds:?} {drawing:?}");
+    assert!(near(Vec2::new(bounds.max.x, bounds.min.y), block.max), "{bounds:?} {block:?}");
     assert!((bounds.size().y - 3.0 * 7.0).abs() < 1e-9 && bounds.size().x > 0.0, "a heading and two rows: {bounds:?}");
     let (state, bounds) = on_sheet(&s, revisions);
     assert!(state.drawn, "{state:?}");
@@ -179,7 +180,7 @@ fn a_parts_list_starts_without_a_finish_column_and_prints_the_finish_once_added(
         let d = s.drawing("test").unwrap().clone();
         let table = d.tables.by_id(list).unwrap();
         let lettering = PaperFonts::new(&d.font, &d.language, true);
-        let placed = place(s, &d, table, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+        let placed = place(s, &d, table, room(&d.sheets[0]), &lettering).ok().unwrap();
         std::iter::once(&placed.layout.heading)
             .chain(&placed.layout.rows)
             .flat_map(|row| &row.cells)
@@ -213,7 +214,8 @@ fn a_parts_list_starts_without_a_finish_column_and_prints_the_finish_once_added(
 fn a_tables_place_follows_its_record_and_the_paper() {
     let mut s = assembly();
     let sheet = sheet_of(&s);
-    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"})));
+    let top_right = json!({"anchor": {"corner": "top_right"}});
+    let table = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": top_right}})));
     let free = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": {"at": [30, 200]}}})));
     let at = on_sheet(&s, table).1.unwrap();
     let was_free = on_sheet(&s, free).1.unwrap();
@@ -233,6 +235,60 @@ fn a_tables_place_follows_its_record_and_the_paper() {
     assert!(grown.x > 0.0, "{grown:?}");
     assert!(near(on_sheet(&s, table).1.unwrap().max, bottom.max + grown), "it follows the paper");
     assert_eq!(on_sheet(&s, free).1, Some(was_free), "a free one stays");
+}
+
+/// #3874: a parts list on the title block stands on it, its right edge on the block's. Taller rows
+/// and a heading at the bottom grow it up from the block, an offset moves it, a change of paper
+/// takes it along with the block, and the record keeps the place as it was set.
+#[test]
+fn a_parts_list_stands_on_the_title_block() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": {"on_title_block": {}}}}));
+    let on_block = json!({"on_title_block": {"point": "top_right", "corner": "bottom_right", "offset_mm": [0.0, 0.0]}});
+    assert_eq!(reply["record"]["place"], on_block, "the defaults are written out");
+    let table = id_of(&reply);
+    let block = |s: &Session| room(&s.drawing("test").unwrap().sheets[0]).block.expect("the sheet has a title block");
+    let foot = |outline: Aabb2| Vec2::new(outline.max.x, outline.min.y);
+    let on = on_sheet(&s, table).1.unwrap();
+    assert!(near(foot(on), block(&s).max), "{on:?} on {:?}", block(&s));
+
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"row_height_mm": 12, "heading": "bottom"}}));
+    let taller = on_sheet(&s, table).1.unwrap();
+    assert!(taller.max.y > on.max.y && near(foot(taller), foot(on)), "it grows up from the block: {taller:?} {on:?}");
+
+    run(&mut s, EDIT, json!({"table": ids::encode(table), "set": {"place": {"on_title_block": {"offset_mm": [-5, 2]}}}}));
+    let moved = on_sheet(&s, table).1.unwrap();
+    assert!(near(foot(moved), block(&s).max + Vec2::new(-5.0, 2.0)), "{moved:?}");
+
+    // An assembly's drawing starts on A2: the paper grows to A1, and the block goes with its corner.
+    let was = block(&s);
+    s.execute("drawing.sheet.set", &json!({"sheet": sheet, "size": {"standard": "a1"}})).unwrap();
+    assert!(block(&s).max.x > was.max.x, "{:?} {was:?}", block(&s));
+    assert!(near(foot(on_sheet(&s, table).1.unwrap()), block(&s).max + Vec2::new(-5.0, 2.0)), "it stays on the block");
+    let record = s.drawing("test").unwrap().tables.by_id(table).unwrap().place;
+    assert_eq!(record, Place::OnTitleBlock { point: BlockPoint::TopRight, corner: Corner::BottomRight, offset_mm: [-5.0, 2.0] });
+}
+
+/// #3874: a new parts list stands on its sheet's title block, its bottom right on the block's top
+/// right, and a second stands on the first, the tables' gap apart. A revision table keeps its
+/// corner, and a list placed by hand keeps its place.
+#[test]
+fn a_new_parts_list_stands_on_the_title_block() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    assert_eq!(first["record"]["place"], json!({"on_title_block": {"point": "top_right", "corner": "bottom_right", "offset_mm": [0.0, 0.0]}}));
+    let second = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let block = room(&s.drawing("test").unwrap().sheets[0]).block.unwrap();
+    let (b1, b2) = (on_sheet(&s, id_of(&first)).1.unwrap(), on_sheet(&s, id_of(&second)).1.unwrap());
+    assert!(near(Vec2::new(b1.max.x, b1.min.y), block.max), "{b1:?} on {block:?}");
+    assert!((b2.min.y - b1.max.y - TABLE_GAP_MM).abs() < 1e-6 && (b2.max.x - b1.max.x).abs() < 1e-6, "{b2:?} above {b1:?}");
+    let revision = run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"}));
+    assert_eq!(revision["record"]["place"]["anchor"]["corner"], json!("bottom_left"));
+    let by_hand = json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}});
+    let placed = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list", "set": {"place": by_hand}}));
+    assert_eq!(placed["record"]["place"], by_hand);
 }
 
 /// Tables are anchored inside a sheet's drawing border, and on its paper when it has none.
@@ -373,7 +429,7 @@ fn the_window_keeps_a_table_until_what_it_reads_changes() {
     settled(&mut s);
     let d = s.drawing("test").unwrap().clone();
     let lettering = PaperFonts::new(&d.font, &d.language, true);
-    let placed = place(&s, &d, d.tables.by_id(table).unwrap(), drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+    let placed = place(&s, &d, d.tables.by_id(table).unwrap(), room(&d.sheets[0]), &lettering).ok().unwrap();
     let names: Vec<_> = placed.layout.rows.iter().flat_map(|row| &row.cells).flat_map(|cell| &cell.lines).map(|line| line.text.as_str()).collect();
     assert!(names.contains(&"Long bolt"), "the list shows the part's new name: {names:?}");
 }
@@ -396,7 +452,7 @@ fn a_tables_words_stand_where_their_cells_say() {
         let scene = crate::drawing_scene::build(&s, &d, sheet).unwrap().scene;
         let lettering = PaperFonts::new(&d.font, &d.language, true);
         let record = d.tables.by_id(table).unwrap();
-        let placed = place(&s, &d, record, drawing_space(&d.sheets[0]), &lettering).ok().unwrap();
+        let placed = place(&s, &d, record, room(&d.sheets[0]), &lettering).ok().unwrap();
         let group = scene.groups.iter().find(|g| g.object == table).unwrap();
         let mut runs: Vec<_> = group.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run) } else { None }).collect();
         let lines: Vec<_> =
@@ -589,7 +645,7 @@ fn shown(s: &Session, id: u64) -> Vec<(String, String)> {
     let d = s.drawing("test").unwrap().clone();
     let table = d.tables.by_id(id).unwrap();
     let sheet = d.sheets.iter().find(|sheet| sheet.id == table.sheet).unwrap();
-    let placed = place(s, &d, table, drawing_space(sheet), &PaperFonts::new(&d.font, &d.language, true)).ok().unwrap();
+    let placed = place(s, &d, table, room(sheet), &PaperFonts::new(&d.font, &d.language, true)).ok().unwrap();
     let field = |fields: &std::collections::BTreeMap<String, String>, name: &str| fields.get(name).cloned().unwrap_or_default();
     placed.rows.iter().map(|row| (field(&row.fields, "item"), field(&row.fields, "part_number"))).collect()
 }
@@ -1574,6 +1630,8 @@ fn the_open_assembly_sheet_tracks_dimensions_in_both_update_modes() {
 fn default_placed_tables_keep_clear_of_existing_tables_on_the_sheet() {
     let mut s = assembly();
     let sheet = sheet_of(&s);
+    // Without a title block, as a new parts list stands on one (#3874).
+    without_title_block(&mut s);
     let first_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
     let second_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
     let third_reply = run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
@@ -1609,15 +1667,24 @@ fn default_placed_tables_keep_clear_of_existing_tables_on_the_sheet() {
     );
     assert_eq!(explicit["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
 
-    // Another sheet with no tables yet still starts at top_right [0, 0].
+    // Another sheet, made like the first with no title block, with no tables yet still starts at top_right [0, 0].
     let sheet2 = s.execute("drawing.sheet.add", &json!({})).unwrap()["sheet"].as_str().unwrap().to_string();
     let on_other = run(&mut s, ADD, json!({"sheet": sheet2, "kind": "parts_list"}));
     assert_eq!(on_other["record"]["place"], json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, 0.0]}}));
 }
 
+/// The open drawing's first sheet without its title block, put in as a design file could hold it.
+fn without_title_block(s: &mut Session) {
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let sheet = Arc::make_mut(&mut d.sheets[0]);
+    sheet.title_block = None;
+    sheet.title_block_overrides.clear();
+    s.doc_mut().put_drawing(Arc::new(d));
+}
+
 /// #28974: when no vertical room remains above the title block on the right margin, a second
-/// default-placed parts list shifts left along the top edge instead of overlapping the first
-/// table or the title block.
+/// default-placed parts list goes to the top right corner and shifts left along the top edge
+/// instead of overlapping the first table, which stands on the title block (#3874).
 #[test]
 fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     let mut s = assembly();
@@ -1632,7 +1699,8 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     let shared = b1.intersection(&b2).size();
     assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {b1:?} vs {b2:?}");
     assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
-    assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
+    assert!((b2.max.y - room.space.max.y).abs() < 1e-6, "second stays at the top margin: {b2:?}");
+    assert!(near(Vec2::new(b1.max.x, b1.min.y), room.block.unwrap().max), "first stands on the title block: {b1:?}");
 }
 
 /// #26831: on a sheet whose zones move the drawing border in (an explicit ASME standard), tables

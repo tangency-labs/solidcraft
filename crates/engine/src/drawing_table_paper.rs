@@ -23,7 +23,7 @@ use std::collections::HashMap;
 use cad_values::Vec2;
 use solidcraft_doc::bom::{self, Tree};
 use solidcraft_doc::drawing::balloon::balloons_by_row;
-use solidcraft_doc::drawing::table::{Corner, Kind, Place, SheetTable};
+use solidcraft_doc::drawing::table::{BlockPoint, Corner, Kind, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::cell::{HAlign, Part};
@@ -33,6 +33,7 @@ use solidcraft_geom::table::{BALLOONED, Heading, Row, Table, TableLayout};
 use solidcraft_sketch::{Outcome, PaperFonts, PaperLines, TextStyle};
 
 use crate::Session;
+use crate::drawing_view::Room;
 
 /// A table laid out and placed, with the rows it read before its filter.
 pub(crate) struct Placed {
@@ -66,10 +67,10 @@ pub(crate) struct SheetTables {
 
 /// Each table on `sheet` of `d`, read from `s`'s design and measured in `lettering`.
 pub(crate) fn sheet_tables(s: &Session, d: &Drawing, sheet: &Sheet, lettering: &PaperFonts) -> SheetTables {
-    let space = drawing_space(sheet);
+    let room = room(sheet);
     let mut out = SheetTables::default();
     for record in d.tables.iter().filter(|t| t.sheet == sheet.id) {
-        match place(s, d, record, space, lettering).map(|placed| placed.paper(record.id, kind_of(record), record.table.cap_mm, lettering)) {
+        match place(s, d, record, room, lettering).map(|placed| placed.paper(record.id, kind_of(record), record.table.cap_mm, lettering)) {
             Ok(on_paper) => out.tables.push((record.id, Ok(on_paper))),
             Err(Unplaced::Pending) => out.pending = true,
             Err(Unplaced::Failed(why)) => out.tables.push((record.id, Err(why))),
@@ -92,14 +93,20 @@ pub(crate) fn drawing_space(sheet: &Sheet) -> Aabb2 {
     border.unwrap_or_else(|| Aabb2 { min: Vec2::ZERO, max: sheet.sheet.size_mm().unwrap_or(Vec2::ZERO) })
 }
 
-/// `record` of `d` placed in drawing space `space`, its words measured in `lettering`.
-pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, space: Aabb2, lettering: &PaperFonts) -> std::result::Result<Placed, Unplaced> {
+/// The room a sheet's tables are placed in: its [`drawing_space`], and its title block (none
+/// without one, or with one that doesn't lay out).
+pub(crate) fn room(sheet: &Sheet) -> Room {
+    Room { space: drawing_space(sheet), block: sheet.title_block_outline().ok().flatten() }
+}
+
+/// `record` of `d` placed in `room`, its words measured in `lettering`.
+pub(crate) fn place(s: &Session, d: &Drawing, record: &SheetTable, room: Room, lettering: &PaperFonts) -> std::result::Result<Placed, Unplaced> {
     let rows = rows_of(s, d, record).map_err(Unplaced::Failed)?;
     let table = &record.table;
     let words = Words::default();
     let measure = |text: &str, cap_mm: f64| words.width(lettering, text, cap_mm);
     let sized = table.layout(&rows, Vec2::ZERO, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
-    let corner = corner_of(record.place, table.heading, sized.outline.size(), space);
+    let corner = corner_of(record.place, table.heading, sized.outline.size(), room);
     let layout = table.layout(&rows, corner, &measure).map_err(|e| Unplaced::Failed(e.to_string()))?;
     if words.pending.get() {
         return Err(Unplaced::Pending);
@@ -185,18 +192,33 @@ fn widest(lines: &PaperLines) -> f64 {
 
 /// The point [`Table::layout`] takes for a table of `size` placed at `place`: the right end of its
 /// heading's outer edge.
-fn corner_of(place: Place, heading: Heading, size: Vec2, space: Aabb2) -> Vec2 {
-    // The outline's top left, whichever way it is named.
+fn corner_of(place: Place, heading: Heading, size: Vec2, room: Room) -> Vec2 {
+    let space = room.space;
+    // Where each corner of the table is from its outline's top left, and each corner of the space.
+    let from_top_left = |corner| match corner {
+        Corner::TopLeft => Vec2::ZERO,
+        Corner::TopRight => Vec2::new(size.x, 0.0),
+        Corner::BottomLeft => Vec2::new(0.0, -size.y),
+        Corner::BottomRight => Vec2::new(size.x, -size.y),
+    };
+    let of_space = |corner| match corner {
+        Corner::TopLeft => Vec2::new(space.min.x, space.max.y),
+        Corner::TopRight => space.max,
+        Corner::BottomLeft => space.min,
+        Corner::BottomRight => Vec2::new(space.max.x, space.min.y),
+    };
+    // The outline's top left, whichever way it is named: the table's corner on the space's same
+    // corner, or on a corner of the title block (on the space's, without one).
     let top_left = match place {
         Place::At([x, y]) => Vec2::new(x, y),
-        Place::Anchor { corner, offset_mm: [dx, dy] } => {
-            let (x, y) = match corner {
-                Corner::TopLeft => (space.min.x, space.max.y),
-                Corner::TopRight => (space.max.x - size.x, space.max.y),
-                Corner::BottomLeft => (space.min.x, space.min.y + size.y),
-                Corner::BottomRight => (space.max.x - size.x, space.min.y + size.y),
+        Place::Anchor { corner, offset_mm: [dx, dy] } => of_space(corner) - from_top_left(corner) + Vec2::new(dx, dy),
+        Place::OnTitleBlock { point, corner, offset_mm: [dx, dy] } => {
+            let at = match (room.block, point) {
+                (Some(block), BlockPoint::TopRight) => block.max,
+                (Some(block), BlockPoint::BottomLeft) => block.min,
+                (None, _) => of_space(corner),
             };
-            Vec2::new(x + dx, y + dy)
+            at - from_top_left(corner) + Vec2::new(dx, dy)
         }
     };
     let edge = if heading == Heading::Top { top_left.y } else { top_left.y - size.y };

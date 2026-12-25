@@ -16,7 +16,7 @@ use std::sync::Arc;
 use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_doc::bom::Order;
-use solidcraft_doc::drawing::table::{Corner, Kind, MassFormat, PartsList, Place, SheetTable};
+use solidcraft_doc::drawing::table::{BlockPoint, Corner, Kind, MassFormat, PartsList, Place, SheetTable};
 use solidcraft_doc::drawing::{Drawing, OnSheet, SheetComponent};
 use solidcraft_doc::ids;
 use solidcraft_geom::Aabb2;
@@ -26,7 +26,7 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use crate::drawing_scene::sheet_id;
-use crate::drawing_table_paper::{Unplaced, drawing_space, place};
+use crate::drawing_table_paper::{Unplaced, place, room};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_table::{
@@ -61,7 +61,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<TableResult>)
         .params(
-            "sheet: id or name; kind: parts_list (at the top right; lists the component its sheet documents, else the design) or \
+            "sheet: id or name; kind: parts_list (on the title block at its top right, above any table there, else at the top right; \
+             lists the component its sheet documents, else the design) or \
              revision (at the bottom left); set?: as drawing.table.edit → {table, sheet, record: as saved, warnings?}. A parts \
              list saves the numbers its view shows, if it has none saved, so what is printed doesn't move. One undo step; no \
              model is evaluated.",
@@ -83,7 +84,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "table: its id; set: {sheet?, list?: {component?, levels?, group_by?, group_children?, show_purchased_contents?, press_in_hardware?: a row for each kind of press-in hardware, true on a new list, mass?: \
              {unit: g|kg|lb, decimals}}, columns?, heading?: top|bottom, row_height_mm?, cap_mm?, filter?, overrides?, place?: \
-             {anchor: {corner, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
+             {anchor: {corner, offset_mm?}}, {on_title_block: {point?, corner?, offset_mm?}} or {at: [x, y]}}, columns, filter ({only?, ballooned?: sheet|drawing: only the rows \
              a balloon there reads, text?}) and overrides as a drawing saves them → as \
              drawing.table.add. One undo step, none when nothing changes.",
         ),
@@ -170,7 +171,9 @@ fn add_with(s: &mut Session, p: &Value, first: Option<(u64, crate::schema::drawi
     if !has_place {
         let mut with_first = record.clone();
         add_first(Arc::make_mut(&mut with_first))?;
-        clear_default_place(s, &with_first, &mut table);
+        if !stand_on_block(s, &with_first, &mut table) {
+            clear_default_place(s, &with_first, &mut table);
+        }
     }
     let list = listed(&table);
     s.edit_drawing(ADD, |d| {
@@ -275,7 +278,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A command waits for a font search, as an export does, so the answer is final.
     let resolved = d.resolved_sheet(sheet).map_err(|error| crate::params::bad(INSPECT, error.to_string()))?;
-    match place(s, &d, table, drawing_space(&resolved), &PaperFonts::new(&d.font, &d.language, true)) {
+    match place(s, &d, table, room(&resolved), &PaperFonts::new(&d.font, &d.language, true)) {
         Err(Unplaced::Failed(why)) => (reply.status, reply.why) = ("failed", Some(why)),
         Err(Unplaced::Pending) => (reply.status, reply.why) = ("failed", Some("its font is still being looked for".into())),
         Ok(placed) => {
@@ -318,6 +321,37 @@ fn warning_word(warning: Warning) -> &'static str {
     }
 }
 
+/// Stand a new parts list on its sheet's title block, its bottom right on the block's top right (#3874), above
+/// any table already standing there. Whether it does: not a revision table, nor on a sheet without a
+/// block or without room above it, which keep their default place.
+fn stand_on_block(s: &Session, d: &Drawing, table: &mut SheetTable) -> bool {
+    if !matches!(table.kind, Kind::PartsList(_)) {
+        return false;
+    }
+    let Some(sheet) = d.sheets.iter().find(|one| one.id == table.sheet) else { return false };
+    // The sheet as it is drawn, as clear_default_place reads it.
+    let Ok(sheet) = d.resolved_sheet(sheet) else { return false };
+    let room = room(&sheet);
+    if room.block.is_none() {
+        return false;
+    }
+    let fonts = PaperFonts::new(&d.font, &d.language, true);
+    let on_block = Place::OnTitleBlock { point: BlockPoint::TopRight, corner: Corner::BottomRight, offset_mm: [0.0, 0.0] };
+    let ours = place(s, d, &SheetTable { place: on_block, ..table.clone() }, room, &fonts).map(|placed| placed.layout.outline);
+    let Ok(ours) = ours else { return false };
+    let others: Vec<Aabb2> = d
+        .tables
+        .iter()
+        .filter(|other| other.sheet == table.sheet)
+        .filter_map(|other| place(s, d, other, room, &fonts).ok())
+        .map(|placed| placed.layout.outline)
+        .collect();
+    let up = [(Vec2::ZERO, Vec2::new(0.0, 1.0))];
+    let Some(shift) = super::drawing_view::clear_of_with_gap(ours, &others, &room, &up, TABLE_GAP_MM) else { return false };
+    table.place = Place::OnTitleBlock { point: BlockPoint::TopRight, corner: Corner::BottomRight, offset_mm: [0.0, shift.y] };
+    true
+}
+
 /// Move a default-placed table clear of tables already on its sheet and its sheet's title block
 /// (#28974), keeping it anchored to its default corner. Does nothing when the sheet has no other
 /// tables, when layout fails, or when no direction fits inside the drawing space.
@@ -336,13 +370,13 @@ fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
         .tables
         .iter()
         .filter(|other| other.sheet == table.sheet)
-        .filter_map(|other| place(s, d, other, room.space, &fonts).ok())
+        .filter_map(|other| place(s, d, other, room, &fonts).ok())
         .map(|placed| placed.layout.outline)
         .collect();
     if others.is_empty() {
         return;
     }
-    let Ok(ours) = place(s, d, table, room.space, &fonts).map(|placed| placed.layout.outline) else { return };
+    let Ok(ours) = place(s, d, table, room, &fonts).map(|placed| placed.layout.outline) else { return };
     let ways = match corner {
         Corner::TopRight => [(Vec2::ZERO, Vec2::new(0.0, -1.0)), (Vec2::ZERO, Vec2::new(-1.0, 0.0))],
         Corner::BottomLeft => [(Vec2::ZERO, Vec2::new(0.0, 1.0)), (Vec2::ZERO, Vec2::new(1.0, 0.0))],

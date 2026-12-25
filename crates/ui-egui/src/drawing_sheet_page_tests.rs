@@ -4071,7 +4071,7 @@ fn every_placed_annotation_drags_like_a_note() {
     let frame_at: Place2 = |d, id| d.feature_frame(id).unwrap().at;
     let tag_at: Place2 = |d, id| d.revisions.tags().iter().find(|tag| tag.id == id).unwrap().at;
     let table_at: Place2 = |d, id| match d.tables.by_id(id).unwrap().place {
-        Place::Anchor { offset_mm, .. } => offset_mm,
+        Place::Anchor { offset_mm, .. } | Place::OnTitleBlock { offset_mm, .. } => offset_mm,
         Place::At(at) => at,
     };
     let label_at: Place2 = |d, id| d.view(id).unwrap().label.as_ref().unwrap().offset.unwrap_or([f64::NAN; 2]);
@@ -8892,6 +8892,74 @@ fn parts_list_tool_snaps_to_the_border_corner() {
     assert!((x - at.x).abs() < 1e-9 && (y - at.y).abs() < 1e-9, "{corner:?}: {outline:?} against {at:?}");
 }
 
+/// #3874: near the title block's top right corner, with the pointer up and left of it, the parts list
+/// tool puts the list's bottom right on that corner; its panel's Anchor corner puts another corner
+/// there.
+#[test]
+fn parts_list_tool_puts_a_list_on_the_title_block() {
+    use solidcraft_engine::doc::drawing::table::{BlockPoint, Corner, Place};
+
+    let mut h = assembly_sheet();
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.parts_list"));
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let sheet = drawing.sheets.iter().find(|sheet| Some(sheet.id) == active_sheet(&h.app)).unwrap().clone();
+    let block = sheet.title_block_outline().unwrap().expect("the sheet has a title block");
+    // A point two screen points down and left of the block's corner, over the block, off the
+    // border's corners: the list's top right would lay it over the block, so it stands on it.
+    let (_, per_point) = paper_point(&mut h, block.max);
+    let (point, _) = paper_point(&mut h, block.max + Vec2::new(-1.0, -1.0) * (2.0 * per_point));
+    assert!(!crate::shell::covered(&h.app, pos2(point[0], point[1])), "the block's corner is in sight");
+    h.step(&json!({"move": point})).unwrap();
+    h.step(&json!({"click": point})).unwrap();
+    h.frames(4);
+    let table = h.app.session.drawing("drawing.inspect").unwrap().tables[0].clone();
+    let on_block = |corner| Place::OnTitleBlock { point: BlockPoint::TopRight, corner, offset_mm: [0.0, 0.0] };
+    assert_eq!(table.place, on_block(Corner::BottomRight), "the pointer was over the block, left of its corner");
+    let outline = |h: &mut Harness| -> Vec<f64> {
+        let inspected = h.app.run("drawing.table.inspect", json!({"table": solidcraft_engine::doc::ids::encode(table.id)})).unwrap();
+        inspected["outline_mm"].as_array().unwrap().iter().map(number).collect()
+    };
+    let on = outline(&mut h);
+    assert!((on[2] - block.max.x).abs() < 1e-9 && (on[1] - block.max.y).abs() < 1e-9, "{on:?} on {block:?}");
+
+    // Its panel opened: the Anchor corner list puts another corner of the list on the point, in one step.
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:corner"}})).unwrap();
+    let bottom_left = format!("dialog:{}:{}", tr!("ui.drawing_panel.anchor_corner"), tr!("ui.bottom_left"));
+    h.step(&json!({"click": {"handle": bottom_left}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one step");
+    assert_eq!(table_of(&h, table.id).place, on_block(Corner::BottomLeft));
+    let moved = outline(&mut h);
+    assert!((moved[0] - block.max.x).abs() < 1e-9 && (moved[1] - block.max.y).abs() < 1e-9, "{moved:?} on {block:?}");
+}
+
+/// A new Anchor corner keeps the list's gap from its anchor: 30 mm down from the border's top right
+/// is 30 mm up from its bottom right, so the list stays on the sheet.
+#[test]
+fn a_new_anchor_corner_keeps_the_lists_gap() {
+    use solidcraft_engine::doc::drawing::table::{Corner, Place};
+
+    let mut h = assembly_sheet();
+    let sheet = active_sheet(&h.app).unwrap();
+    let place = json!({"anchor": {"corner": "top_right", "offset_mm": [0.0, -30.0]}});
+    let reply = h
+        .app
+        .run("drawing.table.add", json!({"sheet": solidcraft_engine::doc::ids::encode(sheet), "kind": "parts_list", "set": {"place": place}}))
+        .unwrap();
+    let table = reply["table"].as_str().and_then(solidcraft_engine::doc::ids::decode).unwrap();
+    crate::drawing_workspace::edit_object(&mut h.app, "parts_list", table);
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "drawing:parts_list:corner"}})).unwrap();
+    let bottom_right = format!("dialog:{}:{}", tr!("ui.drawing_panel.anchor_corner"), tr!("ui.bottom_right"));
+    h.step(&json!({"click": {"handle": bottom_right}})).unwrap();
+    h.step(&json!({"widget": "Apply"})).unwrap();
+    h.frames(3);
+    assert_eq!(table_of(&h, table).place, Place::Anchor { corner: Corner::BottomRight, offset_mm: [0.0, 30.0] });
+}
+
 /// The panel's heading, row height, shown columns and widths go in with one Apply, as one undo step;
 /// the column only its editor reads stays. OK with nothing changed and Cancel add no step. An undo
 /// while the panel is open is what the panel then shows.
@@ -8990,6 +9058,8 @@ fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
 #[test]
 fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
     let mut h = assembly_sheet();
+    // Tall enough for the whole card, its Anchor corner row included, down to Renumber.
+    h.call("ui.resize", json!({"width": 1400, "height": 1100}));
     let id = list_with_panel(&mut h);
     h.app.session.model_focus = true;
     h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();

@@ -713,7 +713,7 @@ crates/engine/src/drawing_scene.rs:cutting_line_strokes components=3,sqrt=1
 crates/engine/src/drawing_scene.rs:hit components=5
 crates/engine/src/drawing_scene.rs:window_grid components=1
 crates/engine/src/drawing_scene_gdt.rs:nearest_side components=1
-crates/engine/src/drawing_table_paper.rs:corner_of components=6
+crates/engine/src/drawing_table_paper.rs:corner_of components=2
 crates/engine/src/drawing_view_exact.rs:chords dot=1
 crates/engine/src/drawing_view_exact.rs:circular dot=2
 crates/engine/src/drawing_view_exact.rs:lines cross=1,dot=2

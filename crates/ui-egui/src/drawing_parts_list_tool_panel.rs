@@ -20,6 +20,8 @@ const CARD: &str = "sc_drawing_parts_list";
 const COMMAND: &str = "drawing.parts_list";
 /// The heading's segments, as tests and agents click them.
 const HEADING_TARGETS: [&str; 2] = ["drawing:parts_list:heading:top", "drawing:parts_list:heading:bottom"];
+/// The anchor corner's list, as tests and agents open it.
+const CORNER_TARGET: &str = "drawing:parts_list:corner";
 
 /// One column of a list, as typed: whether it prints, and its width.
 pub(crate) struct ColumnFields<'a> {
@@ -36,6 +38,9 @@ pub(crate) struct ListFields<'a> {
     /// 0: the heading at the top; 1: at the bottom.
     pub(crate) heading: &'a mut usize,
     pub(crate) row_height: &'a mut String,
+    /// The corner of the list on its anchor, 0 to 3: top left, top right, bottom left, bottom right;
+    /// none for a list placed free.
+    pub(crate) corner: Option<&'a mut usize>,
     pub(crate) columns: Vec<ColumnFields<'a>>,
     pub(crate) hardware: &'a mut bool,
     /// Set when Renumber is pressed: the caller numbers the list again.
@@ -59,7 +64,7 @@ pub(crate) fn placing(app: &mut SolveApp, ctx: &egui::Context, title: &str, hint
 /// The card for a placed list: `list`'s fields, then Cancel, Apply and OK (D08). The answer: the
 /// button pressed, if any.
 pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list: ListFields<'_>) -> Option<ui_kit::Action> {
-    let ListFields { model, heading, row_height, columns, hardware, renumber, refused } = list;
+    let ListFields { model, heading, row_height, corner, columns, hardware, renumber, refused } = list;
     let actions = ToolActions { secondary: Some(SecondaryAction::ApplyAndContinue("Apply")), ..ToolActions::confirm(refused.is_none()) };
     // Each column's field ids and test handles, by the column's own name.
     let names: Vec<[String; 4]> = columns
@@ -75,6 +80,7 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
         })
         .collect();
     let sides = [tr!("ui.top"), tr!("ui.bottom")];
+    let corners = [tr!("ui.top_left"), tr!("ui.top_right"), tr!("ui.bottom_left"), tr!("ui.bottom_right")];
     drawing_tool_panel::show(app, ctx, Card { key: CARD, command: COMMAND, title, actions }, |_, fields| {
         let mut rows = Vec::new();
         for (column, [shown, width, shown_at, width_at]) in columns.into_iter().zip(&names) {
@@ -92,6 +98,10 @@ pub(crate) fn editing(app: &mut SolveApp, ctx: &egui::Context, title: &str, list
             Field::section("columns", tr!("ui.drawing_panel.columns"), true, rows),
             Field::toggle("press_in_hardware", tr!("ui.drawing_panel.press_in_hardware"), hardware).target("drawing:parts_list:press_in_hardware"),
         ];
+        if let Some(corner) = corner {
+            // After the row height, where the list's place is read.
+            list.insert(3, Field::choice("corner", tr!("ui.drawing_panel.anchor_corner"), corner, &corners).target(CORNER_TARGET));
+        }
         if let Some(why) = refused {
             list.push(Field::error_status("refused", why));
         }

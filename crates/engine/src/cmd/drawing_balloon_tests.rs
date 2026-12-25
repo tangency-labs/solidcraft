@@ -437,8 +437,8 @@ fn a_list_can_show_only_what_its_sheet_balloons() {
         let record = d.tables.by_id(table).unwrap();
         let sheet = d.sheets.iter().find(|sheet| sheet.id == second).unwrap();
         let lettering = PaperFonts::new(&d.font, &d.language, true);
-        let space = crate::drawing_table_paper::drawing_space(sheet);
-        let placed = crate::drawing_table_paper::place(s, &d, record, space, &lettering).ok().unwrap();
+        let room = crate::drawing_table_paper::room(sheet);
+        let placed = crate::drawing_table_paper::place(s, &d, record, room, &lettering).ok().unwrap();
         let by_key = |key: &str| placed.rows.iter().find(|row| row.key == key).unwrap();
         let field = |key: &str, name: &str| by_key(key).fields.get(name).cloned().unwrap_or_default();
         let shown = placed.layout.rows.iter().filter_map(|row| row.key.as_deref());
