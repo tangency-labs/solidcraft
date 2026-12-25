@@ -8502,6 +8502,7 @@ impl Session {
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
             rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
+            rebase_hidden(&mut before.visibility.hidden_routes, &live.hidden_routes, &start.hidden_routes);
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -9198,6 +9199,7 @@ fn merge_view(live: &mut Visibility, start: &Visibility, ran: Visibility) {
     live.hidden_sketches.extend(ran.hidden_sketches.iter().filter(|id| moved.contains(id)));
     live.shown_sketches.extend(ran.shown_sketches.iter().filter(|id| moved.contains(id)));
     merge_hidden(&mut live.hidden_joints, &start.hidden_joints, &ran.hidden_joints);
+    merge_hidden(&mut live.hidden_routes, &start.hidden_routes, &ran.hidden_routes);
     merge_hidden(&mut live.shown_component_origins, &start.shown_component_origins, &ran.shown_component_origins);
     merge_hidden(&mut live.hidden_profiles, &start.hidden_profiles, &ran.hidden_profiles);
     merge_hidden(&mut live.shown_dimensions, &start.shown_dimensions, &ran.shown_dimensions);

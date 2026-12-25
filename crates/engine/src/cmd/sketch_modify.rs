@@ -3898,6 +3898,32 @@ fn corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<(usize, usize, usize, usi
     Ok((la, lb, shared, fa, fb))
 }
 
+/// A corner given as `{a, b}` names two curves of the sketch, and two different ones. Said before
+/// the corner is worked out, so a curve that is not there, or the same curve twice, is not
+/// reported as a line that "must be a line", lines that are "parallel" or a radius that "does not fit".
+fn check_corner_curves(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
+    if str_(p, "point").is_some() {
+        return Ok(());
+    }
+    // 3D and linked curves have their own refusals, whichever side they are on: both ids are
+    // looked at before either is called missing.
+    if ["a", "b"].into_iter().filter_map(|key| str_(p, key)).any(|id| sk.is_spatial_corner_curve(id)) {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    for key in ["a", "b"] {
+        if let Some(id) = str_(p, key) {
+            found.push(sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?);
+        }
+    }
+    if let [a, b] = found[..]
+        && a == b
+    {
+        return Err(bad(cmd, "`a` and `b` must be two different curves"));
+    }
+    Ok(())
+}
+
 /// Replace the corner end of line `l` with point `np`.
 fn reattach(sk: &mut Sketch, l: usize, corner: usize, np: usize) {
     if let Some(Curve { kind: CurveKind::Line { a, b }, .. }) = sk.curves.get_mut(l) {
@@ -4258,7 +4284,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let live_driven = (!on_sheet && !s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let stored = sk.driving_values();
-        for q in &corners {
+        // Only the first corner's curves can be looked up before anything is cut: a later one may
+        // name the construction line an earlier one leaves (#35963).
+        for (i, q) in corners.iter().enumerate() {
+            if i == 0 {
+                check_corner_curves(sk, q, cmd)?;
+            }
             refuse_group_corner(sk, q, cmd)?;
         }
         let r =
@@ -4292,6 +4323,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 Some("start") => false,
                 _ => far_end,
             };
+            check_corner_curves(sk, q, cmd)?;
             let (arc, mut c, k) = fillet_corner(doc, sk, q, r, entry_far_end, cmd)?;
             kept.push(k);
             // One radius for them all: the first carries the dimension, the rest are equal to it.
@@ -4990,7 +5022,12 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
     // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
-        for q in &corners {
+        // As a fillet does: a curve that is not there is named before a group refuses the corner.
+        // A later corner's are looked up as it is cut (`chamfer_corner`), as in a fillet.
+        for (i, q) in corners.iter().enumerate() {
+            if i == 0 {
+                check_corner_curves(sk, q, cmd)?;
+            }
             refuse_group_corner(sk, q, cmd)?;
         }
         // A corner symmetric to another is cut with it (#18075).
@@ -5062,6 +5099,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
 /// Cut one corner (`point` or `a`, `b`) of two lines and dimension its inputs from the sharp
 /// corner: the new line and what became of the corner.
 fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: ChamferSecond, params: &[String; 2]) -> Result<(usize, CornerKept)> {
+    check_corner_curves(sk, p, cmd)?;
     prepare_corner(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = corner(sk, p, cmd)?;
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());

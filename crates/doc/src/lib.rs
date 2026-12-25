@@ -272,6 +272,7 @@ pub use eval::GrownFaces;
 pub use eval::KeptResults;
 pub use eval::KeptSeparate;
 pub use eval::MAX_PATTERN_INSTANCES;
+pub use eval::MissingBody;
 pub use eval::Model;
 pub use eval::ModelBody;
 pub use eval::ModelState;
@@ -330,6 +331,7 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
+pub use eval::missing_copied_bodies;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
