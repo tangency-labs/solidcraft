@@ -12870,9 +12870,11 @@ fn splines_that_many_edges_share_are_not_gone_through_for_each() {
     assert!(points < 4 * entities + 1000 && points < 30_000, "{points} points for {entities} entities");
 }
 
-/// The entity that `text` writes.
+/// The entity that `text` writes. The spaces after it stand for the rest of a real file: a list of
+/// points as short as `#9` is denser alone than the parser takes a text of its length to be.
 fn entity_of(text: &str) -> p21::Entity {
-    let file = format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1={text};\nENDSEC;\nEND-ISO-10303-21;\n");
+    let rest = " ".repeat(text.len());
+    let file = format!("ISO-10303-21;\nHEADER;\nENDSEC;\nDATA;\n#1={text}{rest};\nENDSEC;\nEND-ISO-10303-21;\n");
     p21::parse(&file).unwrap().get(1).unwrap().clone()
 }
 
