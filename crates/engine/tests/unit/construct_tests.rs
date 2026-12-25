@@ -1644,6 +1644,7 @@ fn principal_axes_of_a_turned_block_run_along_its_sides() {
     let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Block"], "which": "all"}));
     assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
     assert_eq!(reply["feature"], reply["features"][0]);
+    assert_eq!(reply["warning"], Value::Null, "three different sides: {reply}");
 }
 
 /// #36623: longer than 20 mm the block has its smallest moment about its long side, shorter about
@@ -1668,12 +1669,19 @@ fn principal_axes_follow_their_moments_through_an_edit() {
 
 /// #36623: a cylinder 40 mm long and 20 mm across has one axis its shape fixes, axis 1, with half
 /// of r² = 50 about it and (3 r² + h²) / 12 = 158.33 about every line across it. Axes 2 and 3
-/// take the component's nearest axes, and their steps say so.
+/// take the component's nearest axes, and their steps say so. So does the reply for all three,
+/// which has what all of them say (a surface that has no mass) once.
 #[test]
 fn principal_axes_across_a_cylinder_are_told_to_be_free() {
     let mut s = crate::session();
     run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "axis": [0, 0, 1], "base": [5, 6, 7], "body_name": "Rod"}));
-    run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": "all", "name": "Axis"}));
+    let free = |number: u8| {
+        format!(
+            "the shape does not fix the direction of principal axis {number}, as its moment of inertia equals another's: it takes the nearest axis of the component"
+        )
+    };
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": "all", "name": "Axis"}));
+    assert_eq!(reply["warning"], json!(format!("{}; {}", free(2), free(3))), "{reply}");
     for (name, side) in [("Axis 1", Vec3::Z), ("Axis 2", Vec3::X), ("Axis 3", Vec3::Y)] {
         let (origin, dir) = axis(&s, name);
         assert!(origin.dist(Vec3::new(5.0, 6.0, 27.0)) < 1e-6 && exactly(dir, side), "{name}: {origin:?} {dir:?}");
@@ -1688,6 +1696,12 @@ fn principal_axes_across_a_cylinder_are_told_to_be_free() {
         );
     }
     as_properties(&mut s, json!(["Rod"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Lid", "operation": "new"}));
+    run(&mut s, "surface.unstitch", json!({"body": "Lid", "faces": [[52.5, 2.5, 5]]}));
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod", "Lid"], "which": "all"}));
+    let said = reply["warning"].as_str().unwrap_or_default();
+    assert_eq!(said.matches("`Lid` is not weighed").count(), 1, "{reply}");
+    assert!(said.ends_with(&format!("; {}; {}", free(2), free(3))), "{reply}");
 }
 
 /// #36623: the axes weigh each body by its density, as Center of Mass does: the cubes 80 mm apart

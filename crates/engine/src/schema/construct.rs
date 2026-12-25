@@ -124,7 +124,8 @@ impl JsonSchema for PrincipalAxes {
     }
 }
 
-/// What `construct.axis.principal` returns: the feature, the first of them with `which: all`.
+/// What `construct.axis.principal` returns: the feature, the first of them with `which: all`. The
+/// warning is then that of all three.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AxisPrincipalResult {
     #[serde(flatten)]
