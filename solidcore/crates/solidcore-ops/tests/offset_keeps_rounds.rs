@@ -72,6 +72,7 @@ fn a_quarter_round_stays_a_cylinder_when_the_face_at_its_end_moves() {
 /// the wall's normal is square to the axis, cut and rounded the same way. The cone's seam is
 /// turned round the axis, on the wall and off it.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn the_wall_of_a_cut_cone_moves_out_with_the_round_on_its_top_edge() {
     let grown = 0.1 * (1.0_f64 + (2.5_f64 / 120.0).powi(2)).sqrt();
     let part = |more: f64, turn: f64| {
