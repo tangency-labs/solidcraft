@@ -1219,15 +1219,15 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// it was: a sheet that hooks back across its own flat Tangent run-off. The extended
 /// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
 /// extension is tested against `body`'s face off the picked edges, along which it continues the
-/// face ([`crosses_the_face`]), whether or not another piece could be; where the extended face
-/// can't be split there, it is read whole ([`crosses_on_grid`]), which may find a crossing but
+/// face ([`crosses_the_face`]), whether or not another piece could be ([`crossing_in_any`]);
+/// where the extended face can't be split there, it is read whole ([`crosses_on_grid`]), which may find a crossing but
 /// proves none absent. A plane's continuation, and an analytic surface's natural one,
 /// stay on the surface, which never passes through itself: neither is split, nor is any
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
 /// rulings): those need no check and say nothing. Where the test cannot be made (a split
 /// refused), the result stands as it did, that being no proof of a crossing, and says so
 /// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or what `halts` says
-/// ends the work, still ends it: on a one-face body [`halts`] (the kernel failing inside too, as
+/// ends the work, still ends it where no crossing was found: on a one-face body [`halts`] (the kernel failing inside too, as
 /// since #34728); on a face of several [`was_stopped`] alone, so a check the kernel failed in
 /// leaves the face built as before #35119, with the note.
 fn runs_back_through_nothing(
@@ -1253,38 +1253,42 @@ fn runs_back_through_nothing(
         return Ok(None);
     }
     let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
-    let was_halted = |e: &KernelError| was_stopped(e) || matches!(e, KernelError::Stopped(_));
-    let ends = |e: &KernelError| halts(e) || was_halted(e);
-    let crosses = || -> Result<bool> {
-        let pieces = match extension_pieces(body, out, &edges) {
-            Ok(pieces) => pieces,
-            Err(e) if ends(&e) => return Err(e),
-            // No piece to test: the whole extended face is read against the face as it was. Its
-            // part on that face lies along it, which is no crossing.
+    let crosses = match extension_pieces(body, out, &edges) {
+        Ok(pieces) => crossing_in_any(pieces.iter().map(|piece| crosses_the_face(piece, body))),
+        // No piece to test: the whole extended face is read against the face as it was. Its part
+        // on that face lies along it, which is no crossing.
+        Err(e) => crossing_in_any(std::iter::once(Err(e)).chain(std::iter::once_with(|| crosses_on_grid(out, body)))),
+    };
+    crossing_verdict(crosses, halts)
+}
+
+/// What `reads`, each of one part of an extension, say together, whatever order they come in: a
+/// crossing found in any of them is one, whatever became of the others, since a part that could
+/// not be read proves nothing of them. With none found, a part that could not be read leaves the
+/// whole undecided, by its failure: a call out of its allowance ([`KernelError::Stopped`]) before
+/// the kernel failing inside ([`KernelError::Internal`]), and that before a refusal, so neither
+/// is hidden behind one. Work that was stopped ([`was_stopped`]) reads no further part.
+fn crossing_in_any(reads: impl IntoIterator<Item = Result<bool>>) -> Result<bool> {
+    let rank = |e: &KernelError| match e {
+        KernelError::Stopped(_) => 2,
+        KernelError::Internal(_) => 1,
+        _ => 0,
+    };
+    let mut undecided: Option<KernelError> = None;
+    for read in reads {
+        match read {
+            Ok(true) => return Ok(true),
+            Ok(false) => {}
+            Err(e) if was_stopped(&e) => return Err(e),
             Err(e) => {
-                return match crosses_on_grid(out, body) {
-                    Ok(true) => Ok(true),
-                    Err(stop) if was_halted(&stop) => Err(stop),
-                    _ => Err(e),
-                };
-            }
-        };
-        // A piece that could not be tested proves nothing of the others: each is, and a crossing
-        // in any of them is one.
-        let mut undecided = None;
-        for piece in pieces {
-            match crosses_the_face(&piece, body) {
-                Ok(true) => return Ok(true),
-                Ok(false) => {}
-                // Past an undecided piece the result stands with the note unless a crossing is
-                // found, so only a stop ends the work there.
-                Err(e) if was_halted(&e) || (undecided.is_none() && ends(&e)) => return Err(e),
-                Err(e) => undecided = undecided.or(Some(e)),
+                undecided = match undecided.take() {
+                    Some(u) if rank(&u) >= rank(&e) => Some(u),
+                    _ => Some(e),
+                }
             }
         }
-        undecided.map_or(Ok(false), Err)
-    };
-    crossing_verdict(crosses(), halts)
+    }
+    undecided.map_or(Ok(false), Err)
 }
 
 /// Each face of a body of several that a distance extension grew ([`Grew`]), tested against
@@ -3873,6 +3877,39 @@ mod tests {
             crossing_verdict(Err(invalid), never),
             Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "invalid input: a mesh body has no faces to extend".into() }))
         );
+    }
+
+    /// The parts of an extension are read in the order a split happens to give them, so what they
+    /// say together must not hang on it: a crossing in one is refused whatever the others met, and
+    /// with none, the kernel failing inside one part is never hidden behind another's refusal
+    /// (it was, where the refusal came first), nor a call out of its allowance behind either. A
+    /// cancel ends the work with no further part read.
+    #[test]
+    fn a_self_crossing_check_does_not_depend_on_the_order_of_the_pieces() {
+        let refused = || Err(KernelError::Failed("split: refused".into()));
+        let internal = || Err(KernelError::Internal("panic".into()));
+        let spent = || Err(KernelError::Stopped("split: out of fuel".into()));
+        for (one, other, together) in [
+            (refused(), Ok(true), Ok(true)),
+            (internal(), Ok(true), Ok(true)),
+            (spent(), Ok(true), Ok(true)),
+            (Ok(false), Ok(true), Ok(true)),
+            (Ok(false), refused(), refused()),
+            (Ok(false), internal(), internal()),
+            (refused(), internal(), internal()),
+            (refused(), spent(), spent()),
+            (internal(), spent(), spent()),
+            (Ok(false), Ok(false), Ok(false)),
+        ] {
+            assert_eq!(crossing_in_any([one.clone(), other.clone()]), together, "{one:?}, {other:?}");
+            assert_eq!(crossing_in_any([other.clone(), one.clone()]), together, "{other:?}, {one:?}");
+        }
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let mut read = 0;
+        let parts = [refused(), Ok(true)].into_iter().inspect(|_| read += 1);
+        assert_eq!(stop.within(|| crossing_in_any(parts)), refused());
+        assert_eq!(read, 1);
     }
 
     /// #34464's strip: the 15 mm Tangent extension, checked and clear of its face, says nothing;
