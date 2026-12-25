@@ -304,6 +304,26 @@ fn layout(structure: &Structure) -> Layout {
     out
 }
 
+/// The slots of `plan` (`None`: the import's own component) that have a component with bodies
+/// somewhere below them, going by the files read for each slot.
+fn holding_bodies(plan: &Plan, contents: &[(Option<usize>, Vec<String>)]) -> HashSet<Option<usize>> {
+    let mut above: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    for place in &plan.places {
+        above.entry(place.slot).or_default().push(place.parent);
+    }
+    let mut open: Vec<usize> = contents.iter().filter(|(_, keys)| !keys.is_empty()).filter_map(|(slot, _)| *slot).collect();
+    let mut holding = HashSet::new();
+    while let Some(slot) = open.pop() {
+        // Those of a slot need no second look.
+        for parent in above.remove(&slot).into_iter().flatten() {
+            if holding.insert(parent) {
+                open.extend(parent);
+            }
+        }
+    }
+    holding
+}
+
 /// Add the assembly of the STEP XML file at `path`, read as `bytes`, in a new component named after
 /// the file. The design stays as it was when that fails.
 pub(super) fn add(
@@ -355,6 +375,23 @@ pub(super) fn add(
             "{}: {}",
             counted(files.replaced.count, "part was read from another file", "parts were read from other files"),
             files.replaced
+        ));
+    }
+    let mut both = Named::default();
+    let holding = holding_bodies(&layout.plan, &contents);
+    for ((part, slot), (_, keys)) in layout.parts.iter().zip(&contents) {
+        if !keys.is_empty() && holding.contains(slot) {
+            both.add(|| format!("`{}`", structure.parts.get(*part).map_or("", |p| p.label())));
+        }
+    }
+    if both.count > 0 {
+        said.push(format!(
+            "{}, so bodies may be there twice where such a file holds the whole assembly: {both}",
+            counted(
+                both.count,
+                "assembly was read from a file of its own and from the files of its parts",
+                "assemblies were read from files of their own and from the files of their parts"
+            )
         ));
     }
     if !skipped.is_empty() {

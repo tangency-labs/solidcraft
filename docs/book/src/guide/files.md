@@ -158,11 +158,13 @@ and names the STEP file each part's shape is in. SolidCraft reads AP242 Edition 
 them together. Each part becomes a component named after it, placed as often as the file says, and
 each part file is read once. If a part file is missing, the other parts open and a warning
 names the file and the part. The same goes for a part in a format SolidCraft doesn't read there (JT,
-or another `.stpx`), and for a path that leaves the folder: SolidCraft never opens such a file. What
-else the file holds, such as properties and documents, is not read, and a warning says how much of each
-kind there was. A file of another edition is refused with its edition named. So is a file with none of
-its part files beside it, as in the browser, which hands over only the file you pick. STEP XML files
-are not written, and an assembly opened from one keeps no link to it.
+or another `.stpx`), and for a path that leaves the folder: SolidCraft never opens such a file. An
+assembly can name a STEP file of its own beside its parts, and both are read. A warning names it,
+because its bodies may be there twice if that file holds the whole assembly. What else the file
+holds, such as properties and documents, is not read, and a warning says how much of each kind there
+was. A file of another edition is refused with its edition named. So is a file with none of its part
+files beside it, as in the browser, which hands over only the file you pick. STEP XML files are not
+written, and an assembly opened from one keeps no link to it.
 
 The stand-up offer for STEP and IGES files remembers your answer for unchanged files; Preferences › Design lets you turn this memory off or forget all remembered answers.
 

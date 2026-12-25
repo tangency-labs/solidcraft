@@ -898,12 +898,14 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
         ]
     };
     let block = [0.0, 0.0, 0.0, 5.0, 6.0, 7.0];
+    let twice = "1 assembly was read from a file of its own and from the files of its parts, so bodies may be there twice where such a file holds the whole assembly: `Top`";
 
     // A part of the assembly with the four, moved by 100. The group of the import holds its one place.
     let placed = [("Part", "part.1", cartesian(NO_TURN, "100 0 0"))];
     let (mut s, r) = import(&[("Top", "", &placed), ("Part", "unused.stp", &[])], "m1");
     assert_eq!(shown_boxes(&s), boxes(&four(100.0)));
     assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("Part".into(), 4), ("top".into(), 1)], &json!(1), &json!(5)), "{r}");
+    assert_eq!(warnings(&r), Vec::<String>::new(), "the assembly has no file of its own");
     run(&mut s, "component.unlock", json!({"component": "Part"}));
     assert_eq!(groups(&s), [("top".to_string(), 1)]);
     run(&mut s, "component.unlock", json!({"component": "top"}));
@@ -918,8 +920,17 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     let [pin, cap, foot, ring] = four(0.0);
     assert_eq!(shown_boxes(&s), boxes(&[block, pin, cap, foot, ring]));
     assert_eq!((groups(&s), &r["rigid_members"], &r["subcomponents"]), (vec![("top".into(), 5)], &json!(5), &json!(5)), "{r}");
+    assert_eq!(warnings(&r), [twice]);
     run(&mut s, "component.unlock", json!({"component": "top"}));
     assert!(groups(&s).is_empty());
+
+    // Without the block's file there is nothing below that could be there twice.
+    std::fs::remove_file(dir.join("block.stp")).unwrap();
+    let (s, r) = import(&[("Top", "unused.stp", &placed), ("Block", "block.stp", &[])], "m0");
+    assert_eq!(
+        (shown_boxes(&s), warnings(&r)),
+        (boxes(&[pin, cap, foot, ring]), vec!["1 part file was not found: `block.stp` (part `Block`)".to_string()])
+    );
 
     // A part on its own, with no assembly around it.
     let (mut s, r) = import(&[("Part", "unused.stp", &[])], "m0");
