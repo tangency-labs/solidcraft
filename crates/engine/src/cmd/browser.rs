@@ -2548,6 +2548,16 @@ fn collect_component_keys(
             keys.add_closed("namedviews".into())?;
             keys.add_closed("origin".into())?;
         }
+        // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
+        // like the other root folders (#35493). Expand All Visible leaves them as they are.
+        if !visible_only {
+            if !s.doc.named_selections.is_empty() {
+                keys.open.insert("namedselections".into());
+            }
+            if !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty() {
+                keys.open.insert("explodedviews".into());
+            }
+        }
         if !s.doc.canvases.is_empty() {
             keys.add_open_or_close("canvases".into(), !visible_only || !s.folder_hidden("c0/canvases"))?;
         }
@@ -4556,6 +4566,7 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
     }
     if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        sketch.plane_translation = None;
         // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
         sketch.view.no_plane_chosen = false;
     }

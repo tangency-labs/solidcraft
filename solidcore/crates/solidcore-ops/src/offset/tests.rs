@@ -2392,6 +2392,294 @@ fn a_cylinder_notched_on_its_rim_shells_alike_at_every_angle_round_its_axis() {
     }
 }
 
+/// The volume a round of radius `r` takes off the bottom edge of a cylinder of radius `big`
+/// (Pappus: the square of side `r` in the corner less its quarter disc, turned about the axis).
+fn ring_off_a_rim(big: f64, r: f64) -> f64 {
+    2.0 * PI * ((big - r) * (1.0 - PI / 4.0) * r * r + r * r * r / 6.0)
+}
+
+/// The radii of `b`'s round faces, ascending: each on a torus, or on the exact round of a circle
+/// (no other face of the parts below is one).
+fn round_radii(b: &Body) -> Vec<f64> {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+    use solidcore::surface::surface::SurfaceKind;
+    let brep = b.lock();
+    let mut radii: Vec<f64> = brep
+        .faces()
+        .iter()
+        .filter_map(|(_, f)| f.surface.as_ref())
+        .filter_map(|s| match (s.procedural_blend(), s.kind()) {
+            (Some(BlendRef::Exact { round, .. }), _) if round.class() == ExactClass::Circle => {
+                Some(round.radius())
+            }
+            (_, SurfaceKind::Torus(t)) => Some(t.minor_radius()),
+            _ => None,
+        })
+        .collect();
+    radii.sort_by(f64::total_cmp);
+    radii
+}
+
+/// Whether `got` is `want` to 1e-9, radius by radius.
+fn same_radii(got: &[f64], want: &[f64]) -> bool {
+    got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9)
+}
+
+/// solidcraft#38034: the notched cylinder with its bottom edge rounded, shelled 1 in and open at
+/// its top, is the notched shell less the ring the round takes off, wherever the notch is round
+/// the axis. A round no larger than the wall leaves the inside corner sharp; one of 1.5 leaves
+/// a round of 0.5 there, which gives its own ring back.
+///
+/// The sharp shell has 9 faces: a side, a bottom, the notch's wall and its floor, outside and
+/// inside, and the rim. Outside there are 9 edges (the bottom's circle, the side's seam, the two
+/// arcs the seam cuts the rim's outline into, and the notch's two uprights, two floor arcs and
+/// top arc) and 6 vertices, and as many inside. With the notch at 200 degrees its wall holds its own
+/// cylinder's seam, which cuts the wall in two: a face, 3 edges and 2 vertices more on each side.
+/// Each round adds a face, a circle, a seam and a vertex.
+///
+/// Before, a round smaller than the wall was refused as "boundary without offset": where the
+/// side's seam goes away from the notched rim, its far end was looked for on the round's inset,
+/// and the round has none.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_notched_cylinder_with_a_small_bottom_round_shells_alike_at_every_angle() {
+    crate::test_corpus::rig_fixes();
+    let sharp = PI * 100.0 * 50.0
+        - 10.0 * discs_overlap(10.0, 1.2, 10.0)
+        - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    let mut wrong = Vec::new();
+    for (at, plain) in [
+        (0.0, [9, 18, 12]),
+        (90.0, [9, 18, 12]),
+        (200.0, [11, 24, 16]),
+    ] {
+        for round in [0.0, 0.5, 0.9, 1.0, 1.5_f64] {
+            let body = notched_cylinder(at, 0.6131);
+            if round > 0.0 {
+                let rim = edge_at(&body, [-6.0, -8.0, 0.0]);
+                blend(&body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            }
+            let inside = (round - 1.0).max(0.0);
+            let want = sharp - ring_off_a_rim(10.0, round) + ring_off_a_rim(9.0, inside);
+            let o = order(&body);
+            let top = face(&body, &o, |bx| {
+                (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+            });
+            if let Err(e) = shell(&body, &o, &[top], -1.0) {
+                wrong.push(format!("round {round}, notch at {at}: {e}"));
+                continue;
+            }
+            let mut radii = vec![inside, round];
+            radii.retain(|&r| r > 0.0);
+            let rounds = radii.len();
+            let more = [plain[0] + rounds, plain[1] + 2 * rounds, plain[2] + rounds];
+            let counts = body.counts().unwrap();
+            let shells = body.to_record().unwrap().0.shells.len();
+            let is = round_radii(&body);
+            let got = volume(&body);
+            let failures = body.check(crate::CheckLevel::All).unwrap().failures;
+            let solid = body.is_manifold_solid().unwrap();
+            let built = failures == 0 && solid && shells == 1;
+            let made = counts == more && same_radii(&is, &radii);
+            if rel(got, want) > 1e-9 || !built || !made {
+                wrong.push(format!(
+                    "round {round}, notch at {at}: {got:.10} want {want:.10}, {failures} failures, \
+                     solid {solid}, {shells} shells, {counts:?} want {more:?}, rounds {is:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// solidcraft#38034, the angles of the notch at which the shell turns the side's seam clear of it
+/// (those of #18285): the same cup and the same closed form as above, the cup hollowed closed,
+/// one with a blind Ø6 x 10 hole up from its bottom whose mouth is rounded too, and a cone's cup
+/// (radius 8 at the bottom, 10 at the top).
+///
+/// Before, the shell was refused: the turned seam cut the round's upper circle at one more place
+/// than the lower one, and the insets of the side and the bottom are mated across the round
+/// piece by piece.
+///
+/// The sharp shell has the 9 faces, 18 edges and 12 vertices counted above (a notch wall that its
+/// seam cuts in two is joined before the shell). The round adds a face, a circle, a seam and a
+/// vertex, and each of its two circles keeps the cut at the turned seam: an edge and a vertex.
+/// Closed, the rim is two faces, one outside and one inside. The hole adds a wall, an end, two
+/// circles, a seam and two vertices outside and inside, and its round as many as the other
+/// without a cut: the hole's seam is not turned.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_small_bottom_round_shells_where_the_seam_is_turned_clear_of_the_notch() {
+    crate::test_corpus::rig_fixes();
+    let rounded = |body: &Body, on: [f64; 3], round: f64| {
+        let rim = edge_at(body, on);
+        blend(body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+    };
+    // the volume of the cup shelled 1 in, open at its top or closed
+    let hollowed = |body: &Body, open: bool, radii: &[f64], counts: [usize; 3], case: &str| {
+        let o = order(body);
+        let top = open.then(|| {
+            face(body, &o, |bx| {
+                (bx.min().z - 50.0).abs() < 1e-9 && (bx.max().z - 50.0).abs() < 1e-9
+            })
+        });
+        shell(body, &o, top.as_slice(), -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{case}: {}", report.text);
+        assert!(body.is_manifold_solid().unwrap(), "{case}");
+        let shells = body.to_record().unwrap().0.shells.len();
+        assert_eq!(shells, if open { 1 } else { 2 }, "{case}");
+        assert_eq!(body.counts().unwrap(), counts, "{case}");
+        let got = round_radii(body);
+        assert!(same_radii(&got, radii), "{case}: {got:?}");
+        volume(body)
+    };
+    let near = |got: f64, want: f64, case: &str| {
+        assert!(rel(got, want) < 1e-9, "{case}: {got:.10} want {want:.10}");
+    };
+    let outside = PI * 100.0 * 50.0 - 10.0 * discs_overlap(10.0, 1.2, 10.0);
+    let sharp = outside - (PI * 81.0 * 49.0 - 11.0 * discs_overlap(9.0, 2.2, 10.0));
+    let on_the_bottom = [-6.0, -8.0, 0.0];
+    for at in [25.0, 45.0, 280.0] {
+        for round in [0.5, 1.0_f64] {
+            let case = format!("cylinder, round {round}, notch at {at}");
+            let body = notched_cylinder(at, 0.6131);
+            rounded(&body, on_the_bottom, round);
+            let got = hollowed(&body, true, &[round], [10, 22, 15], &case);
+            near(got, sharp - ring_off_a_rim(10.0, round), &case);
+        }
+    }
+
+    let body = notched_cylinder(25.0, 0.6131);
+    rounded(&body, on_the_bottom, 0.5);
+    let got = hollowed(&body, false, &[0.5], [11, 22, 15], "closed");
+    let cavity = PI * 81.0 * 48.0 - 10.0 * discs_overlap(9.0, 2.2, 10.0);
+    near(got, outside - cavity - ring_off_a_rim(10.0, 0.5), "closed");
+
+    // the hole takes 9 pi x 10 off the outside and 16 pi x 10 off the cavity; its mouth's ring
+    // lies outside the hole's radius
+    let hole = make_cylinder([0.0, 0.0, -5.0], 3.0, 15.0).unwrap();
+    let body = crate::boolean::boolean(
+        notched_cylinder(45.0, 0.6131),
+        hole,
+        crate::BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    rounded(&body, on_the_bottom, 0.5);
+    rounded(&body, [-1.8, -2.4, 0.0], 0.5);
+    let got = hollowed(&body, true, &[0.5, 0.5], [15, 30, 20], "with a hole");
+    let mouth = 2.0 * PI * (3.5 * (1.0 - PI / 4.0) * 0.25 - 0.125 / 6.0);
+    let want = sharp + 70.0 * PI - ring_off_a_rim(10.0, 0.5) - mouth;
+    near(got, want, "with a hole");
+
+    // the cone's radius grows by 1/25 of the height, and its inset's is `slant` less; the round's
+    // section is the circle of radius 0.5 about (`spine`, 0.5), and reaches up to `touch`
+    let radius = |z: f64| 8.0 + z / 25.0;
+    let slant = (1.0 + 1.0 / 625.0_f64).sqrt();
+    let notched = |bottom: f64, floor: f64, inset: f64, notch: f64| {
+        integral(bottom, 50.0, |z| PI * det::powi(radius(z) - inset, 2))
+            - integral(floor, 50.0, |z| {
+                discs_overlap(radius(z) - inset, notch, 10.0)
+            })
+    };
+    let (spine, touch) = (
+        radius(0.5) - 0.5 * slant,
+        0.5 * (1.0 - 1.0 / (25.0 * slant)),
+    );
+    let ring = integral(0.0, touch, |z| {
+        let arc = spine + (0.25 - det::powi(0.5 - z, 2)).max(0.0).sqrt();
+        PI * (det::powi(radius(z), 2) - arc * arc)
+    });
+    let want = notched(0.0, 40.0, 0.0, 1.2) - notched(1.0, 39.0, slant, 2.2) - ring;
+    // at 0 degrees the first attempt builds, with no seam turned
+    for (at, counts) in [(0.0_f64, [10, 20, 13]), (45.0, [10, 22, 15])] {
+        let (sa, ca) = det::sin_cos(at.to_radians());
+        let (s, c) = det::sin_cos(0.6131_f64);
+        let cup = crate::make_cone([0.0; 3], 8.0, 10.0, 50.0).unwrap();
+        cup.transform(&[
+            [c, s, 0.0, 0.0],
+            [-s, c, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let notch = make_cylinder([10.0 * ca, 10.0 * sa, 40.0], 1.2, 20.0).unwrap();
+        let cup = crate::boolean::boolean(cup, notch, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        rounded(&cup, [-4.8, -6.4, 0.0], 0.5);
+        let case = format!("cone, notch at {at}");
+        near(hollowed(&cup, true, &[0.5], counts, &case), want, &case);
+    }
+}
+
+/// solidcraft#38034 on a hollow side: a 40 x 40 x 30 block with a Ø12 bore through it, a Ø2.4 x 6
+/// notch in the bore's bottom rim and the bore's top rim rounded 0.5 or 1, hollowed closed with
+/// a wall of 1. The round has no inset, and the bore's seam ends on it. The hollow is the block
+/// inset by 1 less the bore and the notch grown by 1, so the round takes only its own ring off
+/// the outside (Pappus, the corner's square lying away from the axis here).
+///
+/// Outside and inside each have 9 faces, 21 edges and 14 vertices: the block's 6, 12 and 8, the
+/// bore's side with its top circle, its seam and the two arcs the seam leaves of its bottom rim,
+/// and the notch's wall and floor with two uprights, two floor arcs and a bottom arc. With the
+/// notch at 0 and 45 degrees its wall holds its cylinder's seam, which cuts it in two: a face, 3
+/// edges and 2 vertices more on each.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_block_with_a_notched_bore_and_a_small_round_at_its_mouth_is_hollowed() {
+    crate::test_corpus::rig_fixes();
+    // the bore and the part of the notch outside it, over the height `h` of the notch
+    let bored = |bore: f64, notch: f64, deep: f64, h: f64| {
+        PI * bore * bore * deep + h * (PI * notch * notch - discs_overlap(bore, notch, 6.0))
+    };
+    let sharp = (40.0 * 40.0 * 30.0 - bored(6.0, 1.2, 30.0, 6.0))
+        - (38.0 * 38.0 * 28.0 - bored(7.0, 2.2, 28.0, 6.0));
+    for (at, plain) in [
+        (0.0_f64, [20, 48, 32]),
+        (45.0, [20, 48, 32]),
+        (135.0, [18, 42, 28]),
+    ] {
+        let (sa, ca) = det::sin_cos(at.to_radians());
+        for round in [0.0, 0.5, 1.0_f64] {
+            let block = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 30.0]).unwrap();
+            let bore = turned_cylinder([0.0, 0.0, -5.0], 6.0, 40.0);
+            let notch = make_cylinder([6.0 * ca, 6.0 * sa, -10.0], 1.2, 16.0).unwrap();
+            let mut body = block;
+            for tool in [bore, notch] {
+                body = crate::boolean::boolean(body, tool, crate::BooleanOp::Subtract)
+                    .unwrap()
+                    .unwrap();
+            }
+            if round > 0.0 {
+                let rim = edge_at(&body, [-3.6, -4.8, 30.0]);
+                blend(&body, Blend::Round, &[rim], &[round], &[], Corners::Filled).unwrap();
+            }
+            let case = format!("round {round}, notch at {at}");
+            shell(&body, &order(&body), &[], -1.0).unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            let ring = 2.0
+                * PI
+                * ((6.0 + round) * (1.0 - PI / 4.0) * round * round - round * round * round / 6.0);
+            let got = volume(&body);
+            assert!(
+                rel(got, sharp - ring) < 1e-9,
+                "{case}: {got:.10} want {:.10}",
+                sharp - ring
+            );
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            assert!(body.is_manifold_solid().unwrap(), "{case}");
+            assert_eq!(body.to_record().unwrap().0.shells.len(), 2, "{case}");
+            // the round's face, with one more circle, a seam and a vertex
+            let rounds = usize::from(round > 0.0);
+            let want = [plain[0] + rounds, plain[1] + 2 * rounds, plain[2] + rounds];
+            assert_eq!(body.counts().unwrap(), want, "{case}");
+            let radii = round_radii(&body);
+            assert!(same_radii(&radii, &[round][..rounds]), "{case}: {radii:?}");
+        }
+    }
+}
+
 /// `body` through its record, each cylinder face as a file's reader gives it: its NURBS form only
 /// the quarters of the turn that the face covers, and the frame its angles are measured from
 /// turned to the first of them; a piece in all four quarters keeps its form, its seam turned into
@@ -9399,6 +9687,59 @@ fn a_skewed_corner_sheet_thickens_into_the_corner() {
     assert!(rel(got, want) < 1e-6, "{got} {want}");
 }
 
+/// tangency-labs/solidcraft#37149: the corner of
+/// [`a_skewed_corner_sheet_thickens_into_the_corner`] with its seam at 45 degrees to the side
+/// edges, which was refused where the slighter slant built: the moved sheet's corner step is a
+/// triangle with a side askew to the axes, and its plane had no room for the proof of that side.
+/// The floor is (0, 0), (60, 0), (60, 80), (0, 20), its area 60 * (20 + 80) / 2 = 3000; the wall
+/// stands 50 high on its slanted edge, of length L = 60 sqrt(2); thickened 3 into the corner.
+///
+/// The floor's part ends at the wall's inner face, 3 from the seam, over a strip as long as the
+/// seam (the side edges are parallel): (3000 - 3 L) * 3 = 9000 - 9 L. The wall's part is
+/// 50 * 3 * L = 150 L. At the end x = 60, over the 3 x 3 square the two share there, the end
+/// walls stop short of the seam's end as in that test, by 1 per unit for the slope 1 (there
+/// 1 / 10): each half (area 4.5, its centroid 2 from the zero side) leaves out 1 * 2 * 4.5 = 9.
+/// The end x = 0 is flush. In all 9000 + 141 L - 18.
+#[test]
+fn a_corner_sheet_skewed_by_45_degrees_thickens_into_the_corner() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let p = [
+        [0.0, 0.0, 0.0],
+        [60.0, 0.0, 0.0],
+        [60.0, 80.0, 0.0],
+        [0.0, 20.0, 0.0],
+    ];
+    let profile = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| Curve::Line {
+        start: p[a],
+        end: p[b],
+    });
+    let prism = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        50.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let o = order(&prism);
+    let floor = face(&prism, &o, |bx| bx.max().z.abs() < 1e-6);
+    let wall = face(&prism, &o, |bx| (bx.min().y - 20.0).abs() < 1e-6);
+    let drop: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| i != floor && i != wall)
+        .collect();
+    let sheet = crate::trim::remove_faces(&prism, &o, &drop).unwrap();
+    thicken(&sheet, -3.0, false).unwrap();
+    assert!(
+        sheet.is_manifold_solid().unwrap(),
+        "the result must be a closed solid"
+    );
+    let want = 8_982.0 + 141.0 * 60.0 * det::sqrt(2.0);
+    let got = volume(&sheet);
+    assert!(rel(got, want) < 1e-6, "{got} {want}");
+}
+
 /// A bent sheet, as sheet metal is bent: the profile in the xz plane down the line from
 /// (2, 12) to (2, 2), round the quarter circle of radius 2 about (0, 2) to (0, 0) and along
 /// the line to (-10, 0), swept 8 along +y. Three faces meeting tangentially: a floor, a bend (a
@@ -10961,6 +11302,177 @@ fn a_box_with_a_lofted_tunnel_shelled_passes_the_full_check() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// #38184's loft: a solid through two closed uniform cubic splines of 6 control points at two
+/// heights, its seam at the end of span `start` of both, built as Loft builds it.
+fn closed_spline_loft(sections: [(&[[f64; 2]; 6], f64); 2], start: usize) -> Body {
+    use crate::sweep::{loft_leaving, loft_runs, Curve, LoftCurve, LoftLeave, LoftRunSection};
+    let pieces = |p: &[[f64; 2]; 6], z: f64| -> Vec<LoftCurve> {
+        (0..6)
+            .map(|k| {
+                let at = |j: usize| p[(start + k + j) % 6];
+                let blend = |w: [f64; 4]| {
+                    let sum = |a: usize| (0..4).map(|j| w[j] * at(j)[a]).sum::<f64>() / 6.0;
+                    [sum(0), sum(1), z, 1.0]
+                };
+                LoftCurve {
+                    degree: 3,
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        blend([1.0, 4.0, 1.0, 0.0]),
+                        blend([0.0, 4.0, 2.0, 0.0]),
+                        blend([0.0, 2.0, 4.0, 0.0]),
+                        blend([0.0, 1.0, 4.0, 1.0]),
+                    ],
+                }
+            })
+            .collect()
+    };
+    let mut joins = vec![true; 6];
+    joins[0] = false;
+    let given = sections.map(|(p, z)| LoftRunSection {
+        pieces: pieces(p, z),
+        joins: joins.clone(),
+    });
+    let curves: Vec<Vec<Curve>> = loft_runs(&given, true, true)
+        .unwrap()
+        .into_iter()
+        .map(|runs| {
+            runs.into_iter()
+                .map(|r| Curve::Nurbs {
+                    degree: r.curve.degree,
+                    points: r.curve.points,
+                    knots: r.curve.knots,
+                })
+                .collect()
+        })
+        .collect();
+    let b = loft_leaving(&curves, 1, true, [LoftLeave::default(); 2], false).unwrap();
+    Body::from_record(&b.to_record().unwrap().0, true)
+        .unwrap()
+        .0
+}
+
+/// Shells #38184's `loft` by `t` with its top open, its seam at the end of span `start`, and
+/// holds the result to the full check and to `want` mm^3.
+///
+/// The shell has 5 faces (the wall, its offset, the bottom, the cavity's floor, and the ring at
+/// the top) on 6 edges (the two walls' rims at both ends and their two seams) and 4 vertices
+/// (one on each rim, where its seam ends).
+///
+/// `want` is integrated apart from the kernel: with P(u, v) the ruled wall between the two
+/// splines and n its unit outward normal, the cavity is bounded by P - t n over t <= z <= h, so
+/// its volume is the integral over z of the section's area (1/2 the integral of x dy - y dx,
+/// v solved at each z by a fixed point; 8 Gauss points in z, the section's polygon at 200 and
+/// 400 points a span extrapolated). The loft's own volume, the same integral at t = 0, less it
+/// is the shell's.
+fn shells_wherever_its_seam_starts(
+    loft: ([[f64; 2]; 6], [[f64; 2]; 6]),
+    h: f64,
+    top: [f64; 3],
+    t: f64,
+    start: usize,
+    want: f64,
+) {
+    session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    session::set_thread_certify(false);
+    let b = closed_spline_loft([(&loft.0, 0.0), (&loft.1, h)], start);
+    let o = order(&b);
+    shell(&b, &o, &[through(&b, &o, top)], -t).unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "start {start}: {}", report.text);
+    assert_eq!(b.counts().unwrap(), [5, 6, 4], "start {start}");
+    let got = volume(&b);
+    assert!(rel(got, want) < 1e-6, "start {start}: {got} != {want}");
+}
+
+/// #38184: the loft's shell was refused with its seam at the splines' start or at the end of
+/// their first span, by the vertex of the open face's inner rim, 4e-7 and 7e-8 beside the
+/// offset wall's seam (test #36, "Face Near missing Seam"), and built with it elsewhere.
+#[test]
+fn a_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [21.77, 10.46],
+            [0.0, 18.81],
+            [-21.3, 10.23],
+            [-20.78, -8.72],
+            [0.0, -17.28],
+            [20.3, -8.52],
+        ],
+        [
+            [14.08, 6.49],
+            [0.0, 13.74],
+            [-15.34, 7.07],
+            [-14.05, -3.7],
+            [0.0, -7.86],
+            [15.31, -4.03],
+        ],
+    );
+    for start in [0, 1, 5] {
+        // 4900.211660 less the cavity's 2521.401571
+        shells_wherever_its_seam_starts(loft, 7.4, [0.23, 1.95, 7.4], 1.56, start, 2_378.810_089);
+    }
+}
+
+/// #38184's second loft, whose sections differ in shape and place: 15160.936882 less the cavity's
+/// 12220.317029.
+#[test]
+fn a_leaning_loft_of_closed_splines_shells_with_its_seam_at_their_start() {
+    let loft = (
+        [
+            [27.16, 0.0],
+            [14.56, 25.3],
+            [-13.64, 23.69],
+            [-28.2, 0.0],
+            [-13.12, -10.8],
+            [14.04, -11.56],
+        ],
+        [
+            [20.32, -11.57],
+            [16.85, 20.81],
+            [-2.86, 34.91],
+            [-20.64, 13.75],
+            [-16.58, -17.5],
+            [2.9, -30.3],
+        ],
+    );
+    shells_wherever_its_seam_starts(loft, 11.03, [0.33, 1.68, 11.03], 1.08, 0, 2_940.619_853);
+}
+
+/// #38184's third loft, tall and flaring: 309333.070057 less the cavity's 252249.686570.
+#[test]
+fn a_flaring_loft_of_closed_splines_shells_wherever_its_seam_starts() {
+    let loft = (
+        [
+            [36.56, 0.0],
+            [18.52, 44.29],
+            [-15.92, 38.08],
+            [-36.56, 0.0],
+            [-18.52, -15.61],
+            [15.92, -13.42],
+        ],
+        [
+            [72.09, 0.0],
+            [32.7, 55.52],
+            [-33.11, 56.2],
+            [-71.94, 0.0],
+            [-33.35, -31.34],
+            [33.83, -31.79],
+        ],
+    );
+    for start in [0, 1] {
+        shells_wherever_its_seam_starts(
+            loft,
+            63.54,
+            [0.69, 8.1, 63.54],
+            3.17,
+            start,
+            57_083.383_487,
+        );
+    }
+}
+
 /// #23056's sections: the 16 control points of a closed uniform cubic spline round an ellipse
 /// 60 x 40 and one 50 x 32, as SolidCraft's sketch gave them (x across, z up).
 const WIDE_ELLIPSE: [[f64; 2]; 16] = [
@@ -12348,21 +12860,32 @@ mod drafts {
         .unwrap();
         let v = ABC - 2000.0 * TAN_OBLIQUE;
         assert!(rel(volume(&b), v) < 1e-9, "{} {v}", volume(&b));
-        // a draft steeper than the hinge allows (sin 10 degrees > 0.141) is a typed refusal
+        // a draft steeper than the hinge allows (sin 10 degrees > 0.141 / |N|) is a typed
+        // refusal naming the hinge's angle to the pull as the largest the face can turn by
         let b = block();
         let o = order(&b);
-        assert!(matches!(
-            draft(
-                &b,
-                &o,
-                &[side(&b, &o, 0, 30.0)],
-                [0.0; 3],
-                [0.0, 0.99, 0.141],
-                Z,
-                TEN
-            ),
-            Err(Error::Unsupported(_))
-        ));
+        let refused = draft(
+            &b,
+            &o,
+            &[side(&b, &o, 0, 30.0)],
+            [0.0; 3],
+            [0.0, 0.99, 0.141],
+            Z,
+            TEN,
+        );
+        let Err(Error::OffsetRefused {
+            why: crate::OffsetRefusal::DraftBeyondHinge { largest },
+            ..
+        }) = refused
+        else {
+            panic!("10 degrees is past the hinge: {refused:?}")
+        };
+        // asin(0.141 / |(0, 0.99, 0.141)|), the hinge's angle to the pull
+        let alpha = 0.141_472_786_492_157_6;
+        assert!(
+            largest < alpha && alpha - largest < 1e-13,
+            "{largest} {alpha}"
+        );
     }
 
     /// A cylinder along the pull, R 5, h 10, drafted 0.1 about its bottom, leaning in: the

@@ -5258,6 +5258,46 @@ fn a_round_hole_is_one_circle_on_a_flat_view() {
     assert_eq!(solid.iter().copied().filter(circle).count(), 1, "{solid:?}");
 }
 
+/// What is cut to a depth is on the flat view (#36780). Engraved text and a counterbore in the top face
+/// are visible lines, and a pocket in the bottom face, behind the sheet, is a hidden line. Each loop is
+/// drawn once, along its exact shape: the counterbore is a circle around its hole's.
+#[test]
+fn engraved_text_and_pockets_draw_on_a_flat_view() {
+    let mut s = sheet_plate();
+    with_the_model(&mut s, |s| {
+        let mut cut = |on: Value, tool: &str, shape: Value, depth: f64| {
+            run(s, "sketch.create", json!({"plane": {"face": on}, "name": format!("Tool {depth}")}));
+            run(s, tool, shape);
+            run(s, "sketch.finish", json!({}));
+            let sketch = json!({"sketch": format!("Tool {depth}"), "distance": depth, "direction": "negative", "operation": "cut"});
+            run(s, "solid.extrude", sketch);
+        };
+        cut(json!([80, 10, 2]), "sketch.text", json!({"text": "AB", "at": [10, 10], "height": 8}), 0.25);
+        // A sketch on the bottom face is seen from below, its y turned over.
+        cut(json!([80, 10, 0]), "sketch.circle.center", json!({"center": [80, -30], "radius": 4}), 0.5);
+        run(s, "solid.hole", json!({"position": [50, 30, 2], "diameter": 5, "type": "counterbore", "cb_diameter": 9, "cb_depth": 1}));
+    });
+    let flat = flat_pattern(&mut s);
+    let sides: Vec<&Value> = flat["pockets"].as_array().unwrap().iter().map(|p| &p["side"]).collect();
+    assert_eq!((sides.len(), sides.iter().filter(|side| **side == "bottom").count()), (4, 1), "{sides:?}");
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn", "{status:?}");
+    let radius = |path: &[cad_values::Seg2]| match path {
+        [cad_values::Seg2::Arc { radius, .. }, cad_values::Seg2::Arc { .. }] => Some(*radius),
+        _ => None,
+    };
+    let of = |dashes: Option<Vec<f64>>| strokes.iter().filter(|(_, d)| *d == dashes).map(|(path, _)| path.as_slice()).collect::<Vec<_>>();
+    // The outline, the hole, its counterbore, the A and its one eye, the B and its two.
+    let visible = of(None);
+    assert_eq!(visible.len(), 8, "{visible:?}");
+    let mut circles: Vec<f64> = visible.iter().filter_map(|path| radius(path)).collect();
+    circles.sort_by(f64::total_cmp);
+    assert!(matches!(circles[..], [hole, rim] if (hole - 2.5).abs() < 1e-9 && (rim - 4.5).abs() < 1e-9), "{circles:?}");
+    let hidden = of(LineKind::Hidden.dashes_mm(LineGroup::DEFAULT).map(|d| d.to_vec()));
+    assert!(matches!(hidden[..], [path] if radius(path).is_some_and(|r| (r - 4.0).abs() < 1e-9)), "{hidden:?}");
+}
+
 /// A flat pattern view draws one body's flat, so it is never exploded or posed, it doesn't follow the
 /// browser's eyes (#22107), and it doesn't draw a configuration of its own yet. Edit refuses each and
 /// changes nothing. In a drawing saved so by hand, the edit rule refuses it too, and the sheet draws no
@@ -6262,11 +6302,10 @@ fn a_cut_there_twice_is_drawn_once_on_a_flat_view() {
 /// list the view draws is one it can't do without reading: a row of nothing in it is refused by name.
 #[test]
 fn a_flat_view_draws_every_list_of_the_flat_pattern_or_says_why_not() {
-    const DRAWN: [&str; 6] = ["outline", "cutout_shapes", "bends", "roll_lines", "beads", "slits"];
-    const NOT_DRAWN: [(&str, &str); 11] = [
+    const DRAWN: [&str; 7] = ["outline", "cutout_shapes", "pockets", "bends", "roll_lines", "beads", "slits"];
+    const NOT_DRAWN: [(&str, &str); 10] = [
         ("outline_shapes", "the outline again, in a summary"),
         ("cutouts", "cutout_shapes again, as points"),
-        ("pockets", "not through the sheet: #36780"),
         ("perforations", "counts and sizes; the holes come from the feature"),
         ("hardware", "its holes are cut-outs; callouts read it"),
         ("bores", "into the sheet's rim, not its faces"),

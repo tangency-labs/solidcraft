@@ -177,6 +177,10 @@ pub enum WeldNotice {
     PassLayout {
         layout: Vec<u32>,
     },
+    /// A part the weld runs through or into took a piece of its beads, so its intermittent lengths
+    /// are shorter than [`WeldNotice::Sections`] tells. For the weld list (`weld.export`), so it
+    /// has no text of its own.
+    LengthsCut,
     /// A resistance spot's, seam's or projection's sheets as found (#24180 W24): part `part` (its
     /// name among the weld's parts) lies apart from or is pressed into the sheet before it along
     /// the weld's line, or one of its faces (a record face of that part) is tilted off square to
@@ -965,7 +969,11 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     if settings.weld_type == "fillet" {
         // (deep penetration's fused roots lie inside the parts on purpose)
         if !settings.size.contains_key("s") {
-            built.bodies = out_of_parts(built.bodies, parts);
+            let (bodies, cut) = out_of_parts(built.bodies, parts);
+            built.bodies = bodies;
+            if cut && settings.spans.is_some() {
+                built.notices.push(WeldNotice::LengthsCut);
+            }
         }
         if settings.merge_crossing {
             built.bodies = crossings_joined(built.bodies);
@@ -1041,9 +1049,11 @@ fn shared_volume(a: &Body, b: &Body) -> f64 {
 /// standing on its joint, or into the wall at its end (FO42, FJ33, FJ35). Only a part holding
 /// more than [`INSIDE_SHARE`] of a bead is cut, never one it lies on all along ([`along_whole_run`],
 /// under half of it), and a run cut through is a bead each side; a bead
-/// wholly inside one is dropped; a cut the kernel refuses leaves the bead as built.
-fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
+/// wholly inside one is dropped; a cut the kernel refuses leaves the bead as built. And whether
+/// a part took anything.
+fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> (Vec<Body>, bool) {
     let mut pieces = beads;
+    let mut any = false;
     for (_, part) in parts {
         let mut next = Vec::with_capacity(pieces.len());
         for piece in pieces {
@@ -1062,6 +1072,7 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
                 next.push(piece);
                 continue;
             }
+            any = true;
             match solidcraft_kernel::boolean(&piece, part, BoolOp::Cut) {
                 Ok(Some(cut)) => match cut.lumps() {
                     Ok(lumps) if !lumps.is_empty() => next.extend(lumps),
@@ -1073,7 +1084,7 @@ fn out_of_parts(beads: Vec<Body>, parts: &[(&str, &Body)]) -> Vec<Body> {
         }
         pieces = next;
     }
-    pieces
+    (pieces, any)
 }
 
 /// Whether what `bead` shares with `part` runs the bead's whole length (its box's longest way):
