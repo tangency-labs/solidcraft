@@ -1368,3 +1368,86 @@ fn a_cut_wrong_at_a_dip_with_and_without_the_crossing_is_made_without_the_split(
     assert!(!valid(&split.unwrap().unwrap()));
     assert_eq!(runs.take(), [false]);
 }
+
+/// A ball met again turned about its centre (tangency-labs/solidcraft#32271) is the same ball
+/// with its poles elsewhere: what is left of it on one side of a plane half its radius from its
+/// centre is a cap of 5 pi r^3 / 24, or the ball less that, however it is turned, and its
+/// surface keeps its centre and radius. An answer that stands is not made again, one that never
+/// does comes back as it first was, and only a body that is one whole ball is turned.
+#[test]
+fn a_whole_ball_is_turned_only_where_the_first_answer_does_not_stand() {
+    use crate::body::make_sphere;
+    use crate::boolean::boolean;
+    use crate::{BooleanOp, CheckLevel};
+    use solidcore_record::brep::Surface;
+    let (centre, r) = ([1000.0, -2000.0, 500.0], 10.0);
+    let axes = |b: &Body| -> Vec<[[f64; 3]; 3]> {
+        let (record, _) = b.to_record().unwrap();
+        let ball = |f: &solidcore_record::brep::Face| match &f.surface {
+            Surface::Sphere { frame, radius } => {
+                assert!((radius - r).abs() < 1e-12, "{radius}");
+                Some([frame.origin, frame.x_axis, frame.y_axis])
+            }
+            _ => None,
+        };
+        record.faces.iter().filter_map(ball).collect()
+    };
+    // the ball less the half space above z = 505, or that part of it
+    let met = |ball: &Body, op: BooleanOp| {
+        let block = crate::make_box([980.0, -2020.0, 505.0], [40.0, 40.0, 40.0]).unwrap();
+        boolean(ball.copy().unwrap(), block, op).unwrap().unwrap()
+    };
+    let turns = std::cell::RefCell::new(Vec::new());
+    let whole = make_sphere(centre, r).unwrap();
+    let cap = 5.0 * std::f64::consts::PI * r * r * r / 24.0;
+    let all = 32.0 * cap / 5.0;
+    let tried = |ball: &Body, op: BooleanOp, stands_at: usize| {
+        turns.take();
+        let attempt = || {
+            turns.borrow_mut().push(ball_turn());
+            met(ball, op)
+        };
+        let first = attempt();
+        settling_turned_balls(first, attempt, |_| turns.borrow().len() >= stands_at)
+    };
+    let (first, second) = (Some(BallTurn::First), Some(BallTurn::Second));
+    for (op, want) in [(BooleanOp::Intersect, cap), (BooleanOp::Subtract, all - cap)] {
+        let mut poles = Vec::new();
+        for (stands_at, runs) in [(1, vec![None]), (2, vec![None, first]), (3, vec![None, first, second])] {
+            let made = tried(&whole, op, stands_at);
+            assert_eq!(turns.take(), runs);
+            assert!(made.check(CheckLevel::All).unwrap().is_valid());
+            let got = made.volume(1e-9).unwrap();
+            assert!((got - want).abs() < 1e-9 * want, "{got} for {want}");
+            let [[origin, x, y]] = axes(&made)[..] else {
+                panic!("one spherical face");
+            };
+            assert!((0..3).all(|i| (origin[i] - centre[i]).abs() < 1e-9), "{origin:?}");
+            poles.push([0, 1, 2].map(|i| {
+                let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+                x[j] * y[k] - x[k] * y[j]
+            }));
+        }
+        for (got, want) in poles.iter().zip([
+            [0.0, 0.0, 1.0],
+            [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0],
+            [11.0 / 15.0, 2.0 / 15.0, 10.0 / 15.0],
+        ]) {
+            assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-12), "{got:?} for {want:?}");
+        }
+        // no turn stands: the first answer, its poles where they were
+        let made = tried(&whole, op, 9);
+        assert_eq!(turns.take(), [None, first, second]);
+        assert_eq!(axes(&made), axes(&whole));
+    }
+    // a ball already cut stays as it lies
+    let dome = met(&whole, BooleanOp::Subtract);
+    let block = || crate::make_box([1000.0, -2020.0, 480.0], [40.0, 40.0, 40.0]).unwrap();
+    let cut = |turn: Option<BallTurn>| {
+        BALL_TURN.with(|b| b.set(turn));
+        let made = boolean(dome.copy().unwrap(), block(), BooleanOp::Subtract);
+        BALL_TURN.with(|b| b.set(None));
+        axes(&made.unwrap().unwrap())
+    };
+    assert_eq!(cut(first), cut(None));
+}

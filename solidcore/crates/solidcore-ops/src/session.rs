@@ -481,6 +481,81 @@ pub fn settling_by<T>(first: T, second: impl FnOnce() -> T, stands: impl Fn(&T) 
     first
 }
 
+/// Which way this thread's booleans turn an operand that is one whole ball about its centre
+/// before they meet it with the others ([`settling_turned_balls`]). The new axes are given in
+/// thirtieths along the ball's own, so a part turned with its tools is turned alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BallTurn {
+    /// The poles go to (-2, -1, 2) / 3 and its opposite.
+    First,
+    /// The poles go to (11, 2, 10) / 15 and its opposite.
+    Second,
+}
+
+impl BallTurn {
+    /// The turns tried, in this order.
+    const ALL: [Self; 2] = [Self::First, Self::Second];
+
+    /// The turned x and y axes, each with its parts along the ball's own x, y and z axes.
+    pub(crate) const fn axes(self) -> [[f64; 3]; 2] {
+        match self {
+            Self::First => [
+                [-10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0],
+                [-20.0 / 30.0, -4.0 / 30.0, -22.0 / 30.0],
+            ],
+            Self::Second => [
+                [4.0 / 30.0, 28.0 / 30.0, -10.0 / 30.0],
+                [-20.0 / 30.0, 10.0 / 30.0, 20.0 / 30.0],
+            ],
+        }
+    }
+}
+
+/// `first`, the answer of `attempt`, an operation on a body that is one whole ball, or where it
+/// does not stand (`stands`) the first answer that does with the ball turned about its centre
+/// (tangency-labs/solidcraft#32271). A ball's poles and the seam between them are only where its
+/// surface's parameters begin and end, no feature of it, yet a boolean whose curves end or run a
+/// few hundredths of a micrometre beside them can take the two for one. Turned about its centre
+/// the ball is the same body with its poles and seam elsewhere. An operation that stands as the
+/// ball lies is never made again, so what built keeps its faces and edges. Where no turn helps it
+/// is `first`, with its failure's words and code for [`take_failure_detail`] and
+/// [`take_failure_code`].
+///
+/// `stands` is to be `true` for stopped work, which is then passed on and not tried again.
+pub fn settling_turned_balls<T>(
+    first: T,
+    mut attempt: impl FnMut() -> T,
+    stands: impl Fn(&T) -> bool,
+) -> T {
+    struct Restore(Option<BallTurn>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BALL_TURN.with(|b| b.set(self.0));
+        }
+    }
+    if ball_turn().is_some() || stands(&first) {
+        return first;
+    }
+    let (words, code) = (take_failure_detail(), take_failure_code());
+    for turn in BallTurn::ALL {
+        let answer = {
+            let _restore = Restore(BALL_TURN.with(|b| b.replace(Some(turn))));
+            attempt()
+        };
+        if stands(&answer) {
+            return answer;
+        }
+    }
+    DETAIL.with(|d| d.replace(words));
+    CODE.with(|c| c.set(code));
+    first
+}
+
+/// How this thread's booleans turn a whole ball first ([`settling_turned_balls`]).
+pub(crate) fn ball_turn() -> Option<BallTurn> {
+    BALL_TURN.with(Cell::get)
+}
+
 /// How this thread's booleans read the spheres of their operands ([`settling_latitudes`]).
 pub(crate) fn ball_reading() -> BallReading {
     BALLS.with(Cell::get)
@@ -982,6 +1057,8 @@ thread_local! {
     static THREAD_FIXES: Cell<Option<UpstreamFixes>> = const { Cell::new(None) };
     /// This thread's "Certify geometry" ([`certifying`]).
     static CERTIFY: Cell<bool> = const { Cell::new(true) };
+    /// How this thread's booleans turn a whole ball first ([`settling_turned_balls`]).
+    static BALL_TURN: Cell<Option<BallTurn>> = const { Cell::new(None) };
     /// How this thread's booleans read spheres ([`settling_latitudes`]).
     static BALLS: Cell<BallReading> = const { Cell::new(BallReading::USUAL) };
     /// How this thread's calls read contacts ([`settling_contacts`]).

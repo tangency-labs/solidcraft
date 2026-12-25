@@ -9016,3 +9016,52 @@ fn a_tool_flush_with_a_turned_blocks_far_side_across_a_slot_builds() {
         assert!(got.iter().zip(&expected).all(|(g, e)| (g - e).abs() < 1e-3 * e), "{what}: {got:?} for {expected:?}");
     }
 }
+
+/// #32271: a quarter notch cut out of a ball along the axis its poles lie on, the notch's corner
+/// line a gap g to one side of both poles, as modelled and with ball and notch turned and moved
+/// far off. Beside the poles and the seam between them the cut was refused; the ball is turned
+/// about its centre for it, which changes no point of the ball. Of the part of the ball with
+/// y > g, pi (2 r^3 / 3 - r^2 g + g^3 / 3), the notch takes the half with x > 0.
+#[test]
+fn a_ball_notched_beside_its_poles_is_cut() {
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    for (r, g, turned, to) in [
+        (10.0_f64, 0.00002_f64, false, None),
+        (10.0, -0.00002, false, None),
+        (10.0, 0.00002, true, Some(far)),
+        (10.0, -0.00002, true, None),
+        (0.1, -0.00002, false, Some(far)),
+        (10_000.0, 0.0001, false, None),
+        (10_000.0, 0.00002, true, None),
+        (10_000.0, -0.00001, false, None),
+    ] {
+        let case = format!("r = {r}, g = {g}, turned: {turned}, to {to:?}");
+        let mut s = crate::session();
+        let mut run = |command: &str, params: Value| {
+            s.execute(command, &params).unwrap_or_else(|e| panic!("{case}: {command}: {e}"));
+        };
+        run("solid.sphere", json!({"center": [0, 0, 0], "radius": r, "operation": "new", "body_name": "A"}));
+        run(
+            "solid.box",
+            json!({"corner": [0.0, g, -2.0 * r], "length": 2.0 * r, "width": 2.0 * r - g, "height": 4.0 * r, "operation": "new", "body_name": "K"}),
+        );
+        if turned {
+            for (axis, angle) in [([0, 0, 1], 40), ([1, 0, 0], 23)] {
+                run("solid.move", json!({"bodies": ["A", "K"], "origin": [0, 0, 0], "axis": axis, "angle": angle}));
+            }
+        }
+        if let Some(to) = to {
+            run("solid.move", json!({"bodies": ["A", "K"], "translate": to}));
+        }
+        run("solid.combine", json!({"target": "A", "tools": ["K"], "operation": "cut"}));
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{case}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{case}: {:?}", body.validity());
+        assert_eq!(body.record().faces.len(), 3, "{case}");
+        let r3 = r * r * r;
+        let want = std::f64::consts::PI * (4.0 / 3.0 * r3 - (2.0 / 3.0 * r3 - r * r * g + g * g * g / 3.0) / 2.0);
+        let got = volume(&s, "A");
+        assert!((got - want).abs() < 1e-9 * want, "{case}: {got} expected {want}");
+    }
+}

@@ -26,6 +26,7 @@ use solidcore::error::boolean::BooleanFailure;
 use solidcore::error::topology::TopologyFailure;
 use solidcore::error::Reason;
 use solidcore::geom::a_object::BooleanOperation;
+use solidcore::geom::axis2_placement::Axis2Placement;
 use solidcore::geom::tol::{brep_zone_tol_3d, skin_reach_3d, zone_tol3d, SmallTopoType};
 use solidcore::heal::curve_cusps::heal_curve_cusps as kernel_heal_curve_cusps;
 use solidcore::kernel::Kernel;
@@ -37,10 +38,12 @@ use solidcore::query::self_intersection::{
 };
 use solidcore::surface::surface::SurfaceKind;
 use solidcore::topology::api_files::rebuild_native;
+use solidcore::topology::brep::p2::is_manifold_solid;
 use solidcore::topology::brep::p3::{
     brep_copy, brep_copy_with_source_map, collapse_proved_coincident_two_edge_faces,
 };
 use solidcore::topology::brep::p4::shrink_folded_faces;
+use solidcore::topology::brep::p5::transform;
 use solidcore::topology::brep::validation::update_tolerances_after_boolean;
 use solidcore::topology::brep::validity_failure;
 use solidcore::topology::edge;
@@ -51,7 +54,7 @@ use solidcore::{Brep, EntityRef, SolidError};
 
 use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
-use crate::session::{read_locked, run_on, run_taking, BallReading};
+use crate::session::{read_locked, run_on, run_taking, BallReading, BallTurn};
 use crate::{Error, Order, PointLocation, Result};
 
 /// Which boolean.
@@ -190,6 +193,29 @@ fn read_balls(b: &mut Brep, reading: BallReading) -> KernelResult<()> {
     Ok(())
 }
 
+/// Turns `b` about its centre by `turn` where it is one whole ball: a solid whose only face is
+/// spherical. The body stays the same, its poles and its seam go elsewhere. Any other body is
+/// left as it is.
+fn turn_whole_ball(k: &mut Kernel, b: &mut Brep, turn: BallTurn) -> KernelResult<()> {
+    let &[face] = b.face_list() else {
+        return Ok(());
+    };
+    let frame = match b.face(face)?.surface.as_ref().map(|s| s.kind()) {
+        Some(SurfaceKind::Sphere(ball)) => ball.base.position,
+        _ => return Ok(()),
+    };
+    if !is_manifold_solid(b)? {
+        return Ok(());
+    }
+    let (centre, x, y) = frame.canonical();
+    let z = x.cross(y);
+    let along = |[a, b, c]: [f64; 3]| x * a + y * b + z * c;
+    let [nx, ny] = turn.axes().map(along);
+    let turned = Axis2Placement::new(centre, nx, ny);
+    let from_here = Axis2Placement::from_to(&frame, &turned);
+    transform(k, b, &from_here, None, false)
+}
+
 /// `done` with its body's spheres read as every other body's are.
 fn balls_put_back(mut done: Done) -> KernelResult<Done> {
     if let Done::Body(b, _) = &mut done {
@@ -294,6 +320,7 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
     // kernel failure stays the generic one their fallbacks act on.
     let not_imprinted = std::cell::Cell::new(None);
     let balls = crate::session::ball_reading();
+    let turn = crate::session::ball_turn();
     let d = run_taking("SmApiBoolean", &operands(&both), |k| {
         let [a, b] = &both;
         let mut operands = [take(a), take(b)];
@@ -302,6 +329,10 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         if balls != BallReading::USUAL {
             read_balls(&mut ca, balls)?;
             read_balls(&mut cb, balls)?;
+        }
+        if let Some(turn) = turn {
+            turn_whole_ball(k, &mut ca, turn)?;
+            turn_whole_ball(k, &mut cb, turn)?;
         }
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
@@ -1233,6 +1264,7 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
     }
     usable("union_all", &bodies)?;
     let balls = crate::session::ball_reading();
+    let turn = crate::session::ball_turn();
     let d = run_taking("union_all", &operands(&bodies), |k| {
         let mut held: Vec<(Brep, Proof)> = bodies.iter().map(take).collect();
         let expect = expect_of(k, &mut held, contract)?;
@@ -1240,6 +1272,11 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         if balls != BallReading::USUAL {
             for b in &mut breps {
                 read_balls(b, balls)?;
+            }
+        }
+        if let Some(turn) = turn {
+            for b in &mut breps {
+                turn_whole_ball(k, b, turn)?;
             }
         }
         let kept = Held::of(k, &breps.iter().collect::<Vec<_>>(), expect)?;

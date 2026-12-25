@@ -271,10 +271,20 @@ mod smlib {
     /// `attempt`, tried again with the spheres read the other ways where one of `operands` has a
     /// spherical face and the first answer fails `passes`: every latitude taken from the distance
     /// to the axis (#37283), then faces grown over each other up to a pole too, with either latitude (#35230)
-    /// ([`solidcore_ops::session::settling_latitudes`]).
-    fn settled<T>(operands: &[&Body], attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
-        let mut attempt = attempt;
-        if operands.iter().any(|b| has_ball_face(b)) { solidcore_ops::session::settling_latitudes(attempt, passes) } else { attempt() }
+    /// ([`solidcore_ops::session::settling_latitudes`]). Where one of them is one whole ball and none
+    /// of those passes, it is tried last with the ball turned about its centre, its poles and seam
+    /// elsewhere ([`solidcore_ops::session::settling_turned_balls`], #32271).
+    fn settled<T>(operands: &[&Body], mut attempt: impl FnMut() -> T, passes: impl Fn(&T) -> bool) -> T {
+        if !operands.iter().any(|b| has_ball_face(b)) {
+            return attempt();
+        }
+        let made = solidcore_ops::session::settling_latitudes(&mut attempt, &passes);
+        if operands.iter().any(|b| is_whole_ball(b)) { solidcore_ops::session::settling_turned_balls(made, attempt, passes) } else { made }
+    }
+
+    /// Whether the only face of `body` is spherical: one whole ball, or a sheet cut from one, which is not turned.
+    fn is_whole_ball(body: &Body) -> bool {
+        has_ball_face(body) && body.kernel_record().faces.len() == 1
     }
 
     /// Whether the feature takes the answer of a boolean of `operands`: a body the full check
