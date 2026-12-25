@@ -550,7 +550,7 @@ pub struct Group<'a> {
     pub cells: Vec<Button<'a>>,
     /// Every command of the group, in its menu or not.
     pub commands: Vec<&'a str>,
-    /// A collapsed group's icon (a kit icon name).
+    /// The icon of the one button a collapsed group, or one with no buttons, shows (a kit icon name).
     pub icon: Option<&'a str>,
     /// Its label and collapsed button open its menu.
     pub enabled: bool,
@@ -770,9 +770,9 @@ pub fn show(ui: &mut egui::Ui, row: &Row, rect: Rect, more_items: &mut dyn FnMut
             overflow.push(gi);
             continue;
         }
-        // A group left with no buttons (all moved away) is drawn collapsed too: one button that
-        // opens its menu, so its commands never vanish from the row (#7166).
-        let collapsed = plan.fit == Fit::Collapsed || (group.buttons.is_empty() && group.cells.is_empty() && !group.commands.is_empty());
+        // A group with no buttons (all moved away, or a menu of settings that lists no commands)
+        // is drawn collapsed too: one button that opens its menu, never a blank group (#7166, #39155).
+        let collapsed = plan.fit == Fit::Collapsed || (group.buttons.is_empty() && group.cells.is_empty());
         let trimmed = plan.shown < plan.widths.len();
         let exit = row.exit && gi + 1 == row.groups.len();
         let width = if exit { exit_width } else { plan.width() };

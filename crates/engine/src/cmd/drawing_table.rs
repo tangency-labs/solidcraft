@@ -108,7 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              list showing a mass weighs the design.",
         ),
     CommandSpec::new(RENUMBER, "Renumber", crate::checked!("drawing.parts_list.renumber", renumber))
-        .icon("bom")
+        .icon("drawing_parts_renumber")
         .in_drawing()
         .enabled(has_parts_list)
         .doc_only()

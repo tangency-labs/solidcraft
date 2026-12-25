@@ -903,7 +903,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     ));
     // Print stays directly accessible when a drawing is open.
     if open_drawing {
-        rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "export", true));
+        rows.push(row("drawing.print", &format!("{}…", tr!(app, "ui.drawing_print.menu")), &key("drawing.print"), "drawing_print", true));
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
@@ -2121,8 +2121,13 @@ impl<'n> RibbonPanels<'n> {
                 panel,
                 key: format!("{tab}:{panel}"),
                 label: resolve(label),
-                tip: format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len())),
-                icon: large.first().or(gallery.first()).map(|b| b.pinned).or(first_command).map(|c| c.icon),
+                // SELECT holds the selection filter, which has no commands: its one button opens it.
+                tip: if panel == "SELECT" {
+                    app.tr_label("Selection filter").to_owned()
+                } else {
+                    format!("{} ({})", app.tr_label(panel), (large.len() + gallery.len()).max(commands.len()))
+                },
+                icon: large.first().or(gallery.first()).map(|b| b.pinned).or(first_command).map(|c| c.icon).or((panel == "SELECT").then_some("select")),
                 enabled: !commands.is_empty() || panel == "SELECT",
                 commands,
                 open: open_menu == Some(popup_id),
