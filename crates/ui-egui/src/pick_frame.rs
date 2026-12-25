@@ -3,9 +3,9 @@
 //! origin, a datum, a face, an edge or a point means the same frame in each of them (#39314).
 //! The frame itself comes from the engine and the kernel. This only says which one a pick means.
 use crate::SolveApp;
-use crate::dialogs::{Dialog, construct_ref};
+use crate::dialogs::{Dialog, Vec3, construct_ref};
 use crate::dialogs_align::is_circle;
-use crate::dialogs_assembly as assembly;
+use crate::dialogs_assembly::{self as assembly, SnapKind, SnapPt};
 use crate::selection::{Accept, SelInput, point_value as pt};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Mat;
@@ -22,8 +22,8 @@ pub(crate) fn takes(d: &Dialog, kind: Accept) -> bool {
     d.active_input().is_some_and(|i| i.is_frame() && i.accept & kind != 0)
 }
 
-/// The placement a pick belongs to, where the pick itself says it. Kept until after the moving
-/// paths have been determined: a frame in world coordinates no longer has it.
+/// The placement a pick belongs to, where the pick itself says it. For Align it is kept until
+/// after the moving paths have been determined: a frame in world coordinates no longer has it.
 pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
     match pick {
         Sel::Occurrence { path } => Some(path.clone()),
@@ -46,6 +46,39 @@ pub(crate) fn owner(s: &Session, pick: &Sel) -> Option<Vec<u64>> {
 fn placement(m: Mat) -> Value {
     let v = |[x, y, z, _]: [f64; 4]| [x, y, z];
     json!({"occurrence":0,"frame":{"origin":v(m[3]),"x":v(m[0]),"z":v(m[2])}})
+}
+
+/// Where the view shows a pick that is a whole frame by itself: a component, its origin point or
+/// a named joint origin. `None` for any other pick, or where the design no longer has it.
+fn shown(s: &Session, pick: &Sel) -> Option<Mat> {
+    match pick {
+        Sel::Occurrence { path } => Some(s.occurrence_placement(path).ok()?.world),
+        Sel::ConstructionPoint { name, .. } => {
+            s.origin_point(name)?;
+            Some(s.occurrence_placement(&solidcraft_engine::origins::datum(name)?.path).ok()?.world)
+        }
+        Sel::JointOrigin { name } => assembly::origins_world(s).into_iter().find(|(n, _)| n == name).map(|(_, m)| m),
+        _ => None,
+    }
+}
+
+/// A pick that is a whole frame by itself ([`shown`]), as a joint holds it: kept on its part, so
+/// it moves with it. A named joint origin goes by its name; a component is the frame its own
+/// origin has where the design places it.
+pub(crate) fn attached(s: &Session, pick: &Sel) -> Option<SnapPt> {
+    let world = shown(s, pick)?;
+    let v = |[x, y, z, _]: [f64; 4]| Vec3::new(x, y, z);
+    let param = match pick {
+        Sel::JointOrigin { name } => json!(name),
+        _ => {
+            let path = owner(s, pick)?;
+            let mut param = placement(s.doc.path_placement(&path)?.1);
+            param["occurrence"] = json!(path.last()?);
+            param["path"] = json!(path);
+            param
+        }
+    };
+    Some(SnapPt { at: v(world[3]), z: v(world[2]), kind: SnapKind::Vertex, param })
 }
 
 /// The frame `pick` stands for in the field `input`, as the joint origin parameter a command

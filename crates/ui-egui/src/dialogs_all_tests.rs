@@ -823,7 +823,7 @@ fn representative(h: &Harness, command: &str) -> Dialog {
             } else {
                 vec![Sel::Body { name: name.into() }]
             }
-        } else if input.accept == crate::dialogs_assembly::SNAPS {
+        } else if input.accept == crate::dialogs_assembly::SNAPS || input.is_frame() {
             // A joint origin takes datums too now (PLANES, AXES), but a joint's two sides must
             // sit on different components: face snaps keep each side on its own component.
             vec![face_sel(s, point).unwrap()]
@@ -6167,7 +6167,15 @@ fn fields_of_one_purpose_take_the_same_picks() {
     frames.sort_unstable();
     assert_eq!(
         frames,
-        ["occurrence.align, frames: From", "occurrence.align, frames: To", "solid.align, frames: From", "solid.align, frames: To"],
+        [
+            "joint.as_built: Position",
+            "joint.create: Component 1",
+            "joint.create: Component 2",
+            "occurrence.align, frames: From",
+            "occurrence.align, frames: To",
+            "solid.align, frames: From",
+            "solid.align, frames: To"
+        ],
         "the fields for a position and a direction"
     );
 
