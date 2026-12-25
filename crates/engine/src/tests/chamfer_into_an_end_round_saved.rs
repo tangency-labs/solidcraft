@@ -26,11 +26,11 @@ fn opened_as_saved(name: &str, saved: f64) -> (Session, String) {
 /// with square walls and an end that leans 30 degrees, its top edge rounded by 1, and a chamfer of 0.8
 /// at 60 degrees along the side, wider than that round. 0.72.0 made the chamfer a fifth of its size
 /// along the whole side. It cannot be built round the arc at its size, so it is refused now: the
-/// design opens as saved, and the note says that the step no longer builds.
+/// design opens as saved, and the note says that the step cannot be rebuilt and the body is kept.
 #[test]
 fn a_chamfer_0_72_0_made_too_small_beside_a_narrow_round_opens_as_saved() {
     let (_, said) = opened_as_saved("chamfer-wider-than-its-end-round-0.72.0.sc", 17754.737_534_098_59);
-    assert!(said.contains("no longer builds"), "{said}");
+    assert!(said.contains("can't be rebuilt in this version") && said.contains("The body as it was saved is kept"), "{said}");
 }
 
 /// #40078: `chamfer-into-a-round-on-an-arched-bar-0.72.0.sc`, saved by the 0.72.0 release CLI: a bar

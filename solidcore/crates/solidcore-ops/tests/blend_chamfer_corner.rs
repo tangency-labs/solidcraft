@@ -3206,22 +3206,22 @@ fn a_chamfer_running_on_into_a_leaning_end_keeps_its_size_beside_a_curved_face()
 }
 
 /// What the chamfer `first` along the top and `second` of the edge `y` = -8, `z` = 8 of a bar made
-/// by [`leaning_rounded_end`] takes by the mm of that edge, 5 to 15 from the bar's square end; the
+/// by [`leaning_rounded_end`] takes by the mm of that edge, 1 to 6 from the bar's square end; the
 /// kernel's refusal where it is refused.
 fn taken_along_the_side(
     before: &Body,
     first: f64,
     second: ChamferSecond,
-) -> Result<f64, solidcore_ops::Error> {
+) -> Result<f64, Error> {
     use solidcore_ops::BooleanOp;
     let after = before.copy().unwrap();
-    let picked = edge_at(&after, [-10.0, -8.0, 8.0]);
+    let picked = edge_at(&after, [-16.0, -8.0, 8.0]);
     let chain = solidcore_ops::tangent_chain(&after, None, &[picked], &[], 0.17).unwrap();
     assert_eq!(chain.members.len(), 3, "the chain");
     chamfer_sides_facing(&after, &chain.members, first, second, [0.0, 0.0, 1.0])?;
     assert!(after.check(CheckLevel::All).unwrap().is_valid());
     let within = |b: &Body| {
-        let slab = make_box([-15.0, -9.0, 0.0], [5.0, 18.0, 12.0]).unwrap();
+        let slab = make_box([-19.0, -9.0, 0.0], [5.0, 18.0, 12.0]).unwrap();
         solidcore_ops::boolean::boolean(b.copy().unwrap(), slab, BooleanOp::Intersect)
             .unwrap()
             .unwrap()
