@@ -218,7 +218,7 @@ fn each_corner_turns_as_its_own_point_asks() {
         .notices
         .iter()
         .filter_map(|n| match n {
-            EdgeNotice::Corner { at } => Some(*at),
+            EdgeNotice::Corner { at, .. } => Some(*at),
             _ => None,
         })
         .collect();
@@ -552,6 +552,11 @@ fn two_runs_that_meet_at_the_plates_corner_are_one_weld_round_it() {
     check(&e.body, "round the corner");
     close(volume(&e.body), segment(6.0, 1.5) * 45.0 + quarter_turn(6.0, 1.5), 1e-6, "two caps and the turn between them");
     assert_eq!(ends_left(&e.body), 2, "only the two free ends are left");
+    // over this fold rounded is the wrapped shape, so the corner is told as one that does not round
+    // (W128: "Click to round this corner" did nothing)
+    let rounded = edge_welds_joined(runs_on(&ROUND[..2]), EdgeCorner::Round).unwrap();
+    close(volume(&rounded[0].0.body), volume(&e.body), 1e-9, "rounded as wrapped");
+    assert!(e.notices.iter().any(|n| matches!(n, EdgeNotice::Corner { rounds: false, .. })), "{:?}", e.notices);
     // wrap box off: both caps run on to the mitre and cover the plates' square corner, each
     // run-on the section's first moment about its foot
     let got = edge_welds_joined(runs_on(&ROUND[..2]), EdgeCorner::Material).unwrap();
