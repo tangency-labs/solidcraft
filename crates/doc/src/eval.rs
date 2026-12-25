@@ -19440,8 +19440,8 @@ fn is_pattern(doc: &Document, id: u64) -> bool {
 
 /// The one body (index) on which the edge named `name`, picked at `p`, is on another copy of a
 /// pattern now (see [`crate::name_lookup::edge_on_another_copy`]).
-fn body_with_edge_on_another_copy(doc: &Document, st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
-    let on = |b: &ModelBody| crate::name_lookup::edge_on_another_copy(b, name, p, &[], &|id| is_pattern(doc, id)).flatten().is_some();
+fn body_with_edge_on_another_copy(doc: &Document, st: &ModelState, name: &str, p: Vec3, with_ref: bool) -> Option<usize> {
+    let on = |b: &ModelBody| crate::name_lookup::edge_on_another_copy(b, name, p, with_ref, &[], &|id| is_pattern(doc, id)).flatten().is_some();
     let mut hits = st.bodies.iter().enumerate().filter(|(_, b)| on(b)).map(|(i, _)| i);
     hits.next().filter(|_| hits.next().is_none())
 }
@@ -19603,7 +19603,7 @@ fn blend_bodies(
                 let makers = suppressed_edge_makers(doc, f, name);
                 if !makers.is_empty() {
                     out.push(BlendPickTarget::Suppressed(makers.into_iter().map(str::to_string).collect()));
-                } else if let Some(ti) = body_with_edge_on_another_copy(doc, st, name, p) {
+                } else if let Some(ti) = body_with_edge_on_another_copy(doc, st, name, p, f.edge_refs.get(i).is_some()) {
                     out.push(BlendPickTarget::Body(ti));
                 } else {
                     return Err(DocError::reselect(stored.as_str()));
@@ -19871,7 +19871,7 @@ fn replaced_blend_edge(
 ) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
-    let dir = f.edge_refs.get(i)?.dir;
+    let saved = f.edge_refs.get(i);
     // What the names find does not change while the lost ones take their places, so it is worked
     // out once per blend, not once per lost name. Edge `i` itself finds nothing, or this is not
     // called for it.
@@ -19879,10 +19879,10 @@ fn replaced_blend_edge(
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     let patterned = |id| is_pattern(doc, id);
-    if let Some(copied) = crate::name_lookup::edge_on_another_copy(mb, name, p, &taken, &patterned) {
+    if let Some(copied) = crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
         return copied;
     }
-    crate::naming::successor_edge(mb, name, p, dir, &taken, &patterned)
+    crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned)
 }
 
 /// Where blend `f` finds its edge `i` on body `mb` by the edge's stored name, as evaluating it

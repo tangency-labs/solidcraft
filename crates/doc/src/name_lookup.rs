@@ -1955,13 +1955,16 @@ struct CopiedEdge {
 ///   onto stays where it was when one hole goes), and
 /// - the pick, carried straight onto the cut's surface as it is now, lies on exactly one such edge;
 ///   or, for a pick on none (copies turned round an axis), there is only one such edge, and the cut
-///   can meet no other copy (see [`cuts_one_copy`]).
+///   can meet no other copy (see [`cuts_one_copy`]). This second way needs `with_ref`: the pick was
+///   saved with its place in the body. A recorded step can give a name with a point that never was on
+///   the edge, and such a point off the cut does not show that the cut has moved.
 ///
 /// Never an edge of `taken` (those the blend's other references found).
 pub(crate) fn edge_on_another_copy(
     b: &ModelBody,
     name: &str,
     near: Vec3,
+    with_ref: bool,
     taken: &[usize],
     patterned: &dyn Fn(u64) -> bool,
 ) -> Option<Option<EdgeHit>> {
@@ -1981,7 +1984,7 @@ pub(crate) fn edge_on_another_copy(
     let edge = match (under.next(), under.next()) {
         (Some((c, _)), None) => Some(c.edge),
         (None, _) => match (edges.as_slice(), moved.as_slice()) {
-            ([_], [(c, _)]) if cuts_one_copy(b, c, reach) => Some(c.edge),
+            ([_], [(c, _)]) if with_ref && cuts_one_copy(b, c, reach) => Some(c.edge),
             _ => None,
         },
         _ => None,

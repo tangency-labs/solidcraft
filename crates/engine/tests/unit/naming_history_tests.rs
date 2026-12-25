@@ -1011,6 +1011,33 @@ fn a_chamfer_on_a_cut_through_a_circular_pattern_copy_follows_the_cut() {
         let (got, want) = (volume_of(&s, "Body1"), four + f64::from(count - 4) * tooth);
         assert!((got - want).abs() < 1e-6, "count {count}: {got} mm³, expected {want}");
     }
+    // Without the picked edge's saved place, only a pick straight over the edge tells the copy.
+    let bevel = id(&s, "Bevel");
+    s.doc_mut().feature_mut(bevel).unwrap().edge_refs.clear();
+    s.refresh();
+    assert_eq!(error(&s, "Bevel"), None);
+    change(&mut s, "count", "5");
+    assert!(reselect(&s, "Bevel").is_some(), "{:?}, {:?}", error(&s, "Bevel"), warning(&s, "Bevel"));
+}
+
+/// #39363: a recorded step can give the edge's name without its saved place (`edge_refs`). Its
+/// chamfer follows the cut too, as the pick lies straight over the edge on the tooth cut now.
+#[test]
+fn a_chamfer_recorded_without_edge_refs_follows_the_cut_to_another_copy() {
+    let mut s = toothed_bar(4);
+    let names = s.doc.feature(id(&s, "Bevel")).unwrap().edge_names.clone();
+    run(&mut s, "timeline.delete", json!({"features": ["Bevel"]}));
+    let step = json!({"type": "chamfer", "name": "Bevel", "body": "Body1", "edges": [[37.5, 11.5, 2.5]], "edge_names": names, "distance": "1"});
+    run(&mut s, "timeline.add", json!({"feature": step}));
+    assert!(s.doc.feature(id(&s, "Bevel")).unwrap().edge_refs.is_empty());
+    // A whole tooth is 115 mm² x 5 mm, the cut one 88.125 mm² x 5 mm, less the bevel's triangle.
+    let bevel = 0.5 * 5.0 / 34f64.sqrt() * 5.0;
+    for count in [4_u32, 5, 3, 1, 4] {
+        change(&mut s, "count", &count.to_string());
+        assert_eq!(error(&s, "Bevel"), None, "count {count}");
+        let (got, want) = (volume_of(&s, "Body1"), f64::from(count - 1) * 575.0 + 440.625 - bevel);
+        assert!((got - want).abs() < 1e-6, "count {count}: {got} mm³, expected {want}");
+    }
 }
 
 /// A chamfer on the rim of one hole of a row is on that hole: when the hole goes, the chamfer asks for
