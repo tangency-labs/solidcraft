@@ -179,9 +179,7 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
-    /// Whether a curve beside an edge both operands have, along which their faces are tangent,
-    /// is that edge ([`Self::dropping_shared_runs`]).
-    drops_shared_runs: bool,
+    doubtful_curves: DoubtfulCurves,
     crossings: AddedCrossings,
 }
 
@@ -403,37 +401,76 @@ impl ContactReadings {
     }
 }
 
-/// Whether a curve that leaves an edge both operands have and returns to it, where their two
-/// faces are tangent along that edge, is a second reading of the edge (not upstream,
-/// tangency-labs/solidcraft#39489), and whether one was kept.
+/// Which curves of two faces that are tangent, or all but, are dropped: near such a contact
+/// rounding decides which curves the intersection finds, and a boolean may build with one of them
+/// and not without it, or the other way round (not upstream, tangency-labs/solidcraft#39489).
+///
+/// A *shared run* leaves an edge both operands have and returns to it. A *loose end* is a short
+/// curve that stops inside both faces, joined to nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DoubtfulCurves {
+    /// By the angle between the faces: a shared run where they cross at one, a loose end where
+    /// they stay within the tolerance of each other.
+    #[default]
+    Measured,
+    /// Every shared run and no loose end.
+    SharedRuns,
+    /// Every shared run and every loose end.
+    All,
+}
+
+/// How curves in doubt are read ([`DoubtfulCurves`]), and which there were.
 impl ContactReadings {
     const SHARED_RUN_KEPT: u8 = 1 << 4;
+    const LOOSE_END_DROPPED: u8 = 1 << 5;
+    const LOOSE_END_KEPT: u8 = 1 << 6;
 
-    /// These readings with every such curve taken for the edge and dropped. They note into the
-    /// same record.
+    /// These readings with the curves in doubt dropped by `curves`. They note into the same
+    /// record.
     #[must_use]
-    pub fn dropping_shared_runs(&self) -> Self {
+    pub fn with_doubtful_curves(&self, curves: DoubtfulCurves) -> Self {
         Self {
-            drops_shared_runs: true,
+            doubtful_curves: curves,
             ..self.clone()
         }
     }
 
-    /// Whether such a curve is dropped ([`Self::dropping_shared_runs`]).
-    pub(crate) const fn drops_shared_runs(&self) -> bool {
-        self.drops_shared_runs
+    /// Which curves in doubt are dropped.
+    #[must_use]
+    pub const fn doubtful_curves(&self) -> DoubtfulCurves {
+        self.doubtful_curves
     }
 
-    /// Notes that such a curve was kept.
+    /// Notes that a shared run was kept.
     pub(crate) fn note_shared_run_kept(&self) {
         self.given
             .fetch_or(Self::SHARED_RUN_KEPT, Ordering::Relaxed);
     }
 
-    /// Whether such a curve was kept, so an operation that failed may succeed without it.
-    #[must_use]
-    pub fn kept_a_shared_run(&self) -> bool {
-        self.given.load(Ordering::Relaxed) & Self::SHARED_RUN_KEPT != 0
+    /// Notes that a loose end was dropped (`dropped`) or kept.
+    pub(crate) fn note_loose_end(&self, dropped: bool) {
+        let given = if dropped {
+            Self::LOOSE_END_DROPPED
+        } else {
+            Self::LOOSE_END_KEPT
+        };
+        self.given.fetch_or(given, Ordering::Relaxed);
+    }
+
+    /// The choices that would have dropped other curves than [`DoubtfulCurves::Measured`] did, so
+    /// an operation that failed may succeed by one: none where no curve was in doubt.
+    pub fn other_curves(&self) -> impl Iterator<Item = DoubtfulCurves> {
+        let given = self.given.load(Ordering::Relaxed);
+        [
+            (
+                Self::SHARED_RUN_KEPT | Self::LOOSE_END_DROPPED,
+                DoubtfulCurves::SharedRuns,
+            ),
+            (Self::LOOSE_END_KEPT, DoubtfulCurves::All),
+        ]
+        .into_iter()
+        .filter(move |(bits, _)| given & bits != 0)
+        .map(|(_, other)| other)
     }
 }
 

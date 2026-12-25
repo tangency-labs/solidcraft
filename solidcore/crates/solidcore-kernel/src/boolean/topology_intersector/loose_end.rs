@@ -26,14 +26,15 @@
 //!   tolerance. A strip as wide as the curve is long then holds no point where one face is
 //!   measurably on one side of the other, so the curve says nothing about either.
 //!
-//! Where the faces do cross at an angle, a loose end is a curve the tracer lost. It stays, and
-//! the boolean is refused as before. `a` is read at samples, not bounded: a fitted face that
-//! turns between two of them is not seen.
+//! Where the faces do cross at an angle, a loose end is a curve the tracer lost, and it stays.
+//! `a` is read at samples, not bounded: a fitted face that turns between two of them is not
+//! seen. So an operation whose result does not stand is done again with every loose end kept,
+//! and with every one dropped ([`DoubtfulCurves`]).
 
 use crate::error::Result;
 use crate::intersect::curve_class::p1::CurveInterval;
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{DoubtfulCurves, Kernel};
 use crate::math::{Point2, Point3, Vec3};
 use crate::nurbs::knots::Side;
 use crate::topology::face::p2 as face;
@@ -167,6 +168,10 @@ pub(super) fn drop_curves_with_a_loose_end<O: ClassObject>(
     tol: f64,
 ) -> Result<usize> {
     crate::profile::profile_scope!(k, "boolean::drop_curves_with_a_loose_end");
+    let curves = k.contact_readings().doubtful_curves();
+    if curves == DoubtfulCurves::SharedRuns {
+        return Ok(0);
+    }
     let mut loose: Vec<(usize, usize)> = Vec::new();
     for (pi, pair) in intersections.iter().enumerate() {
         let (_, _, are_coincident, fi, _) = pair;
@@ -184,9 +189,12 @@ pub(super) fn drop_curves_with_a_loose_end<O: ClassObject>(
             let Some(p) = point_of(k, g, c1, t)? else {
                 continue;
             };
-            if faces_run_together(k, g, pair, ci, tol)?
-                && !meets_another(k, g, intersections, (pi, ci), p, tol)?
-            {
+            if meets_another(k, g, intersections, (pi, ci), p, tol)? {
+                continue;
+            }
+            let dropped = curves == DoubtfulCurves::All || faces_run_together(k, g, pair, ci, tol)?;
+            k.contact_readings().note_loose_end(dropped);
+            if dropped {
                 loose.push((pi, ci));
             }
         }

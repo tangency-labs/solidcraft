@@ -125,7 +125,7 @@
 //! a wide strip. The edge then does not say which wall is inside the other; the curve does.
 //! With it dropped, no region of the result was left bounded (#39489).
 //! Some such parts build only without it, though, so an operation whose result does not stand is
-//! done once more with it dropped ([`crate::kernel::ContactReadings::dropping_shared_runs`]).
+//! done once more with it dropped ([`DoubtfulCurves`]).
 //!
 //! F and G may be fitted nets here. The shared edge says where the boundary is, which is what
 //! the rule above needs an exact face for. The screw groove of #23570 shares no edge with its
@@ -147,7 +147,7 @@ use crate::error::Result;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use crate::intersect::point_class::{ClassGeometry, ClassObject, PointClassType};
-use crate::kernel::Kernel;
+use crate::kernel::{DoubtfulCurves, Kernel};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p2 as face;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
@@ -609,7 +609,9 @@ pub(super) fn drop_runs_beside_shared_edges<O: ClassObject>(
     let mut raises: Vec<(O, f64)> = Vec::new();
     for runs in near {
         k.check_cancelled(OP_SHARED)?;
-        if walls_cross(k, brep, &runs)? || k.contact_readings().drops_shared_runs() {
+        if k.contact_readings().doubtful_curves() != DoubtfulCurves::Measured
+            || walls_cross(k, brep, &runs)?
+        {
             dropped.extend(runs.runs);
             raises.extend(runs.edges.into_iter().zip(runs.gaps));
         } else {
