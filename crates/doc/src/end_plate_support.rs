@@ -216,14 +216,16 @@ pub fn unsupported(
         for o in [&outline, &face_outline] {
             on_plate += combine(o, &under, BoolOp::Intersect, tol)?.iter().map(area).sum::<f64>();
         }
-        if on_plate <= tol {
-            continue;
-        }
         // ponytail: the box along the plate's axes, wider than need be on a plate turned to an odd
         // angle; along the profile's own once `EndFrame` keeps its turn.
         let bb: solidcraft_geom::Aabb2 = fr.section_at(depth).first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
         let member = [polygon(&[bb.min, Vec2::new(bb.max.x, bb.min.y), bb.max, Vec2::new(bb.min.x, bb.max.y)])];
         let member = if bb.is_empty() { &[][..] } else { &member[..] };
+        // An end with nothing underneath has no say, but the plate still covers its member.
+        if on_plate <= tol {
+            all = combine(&all, member, BoolOp::Union, tol)?;
+            continue;
+        }
         let keep = combine(&under, member, BoolOp::Union, tol)?;
         all = combine(&all, &keep, BoolOp::Union, tol)?;
         keeps.push((*number, keep));
