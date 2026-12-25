@@ -1,9 +1,9 @@
 //! A blend refused beside a swept spline's wall, built once more with the wall written in the
-//! pieces between its profile's joints ([`solidcore::surface::joint_knots`],
+//! pieces between its profile's joints ([`solidcore::topology::brep::joint_knots`],
 //! tangency-labs/solidcraft#32052). This module holds the order of the steps; it computes no
 //! geometry of its own.
 
-use solidcore::surface::joint_knots::repeat_joint_knots;
+use solidcore::topology::brep::joint_knots::repeat_joint_knots;
 use solidcore::EdgeId;
 
 use super::larger_fit;

@@ -28,6 +28,7 @@ pub mod cutting;
 pub mod dome;
 pub mod enclosing;
 pub mod flat_corners_off;
+pub mod joint_knots;
 pub mod mirror;
 pub mod outer_shells;
 pub mod p1;
