@@ -1104,6 +1104,9 @@ fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
             ),
         ));
     }
+    if level_at.is_some() && !mid::any_step(&input.body, &chosen).map_err(|e| bad(cmd, e.to_string()))? {
+        return Err(bad(cmd, "`level` places the sheet of a wall that steps in thickness, and none of the walls built does: leave `level` out"));
+    }
     // The limit is stored as asked, or as the suggestion's number in full: the shortest decimal
     // that reads back as the same number, so a rebuild checks the limits this call passed.
     let max_expr = input.max_expr.unwrap_or_else(|| Expr::from(format!("{} mm", input.max)));

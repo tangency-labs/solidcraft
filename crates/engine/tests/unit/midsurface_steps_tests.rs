@@ -332,3 +332,37 @@ fn a_pad_on_a_pad_needs_no_decision() {
     check(&midsurface(&mut part(), &json!({"steps": "connected"})).unwrap(), 6170.0, 11, [1.5, 2.5]);
     check(&midsurface(&mut part(), &json!({"steps": "one_level"})).unwrap(), 6000.0, 1, [1.5, 1.5]);
 }
+
+/// An edit of a feature's fields does not pass the command's checks, and a rebuild may find that no
+/// wall steps any more. A level that then places nothing is said, and the wall's sheet lies at its
+/// own z = 1.5; one off the wall fails the feature, and so does a level left with another choice of
+/// `steps`. A thickness that the feature did not store is named: the corner pad's, which the limit
+/// for the plate alone left out, once a larger limit sees it.
+#[test]
+fn an_edited_feature_says_what_its_level_and_steps_cannot_do() {
+    let plate = || {
+        let mut s = design(&[block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new")]);
+        midsurface(&mut s, &json!({"name": "M"})).unwrap();
+        s
+    };
+    let edit = |s: &mut Session, set: Value| s.execute("timeline.edit", &json!({"feature": "M", "set": set})).map_err(|e| e.to_string());
+    let said = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "M").unwrap().id;
+        s.model.result(id).and_then(|f| f.warning.clone()).unwrap_or_default()
+    };
+    let mut s = plate();
+    edit(&mut s, json!({"steps": "one_level", "level": "1 mm"})).unwrap();
+    assert!(said(&s).contains("places nothing"), "{}", said(&s));
+    let bounds = s.model.state().body("Mid").unwrap().body.exact_bounds().unwrap();
+    assert!((bounds.min.z - 1.5).abs() < 1e-6 && (bounds.max.z - 1.5).abs() < 1e-6, "{bounds:?}");
+    for (set, words) in
+        [(json!({"steps": "one_level", "level": "5 mm"}), "outside the wall"), (json!({"level": "1 mm"}), "when `steps` is one_level")]
+    {
+        let why = edit(&mut plate(), set.clone()).unwrap_err();
+        assert!(why.contains(words), "{set}: {why}");
+    }
+    let mut s = design(&[block([0.0, 0.0, 0.0], [100.0, 60.0, 3.0], "new"), block([0.0, 0.0, 3.0], [40.0, 20.0, 3.0], "join")]);
+    midsurface(&mut s, &json!({"name": "M"})).unwrap();
+    edit(&mut s, json!({"steps": "one_level", "max_thickness": "7 mm"})).unwrap();
+    assert!(said(&s).contains("also step to the pairs of faces"), "{}", said(&s));
+}

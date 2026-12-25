@@ -59,15 +59,21 @@ pub(super) struct Stepped {
 }
 
 impl Stepped {
-    /// Whether hole `h` of the sheet is where another thickness's sheet lies.
-    pub(super) fn cuts(&self, h: &Loop2) -> bool {
+    /// Whether hole `h` of the sheet of `faces` is where another thickness's sheet lies.
+    pub(super) fn cuts(&self, h: &Loop2, faces: [usize; 2]) -> Result<bool> {
+        if self.cut.is_empty() {
+            return Ok(false);
+        }
         let hole = [Region2 { outer: h.ccw(), holes: Vec::new() }];
-        self.cut.iter().any(|c| planar_regions_boolean(&hole, std::slice::from_ref(c), BoolOp::Intersect, SLACK).is_ok_and(|on| !on.is_empty()))
+        Ok(!boolean(&hole, &self.cut, BoolOp::Intersect, faces)?.is_empty())
     }
 }
 
 /// How the notes of a sheet on one level start: [`report_chosen`] tells the user.
 pub(super) const ONE_LEVEL: &str = "it runs on at one level";
+
+/// How the note of a sheet whose wall has no step left for a level starts: told as well.
+pub(super) const NO_STEP: &str = "its wall is one thickness";
 
 /// The slack of the region booleans here (mm), as the joints' own ([`split_at_steps`]).
 const SLACK: f64 = 1e-7;
@@ -485,11 +491,21 @@ pub fn limit_with_steps(body: &Body, opts: &Options) -> Result<f64> {
     Ok(all.iter().map(|p| p.thickest).fold(opts.max_thickness, f64::max))
 }
 
-/// `pairs` as a build makes its sheets of them when a step does what `how` says.
+/// Whether a wall of `pairs` steps from one of them to another.
 ///
 /// # Errors
-/// A level off the wall, measured from a flat side the wall does not have, or given where no wall
-/// steps; a refusal of the kernel's; work that was stopped.
+/// A refusal of the kernel's; work that was stopped.
+pub fn any_step(body: &Body, pairs: &[Pair]) -> Result<bool> {
+    Ok(!steps_of(body, &Query::of(body), pairs, (body.size() * 1e-6).max(1e-6) * 100.0)?.is_empty())
+}
+
+/// `pairs` as a build makes its sheets of them when a step does what `how` says. A level with no
+/// step left to place it at (a parameter made the wall one thickness) leaves the wall its own
+/// mid-plane, and its sheet says so.
+///
+/// # Errors
+/// A level off the wall, or measured from a flat side the wall does not have; a refusal of the
+/// kernel's; work that was stopped.
 pub(super) fn settle(body: &Body, pairs: &[Pair], how: StepMode) -> Result<Settled> {
     let matching = (body.size() * 1e-6).max(1e-6) * 100.0;
     let q = Query::of(body);
@@ -497,9 +513,15 @@ pub(super) fn settle(body: &Body, pairs: &[Pair], how: StepMode) -> Result<Settl
     match how {
         StepMode::Level(at) if !steps.is_empty() => Ok(Settled { pairs: one_level(pairs, &steps, at, matching)?, links: Vec::new() }),
         StepMode::Connected if !steps.is_empty() => connected(&q, pairs, steps, matching),
-        StepMode::Level(Some(_)) => Err(DocError::Invalid(
-            "Midsurface: `level` places the sheet of a wall that steps in thickness, and none of the walls built does: leave `level` out".into(),
-        )),
+        StepMode::Level(Some(d)) => {
+            let mut pairs = pairs.to_vec();
+            let on = pairs.iter_mut().find(|p| can_step(p) && d >= 0.0 && d <= p.thickness + level_slack(matching));
+            let Some(on) = on else {
+                return Err(DocError::Invalid(format!("Midsurface: `level` {d} mm is outside the wall: none of the flat walls built is that thick")));
+            };
+            on.stepped.note = Some(format!("{NO_STEP} and steps nowhere, so `level` places nothing: the sheet lies halfway through it"));
+            Ok(Settled { pairs, links: Vec::new() })
+        }
         _ => Ok(Settled { pairs: pairs.to_vec(), links: Vec::new() }),
     }
 }
@@ -632,6 +654,7 @@ fn through(mine: &[&Pair], steps: &[Step], pairs: &[Pair], main: f64, level: [f6
         if !only_touch(&boolean(&theirs, &one.shared, BoolOp::Cut, base.faces)?, matching) {
             one.shared = boolean(&one.shared, &theirs, BoolOp::Union, base.faces)?;
         }
+        not_filled(&mut one, &theirs, matching)?;
         // Each of its faces carries on the one of the base's on the same side.
         for f in p.faces.iter().zip(&p.points).filter(|(f, _)| !base.faces.contains(f)) {
             let height = |at: [f64; 3]| distance_along(at, base.mid.point, base.mid.outward);
@@ -803,6 +826,26 @@ fn runs_along(q: &Query, p: &Pair, outline: &Loop2, edges: &[usize], matching: f
     Ok(true)
 }
 
+/// Takes `regions` from what `p`'s sheet is said to be filled over: another thickness of its wall
+/// stands there. What else is filled over stays so, as a rib's foot beside a pad.
+fn not_filled(p: &mut Pair, regions: &[Region2], matching: f64) -> Result<()> {
+    let mut left = Vec::new();
+    let mut taken = 0.0;
+    for f in &p.filled {
+        let own = std::slice::from_ref(f);
+        let both = boolean(own, regions, BoolOp::Intersect, p.faces)?;
+        if only_touch(&both, matching) {
+            left.push(f.clone());
+            continue;
+        }
+        taken += both.iter().map(|r| r.area()).sum::<f64>();
+        left.extend(boolean(own, regions, BoolOp::Cut, p.faces)?.into_iter().filter(|r| !only_touch(std::slice::from_ref(r), matching)));
+    }
+    p.filled = left;
+    p.filled_over = if p.filled.is_empty() { 0.0 } else { (p.filled_over - taken).max(0.0) };
+    Ok(())
+}
+
 /// Takes `cut`, some of what `p`'s sheet is filled over, out of the sheet.
 fn cut_out(p: &mut Pair, cut: &Region2, matching: f64) -> Result<()> {
     let one = std::slice::from_ref(cut);
@@ -831,18 +874,7 @@ fn cut_out(p: &mut Pair, cut: &Region2, matching: f64) -> Result<()> {
     } else {
         p.shared = boolean(&p.shared, one, BoolOp::Cut, faces)?;
     }
-    // What else is filled over there stays so: a rib's foot beside the pad.
-    let mut left = Vec::new();
-    for f in &p.filled {
-        let own = std::slice::from_ref(f);
-        if only_touch(&boolean(own, one, BoolOp::Intersect, faces)?, matching) {
-            left.push(f.clone());
-        } else {
-            left.extend(boolean(own, one, BoolOp::Cut, faces)?.into_iter().filter(|r| !only_touch(std::slice::from_ref(r), matching)));
-        }
-    }
-    p.filled = left;
-    p.filled_over = if p.filled.is_empty() { 0.0 } else { (p.filled_over - cut.area()).max(0.0) };
+    not_filled(p, one, matching)?;
     p.stepped.cut.push(cut.clone());
     Ok(())
 }

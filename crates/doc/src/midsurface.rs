@@ -56,8 +56,8 @@ use crate::{DocError, Result};
 use solidcraft_feature_sheet_metal::Query;
 
 mod steps;
-use steps::{ONE_LEVEL, Settled, Stepped};
-pub use steps::{StepMode, limit_with_steps, with_their_steps};
+use steps::{NO_STEP, ONE_LEVEL, Settled, Stepped};
+pub use steps::{StepMode, any_step, limit_with_steps, with_their_steps};
 
 /// The most faces a body may have to be analysed.
 pub const MAX_FACES: usize = 20_000;
@@ -3866,7 +3866,7 @@ fn make_sheets(body: &Body, pairs: &[Pair], build: &Build, run: Run, cut: bool) 
             for h in &region.holes {
                 // A hole round a joined wall is the joint, never filled.
                 // Nor is one where another thickness of the wall has its own sheet.
-                if circles.iter().any(|(_, c)| round_about(h, c.centre, c.radius, c.radius, matching)) || p.stepped.cuts(h) {
+                if circles.iter().any(|(_, c)| round_about(h, c.centre, c.radius, c.radius, matching)) || p.stepped.cuts(h, p.faces)? {
                     holes.push(h.clone());
                     continue;
                 }
@@ -5586,7 +5586,7 @@ pub fn report_chosen(analysis: &Analysis, chosen: &[Pair], sheets: &[Sheet]) -> 
         out.push(format!("{loose} sheets have curved outlines: where they meet other sheets they are not extended or trimmed"));
     }
     for s in sheets.iter().filter(|s| !s.collapsed) {
-        for note in s.notes.iter().filter(|n| n.starts_with(ONE_LEVEL)) {
+        for note in s.notes.iter().filter(|n| n.starts_with(ONE_LEVEL) || n.starts_with(NO_STEP)) {
             out.push(format!("the sheet of faces {:?}: {note}", s.faces));
         }
         for note in s.notes.iter().filter(|n| n.starts_with("filled over")) {
