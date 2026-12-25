@@ -4824,7 +4824,23 @@ fn editing_stages(
         })
         .map(|r| Ok((r, void(primary, r)?)))
         .collect::<Result<_>>()?;
+    for r in bp::regions(primary, None)? {
+        eprintln!(
+            "NEG flags before {r:?} infinite {:?} void {} shells {:?}",
+            primary.infinite_region(),
+            void(primary, r)?,
+            primary.region(r)?.shells
+        );
+    }
     put_outer_shells_first(kernels, primary, operation)?;
+    for r in bp::regions(primary, None)? {
+        eprintln!(
+            "NEG flags after {r:?} infinite {:?} void {} shells {:?}",
+            primary.infinite_region(),
+            void(primary, r)?,
+            primary.region(r)?.shells
+        );
+    }
     for (r, flag) in preserved {
         primary.region_mut(r)?.set_is_void(flag);
     }

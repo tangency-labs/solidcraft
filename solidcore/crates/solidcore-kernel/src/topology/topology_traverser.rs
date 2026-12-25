@@ -2026,7 +2026,71 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     if let Some(inner) = certified_planar_is_inner_shell(k, b, faceuses)? {
         return Ok(inner);
     }
-    is_inner_shell_rays(k, b, faceuses)
+    let mut copy = b.clone();
+    let answer = is_inner_shell_rays(k, b, faceuses);
+    eprintln!(
+        "NEG SIDE {answer:?} of {:?}",
+        faceuses
+            .iter()
+            .map(|&fu| copy.faceuse(fu).ok().and_then(|f| f.face))
+            .collect::<Vec<_>>()
+    );
+    if faceuses.len() < 12 {
+        print_votes(k, &mut copy, faceuses);
+    }
+    answer
+}
+
+fn print_votes(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) {
+    let mut caches: BTreeMap<FaceId, HeldSolveCache<RaySurface>> = BTreeMap::new();
+    let mut rng = k.seeded_rng();
+    let samples = if faceuses.len() < 3 {
+        12
+    } else if faceuses.len() < 6 {
+        6
+    } else {
+        3
+    };
+    for &source in faceuses {
+        let Ok(source) = b.faceuse(source) else {
+            continue;
+        };
+        let (Some(f), orientation) = (source.face, source.orientation) else {
+            continue;
+        };
+        let points = match face::points_in_face_drawing(k, b, f, samples, &mut rng) {
+            Ok(points) => points.pv,
+            Err(e) => {
+                eprintln!("NEG   {f:?} no points {e:?}");
+                continue;
+            }
+        };
+        for pair in points.chunks_exact(2) {
+            let (Some(&origin), Some(&normal)) = (pair.first(), pair.get(1)) else {
+                continue;
+            };
+            let direction = if orientation == OrientType::Opposite {
+                normal * -1.0
+            } else {
+                normal
+            };
+            let mut hits = Vec::new();
+            for &t in faceuses {
+                let Some(t) = b.faceuse(t).ok().and_then(|t| t.face) else {
+                    continue;
+                };
+                let tol = b.face(t).map_or(0.0, |t| t.tolerance);
+                let held = caches.entry(t).or_default();
+                match line_parameters(k, b, t, held, origin, direction) {
+                    Ok(parameters) => {
+                        hits.extend(parameters.iter().map(|p| (t, p.0, p.1, tol)));
+                    }
+                    Err(e) => eprintln!("NEG     {t:?} failed {e:?}"),
+                }
+            }
+            eprintln!("NEG   ray from {f:?} {origin:.6?} along {direction:.6?} hits {hits:?}");
+        }
+    }
 }
 
 fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> Result<bool> {
@@ -2045,8 +2109,6 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
     // dithers take the next draws, in the order of `faceuses`
     let mut rng = k.seeded_rng();
     let (single, doubled) = ray_targets(b, faceuses)?;
-    let mut votes: Vec<(FaceId, Vec3, Vec3, RayCount, Vec<(FaceId, f64, f64)>)> = Vec::new();
-    let mut first = None;
     for &source in faceuses {
         let source = b.faceuse(source)?;
         let (f, orientation) = (link(source.face, NO_FACE)?, source.orientation);
@@ -2069,37 +2131,10 @@ fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> 
                     count = RayCount::Abandoned;
                 }
             }
-            let mut near = Vec::new();
-            for &t in &single {
-                let tol = b.face(t)?.tolerance;
-                let held = caches.entry(t).or_default();
-                if let Ok(parameters) = line_parameters(k, b, t, held, origin, direction) {
-                    near.extend(
-                        parameters
-                            .iter()
-                            .filter(|p| p.0.abs() < 1e-2)
-                            .map(|p| (t, p.0, tol)),
-                    );
-                }
-            }
-            votes.push((f, origin, direction, count, near));
-            if first.is_none() {
-                first = rays.ray(count);
+            if let Some(inner) = rays.ray(count) {
+                return Ok(inner);
             }
         }
-    }
-    let said: Vec<bool> = votes.iter().filter_map(|v| v.3.decides()).collect();
-    if said.contains(&true) && said.contains(&false) {
-        eprintln!(
-            "NEG RAYS disagree, answer {first:?}, {} face uses",
-            faceuses.len()
-        );
-        for v in &votes {
-            eprintln!("NEG   ray {v:?}");
-        }
-    }
-    if let Some(inner) = first {
-        return Ok(inner);
     }
     rays.after_samples()
 }
