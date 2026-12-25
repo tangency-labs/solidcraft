@@ -19,8 +19,9 @@
 //!    (`SmBrep::GlueEdgesGeneral`: at least twice the gap); the body's tolerance, and every other
 //!    edge's, stays as it was.
 //! 3. A loop of free edges no pair explains is a missing face: Patch on that loop is offered (and
-//!    made, and sewn in, when asked), planar only where the faces around it are that plane; where
-//!    they are curved the patch meets them tangent (G1). Loops in one plane, one around the others,
+//!    made, and sewn in, when asked), positional (G0 — the loop's plane when planar, else a height
+//!    field over it) when every face around it is a plane, and tangent (G1) where any face around
+//!    it is curved. Loops in one plane, one around the others,
 //!    are the edges of one flat face with holes. Patches that would only double a loose flat sheet
 //!    (they close its whole edge) are refused before they are sewn, the part unchanged. Extending
 //!    the neighbours is not done.
@@ -860,18 +861,17 @@ fn loops_of(r: &Brep, rest: &[u32]) -> Vec<Vec<u32>> {
     out
 }
 
-/// The hole a loop of free edges bounds, and how a patch would meet the faces around it: flat
-/// (the loop's plane) when the loop is planar and every face around it is a plane, else tangent
-/// to them.
+/// The hole a loop of free edges bounds, and how a patch would meet the faces around it:
+/// positional (G0 — the loop's plane when planar, else a smooth height field over it) when every
+/// face around it is a plane, else tangent (G1) to them. Forcing G1 along planar walls that meet
+/// the opening at an angle turns a slightly bowed or twisted rim into a tall dome.
 fn hole(r: &Brep, edges: &[u32]) -> Hole {
     let mut faces: Vec<usize> = edges.iter().filter_map(|&e| r.edges.get(e as usize)?.uses.first().map(|u| u.face as usize)).collect();
     faces.sort_unstable();
     faces.dedup();
     let at: Vec<Vec3> = edges.iter().filter_map(|&e| points(r, e, 2).get(1).copied()).collect();
-    let tol = edges.iter().filter_map(|&e| r.edges.get(e as usize)).map(|e| e.tolerance).fold(r.tolerance, f64::max);
-    let planes = faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
-    let flat = planes && crate::fill::planar_boundary(r, edges, tol);
-    Hole { faces, edges: at, continuity: if flat { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
+    let planes = !faces.is_empty() && faces.iter().all(|&f| r.faces.get(f).is_some_and(|face| plane_of(&face.surface).is_some()));
+    Hole { faces, edges: at, continuity: if planes { Continuity::G0 } else { Continuity::G1 }, patched: false, why: None }
 }
 
 /// A plane surface's point and unit normal.
@@ -1156,6 +1156,78 @@ mod tests {
         let edges = free_edges(record).unwrap();
         assert!(!edges.is_empty());
         assert_eq!(hole(record, &edges).continuity, Continuity::G1);
+    }
+
+    /// #40418: a missing face bounded only by planar walls whose rim is slightly off flat (arched
+    /// or twisted) must close smoothly near the rim, not bulge into a tall G1 dome.
+    #[test]
+    fn a_slightly_off_flat_rim_on_planar_walls_closes_without_a_dome() {
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let xz = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        for rise in [0.000_01_f64, 0.000_015, 0.001, 0.01, 0.5] {
+            let h = 20.0_f64;
+            let r = (h * h + rise * rise) / (2.0 * rise);
+            let cy = 10.0 + rise - r;
+            let a_start = (10.0 - cy).det_atan2(40.0 - h);
+            let a_end = (10.0 - cy).det_atan2(0.0 - h);
+            let sweep = a_end - a_start;
+            let region = Region2 {
+                outer: Loop2 {
+                    segs: vec![
+                        Seg2::Line { a: Vec2::new(0.0, 10.0), b: Vec2::new(0.0, 0.0) },
+                        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(40.0, 0.0) },
+                        Seg2::Line { a: Vec2::new(40.0, 0.0), b: Vec2::new(40.0, 10.0) },
+                        Seg2::Arc { center: Vec2::new(h, cy), radius: r, start: a_start, sweep },
+                    ],
+                },
+                holes: Vec::new(),
+            };
+            let solid = crate::extrude(&xz, &[region], -20.0, 0.0).unwrap().pop().unwrap();
+            let top = crate::surfaces::picked_face(&solid, Vec3::new(20.0, 10.0, 10.0 + rise)).unwrap();
+            let kept: Vec<_> = (0..solid.face_count()).filter(|&f| f != top).map(|f| on_face(&solid, f)).collect();
+            let open = copy_faces(&solid, &kept).unwrap();
+            let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+            assert!(report.closed && report.modelling && report.check.is_none(), "rise={rise}: {report:?}");
+            assert_eq!(report.holes.len(), 1, "rise={rise}: {report:?}");
+            assert_eq!(report.holes[0].continuity, Continuity::G0, "rise={rise}: {report:?}");
+            // Closed-form volume of 40×20×10 block plus circular segment of chord 40, sagitta `rise`,
+            // extruded by 20: V = 8000 + 20 * (r^2 * asin(h/r) - h * (r - rise)).
+            let theta = (h / r).det_asin();
+            let want = 40.0 * 20.0 * 10.0 + 20.0 * (r * r * theta - h * (r - rise));
+            let got = measure(&fixed).unwrap().volume;
+            assert!((got - want).abs() < 1e-3 * want, "rise={rise}: got {got:.6}, want {want:.6}");
+            let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+            let mesh_z_max = m.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+            assert!((mesh_z_max - (10.0 + rise)).abs() < 0.02, "rise={rise}: mesh z_max={mesh_z_max:.6}, expected ~{}", 10.0 + rise);
+        }
+
+        // Twisted 25 × 18 × 10 block: 4 upright planar walls whose top edges slope in opposite
+        // directions (corners at z = 10.0, 10.001, 10.0, 9.999 -> bilinear saddle volume 4500.0).
+        let base = Plane::XY;
+        let front = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+        let back = Plane { origin: Vec3::new(0.0, 18.0, 0.0), x: Vec3::X, y: Vec3::Z };
+        let left = Plane { origin: Vec3::ZERO, x: Vec3::Y, y: Vec3::Z };
+        let right = Plane { origin: Vec3::new(25.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
+        let quad = |plane: &Plane, pts: [[f64; 2]; 4]| {
+            let region = Region2 { outer: Loop2::polygon(&pts.map(|[u, v]| Vec2::new(u, v))), holes: Vec::new() };
+            Body::from_record(crate::build::planar_face_record(plane, &region).unwrap()).unwrap()
+        };
+        let f_bot = quad(&base, [[0.0, 0.0], [25.0, 0.0], [25.0, 18.0], [0.0, 18.0]]);
+        let f_front = quad(&front, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.001], [0.0, 10.0]]);
+        let f_back = quad(&back, [[0.0, 0.0], [25.0, 0.0], [25.0, 10.0], [0.0, 9.999]]);
+        let f_left = quad(&left, [[0.0, 0.0], [18.0, 0.0], [18.0, 9.999], [0.0, 10.0]]);
+        let f_right = quad(&right, [[0.0, 0.0], [18.0, 0.0], [18.0, 10.0], [0.0, 10.001]]);
+        let open = stitch(&[&f_bot, &f_front, &f_back, &f_left, &f_right], 1e-6).unwrap();
+        let (fixed, report) = repair(&open, &RepairOptions { gap: 0.2, patch_holes: true, heal_first: true }).unwrap();
+        assert!(report.closed && report.modelling && report.check.is_none(), "twisted: {report:?}");
+        assert_eq!(report.holes.len(), 1, "twisted: {report:?}");
+        assert_eq!(report.holes[0].continuity, Continuity::G0, "twisted: {report:?}");
+        let want = 25.0 * 18.0 * (10.0 + 10.001 + 10.0 + 9.999) / 4.0;
+        let got = measure(&fixed).unwrap().volume;
+        assert!((got - want).abs() < 1e-3 * want, "twisted: got {got:.6}, want {want:.6}");
+        let m = fixed.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+        let mesh_z_max = m.positions.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!((mesh_z_max - 10.001).abs() < 0.01, "twisted: mesh z_max={mesh_z_max:.6}, expected ~10.001");
     }
 
     /// #37221: a plate with a hole and no bottom came back closed with the bottom drawn over the hole and
