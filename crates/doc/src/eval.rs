@@ -18542,14 +18542,31 @@ fn shell_picks_have_faces(b: &ModelBody, picks: &[Vec3]) -> Result<()> {
 /// The refusal of a Both shell whose inside half, a wall of `half`, does not fit in `b`. Moving the
 /// faces in gives `error`, which knows no wall; an Inside shell of that half is refused for the
 /// same reason and names the limit, so its words are the ones said (#14741). Where Inside builds
-/// that wall, or fails without a reason in the walls, `error` stays. The failure's code is kept.
+/// that wall, as it does over a gap of exactly two walls (#37404), the refusal names a wall just
+/// under it that the faces `walls` do move in by, tried here; where they do not, or Inside fails
+/// without a reason in the walls, `error` stays. The failure's code is kept.
 /// At exactly half the width between two faces those words also offer a slightly thicker wall.
 /// Inside builds it, Both did not on any shape tried, so the refusal says to go thinner.
-fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::KernelError) -> kernel::KernelError {
+fn both_shell_refusal(b: &ModelBody, open: &[Vec3], walls: &[Vec3], half: f64, error: kernel::KernelError) -> kernel::KernelError {
     let code = kernel::failure::code_for(&error);
     let why = match kernel::shell(&b.body, open, half) {
         Err(kernel::KernelError::Invalid(why)) => why,
         Err(fold @ kernel::KernelError::WallFolds { .. }) => fold.to_string(),
+        Ok(_) => {
+            let less = 0.99 * half;
+            if kernel::offset_faces(&b.body, walls, -less).is_err() {
+                return kernel::failure::with_code(error, code);
+            }
+            let mm = |v: f64| (v * 1e4).round() / 1e4;
+            let said = format!(
+                "direction Both puts half the thickness inside the body: its faces do not move in by {} mm there, but they do by {} mm; \
+                 enter less than {} mm",
+                mm(half),
+                mm(less),
+                mm(2.0 * half)
+            );
+            return kernel::failure::with_code(kernel::KernelError::Invalid(said), code);
+        }
         _ => return kernel::failure::with_code(error, code),
     };
     let said = format!(
@@ -38644,7 +38661,7 @@ fn eval_feature_kind(
                         // The cavity's faces are the shell's inner walls, named after the faces they offset.
                         let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
                         let cavity = if inn > 0.0 {
-                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, inn, e))?;
+                            let moved = kernel::offset_faces(&mb.body, &walls, -inn).map_err(|e| both_shell_refusal(&mb, &open, &walls, inn, e))?;
                             Traced::step(moved, &[&inner])
                         } else {
                             inner

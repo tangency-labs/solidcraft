@@ -781,6 +781,9 @@ fn shell_keeps_a_closed_cavity_of_the_body_empty() {
 ///   drawn in by 0.5, is 99² · 29 − 95² · 27 + 24.5² · 25.5 − 22.5² · 26.5 = 42444.75:
 ///   46752 mm³ of wall. The open ring parts the pillar's lining from the rest, so it is two
 ///   bodies: the lining is 22.5² · 26.5 − 20.5² · 25.5 = 2699.25, the rest 44052.75.
+/// - Inside and 1 mm leaves the pillar's wall solid and closes the mouth's ring, as 1.02 mm does
+///   (#37404): of the body's 300000 − 94² · 27 + 25.5² · 25 − 21.5² · 26 = 65665.75, the hollow
+///   98² · 28 − 96² · 27 − 23.5² · 1 = 19527.75 goes, which leaves 46138.
 /// - Before its own shell the pillar takes the 2 mm: grown by 1 the body is
 ///   102² · 32 − 92² · 27 + 27.5² · 24 = 122550, and the hollow is
 ///   98² · 28 − 96² · 27 + 23.5² · 26 = 34438.5: 88111.5 mm³ of wall.
@@ -811,10 +814,17 @@ fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
         assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
     }
     let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
-    // 1 mm is exactly half the pillar's 2 mm wall, which the kernel names as such.
-    assert!(error.contains("exactly half the width between two opposite faces") && error.contains("than 1 mm"), "{error}");
-    assert!(error.contains("for Both, enter twice as much, and go thinner, not thicker"), "{error}");
+    // 1 mm is exactly half the pillar's 2 mm wall: moved in, its two sides lie on one another.
+    assert!(error.contains("do not move in by 1 mm") && error.contains("they do by 0.99 mm"), "{error}");
+    assert!(error.contains("direction Both") && error.contains("enter less than 2 mm"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
+
+    let mut s = part(true);
+    run(&mut s, "solid.shell", shell(ring, 1.0, "inside"));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "inside 1: {errors:?}");
+    let got = volume(&s);
+    assert!((got - 46138.0).abs() < 1e-6, "inside 1: {got}");
 
     for (shelled, at, thickness, want) in [(true, ring, 1.0, vec![2699.25, 44052.75]), (false, mouth, 2.0, vec![88111.5])] {
         let mut s = part(shelled);
