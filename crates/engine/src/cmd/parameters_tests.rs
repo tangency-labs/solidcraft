@@ -2752,6 +2752,71 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     }
 }
 
+/// #34665: a named sketch point and a construction point named like a parameter publish their
+/// place in the part, which features after them, and parameters, read as `name.x/.y/.z`.
+#[test]
+fn named_points_drive_later_features_and_follow_the_geometry() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["w", 30]}));
+    let corner = rect["corners"]["top_right"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "corner"}));
+    // The extrusion after the sketch reads the corner's place.
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": "corner.x / 4", "body_name": "Block"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+    // A construction point at the block's top corner, named like a parameter.
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 10]}, "name": "top"}));
+    run(&mut s, "parameters.add", json!({"name": "height", "expression": "top.z"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "height")["value"].as_f64(), Some(10.0), "{list}");
+    assert_eq!(row(&list, "corner.y")["value"].as_f64(), Some(30.0), "the coordinates are listed, read-only: {list}");
+
+    // The geometry changes: everything that reads the corner follows.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
+    assert!(rel(volume(&mut s), 60.0 * 30.0 * 15.0) < 1e-9, "{}", volume(&mut s));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "height")["value"].as_f64(), Some(15.0), "{list}");
+
+    // A name is unique, and the sketch's own dimensions cannot read its own named point.
+    let e = err(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": rect["corners"]["top_left"], "name": "corner"}));
+    assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 10]}, "name": "corner"}));
+    assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    // A construction point that expressions read keeps its name until they read another.
+    let e = err(&mut s, "timeline.rename", json!({"feature": "top", "name": "lid"}));
+    assert!(e.contains("`top.z`"), "{e}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    let own = s
+        .execute("sketch.circle.center", &json!({"center": [10, 10], "radius": "corner.y / 6"}))
+        .map(|_| String::new())
+        .unwrap_or_else(|e| e.to_string());
+    let own = if own.is_empty() { s.execute("sketch.finish", &json!({})).map(|_| String::new()).unwrap_or_else(|e| e.to_string()) } else { own };
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(own.contains("circular reference") || failing.iter().any(|e| e.contains("circular reference")), "{own} {failing:?}");
+}
+
+/// #34665 with #11258: two components may each hold a construction point of the same name.
+/// Neither publishes its coordinates then, so `P.x` never reads the wrong one; a second `P` is
+/// refused only while expressions read the first one's.
+#[test]
+fn a_point_name_two_components_share_publishes_nothing_unless_it_is_read() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 0, 0]}, "name": "P"}));
+    run(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "px")["value"].as_f64(), Some(1.0), "{list}");
+    run(&mut s, "component.create", json!({"name": "B", "parent": 0}));
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    assert!(e.contains("already a point or datum named `P`") && e.contains("expressions read them"), "{e}");
+    run(&mut s, "parameters.delete", json!({"name": "px"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    let e = err(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    assert!(e.contains("`P`"), "{e}");
+}
+
 /// A part whose early base sketch has width `w` capped at 50 mm by two 25 mm construction legs,
 /// followed by an extrude and four boolean holes downstream.
 fn part_with_conflicting_base_sketch() -> Session {
@@ -2968,6 +3033,198 @@ fn bench_param_conflict_precheck() {
 
     let p20sk = build_20_sketches();
     measure_edit("accepted_20sketches", p20sk, "45 mm", true);
+}
+
+/// A design 0.69.2 saved, with a parameter `hole.z` in the group `hole`, one that reads it and a
+/// box on both.
+const Z_PARAMETER_SAVED_BY_0_69: &str = r#"{"features":[{"body_names":["Body1"],"corner":[0.0,0.0,0.0],"height":"depth","id":2,"length":"hole.z","name":"Block","operation":"new_body","param_names":["d1","d2","d3"],"suppressed":false,"type":"box","width":"10 mm"}],"format":"solidcraft/98","name":"hole","next_component_color_index":0,"next_id":3,"params":[{"expr":"5 mm","model":false,"name":"hole.z","unit":"mm"},{"expr":"hole.z * 2","model":false,"name":"depth","unit":"mm"}],"reserved_body_names":["Body1"],"units":"mm","user_parameter_groups":{"groups":[{"id":1,"name":"hole","namespace":true}],"members":{"hole.z":1}}}"#;
+
+/// #34665: a parameter whose name ends in `.z` stays a parameter beside named points: it can be
+/// changed, and a rename of it or of its group reaches what reads it.
+#[test]
+fn a_saved_parameter_ending_in_z_is_changed_and_renamed_as_any_other() {
+    let open = || Session::new(solidcraft_doc::Document::from_json(Z_PARAMETER_SAVED_BY_0_69).unwrap());
+    let expr = |s: &Session, name: &str| s.doc.param(name).unwrap().expr.clone();
+    let mut s = open();
+    assert!(rel(volume(&mut s), 5.0 * 10.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "hole.z", "expression": "6 mm"}));
+    assert!(rel(volume(&mut s), 6.0 * 10.0 * 12.0) < 1e-9, "{}", volume(&mut s));
+    run(&mut s, "parameters.rename", json!({"name": "hole.z", "new_name": "hole.deep"}));
+    assert_eq!(expr(&s, "depth"), "hole.deep * 2");
+    assert!(rel(volume(&mut s), 6.0 * 10.0 * 12.0) < 1e-9, "{}", volume(&mut s));
+
+    // Its group renamed: the parameter and what reads it follow.
+    let mut s = open();
+    run(&mut s, "parameters.group.rename", json!({"group": 1, "name": "bore"}));
+    assert_eq!(expr(&s, "depth"), "bore.z * 2");
+    assert!(rel(volume(&mut s), 5.0 * 10.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+
+    // A point can't take the parameter's name: a sketch point is refused `hole`, and a
+    // construction point called so, as an older design may have one, publishes nothing.
+    let mut s = open();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let corner = rect["corners"]["top_right"].clone();
+    let e = err(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "hole"}));
+    assert!(e.contains("already a parameter `hole.z`"), "{e}");
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 2, 3]}, "name": "hole"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(5.0), "{list}");
+    run(&mut s, "parameters.change", json!({"name": "hole.z", "expression": "7 mm"}));
+    assert!(rel(volume(&mut s), 7.0 * 10.0 * 14.0) < 1e-9, "{}", volume(&mut s));
+
+    // Nor can a group's rename give a parameter the name of a point's coordinate.
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "mount"}));
+    let e = err(&mut s, "parameters.group.rename", json!({"group": 1, "name": "mount"}));
+    assert!(e.contains("already a parameter `mount.z`"), "{e}");
+}
+
+/// #34665: a parameter takes the name of a construction point's `z` (`hole.z`) however it gets its
+/// name, while nothing reads the point. The point then publishes nothing, as when the parameter
+/// was there first.
+#[test]
+fn a_parameter_takes_the_name_of_an_unread_construction_points_coordinate() {
+    // A point `hole` at z = 5, a namespace `hole` and one `bore` holding `bore.z`.
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 5, 5]}, "name": "hole"}));
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(5.0), "the point publishes: {list}");
+        s
+    };
+    let namespace = |s: &mut Session, name: &str| {
+        run(s, "parameters.group.create", json!({"name": name, "namespace": true}));
+        s.doc.user_parameter_groups.groups().iter().find(|g| g.name == name).unwrap().id
+    };
+    // `hole.z` is the parameter, a box as long as it follows it, and the point has no rows.
+    let check = |s: &mut Session, how: &str| {
+        let list = run(s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "hole.z")["value"].as_f64(), Some(8.0), "{how}: {list}");
+        assert!(s.doc.param("hole.z").is_some_and(|p| !p.model), "{how}");
+        assert!(!s.doc.has_published_points(), "{how}: the point publishes nothing");
+        run(s, "solid.box", json!({"length": "hole.z", "width": 10, "height": 10}));
+        assert!(rel(volume(s), 800.0) < 1e-9, "{how}: {}", volume(s));
+        run(s, "parameters.change", json!({"name": "hole.z", "expression": "9 mm"}));
+        assert!(rel(volume(s), 900.0) < 1e-9, "{how}: {}", volume(s));
+        let back = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        assert_eq!(back.param("hole.z").unwrap().expr, "9 mm", "{how}");
+    };
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.z", "expression": "8 mm"}));
+    check(&mut s, "added");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "8 mm"}));
+    run(&mut s, "parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"}));
+    check(&mut s, "renamed");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "1 mm"}));
+    run(&mut s, "parameters.change", json!({"name": "hole.x1", "expression": "hole.z = 8 mm"}));
+    check(&mut s, "renamed by a typed definition");
+
+    let mut s = start();
+    let bore = namespace(&mut s, "bore");
+    run(&mut s, "parameters.add", json!({"name": "bore.z", "expression": "8 mm"}));
+    run(&mut s, "parameters.group.rename", json!({"group": bore, "name": "hole"}));
+    check(&mut s, "its group renamed");
+
+    let mut s = start();
+    namespace(&mut s, "hole");
+    s.doc_mut().import_params("name,expression,unit\nhole.z,8 mm,mm\n").unwrap();
+    s.refresh();
+    check(&mut s, "imported");
+}
+
+/// #34665: while anything reads a construction point's coordinates, no parameter takes the name of
+/// its `z`: the refusal names the point, and the design stays as it was.
+#[test]
+fn a_parameter_is_refused_the_name_of_a_read_construction_points_coordinate() {
+    let start = || {
+        let mut s = Session::default();
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 5, 5]}, "name": "hole"}));
+        for name in ["hole", "bore"] {
+            run(&mut s, "parameters.group.create", json!({"name": name, "namespace": true}));
+        }
+        run(&mut s, "parameters.add", json!({"name": "hole.x1", "expression": "8 mm"}));
+        s
+    };
+    let refused = |s: &mut Session, read: &str| {
+        let before = s.doc.to_json();
+        for (command, params) in [
+            ("parameters.add", json!({"name": "hole.z", "expression": "8 mm"})),
+            ("parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"})),
+            ("parameters.change", json!({"name": "hole.x1", "expression": "hole.z = 8 mm"})),
+        ] {
+            let e = err(s, command, params);
+            assert!(e.contains("construction point `hole`") && e.contains(read), "{command}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{command}");
+        }
+    };
+    // Reading another coordinate counts: the point would publish none of them.
+    let mut s = start();
+    run(&mut s, "parameters.add", json!({"name": "deep", "expression": "hole.x * 2"}));
+    refused(&mut s, "`hole.x`");
+    // Once nothing reads it, the name is free.
+    run(&mut s, "parameters.change", json!({"name": "deep", "expression": "3 mm"}));
+    run(&mut s, "parameters.rename", json!({"name": "hole.x1", "new_name": "hole.z"}));
+
+    // A sketch pattern's spacing reads it too.
+    let mut s = start();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 1}));
+    run(&mut s, "sketch.pattern.rectangular", json!({"entities": ["c1"], "count": 3, "spacing": "hole.y"}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, "`hole.y`");
+}
+
+/// #34665: a named point keeps its name where Fillet or Extend gives it another id.
+#[test]
+fn a_named_point_keeps_its_name_when_a_sketch_command_gives_it_another_id() {
+    let place = |s: &mut Session, name: &str| {
+        let list = run(s, "parameters.list", json!({}));
+        [".x", ".y"].map(|c| row(&list, &format!("{name}{c}"))["value"].as_f64())
+    };
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    let corner = rect["corners"]["top_right"].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "mount"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.dimension", json!({"entities": [rect["sides"]["top"]], "value": 40}));
+    run(&mut s, "sketch.fillet", json!({"point": corner, "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "mount"), [Some(40.0), Some(30.0)], "the sharp corner");
+
+    // A corner that nothing in the sketch measures to is kept for its name.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 30]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": "l1.end", "name": "mount"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.fillet", json!({"point": "l1.end", "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "mount"), [Some(40.0), Some(0.0)], "a corner only its name keeps");
+
+    // A line whose end is fixed is extended by a new end: the named point stays.
+    let mut s = Session::default();
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, -5], [30, 5]]}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": "l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": "l1.end", "name": "tip"}));
+    run(&mut s, "sketch.edit", json!({"sketch": sketch}));
+    run(&mut s, "sketch.extend", json!({"curve": "l1", "at": [9, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(place(&mut s, "tip"), [Some(10.0), Some(0.0)], "the fixed end");
 }
 
 #[test]

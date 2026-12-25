@@ -18,9 +18,25 @@ impl crate::Document {
         let vals: std::cell::OnceCell<BTreeMap<String, Value>> = std::cell::OnceCell::new();
         let lookup =
             |n: &str| vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let members = |point: &str, member: &str| coordinate(sk, point, member);
+        let members = |point: &str, member: &str| coordinate_or_published(sk, &lookup, point, member);
         expr::eval_with_members(e, &lookup, &members)?.to_kind(Kind::Length)
     }
+}
+
+/// The names the sketch's expressions of numbers (its texts' and its points', [`Sketch::text_exprs`])
+/// read from the design, each as [`expression_design_references`] finds them.
+pub(crate) fn design_references(sk: &Sketch) -> Vec<String> {
+    sk.text_exprs().into_iter().flat_map(|(_, e)| expression_design_references(sk, e)).collect()
+}
+
+/// The names one of the sketch's expressions reads from the design: parameters and the
+/// coordinates of named points (`mount.x`, #34665). A coordinate of the sketch's own point by its
+/// id (`p3.x`) is the sketch's business and is left out, even where a named point or datum of the
+/// design has that name. A sketch point has no `z`, so a name ending in `.z` is always the design's.
+pub fn expression_design_references(sk: &Sketch, e: &str) -> Vec<String> {
+    let mut names = expr::references(e);
+    names.retain(|r| expr::split_coordinate(r).is_none_or(|(point, member)| member == "z" || sk.resolve_point(point).is_none()));
+    names
 }
 
 /// The points whose coordinates the expressions of the point at `index` read.
@@ -31,12 +47,22 @@ pub(crate) fn reads(sk: &Sketch, index: usize) -> Vec<String> {
 
 /// The coordinate of a point of the sketch: where it is now. A point that is not placed by an
 /// expression is where it was: the solve may move it later, and a point that reads it does
-/// not follow that move.
-pub(crate) fn coordinate(sk: &Sketch, point: &str, member: &str) -> Result<Value> {
-    let pos = sk.resolve_point(point).and_then(|i| sk.points.get(i)).map(|p| p.pos);
-    let Some(pos) = pos else {
-        return Err(DocError::Expr(format!("unknown sketch point `{point}`")));
-    };
+/// not follow that move. A name that is no point of the sketch is the coordinate a named point
+/// or datum of the design publishes (`mount.x`, #34665), from `vals`: a point's id (`p1`) reads
+/// the sketch's own point, in the sketch's plane; a name reads the published place, in the part.
+pub(crate) fn coordinate_or_published(sk: &Sketch, vals: &dyn Fn(&str) -> Result<Value>, point: &str, member: &str) -> Result<Value> {
+    match sk.resolve_point(point).and_then(|i| sk.points.get(i)).map(|p| p.pos) {
+        Some(pos) => sketch_coordinate(pos, member),
+        None if sk.point_named(point).is_some() => Err(DocError::Expr(format!(
+            "circular reference: point `{point}` is named in this sketch; read its id's coordinate (`{}`) here instead",
+            sk.point_named(point).and_then(|i| sk.points.get(i)).map(|p| format!("{}.{member}", p.id)).unwrap_or_default()
+        ))),
+        None => expr::published_coordinate(vals, point, member),
+    }
+}
+
+/// The coordinate `member` of a sketch point at `pos`, in the sketch's plane.
+fn sketch_coordinate(pos: cad_values::Vec2, member: &str) -> Result<Value> {
     match member {
         "x" => Ok(Value::length(pos.x)),
         "y" => Ok(Value::length(pos.y)),

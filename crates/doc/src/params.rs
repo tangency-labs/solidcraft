@@ -17,6 +17,10 @@ use crate::sheet::rule_references;
 use crate::walk::Walk;
 use crate::{DocError, Document, FeatureKind, MAX_PARAMS, Result};
 
+/// The stand-in length, in mm, of a named point's coordinate that only an evaluation places,
+/// for checking an edit before then ([`Document::param_values_provisional`]).
+const PROVISIONAL_COORDINATE_MM: f64 = 1.0;
+
 /// Most rows a refused import names one by one.
 const MOST_ROWS_NAMED: usize = 10;
 
@@ -166,6 +170,20 @@ pub struct DrivenParam {
     pub value: Option<Value>,
     pub is_angle: bool,
     pub active: bool,
+    /// For a named point's or datum's coordinate (`mount.x`, #34665): the point's name.
+    pub point: Option<String>,
+    /// Its value is the one the design keeps, not one an evaluation measures: a linked design's
+    /// point (`head::mount.x`), as the link last read it.
+    pub kept: bool,
+}
+
+/// What a driven value is called in an error: a named driven dimension, or the coordinate of a
+/// named point or datum (#34665).
+pub(crate) fn driven_label(name: &str) -> String {
+    match expr::split_coordinate(name) {
+        Some((point, _)) => format!("the coordinate `{name}` of point `{point}`"),
+        None => format!("driven dimension `{name}`"),
+    }
 }
 
 /// One row of the parameters table.
@@ -229,7 +247,7 @@ impl Document {
                     || sketch.wire_constraints.iter().any(|c| c.driven && c.driven_param.is_some())
             }
             _ => false,
-        })
+        }) || self.has_published_points()
     }
 
     /// Every named driven sketch dimension in timeline order (#14426).
@@ -250,14 +268,42 @@ impl Document {
                     value,
                     is_angle,
                     active,
+                    point: None,
+                    kept: false,
                 });
             }
         }
+        // The coordinates of named points and datums (#34665), each where its feature is.
+        for p in self.published_points() {
+            let active = p.feature_index < marker && self.features.get(p.feature_index).is_some_and(|f| !f.suppressed);
+            let place = self.stored_place(&p).map(|v| [v.x, v.y, v.z]);
+            for (k, name) in expr::coordinate_names(&p.name).into_iter().enumerate() {
+                out.push(DrivenParam {
+                    name,
+                    feature_index: p.feature_index,
+                    feature_id: p.feature_id,
+                    feature_name: p.feature_name.clone(),
+                    constraint_id: p.point_id.clone().unwrap_or_default(),
+                    value: place.and_then(|v| v.get(k).copied()).map(Value::length),
+                    is_angle: false,
+                    active,
+                    point: Some(p.name.clone()),
+                    kept: p.linked.is_some(),
+                });
+            }
+        }
+        out.sort_by_key(|d| d.feature_index);
         out
     }
 
     /// Whether `name` is a read-only driven sketch dimension parameter (#14426).
     pub fn is_driven_param(&self, name: &str) -> bool {
+        if let Some((point, member)) = expr::split_coordinate(name)
+            && expr::COORDINATES.contains(&member)
+            && self.published_points().iter().any(|p| p.name == point)
+        {
+            return true;
+        }
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 sketch.constraints.iter().any(|c| c.driven && c.driven_param.as_deref() == Some(name))
@@ -326,6 +372,14 @@ impl Document {
 
     /// Timeline ordering violations for driven sketch dimensions: `(param_errors, first_error)`.
     pub(crate) fn driven_timeline_violations(&self) -> (BTreeMap<String, String>, Option<String>) {
+        let published = self.published_points();
+        let coordinate_names: Vec<(String, usize, &str)> = published
+            .iter()
+            .flat_map(|p| {
+                let owner = self.features.get(p.feature_index).map_or("", |f| f.name.as_str());
+                expr::coordinate_names(&p.name).map(|n| (n, p.feature_index, owner))
+            })
+            .collect();
         let mut driven_owner: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -333,6 +387,9 @@ impl Document {
                     driven_owner.entry(name).or_insert((i, f.name.as_str()));
                 }
             }
+        }
+        for (name, i, owner) in &coordinate_names {
+            driven_owner.entry(name.as_str()).or_insert((*i, owner));
         }
         if driven_owner.is_empty() {
             return (BTreeMap::new(), None);
@@ -352,7 +409,9 @@ impl Document {
             }
         }
         let mut latest_first: Vec<(&str, usize, &str)> = driven_owner.iter().map(|(name, &(idx, owner))| (*name, idx, owner)).collect();
-        latest_first.sort_by_key(|&(_, idx, _)| std::cmp::Reverse(idx));
+        // At one feature, its points' coordinates first: a name that reaches both one of them and
+        // a dimension of the same sketch is then refused whatever the names' order (#34665).
+        latest_first.sort_by_key(|&(name, idx, _)| (std::cmp::Reverse(idx), expr::split_coordinate(name).is_none()));
         let mut reaches: BTreeMap<&str, (usize, &str, &str)> = BTreeMap::new();
         for (driven, idx, owner) in latest_first {
             let mut pending = vec![driven];
@@ -369,15 +428,15 @@ impl Document {
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
             start.iter().rev().find_map(|name| {
                 let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
-                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx && expr::split_coordinate(driven).is_none()) {
                     return None;
                 }
+                let what = driven_label(driven);
                 Some(if owner_idx == feat_idx {
-                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                    let owner_kind = if expr::split_coordinate(driven).is_some() { "feature" } else { "sketch" };
+                    format!("circular reference: {what} cannot be used in the {owner_kind} `{owner_name}` that defines it")
                 } else {
-                    format!(
-                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                    )
+                    format!("forward reference: {what} (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline")
                 })
             })
         };
@@ -417,9 +476,10 @@ impl Document {
                         }
                     }
                 }
-                for (_, e) in sketch.text_exprs() {
-                    let refs = expr::references(e);
-                    if let Some(err) = first_bad(&refs, feat_idx) {
+                // Its texts and its points placed by expressions, which may read a named point's
+                // coordinates (#34665); its own points by their ids (`p3.x`) are left out.
+                for r in crate::point_expr::design_references(sketch) {
+                    if let Some(err) = first_bad(std::slice::from_ref(&r), feat_idx) {
                         first_error.get_or_insert(err);
                     }
                 }
@@ -442,19 +502,26 @@ impl Document {
     /// parameters. The same rule, walked from `name` alone. `index` is
     /// [`Self::param_def_index`].
     fn reads_driven_out_of_order(&self, name: &str, index: &std::collections::HashMap<&str, DefAt<'_>>) -> bool {
-        let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
+        let coordinate_names: Vec<(String, usize)> =
+            self.published_points().iter().flat_map(|p| expr::coordinate_names(&p.name).map(|n| (n, p.feature_index))).collect();
+        // Each driven name's owner, and whether it is a point's coordinate.
+        let mut driven_owner: BTreeMap<&str, (usize, bool)> = BTreeMap::new();
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 for (_, driven, _, _) in sketch.driven_dimensions() {
-                    driven_owner.entry(driven).or_insert(i);
+                    driven_owner.entry(driven).or_insert((i, false));
                 }
             }
+        }
+        for (name, i) in &coordinate_names {
+            driven_owner.entry(name.as_str()).or_insert((*i, true));
         }
         if driven_owner.is_empty() {
             return false;
         }
-        // The latest feature owning a driven dimension that `start` reads, however far.
-        let latest = |start: Vec<String>| -> Option<usize> {
+        // The latest feature owning a driven dimension that `start` reads, however far, and
+        // whether one of that feature's point coordinates is among what it reads.
+        let latest = |start: Vec<String>| -> Option<(usize, bool)> {
             let mut seen = BTreeSet::new();
             let mut pending = start;
             let mut found = None;
@@ -475,7 +542,7 @@ impl Document {
         for (feat_idx, f) in self.features.iter().enumerate() {
             if f.param_names.iter().any(|n| n == name) {
                 for (k, (_, e, _)) in f.kind.inputs().into_iter().enumerate() {
-                    if f.param_names.get(k).is_some_and(|n| n == name) && latest(expr::references(&e)).is_some_and(|owner| owner >= feat_idx) {
+                    if f.param_names.get(k).is_some_and(|n| n == name) && latest(expr::references(&e)).is_some_and(|(owner, _)| owner >= feat_idx) {
                         return true;
                     }
                 }
@@ -486,7 +553,8 @@ impl Document {
                 let wire = sketch.wire_constraints.iter().filter(|c| named(&c.param)).map(|_| false);
                 for own in planar.chain(wire) {
                     let owner = *own_latest.get_or_insert_with(|| latest(vec![name.to_string()]));
-                    if owner.is_some_and(|owner| owner > feat_idx || (!own && owner == feat_idx)) {
+                    // Its own sketch's dimensions may be read, never its own points (#34665).
+                    if owner.is_some_and(|(owner, point)| owner > feat_idx || (owner == feat_idx && (!own || point))) {
                         return true;
                     }
                 }
@@ -505,7 +573,13 @@ impl Document {
     }
 
     pub(crate) fn name_taken(&self, n: &str) -> bool {
-        self.user_parameter_groups.roots().any(|name| name == n) || self.has_parameter(n)
+        self.user_parameter_groups.roots().any(|name| name == n) || (self.has_parameter(n) && !self.coordinate_gives_way(n))
+    }
+
+    /// Why the taken name `n` is refused: a parameter has it, or a construction point that
+    /// expressions read (#34665).
+    pub(crate) fn taken_problem(&self, n: &str) -> DocError {
+        DocError::Invalid(self.coordinate_name_problem(n).unwrap_or_else(|| format!("there is already a parameter `{n}`")))
     }
 
     /// Every name a parameter, a text parameter or a feature input has (the names `name_taken` refuses), to gather once:
@@ -788,7 +862,7 @@ impl Document {
         if let Some(c) = comment {
             next.param_comments.insert(name.to_string(), c.to_string());
         }
-        let (_, errors) = next.param_values();
+        let (_, errors) = next.param_values_provisional();
         if let Some(e) = errors.get(name) {
             return Err(DocError::Expr(e.clone()));
         }
@@ -805,7 +879,7 @@ impl Document {
         }
         let mut names = BTreeSet::new();
         let mut changed = BTreeSet::new();
-        let (_, before_errors) = self.param_values();
+        let (_, before_errors) = self.param_values_provisional();
         let mut next = self.clone();
         for (name, expression) in changes {
             if !names.insert(name.clone()) {
@@ -847,7 +921,8 @@ impl Document {
             }
             *target = normalized.into();
         }
-        let (vals, errors) = next.param_values();
+        let (_, errors) = next.param_values_provisional();
+        let (vals, _) = next.param_values();
         if let Some(name) = next.param_to_blame(&errors, &before_errors, &changed)
             && let Some(error) = errors.get(name)
         {
@@ -1259,7 +1334,8 @@ impl Document {
                 },
             );
         next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let (vals, errors) = next.param_values();
+        let (_, errors) = next.param_values_provisional();
+        let (vals, _) = next.param_values();
         if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
             return Err(DocError::Expr(e.clone()));
         }
@@ -1279,7 +1355,10 @@ impl Document {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
-        if self.is_driven_param(name) {
+        if self.is_driven_param(name) && !self.coordinate_gives_way(name) {
+            if let Some(why) = self.coordinate_name_problem(name) {
+                return Err(DocError::Invalid(why));
+            }
             return Err(DocError::Invalid(format!("`{name}` is a read-only driven dimension parameter and cannot be edited")));
         }
         let hit = self.features.iter().enumerate().find_map(|(i, f)| f.param_names.iter().position(|n| n == name).map(|k| (i, k)));
@@ -1698,8 +1777,9 @@ impl Document {
             let mut names = BTreeMap::new();
             for (from, to) in &edits {
                 qualified_group(to, &paths)?;
-                if !taken.insert(to.as_str()) {
-                    return Err(DocError::Invalid(format!("there is already a parameter `{to}`")));
+                // A named point's coordinate (`mount.z`, #34665) has its name too.
+                if !taken.insert(to.as_str()) || (self.is_driven_param(to) && !self.coordinate_gives_way(to)) {
+                    return Err(self.taken_problem(to));
                 }
                 names.insert(from.as_str(), to.as_str());
                 if let Some(id) = next.user_parameter_groups.members.remove(from) {
@@ -2262,7 +2342,7 @@ impl Document {
             defs.push(def);
         }
         let driven = self.has_driven_params();
-        let (driven_vals, unavailable) = if driven { self.driven_param_tables(None) } else { (BTreeMap::new(), BTreeMap::new()) };
+        let (driven_vals, unavailable) = if driven { self.driven_param_tables(None, false) } else { (BTreeMap::new(), BTreeMap::new()) };
         let (mut vals, _) = expr::eval_params_uncached_with(&defs, driven_vals, unavailable, doc_len(&self.units));
         vals.retain(|name, _| names.contains(&name.as_str()));
         if driven {
@@ -2282,10 +2362,26 @@ impl Document {
     /// unevaluated sketches report unavailable rather than stale stored values); when `None`,
     /// active driven dimensions read the measured values stored on the sketch constraints.
     pub fn param_values_with(&self, live_driven: Option<&BTreeMap<String, Value>>) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+        self.param_values_in(live_driven, false)
+    }
+
+    /// [`Self::param_values`] for checking an edit before the design is evaluated: a named
+    /// point's coordinate that only an evaluation places reads as a stand-in length, so the rest
+    /// of each expression (its names, its units, its order in the timeline) is still checked, and
+    /// a unit is inferred as for a placed point (#34665). Its values are for checks only.
+    pub(crate) fn param_values_provisional(&self) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+        self.param_values_in(None, true)
+    }
+
+    fn param_values_in(
+        &self,
+        live_driven: Option<&BTreeMap<String, Value>>,
+        provisional: bool,
+    ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         if !self.has_driven_params() && live_driven.is_none_or(BTreeMap::is_empty) {
             return expr::eval_params(&self.param_defs(), doc_len(&self.units));
         }
-        let (driven, unavailable) = self.driven_param_tables(live_driven);
+        let (driven, unavailable) = self.driven_param_tables(live_driven, provisional);
         let (mut vals, mut errs) = expr::eval_params_with_driven(&self.param_defs(), &driven, &unavailable, doc_len(&self.units));
         let (timeline_errs, _) = self.driven_timeline_violations();
         for (name, err) in timeline_errs {
@@ -2297,7 +2393,11 @@ impl Document {
 
     /// The driven dimensions [`Self::param_values_with`] reads: the values of the active ones,
     /// and the error of each one that has none.
-    fn driven_param_tables(&self, live_driven: Option<&BTreeMap<String, Value>>) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
+    fn driven_param_tables(
+        &self,
+        live_driven: Option<&BTreeMap<String, Value>>,
+        provisional: bool,
+    ) -> (BTreeMap<String, Value>, BTreeMap<String, String>) {
         let mut driven = BTreeMap::new();
         let mut unavailable = BTreeMap::new();
         for d in self.driven_params() {
@@ -2305,10 +2405,19 @@ impl Document {
                 unavailable.insert(
                     d.name.clone(),
                     format!(
-                        "driven dimension `{}` (from `{}`) is unavailable because `{}` is suppressed or rolled back",
-                        d.name, d.feature_name, d.feature_name
+                        "{} (from `{}`) is unavailable because `{}` is suppressed or rolled back",
+                        driven_label(&d.name),
+                        d.feature_name,
+                        d.feature_name
                     ),
                 );
+                continue;
+            }
+            // A linked design's point is what the link keeps, evaluated or not (#34665).
+            if d.kept
+                && let Some(v) = d.value
+            {
+                driven.insert(d.name, v);
                 continue;
             }
             match live_driven {
@@ -2320,8 +2429,10 @@ impl Document {
                         unavailable.insert(
                             d.name.clone(),
                             format!(
-                                "driven dimension `{}` (from `{}`) is unavailable because `{}` was not evaluated",
-                                d.name, d.feature_name, d.feature_name
+                                "{} (from `{}`) is unavailable because `{}` was not evaluated",
+                                driven_label(&d.name),
+                                d.feature_name,
+                                d.feature_name
                             ),
                         );
                     }
@@ -2329,6 +2440,15 @@ impl Document {
                 None => match d.value {
                     Some(v) => {
                         driven.insert(d.name, v);
+                    }
+                    None if d.point.is_some() && provisional => {
+                        driven.insert(d.name, Value::length(PROVISIONAL_COORDINATE_MM));
+                    }
+                    None if d.point.is_some() => {
+                        unavailable.insert(
+                            d.name.clone(),
+                            format!("{} (from `{}`) {}", driven_label(&d.name), d.feature_name, crate::datum_coords::KNOWN_ONCE_EVALUATED),
+                        );
                     }
                     None => {
                         unavailable
@@ -2363,7 +2483,7 @@ impl Document {
     /// kg), a length, an area or a volume in the design's units ([`expr::unit_for_design`]); a bare
     /// number, or a value of no kind, is a length, as a typed length reads it (#8865).
     pub(crate) fn infer_unit(&self, e: &str) -> String {
-        Self::infer_unit_in(&self.param_values().0, e, &self.units)
+        Self::infer_unit_in(&self.param_values_provisional().0, e, &self.units)
     }
 
     /// [`Document::infer_unit`] against parameter values already worked out, a length taking
@@ -2452,12 +2572,12 @@ impl Document {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: format!("{} Quantity", pattern.id) });
                     }
                 }
-                for (what, e) in sketch
-                    .text_exprs()
-                    .into_iter()
-                    .chain(sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs())))
-                {
-                    if expr::references(e).iter().any(|r| r == name) {
+                // A text or a point that reads the sketch's own point by its id (`p1.x`) reads no
+                // name of the design's.
+                let own = sketch.text_exprs().into_iter().map(|(what, e)| (what, crate::point_expr::expression_design_references(sketch, e)));
+                let patterns = sketch.patterns.iter().flat_map(|p| p.expressions.iter().map(|(k, e)| (k.as_str(), e)).chain(p.kind.row_inputs()));
+                for (what, names) in own.chain(patterns.map(|(what, e)| (what, expr::references(e)))) {
+                    if names.iter().any(|r| r == name) {
                         out.push(ParamUser::Feature { feature: f.id, name: f.name.clone(), input: what.to_string() });
                     }
                 }
@@ -2651,6 +2771,10 @@ impl Document {
         if !self.has_parameter(old) {
             return Err(DocError::Unknown(format!("parameter `{old}`")));
         }
+        // A named point's coordinate is named after its point: rename the point instead (#34665).
+        if let Some((point, _)) = expr::split_coordinate(old).filter(|_| self.is_driven_param(old)) {
+            return Err(DocError::Invalid(format!("`{old}` is a coordinate of the named point `{point}`: rename the point, not its coordinate")));
+        }
         if old == new {
             return Ok(0);
         }
@@ -2659,7 +2783,7 @@ impl Document {
             return Err(DocError::Invalid("only a user parameter can enter a namespace".into()));
         }
         if self.name_taken(new) {
-            return Err(DocError::Invalid(format!("there is already a parameter `{new}`")));
+            return Err(self.taken_problem(new));
         }
         // Outside a rule's own thickness, `Thickness` is the rule's thickness (#9623): renaming to
         // it would turn those references into the rule's thickness and change their values.
@@ -3071,6 +3195,7 @@ impl Document {
             }
         };
         propagate(&mut affected, vec![name.to_string()]);
+        let published = self.published_points();
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
@@ -3085,7 +3210,7 @@ impl Document {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
                 hit |= sketch.dimension_params().into_iter().any(|p| affected.contains(p));
                 hit |= sketch.patterns.iter().flat_map(|p| p.expressions.values()).any(|e| expr::references(e).iter().any(|r| affected.contains(r)));
-                hit |= sketch.text_exprs().iter().any(|(_, e)| expr::references(e).iter().any(|r| affected.contains(r)));
+                hit |= crate::point_expr::design_references(sketch).iter().any(|r| affected.contains(r));
                 hit |= sketch.text_word_exprs().iter().any(|e| crate::text_params::references(e).iter().any(|r| affected.contains(r)));
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
@@ -3094,11 +3219,15 @@ impl Document {
             if hit {
                 out.push(f.id);
                 // Any driven dimension exposed by an affected sketch also propagates downstream (#14426).
+                let mut added: Vec<String> = Vec::new();
                 if let FeatureKind::Sketch { sketch, .. } = &f.kind {
-                    let added: Vec<String> =
-                        sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned().collect();
-                    propagate(&mut affected, added);
+                    added.extend(sketch.driven_dimension_params().into_iter().filter(|dp| affected.insert((*dp).clone())).cloned());
                 }
+                // So do the coordinates of its named points (#34665).
+                for p in published.iter().filter(|p| p.feature_id == f.id) {
+                    added.extend(expr::coordinate_names(&p.name).into_iter().filter(|n| affected.insert(n.clone())));
+                }
+                propagate(&mut affected, added);
             }
         }
         out
@@ -3107,7 +3236,7 @@ impl Document {
     /// Add a user parameter (refused when the name exists).
     pub fn add_user_param(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>) -> Result<()> {
         if self.name_taken(name.trim()) {
-            return Err(DocError::Invalid(format!("there is already a parameter `{}`", name.trim())));
+            return Err(self.taken_problem(name.trim()));
         }
         if self.params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));

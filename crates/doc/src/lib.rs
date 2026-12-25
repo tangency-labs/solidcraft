@@ -37,6 +37,7 @@ mod component_start;
 pub mod config;
 pub mod construct;
 pub mod csv;
+pub mod datum_coords;
 pub mod design_notes;
 pub mod display_opacity;
 pub mod display_quality;
@@ -404,6 +405,7 @@ pub use params::UserParameterGroup;
 pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
+pub use point_expr::expression_design_references;
 pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
@@ -989,6 +991,8 @@ pub type Result<T> = std::result::Result<T, DocError>;
 
 #[cfg(test)]
 mod coil_tests;
+#[cfg(test)]
+mod datum_coords_tests;
 #[cfg(test)]
 mod drafting_profile_tests;
 #[cfg(test)]
