@@ -2988,7 +2988,9 @@ fn other_feature_windows_take_a_name_as_the_feature_is_made() {
             d.inputs[1].items = vec![solidcraft_engine::Sel::Plane { name: "YZ".into(), feature: None }];
         }
         d.extra.insert("feature_edit_name".into(), json!("  Mine "));
-        h.frames(2);
+        // OK before Mirror's preview has answered only shows the Join it found, and keeps the window
+        // open for a second OK (#34433).
+        h.frames_after_preview(2);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(
             h.app.dialog.is_none(),
