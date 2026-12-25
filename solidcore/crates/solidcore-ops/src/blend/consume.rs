@@ -1,4 +1,4 @@
-//! Not upstream: a convex round whose bands swallow small faces whole, built as the round of the
+//! Not upstream: a round whose bands swallow small faces whole, built as the round of the
 //! part with those faces taken out.
 //!
 //! Where a round is asked on two or more edges of one face (a narrow strip between two picked
@@ -19,12 +19,17 @@
 //!    heal added is all taken off again, so the swallowed faces are gone in the blend, not
 //!    put back by the heal. Anything else leaves the refusal standing.
 //!
+//! A round on the two concave edges of a narrow strip (the floor of a V groove) is built the
+//! same way (tangency-labs/solidcraft#22150): the sides extend to meet behind the strip and the
+//! one round between them fills in front of it. There the result is the answer only where the
+//! part as it was lies wholly within it.
+//!
 //! Every face is the kernel's own (the heal's extensions, the blend's surfaces); nothing here
 //! computes geometry.
 
 use std::collections::BTreeSet;
 
-use solidcore::blend::consume::{plan, Consume};
+use solidcore::blend::consume::{covered_in_groove as covered, plan, Consume};
 use solidcore::blend::past_opening::edges_through;
 use solidcore::blend::run_out::RunOut;
 use solidcore::topology::edge;
@@ -34,12 +39,13 @@ use crate::history::FaceOrigin;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
-/// The convex round `kind` of `each` (one size) on the edges at `edges` of `body` (through
+/// The round `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused where its bands swallow a face with two or more of the edges, built as the
 /// module says. `body` takes the result; the faces the blend made, by index in its face list.
 /// `None`, `body` untouched, where a pick would go unanswered (a strip's end edge picked besides
 /// its sides, where the blend leaves some of what its own round takes off), `kind` is not a round of circular section, no face has two picked edges, the heal or the blend gives
-/// nothing, the blend runs on past an opening on to edges nobody picked, or the blend does not lie within the part.
+/// nothing, the blend runs on past an opening on to edges nobody picked, or the blend does not lie within the part
+/// (does not hold it, on concave edges).
 ///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
@@ -88,6 +94,7 @@ pub(super) fn blend_consuming_faces(
         sharp,
         tolerance,
         outside: within,
+        concave,
     }) = planned
     else {
         return Ok(None);
@@ -210,14 +217,19 @@ pub(super) fn blend_consuming_faces(
     if !still_sharp {
         return Ok(None);
     }
-    // the blend within the part as it was: what the heal added all taken off again
-    let outside =
-        match crate::boolean::boolean(healed.copy()?, snapshot.copy()?, BooleanOp::Subtract) {
-            Ok(None) => 0.0,
-            Ok(Some(rest)) => rest.volume(1e-9)?,
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => return Ok(None),
-        };
+    // the convex blend within the part as it was: what the heal added all taken off again;
+    // the concave one holding it: what the heal took off all filled again
+    let (from, take) = if concave {
+        (snapshot.copy()?, healed.copy()?)
+    } else {
+        (healed.copy()?, snapshot.copy()?)
+    };
+    let outside = match crate::boolean::boolean(from, take, BooleanOp::Subtract) {
+        Ok(None) => 0.0,
+        Ok(Some(rest)) => rest.volume(1e-9)?,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(_) => return Ok(None),
+    };
     if outside.abs() > within || outside.is_nan() {
         return Ok(None);
     }
@@ -235,6 +247,55 @@ pub(super) fn blend_consuming_faces(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Whether the round of one radius on the two edges at `edges` of `body` (through `order`), the
+/// floor edges of a groove, would cover a hole (`Some(false)`) or a boss (`Some(true)`)
+/// ([`solidcore::blend::consume::covered_in_groove`]). `None` for neither, and where that cannot
+/// be read: the refusal asked about stands as it is. The session's note of that refusal is kept.
+///
+/// # Errors
+/// Cancellation and the session running out of fuel.
+pub(super) fn covered_in_groove(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    sizes: &[f64],
+) -> Result<Option<bool>> {
+    let Some(&size) = sizes.first() else {
+        return Ok(None);
+    };
+    if edges.len() != 2 || sizes.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    let read = || -> Result<Option<bool>> {
+        let (copy, mapped) = if let Some(o) = order {
+            let (copy, mapped) = body.copy_with_order(o)?;
+            (copy, Some(mapped))
+        } else {
+            (body.copy()?, None)
+        };
+        with_body("blend_covered_in_groove", &copy, |k, b| {
+            let edge_order = mapped
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let picked: Vec<_> = edges
+                .iter()
+                .filter_map(|&i| edge_order.get(i).copied())
+                .filter(|e| b.edge_list().contains(e))
+                .collect();
+            Ok(Ok::<_, Error>(covered(k, b, &picked, size)?))
+        })?
+    };
+    let found = match read() {
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        found => found.unwrap_or_default(),
+    };
+    crate::session::note_back(note);
+    crate::session::code_back(code);
+    Ok(found)
 }
 
 /// The volume of what the round `own` of an edge of `before` takes off it, over the edge's length,

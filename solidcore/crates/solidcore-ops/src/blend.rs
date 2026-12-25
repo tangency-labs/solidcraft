@@ -4156,6 +4156,18 @@ fn blend_impl_tried(
     else {
         return made;
     };
+    // a round over both floor edges of a groove that would cover a hole or a boss says so
+    // ([`consume::covered_in_groove`], #22150); the refusal stays one a smaller size answers
+    let why = if kind == Blend::Round && setbacks.is_empty() && !any_swept(options.turn, edge_turns)
+    {
+        match consume::covered_in_groove(body, order, edges, sizes)? {
+            Some(true) => Some(RoomReason::BossInBand),
+            Some(false) => Some(RoomReason::HoleInBand),
+            None => why,
+        }
+    } else {
+        why
+    };
     let too_large = |size: f64, builds: bool| Error::TooLarge {
         size,
         kind: fit,
@@ -5934,9 +5946,10 @@ fn blend_routes(
                     return Ok(blended);
                 }
             }
-            // (not upstream) a convex blend whose bands swallow a face with two or more of its
-            // edges: the blend of the part with that face taken out and its neighbours extended
-            // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
+            // (not upstream) a round whose bands swallow a face with two or more of its edges:
+            // the round of the part with that face taken out and its neighbours extended to
+            // meet, where that lies within the part, or for a round on a strip's two concave
+            // edges holds it ([`consume::blend_consuming_faces`])
             if in_turn == InTurn::No
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
