@@ -195,10 +195,11 @@ fn a_split_body_pasted_into_another_design_gives_the_name_to_the_same_piece() {
             let occurrence = s.doc.occurrence_of(part).unwrap().id;
             let copy = crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap();
             let mut target = Session { foreign_copy: Some(std::sync::Arc::new(copy)), ..Session::default() };
-            for y in [0.0, 90.0] {
-                run(&mut target, "component.paste_from_design", json!({"translate": [0, y, 0]}));
+            // Twice, both where the original is.
+            for _ in 0..2 {
+                run(&mut target, "component.paste_from_design", json!({}));
             }
-            check(&target, want, &[[0.0, 90.0, 0.0]], &what);
+            check(&target, want, &[[0.0; 3]], &what);
             assert!(same(&shown(&target)[..want.len()], &shown(&s)), "{what}");
             records_name_their_bodies(&target);
         }
