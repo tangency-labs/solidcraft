@@ -498,6 +498,26 @@ fn a_block_joined_across_a_shelled_circle_to_rectangle_loft_builds() {
     assert!(v > shell && v < shell + 70.0 * 25.0 * 29.5, "{v} against the shell's {shell}");
 }
 
+/// Half a rod joined to a post that reaches 0.0000001 mm over the rod's flat end. 0.72.0 builds the
+/// join, and the check for a face's side beside an open loop refused it (#35339); done once more
+/// without that check it builds. The two overlap by nothing that shows, so the volume is the sum of
+/// theirs: a post of radius 13.4213 and 39.364 high, and half a rod of radius 15.178 and 24.916 long.
+#[test]
+fn half_a_rod_joined_to_a_post_that_reaches_a_hair_over_its_end_builds() {
+    let mut s = crate::session();
+    let steps = json!([
+        {"command": "solid.cylinder", "params": {"base": [49.732, 0, 0], "axis": [0, 1, 0], "radius": 15.178, "height": 24.916, "operation": "new", "body_name": "P"}},
+        {"command": "solid.box", "params": {"corner": [-129.82, -129.82, -259.64], "length": 259.64, "width": 519.28, "height": 259.64, "operation": "cut", "targets": ["P"]}},
+        {"command": "solid.cylinder", "params": {"base": [64.8891888, -13.421299900000001, -12.012], "axis": [0, 0, 1], "radius": 13.4213, "height": 39.364000000000004, "operation": "new", "body_name": "T0"}},
+        {"command": "solid.combine", "params": {"target": "T0", "tools": ["P"], "operation": "join"}}
+    ]);
+    s.run_script(&steps).unwrap();
+    let [only] = &s.model.state().bodies[..] else { panic!("one body") };
+    assert!(only.body.validity().is_empty(), "{:?}", only.body.validity());
+    let (v, want) = (volume(&s, &only.name), std::f64::consts::PI * (13.4213_f64.powi(2) * 39.364 + 15.178_f64.powi(2) / 2.0 * 24.916));
+    assert!((v - want).abs() < 1e-6 * want, "{v} against {want}");
+}
+
 /// #38841: a ball round a ring that touches it from inside all round, but for the ball's centre,
 /// 0.01 to 0.1 mm off the ring's axis. On the far side a sliver of the ring, 1 to 6 mm high and as
 /// thin as the offset, stands out of the ball. Its crossing was missed: a cut and an intersect gave

@@ -262,6 +262,19 @@ pub fn done_again_another_way() -> bool {
     })
 }
 
+/// Whether the way of [`done_again_another_way`] is only that every shared run was kept out
+/// ([`solidcore::kernel::DoubtfulCurves::SharedRuns`]), as booleans did before the curves in doubt
+/// had a choice: what it answers is what designs hold, so a caller asks no more of it than that it
+/// is a solid.
+pub fn done_again_keeping_shared_runs_out() -> bool {
+    CONTACTS.with(|c| {
+        let c = c.borrow();
+        !c.lenses().are_left_out()
+            && !c.late_steps().are_left_out()
+            && c.doubtful_curves() == solidcore::kernel::DoubtfulCurves::SharedRuns
+    })
+}
+
 /// `attempt`, an operation whose booleans may fail because an intersection took a narrow strip
 /// where two surfaces coincide for a line along which they touch, or the other way round
 /// ([`solidcore::kernel::ContactReading`], tangency-labs/solidcraft#36480). Near the tolerance
