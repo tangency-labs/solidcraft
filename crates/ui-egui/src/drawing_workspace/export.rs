@@ -254,7 +254,7 @@ fn sheet_choices(app: &SolveApp, ui: &mut egui::Ui, form: &mut ExportForm) -> bo
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             for index in rows {
                 let sheet = &drawing.sheets[index];
-                let label = format!("{:02} - {}", index + 1, sheet.name);
+                let label = format!("{:02} - {}", index + 1, crate::i18n::tr_sheet_name(&sheet.name));
                 let mut checked = selected.contains(&sheet.id);
                 let available = ui.available_width();
                 let response = ui.push_id(sheet.id, |ui| ui_kit::checkbox(ui, &label, &mut checked)).inner;
