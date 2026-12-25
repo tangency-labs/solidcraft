@@ -4903,7 +4903,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
         // A name of its own, so no other test's read of the block is reused.
-        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoOpened'")).unwrap();
+        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE.replace("'Bloco'", "'BlocoNamed'")).unwrap();
         let said = |r: &Value| -> Vec<String> {
             let warnings = r["warnings"].as_array().unwrap_or_else(|| panic!("{r}"));
             warnings.iter().filter_map(Value::as_str).filter(|w| w.contains("needs repair")).map(str::to_string).collect()
@@ -4913,9 +4913,9 @@ mod tests {
             let r = run(&mut s, "doc.open", params);
             let said = said(&r);
             assert_eq!(said.len(), 1, "said once: {r}");
-            assert!(said[0].starts_with("solid 'BlocoOpened': needs repair before it can be modelled: SMLib's check fails it: "), "{r}");
+            assert!(said[0].starts_with("solid 'BlocoNamed': needs repair before it can be modelled: SMLib's check fails it: "), "{r}");
             assert!(said[0].ends_with("rebuild the faces at those edges so that they meet, then export it again"), "{r}");
-            assert_eq!(r["bodies"], json!(["BlocoOpened"]), "it is opened all the same");
+            assert_eq!(r["bodies"], json!(["BlocoNamed"]), "it is opened all the same");
             assert!(!s.model.checking_imports());
         }
         // Another name again: a read whose check is held open here.
