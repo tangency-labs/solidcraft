@@ -1,0 +1,1 @@
+exchange: a stitch builds the trims its sewn edges lack before it sets the body's tolerance over the widest edge, so a sewn body's tolerance no longer depends on the order of its faces (#39292)
