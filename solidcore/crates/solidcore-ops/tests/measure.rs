@@ -781,6 +781,7 @@ fn surface_distances_to_a_cone_are_those_to_its_section() {
 /// The side a point past a cone's apex is on, whose nearest point is the apex, the end of the
 /// wall's seam: above it and beside it outside, and never told to be in the material.
 #[test]
+#[allow(clippy::disallowed_methods)] // the points' closed form, not ops geometry
 fn surface_distances_past_an_apex_do_not_read_the_end_of_an_edge() {
     all_fixes();
     let b = solidcore_ops::make_cone([0.0; 3], 6.0, 0.0, 4.0).unwrap();
