@@ -306,6 +306,7 @@ mod tests {
 mod rail_end_tests {
     use super::{first_plane_ahead, rail_beside_path, rail_end_levels, rail_head_points};
     use crate::det::DetMath;
+    use crate::vec_geom::Vec3Geom;
     use cad_values::Vec3;
 
     /// A guide rail beside a path (#34925): on a straight path a rail stopping short of the end
