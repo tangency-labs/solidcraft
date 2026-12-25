@@ -24,17 +24,25 @@ pub(in crate::params_dialog) fn show(
     size: egui::Vec2,
 ) {
     let t = Tokens::get();
-    let frame = ui_kit::CardSurface(t).frame().outer_margin(egui::Margin::ZERO).inner_margin(egui::Margin::same(t.space_8 as i8));
+    let outer = match dock {
+        InspectorDock::Right => egui::Margin { left: t.space_4 as i8, right: t.space_12 as i8, top: t.space_12 as i8, bottom: t.space_12 as i8 },
+        InspectorDock::Bottom => egui::Margin { left: t.space_12 as i8, right: t.space_12 as i8, top: t.space_4 as i8, bottom: t.space_12 as i8 },
+        InspectorDock::Hidden => egui::Margin::ZERO,
+    };
+    let inner_pad = t.space_10;
+    let outer_x = f32::from(outer.left) + f32::from(outer.right);
+    let outer_y = f32::from(outer.top) + f32::from(outer.bottom);
+    let frame = ui_kit::CardSurface(t).frame().outer_margin(outer).inner_margin(egui::Margin::same(inner_pad as i8));
     let mut navigate_target: Option<String> = None;
     let mut select_feature_name: Option<String> = None;
     let card = ui.allocate_ui_with_layout(size, egui::Layout::top_down(egui::Align::Min), |ui| {
         frame.show(ui, |ui| {
-            let inner_w = (size.x - t.space_8 * 2.0 - 6.0).max(120.0);
+            let inner_w = (size.x - outer_x - inner_pad * 2.0 - 4.0).max(120.0);
             ui.set_min_width(inner_w);
             ui.set_max_width(inner_w);
             ui.spacing_mut().scroll.floating = true;
             ui.spacing_mut().text_edit_width = (inner_w - t.space_4).max(100.0);
-            ui.set_min_height((size.y - t.space_8 * 2.0 - 4.0).max(t.control_height * 3.0));
+            ui.set_min_height((size.y - outer_y - inner_pad * 2.0 - 4.0).max(t.control_height * 3.0));
             ui.push_id(("inspect", &row.name), |ui| {
                 let current_expr = d.editing.get(&row.name).cloned().unwrap_or_else(|| row.expression.clone());
                 let live_result = if !row.read_only && current_expr != row.expression && (is_text_param(row) || !current_expr.trim().is_empty()) {
@@ -49,26 +57,31 @@ pub(in crate::params_dialog) fn show(
                 };
 
                 // Card header: subtle formula/error indicator (only when non-literal), bold name, star, close.
+                let badge_info = expression_badge(row);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = t.space_6;
-                    if let Some((badge, is_error)) = expression_badge(row) {
+                    if let Some((badge, is_error)) = badge_info {
                         let glyph_color = if is_error { t.form_error } else { t.form_primary };
-                        ui.add(egui::Label::new(egui::RichText::new(badge).monospace().strong().color(glyph_color)));
+                        ui.add(egui::Label::new(egui::RichText::new(badge).monospace().strong().size(t.font_small).color(glyph_color)));
                     }
                     let title = if row.unnamed.is_some() { tr!("parameters.redesign.unnamed_driven") } else { row.name.as_str() };
                     let tip = format!("{title} · {}", kind_label(row));
+                    let badge_reserve = if badge_info.is_some() { t.space_24 + t.space_4 } else { 0.0 };
                     let title_max = if dock == InspectorDock::Bottom {
                         (inner_w * 0.34).max(90.0)
                     } else {
-                        (inner_w - t.control_height * 2.0 - t.space_24 - t.space_10).max(80.0)
+                        (inner_w - t.control_height * 2.0 - t.space_16 - badge_reserve).max(64.0)
                     };
                     ui.allocate_ui_with_layout(egui::vec2(title_max, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(title).strong().monospace().size(t.font_body)).truncate())
+                        ui.add(egui::Label::new(egui::RichText::new(title).strong().monospace().size(t.font_label)).truncate())
                             .backing_on_hover_text(tip);
                     });
                     if dock == InspectorDock::Bottom {
                         let res_color = if has_error { t.form_error } else { t.form_ink };
-                        ui.add(egui::Label::new(egui::RichText::new(format!("= {result_text}")).monospace().strong().color(res_color)).truncate());
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(format!("= {result_text}")).monospace().strong().size(t.font_body).color(res_color))
+                                .truncate(),
+                        );
                         scrub(app, ui, d, row, 140.0);
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -93,7 +106,7 @@ pub(in crate::params_dialog) fn show(
                 });
 
                 ui_kit::divider(ui, "inspector_head");
-                let body_h = (size.y - t.space_8 * 2.0 - t.control_height - t.space_10).max(t.space_24);
+                let body_h = (size.y - outer_y - inner_pad * 2.0 - t.control_height - t.space_12).max(t.space_24);
                 egui::ScrollArea::vertical()
                     .id_salt(("inspector_scroll", dock))
                     .max_width(inner_w)
@@ -102,7 +115,7 @@ pub(in crate::params_dialog) fn show(
                     .auto_shrink([true, false])
                     .show(ui, |ui| {
                         ui.set_max_width(inner_w);
-                        ui.spacing_mut().item_spacing.y = t.space_4;
+                        ui.spacing_mut().item_spacing.y = t.space_6;
                         // Expression + Result box + Literal numeric slider
                         expression_section(app, ui, d, row, dock, inner_w, &current_expr, &result_text, has_error);
                         // Clickable Dependencies & Used by pills (NO × delete buttons)
@@ -142,11 +155,12 @@ fn expression_section(
 ) {
     let t = Tokens::get();
     let res_color = if has_error { t.form_error } else { t.form_ink };
+    let section_font = ui_kit::type_face::semibold(t.font_small);
 
     if dock == InspectorDock::Bottom {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_6;
-            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.expression")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.expression")).font(section_font).color(t.form_dim)));
             let mut expr_draft = current.to_owned();
             if row.read_only {
                 ui_kit::text(ui, &row.expression, ui_kit::Text::MonoInline);
@@ -169,7 +183,7 @@ fn expression_section(
             }
         });
     } else {
-        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.expression")).color(t.form_dim)));
+        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.expression")).font(section_font.clone()).color(t.form_dim)));
         let mut expr_draft = current.to_owned();
         if row.read_only {
             framed_readout(ui, inner_w, &row.expression, t.form_ink, false);
@@ -188,10 +202,10 @@ fn expression_section(
         // Result row: label on left, framed read-only evaluated value box aligned to right edge.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_8;
-            let label_w = 50.0;
+            let label_w = 54.0;
             ui.allocate_ui_with_layout(egui::vec2(label_w, t.control_height), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_min_width(label_w);
-                ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.result")).color(t.form_dim)));
+                ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.result")).font(section_font).color(t.form_dim)));
             });
             let box_w = (inner_w - label_w - t.space_8).max(96.0);
             framed_readout(ui, box_w, result_text, res_color, has_error);
@@ -225,17 +239,18 @@ fn dependency_section(
     select_feature_name: &mut Option<String>,
 ) {
     let t = Tokens::get();
+    let section_font = ui_kit::type_face::semibold(t.font_small);
     let expression = d.editing.get(&row.name).unwrap_or(&row.expression);
     let uses = reads(&app.session.doc, row, expression);
 
     if uses.is_empty() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_8;
-            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.dependencies")).color(t.form_dim)));
-            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.dependencies")).font(section_font.clone()).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).size(t.font_body).color(t.form_dim)));
         });
     } else {
-        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.dependencies")).color(t.form_dim)));
+        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.dependencies")).font(section_font.clone()).color(t.form_dim)));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
             ui.spacing_mut().item_spacing.y = t.space_4;
@@ -253,17 +268,17 @@ fn dependency_section(
     if row.readers.is_empty() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_8;
-            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.used_by")).color(t.form_dim)));
-            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.used_by")).font(section_font).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("None")).size(t.font_body).color(t.form_dim)));
         });
     } else {
-        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.used_by")).color(t.form_dim)));
+        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.used_by")).font(section_font).color(t.form_dim)));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
             ui.spacing_mut().item_spacing.y = t.space_4;
             for reader in &row.readers {
                 let (prefix, display) = match reader.strip_prefix("Feature:") {
-                    Some(feature) => (Some("▸"), feature),
+                    Some(feature) => (Some("↗"), feature),
                     None => (all.iter().find(|r| r.name == *reader).and_then(expression_badge).map(|(b, _)| b), reader.as_str()),
                 };
                 let chip = nav_pill(ui, prefix, display);
@@ -280,6 +295,38 @@ fn dependency_section(
     }
 }
 
+/// Middle-ellipsize `text` so its single-line galley fits within `max_text_w`, preserving both
+/// the leading prefix (`fx  horn.primary`) and the distinguishing leaf (`distance`).
+fn ellipsize_middle_galley(painter: &egui::Painter, text: &str, font: egui::FontId, color: egui::Color32, max_text_w: f32) -> Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_owned(), font.clone(), color);
+    if full.size().x <= max_text_w {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 6 {
+        return full;
+    }
+    let mut lo = 2usize;
+    let mut hi = chars.len() - 2;
+    let mut best: Option<Arc<egui::Galley>> = None;
+    while lo <= hi {
+        let keep = (lo + hi) / 2;
+        let left_n = (keep + 1) / 2;
+        let right_n = keep / 2;
+        let candidate: String = chars[..left_n].iter().chain(std::iter::once(&'…')).chain(chars[chars.len() - right_n..].iter()).collect();
+        let g = painter.layout_no_wrap(candidate, font.clone(), color);
+        if g.size().x <= max_text_w {
+            best = Some(g);
+            lo = keep + 1;
+        } else if keep == 0 {
+            break;
+        } else {
+            hi = keep - 1;
+        }
+    }
+    best.unwrap_or(full)
+}
+
 /// Clickable read-only navigation pill (`servo.width` or `fx  span`) with NO `×` delete button.
 fn nav_pill(ui: &mut egui::Ui, prefix: Option<&str>, name: &str) -> egui::Response {
     let t = Tokens::get();
@@ -287,20 +334,23 @@ fn nav_pill(ui: &mut egui::Ui, prefix: Option<&str>, name: &str) -> egui::Respon
         Some(p) => format!("{p}  {name}"),
         None => name.to_owned(),
     };
-    let font = egui::FontId::monospace(t.font_small);
-    let galley = ui.painter().layout_no_wrap(text.clone(), font, t.form_ink);
+    let font = egui::FontId::monospace(t.font_body);
     let pad_x = t.space_8;
-    let h = t.font_small + t.space_8;
-    let w = (galley.size().x + pad_x * 2.0).min(ui.available_width().max(48.0));
+    let max_pill_w = ui.available_width().max(64.0);
+    let max_text_w = (max_pill_w - pad_x * 2.0).max(28.0);
+    let galley = ellipsize_middle_galley(ui.painter(), &text, font, t.form_ink, max_text_w);
+    let h = (t.font_body + t.space_10).max(22.0);
+    let w = (galley.size().x + pad_x * 2.0).min(max_pill_w);
     let (rect, response) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
     if ui.is_rect_visible(rect) {
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
         let radius = (h * 0.5).round() as u8;
         let fill = if response.hovered() { t.selected_bg } else { t.panel };
         let stroke = if response.hovered() { t.form_primary } else { t.border };
         ui.painter().rect_filled(rect, radius, fill);
         ui.painter().rect_stroke(rect, radius, egui::Stroke::new(1.0, stroke), egui::StrokeKind::Inside);
-        let text_half = galley.size().y * 0.5;
-        let top = rect.center().y - text_half;
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        let top = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
         let left = rect.left() + pad_x;
         ui.painter().with_clip_rect(ui.clip_rect().intersect(rect.shrink2(egui::vec2(t.space_4, 0.0)))).galley(
             egui::pos2(left, top),
@@ -313,41 +363,24 @@ fn nav_pill(ui: &mut egui::Ui, prefix: Option<&str>, name: &str) -> egui::Respon
 
 fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row, inner_w: f32) {
     let t = Tokens::get();
-    ui.add(egui::Label::new(egui::RichText::new(tr!("Comment")).color(t.form_dim)));
+    ui.add(egui::Label::new(egui::RichText::new(tr!("Comment")).font(ui_kit::type_face::semibold(t.font_small)).color(t.form_dim)));
     if row.read_only || row.unnamed.is_some() {
         let shown = if row.comment.is_empty() { "—" } else { row.comment.as_str() };
         framed_readout(ui, inner_w, shown, t.form_dim, false);
     } else {
         let mut comment = d.comments.get(&row.name).unwrap_or(&row.comment).clone();
         let id = ui.make_persistent_id(("note", &row.name));
-        let frame = egui::Frame::new()
-            .fill(ui.visuals().extreme_bg_color)
-            .stroke(egui::Stroke::new(1.0, t.border))
-            .corner_radius(t.radius_sm)
-            .inner_margin(egui::Margin::symmetric(t.space_6 as i8, t.space_4 as i8));
-        let field = frame
-            .show(ui, |ui| {
-                ui.set_min_width((inner_w - t.space_12 - 2.0).max(80.0));
-                ui.add(
-                    egui::TextEdit::multiline(&mut comment)
-                        .id(id)
-                        .frame(egui::Frame::NONE)
-                        .hint_text(tr!("Comment"))
-                        .desired_rows(2)
-                        .desired_width((inner_w - t.space_16).max(80.0)),
-                )
-            })
-            .inner;
+        let (field, plain_enter_commit) = ui_kit::framed_comment_editor(ui, id, &mut comment, tr!("Comment"), inner_w, 2);
         crate::scenario::publish_target("params:wb:comment", field.rect);
         if field.changed() {
             d.comments.insert(row.name.clone(), comment.clone());
         }
-        let enter_commit = enter_for(ui, field.has_focus() || field.lost_focus());
+        let enter_commit = plain_enter_commit || enter_for(ui, field.has_focus() || field.lost_focus());
         if (field.lost_focus() || enter_commit) && comment != row.comment {
             redesign::edit_cell(app, ui.ctx(), d, row, "inspector", COMMENT, comment);
-            if enter_commit {
-                field.surrender_focus();
-            }
+        }
+        if enter_commit {
+            field.surrender_focus();
         }
     }
 }
@@ -355,10 +388,28 @@ fn comment_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
 fn properties_section(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, row: &Row) {
     let t = Tokens::get();
     ui.add_space(t.space_2);
-    let arrow = if d.workbench.properties_open { "▾" } else { "▸" };
-    let header_text = format!("{arrow} {}", tr!("parameters.inspector.properties"));
-    let toggle =
-        ui.add(egui::Button::new(egui::RichText::new(header_text).color(t.form_dim)).frame(false)).on_hover_cursor(egui::CursorIcon::PointingHand);
+    let label = tr!("parameters.inspector.properties");
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), ui_kit::type_face::semibold(t.font_small), t.form_dim);
+    let toggle_w = (t.form_section_icon_size + t.space_6 + galley.size().x + t.space_8).min(ui.available_width().max(80.0));
+    let (toggle_rect, _) = ui.allocate_exact_size(egui::vec2(toggle_w, t.control_height), egui::Sense::hover());
+    let toggle = ui
+        .interact(toggle_rect, ui.make_persistent_id(("inspector_props_toggle", &row.name)), egui::Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    if ui.is_rect_visible(toggle_rect) {
+        if toggle.hovered() {
+            ui.painter().rect_filled(toggle_rect, t.control_radius, t.hover);
+        }
+        let ink = if toggle.hovered() || toggle.has_focus() { t.form_ink } else { t.form_dim };
+        let icon_center = egui::pos2(toggle_rect.left() + t.form_section_icon_size * 0.5 + t.space_2, toggle_rect.center().y);
+        ui_kit::disclosure(ui.painter(), icon_center, d.workbench.properties_open, ink);
+        let text_galley = ui.painter().layout_no_wrap(label.to_owned(), ui_kit::type_face::semibold(t.font_small), ink);
+        let ppp = ui.ctx().pixels_per_point().max(0.5);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &text_galley);
+        let y = ((toggle_rect.center().y - text_galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        ui.painter().galley(egui::pos2(toggle_rect.left() + t.form_section_icon_size + t.space_6, y), text_galley, ink);
+    }
+    toggle.widget_info(|| egui::WidgetInfo::selected(egui::Role::DisclosureTriangle, true, d.workbench.properties_open, label));
+    ui.ctx().accesskit_node_builder(toggle.id, |node| node.set_expanded(d.workbench.properties_open));
     crate::scenario::publish_target("params:wb:properties_toggle", toggle.rect);
     let mut just_opened = false;
     if toggle.clicked() {

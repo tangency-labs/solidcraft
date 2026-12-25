@@ -512,6 +512,10 @@ pub(crate) fn close(app: &mut SolveApp) {
 /// Cancel before drawing the editors: egui has already blurred the focused TextEdit on Esc,
 /// and drawing it would apply its pending value through `lost_focus`.
 pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool {
+    if !app.home.open && app.params.is_some() && params::search_bar::dismiss_open_popup(ctx) {
+        app.esc_handled = true;
+        return true;
+    }
     if !app.home.open
         && let Some(d) = app.params.as_mut()
         && (d.group_name.is_some() || d.workbench.has_modal() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
@@ -676,7 +680,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let inspector_showing = d.workbench.inspector_enabled
         && d.redesign.compact.is_none()
         && d.workbench.inspected.as_ref().is_some_and(|n| all.iter().any(|r| r.name == *n));
-    let default_height = if inspector_showing { Some((t.control_height * 18.0).min(max_body_h)) } else { None };
+    let default_height = if inspector_showing { Some((auto_rows * t.control_height).max(t.control_height * 18.0).min(max_body_h)) } else { None };
     let clamped_height = chosen_height.map(|h| h.clamp(t.control_height * 5.0, max_body_h)).or(default_height);
     let panel = panel.body_height(clamped_height);
     let panel = panel.width(width);
@@ -1106,7 +1110,7 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     if let Some(meta) = &self.tree
                         && !self.d.redesign.narrow
                     {
-                        ui.add_space(10.0 + meta.depth.min(4) as f32 * t.space_14);
+                        ui.add_space(15.5 + meta.depth.min(6) as f32 * t.space_14);
                     }
                     let cell_y = ui.max_rect().y_range();
                     let row_hovered = crate::scenario::rect_of("dialog:table:parameters:viewport")
@@ -1287,7 +1291,9 @@ impl ui_kit::GridSource for ParamGrid<'_> {
             let t = solidcraft_theme::Tokens::get();
             let ppp = ui.ctx().pixels_per_point().max(0.5);
             let row_rect = response.rect;
-            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(row_rect));
+            let table_left = row_rect.left() - t.space_4;
+            let grip_bounds = egui::Rect::from_x_y_ranges(table_left..=row_rect.right(), row_rect.y_range());
+            let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(grip_bounds));
             let draggable = self.row(row).is_some_and(|r| self.can_drag(r));
             let row_hovered = response.hovered() || ui.ctx().pointer_hover_pos().is_some_and(|p| row_rect.contains(p));
             let show_grip = draggable
@@ -1297,11 +1303,11 @@ impl ui_kit::GridSource for ParamGrid<'_> {
                     || egui::DragAndDrop::has_payload_of_type::<ParameterDrag>(ui.ctx()));
             if show_grip {
                 let grip_color = if row_hovered || response.has_focus() { t.form_ink } else { t.text_dim };
-                params::tree_presenter::paint_drag_grip(&painter, row_rect, ppp, grip_color);
+                params::tree_presenter::paint_drag_grip(&painter, table_left, row_rect.center().y, ppp, grip_color);
             }
             params::tree_presenter::paint_row_tree_lines(ui, row_rect, meta, row + 1 >= self.rows.len());
             if draggable && let Some(r) = self.row(row) {
-                let in_grip = ui.ctx().pointer_interact_pos().is_some_and(|p| p.x <= row_rect.left() + 18.0 && row_rect.contains(p));
+                let in_grip = ui.ctx().pointer_interact_pos().is_some_and(|p| p.x <= table_left + 18.0 && grip_bounds.contains(p));
                 if in_grip && !response.dragged() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
                 }
@@ -1339,32 +1345,35 @@ fn build_highlighted_job(text: &str, font: egui::FontId, ink: egui::Color32, hig
     if pos < text.len()
         && let Some(seg) = text.get(pos..)
     {
-        job.append(seg, 0.0, normal);
+        job.append(seg, 0.0, normal.clone());
     }
     if job.sections.is_empty() {
-        job.append(text, 0.0, egui::TextFormat::simple(egui::FontId::monospace(t.font_label), ink));
+        job.append(text, 0.0, normal);
     }
     job.wrap.max_width = max_width.max(0.0);
     job.wrap.max_rows = 1;
     job
 }
 
-/// Draw a parameter Name cell with search-match highlighting, pixel-snapped alignment, and
-/// full-name + rename-hint tooltip when elided.
+/// Draw a parameter Name cell with search-match highlighting matching `ui_kit::name_cell_with_hint`'s
+/// exact proportional `medium(font_label)` font, `form_inset` horizontal padding, and `cap_ink_rise`
+/// vertical optical alignment so text never jumps on search.
 fn draw_highlighted_name_cell(ui: &mut egui::Ui, name: &str, highlights: &[String], hint: &str) -> egui::Response {
     let t = solidcraft_theme::Tokens::get();
     let avail = ui.available_size();
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(avail.x.max(1.0), t.control_height), egui::Sense::hover());
-    let font = egui::FontId::monospace(t.font_label);
-    let job = build_highlighted_job(name, font, t.form_ink, highlights, rect.width());
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(avail.x.max(1.0), ui_kit::row_height()), egui::Sense::hover());
+    let inset = t.form_inset;
+    let font = ui_kit::type_face::medium(t.font_label);
+    let job = build_highlighted_job(name, font, t.form_ink, highlights, (rect.width() - inset * 2.0).max(0.0));
     let galley = ui.fonts_mut(|f| f.layout_job(job));
     let elided = galley.elided;
     if ui.is_rect_visible(rect) {
         let ppp = ui.ctx().pixels_per_point().max(0.5);
-        let half_h = galley.rect.height() * 0.5;
-        let x = (rect.left() * ppp).round() / ppp;
-        let y = ((rect.center().y - half_h) * ppp).round() / ppp;
-        ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(egui::pos2(x, y), galley, t.form_ink);
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+        let x = ((rect.left() + inset) * ppp).round() / ppp;
+        let y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        let text_clip = rect.shrink2(egui::vec2(inset, 0.0));
+        ui.painter().with_clip_rect(ui.clip_rect().intersect(text_clip)).galley(egui::pos2(x, y), galley, t.form_ink);
     }
     let tip = if elided { format!("{name}\n{hint}") } else { hint.to_owned() };
     response.backing_on_hover_text(tip)
@@ -1388,17 +1397,17 @@ fn draw_expression_cell(
     if ui.is_rect_visible(control) {
         ui.painter().rect_filled(control, t.control_radius, t.input_fill());
         ui.painter().rect_stroke(control, t.control_radius, egui::Stroke::new(1.0, t.border.gamma_multiply(0.55)), egui::StrokeKind::Inside);
-        let mut text_left = control.left() + t.space_6;
+        let mut text_left = control.left() + t.space_8;
         if let Some((glyph, is_error)) = badge {
-            let pill_w = if glyph.len() >= 3 { 24.0 } else { 19.0 };
-            let pill_h = (t.font_small + 4.0).min(control.height() - 4.0);
+            let pill_w = if glyph.len() >= 3 { 26.0 } else { 20.0 };
+            let pill_h = (t.font_small + 5.0).min(control.height() - 4.0);
             let pill =
                 egui::Rect::from_min_size(egui::pos2(control.left() + t.space_4, control.center().y - pill_h * 0.5), egui::vec2(pill_w, pill_h));
             let (fill, ink) = if is_error { (t.form_error_fill, t.form_error) } else { (t.form_primary.gamma_multiply(0.18), t.form_primary) };
             if pill.right() < control.right() - t.space_8 {
                 ui.painter().rect_filled(pill, t.radius_sm, fill);
-                ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::monospace(t.font_small - 1.0), ink);
-                text_left = pill.right() + t.space_4;
+                ui.painter().text(pill.center(), egui::Align2::CENTER_CENTER, glyph, egui::FontId::monospace(t.font_small), ink);
+                text_left = pill.right() + t.space_6;
             }
         }
         let text_rect = egui::Rect::from_min_max(
@@ -1411,9 +1420,9 @@ fn draw_expression_cell(
         let galley = ui.fonts_mut(|f| f.layout_job(job));
         elided = galley.elided;
         let ppp = ui.ctx().pixels_per_point().max(0.5);
-        let half_h = galley.rect.height() * 0.5;
+        let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
         let x = (text_rect.left() * ppp).round() / ppp;
-        let y = ((text_rect.center().y - half_h) * ppp).round() / ppp;
+        let y = ((text_rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
         ui.painter().with_clip_rect(ui.clip_rect().intersect(text_rect)).galley(egui::pos2(x, y), galley, ink);
     }
     if elided {
@@ -1453,11 +1462,22 @@ struct NamedBand<'a> {
     rows: Vec<&'a Row>,
 }
 
+#[cfg(test)]
 fn named_bands<'a>(
     sections: &Sections<'a>,
     groups: &[solidcraft_engine::doc::UserParameterGroup],
     filtered: bool,
     draft_group: Option<Option<u64>>,
+) -> Vec<NamedBand<'a>> {
+    named_bands_with_pinned(sections, groups, filtered, draft_group, &[])
+}
+
+fn named_bands_with_pinned<'a>(
+    sections: &Sections<'a>,
+    groups: &[solidcraft_engine::doc::UserParameterGroup],
+    filtered: bool,
+    draft_group: Option<Option<u64>>,
+    pinned_groups: &[u64],
 ) -> Vec<NamedBand<'a>> {
     let mut bands = vec![
         NamedBand { depth: 0, key: "fav".into(), label: tr!("parameters.redesign.key").to_string(), rows: sections.favorites.clone() },
@@ -1478,10 +1498,13 @@ fn named_bands<'a>(
         }
     }
     if filtered {
-        // Retain the breadcrumb to each matching row (and any active inline add-row group) even if empty.
+        // Retain the breadcrumb to each matching row, active draft group, and explicitly filtered empty groups.
         let mut keep = std::collections::HashSet::new();
         if let Some(Some(gid)) = draft_group {
             keep.insert(gid);
+        }
+        for &gid in pinned_groups {
+            keep.extend(params::model::group_subtree_ids(groups, gid));
         }
         for group in groups.iter().rev() {
             if keep.contains(&group.id) || indices.get(&group.id).and_then(|i| bands.get(*i)).is_some_and(|b| !b.rows.is_empty()) {
@@ -1515,17 +1538,27 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     d.workbench.compact_table = !d.redesign.narrow && avail < params::layout::COMPACT_TABLE_WIDTH;
     d.workbench.wide = avail >= params::layout::TABLE_COMMENT_MIN_WIDTH;
     let named_bands_list = if d.redesign.view == redesign::View::Named { visible_bands(d, sections) } else { Vec::new() };
-    let tree_metas = if d.redesign.view == redesign::View::Named && !d.workbench.favorites {
+    let mut tree_metas = if d.redesign.view == redesign::View::Named && !d.workbench.favorites {
         params::tree_presenter::band_tree_meta(&named_bands_list)
     } else {
         Vec::new()
     };
+    if !tree_metas.is_empty() {
+        let recursive_stats = params::tree_presenter::compute_recursive_group_stats(&d.user_groups, &sections.users);
+        for (band, meta) in named_bands_list.iter().zip(&mut tree_metas) {
+            if let Some(gid) = group_id(&band.key) {
+                let (rec_total, rec_fx) = recursive_stats.get(&gid).copied().unwrap_or((band.rows.len(), 0));
+                meta.recursive_count = rec_total;
+                meta.recursive_formulas = rec_fx;
+            }
+        }
+    }
     let max_tree_depth = tree_metas.iter().map(|m| m.depth).max().unwrap_or(0);
     let right_split = d.workbench.dock == params::layout::InspectorDock::Right;
     let effective_name_floor = if d.redesign.narrow {
         name_floor.min(80.0)
     } else if right_split || d.workbench.compact_table {
-        name_floor.min(126.0)
+        name_floor.min((avail * 0.24).clamp(126.0, 210.0))
     } else {
         name_floor
     };
@@ -1548,9 +1581,10 @@ fn table(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sections: 
     ));
     let manual: Vec<Option<f32>> = ui.ctx().data_mut(|m| m.get_persisted(column_state)).unwrap_or_default();
     let layout: Vec<_> = columns.iter().enumerate().map(|(i, c)| c.layout(manual.get(i).copied().flatten())).collect();
+    let empty_note = if redesign::has_visible_pinned_group_band(d) { "" } else { tr!("manage.empty") };
     let table_rect = ui
         .scope(|ui| {
-            ui_kit::table_custom(ui, "parameters", &layout, tr!("manage.empty"), |ui, table| {
+            ui_kit::table_custom(ui, "parameters", &layout, empty_note, |ui, table| {
                 redesign::bulk(app, ui, d, all);
                 table.headers_resizable(ui, column_state, |ui, index| {
                     if cols.get(index) != Some(&NAME) {
@@ -1630,8 +1664,9 @@ fn band_at(
         _ if salt.starts_with("user-group:") => salt,
         _ => salt.strip_prefix("model:").unwrap_or(label),
     };
+    let published_count = tree_meta.as_ref().filter(|_| group.is_some()).map_or(rows.len(), |m| m.recursive_count);
     crate::scenario::publish_target(&format!("dialog:section:{section}"), response.rect);
-    crate::scenario::publish_count(&format!("dialog:table:parameters:group:{salt}:count"), rows.len() as f64);
+    crate::scenario::publish_count(&format!("dialog:table:parameters:group:{salt}:count"), published_count as f64);
     if !show_rows {
         return;
     }
@@ -2332,7 +2367,9 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                     submit |= enter_for(ui, focused_id.is_some());
                 }
                 redesign::USED if !order.contains(&COMMENT) && !d.redesign.narrow => {
-                    let response = ui_kit::expandable_cell_editor(ui, comment_id, &mut d.new_comment, "Comment", "param:new:comment");
+                    let hint = if ui.available_width() < 76.0 { "" } else { "Comment" };
+                    let response = ui_kit::expandable_cell_editor(ui, comment_id, &mut d.new_comment, hint, "param:new:comment")
+                        .backing_on_hover_text(solidcraft_ui_text::tr_label("Comment"));
                     comment_rect = response.rect;
                     crate::scenario::publish_handle("param:new:comment", response.rect.center());
                     left |= response.lost_focus();
@@ -7138,11 +7175,11 @@ mod tests {
         assert!(handle_at("param:pcb.width").is_none());
         assert!(rect_of("params:search:clear_all").is_some());
 
-        // Clear all restores Name mode, removes chips, and restores pre-search collapsed state on `servo.`.
+        // Clear all restores All omni-search mode, removes chips, and restores pre-search collapsed state on `servo.`.
         h.step(&json!({"click": {"handle": "params:search:clear_all"}})).unwrap();
         h.frames(4);
         let d = h.app.params.as_ref().unwrap();
-        assert_eq!(d.workbench.search_mode, params::SearchMode::Name);
+        assert_eq!(d.workbench.search_mode, params::SearchMode::All);
         assert!(d.filter.is_empty() && d.workbench.tag_filters.is_empty() && d.workbench.search_filters.is_empty());
         assert_eq!(d.bands.get(&format!("user-group:{servo}")), Some(&false), "clearing search restores prior collapse state");
         assert_eq!(count_of("params:groups:count"), Some(6.0));
@@ -7249,5 +7286,71 @@ mod tests {
         h.step(&json!({"click": {"handle": "params:wb:tag_reveal"}})).unwrap();
         h.frames(3);
         assert!(rect_of("params:wb:tag_input").is_some(), "clicking + Add tag reveals tag editor");
+    }
+
+    #[test]
+    fn gen3_1_1_name_mode_isolation_group_id_subtrees_and_recursive_counts() {
+        use crate::scenario::{count_of, handle_at};
+        let mut h = gen3_sheet();
+        let lite = h.app.run("parameters.group.create", json!({"name": "lite", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let lite_pcb =
+            h.app.run("parameters.group.create", json!({"name": "pcb", "parent": lite, "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let legacy = h.app.run("parameters.group.create", json!({"name": "Original (Legacy)"})).unwrap()["group"]["id"].as_u64().unwrap();
+        let legacy_lite =
+            h.app.run("parameters.group.create", json!({"name": "Lite PCB", "parent": legacy})).unwrap()["group"]["id"].as_u64().unwrap();
+        let empty_group = h.app.run("parameters.group.create", json!({"name": "EmptyHolder"})).unwrap()["group"]["id"].as_u64().unwrap();
+
+        h.app.run("parameters.add", json!({"name": "lite.pcb.width", "expression": "18 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "sensor_span", "expression": "lite.pcb.width + 4 mm"})).unwrap();
+        h.app.run("parameters.add", json!({"name": "legacy_board_w", "expression": "18 mm"})).unwrap();
+        h.app.run("parameters.group.assign", json!({"name": "legacy_board_w", "group": legacy_lite})).unwrap();
+        h.frames(5);
+
+        // 1. Recursive group counters report descendant totals on parent groups even when direct count is 0.
+        assert_eq!(count_of(&format!("dialog:table:parameters:group:user-group:{lite}:count")), Some(1.0));
+        assert_eq!(count_of(&format!("dialog:table:parameters:group:user-group:{lite_pcb}:count")), Some(1.0));
+        assert_eq!(count_of(&format!("dialog:table:parameters:group:user-group:{legacy}:count")), Some(1.0));
+
+        // 2. Default `All` omni-search matches across expressions, while explicit `Name` mode isolates to names only.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.search_mode = params::SearchMode::All;
+            d.filter = "lite.pcb".into();
+        }
+        h.frames(3);
+        assert!(handle_at("param:lite.pcb.width").is_some());
+        assert!(handle_at("param:sensor_span").is_some(), "All mode matches expression references (#9706)");
+        assert!(!h.app.params.as_ref().unwrap().workbench.index.expr_highlights().is_empty());
+
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.search_mode = params::SearchMode::Name;
+        }
+        h.frames(3);
+        assert!(handle_at("param:lite.pcb.width").is_some());
+        assert!(handle_at("param:sensor_span").is_none(), "Name mode must not match expression text");
+        assert!(h.app.params.as_ref().unwrap().workbench.index.expr_highlights().is_empty(), "Name mode must not highlight expressions");
+
+        // 3. `GroupId` subtree filter isolates `lite` from `Original (Legacy) / Lite PCB`, expands collapsed parent, and survives rename.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.clear_filters(&mut d.filter);
+            d.bands.insert(format!("user-group:{lite}"), false);
+            d.bands.insert(format!("user-group:{lite_pcb}"), false);
+            params::search_bar::expand_filtered_group_subtree(d, lite);
+            d.workbench.search_filters.push(params::SearchFilter::GroupId(lite));
+        }
+        h.frames(4);
+        assert!(handle_at("param:lite.pcb.width").is_some(), "selecting parent GroupId expands subtree and shows descendant rows");
+        assert!(handle_at("param:legacy_board_w").is_none(), "GroupId(lite) must not collide with Original (Legacy) / Lite PCB");
+
+        // Empty group filtered by GroupId remains visible as a group header rather than vanishing.
+        {
+            let d = h.app.params.as_mut().unwrap();
+            d.workbench.search_filters.clear();
+            d.workbench.search_filters.push(params::SearchFilter::GroupId(empty_group));
+        }
+        h.frames(4);
+        assert!(handle_at(&format!("params:user-group:{empty_group}")).is_some(), "explicitly filtered empty group band remains visible");
     }
 }

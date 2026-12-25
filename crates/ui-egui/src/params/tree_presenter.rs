@@ -10,14 +10,14 @@
 //! - Crisp half-pixel snapped `│ / ├─ / └─` tree guides and continuous `Name | Expression` divider.
 //! - Interactive draggable vertical (Right) and horizontal (Bottom) table/inspector splitters.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::json;
 use solidcraft_theme::Tokens;
 
 use super::super::*;
 use super::layout::{self, DEFAULT_WIDTH, InspectorDock, LayoutTier};
-use super::model::{Scope, row_kind, tab};
+use super::model::{Scope, SearchFilter, group_subtree_ids, row_kind, tab};
 use super::{actions, import_flow, inspector, search_bar, tags_ui};
 
 /// Drag payload for reordering sibling user parameter groups or reparenting via drag-and-drop.
@@ -29,7 +29,8 @@ struct GroupDrag {
     name: String,
 }
 
-/// Tree visual context computed per visible band so every row paints exact `│`, `├─`, `└─` lines.
+/// Tree visual context computed per visible band so every row paints exact `│`, `├─`, `└─` lines
+/// and every group band displays accurate recursive subtree counts even when collapsed.
 #[derive(Clone, Debug, Default)]
 pub(in crate::params_dialog) struct BandTreeMeta {
     pub depth: usize,
@@ -38,16 +39,39 @@ pub(in crate::params_dialog) struct BandTreeMeta {
     pub has_child_band_below: bool,
     /// For each ancestor level `0..depth`, whether a later band continues at that level (`│`).
     pub ancestor_continuing: Vec<bool>,
+    /// Total visible parameters in this group and all of its descendant subgroups.
+    pub recursive_count: usize,
+    /// Total visible formula parameters in this group and all of its descendant subgroups.
+    pub recursive_formulas: usize,
 }
 
 fn descendants_of(groups: &[solidcraft_engine::doc::UserParameterGroup], root: u64) -> HashSet<u64> {
-    let mut set = HashSet::from([root]);
-    for group in groups {
-        if group.parent.is_some_and(|p| set.contains(&p)) {
-            set.insert(group.id);
+    group_subtree_ids(groups, root).into_iter().collect()
+}
+
+/// Precompute `(recursive_total, recursive_formulas)` for every user parameter group ID from all
+/// currently visible user rows (`sections.users`), independent of group expand/collapse state.
+pub(in crate::params_dialog) fn compute_recursive_group_stats(
+    groups: &[solidcraft_engine::doc::UserParameterGroup],
+    user_rows: &[&Row],
+) -> HashMap<u64, (usize, usize)> {
+    let parent_by_id: HashMap<u64, Option<u64>> = groups.iter().map(|g| (g.id, g.parent)).collect();
+    let mut stats: HashMap<u64, (usize, usize)> = HashMap::with_capacity(groups.len());
+    for row in user_rows {
+        if row.source != "user" {
+            continue;
+        }
+        let is_fx = usize::from(matches!(row_kind(row), super::model::RowKind::Formula | super::model::RowKind::TextFormula));
+        let mut cursor = row.user_group;
+        for _ in 0..=groups.len() {
+            let Some(gid) = cursor else { break };
+            let entry = stats.entry(gid).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += is_fx;
+            cursor = parent_by_id.get(&gid).copied().flatten();
         }
     }
-    set
+    stats
 }
 
 pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<'a>) -> Vec<NamedBand<'a>> {
@@ -56,7 +80,16 @@ pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<
     }
     let filtered = d.workbench.filtered(&d.filter);
     let draft_group = d.adding.then_some(d.new_group);
-    let mut bands = named_bands(sections, &d.user_groups, filtered, draft_group);
+    let pinned_groups: Vec<u64> = d
+        .workbench
+        .search_filters
+        .iter()
+        .filter_map(|f| match f {
+            SearchFilter::GroupId(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let mut bands = named_bands_with_pinned(sections, &d.user_groups, filtered, draft_group, &pinned_groups);
     bands.retain(|b| b.key != "fav");
     let dims: Vec<_> = sections.users.iter().copied().filter(|r| r.source != "user").collect();
     if let Some(first) = bands.first_mut() {
@@ -77,14 +110,14 @@ pub(in crate::params_dialog) fn bands<'a>(d: &ParamsDialog, sections: &Sections<
             }
         }
     }
-    let keep_ungrouped_for_draft = draft_group == Some(None);
+    let keep_ungrouped = draft_group == Some(None) || d.workbench.search_filters.iter().any(|f| matches!(f, SearchFilter::Ungrouped));
     let mut closed = None;
     bands.retain(|b| {
         if closed.is_some_and(|depth| b.depth > depth) {
             return false;
         }
         closed = (d.bands.get(&b.key) == Some(&false)).then_some(b.depth);
-        !filtered || b.key != "user" || !b.rows.is_empty() || keep_ungrouped_for_draft
+        !filtered || b.key != "user" || !b.rows.is_empty() || keep_ungrouped
     });
     bands
 }
@@ -98,7 +131,8 @@ pub(in crate::params_dialog) fn band_tree_meta(bands: &[NamedBand<'_>]) -> Vec<B
     for (idx, band) in bands.iter().enumerate().rev() {
         let has_child_band_below = next_depth.is_some_and(|nd| nd > band.depth);
         let ancestor_continuing = (0..band.depth).map(|level| continuing.get(level).copied().unwrap_or(false)).collect();
-        out[idx] = BandTreeMeta { depth: band.depth, has_child_band_below, ancestor_continuing };
+        out[idx] =
+            BandTreeMeta { depth: band.depth, has_child_band_below, ancestor_continuing, recursive_count: band.rows.len(), recursive_formulas: 0 };
         continuing.truncate(band.depth);
         if band.depth > 0 {
             continuing.resize(band.depth, false);
@@ -186,6 +220,7 @@ pub(in crate::params_dialog) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d
     {
         d.workbench.scope = Scope::All;
     }
+    d.workbench.search_filters.retain(|f| !matches!(f, SearchFilter::GroupId(id) if !d.group_paths.contains_key(id)));
     let counts = d.workbench.index.tab_counts();
     let mut selected = tab(d);
     if header_row(app, ui, d, all, &counts, &mut selected) && redesign::finish_view_edit(app, ui.ctx(), d, all) {
@@ -264,15 +299,12 @@ fn show_io_dropdown(app: &mut SolveApp, ui: &mut egui::Ui, labelled: bool) {
             if hot {
                 ui.painter().rect_filled(rect, t.control_radius, t.hover);
             }
+            let ink = if hot { t.form_ink } else { t.form_dim };
             let icon_rect = egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_12, rect.center().y), egui::vec2(t.space_14, t.space_14));
-            ui_kit::icons::paint_ink(ui.painter(), icon_rect, "import_tray", if hot { t.form_ink } else { t.form_dim });
-            ui.painter().text(
-                egui::pos2(rect.right() - t.space_6, rect.center().y),
-                egui::Align2::CENTER_CENTER,
-                "▾",
-                egui::FontId::proportional(t.font_small),
-                if hot { t.form_ink } else { t.form_dim },
-            );
+            ui_kit::icons::paint_ink(ui.painter(), icon_rect, "import_tray", ink);
+            let chevron_rect =
+                egui::Rect::from_center_size(egui::pos2(rect.right() - t.space_8, rect.center().y), egui::vec2(t.space_10, t.space_10));
+            ui_kit::dropdown_indicator(ui.painter(), chevron_rect, ink);
         }
         resp.backing_on_hover_text(label)
     };
@@ -507,7 +539,7 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
     }
 
     let all_is_fresh = d.listed.as_ref().is_some_and(|((_, rev), _)| *rev == app.session.model_revision());
-    if all_is_fresh {
+    if all_is_fresh && (!d.redesign.selected.is_empty() || d.workbench.inspected.is_some()) {
         let visible_names: HashSet<&str> = if tab(d) == 2 {
             visible_dimension_names(app, d, sections)
         } else {
@@ -523,8 +555,14 @@ pub(in crate::params_dialog) fn body(app: &mut SolveApp, ui: &mut egui::Ui, d: &
         }
     }
 
+    let has_compact_fav_toggle =
+        d.redesign.view == redesign::View::Named && (d.workbench.favorites || all.iter().any(|r| redesign::named(r) && r.favorite));
+    let error_rows = all.iter().filter(|r| r.error.is_some()).count();
+    let bottom_chrome = (if has_compact_fav_toggle { t.control_height + t.space_8 } else { 0.0 })
+        + (error_rows.min(3) as f32 * (t.font_body + t.space_8))
+        + (if d.redesign.toast.is_some() { t.control_height + t.space_4 } else { 0.0 });
     let avail_w = (ui.available_width().min((ui.clip_rect().right() - ui.cursor().left() - t.space_12).max(240.0)) - 2.0).max(240.0);
-    let avail_h = ui.clip_rect().bottom() - ui.cursor().top() - t.space_12;
+    let avail_h = (ui.clip_rect().bottom() - ui.cursor().top() - t.space_12 - bottom_chrome).max(t.control_height * 5.0);
     let tier = layout::resolve_tier(avail_w, d.workbench.tier);
     d.workbench.tier = Some(tier);
 
@@ -611,12 +649,11 @@ fn snap_half(v: f32, ppp: f32) -> f32 {
     ((v * ppp).floor() + 0.5) / ppp
 }
 
-/// Paint the leftmost 6-dot `⋮⋮` drag grip inside `rect` (DPI-snapped & app-geometry safe).
-pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, rect: egui::Rect, ppp: f32, color: egui::Color32) {
-    let left = rect.left();
-    let mid_y = rect.center().y;
-    let x0 = snap_half(left + 3.0, ppp);
-    let x1 = snap_half(left + 6.0, ppp);
+/// Paint the leftmost 6-dot `⋮⋮` drag grip anchored to `table_left` (DPI-snapped & aligned across
+/// group headers and parameter rows).
+pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, table_left: f32, mid_y: f32, ppp: f32, color: egui::Color32) {
+    let x0 = snap_half(table_left + 4.5, ppp);
+    let x1 = snap_half(table_left + 7.5, ppp);
     for dy in [-3.6_f32, 0.0, 3.6] {
         let py = snap_half(mid_y + dy, ppp);
         painter.circle_filled(egui::pos2(x0, py), 1.2, color);
@@ -625,33 +662,36 @@ pub(in crate::params_dialog) fn paint_drag_grip(painter: &egui::Painter, rect: e
 }
 
 /// Paint crisp half-pixel snapped tree connector guide lines (`│`, `├─`, `└─`) on a parameter row
-/// inside its parent group band, aligned directly beneath the parent folder's disclosure chevron.
-pub(in crate::params_dialog) fn paint_row_tree_lines(ui: &egui::Ui, rect: egui::Rect, meta: &BandTreeMeta, is_last_row_in_band: bool) {
+/// inside its parent group band, aligned to `0.0 pt` beneath the parent folder's disclosure chevron.
+pub(in crate::params_dialog) fn paint_row_tree_lines(ui: &egui::Ui, row_rect: egui::Rect, meta: &BandTreeMeta, is_last_row_in_band: bool) {
     let t = Tokens::get();
-    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(rect));
-    let stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55));
+    // `Table::row_content` insets `row_rect` by `t.space_4` relative to `group_rect.left()`.
+    let table_left = row_rect.left() - t.space_4;
+    let clip_bounds = egui::Rect::from_x_y_ranges(table_left..=row_rect.right(), row_rect.y_range());
+    let painter = ui.painter().with_clip_rect(ui.clip_rect().intersect(clip_bounds));
+    let stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.58));
     let ppp = ui.ctx().pixels_per_point().max(0.5);
-    let left = rect.left();
-    let top = rect.top();
-    let bottom = rect.bottom();
-    let mid_y = snap_half(rect.center().y, ppp);
+    let top = row_rect.top();
+    let bottom = row_rect.bottom();
+    let mid_y = snap_half(row_rect.center().y, ppp);
+    let visual_depth = meta.depth.min(6);
     let step = t.space_14;
-    let origin = left + t.space_14;
+    let origin = table_left + t.space_16 + t.space_2;
 
-    // Continuing vertical `│` lines for outer ancestor groups.
-    for (level, &continuing) in meta.ancestor_continuing.iter().enumerate() {
-        if continuing {
+    // Continuing vertical `│` lines for outer ancestor groups (`0..visual_depth`).
+    for level in 0..visual_depth {
+        if meta.ancestor_continuing.get(level).copied().unwrap_or(false) {
             let gx = snap_half(origin + level as f32 * step, ppp);
             painter.vline(gx, top..=bottom, stroke);
         }
     }
 
     // Current group's trunk (`├─` for intermediate row or parent with subgroups below, `└─` for last).
-    let trunk_x = snap_half(origin + meta.depth as f32 * step, ppp);
+    let trunk_x = snap_half(origin + visual_depth as f32 * step, ppp);
     let continues_down = !is_last_row_in_band || meta.has_child_band_below;
     let end_y = if continues_down { bottom } else { mid_y };
     painter.vline(trunk_x, top..=end_y, stroke);
-    let tick_end = trunk_x + 9.5;
+    let tick_end = trunk_x + 6.5;
     painter.hline(trunk_x..=tick_end, mid_y, stroke);
 }
 
@@ -745,21 +785,21 @@ fn header_add_button_width(ui: &egui::Ui, style: HeaderAddStyle) -> f32 {
     match style {
         HeaderAddStyle::Full => {
             let label = tr!("parameters.tree.add_parameter");
-            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim).size().x;
-            text_w + t.space_12 + t.space_16 + t.space_4
+            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_body), t.form_dim).size().x;
+            text_w + t.space_12 + t.space_16 + t.space_6
         }
         HeaderAddStyle::Compact => {
             let label = tr!("parameters.tree.add_short");
-            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), t.form_dim).size().x;
-            text_w + t.space_12 + t.space_16 + t.space_4
+            let text_w = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_body), t.form_dim).size().x;
+            text_w + t.space_12 + t.space_16 + t.space_6
         }
-        HeaderAddStyle::IconOnly => (t.control_height - t.space_4).max(20.0),
+        HeaderAddStyle::IconOnly => (t.control_height - t.space_2).max(22.0),
     }
 }
 
 fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, salt: &str) -> egui::Response {
     let t = Tokens::get();
-    let h = (t.control_height - t.space_4).max(20.0);
+    let h = (t.control_height - t.space_2).max(22.0);
     let tip = tr!("parameters.tree.add_in_group");
     match style {
         HeaderAddStyle::IconOnly => {
@@ -785,9 +825,11 @@ fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, 
                 let icon_rect =
                     egui::Rect::from_center_size(egui::pos2(rect.left() + t.space_10, rect.center().y), egui::vec2(t.space_12, t.space_12));
                 ui_kit::icons::paint_ink(ui.painter(), icon_rect, "plus", ink);
-                let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_small), ink);
-                let half_h = galley.rect.height() * 0.5;
-                let text_pos = egui::pos2(icon_rect.right() + t.space_4, rect.center().y - half_h);
+                let ppp = ui.ctx().pixels_per_point().max(0.5);
+                let galley = ui.painter().layout_no_wrap(label.to_owned(), egui::FontId::proportional(t.font_body), ink);
+                let rise = egui::galley_cap_ink_rise(ui.painter(), &galley);
+                let y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+                let text_pos = egui::pos2(icon_rect.right() + t.space_4, y);
                 ui.painter().with_clip_rect(ui.clip_rect().intersect(rect)).galley(text_pos, galley, ink);
                 if resp.has_focus() {
                     ui.painter().rect_stroke(rect, t.control_radius, egui::Stroke::new(1.5, t.form_primary), egui::StrokeKind::Inside);
@@ -799,10 +841,13 @@ fn draw_header_add_button(ui: &mut egui::Ui, style: HeaderAddStyle, width: f32, 
     }
 }
 
-fn group_stats_tooltip(title: &str, rows: &[&Row], subgroup_count: usize) -> String {
-    let count = rows.len();
-    let formulas = rows.iter().filter(|r| matches!(row_kind(r), super::model::RowKind::Formula | super::model::RowKind::TextFormula)).count();
-    let mut parts = vec![title.to_owned(), format!("{count} {}", tr!("parameters.sheet.all").to_lowercase())];
+fn group_stats_tooltip(title: &str, total_count: usize, direct_count: usize, formulas: usize, subgroup_count: usize) -> String {
+    let mut parts = vec![title.to_owned()];
+    if subgroup_count > 0 && direct_count > 0 && direct_count < total_count {
+        parts.push(format!("{total_count} {} ({direct_count} direct)", tr!("parameters.sheet.all").to_lowercase()));
+    } else {
+        parts.push(format!("{total_count} {}", tr!("parameters.sheet.all").to_lowercase()));
+    }
     if formulas > 0 {
         parts.push(format!("{formulas} {}", tr!("parameters.sheet.formulas").to_lowercase()));
     }
@@ -812,7 +857,7 @@ fn group_stats_tooltip(title: &str, rows: &[&Row], subgroup_count: usize) -> Str
     parts.join(" · ")
 }
 
-/// Draw the `Ungrouped` folder row using `table.tree_group` with collapsed-only count pill,
+/// Draw the `Ungrouped` folder row using `table.tree_group` with count pill,
 /// group-stats tooltip, drop-to-ungroup, and right-aligned `+ Add Parameter`.
 pub(in crate::params_dialog) fn draw_ungrouped_band(
     app: &mut SolveApp,
@@ -827,8 +872,9 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
     let mut add_clicked = false;
     let style = header_add_style(ui.available_width());
     let add_w = header_add_button_width(ui, style);
-    let trail_w = add_w + t.space_4;
-    let tip = group_stats_tooltip(label, rows, 0);
+    let trail_w = add_w + t.space_6;
+    let formulas = rows.iter().filter(|r| matches!(row_kind(r), super::model::RowKind::Formula | super::model::RowKind::TextFormula)).count();
+    let tip = group_stats_tooltip(label, rows.len(), rows.len(), formulas, 0);
 
     let response = table.tree_group(
         ui,
@@ -836,8 +882,9 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
             key: "user",
             label,
             count: rows.len(),
-            show_count: !open,
+            show_count: true,
             depth: 0,
+            continuing_levels: &[],
             icon: "folder",
             colour_bar: None,
             preserve_case: true,
@@ -867,7 +914,7 @@ pub(in crate::params_dialog) fn draw_ungrouped_band(
 }
 
 /// Draw a user group folder band inside `ui_kit::Table` using `tree_group`, with hover/focus/
-/// reorder-mode `⋮⋮` drag grip, folder icon, collapsed-only count pill, stats tooltip,
+/// reorder-mode `⋮⋮` drag grip, folder icon, recursive count pill, stats tooltip,
 /// right-aligned `+ Add Parameter` and `…` buttons, context menu, parameter drop highlight,
 /// sibling drag-to-reorder (`parameters.group.reorder`), and drag-to-reparent.
 #[allow(clippy::too_many_arguments)]
@@ -888,23 +935,24 @@ pub(in crate::params_dialog) fn draw_user_group_band(
     let parent_id = group_meta.as_ref().and_then(|g| g.parent);
     let subgroup_count = d.user_groups.iter().filter(|g| g.parent == Some(id)).count();
     let path_title = d.group_paths.get(&id).map_or(label, String::as_str);
-    let tip = group_stats_tooltip(path_title, rows, subgroup_count);
+    let total_count = meta.recursive_count;
+    let tip = group_stats_tooltip(path_title, total_count, rows.len(), meta.recursive_formulas, subgroup_count);
     let mut open = *d.bands.entry(salt.to_owned()).or_insert(true);
     let mut quick_add_clicked = false;
     let mut menu_btn_response: Option<egui::Response> = None;
-    let btn_side = (t.control_height - t.space_4).max(20.0);
     let style = header_add_style(ui.available_width());
     let add_w = header_add_button_width(ui, style);
-    let trail_w = btn_side + add_w + t.space_8;
+    let trail_w = t.control_height + add_w + t.space_10;
 
     let response = table.tree_group(
         ui,
         ui_kit::TreeBand {
             key: salt,
             label,
-            count: rows.len(),
-            show_count: !open,
+            count: total_count,
+            show_count: true,
             depth: meta.depth,
+            continuing_levels: &meta.ancestor_continuing,
             icon: "folder",
             colour_bar: None,
             preserve_case: true,
@@ -935,14 +983,7 @@ pub(in crate::params_dialog) fn draw_user_group_band(
         response.hovered() || response.has_focus() || d.workbench.reorder_mode || egui::DragAndDrop::has_payload_of_type::<GroupDrag>(ui.ctx());
     if show_grip {
         let grip_color = if response.hovered() || response.has_focus() { t.form_ink } else { t.text_dim };
-        paint_drag_grip(&painter, response.rect, ppp, grip_color);
-    }
-    if meta.depth > 0 && meta.ancestor_continuing.get(meta.depth - 1) == Some(&true) {
-        let left = response.rect.left();
-        let bottom = response.rect.bottom();
-        let cy = snap_half(response.rect.center().y, ppp);
-        let gx = snap_half(left + t.space_14 + (meta.depth - 1) as f32 * t.space_14, ppp);
-        painter.vline(gx, cy..=bottom, egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55)));
+        paint_drag_grip(&painter, response.rect.left(), response.rect.center().y, ppp, grip_color);
     }
 
     // Allow dropping any dragged parameter onto this group header (`parameters.group.assign` / atomic rename).
@@ -1045,6 +1086,16 @@ fn show_group_menu(
         move_down.params = Some(json!({"group": id, "after": target}));
     }
 
+    let has_children = d.user_groups.iter().any(|g| g.parent == Some(id));
+    let has_namespace_members =
+        current.namespace && d.listed.as_ref().is_some_and(|(_, all)| all.iter().any(|r| r.source == "user" && r.user_group == Some(id)));
+    let mut delete_item = ui_kit::Item::action("delete", tr!("cmd.parameters.group.delete"), "delete").on_if(!has_children && !has_namespace_members);
+    if has_children {
+        delete_item.tip = Some(tr!("parameters.tree.delete_blocked_children").to_owned());
+    } else if has_namespace_members {
+        delete_item.tip = Some(tr!("parameters.tree.delete_blocked_namespace").to_owned());
+    }
+
     let items = [
         ui_kit::Item::action("add_param", tr!("parameters.tree.add_in_group"), "plus"),
         ui_kit::Item::action("child", tr!("parameters.hierarchy.child"), "folder"),
@@ -1053,7 +1104,7 @@ fn show_group_menu(
         ui_kit::Item::submenu("parent", tr!("parameters.hierarchy.move"), "folder", places),
         move_up,
         move_down,
-        ui_kit::Item::action("delete", tr!("cmd.parameters.group.delete"), "delete"),
+        delete_item,
     ];
     let picked = {
         let _names = solidcraft_ui_text::resolved_labels();

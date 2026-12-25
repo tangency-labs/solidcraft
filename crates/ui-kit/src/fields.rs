@@ -3321,6 +3321,80 @@ pub fn inline_name(ui: &mut Ui, rect: egui::Rect, id: egui::Id, value: &mut Stri
     response
 }
 
+/// Frameless single-line search text segment inside a composite search control (`rect`), with
+/// tokenised `font_label` typography, standard Cut/Copy/Paste context menu, and accessibility role.
+pub fn inline_search_input(ui: &mut Ui, rect: egui::Rect, id: egui::Id, value: &mut String, placeholder: &str) -> Response {
+    let t = Tokens::get();
+    let mut response = ui
+        .scope_builder(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::left_to_right(egui::Align::Center)), |ui| {
+            ui.set_clip_rect(ui.clip_rect().intersect(rect));
+            ui.spacing_mut().interact_size.y = rect.height();
+            let resp = ui.add_sized(
+                rect.size(),
+                egui::TextEdit::singleline(value)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
+                    .hint_text(placeholder)
+                    .margin(egui::Margin { left: t.space_8 as i8, right: t.space_4 as i8, top: 0, bottom: 0 })
+                    .font(egui::FontId::proportional(t.font_label))
+                    .clip_text(true)
+                    .text_color(t.form_ink),
+            );
+            resp.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), placeholder);
+                info.current_text_value = Some(value.clone());
+                info
+            });
+            resp
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINE);
+    response
+}
+
+/// Framed multi-line comment editor where `Shift+Enter` inserts a newline and plain `Enter`
+/// reports `committed_by_enter = true` without inserting a trailing line break.
+pub fn framed_comment_editor(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str, width: f32, rows: usize) -> (Response, bool) {
+    let t = Tokens::get();
+    let focused = ui.memory(|m| m.has_focus(id));
+    let enter = focused
+        && ui.input(|i| {
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                        if !modifiers.shift && !modifiers.alt && !modifiers.command && !modifiers.ctrl
+                )
+            })
+        });
+    let frame = egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .stroke(egui::Stroke::new(1.0, t.border))
+        .corner_radius(t.radius_sm)
+        .inner_margin(egui::Margin::symmetric(t.space_8 as i8, t.space_6 as i8));
+    let inner_w = (dimension(width) - t.space_16 - 2.0).max(80.0);
+    let mut response = frame
+        .show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.add(
+                egui::TextEdit::multiline(value)
+                    .id(id)
+                    .font(egui::FontId::proportional(t.font_body))
+                    .frame(egui::Frame::NONE)
+                    .hint_text(hint)
+                    .desired_rows(rows.max(1))
+                    .desired_width(inner_w)
+                    .text_color(t.form_ink)
+                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter)),
+            )
+        })
+        .inner;
+    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    publish(ui, &response, egui::Role::TextInput);
+    (response, enter)
+}
+
 /// The placement editor's content size, before its horizontal text margins and outer frame.
 /// Floating owners use the same measurement to place adjacent editors without overlap.
 pub fn placement_field_content_size(ui: &Ui, value: &str) -> egui::Vec2 {

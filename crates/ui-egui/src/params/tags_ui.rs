@@ -21,12 +21,8 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
 
     // Keep tag controls unobtrusive when neither this parameter nor the design uses tags yet.
     if row.tags.is_empty() && !doc_has_tags && !explicitly_shown {
-        let add_link = ui
-            .add(
-                egui::Button::new(egui::RichText::new(format!("+ {}", tr!("parameters.tags.add_placeholder"))).size(t.font_small).color(t.form_dim))
-                    .frame(false),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let add_label = format!("+ {}", tr!("parameters.tags.add_placeholder"));
+        let add_link = ui_kit::text_button(ui, &add_label, true).on_hover_cursor(egui::CursorIcon::PointingHand);
         crate::scenario::publish_target("params:wb:tag_reveal", add_link.rect);
         if add_link.clicked() {
             d.workbench.show_tag_editor_for = Some(row.name.clone());
@@ -37,12 +33,14 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
 
     let mut remove_tag: Option<String> = None;
     let id = ui.make_persistent_id(("inspector_tag_add", &row.name));
+    super::search_bar::prepare_popup_input(ui, id);
     let mut commit_tag: Option<String> = None;
     let was_empty = d.workbench.tag_input.is_empty();
+    let label_font = ui_kit::type_face::semibold(t.font_small);
     let response = if row.tags.is_empty() {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_8;
-            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).color(t.form_dim)));
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).font(label_font.clone()).color(t.form_dim)));
             let w = ui.available_width().max(80.0);
             ui.allocate_ui(egui::vec2(w, t.control_height), |ui| {
                 ui_kit::cell_editor(ui, id, &mut d.workbench.tag_input, tr!("parameters.tags.add_placeholder"), false)
@@ -51,7 +49,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
         })
         .inner
     } else {
-        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).color(t.form_dim)));
+        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).font(label_font).color(t.form_dim)));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
             ui.spacing_mut().item_spacing.y = t.space_2;
@@ -77,47 +75,48 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
     }
     crate::scenario::publish_target("params:wb:tag_input", response.rect);
 
-    if response.has_focus() {
-        let query = d.workbench.tag_input.trim().to_lowercase();
-        let existing_lower: Vec<String> = row.tags.iter().map(|t| t.to_lowercase()).collect();
-        let suggestions: Vec<String> = d
-            .workbench
-            .index
-            .doc_tags()
-            .iter()
-            .map(|(name, _)| name.clone())
-            .filter(|name| {
-                let lower = name.to_lowercase();
-                !existing_lower.contains(&lower) && (query.is_empty() || lower.contains(&query))
-            })
-            .take(8)
-            .collect();
-        if !suggestions.is_empty() {
-            let kind = tr!("parameters.tags.filter");
-            let color = t.form_ink;
-            let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
-            if let Some(picked) = ui_kit::popup_list(ui.ctx(), id.with("suggest"), response.rect, None, &options, "")
-                && let Some(chosen) = suggestions.get(picked)
-            {
-                commit_tag = Some(chosen.clone());
-            }
+    let query = d.workbench.tag_input.trim().to_lowercase();
+    let existing_lower: Vec<String> = row.tags.iter().map(|t| t.to_lowercase()).collect();
+    let suggestions: Vec<String> = d
+        .workbench
+        .index
+        .doc_tags()
+        .iter()
+        .map(|(name, _)| name.clone())
+        .filter(|name| {
+            let lower = name.to_lowercase();
+            !existing_lower.contains(&lower) && (query.is_empty() || lower.contains(&query))
+        })
+        .collect();
+    let popup_id = id.with("suggest");
+    let current_text = d.workbench.tag_input.clone();
+    if !suggestions.is_empty() {
+        let kind = tr!("parameters.tags.filter");
+        let color = t.form_ink;
+        let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
+        if let Some(picked) = super::search_bar::interactive_popup_list(ui, id, &response, popup_id, response.rect, &current_text, &options, "")
+            && let Some(chosen) = suggestions.get(picked)
+        {
+            commit_tag = Some(chosen.clone());
         }
-        if commit_tag.is_none() && enter_for(ui, true) {
-            let typed = d.workbench.tag_input.trim().to_owned();
-            if !typed.is_empty() {
-                commit_tag = Some(typed);
-            }
-        } else if was_empty && !row.tags.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)) {
-            let mut next = row.tags.clone();
-            next.pop();
-            d.error = app.run("parameters.tags.set", json!({"name": row.name, "tags": next})).err();
-            return;
-        }
-    } else if response.lost_focus() && enter_for(ui, true) {
+    } else {
+        let _ = super::search_bar::interactive_popup_list(ui, id, &response, popup_id, response.rect, &current_text, &[], "");
+    }
+
+    if commit_tag.is_none() && enter_for(ui, response.has_focus() || response.lost_focus()) {
         let typed = d.workbench.tag_input.trim().to_owned();
         if !typed.is_empty() {
             commit_tag = Some(typed);
         }
+    } else if response.has_focus()
+        && was_empty
+        && !row.tags.is_empty()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
+    {
+        let mut next = row.tags.clone();
+        next.pop();
+        d.error = app.run("parameters.tags.set", json!({"name": row.name, "tags": next})).err();
+        return;
     }
     if let Some(new_tag) = commit_tag {
         let mut next = row.tags.clone();
@@ -126,6 +125,7 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
             Ok(_) => {
                 d.error = None;
                 d.workbench.tag_input.clear();
+                super::search_bar::dismiss_popup_after_commit(ui.ctx(), id, popup_id, &d.workbench.tag_input);
             }
             Err(err) => {
                 d.error = Some(err);

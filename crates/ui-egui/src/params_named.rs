@@ -30,7 +30,7 @@ pub(super) struct State {
     prefix: String,
     /// Original key expressions while the compact editor is open.
     pub compact: Option<BTreeMap<String, String>>,
-    toast: Option<(u64, String)>,
+    pub(super) toast: Option<(u64, String)>,
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -182,19 +182,27 @@ pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_de
     all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
     if !order.contains(&MEASURES) {
         let narrow = !order.contains(&UNIT);
+        let compact = !narrow && !order.contains(&USED);
         if !narrow {
             // Reserve space inside STAR for the hover/focus `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
-            let star_gutter = (t.control_height + 10.0 + tree_depth.min(4) as f32 * t.space_14).min(78.0);
+            let star_gutter = (40.0 + tree_depth.min(6) as f32 * t.space_14).min(98.0);
             all[STAR] = all[STAR].clone().min_content_width(star_gutter);
         }
-        all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.05, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
-        all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 1.95, ui_kit::CellKind::Expression)
+        all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.45, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
+        all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 2.20, ui_kit::CellKind::Expression)
             .flex()
             .edit_on_click()
-            .min_content_width(if narrow { 72.0 } else { 116.0 });
-        // Keep numeric readouts like `27.0000` / `27.0000 mm` completely unclipped across widths.
-        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 92.0 } else { 72.0 });
-        all[USED] = all[USED].clone().min_content_width(42.0);
+            .min_content_width(if narrow {
+                72.0
+            } else if compact {
+                96.0
+            } else {
+                116.0
+            });
+        // Compact flex weight so calculated values fit cleanly without starving Name and Expression on wide monitors.
+        all[VALUE] =
+            ui_kit::GridColumn::new("value", "Value", 0.35, ui_kit::CellKind::ReadOnly).flex().min_content_width(if narrow { 92.0 } else { 76.0 });
+        all[USED] = all[USED].clone().min_content_width(48.0);
     }
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
 }
@@ -322,17 +330,23 @@ pub(super) fn suggestions(r: &Row) -> Vec<String> {
 
 pub(super) fn name_editor(app: &SolveApp, ui: &mut egui::Ui, r: &Row, id: egui::Id, text: &mut String, sheet: &params::State) -> ui_kit::CellEditor {
     let problem = validate_name(app, &r.name, &sheet.initial_name(&r.name, text), !named(r)).err();
+    if !named(r) {
+        params::search_bar::prepare_popup_input(ui, id);
+    }
     let response = ui_kit::cell_editor(ui, id, text, "Name", problem.is_some());
-    if !named(r) && response.has_focus() {
+    if !named(r) {
         let suggestions = suggestions(r);
         let kind = tr!("parameters.redesign.suggestions");
         let color = solidcraft_theme::Tokens::get().form_ink;
-        let options: Vec<_> = suggestions.iter().map(|text| ui_kit::PopupOption { text, detail: "", kind, color }).collect();
-        if let Some(index) = ui_kit::popup_list(
-            ui.ctx(),
+        let current_text = text.clone();
+        let options: Vec<_> = suggestions.iter().map(|s| ui_kit::PopupOption { text: s, detail: "", kind, color }).collect();
+        if let Some(index) = params::search_bar::interactive_popup_list(
+            ui,
+            id,
+            &response,
             id.with("suggestions"),
             response.rect,
-            None,
+            &current_text,
             &options,
             problem.as_deref().unwrap_or(tr!("parameters.redesign.name_hint")),
         ) && let Some(suggestion) = suggestions.get(index)
@@ -497,7 +511,10 @@ pub(super) fn other_uses(users: &Value) -> Vec<String> {
 /// instead, to follow a chain of parameters; Select All selects every reader's feature at once;
 /// uses the list cannot select are named under Other uses (#20879).
 pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, r: &Row) -> egui::Response {
-    let response = ui_kit::text(ui, &r.readers.len().to_string(), ui_kit::Text::Cell).interact(egui::Sense::click());
+    let cell_w = ui.available_width().max(24.0);
+    let text_response = ui_kit::text(ui, &r.readers.len().to_string(), ui_kit::Text::Cell);
+    let hit_rect = egui::Rect::from_min_size(text_response.rect.min, egui::vec2(cell_w.max(text_response.rect.width()), text_response.rect.height()));
+    let response = ui.interact(hit_rect, text_response.id.with("cell_hit"), egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("parameters.redesign.used_by")));
     let key = response.id.with(("readers", app.session.revision));
     if response.clicked()
@@ -554,9 +571,9 @@ pub(super) fn used_by(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         {
             if let Some(id) = reader_feature(app, reader) {
                 select_features(app, &[id]);
-            } else if app.session.doc.param(reader).is_some() {
-                d.filter = reader.clone();
-                d.reset_scroll = true;
+            } else if app.session.doc.param(reader).is_some() || app.session.doc.text_param(reader).is_some() {
+                let all_rows = d.listed.as_ref().map(|(_, rows)| rows.clone()).unwrap_or_default();
+                params::actions::navigate_to_parameter(d, &all_rows, reader);
             }
         }
     }
@@ -1039,10 +1056,31 @@ pub(super) fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsD
     }
 }
 
+/// True when the active filter explicitly pins an existing user group (`GroupId` / `Scope::Group`)
+/// or `Ungrouped` in the Groups view without additional non-group filters, so an empty pinned
+/// folder is already displayed in the table and should not also show `"No matching rows."`.
+pub(super) fn has_visible_pinned_group_band(d: &ParamsDialog) -> bool {
+    if d.redesign.view != View::Named || d.workbench.favorites {
+        return false;
+    }
+    if !d.filter.trim().is_empty() || d.workbench.chip != params::model::FilterChip::All || !d.workbench.tag_filters.is_empty() {
+        return false;
+    }
+    let only_group_pins = d.workbench.search_filters.iter().all(|f| {
+        matches!(f, params::model::SearchFilter::GroupId(id) if d.group_paths.contains_key(id)) || matches!(f, params::model::SearchFilter::Ungrouped)
+    });
+    if !only_group_pins {
+        return false;
+    }
+    let has_chip_pin = !d.workbench.search_filters.is_empty();
+    let has_scope_pin = matches!(d.workbench.scope, params::Scope::Group(id) if d.group_paths.contains_key(&id));
+    has_chip_pin || has_scope_pin
+}
+
 pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], filtered: &[&Row]) {
     let visible = filtered.iter().any(|r| named(r) == (d.redesign.view == View::Named));
     let is_filtered = d.workbench.filtered(&d.filter);
-    if !visible {
+    if !visible && !has_visible_pinned_group_band(d) {
         let key = match (d.redesign.view, !is_filtered) {
             (View::Named, true) => "parameters.redesign.empty_named",
             (View::Dimensions, true) => "parameters.redesign.empty_dimensions",

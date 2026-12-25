@@ -404,9 +404,11 @@ pub struct TreeBand<'a> {
     pub key: &'a str,
     pub label: &'a str,
     pub count: usize,
-    /// Whether to display the rounded count pill beside the group label (typically only when collapsed).
+    /// Whether to display the rounded count pill beside the group label.
     pub show_count: bool,
     pub depth: usize,
+    /// For each ancestor level `0..depth`, whether a sibling or descendant band continues below.
+    pub continuing_levels: &'a [bool],
     pub icon: &'a str,
     pub colour_bar: Option<egui::Color32>,
     pub preserve_case: bool,
@@ -805,7 +807,7 @@ impl<'a> Table<'a> {
         self.previous_row = None;
         self.group_has_rows |= band.count > 0;
         let t = Tokens::get();
-        let group_height = self.group_height();
+        let group_height = if self.is_compact() { self.group_height() } else { row_height() + t.space_4 };
         let (rect, _) = ui.allocate_exact_size(vec2(self.width(), group_height), egui::Sense::hover());
         let visible_right = (rect.left() + self.scroll_x + self.view_width).min(rect.right());
         let trail_w = band.trailing_width.max(0.0).min((visible_right - rect.left() - t.space_24).max(0.0));
@@ -831,21 +833,25 @@ impl<'a> Table<'a> {
         }
         let ppp = ui.ctx().pixels_per_point().max(0.5);
         let snap = |v: f32| ((v * ppp).floor() + 0.5) / ppp;
+        let visual_depth = band.depth.min(6);
         let step = t.space_14;
-        let tree_origin = rect.left() + t.space_14;
-        let guide_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.55));
-        for level in 0..band.depth {
+        // Shared card-left tree origin (`rect.left() + 18.0`) matching parameter rows (`row_rect.left() - space_4 + 18.0`).
+        let tree_origin = rect.left() + t.space_16 + t.space_2;
+        let chevron_x = tree_origin + visual_depth as f32 * step;
+        let guide_stroke = egui::Stroke::new(1.25, t.form_dim.gamma_multiply(0.58));
+        for level in 0..visual_depth {
             let gx = snap(tree_origin + level as f32 * step);
-            if level + 1 == band.depth {
+            let continues = band.continuing_levels.get(level).copied().unwrap_or(false);
+            if level + 1 == visual_depth {
                 let cy = snap(rect.center().y);
-                painter.vline(gx, rect.top()..=cy, guide_stroke);
-                painter.hline(gx..=(gx + step * 0.6), cy, guide_stroke);
-            } else {
+                let end_y = if continues { rect.bottom() } else { cy };
+                let tick_end = (chevron_x - t.space_6 - 1.0).max(gx);
+                painter.vline(gx, rect.top()..=end_y, guide_stroke);
+                painter.hline(gx..=tick_end, cy, guide_stroke);
+            } else if continues {
                 painter.vline(gx, rect.y_range(), guide_stroke);
             }
         }
-        let indent = band.depth as f32 * step;
-        let chevron_x = tree_origin + indent;
         let icon_rect = egui::Rect::from_center_size(egui::pos2(chevron_x, rect.center().y), vec2(t.space_12, t.space_12));
         super::disclosure(&painter, icon_rect.center(), *open, t.form_dim);
         let mut left = icon_rect.right() + t.space_4;
@@ -855,7 +861,7 @@ impl<'a> Table<'a> {
             left = folder.right() + t.space_6;
         }
         let mut format = if band.preserve_case {
-            egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_ink)
+            egui::TextFormat::simple(crate::type_face::semibold(t.font_label), t.form_ink)
         } else {
             let mut f = egui::TextFormat::simple(crate::type_face::bold(t.font_small), t.form_dim);
             f.extra_letter_spacing = t.font_small * t.font_section_tracking;
@@ -867,20 +873,22 @@ impl<'a> Table<'a> {
         let text = if band.preserve_case { band.label.to_owned() } else { band.label.to_uppercase() };
         let mut job = egui::text::LayoutJob::single_section(text, format);
         let count_galley =
-            band.show_count.then(|| painter.layout_no_wrap(band.count.to_string(), egui::FontId::proportional(t.font_panel), t.form_dim));
+            band.show_count.then(|| painter.layout_no_wrap(band.count.to_string(), crate::type_face::semibold(t.font_small), t.form_dim));
         let count_reserve = count_galley.as_ref().map_or(0.0, |g| g.size().x + t.space_12 + t.space_8);
         job.wrap.max_width = (trail_left - t.space_8 - count_reserve - left).max(0.0);
         job.wrap.max_rows = 1;
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         let label_width = galley.size().x;
-        let label_half = galley.size().y * 0.5;
-        painter.galley(egui::pos2(left, rect.center().y - label_half), galley, t.form_ink);
+        let rise = egui::galley_cap_ink_rise(&painter, &galley);
+        let label_y = ((rect.center().y - galley.size().y * 0.5 - rise) * ppp).round() / ppp;
+        painter.galley(egui::pos2(left, label_y), galley, t.form_ink);
         if let Some(count_galley) = count_galley {
             let count_width = count_galley.size().x + t.space_12;
+            let pill_h = t.space_16 + t.space_2;
             let pill =
-                egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - t.space_8), vec2(count_width, t.space_16));
+                egui::Rect::from_min_size(egui::pos2(left + label_width + t.space_8, rect.center().y - pill_h * 0.5), vec2(count_width, pill_h));
             if pill.right() <= trail_left {
-                painter.rect_filled(pill, (t.space_16 * 0.5).round() as u8, t.selected_bg);
+                painter.rect_filled(pill, (pill_h * 0.5).round() as u8, t.selected_bg);
                 painter.galley(crate::text::centred_in(&painter, &count_galley, pill.center()), count_galley, t.form_dim);
             }
         }
@@ -972,6 +980,10 @@ impl<'a> Table<'a> {
     }
 
     fn show_empty(&mut self, ui: &mut Ui) {
+        if self.empty.is_empty() {
+            self.empty_shown = true;
+            return;
+        }
         let t = Tokens::get();
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(t.space_12 as i8, t.space_4 as i8))

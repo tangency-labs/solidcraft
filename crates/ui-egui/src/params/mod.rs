@@ -23,7 +23,7 @@ pub(super) struct State {
     pub favorites: bool,
     pub scope: Scope,
     pub chip: FilterChip,
-    /// Active unified search mode (`Name` by default; restored to `Name` on clear-all).
+    /// Active unified search mode (`All` omni-search by default; restored to `All` on clear-all).
     pub search_mode: SearchMode,
     /// Active removable structured search filter chips (Group, Unit, Expr, Value, Comment, Deps, UsedBy).
     /// Tag chips live in `tag_filters` (preserving multi-tag AND/OR matching) and Type/Unused/Errors
@@ -104,7 +104,7 @@ impl Default for State {
             favorites: false,
             scope: Scope::All,
             chip: FilterChip::All,
-            search_mode: SearchMode::Name,
+            search_mode: SearchMode::All,
             search_filters: Vec::new(),
             tag_filters: BTreeSet::new(),
             tag_match_all: true,
@@ -172,10 +172,10 @@ impl State {
             || matches!(self.search_mode, SearchMode::Unused | SearchMode::Errors)
     }
 
-    /// Clear every active search filter, tag filter, chip, and reset mode back to `Name`.
+    /// Clear every active search filter, tag filter, chip, and reset mode back to `All`.
     pub fn clear_filters(&mut self, query: &mut String) {
         query.clear();
-        self.search_mode = SearchMode::Name;
+        self.search_mode = SearchMode::All;
         self.search_filters.clear();
         self.chip = FilterChip::All;
         self.tag_filters.clear();

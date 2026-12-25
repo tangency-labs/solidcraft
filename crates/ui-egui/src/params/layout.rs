@@ -31,8 +31,9 @@ pub(crate) const NARROW_EXIT_WIDTH: f32 = 604.0;
 /// Minimum table viewport width needed to keep the inline Comment column automatically alongside
 /// Unit and Used by without truncation (`Comment` always lives in the Contextual Inspector below this).
 pub(crate) const TABLE_COMMENT_MIN_WIDTH: f32 = 1150.0;
-/// Table width below which `Used by` moves out of the table into the inspector / row menu.
-pub(crate) const COMPACT_TABLE_WIDTH: f32 = 576.0;
+/// Table width below which `Used by` moves out of the table into the inspector / row menu so all
+/// remaining columns (`Name`, `Expression`, `Value`, `Unit`, `Actions …`) fit without right-edge clipping.
+pub(crate) const COMPACT_TABLE_WIDTH: f32 = 684.0;
 /// Table width below which `Unit` also moves out of the table into the inspector / row menu.
 pub(crate) const NARROW_TABLE_WIDTH: f32 = 520.0;
 
@@ -189,10 +190,10 @@ pub(super) fn compute_layout(
         LayoutPlan { tier, dock: InspectorDock::Right, table_width, table_height: total_h, inspector_width, inspector_height: total_h }
     } else {
         let gap = BOTTOM_SPLITTER_HEIGHT;
-        let min_table_h = (t.control_height * 4.0).min((total_h - gap) * 0.52).max(t.control_height * 2.5);
-        let min_inspector_h = (t.control_height * 3.8).min((total_h - min_table_h - gap).max(t.control_height * 2.5));
+        let min_table_h = (t.control_height * 4.0).min((total_h - gap) * 0.50).max(t.control_height * 2.5);
+        let min_inspector_h = (t.control_height * 4.2).min((total_h - min_table_h - gap).max(t.control_height * 2.5));
         let max_inspector_h = (total_h - min_table_h - gap).max(min_inspector_h);
-        let default_h = (total_h * 0.36).clamp(t.control_height * 4.4, t.control_height * 5.8).clamp(min_inspector_h, max_inspector_h);
+        let default_h = (total_h * 0.38).clamp(t.control_height * 4.8, t.control_height * 6.4).clamp(min_inspector_h, max_inspector_h);
         let inspector_height = custom_bottom_height.unwrap_or(default_h).clamp(min_inspector_h, max_inspector_h);
         let table_height = (total_h - inspector_height - gap).max(min_table_h);
         LayoutPlan { tier, dock: InspectorDock::Bottom, table_width: avail_width, table_height, inspector_width: avail_width, inspector_height }

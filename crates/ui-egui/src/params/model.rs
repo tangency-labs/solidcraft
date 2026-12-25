@@ -54,10 +54,14 @@ impl FilterChip {
     }
 }
 
-/// Active mode selected on the unified search bar (`[ Name ▾ | Search parameters… × ]`).
+/// Active mode selected on the unified search bar (`[ All ▾ | Search parameters… × ]`).
+///
+/// `SearchMode::All` is the default omni-search preserving cross-field search (`#9706`), while
+/// `SearchMode::Name` scopes matching and highlighting strictly to parameter names.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(in crate::params_dialog) enum SearchMode {
     #[default]
+    All,
     Name,
     Group,
     Tags,
@@ -73,11 +77,12 @@ pub(in crate::params_dialog) enum SearchMode {
 }
 
 impl SearchMode {
-    pub const CORE: [Self; 5] = [Self::Name, Self::Group, Self::Tags, Self::Type, Self::Expression];
+    pub const CORE: [Self; 6] = [Self::All, Self::Name, Self::Group, Self::Tags, Self::Type, Self::Expression];
     pub const EXTRA: [Self; 7] = [Self::Value, Self::Unit, Self::Comment, Self::Dependencies, Self::UsedBy, Self::Unused, Self::Errors];
 
     pub fn key(self) -> &'static str {
         match self {
+            Self::All => "all",
             Self::Name => "name",
             Self::Group => "group",
             Self::Tags => "tags",
@@ -96,6 +101,7 @@ impl SearchMode {
     /// Full localized mode label shown in the mode selector dropdown.
     pub fn label(self) -> &'static str {
         match self {
+            Self::All => tr!("ui.all"),
             Self::Name => solidcraft_ui_text::tr_label("Name"),
             Self::Group => tr!("parameters.inspector.group"),
             Self::Tags => tr!("parameters.tags.filter"),
@@ -123,7 +129,8 @@ impl SearchMode {
     /// Contextual placeholder shown inside the search text box for each mode.
     pub fn placeholder(self) -> &'static str {
         match self {
-            Self::Name => tr!("parameters.sheet.search"),
+            Self::All => tr!("parameters.sheet.search"),
+            Self::Name => tr!("parameters.search.placeholder_name"),
             Self::Group => tr!("parameters.search.placeholder_group"),
             Self::Tags => tr!("parameters.search.placeholder_tags"),
             Self::Type => tr!("parameters.search.placeholder_type"),
@@ -139,9 +146,29 @@ impl SearchMode {
     }
 }
 
+/// Collect `root` and every descendant user parameter group ID beneath `root` (order-independent).
+pub(in crate::params_dialog) fn group_subtree_ids(groups: &[solidcraft_engine::doc::UserParameterGroup], root: u64) -> BTreeSet<u64> {
+    let mut set = BTreeSet::from([root]);
+    let mut added = true;
+    while added {
+        added = false;
+        for g in groups {
+            if g.parent.is_some_and(|p| set.contains(&p)) && set.insert(g.id) {
+                added = true;
+            }
+        }
+    }
+    set
+}
+
 /// Removable structured filter chip combined with active tags, type filter, and live query text.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(in crate::params_dialog) enum SearchFilter {
+    /// Stable user parameter group ID filter (matches direct + descendant group memberships).
+    GroupId(u64),
+    /// Matches ungrouped user parameters (`user_group == None`).
+    Ungrouped,
+    /// Text-based group filter for model feature/sketch groups or typed group expressions.
     Group(String),
     Expression(String),
     Value(String),
@@ -152,8 +179,13 @@ pub(in crate::params_dialog) enum SearchFilter {
 }
 
 impl SearchFilter {
-    pub fn chip_text(&self) -> String {
+    pub fn chip_text(&self, group_paths: &BTreeMap<u64, String>) -> String {
         match self {
+            Self::GroupId(id) => {
+                let path = group_paths.get(id).map_or("?", String::as_str);
+                format!("{}: {path}", tr!("parameters.inspector.group"))
+            }
+            Self::Ungrouped => format!("{}: {}", tr!("parameters.inspector.group"), tr!("parameters.sheet.ungrouped")),
             Self::Group(v) => format!("{}: {v}", tr!("parameters.inspector.group")),
             Self::Expression(v) => format!("{}: {v}", tr!("parameters.search.mode_expr_short")),
             Self::Value(v) => format!("{}: {v}", solidcraft_ui_text::tr_label("Value")),
@@ -166,6 +198,8 @@ impl SearchFilter {
 
     pub fn handle_key(&self) -> String {
         match self {
+            Self::GroupId(id) => format!("group_id:{id}"),
+            Self::Ungrouped => "group:ungrouped".to_owned(),
             Self::Group(v) => format!("group:{}", v.to_lowercase()),
             Self::Expression(v) => format!("expr:{}", v.to_lowercase()),
             Self::Value(v) => format!("value:{}", v.to_lowercase()),
@@ -204,6 +238,8 @@ struct RowHaystack {
     tags_lower: Vec<String>,
     deps_lower: Vec<String>,
     readers_lower: Vec<String>,
+    user_group: Option<u64>,
+    is_user_source: bool,
     kind: RowKind,
     is_named: bool,
     is_text: bool,
@@ -244,6 +280,8 @@ impl RowHaystack {
             tags_lower: r.tags.iter().map(|t| t.to_lowercase()).collect(),
             deps_lower: deps.into_iter().map(|d| d.to_lowercase()).collect(),
             readers_lower: r.readers.iter().map(|reader| reader.strip_prefix("Feature:").unwrap_or(reader).to_lowercase()).collect(),
+            user_group: r.user_group,
+            is_user_source: r.source == "user",
             kind: row_kind(r),
             is_named: redesign::named(r),
             is_text: is_text_param(r),
@@ -271,15 +309,44 @@ impl RowHaystack {
             || self.tags_lower.iter().any(|tag| tag.contains(lower))
     }
 
-    fn matches_group(&self, default_label_lower: &str, lower: &str) -> bool {
+    fn matches_group_live(&self, default_label_lower: &str, lower: &str) -> bool {
         lower.is_empty()
             || self.group_path_lower.contains(lower)
             || (!default_label_lower.is_empty() && default_label_lower.contains(lower))
             || self.group_lower.contains(lower)
     }
 
+    /// Boundary-aware group path matcher for committed string group chips and `group:` tokens:
+    /// matches exact full path, subtree prefix (`"lite."` or `"lite / "`), exact path segment,
+    /// or model feature/sketch group (`self.group_lower`). Prevents `"lite"` from falsely matching
+    /// unrelated folder `"Original (Legacy) / Lite PCB"`.
+    fn matches_group_boundary(&self, default_label_lower: &str, lower: &str) -> bool {
+        let lower = lower.trim().trim_end_matches('.');
+        if lower.is_empty() {
+            return true;
+        }
+        if !default_label_lower.is_empty() && default_label_lower == lower {
+            return true;
+        }
+        if !self.group_path_lower.is_empty() {
+            if self.group_path_lower == lower
+                || self.group_path_lower.starts_with(&format!("{lower}."))
+                || self.group_path_lower.starts_with(&format!("{lower} / "))
+                || self.group_path_lower.split(" / ").flat_map(|part| part.split('.')).any(|seg| seg.trim() == lower)
+            {
+                return true;
+            }
+        }
+        !self.group_lower.is_empty() && (self.group_lower == lower || self.group_lower.contains(lower))
+    }
+
     fn matches_unit(&self, lower: &str) -> bool {
         lower.is_empty() || self.unit_lower.contains(lower) || self.unit_label_lower.contains(lower)
+    }
+
+    fn matches_unit_exact(&self, lower: &str) -> bool {
+        let lower = lower.trim();
+        lower.is_empty() || self.unit_lower == lower || self.unit_label_lower == lower || (lower == "none" && self.unit_lower.is_empty())
     }
 
     fn matches_tag(&self, lower: &str) -> bool {
@@ -307,15 +374,19 @@ impl RowHaystack {
             || (self.is_text && "text".contains(lower))
     }
 
-    fn matches_filter(&self, filter: &SearchFilter, default_label_lower: &str) -> bool {
+    fn matches_filter(&self, filter: &SearchFilter, default_label_lower: &str, group_subtrees: &BTreeMap<u64, BTreeSet<u64>>) -> bool {
         match filter {
-            SearchFilter::Group(v) => self.matches_group(default_label_lower, &v.to_lowercase()),
+            SearchFilter::GroupId(gid) => {
+                self.user_group.is_some_and(|ug| group_subtrees.get(gid).is_some_and(|set| set.contains(&ug)) || ug == *gid)
+            }
+            SearchFilter::Ungrouped => self.is_user_source && self.user_group.is_none(),
+            SearchFilter::Group(v) => self.matches_group_boundary(default_label_lower, &v.to_lowercase()),
             SearchFilter::Expression(v) => {
                 let lower = v.to_lowercase();
                 self.expr_lower.contains(&lower) || (!self.text_lower.is_empty() && self.text_lower.contains(&lower))
             }
             SearchFilter::Value(v) => self.value_lower.contains(&v.to_lowercase()),
-            SearchFilter::Unit(v) => self.matches_unit(&v.to_lowercase()),
+            SearchFilter::Unit(v) => self.matches_unit_exact(&v.to_lowercase()),
             SearchFilter::Comment(v) => self.comment_lower.contains(&v.to_lowercase()),
             SearchFilter::DependsOn(v) => {
                 let lower = v.to_lowercase();
@@ -338,8 +409,9 @@ impl RowHaystack {
         for token in tokens {
             let ok = match token {
                 QueryToken::Plain(t) => match mode {
-                    SearchMode::Name | SearchMode::Unused | SearchMode::Errors => self.matches_plain(default_label_lower, t),
-                    SearchMode::Group => self.matches_group(default_label_lower, t),
+                    SearchMode::All | SearchMode::Unused | SearchMode::Errors => self.matches_plain(default_label_lower, t),
+                    SearchMode::Name => self.matches_name(t),
+                    SearchMode::Group => self.matches_group_live(default_label_lower, t),
                     SearchMode::Tags => self.matches_tag(t),
                     SearchMode::Type => self.matches_type_text(t),
                     SearchMode::Expression => self.expr_lower.contains(t) || (!self.text_lower.is_empty() && self.text_lower.contains(t)),
@@ -349,6 +421,7 @@ impl RowHaystack {
                     SearchMode::Dependencies => self.deps_lower.iter().any(|dep| dep.contains(t)),
                     SearchMode::UsedBy => self.readers_lower.iter().any(|reader| reader.contains(t)),
                 },
+                QueryToken::Name(rest) => rest.is_empty() || self.matches_name(rest),
                 QueryToken::Formula(rest) => {
                     matches!(self.kind, RowKind::Formula | RowKind::TextFormula) && (rest.is_empty() || self.matches_plain(default_label_lower, rest))
                 }
@@ -357,7 +430,7 @@ impl RowHaystack {
                 QueryToken::Fav(rest) => self.favorite && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
                 QueryToken::Unused(rest) => self.unused && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
                 QueryToken::Err(rest) => self.has_error && (rest.is_empty() || self.matches_plain(default_label_lower, rest)),
-                QueryToken::Group(rest) => self.matches_group(default_label_lower, rest),
+                QueryToken::Group(rest) => self.matches_group_boundary(default_label_lower, rest),
                 QueryToken::Unit(rest) => self.matches_unit(rest),
                 QueryToken::Tag(rest) => self.matches_tag(rest),
                 QueryToken::Type(rest) => self.matches_type_text(rest),
@@ -412,6 +485,7 @@ impl RowHaystack {
 #[derive(Clone, Debug)]
 enum QueryToken {
     Plain(String),
+    Name(String),
     Formula(String),
     Literal(String),
     Text(String),
@@ -433,7 +507,9 @@ fn parse_query(raw: &str) -> Vec<QueryToken> {
     raw.split_whitespace()
         .map(|tok| {
             let lower = tok.to_lowercase();
-            if let Some(rest) = lower.strip_prefix("fx:").or_else(|| lower.strip_prefix("formula:")) {
+            if let Some(rest) = lower.strip_prefix("n:").or_else(|| lower.strip_prefix("name:")) {
+                QueryToken::Name(rest.to_owned())
+            } else if let Some(rest) = lower.strip_prefix("fx:").or_else(|| lower.strip_prefix("formula:")) {
                 QueryToken::Formula(rest.to_owned())
             } else if let Some(rest) = lower.strip_prefix("lit:") {
                 QueryToken::Literal(rest.to_owned())
@@ -478,13 +554,15 @@ fn collect_highlights(tokens: &[QueryToken], mode: SearchMode, extra: &[SearchFi
     for token in tokens {
         match token {
             QueryToken::Plain(t) if !t.is_empty() => match mode {
-                SearchMode::Name | SearchMode::Unused | SearchMode::Errors => {
+                SearchMode::All | SearchMode::Unused | SearchMode::Errors => {
                     name_terms.push(t.clone());
                     expr_terms.push(t.clone());
                 }
+                SearchMode::Name => name_terms.push(t.clone()),
                 SearchMode::Expression => expr_terms.push(t.clone()),
                 _ => {}
             },
+            QueryToken::Name(t) if !t.is_empty() => name_terms.push(t.clone()),
             QueryToken::Expr(t) if !t.is_empty() => expr_terms.push(t.clone()),
             QueryToken::Formula(t)
             | QueryToken::Literal(t)
@@ -592,6 +670,8 @@ pub(in crate::params_dialog) struct DisplayIndex {
     doc_param_names: Vec<String>,
     /// Unique reader names (parameters & features) for `Used by` autocomplete.
     doc_readers: Vec<String>,
+    /// Unique model feature/sketch group names for `Group` search on the `Dimensions` tab.
+    doc_model_groups: Vec<(String, usize)>,
     filter_key: Option<FilterKey>,
     visible_indices: Vec<usize>,
     /// Lowercase highlight terms active for `Name` and `Expression` cells.
@@ -626,11 +706,15 @@ impl DisplayIndex {
             self.haystacks = all.iter().map(|r| RowHaystack::from_row(doc, r, group_paths)).collect();
             let mut tag_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
             let mut unit_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
+            let mut model_group_counts: BTreeMap<String, (String, usize)> = BTreeMap::new();
             let mut readers_set: BTreeSet<String> = BTreeSet::new();
             let mut names = Vec::with_capacity(all.len());
             for row in all {
                 if row.unnamed.is_none() {
                     names.push(row.name.clone());
+                }
+                if !redesign::named(row) && !row.group.is_empty() {
+                    model_group_counts.entry(row.group.to_lowercase()).and_modify(|(_, c)| *c += 1).or_insert_with(|| (row.group.clone(), 1));
                 }
                 let ulabel = unit_label(&row.unit);
                 unit_counts.entry(ulabel.to_lowercase()).and_modify(|(_, c)| *c += 1).or_insert_with(|| (ulabel.to_owned(), 1));
@@ -646,10 +730,13 @@ impl DisplayIndex {
             doc_tags.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase())).then_with(|| a.0.cmp(&b.0)));
             let mut doc_units: Vec<(String, usize)> = unit_counts.into_values().collect();
             doc_units.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut doc_model_groups: Vec<(String, usize)> = model_group_counts.into_values().collect();
+            doc_model_groups.sort_by(|a, b| a.0.to_lowercase().cmp(&b.0.to_lowercase()).then_with(|| a.0.cmp(&b.0)));
             self.doc_tags = doc_tags;
             self.doc_units = doc_units;
             self.doc_param_names = names;
             self.doc_readers = readers_set.into_iter().collect();
+            self.doc_model_groups = doc_model_groups;
             self.base_key = Some(key.clone());
             self.filter_key = None;
             self.base_rebuilds = self.base_rebuilds.saturating_add(1);
@@ -674,6 +761,13 @@ impl DisplayIndex {
         self.expr_highlights = expr_hl;
 
         let ungrouped_lower = tr!("parameters.sheet.ungrouped").to_lowercase();
+        let user_groups = doc.map(|d| d.user_parameter_groups.groups()).unwrap_or(&[]);
+        let mut group_subtrees: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+        for f in &fk.extra {
+            if let SearchFilter::GroupId(gid) = f {
+                group_subtrees.entry(*gid).or_insert_with(|| group_subtree_ids(user_groups, *gid));
+            }
+        }
         self.visible_indices.clear();
         self.tab_counts = [0; 3];
         self.chip_counts = [[0; 6]; 3];
@@ -681,7 +775,7 @@ impl DisplayIndex {
         for (idx, (row, hay)) in all.iter().zip(&self.haystacks).enumerate() {
             let default_label = if row.source == "user" && row.user_group.is_none() { ungrouped_lower.as_str() } else { "" };
             if !hay.matches_tokens(&tokens, fk.mode, default_label)
-                || !fk.extra.iter().all(|f| hay.matches_filter(f, default_label))
+                || !fk.extra.iter().all(|f| hay.matches_filter(f, default_label, &group_subtrees))
                 || !hay.matches_tag_filters(&fk.tag_filters, fk.tag_match_all)
             {
                 continue;
@@ -735,6 +829,10 @@ impl DisplayIndex {
 
     pub fn doc_readers(&self) -> &[String] {
         &self.doc_readers
+    }
+
+    pub fn doc_model_groups(&self) -> &[(String, usize)] {
+        &self.doc_model_groups
     }
 
     pub fn name_highlights(&self) -> &[String] {
@@ -805,8 +903,14 @@ pub(in crate::params_dialog) fn matches_row(d: &ParamsDialog, r: &Row) -> bool {
     let tokens = parse_query(d.filter.trim());
     let ungrouped_lower = tr!("parameters.sheet.ungrouped").to_lowercase();
     let default_label = if r.source == "user" && r.user_group.is_none() { ungrouped_lower.as_str() } else { "" };
+    let mut group_subtrees: BTreeMap<u64, BTreeSet<u64>> = BTreeMap::new();
+    for f in &d.workbench.search_filters {
+        if let SearchFilter::GroupId(gid) = f {
+            group_subtrees.entry(*gid).or_insert_with(|| group_subtree_ids(&d.user_groups, *gid));
+        }
+    }
     hay.matches_tokens(&tokens, d.workbench.search_mode, default_label)
-        && d.workbench.search_filters.iter().all(|f| hay.matches_filter(f, default_label))
+        && d.workbench.search_filters.iter().all(|f| hay.matches_filter(f, default_label, &group_subtrees))
         && hay.matches_chip(d.workbench.chip)
         && hay.matches_tag_filters(&d.workbench.tag_filters, d.workbench.tag_match_all)
 }
