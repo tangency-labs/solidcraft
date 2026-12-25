@@ -1162,7 +1162,8 @@ pub enum ScaleAbout {
         /// The construction point or the middle of an edge `at` stands where its own part is placed,
         /// and is taken from there into the bodies' part (#39319). A Scale saved without it reads the
         /// point's coordinates as the bodies' own, which is another place when the two parts are
-        /// placed apart.
+        /// placed apart. With it, bodies of several parts are scaled as one where they stand;
+        /// without it, each by the same numbers in its own part.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         placed: bool,
     },

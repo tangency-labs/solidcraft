@@ -5292,16 +5292,16 @@ fn keep_scale_thread_records(before: &Feature, after: &mut Feature) {
     }
 }
 
-/// A Scale saved before it took a point from where its part is placed keeps reading it
-/// as it did through an edit or a redefine that keeps the point; another point is a new pick.
+/// A Scale keeps how it reads its point through an edit or a redefine that keeps the point: one
+/// saved before it took a point from where its part is placed reads it as it did. Another point is
+/// a new pick, read as a new Scale reads it.
 fn keep_scale_point_reading(before: &Feature, after: &mut Feature) {
     use solidcraft_doc::ScaleAbout::Pick;
-    if let (FeatureKind::Scale { about: Some(Pick { at: was, placed: false }), .. }, FeatureKind::Scale { about: Some(Pick { at, placed }), .. }) =
-        (&before.kind, &mut after.kind)
-        && at == was
-    {
-        *placed = false;
-    }
+    let FeatureKind::Scale { about: Some(Pick { at, placed }), .. } = &mut after.kind else { return };
+    *placed = match &before.kind {
+        FeatureKind::Scale { about: Some(Pick { at: was, placed }), .. } if was == at => *placed,
+        _ => super::features::scale_point_is_placed(at),
+    };
 }
 
 /// An old design's To, From and To2 picks keep their older reading (`pick_clamped`: moved clear of the

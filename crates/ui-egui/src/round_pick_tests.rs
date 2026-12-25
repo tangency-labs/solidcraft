@@ -454,6 +454,44 @@ fn a_point_field_leaves_a_sketch_point_on_another_copy() {
     }
 }
 
+/// #39319: a point picked in the middle of an edge stays the middle, however many more points wake
+/// before OK. 20 boxes 100 apart have 20 * 20 = 400 of them, 8 corners and 12 middles each; the
+/// window remembers 256.
+#[test]
+fn a_picked_edge_middle_is_kept_after_many_more_points_woke() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Box"})).unwrap();
+    for i in 1..=20 {
+        let more = json!({"corner": [100 * i, 0, 0], "length": 40, "width": 30, "height": 20, "operation": "new", "body_name": format!("More{i}")});
+        h.app.run("solid.box", more).unwrap();
+    }
+    h.frames(2);
+    let pivot = point_field(&mut h, "construct.plane.at_angle", "Pivot");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    let edge = crate::dialogs::edge_sel(&h.app.session, Vec3::new(10.0, 0.0, 20.0)).unwrap();
+    let middle = Vec3::new(20.0, 0.0, 20.0);
+    let sel = point_pick(&mut h, Some(&edge), &Hit::Vertex { body: "Box".into(), point: middle }).unwrap();
+    h.app.dialog.as_mut().unwrap().pick(&h.app.session, sel);
+    h.app.dialog.as_mut().unwrap().active = pivot;
+    let world = h.app.session.world_state().unwrap();
+    let edges = (1..=20).flat_map(|i| {
+        let body = format!("More{i}");
+        let mids: Vec<Vec3> = world.body(&body).unwrap().mesh().edges.iter().map(|e| crate::viewport::polyline_mid(e)).collect();
+        mids.into_iter().enumerate().map(move |(index, mid)| Hit::Edge { body: body.clone(), index, mid, point: mid })
+    });
+    let mut woken = 0;
+    for edge in edges.collect::<Vec<_>>() {
+        crate::snap_wake::update(&mut h.app, &[edge], false, None);
+        woken += usize::from(!h.app.viewport.woken.points.is_empty());
+    }
+    assert_eq!((woken, h.app.viewport.snapped.len()), (240, 256), "every edge woke its points");
+    let sent = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let kept = &sent[0].1["pivot"];
+    assert_eq!((&kept["type"], &kept["kind"], &kept["of"]["type"]), (&json!("snap"), &json!("middle"), &json!("edge")), "{kept}");
+}
+
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
 /// edit keeps the saved point until another is picked, and it goes with "Use axis direction only".
 #[test]

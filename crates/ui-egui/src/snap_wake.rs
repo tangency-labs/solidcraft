@@ -407,16 +407,24 @@ fn shown_rims(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
     }
 }
 
-/// How many woken points a dialog remembers (the oldest are forgotten first).
+/// How many woken points a dialog remembers (the oldest are forgotten first, but none that is
+/// picked in one of its fields: OK saves that as the point it is).
 const REMEMBERED: usize = 256;
 
 /// Remember points woken by `item`, for [`snapped`].
 fn remember(app: &mut SolveApp, item: &Sel, points: &[SnapPoint]) {
+    let fields = app.dialog.iter().flat_map(|d| &d.inputs);
+    let picked: Vec<Vec3> =
+        fields.flat_map(|i| &i.items).filter_map(|x| if let Sel::Vertex { point, .. } = x { Some(*point) } else { None }).collect();
     let seen = &mut app.viewport.snapped;
     seen.retain(|(_, p)| !points.iter().any(|q| q.at == p.at));
     seen.extend(points.iter().map(|p| (item.clone(), p.clone())));
-    let over = seen.len().saturating_sub(REMEMBERED);
-    seen.drain(..over);
+    let mut over = seen.len().saturating_sub(REMEMBERED);
+    seen.retain(|(_, p)| {
+        let forgotten = over > 0 && !picked.contains(&p.at);
+        over -= usize::from(forgotten);
+        !forgotten
+    });
 }
 
 /// The snap point picked at `at` while this dialog was open, and the item that woke it.
