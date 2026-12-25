@@ -105,3 +105,36 @@ fn a_box_tangent_to_a_bore_where_its_round_starts_saved_by_0_69_0_rebuilds_as_th
     assert_eq!(sound_body(&opened, want, "rebuilt"), (10, 24, 16));
     assert!(opened.execute("edit.undo", &json!({})).is_err(), "nothing was kept as saved");
 }
+
+/// Rings and upright cylinders whose walls touch the ring's outermost circle from inside to within
+/// 2e-6, combined. #40512: 0.72.0 built the cut and the intersection, and they were refused while a
+/// trace of the curves they meet in was kept off the point where they all but touch. #39228: the
+/// join was refused as one that lost the middle of the ring's seam. Each cylinder is turned about
+/// its own axis and then about the ring's, which moves the two seams.
+///
+/// The volumes are integrated without the kernel: at the distance `r` from the ring's axis the
+/// cylinder holds the arc `2 r acos((r² + c² - R²) / 2 r c)`, and both hold it from `z0` or the ring's
+/// lower side to `z1` or its upper side, whichever is nearer.
+#[test]
+fn cylinders_that_touch_an_edge_of_a_ring_from_inside_combine_with_it() {
+    #[rustfmt::skip]
+    let cases = [
+        ("cut", [11.124, 4.29], [12.1399981188905, 3.274, -3.901, 8.395], [74.16, 0.0], 3794.656563),
+        ("intersect", [11.124, 4.29], [12.1399981188905, 3.274, -3.901, 8.395], [74.16, 0.0], 246.496551),
+        ("join", [9.076, 2.371], [3.7299990263736835, 10.435, -1.381, 2.996], [215.11, 180.0], 1612.236062),
+    ];
+    for (op, [major, minor], [off, radius, low, height], [own, round], want) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.torus", json!({"center": [0, 0, 0], "major": major, "minor": minor, "operation": "new", "body_name": "A"}));
+        let base = [off, 0.0, low];
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": base, "axis": [0, 0, 1], "radius": radius, "height": height, "operation": "new", "body_name": "B"}),
+        );
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "angle": own, "origin": base}));
+        run(&mut s, "solid.move", json!({"bodies": ["B"], "axis": [0, 0, 1], "angle": round, "origin": [0, 0, 0]}));
+        run(&mut s, "solid.combine", json!({"target": "A", "tools": ["B"], "operation": op}));
+        sound_body(&s, want, &format!("{op} of a ring {major} / {minor}"));
+    }
+}
