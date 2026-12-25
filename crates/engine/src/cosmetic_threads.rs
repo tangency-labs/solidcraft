@@ -1,191 +1,176 @@
-//! Original schematic cylindrical hatching for evaluated cosmetic threads. The segments lie
-//! on the displayed triangles, so neither a separate cylinder nor a helical B-rep is needed.
-use solidcraft_geom::prelude::*;
+//! Original schematic cylindrical hatching for evaluated cosmetic threads: helical strokes that
+//! turn the way the thread does. The segments lie on the displayed triangles, so neither a
+//! separate cylinder nor a helical B-rep is needed.
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
+use cad_geom::helix_hatch::{HelixHatch, Wall, hatch_mesh};
 use cad_values::Vec3;
+use solidcraft_doc::thread_forms::ThreadHand;
 use solidcraft_doc::{ModelBody, ThreadInfo};
 use solidcraft_geom::Mesh;
 
-/// Shared upper bound for cosmetic strokes in one viewport/snapshot scene.
-pub const MAX_SCENE_SEGMENTS: usize = 65_536;
+/// The turns of thread a scene draws one by one. One with more draws every second turn, or every
+/// third and so on, on all its threads alike: each thread stays marked, only less densely. At
+/// Normal display quality a turn is about 32 segments, so this is some 500,000: 16 MB, and
+/// 1.6 ms a frame on a GTX 1650 (2019, entry level).
+const SCENE_TURNS: f64 = 16_384.0;
 
-/// Shared scene limits, including unsuccessful inspections. Camera-only frames reuse the
-/// viewport's existing scene cache; scene rebuilds cannot restart this budget for each body.
-pub struct Budget {
-    work: usize,
-    strokes: usize,
+/// The most turns one thread draws: a two-metre rod at a pitch of half a millimetre. It keeps a
+/// pitch near zero from taking the scene's turns from every other thread.
+const THREAD_TURNS: f64 = 4_096.0;
+
+/// The most segments a scene gets, whatever its meshes: a guard against running out of memory,
+/// several times what [`SCENE_TURNS`] comes to.
+pub const MAX_SCENE_SEGMENTS: usize = 1 << 21;
+
+/// The cosmetic threads of one scene: which body each is on, and how densely they are drawn.
+///
+/// The density comes from all the threads of the design, shown or not, and from nothing else:
+/// hiding a part, moving the camera and dragging a part (the still and the moving parts are drawn
+/// as two scenes) leave every stroke where it was.
+pub struct Markings<'a> {
+    by_body: HashMap<&'a str, Vec<&'a ThreadInfo>>,
+    /// Every how many turns a stroke is drawn.
+    every: f64,
+    left: usize,
 }
 
-impl Default for Budget {
-    fn default() -> Self {
-        Self { work: 500_000, strokes: MAX_SCENE_SEGMENTS }
+impl<'a> Markings<'a> {
+    pub fn new(threads: &'a [ThreadInfo]) -> Self {
+        let mut by_body: HashMap<&str, Vec<&ThreadInfo>> = HashMap::new();
+        let mut turns = 0.0;
+        for t in threads.iter().filter(|t| drawable(t)) {
+            by_body.entry(t.body.as_str()).or_default().push(t);
+            turns += (t.end - t.start) / spacing(t, 1.0) * hands(t.hand).len() as f64;
+        }
+        Self { by_body, every: (turns / SCENE_TURNS).ceil().max(1.0), left: MAX_SCENE_SEGMENTS }
+    }
+
+    /// Whether the body called `name` has a thread to mark. Ask before asking for its mesh.
+    pub fn marks(&self, name: &str) -> bool {
+        self.left > 0 && self.by_body.contains_key(name)
+    }
+
+    /// `body`'s strokes, on the triangles of `mesh`: the mesh it is shown with, or the strokes
+    /// fight the surface for the same pixels. They are depth tested and cut by a section as edges
+    /// are. A schematic marking, not the manufactured thread's profile.
+    pub fn segments(&mut self, body: &ModelBody, mesh: &Mesh) -> Vec<(Vec3, Vec3)> {
+        let Some(threads) = self.by_body.get(body.name.as_str()).filter(|_| !body.body.is_mesh()) else { return Vec::new() };
+        let mut hatches: Vec<HelixHatch> = threads.iter().flat_map(|t| hatches(t, self.every)).collect();
+        let out = hatch_mesh(mesh, &mut hatches, |face| face_wall(body, face), self.left);
+        self.left -= out.len();
+        out.into_iter().map(|[a, b]| (a.into(), b.into())).collect()
     }
 }
 
-impl Budget {
-    pub fn available(&self) -> bool {
-        self.work > 0 && self.strokes > 0
-    }
-    fn spend(&mut self, n: usize) -> bool {
-        if n > self.work {
-            self.work = 0;
-            return false;
-        }
-        self.work -= n;
-        self.strokes > 0
-    }
-    /// Bounded preflight before requesting a body's potentially refined display mesh.
-    pub fn has_thread(&mut self, name: &str, threads: &[ThreadInfo]) -> bool {
-        for t in threads {
-            if !self.spend(1) {
-                return false;
-            }
-            if t.body == name {
-                return true;
-            }
-        }
-        false
-    }
+/// A stroke's ends as a window draws them.
+pub type Stroke = [[f32; 3]; 2];
+
+/// The strokes of the bodies in a window's scene, kept for its next one: dragging a section or
+/// changing a colour builds the scene again, and no stroke moves.
+#[derive(Clone, Default)]
+pub struct Strokes(Arc<Mutex<HashMap<usize, Kept>>>);
+
+/// One body's strokes, by the address of the mesh they lie on, which is held so its address stays
+/// its own.
+struct Kept {
+    mesh: Arc<Mesh>,
+    /// What they were made from besides the mesh.
+    threads: Vec<ThreadInfo>,
+    every: f64,
+    strokes: Arc<Vec<Stroke>>,
+    /// Whether a scene has asked for them since the last [`Strokes::prune`].
+    used: bool,
 }
 
-/// Depth-tested, section-clippable strokes. Use the same mesh as the visible surface to avoid
-/// fighting a different tessellation. There are at most 32 bands and 32,768 segments per call.
-/// This is a schematic marking, not a representation of the manufactured thread profile.
-pub fn segments(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo]) -> Vec<(Vec3, Vec3)> {
-    segments_with_budget(body, mesh, threads, &mut Budget::default())
-}
-
-/// Generate one body's strokes, charging all inspections and emitted segments to the scene.
-pub fn segments_with_budget(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo], budget: &mut Budget) -> Vec<(Vec3, Vec3)> {
-    let mut out = Vec::new();
-    // Spread a readable schematic density across ordinary assemblies before hitting a hard
-    // scene cap. A large set of fine-pitch threads need not consume the budget on its first
-    // few occurrences. This is deliberately independent of camera motion and scene caching.
-    let bands = (768.0 / threads.len().max(1) as f64).clamp(4.0, 32.0);
-    if body.body.is_mesh() {
-        return out;
-    }
-    for t in threads {
-        if !budget.spend(1) {
-            return out;
-        }
-        if t.body != body.name {
-            continue;
-        }
-        let length = t.end - t.start;
-        if !t.axis_point.is_finite()
-            || !t.axis.is_finite()
-            || !length.is_finite()
-            || length <= 0.0
-            || !t.start.is_finite()
-            || !t.pitch.is_finite()
-            || t.pitch <= 0.0
-            || !t.major_diameter.is_finite()
-            || t.major_diameter <= 0.0
-            || !t.radius.is_finite()
-            || t.radius <= 0.0
+impl Strokes {
+    /// `body`'s strokes in the scene of `markings` ([`Markings::segments`]), made the first time.
+    pub fn of(&self, markings: &mut Markings, body: &ModelBody, mesh: &Arc<Mesh>) -> Arc<Vec<Stroke>> {
+        let key = Arc::as_ptr(mesh) as usize;
+        let threads = markings.by_body.get(body.name.as_str()).map(Vec::as_slice).unwrap_or_default();
+        if let Ok(mut map) = self.0.lock()
+            && let Some(kept) = map.get_mut(&key)
+            && Arc::ptr_eq(&kept.mesh, mesh)
+            && kept.every == markings.every
+            && kept.threads.iter().eq(threads.iter().copied())
+            && kept.strokes.len() < markings.left
         {
-            continue;
+            kept.used = true;
+            markings.left -= kept.strokes.len();
+            return kept.strokes.clone();
         }
-        let seed = if t.axis.x.abs() < 0.9 { Vec3::X } else { Vec3::Y };
-        let Some(u) = t.axis.cross(seed).normalized() else { continue };
-        let tilt = 0.18 * t.radius;
-        let spacing = t.pitch.max((length + 2.0 * tilt) / bands);
-        let tolerance = (t.radius * 1e-6).max(1e-7);
-        let mut faces = HashMap::new();
-        for (tri, face) in mesh.triangles.iter().zip(&mesh.tri_face) {
-            if !budget.spend(1) || out.len() >= 32_768 {
-                return out;
-            }
-            let matched = if let Some(found) = faces.get(face) {
-                *found
-            } else {
-                // face_surface traverses to `face`; charge that traversal too. No unbounded
-                // face collection or full-mesh scan occurs before the budget is checked.
-                if !budget.spend((*face as usize).saturating_add(1)) {
-                    return out;
-                }
-                let surface = solidcraft_kernel::guard("cosmetic thread surface", || Ok(solidcraft_kernel::face_surface(&body.body, *face as usize)))
-                    .ok()
-                    .flatten();
-                let found = match surface {
-                    Some(solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
-                        let offset = origin - t.axis_point;
-                        axis.dot(t.axis).abs() > 1.0 - 1e-6
-                            && (offset - t.axis * offset.dot(t.axis)).len() < tolerance
-                            && (radius - t.radius).abs() < tolerance
-                    }
-                    _ => false,
-                };
-                faces.insert(*face, found);
-                found
-            };
-            if !matched {
-                continue;
-            }
-            let Some(points) = mesh.tri(tri) else { continue };
-            let [a, b, c] = points;
-            let center = (a + b + c) / 3.0 - t.axis_point;
-            let radial = center - t.axis * center.dot(t.axis);
-            // Mesh winding distinguishes a bore from a shaft without rescanning the entire
-            // mesh for every cylindrical face.
-            let inward = (b - a).cross(c - a).dot(radial) < 0.0;
-            if inward != t.internal {
-                continue;
-            }
-            // Tilt bands across the placed cylindrical wall. The world-axis seed can change
-            // their schematic orientation after rotation; it never changes their surface.
-            let phase = points.map(|p| {
-                let v = p - t.axis_point;
-                (v.dot(t.axis) - t.start + 0.18 * v.dot(u)) / spacing
-            });
-            // A long face can extend far beyond a short threaded interval. Restrict the
-            // candidate bands before the loop so its budget never hides that interval.
-            let lo = phase.into_iter().fold(f64::INFINITY, f64::min).max(-tilt / spacing).ceil();
-            let hi = phase.into_iter().fold(f64::NEG_INFINITY, f64::max).min((length + tilt) / spacing).floor();
-            if !lo.is_finite() || !hi.is_finite() || lo.abs() > 1e9 || hi.abs() > 1e9 {
-                continue;
-            }
-            for band in (lo as i64..=hi as i64).take(64) {
-                if !budget.spend(1) || out.len() >= 32_768 {
-                    return out;
-                }
-                let mut hits = Vec::with_capacity(2);
-                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-                    let (Some(&a), Some(&b), Some(&fa), Some(&fb)) = (points.get(i), points.get(j), phase.get(i), phase.get(j)) else { continue };
-                    let level = band as f64;
-                    if (fa <= level && fb > level) || (fb <= level && fa > level) {
-                        hits.push(a + (b - a) * ((level - fa) / (fb - fa)));
-                    }
-                }
-                if let [a, b] = hits.as_slice()
-                    && let Some(pair) = trim(*a, *b, t)
-                {
-                    out.push(pair);
-                    budget.strokes -= 1;
-                }
-            }
+        let threads = threads.iter().map(|t| (*t).clone()).collect();
+        let strokes: Arc<Vec<Stroke>> = Arc::new(markings.segments(body, mesh).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect());
+        // Strokes the scene's limit cut short are not this body's in another scene.
+        if markings.left > 0
+            && let Ok(mut map) = self.0.lock()
+        {
+            map.insert(key, Kept { mesh: mesh.clone(), threads, every: markings.every, strokes: strokes.clone(), used: true });
+        }
+        strokes
+    }
+
+    /// Let go of the strokes no scene has asked for since the last call. Undo steps hold the meshes
+    /// of earlier states, so a mesh still in use somewhere does not mean its strokes are.
+    pub fn prune(&self) {
+        if let Ok(mut map) = self.0.lock() {
+            map.retain(|_, kept| std::mem::take(&mut kept.used));
         }
     }
-    out
 }
 
-fn trim(a: Vec3, b: Vec3, t: &ThreadInfo) -> Option<(Vec3, Vec3)> {
-    let z = (a - t.axis_point).dot(t.axis);
-    let dz = (b - a).dot(t.axis);
-    let (mut lo, mut hi) = (0.0f64, 1.0f64);
-    if dz.abs() < 1e-12 {
-        if z < t.start || z > t.end {
-            return None;
-        }
-    } else {
-        let p = (t.start - z) / dz;
-        let q = (t.end - z) / dz;
-        lo = lo.max(p.min(q));
-        hi = hi.min(p.max(q));
+/// `body`'s strokes in a scene with these `threads`.
+pub fn segments(body: &ModelBody, mesh: &Mesh, threads: &[ThreadInfo]) -> Vec<(Vec3, Vec3)> {
+    Markings::new(threads).segments(body, mesh)
+}
+
+/// Whether a thread's record can be drawn: one saved without its wall's radius has 0 there.
+fn drawable(t: &ThreadInfo) -> bool {
+    let positive = |v: f64| v.is_finite() && v > 0.0;
+    t.axis_point.is_finite()
+        && t.axis.is_finite()
+        && t.start.is_finite()
+        && positive(t.end - t.start)
+        && [t.pitch, t.major_diameter, t.radius].into_iter().all(positive)
+}
+
+/// How far apart along the axis a thread's strokes are when every `every`th turn is drawn: at 1
+/// the pitch, or more where that gives over [`THREAD_TURNS`].
+fn spacing(t: &ThreadInfo, every: f64) -> f64 {
+    t.pitch.max((t.end - t.start) / THREAD_TURNS) * every
+}
+
+/// The senses a thread's strokes turn in, 1 for a right hand: such a thread rises as it turns
+/// anticlockwise about its axis, as a modelled one is cut (`eval_thread`). "Both" draws the two
+/// crossing.
+fn hands(hand: ThreadHand) -> &'static [f64] {
+    match hand {
+        ThreadHand::Right => &[1.0],
+        ThreadHand::Left => &[-1.0],
+        ThreadHand::Both => &[1.0, -1.0],
     }
-    (hi > lo).then(|| (a + (b - a) * lo, a + (b - a) * hi))
+}
+
+/// A thread's strokes, one hatch for each hand. There is one interleaved stroke per start, each
+/// rising `starts` spacings a turn: with the spacing at the pitch, the thread's own lead. A thread
+/// takes 1 to 8 starts; a saved record past that is held to 64.
+fn hatches(t: &ThreadInfo, every: f64) -> impl Iterator<Item = HelixHatch> {
+    let starts = f64::from(t.starts.clamp(1, 64));
+    hands(t.hand).iter().filter_map(move |hand| HelixHatch::new(wall(t), t.internal, [t.start, t.end], spacing(t, every), hand * starts))
+}
+
+fn wall(t: &ThreadInfo) -> Wall {
+    Wall { point: t.axis_point.into(), axis: t.axis.vec().into(), radius: t.radius }
+}
+
+/// The cylinder face `face` of `body` lies on. Another surface is no thread's wall any more.
+fn face_wall(body: &ModelBody, face: u32) -> Option<Wall> {
+    let surface = solidcraft_kernel::guard("cosmetic thread surface", || Ok(solidcraft_kernel::face_surface(&body.body, face as usize)));
+    match surface.ok().flatten()? {
+        solidcraft_kernel::FaceSurface::Cylinder { origin, axis, radius } => Some(Wall { point: origin.into(), axis: axis.vec().into(), radius }),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -194,9 +179,143 @@ mod tests {
     use super::*;
     use crate::Session;
     use serde_json::json;
+    use solidcraft_geom::prelude::*;
 
     fn run(s: &mut Session, command: &str, params: serde_json::Value) {
         s.execute(command, &params).unwrap();
+    }
+
+    /// How many strokes turn right-handed and how many left-handed about the world z line
+    /// through `centre`: a stroke from `a` to `b` turns anticlockwise seen from +z by the sign of
+    /// the z part of (a - centre) x (b - centre), and rises by b.z - a.z. A right-hand stroke
+    /// rises as it turns anticlockwise, whichever way the thread's axis points. Strokes that
+    /// barely turn or rise are left out.
+    fn hands_about_z(lines: &[(Vec3, Vec3)], centre: [f64; 2]) -> (usize, usize) {
+        let (mut right, mut left) = (0, 0);
+        for (a, b) in lines {
+            let (ax, ay, bx, by) = (a.x - centre[0], a.y - centre[1], b.x - centre[0], b.y - centre[1]);
+            let turn = (ax * by - ay * bx) / (cad_geom::det::hypot(ax, ay) * cad_geom::det::hypot(bx, by));
+            let rise = b.z - a.z;
+            if turn.abs() < 1e-9 || rise.abs() < 1e-9 {
+                continue;
+            }
+            if turn * rise > 0.0 { right += 1 } else { left += 1 }
+        }
+        (right, left)
+    }
+
+    /// The strokes wind the way the thread turns, on a shaft and in a bore alike, so a thread
+    /// reads as its own hand from every side: right, left, or both crossing. A flat tilted ring
+    /// rose on one side and fell on the other, so it had as many strokes of each hand. Each part
+    /// is also turned upside down, so the threads' axes point both ways along z.
+    #[test]
+    fn cosmetic_strokes_turn_the_way_the_thread_does_on_shafts_and_in_bores() {
+        let mut axes = Vec::new();
+        for internal in [false, true] {
+            for turned in [false, true] {
+                for hand in ["right", "left", "both"] {
+                    let mut s = Session::default();
+                    let face = if internal {
+                        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Part"}));
+                        run(&mut s, "solid.hole", json!({"position":[10,10,10],"diameter":5,"direction":[0,0,-1]}));
+                        json!([12.5, 10, 5])
+                    } else {
+                        run(&mut s, "solid.cylinder", json!({"radius":3,"height":10,"body_name":"Part"}));
+                        json!([3, 0, 5])
+                    };
+                    run(&mut s, "solid.thread", json!({"face":face,"designation":"M6","hand":hand}));
+                    if turned {
+                        run(&mut s, "solid.move", json!({"bodies":["Part"],"axis":[1,0,0],"angle":"180 deg"}));
+                    }
+                    let st = s.world_state().unwrap();
+                    let body = &st.bodies[0];
+                    assert_eq!(st.threads.len(), 1);
+                    let t = &st.threads[0];
+                    axes.push(t.axis.z);
+                    let (right, left) = hands_about_z(&segments(body, &body.mesh(), &st.threads), [t.axis_point.x, t.axis_point.y]);
+                    let case = format!("internal={internal} turned={turned} hand={hand} axis={:?}: {right} right, {left} left", t.axis);
+                    match hand {
+                        "right" => assert!(right > 20 && left == 0, "{case}"),
+                        "left" => assert!(left > 20 && right == 0, "{case}"),
+                        _ => assert!(right > 20 && left > 20, "{case}"),
+                    }
+                }
+            }
+        }
+        assert!(axes.iter().any(|z| *z > 0.5) && axes.iter().any(|z| *z < -0.5), "{axes:?}");
+    }
+
+    /// A thread of one start draws one helical line, and a thread of several starts as many
+    /// interleaved lines: along the shaft the lines are a band spacing apart, and each rises its
+    /// lead, the starts times that spacing, in a turn. Measured on the strokes in world terms:
+    /// the spacing where they cross a half-plane through the axis (a radian round from x, off the
+    /// mesh's seam), and the rise per turn from each
+    /// stroke's change in z over its change in angle about z.
+    #[test]
+    fn cosmetic_strokes_draw_one_line_per_start() {
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2).copied().unwrap()
+        };
+        for starts in [1u32, 2, 3, 5] {
+            for hand in ["right", "left"] {
+                let mut s = Session::default();
+                run(&mut s, "solid.cylinder", json!({"radius":5,"height":30,"body_name":"Part"}));
+                run(&mut s, "solid.thread", json!({"face":[5,0,15],"designation":"M10","hand":hand,"starts":starts}));
+                let st = s.world_state().unwrap();
+                assert_eq!(st.threads[0].starts, starts);
+                let body = &st.bodies[0];
+                let lines = segments(body, &body.mesh(), &st.threads);
+                let mut crossings = Vec::new();
+                let mut leads = Vec::new();
+                let (sn, cs) = cad_geom::det::sin_cos(1.0);
+                for (a, b) in &lines {
+                    // across the half-plane: the side is the z part of dir x p, dir = (cs, sn, 0)
+                    let (sa, sb) = (cs * a.y - sn * a.x, cs * b.y - sn * b.x);
+                    if cs * a.x + sn * a.y > 0.0 && (sa < 0.0) != (sb < 0.0) {
+                        crossings.push(a.z + (b.z - a.z) * sa / (sa - sb));
+                    }
+                    let turn = cad_geom::det::atan2(a.x * b.y - a.y * b.x, a.x * b.x + a.y * b.y);
+                    if turn.abs() > 1e-3 {
+                        leads.push((b.z - a.z) / turn * std::f64::consts::TAU);
+                    }
+                }
+                crossings.sort_by(f64::total_cmp);
+                let spacing = median(crossings.windows(2).map(|w| w[1] - w[0]).collect());
+                let lead = median(leads);
+                let lines_per_turn = lead.abs() / spacing;
+                let case = format!("starts={starts} hand={hand}: spacing {spacing}, lead {lead}, {} crossings", crossings.len());
+                assert!(crossings.len() > 10, "{case}");
+                // M10 is 1.5 mm a pitch; 30 mm of thread is within 32 bands, so the spacing is the pitch
+                assert!((spacing - 1.5).abs() < 1e-3, "{case}");
+                assert!((lines_per_turn - f64::from(starts)).abs() < 0.02, "{case}");
+                assert_eq!(lead > 0.0, hand == "right", "{case}");
+            }
+        }
+    }
+
+    /// A mirrored copy of a body with a right-hand tapped hole has a left-hand thread (#30981),
+    /// and its strokes turn left-handed while the original's still turn right-handed.
+    #[test]
+    fn a_mirrored_bodys_strokes_turn_the_other_way() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[0,0,0],"body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6"}));
+        run(&mut s, "solid.mirror", json!({"bodies":["Plate"],"plane":"YZ"}));
+        let st = s.world_state().unwrap();
+        assert_eq!(st.threads.len(), 2);
+        for body in &st.bodies {
+            let thread = st.threads.iter().find(|t| t.body == body.name).unwrap();
+            let mirrored = body.name != "Plate";
+            assert_eq!(thread.hand, if mirrored { ThreadHand::Left } else { ThreadHand::Right }, "{}", body.name);
+            let centre = [if mirrored { -10.0 } else { 10.0 }, 10.0];
+            let (right, left) = hands_about_z(&segments(body, &body.mesh(), &st.threads), centre);
+            if mirrored {
+                assert!(left > 20 && right == 0, "{}: {right} right, {left} left", body.name);
+            } else {
+                assert!(right > 20 && left == 0, "{}: {right} right, {left} left", body.name);
+            }
+        }
     }
 
     #[test]
@@ -226,8 +345,163 @@ mod tests {
         }
     }
 
+    /// Which of the `threads` on `body` the strokes `lines` are on: for each stroke the thread
+    /// whose axis is nearest.
+    fn marked(lines: &[(Vec3, Vec3)], body: &str, threads: &[ThreadInfo]) -> std::collections::BTreeSet<usize> {
+        lines
+            .iter()
+            .filter_map(|(a, b)| {
+                let mid = (*a + *b) / 2.0;
+                let away = |t: &ThreadInfo| {
+                    let v = mid - t.axis_point;
+                    (v - t.axis * v.dot(t.axis)).len()
+                };
+                let on = threads.iter().enumerate().filter(|(_, t)| t.body == body);
+                on.min_by(|(_, s), (_, t)| away(s).total_cmp(&away(t))).map(|(i, _)| i)
+            })
+            .collect()
+    }
+
+    /// The heights at which the strokes cross the half-plane through the z line at `centre` a
+    /// radian round from x (off the mesh's seam), rising.
+    fn crossings(lines: &[(Vec3, Vec3)], centre: [f64; 2]) -> Vec<f64> {
+        let (sn, cs) = cad_geom::det::sin_cos(1.0);
+        let mut at: Vec<f64> = lines
+            .iter()
+            .filter_map(|(a, b)| {
+                let (ax, ay, bx, by) = (a.x - centre[0], a.y - centre[1], b.x - centre[0], b.y - centre[1]);
+                let (sa, sb) = (cs * ay - sn * ax, cs * by - sn * bx);
+                (cs * ax + sn * ay > 0.0 && (sa < 0.0) != (sb < 0.0)).then(|| a.z + (b.z - a.z) * sa / (sa - sb))
+            })
+            .collect();
+        at.sort_by(f64::total_cmp);
+        at
+    }
+
+    /// Every tapped hole of a part is marked over its whole depth, however many there are
+    /// (#36120: of these 100, 14 were).
     #[test]
-    fn many_occurrences_have_matching_metadata_and_share_work_and_output_limits() {
+    fn every_tapped_hole_of_a_part_is_marked() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":110,"width":110,"height":10,"corner":[0,0,0],"body_name":"Plate"}));
+        run(&mut s, "solid.hole", json!({"position":[10,10,10],"direction":[0,0,-1],"thread":"M6","name":"Tap"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Tap"],"dir1":[1,0,0],"count1":10,"spacing1":10,"dir2":[0,1,0],"count2":10,"spacing2":10}),
+        );
+        let st = s.world_state().unwrap();
+        assert_eq!((st.bodies.len(), st.threads.len()), (1, 100));
+        let body = &st.bodies[0];
+        let lines = segments(body, &body.mesh(), &st.threads);
+        assert_eq!(marked(&lines, &body.name, &st.threads).len(), 100);
+        // M6 is 1 mm a pitch, so a hole 10 mm deep has 10 turns, or 11 with one at each end
+        for t in &st.threads {
+            let own: Vec<_> =
+                lines.iter().filter(|(a, _)| (a.x - t.axis_point.x).abs() < 4.0 && (a.y - t.axis_point.y).abs() < 4.0).copied().collect();
+            let turns = crossings(&own, [t.axis_point.x, t.axis_point.y]).len();
+            assert!((10..=11).contains(&turns), "{:?}: {turns} turns", t.axis_point);
+        }
+    }
+
+    /// A long thread has a stroke at every pitch, as a short one has: 100 mm of M6 (1 mm a
+    /// pitch), which had 32 strokes over 3 mm apart. A longer face has none past the thread.
+    #[test]
+    fn a_long_thread_has_a_stroke_at_every_pitch() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":150}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,75],"designation":"M6","length":100,"from":[3,0,0]}));
+        let st = s.world_state().unwrap();
+        let body = &st.bodies[0];
+        let at = crossings(&segments(body, &body.mesh(), &st.threads), [0.0, 0.0]);
+        assert!((100..=101).contains(&at.len()), "{}", at.len());
+        assert!(at.windows(2).all(|w| (w[1] - w[0] - 1.0).abs() < 1e-6), "{at:?}");
+        assert!(at.iter().all(|z| (0.0..=100.0).contains(z)));
+    }
+
+    /// Past the turns a scene draws one by one, every thread is drawn less densely, all alike, and
+    /// none is left out. The other threads count shown or not, so hiding a part changes no stroke.
+    #[test]
+    fn a_scene_with_too_many_turns_thins_every_thread_alike() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":40}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,20],"designation":"M6"}));
+        let st = s.world_state().unwrap();
+        let body = &st.bodies[0];
+        // `others` more threads of 40 turns on parts not shown
+        let with = |others: usize| {
+            let mut threads = st.threads.clone();
+            threads.extend((0..others).map(|i| ThreadInfo { body: format!("Hidden{i}"), ..st.threads[0].clone() }));
+            crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0])
+        };
+        // up to 16,384 turns (409 threads of 40) at every pitch, then every second and third
+        for (others, every) in [(0, 1.0), (408, 1.0), (409, 2.0), (1000, 3.0)] {
+            let at = with(others);
+            assert!(at.len() > 10, "{others}: {}", at.len());
+            assert!(at.windows(2).all(|w| (w[1] - w[0] - every).abs() < 1e-6), "{others}: {at:?}");
+        }
+        // a pitch near zero draws its own thread's most turns and thins no other thread
+        let mut threads = st.threads.clone();
+        threads.push(ThreadInfo { body: "Hidden".into(), pitch: 1e-12, ..st.threads[0].clone() });
+        assert_eq!(crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0]), with(0));
+        // threads held to their own most turns are thinned with the others: five make 20,480
+        // turns, so every second one is drawn
+        let threads = vec![ThreadInfo { pitch: 1e-12, ..st.threads[0].clone() }; 5];
+        let threads: Vec<_> =
+            threads.into_iter().enumerate().map(|(i, t)| if i == 0 { t } else { ThreadInfo { body: format!("Hidden{i}"), ..t } }).collect();
+        let turns = crossings(&segments(body, &body.mesh(), &threads), [0.0, 0.0]).len();
+        assert!((2048..=2049).contains(&turns), "{turns}");
+    }
+
+    /// A window's kept strokes are the ones made anew, are made again when the thread, the density or
+    /// the mesh changes, and go once a scene no longer asks for them.
+    #[test]
+    fn kept_strokes_follow_the_thread_the_density_and_the_mesh() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":3,"height":20}));
+        run(&mut s, "solid.thread", json!({"face":[3,0,10],"designation":"M6"}));
+        let st = s.world_state().unwrap();
+        let (body, mesh) = (&st.bodies[0], st.bodies[0].mesh());
+        let kept = Strokes::default();
+        let fresh =
+            |threads: &[ThreadInfo]| -> Vec<Stroke> { segments(body, &mesh, threads).into_iter().map(|(a, b)| [a.to_f32(), b.to_f32()]).collect() };
+        let first = kept.of(&mut Markings::new(&st.threads), body, &mesh);
+        assert_eq!(*first, fresh(&st.threads));
+        let mut markings = Markings::new(&st.threads);
+        assert!(Arc::ptr_eq(&first, &kept.of(&mut markings, body, &mesh)), "kept");
+        assert_eq!(markings.left, MAX_SCENE_SEGMENTS - first.len(), "kept strokes count too");
+        // the other hand, then a scene with so many threads that every second turn is drawn
+        let mut left = st.threads.clone();
+        left[0].hand = ThreadHand::Left;
+        let mut many = st.threads.clone();
+        many.extend((0..1000).map(|i| ThreadInfo { body: format!("Hidden{i}"), ..st.threads[0].clone() }));
+        for threads in [&left, &many] {
+            let got = kept.of(&mut Markings::new(threads), body, &mesh);
+            assert_eq!(*got, fresh(threads));
+            assert_ne!(*got, *first);
+        }
+        // another mesh of the body
+        let other = Arc::new(Mesh::clone(&mesh));
+        kept.of(&mut Markings::new(&st.threads), body, &other);
+        let held = || kept.0.lock().unwrap().values().map(|k| Arc::as_ptr(&k.mesh)).collect::<Vec<_>>();
+        assert_eq!(held().len(), 2);
+        kept.prune();
+        kept.of(&mut Markings::new(&st.threads), body, &other);
+        kept.prune();
+        assert_eq!(held(), [Arc::as_ptr(&other)]);
+        kept.prune();
+        assert!(held().is_empty());
+        // strokes the scene's limit cut short are not kept
+        let mut full = Markings::new(&st.threads);
+        full.left = 10;
+        assert_eq!(kept.of(&mut full, body, &mesh).len(), 10);
+        assert!(held().is_empty() && !full.marks(&body.name));
+    }
+
+    /// Placed copies of a threaded part are all marked, each from its own thread's record, and a
+    /// record whose wall is no longer there marks nothing.
+    #[test]
+    fn every_placed_copy_of_a_threaded_part_is_marked() {
         let mut s = Session::default();
         let c = s.execute("component.create", &json!({"name":"Pegs"})).unwrap();
         run(&mut s, "solid.cylinder", json!({"radius":3,"height":20}));
@@ -236,36 +510,23 @@ mod tests {
             run(&mut s, "occurrence.copy", json!({"component":c["component"],"translate":[i*8,0,0]}));
         }
         let st = s.world_state().unwrap();
-        assert_eq!(st.bodies.len(), 96);
-        assert_eq!(st.threads.len(), 96);
-        let started = std::time::Instant::now();
-        let mut budget = Budget::default();
-        let mut count = 0;
+        assert_eq!((st.bodies.len(), st.threads.len()), (96, 96));
+        let mut markings = Markings::new(&st.threads);
+        let mut strokes = std::collections::BTreeSet::new();
         for b in &st.bodies {
-            assert!(st.threads.iter().any(|t| t.body == b.name));
-            assert!(!segments(b, &b.mesh(), &st.threads).is_empty(), "{}", b.name);
-            if budget.available() {
-                count += segments_with_budget(b, &b.mesh(), &st.threads, &mut budget).len();
-            }
+            assert!(markings.marks(&b.name));
+            strokes.insert(markings.segments(b, &b.mesh()).len());
         }
-        eprintln!("96 occurrences: {count} strokes; {} work units left; {:?} including per-occurrence verification", budget.work, started.elapsed());
-        assert!(count > 1000 && count <= MAX_SCENE_SEGMENTS);
+        // the copies are the same, but for strokes that end within rounding of a facet's edge
+        let (least, most) = (*strokes.first().unwrap(), *strokes.last().unwrap());
+        assert!(least > 600 && most - least < 20, "{strokes:?}");
         let mut stale = st.threads.clone();
         for t in &mut stale {
             t.radius *= 2.0;
         }
-        let mut budget = Budget { work: 10_000, strokes: MAX_SCENE_SEGMENTS };
-        let mut seen = 0;
-        for b in st.bodies.iter().cycle().take(1000) {
-            if !budget.available() {
-                break;
-            }
-            assert!(segments_with_budget(b, &b.mesh(), &stale, &mut budget).is_empty());
-            seen += 1;
-        }
-        assert!(seen > 1);
-        assert_eq!(budget.work, 0);
-        assert_eq!(budget.strokes, MAX_SCENE_SEGMENTS);
+        let mut markings = Markings::new(&stale);
+        assert!(st.bodies.iter().all(|b| markings.segments(b, &b.mesh()).is_empty()));
+        assert!(!markings.marks("No such body"));
     }
 
     #[test]
@@ -292,7 +553,7 @@ mod tests {
         }
         let mut tiny = t.clone();
         tiny.pitch = 1e-12;
-        assert!(segments(body, &body.mesh(), &[tiny]).len() <= 32_768);
+        assert!(segments(body, &body.mesh(), &[tiny]).len() <= MAX_SCENE_SEGMENTS);
         s.execute("solid.thread", &json!({"face":[0,0,0],"designation":"bad"})).unwrap_err();
         assert_eq!(s.doc.to_json(), saved);
     }
