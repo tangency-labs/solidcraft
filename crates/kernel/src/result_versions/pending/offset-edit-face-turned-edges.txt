@@ -1,0 +1,1 @@
+offset: Edit Face with Convert to freeform moves a corner of a flat face whose edges the kernel records the other way round (an extruded wall, a reversed patch), where it was refused as vertices out of canonical order (#36725)

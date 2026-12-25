@@ -16,6 +16,7 @@
 //! names come from `parameters.complete`, cached per document revision by [`publish`].
 
 use crate::ui_kit::BackingTooltipExt as _;
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -26,6 +27,7 @@ use crate::ui_kit;
 
 #[path = "params_named.rs"]
 mod redesign;
+pub(crate) use redesign::auto_name;
 
 /// What Import reads. The picker must list them: on macOS, files of a type no filter names
 /// can't be picked (#3216).
@@ -210,13 +212,12 @@ fn rows(app: &mut SolveApp) -> Vec<Row> {
     read_rows(app, false).0
 }
 
-fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
-    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
-    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
-    // Sketch dimension parameters: the sketch that owns each.
-    let mut owner: std::collections::BTreeMap<String, String> = Default::default();
-    let mut measures = std::collections::BTreeMap::new();
-    for f in &app.session.doc.features {
+/// By parameter name: the sketch that owns each sketch dimension parameter, and what each dimension
+/// with a parameter measures.
+fn sketch_origins(doc: &solidcraft_engine::doc::Document) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+    let mut owner = BTreeMap::new();
+    let mut measures = BTreeMap::new();
+    for f in &doc.features {
         if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
             for c in &sketch.constraints {
                 if let Some(p) = &c.param {
@@ -231,6 +232,39 @@ fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcr
             }
         }
     }
+    (owner, measures)
+}
+
+/// Where each parameter a feature or a sketch dimension made comes from, by parameter name: the
+/// feature or sketch, and the input or measure as the Parameters window shows it. A user parameter
+/// has none.
+pub(crate) fn parameter_origins(doc: &solidcraft_engine::doc::Document) -> BTreeMap<String, (String, String)> {
+    let (owner, mut measures) = sketch_origins(doc);
+    let mut origins: BTreeMap<String, (String, String)> = owner
+        .into_iter()
+        .map(|(name, sketch)| {
+            let measure = measures.remove(&name).unwrap_or_default();
+            (name, (sketch, measure))
+        })
+        .collect();
+    for f in &doc.features {
+        if let solidcraft_engine::doc::FeatureKind::Sketch { sketch, .. } = &f.kind {
+            // A dimension on a 3D curve is described only as a dimension.
+            for name in sketch.wire_constraints.iter().filter_map(|c| c.param.as_ref()) {
+                origins.insert(name.clone(), (f.name.clone(), tr!("parameters.redesign.dimension").to_owned()));
+            }
+        }
+        for (name, (input, ..)) in f.param_names.iter().zip(f.kind.inputs()).filter(|(name, _)| !name.is_empty()) {
+            origins.insert(name.clone(), (f.name.clone(), solidcraft_ui_text::tr_label(input).to_owned()));
+        }
+    }
+    origins
+}
+
+fn read_rows(app: &mut SolveApp, include_groups: bool) -> (Vec<Row>, Vec<solidcraft_engine::doc::UserParameterGroup>) {
+    let mut list = app.session.execute("parameters.list", &json!({"include_user_groups": include_groups})).unwrap_or_default();
+    let groups = list.get_mut("user_groups").and_then(|value| serde_json::from_value(value.take()).ok()).unwrap_or_default();
+    let (owner, mut measures) = sketch_origins(&app.session.doc);
     // The component each sketch or feature belongs to, as the design records it.
     let doc = &app.session.doc;
     let mut component_of: std::collections::HashMap<&str, u64> = Default::default();
