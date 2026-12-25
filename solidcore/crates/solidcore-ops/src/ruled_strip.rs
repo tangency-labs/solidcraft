@@ -1,5 +1,5 @@
 //! A ruled strip along a chain of edges, for an application's law extension (Surface › Extend,
-//! law mode): the kernel's checks of its angle, folding and closeness
+//! law mode): the kernel's checks of its angle, folding, closeness and copies of a face
 //! ([`solidcore::surface::ruled_strip`]), and the sequence that finds how long a strip up to a
 //! target is ([`up_to_target`]). Ops converts the arrays and runs the attempts the application
 //! builds; the kernel computes.
@@ -7,7 +7,7 @@
 use solidcore::surface::ruled_strip as kernel;
 use solidcore::Vec3;
 
-pub use solidcore::surface::ruled_strip::{ANGLE_LIMIT, MAX_HALVINGS};
+pub use solidcore::surface::ruled_strip::{ruling_on_face, FaceBeside, ANGLE_LIMIT, MAX_HALVINGS};
 
 fn vec(a: [f64; 3]) -> Vec3 {
     Vec3::new(a[0], a[1], a[2])
