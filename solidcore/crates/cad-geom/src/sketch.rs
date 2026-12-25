@@ -1207,6 +1207,12 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
     })
 }
 
+/// The length of a box's shorter side.
+pub fn shorter_side(lo: Vec2, hi: Vec2) -> f64 {
+    let d = hi - lo;
+    d.x.min(d.y)
+}
+
 /// The middles of a box's cells, `along` of them its longer way and `across` its shorter.
 pub fn points_over(lo: Vec2, hi: Vec2, (along, across): (u32, u32)) -> Vec<Vec2> {
     let d = hi - lo;
@@ -1962,6 +1968,13 @@ mod tests {
             plane_to_world(&t, Vec2::new(0.0, 1.0)),
             Vec3::new(0.0, -1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn the_shorter_side_of_a_box_lying_or_standing() {
+        let v = Vec2::new;
+        assert_eq!(shorter_side(v(1.0, 2.0), v(5.0, 3.0)), 1.0);
+        assert_eq!(shorter_side(v(-1.0, 0.0), v(1.0, 4.0)), 2.0);
     }
 
     /// A box 4 by 1 cut into 4 by 1 cells, and one standing the other way.

@@ -2495,7 +2495,7 @@ fn left_out(across: &[Region2], regions: &[Region2]) -> std::result::Result<(), 
     const GRID: (u32, u32) = (32, 8);
     let left = across.iter().any(|g| {
         let b = loop_box(&g.outer);
-        let clear = (b.max.x - b.min.x).min(b.max.y - b.min.y) * 0.01;
+        let clear = cad_geom::sketch::shorter_side(b.min, b.max) * 0.01;
         cad_geom::sketch::points_over(b.min, b.max, GRID)
             .into_iter()
             .any(|p| region_holds(g, p) && regions.iter().any(|r| region_holds(r, p)) && outline_gap(g, p) > clear)
