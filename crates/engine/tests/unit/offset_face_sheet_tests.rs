@@ -74,7 +74,7 @@ fn offset_face_says_to_delete_a_round_that_ends_at_a_free_edge() {
     assert_eq!(s.doc.features.len(), features);
     is_sheet(&mut s, "Hat", 4, 4350.0 - less, [3.0, 30.0]);
     let middle = 2.0 * 0.5_f64.sqrt();
-    run(&mut s, "solid.delete_face", json!({"body": "Hat", "faces": [[28.0 + middle, 25.0, 5.0 - middle]]}));
+    run(&mut s, "face.delete", json!({"body": "Hat", "faces": [[28.0 + middle, 25.0, 5.0 - middle]]}));
     offset(&mut s, json!([15, 25, 3]), json!(-3));
     run(&mut s, "solid.fillet", json!({"body": "Hat", "edges": [[30, 25, 0]], "radius": 2}));
     is_sheet(&mut s, "Hat", 4, 4500.0 - less, [0.0, 30.0]);
