@@ -1469,10 +1469,9 @@ fn refuse_zero_spacing(s: &Session, cmd: &str, count: &str, spacing: &str, what:
 /// saved with one still builds as it did.
 fn refuse_stacking_angle(s: &Session, cmd: &str, count: &str, angle: &str) -> Result<()> {
     match solidcraft_doc::circular_pattern_places(&s.doc.evaluation_values(), count, angle) {
-        Some((instances, 1)) if instances > 1 => Err(bad(
-            cmd,
-            "`angle` puts every copy on the original: 360 deg spaces them evenly round the axis (a negative angle runs the other way)",
-        )),
+        Some((instances, 1)) if instances > 1 => {
+            Err(bad(cmd, "`angle` puts every copy on the original: 360 deg spaces them evenly round the axis (a negative angle runs the other way)"))
+        }
         _ => Ok(()),
     }
 }
