@@ -9,6 +9,7 @@
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
+use crate::lineage::Operand;
 use crate::name_lookup::{on_tolerance, split_top_level_bars};
 use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
 use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
@@ -180,6 +181,10 @@ pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Ve
 /// it cuts from it, joins to it, rounds, drafts or moves out of its plane. Every other kind counts as one
 /// that moves or resizes the whole body (Move, Align, Scale, a transfer to another component).
 fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
+    // A tool put against the target by constraints is moved there.
+    if let FeatureKind::Combine { placement, .. } = kind {
+        return placement.is_empty();
+    }
     matches!(
         kind,
         FeatureKind::Extrude { .. }
@@ -197,7 +202,6 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
             | FeatureKind::Wedge { .. }
             | FeatureKind::Hole { .. }
             | FeatureKind::Thread { .. }
-            | FeatureKind::Combine { .. }
             | FeatureKind::Split { .. }
             | FeatureKind::SplitFace { .. }
             | FeatureKind::Fillet { .. }
@@ -216,22 +220,48 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
 }
 
 /// The sketch of extrusion `feature` where it still lies under the sides of `b` made from it:
-/// `None` when the body was moved, resized or copied since, and for a thin extrusion.
+/// `None` when a body they came from was moved, resized or copied since, and for a thin extrusion.
 fn sketch_under(b: &ModelBody, feature: u64) -> Option<u64> {
-    let mut body = b;
-    loop {
+    let mut found = None;
+    let (mut open, mut seen) = (vec![b], std::collections::HashSet::new());
+    while let Some(body) = open.pop() {
+        if !seen.insert(std::ptr::from_ref(body)) {
+            continue;
+        }
         if let Some((_, sketch)) = body.names.sketches_under().iter().find(|(made, _)| *made == feature) {
-            return Some(*sketch);
+            found = Some(*sketch);
+            continue;
         }
         let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
         if origin.feature.id == feature {
-            return if let FeatureKind::Extrude { sketch, thin: None, .. } = &origin.feature.kind { Some(sketch.0) } else { None };
+            let FeatureKind::Extrude { sketch, thin: None, .. } = &origin.feature.kind else { return None };
+            found = Some(sketch.0);
+            continue;
         }
         if !leaves_sides_in_place(&origin.feature.kind) {
             return None;
         }
-        body = origin.before.body(&body.name)?;
+        let known = open.len();
+        let mut steps = vec![&**body.names.lineage()?];
+        while let Some(step) = steps.pop() {
+            for operand in &step.operands {
+                let from = match &**operand {
+                    Operand::Body(name) => origin.before.body(name),
+                    Operand::Stage(stage) => {
+                        steps.push(&stage.lineage);
+                        None
+                    }
+                    Operand::Historical(_) => return None,
+                    _ => None,
+                };
+                open.extend(from.filter(|from| crate::naming::names(from).answers_to(feature)));
+            }
+        }
+        if open.len() == known {
+            return None;
+        }
     }
+    found
 }
 
 /// The extrusions with a side on `b` made from several sketch lines whose sketch still lies under
