@@ -8,7 +8,6 @@
 //! `drawing.manual_weld.add` or `drawing.manual_weld.edit` as one undo step.
 
 use cad_values::{Seg2, Vec2};
-use solidcraft_engine::geom::prelude::*;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::drawing::gdt::Controls;
 use solidcraft_engine::doc::drawing::weld::{AWS_PROFILE, drawn_convention};
@@ -17,6 +16,7 @@ use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::paper::annotate::{ArrowShape, Leader, Terminator};
 use solidcraft_engine::geom::paper::text::TextRun;
 use solidcraft_engine::geom::paper::{Group, Item, ObjectKind, Scene};
+use solidcraft_engine::geom::prelude::*;
 use solidcraft_feature_weld::symbol_drawing::{Contour, Convention, Kind, Size, Weld, WeldSide};
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
@@ -89,13 +89,7 @@ fn kind_label(kind: Kind) -> &'static str {
 }
 
 /// Contour choices offered in the manual weld panel.
-const CONTOURS: &[Option<Contour>] = &[
-    None,
-    Some(Contour::Flush),
-    Some(Contour::Convex),
-    Some(Contour::Concave),
-    Some(Contour::ToesBlended),
-];
+const CONTOURS: &[Option<Contour>] = &[None, Some(Contour::Flush), Some(Contour::Convex), Some(Contour::Concave), Some(Contour::ToesBlended)];
 
 fn contour_label(contour: Option<Contour>) -> &'static str {
     match contour {
@@ -226,15 +220,11 @@ impl Draft {
                 && l.length_mm == self.length_mm
                 && l.contour == self.contour
         });
-        if side_fields_unchanged
-            && let Some(orig) = original
-        {
+        if side_fields_unchanged && let Some(orig) = original {
             return Ok(orig.clone());
         }
-        let size_unchanged = self
-            .loaded
-            .as_ref()
-            .is_some_and(|l| l.kind == self.kind && l.size_mm == self.size_mm && l.size_is_throat == self.size_is_throat);
+        let size_unchanged =
+            self.loaded.as_ref().is_some_and(|l| l.kind == self.kind && l.size_mm == self.size_mm && l.size_is_throat == self.size_is_throat);
         let size = if size_unchanged
             && let Some(orig) = original
             && orig.kind == self.kind
@@ -339,11 +329,7 @@ pub(super) fn start(app: &mut SolveApp, editing: Option<u64>) {
         if let Controls::Face { end, .. } = &annotation.controls
             && let Ok(centre) = d.view_centre(annotation.view)
         {
-            draft.picked = Some(Picked {
-                view: annotation.view,
-                controls: Value::Null,
-                end: Some(centre + Vec2::new(end[0], end[1])),
-            });
+            draft.picked = Some(Picked { view: annotation.view, controls: Value::Null, end: Some(centre + Vec2::new(end[0], end[1])) });
         }
     }
     app.drawing_workspace.weld = Some(draft);
@@ -370,15 +356,7 @@ fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64) -> Result<Option
 }
 
 /// Handles clicks and draws the live preview on the sheet.
-pub(crate) fn on_sheet(
-    app: &mut SolveApp,
-    painter: &egui::Painter,
-    at: OnScreen,
-    sheet: u64,
-    point: Option<Vec2>,
-    band: f64,
-    clicked: bool,
-) {
+pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, sheet: u64, point: Option<Vec2>, band: f64, clicked: bool) {
     let Some(draft) = app.drawing_workspace.weld.as_ref() else { return };
     if draft.picking() {
         if clicked && let Some(point) = point {
@@ -559,12 +537,8 @@ fn convention_label(convention: Convention) -> &'static str {
 
 /// The manual weld symbol tool's panel.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let (is_aws, active_profile) = app
-        .session
-        .drawing("drawing.inspect")
-        .ok()
-        .map(|d| (d.drafting_profile().id == AWS_PROFILE, d.drafting_profile().clone()))
-        .unzip();
+    let (is_aws, active_profile) =
+        app.session.drawing("drawing.inspect").ok().map(|d| (d.drafting_profile().id == AWS_PROFILE, d.drafting_profile().clone())).unzip();
     let is_aws = is_aws.unwrap_or(false);
     let Some(mut draft) = app.drawing_workspace.weld.take() else { return };
     let mut action = None;
@@ -591,7 +565,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add_space(space);
         ui.separator();
         ui_kit::section_heading(ui, tr!("ui.drawing_manual_weld.section_weld"));
-        let before = (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
+        let before =
+            (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
         ui_kit::row(ui, tr!("ui.drawing_manual_weld.side"), |ui| {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut draft.arrow_side, tr!("ui.drawing_manual_weld.arrow_side"));
@@ -642,7 +617,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         if is_aws && draft.system_b {
             ui_kit::text(ui, tr!("ui.drawing_manual_weld.system_b_aws_note"), ui_kit::Text::Note("drawing_manual_weld_aws_note"));
         }
-        let after = (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
+        let after =
+            (draft.arrow_side, draft.other_side, draft.kind, draft.size_is_throat, draft.contour, draft.all_around, draft.field_weld, draft.system_b);
         if after != before || draft.size_mm != size_before || draft.length_mm != length_before || draft.tail != tail_before {
             draft.refused = None;
         }
