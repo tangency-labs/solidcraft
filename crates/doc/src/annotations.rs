@@ -200,6 +200,12 @@ impl Annotations {
         self.standards.is_empty() && self.planes.is_empty()
     }
 
+    /// Whether there is a datum, a frame or a dimension on the model: what a STEP file's semantic
+    /// PMI can hold. An empty annotation plane and a note are not.
+    pub fn has_pmi(&self) -> bool {
+        self.planes.iter().any(|p| !p.datums.is_empty() || !p.frames.is_empty() || p.sketch.constraints.iter().any(|c| c.kind.is_dimension()))
+    }
+
     /// The standard component `component`'s annotations read in: the one chosen, else ASME for a
     /// design in inches or feet and ISO for any other, as a drawing reads its paper size.
     pub fn standard_in_use(&self, component: u64, units: &str) -> Standard {
@@ -399,7 +405,7 @@ impl Document {
             }
             PlaneSource::Plane { plane: at } => {
                 let st = model.state();
-                match self.resolve_plane_in(&self.param_values().0, at, 0, plane.component, Some(&st)) {
+                match self.resolve_plane_in(&self.evaluation_values(), at, 0, plane.component, Some(&st)) {
                     Ok(_) => Status::Ok,
                     Err(e) => Status::lost(e.to_string()),
                 }

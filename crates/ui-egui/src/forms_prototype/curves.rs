@@ -1,6 +1,6 @@
 //! Shared source-curve preparation and picking for Forms and Insert Point.
 use super::*;
-use solidcraft_kernel::services::forms_view_queries::{self, BoundsIndex, MAX_CURVES, Projection};
+use solidcraft_kernel::form_maths::{self, BoundsIndex, MAX_CURVES, Projection};
 
 type Curve = solidcraft_engine::doc::forms::EdgeCurve;
 pub(super) const HIT_PIXELS: f32 = 9.0;
@@ -98,6 +98,9 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
         "ready":ready.as_ref().is_some_and(|result|result.is_ok()),
         "error":ready.as_ref().and_then(|result|result.as_ref().err()),
         "edges":edges})
+}
+pub(super) fn busy(app: &SolveApp) -> bool {
+    app.forms_prototype.curves.pending.is_some()
 }
 pub(super) fn show_status(app: &SolveApp, ui: &mut egui::Ui) {
     if source(app).is_some() && !current(app) {
@@ -212,7 +215,7 @@ pub(super) fn projection(proj: &Proj) -> Projection {
     Projection { matrix: proj.vp.0, origin: [proj.rect.left(), proj.rect.top()], size: [proj.rect.width(), proj.rect.height()] }
 }
 fn projections(curve: &Curve, projection: Projection, position: Pos2) -> impl Iterator<Item = (f32, f64, Vec3)> {
-    forms_view_queries::curve_hits(projection, [position.x, position.y], HIT_PIXELS, |fraction| curve.at(fraction).ok())
+    form_maths::curve_hits(projection, [position.x, position.y], HIT_PIXELS, |fraction| curve.at(fraction).ok()).into_iter()
 }
 #[cfg(test)]
 pub(super) fn project(curve: &Curve, proj: &Proj, position: Pos2) -> Option<(f64, Vec3)> {
@@ -258,6 +261,16 @@ pub(super) fn poll_for_test(app: &mut SolveApp) {
     poll(app);
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the source curves (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.curves.pending.as_mut() {
+        match pending.injected.as_mut() {
+            Some(injected) => super::wait_for_answer(injected),
+            None => super::wait_for_answer(&mut pending.done),
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

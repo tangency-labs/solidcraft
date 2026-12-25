@@ -168,6 +168,8 @@ impl StraightPreview {
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
+            directions: Vec::new(),
+            axes: Vec::new(),
             placed: None,
             centrelines: Vec::new(),
             routes: None,
@@ -182,11 +184,13 @@ impl StraightPreview {
             replaced: Vec::new(),
             outlines: Vec::new(),
             error: crate::preview::extrusion_target_error(&app.session, commands, &app.session.model.state()),
+            refused: None,
             warning: None,
             bounds,
             layer: None,
             joints: Vec::new(),
             plugin_view: None,
+            align_motion: None,
         }))
     }
 }

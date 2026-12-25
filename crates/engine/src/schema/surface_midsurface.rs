@@ -24,8 +24,10 @@ fn body<'de, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
 
 /// Make the mid-surfaces of a thin-walled solid: for each pair of faces that face each other
 /// across material (flat walls; drafted walls, two planes tilted apart by up to 10 degrees, whose
-/// surface is the plane bisecting them; and round walls), the surface halfway between them, joined where
-/// walls meet, holes through both faces carried. Without `pairs`, the pairs the analysis is sure
+/// surface is the plane bisecting them; round walls; and freeform walls, two faces of any kind one
+/// the other's offset, within `tolerance`), the surface halfway between them, joined where flat and
+/// round walls meet (a freeform wall's sheet keeps its own edges: see `joints`), holes through
+/// both faces carried. Without `pairs`, the pairs the analysis is sure
 /// of are built (see `surface.midsurface_analyze`); pairs that need a decision are left out unless
 /// `include_review_pairs`. The feature stores the pairs chosen, including a chosen round pair that
 /// is not built yet (its `warning` names it on every rebuild, and an edit that makes its two faces
@@ -91,6 +93,19 @@ pub struct MidsurfaceParams {
     /// cut in pieces across a carried hole. Default: true.
     #[serde(default)]
     pub stitch: Option<bool>,
+    /// How far the sheet of a freeform wall may lie from the wall's true mid-surface (the centres
+    /// of the balls that touch both faces). A freeform wall is two faces, at least one neither a
+    /// plane nor a cylinder (a sphere, cone, torus or spline), one the other's offset: its sheet is
+    /// one face offset by half the wall, built when the other face is proved within twice this of
+    /// that offset (the wall is then `thickness` ± twice this thick everywhere, and the sheet within
+    /// this of the true mid-surface; the pair's `deviation` is the bound proved). A wall whose
+    /// thickness varies by more is left for review with its thickness field. Default: each wall's
+    /// own, 1% of its thickness and at most 0.05 mm. A shell element carries the wall's stiffness at
+    /// its mid-surface: a sheet off it by 1% of the thickness changes the wall's bending stiffness by
+    /// about 0.1%, and the cap keeps a thick wall's sheet within what an exchanged model's own
+    /// tolerance can tell. Flat, drafted and round walls' sheets are exact and do not read it.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -122,6 +137,11 @@ pub struct MidsurfaceAnalyzeParams {
     /// need a decision. Default: 5.
     #[serde(default)]
     pub min_aspect: Option<f64>,
+    /// How far a freeform wall's sheet may lie from its true mid-surface, as `surface.midsurface`
+    /// takes it: a wall proved within it is `high`, one whose thickness varies by more is left for
+    /// review (`varying`). Default: each wall's own, 1% of its thickness and at most 0.05 mm.
+    #[serde(default)]
+    pub tolerance: Option<LengthExpr>,
 }
 
 /// One proposed pair of faces.
@@ -179,6 +199,39 @@ pub struct MidsurfacePair {
     pub confidence: String,
     /// Whether the wall is round (two coaxial cylinders).
     pub round: bool,
+    /// `flat`, `drafted`, `round`, or `freeform`: two faces of any kind (at least one neither a
+    /// plane nor a cylinder), read through the balls that touch both. A freeform wall's
+    /// `thickness` is its proved thickness where one face is proved the other's offset, else the
+    /// mean of the balls read; `thinnest` and `thickest` are the least and greatest ball read (at a
+    /// grid of points of both faces: a sample, not a bound); `draft` the largest angle its faces'
+    /// normals lean from straight apart; `thickness_origin` a point of its mid-surface; `area` the
+    /// mean of its faces' areas, times `coverage`, the share of the points read that met the other
+    /// face. That mean is an estimate for the aspect, read before the sheet is made: it differs
+    /// from the sheet's own area by `t² / 4` times the wall's total Gaussian curvature (Steiner's
+    /// formula; 0 on a developable wall, 4π on a whole sphere, so 1448π against the sheet's 1444π
+    /// mm² for radii 20 and 18).
+    pub wall: String,
+    /// For a freeform wall: whether one face is the other's offset exactly (concentric spheres,
+    /// coaxial cones of one angle, tori of one ring, or a sheet whose offset definition is the
+    /// other face: a thickened or shelled spline sheet), rather than proved within `deviation` (a
+    /// fitted or exchanged face).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+    /// For a freeform wall one face of which is proved the other's offset: the bound on how far
+    /// its sheet will lie from the true mid-surface, mm (half the proved bound on the wall's
+    /// thickness, plus the fit asked of the sheet). Absent where nothing was proved (`varying`): it
+    /// is not built. Building proves the sheet itself against the offset it stands for, reports
+    /// half the wall's bound plus that proved distance, and refuses a sheet past the tolerance.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deviation: Option<f64>,
+    /// For a freeform wall: the tolerance it was proved against, mm (`tolerance`, or its default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tolerance: Option<f64>,
+    /// For a freeform wall: its thickness at points of its mid-surface, `[[x, y, z], t]` (mm),
+    /// the balls read, at most 256 spread over both faces: what an FE shell model reads its
+    /// thicknesses from where the wall varies.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thickness_field: Vec<([f64; 3], f64)>,
     /// Openings that do not go straight through (in one face only, a boss's foot or a pocket; or
     /// closed or narrowing between the faces, a counterbored bore) the sheet is filled over, mm²,
     /// before its joints are made: a round wall joined to it (see `joints`) takes back its foot.
@@ -192,7 +245,9 @@ pub struct MidsurfacePair {
 pub struct MidsurfaceLeftover {
     /// The face's index in the body.
     pub face: usize,
-    /// `rim` (the thin end of a paired wall: accounted for), `not_plane_or_cylinder`,
+    /// `rim` (the thin end of a paired wall, of any surface kind: accounted for),
+    /// `not_plane_or_cylinder` (a face neither a plane nor a cylinder that no face looks back at
+    /// across material within reach),
     /// `out_of_range` (a face looks back, `gap` mm away, past `max_thickness`), `too_thin` (a face
     /// looks back nearer than `min_thickness`), `no_overlap` (a face looks back within the limits
     /// but the two do not overlap), `too_steep` (a planar face looks back across material within
@@ -244,7 +299,8 @@ pub struct MidsurfaceCluster {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct MidsurfaceJoint {
     /// The walls' pairs, as indices into `pairs`. A flat wall and a round wall: the flat wall's
-    /// pair, then the round wall's. Two round walls: their two pairs, the lower index first. Flat
+    /// pair, then the round wall's. Two round walls, or a freeform wall and another: their two
+    /// pairs, the lower index first. Flat
     /// walls joined (`l`, `t`, `x`, `star`): every pair with a sheet on the joint line, in
     /// increasing order (a wall the others cut in pieces is several pairs: a floor split by two
     /// crossing ribs is four, each rib two). Flat walls `not_joined`: two pairs; when the build's
@@ -261,6 +317,9 @@ pub struct MidsurfaceJoint {
     /// either pair out, finds that the flat wall does not reach all the way round the round wall,
     /// or cannot carry the round sheet's end to the plane, says the joint was not made).
     ///
+    /// A freeform wall and any other wall: `tangent`, or `not_joined` (its sheet is not joined to
+    /// another yet).
+    ///
     /// Flat walls, as a build of every pair listed in `pairs` (`include_review_pairs`) joins
     /// them, read from that build's own joining: the sheets meet on the straight line their
     /// halfway planes meet in, from one of `ends` to the other. `l`: two walls each ending on the
@@ -270,8 +329,10 @@ pub struct MidsurfaceJoint {
     /// A joint the build makes is listed made whatever the angle between the walls. `not_joined`
     /// (see `why`): the build leaves the first pair's sheet its own edge there and says so in its
     /// warning, or the build moved both sheets onto the line but they share no stretch of it (the
-    /// lower index first; the build says nothing about it); between walls meeting at a slant (not square to each other), `why` says so and
-    /// gives the angle, as the build does not make every such joint yet. When the build would
+    /// lower index first; the build says nothing about it), or two walls meet at a slight kink
+    /// (their halfway planes within the angular tolerance of one plane, so no joint line is made;
+    /// `why` gives the angle). Walls meeting at a slant are joined like square ones, and when such
+    /// a joint is not made `why` gives the build's reason. When the build would
     /// fail on one of these joints, every flat joint is `not_joined`, each two pairs once, and the
     /// first one's `why` holds the build's error. `unread` (see `why`): how the build joins the two
     /// flat walls is not known, so nothing is said either way (the build may join them): a sheet
@@ -307,8 +368,9 @@ pub struct MidsurfaceJoint {
     /// slant, a round wall that does not go all the way round its axis, and two round walls
     /// meeting, are not joined yet; a round wall that is not built; two flat walls meeting at a
     /// slant, with the angle between their halfway planes in degrees, or whose sheets the build
-    /// leaves apart; the build's error, when it would fail; for `unread`, the sheet with curved
-    /// edges, or why the joint lines could not be read).
+    /// leaves apart; a freeform wall meeting another wall, whose sheet keeps its own edges; the
+    /// build's error, when it would fail; for `unread`, the sheet with curved edges, or why the
+    /// joint lines could not be read).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
 }

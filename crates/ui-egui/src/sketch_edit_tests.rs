@@ -89,6 +89,43 @@ fn unchanged_sketch_edit_keeps_undo_and_redo() {
 }
 
 #[test]
+fn in_place_sketch_edits_keep_a_partial_marker_through_cancel_finish_and_undo() {
+    use serde_json::json;
+    let mut h = plate_and_cylinder();
+    let id = first_sketch(&h.app);
+    h.app.run("timeline.roll_to", json!({"position":2})).unwrap();
+    let before = h.app.session.doc.to_json();
+    let open = |app: &mut SolveApp| app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    open(&mut h.app);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.active_sketch, None, "Undo closes an untouched edit");
+    assert_eq!(h.app.session.doc.to_json(), before);
+
+    open(&mut h.app);
+    assert_eq!(h.app.session.sketch_restore_marker(), None);
+    assert_eq!(h.app.session.doc.marker, Some(2));
+    h.app.run("sketch.delete", json!({"entities":["l1"]})).unwrap();
+    assert!(h.app.session.model.state().bodies.is_empty(), "the plate rebuilds as soon as its profile opens");
+    h.app.cancel_sketch();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+
+    open(&mut h.app);
+    h.app.run("sketch.point", json!({"point":[5,5]})).unwrap();
+    let first = h.app.session.doc.to_json();
+    h.app.run("sketch.point", json!({"point":[10,10]})).unwrap();
+    h.app.finish_sketch();
+    assert_eq!(h.app.session.active_sketch, None);
+    assert_eq!(h.app.session.doc.marker, Some(2));
+    assert_ne!(h.app.session.doc.to_json(), first);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.active_sketch, Some(id));
+    assert_eq!(h.app.session.doc.to_json(), first, "Undo takes back only the last in-place edit");
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn edit_sketch_rolls_back_and_finish_restores() {
     let mut app = sample_app();
     let marker = app.session.doc.marker;
@@ -286,6 +323,8 @@ mod exit_keeps_view {
     fn double_escape_keeps_the_camera_with_or_without_geometry() {
         for line in [true, false] {
             let (mut h, cam) = sketching_in_3d();
+            // Double Esc finishes the sketch only with its preference on (off by default).
+            h.app.preferences.escape_twice_finishes_sketch = true;
             if line {
                 h.app.run("sketch.line", json!({"points": [[0, 0], [30, 10]]})).unwrap();
             }
@@ -519,7 +558,7 @@ mod view_corner {
         assert!(h.app.session.active_sketch.is_some(), "the refused cancel leaves the sketch open");
         assert_eq!(h.app.session.doc.to_json(), design);
         let (message, _, error) = h.app.status.clone().expect("the refusal is shown");
-        assert!(error && message.contains("Undo"), "{message}");
+        assert!(error && message.contains("Finish Sketch"), "{message}");
     }
 
     #[test]
@@ -607,6 +646,7 @@ mod exit_view_preference {
     #[test]
     fn double_escape_and_cancel_go_back_too() {
         let (mut h, iso) = sketching(SketchExitView::Previous);
+        h.app.preferences.escape_twice_finishes_sketch = true;
         h.app.cam.orbit(60.0, -40.0);
         h.app.cam_anim = None;
         h.step(&json!({"key": "Escape"})).unwrap();
@@ -2053,8 +2093,9 @@ fn sheet_sketch_drawing_view_owner_is_distinct_from_the_sheet_tile_id() {
     custom.id = 0;
     assert_eq!(crate::drawing_workspace::browser::view_name(&app, drawing, &custom, 3), tr!("ui.drawing_browser_view", number = "3"));
     // A section is called what its sheet label reads, its cutting line's letter twice (#28975).
+    // Its line crosses the 5 mm tall box: a line that misses the view is refused.
     let cut = app
-        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,10],[12,10]],"arrows":"right"}}))
+        .run("drawing.view.section", json!({"parent": made["view"], "line": {"kind":"full","points":[[-2,2.5],[12,2.5]],"arrows":"right"}}))
         .unwrap();
     let cut = solidcraft_engine::doc::ids::decode(cut["view"].as_str().unwrap()).unwrap();
     let drawing = app.session.drawing("drawing.inspect").unwrap();

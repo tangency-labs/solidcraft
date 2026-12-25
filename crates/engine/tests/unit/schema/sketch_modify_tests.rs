@@ -51,7 +51,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
-    assert_keys(input_schema_for::<FilletParams>(), &["a", "b", "end", "point", "points", "radius", "sketch"]);
+    assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "point", "points", "radius", "sketch"]);
     assert_keys(input_schema_for::<ChamferEqualParams>(), &["a", "b", "distance", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferTwoParams>(), &["a", "b", "distance", "distance2", "point", "points", "sketch"]);
     assert_keys(input_schema_for::<ChamferDistanceAngleParams>(), &["a", "angle", "b", "distance", "point", "points", "sketch"]);
@@ -65,6 +65,7 @@ fn schemas_and_the_key_check_agree() {
             "distance",
             "distance2",
             "flip",
+            "free_ends",
             "instances",
             "param",
             "param2",
@@ -75,7 +76,10 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(input_schema_for::<OffsetBreakParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<MirrorParams>(), &["entities", "line", "sketch"]);
-    assert_keys(input_schema_for::<MoveParams>(), &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "translate", "z"]);
+    assert_keys(
+        input_schema_for::<MoveParams>(),
+        &["angle", "center", "copy", "entities", "rotate_constraints", "sketch", "spatial", "translate", "z"],
+    );
     assert_keys(input_schema_for::<ScaleParams>(), &["base", "entities", "factor", "sketch"]);
     assert_keys(input_schema_for::<TransformParams>(), &["angle", "center", "entities", "factor", "scale_x", "scale_y", "sketch", "translate"]);
     assert_keys(input_schema_for::<CircularPatternParams>(), &["alignment", "angle", "center", "count", "entities", "pattern", "reversed", "sketch"]);
@@ -231,6 +235,8 @@ fn strict_keeps_todays_errors() {
         ("sketch.scale", json!({"entities": ["l1"], "factor": 0})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": "2"})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 1e6})),
+        ("sketch.scale", json!({"entities": ["l1"], "factor": 1e12})),
+        ("sketch.scale", json!({"entities": ["l1"], "factor": 1e-12})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 2, "base": true})),
         ("sketch.scale", json!({"entities": ["l1"], "factor": 2, "base": [1]})),
         ("sketch.scale", json!({"factor": 2})),
@@ -310,7 +316,7 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [[0, 1]]})), none);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [[0, 1]], "at": 5})), none);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": [0, 1]})), none);
-    assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": 5})), ["`at` must be a point [x, y]"]);
+    assert_eq!(warnings("sketch.break", json!({"curve": "l1", "at": 5})), ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": null, "at": [0, 1]})), ["`points` must be a list of points"]);
     assert_eq!(warnings("sketch.break", json!({"curve": "l1", "points": [5]})), ["`points` must contain [x, y] points"]);
     // Extend: the two-curve form when `curves` is there.
@@ -325,7 +331,10 @@ fn the_types_read_each_key_as_the_handler_does() {
         warnings("sketch.extend", json!({"curves": ["l1", "l2"], "at": [0, 1]})),
         ["with `curves`, `at` is one point per curve: [[x,y],[x,y]]"]
     );
-    assert_eq!(warnings("sketch.extend", json!({"curve": "l1", "at": [[0, 1], [1, 2]]})), ["`at` must be a point [x, y]"]);
+    assert_eq!(
+        warnings("sketch.extend", json!({"curve": "l1", "at": [[0, 1], [1, 2]]})),
+        ["`at` must be a point [x, y] of numbers (each below 1e9 in size)"]
+    );
     // Fillet and chamfers: `points` when it is a list; otherwise `point`, or `a` and `b` when
     // `point` is not text.
     assert_eq!(warnings("sketch.fillet", json!({"radius": 2, "point": "l1.end"})), none);
@@ -371,6 +380,8 @@ fn the_types_read_each_key_as_the_handler_does() {
     // A `side` that is not a point is read as left out, as the handler does.
     assert_eq!(offset(json!({"side": "left"})), none);
     assert_eq!(offset(json!({"flip": 1})), ["`flip` must be true or false"]);
+    assert_eq!(offset(json!({"free_ends": true})), none);
+    assert_eq!(offset(json!({"free_ends": "yes"})), ["`free_ends` must be true or false"]);
     assert_eq!(offset(json!({"direction": "down"})), ["unknown direction `down` (one_side, symmetric)"]);
     assert_eq!(
         offset(json!({"direction": "FLIP"})),
@@ -392,9 +403,20 @@ fn the_types_read_each_key_as_the_handler_does() {
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 2, "angle": -90, "center": "p1", "translate": [1, 2]})), none);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": [1, 2]})), none);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 0})), ["`factor` must be a positive number"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})), ["`factor` must be a positive number"]);
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "factor": 1e6})),
+        ["`factor` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"]
+    );
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "scale_x": 1e-12})),
+        ["`scale_x` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"]
+    );
+    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "scale_y": -1})), ["`scale_y` must be a positive number"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "angle": "90"})), ["`angle` must be a number (degrees)"]);
-    assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})), ["`translate` must be a move [x, y]"]);
+    assert_eq!(
+        warnings("sketch.transform", json!({"entities": ["l1"], "translate": [1]})),
+        ["`translate` must be a move [x, y] of numbers (each below 1e9 in size)"]
+    );
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "center": 7})), ["`center` must be [x, y] or a point id"]);
     assert_eq!(warnings("sketch.transform", json!({"entities": ["l1"], "sketch": false})), ["`sketch` must be an id or a name"]);
     // Mirror: a curve id, an axis, or an origin axis as an object.
@@ -499,6 +521,8 @@ fn the_schemas_take_what_the_handlers_read() {
         input_schema_for::<OffsetParams>(),
         &[
             (json!({"curves": ["l1"], "distance": 2}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": true}), true),
+            (json!({"curves": ["l1"], "distance": 2, "free_ends": "yes"}), false),
             (json!({"curves": "l1", "distance": "w / 2", "direction": "symmetric", "instances": 3, "side": [1, 2]}), true),
             (json!({"curves": ["l1"]}), false),
             (json!({"distance": 2}), false),
@@ -738,6 +762,79 @@ fn mirror_move_scale_and_pattern_replies_match_the_output_schema() {
     let edited =
         run(&mut s, "sketch.pattern.rectangular", json!({"pattern": made["pattern"], "spacing": 9, "alignment": "center", "reversed2": true}));
     matches(pattern, "sketch.pattern.rectangular", &edited);
+}
+
+/// Spatial Move/Copy accepts ordinary curves. The shared centre-rectangle fixture also
+/// creates two construction diagonals, so use a rectangle with just its four sides here.
+fn editing_spatial(level: ParamCheck) -> (Session, Vec<String>) {
+    let mut s = Session::default();
+    s.param_check = level;
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-10,-10],"p1":[10,10]}));
+    let sides = rectangle["curves"].as_array().unwrap().iter().map(|id| id.as_str().unwrap().to_owned()).collect::<Vec<_>>();
+    assert_eq!(sides.len(), 4, "the fixture selects exactly four ordinary rectangle sides");
+    (s, sides)
+}
+
+/// Spatial Move/Copy has the same strict command route and typed reply as the planar form.
+#[test]
+fn spatial_move_copy_inputs_and_replies_match_their_schemas() {
+    for copy in [false, true] {
+        let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+        let p = json!({"entities":sides,"copy":copy,"spatial":{
+            "translate":[1,2,3],"rotation":[90,0,0],"center":[0,0,0]
+        }});
+        let schema = input_schema_for::<MoveParams>();
+        assert!(conforms(schema.as_value(), schema.as_value(), &p));
+        let result = run(&mut s, "sketch.move", p);
+        assert!(result.get("param_warnings").is_none(), "{result}");
+        assert_eq!(result["promoted"].as_array().map(Vec::len), Some(4));
+        assert_eq!(result["removed_constraints"].as_u64().is_some_and(|n| n == 0), copy);
+        matches(output_schema_for::<MoveResult>(), "spatial Move/Copy", &result);
+    }
+    let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+    let result = run(&mut s, "sketch.move", json!({"entities":sides,"copy":true,"spatial":{"translate":[30,0,0]}}));
+    assert_eq!(result["promoted"], json!([]));
+    matches(output_schema_for::<MoveResult>(), "planar spatial copy", &result);
+}
+
+/// Malformed spatial coordinates and mixed planar/spatial forms never commit a partial edit.
+#[test]
+fn spatial_move_copy_refuses_hostile_parameters_atomically() {
+    for level in [ParamCheck::Off, ParamCheck::Strict] {
+        let (mut s, sides) = editing_spatial(level);
+        let before = s.doc.to_json();
+        let history = (s.undo.len(), s.redo.len());
+        for mut p in [
+            json!({"spatial":null}),
+            json!({"spatial":false}),
+            json!({"spatial":{"translate":[0,0]}}),
+            json!({"spatial":{"rotation":[0,"bad",0]}}),
+            json!({"spatial":{"center":null}}),
+            json!({"spatial":{"translate":[0,0,1e100]}}),
+            json!({"translate":[0,0],"spatial":{}}),
+            json!({"angle":0,"spatial":{}}),
+            json!({"center":[0,0],"spatial":{}}),
+            json!({"z":0,"spatial":{}}),
+            json!({"z":5,"spatial":{}}),
+        ] {
+            p["entities"] = json!(sides);
+            let schema = input_schema_for::<MoveParams>();
+            assert!(!conforms(schema.as_value(), schema.as_value(), &p), "{p}");
+            assert!(s.execute("sketch.move", &p).is_err(), "{level:?}: {p}");
+            assert_eq!(s.doc.to_json(), before);
+            assert_eq!((s.undo.len(), s.redo.len()), history);
+        }
+    }
+    let (mut s, sides) = editing_spatial(ParamCheck::Strict);
+    let before = s.doc.to_json();
+    assert!(s.execute("sketch.move", &json!({"entities":sides,"spatial":{"translat":[0,0,1]}})).is_err());
+    assert_eq!(s.doc.to_json(), before);
+    assert!(
+        s.execute("sketch.transform", &json!({"entities":sides,"spatial":{"translate":[0,0,1]}})).is_err(),
+        "Transform does not acquire the spatial Move/Copy API"
+    );
+    assert_eq!(s.doc.to_json(), before);
 }
 
 /// `sketch.transform` answers with the object its output schema describes: the curves it moved,

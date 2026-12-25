@@ -44,6 +44,12 @@ pub struct ToolbarCustom {
     pub plugin_unpinned: BTreeSet<String>,
     /// One saved list for every movable application-bar control.
     pub app_bar: ui_kit::app_bar_items::Layout,
+    /// Ribbon tab id â†’ the name the person gave the tab, shown in every language instead of its
+    /// own (only tabs renamed).
+    pub tab_names: BTreeMap<String, String>,
+    /// Ribbon tab ids in the order the person put them (only once reordered): the tabs listed
+    /// come first, in this order, and the others follow in their usual order.
+    pub tab_order: Vec<String>,
     /// Newer versions' toolbar keys survive importing and saving on this version.
     pub extra: BTreeMap<String, Value>,
     /// The Customize Toolbar window is open (not kept).
@@ -72,6 +78,41 @@ fn id_lists(v: &Value) -> BTreeMap<String, Vec<String>> {
 /// Most commands the quick-access bar holds.
 pub const MAX_QUICK_ACCESS: usize = 24;
 
+/// Longest name a ribbon tab can be given, in characters.
+pub const MAX_TAB_NAME: usize = 40;
+
+/// Whether id can name a ribbon tab in a saved list: a short tab id.
+fn tab_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64
+}
+
+/// The names given to ribbon tabs, as saved: at most 64, each a tab id and a name of 1 to
+/// [MAX_TAB_NAME] characters (trimmed, without control characters). Others are dropped.
+fn tab_names(v: &Value) -> BTreeMap<String, String> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .take(64)
+        .filter(|(tab, _)| tab_id(tab))
+        .filter_map(|(tab, name)| {
+            let name = name.as_str()?.trim();
+            let fits = !name.is_empty() && name.chars().count() <= MAX_TAB_NAME && !name.chars().any(char::is_control);
+            fits.then(|| (tab.clone(), name.to_string()))
+        })
+        .collect()
+}
+
+/// The person's order of ribbon tabs, as saved: at most 64 tab ids, each once.
+fn tab_order(v: &Value) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for tab in v.as_array().into_iter().flatten().take(64).filter_map(Value::as_str) {
+        if tab_id(tab) && !order.iter().any(|t| t == tab) {
+            order.push(tab.to_string());
+        }
+    }
+    order
+}
+
 impl ToolbarCustom {
     /// Whether a command's button on a panel is a small gallery cell: the user's choice, or the
     /// default ([`small_by_default`]).
@@ -88,6 +129,13 @@ impl ToolbarCustom {
         // Saved only once a menu was reordered, so other settings stay as they were.
         if !self.menus.is_empty() {
             value["menus"] = json!(self.menus);
+        }
+        // Saved only once a tab was renamed or the tabs reordered.
+        if !self.tab_names.is_empty() {
+            value["tab_names"] = json!(self.tab_names);
+        }
+        if !self.tab_order.is_empty() {
+            value["tab_order"] = json!(self.tab_order);
         }
         if let Some(object) = value.as_object_mut() {
             for (key, value) in &self.extra {
@@ -118,8 +166,19 @@ impl ToolbarCustom {
             .into_iter()
             .flatten()
             .filter(|(key, value)| {
-                !matches!(key.as_str(), "version" | "panels" | "small" | "gallery_buttons" | "quick_access" | "app_bar" | "menus" | "plugin_unpinned")
-                    && (current || !value.is_array())
+                !matches!(
+                    key.as_str(),
+                    "version"
+                        | "panels"
+                        | "small"
+                        | "gallery_buttons"
+                        | "quick_access"
+                        | "app_bar"
+                        | "menus"
+                        | "plugin_unpinned"
+                        | "tab_names"
+                        | "tab_order"
+                ) && (current || !value.is_array())
             })
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect();
@@ -156,6 +215,8 @@ impl ToolbarCustom {
             .filter(|id| id.starts_with(crate::plugin_menu::RIBBON_PREFIX) && id.len() <= 256)
             .map(str::to_string)
             .collect();
+        self.tab_names = tab_names(v.get("tab_names").unwrap_or(&Value::Null));
+        self.tab_order = tab_order(v.get("tab_order").unwrap_or(&Value::Null));
         if !current {
             self.migrate();
         }
@@ -608,9 +669,12 @@ pub fn move_in_menu(app: &mut SolveApp, tab: &str, panel: &str, id: &str, before
     app.toolbar_custom.menus.insert(key(tab, panel), ids.into_iter().map(str::to_string).collect());
 }
 
-/// Every tab's buttons back to their defaults (`view.toolbar_reset_all`). Only the Design
-/// workspace has a customisable toolbar, so this is the whole workspace. Hidden tabs stay hidden.
+/// Every tab's buttons, and the tabs' names and order, back to their defaults
+/// (`view.toolbar_reset_all`). Only the Design workspace has a customisable toolbar, so this is
+/// the whole workspace. Hidden tabs stay hidden.
 pub fn reset_all(app: &mut SolveApp) {
+    app.toolbar_custom.tab_names.clear();
+    app.toolbar_custom.tab_order.clear();
     let prefix = format!("{WORKSPACE}/");
     app.toolbar_custom.panels.retain(|k, _| !k.starts_with(&prefix));
     app.toolbar_custom.small.retain(|k, _| !k.starts_with(&prefix));
@@ -659,7 +723,7 @@ pub fn toolbar_items(app: &SolveApp) -> Vec<Item> {
         for tab in crate::workspace::choosable_tabs() {
             let on = crate::workspace::tab_turned_on(app, tab);
             // The row reads as the tab does, in every language.
-            let item = Item::action("ui.toolbarTab", &crate::toolbar::ribbon_label(app, tab), crate::workspace::tab_icon(tab))
+            let item = Item::action("ui.toolbarTab", &crate::toolbar::tab_title(app, tab), crate::workspace::tab_icon(tab))
                 .with(json!({ "tab": tab, "shown": !on }));
             v.push(if on { item.key("current") } else { item });
         }
@@ -766,13 +830,26 @@ fn row_icon(app: &SolveApp, command: &CommandSpec) -> &'static str {
     crate::render_workspace::interactive_command_info(app, command).icon
 }
 
+/// A plugin's own ribbon buttons, as Customize Toolbar lists them on the Model tab: each command
+/// button the Plugins menu can pin or remove (#34988). A plugin's declared group button has no
+/// pin of its own and stays on the ribbon, so it has no row.
+fn plugin_rows(app: &SolveApp, tab: &str) -> Vec<crate::plugin_menu::RibbonButton> {
+    if tab != "MODEL" {
+        return Vec::new();
+    }
+    crate::plugin_menu::ribbon_buttons(app).into_iter().filter(|b| b.id.starts_with(crate::plugin_menu::RIBBON_PREFIX)).collect()
+}
+
 /// Customize Toolbar: every command of the tab's panels with a check box (on the toolbar or
-/// not) and its ribbon icon, how to drag them, and Reset Toolbar.
+/// not) and its ribbon icon, then on the Model tab each plugin command's button
+/// ([`plugin_rows`]), how to drag them, and Reset Toolbar.
 pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.toolbar_custom.customizing {
         return;
     }
     let tab = app.ui.tab.clone();
+    let plugins = plugin_rows(app, &tab);
+    let mut plugin_pins: Vec<(String, bool)> = Vec::new();
     let mut changes: Vec<(&'static str, bool)> = Vec::new();
     let mut sizes: Vec<(&'static str, bool)> = Vec::new();
     let mut reset_tab = false;
@@ -827,6 +904,20 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
                                     }
                                 });
                             }
+                            // The same pin as the Plugins menu's Remove from Toolbar.
+                            if !plugins.is_empty() {
+                                ui_kit::section(ui, "customize_plugins", tr!(app, "ui.plugins"), true, |ui| {
+                                    for b in &plugins {
+                                        let mut on = app.toolbar_custom.plugin_pinned(&b.id);
+                                        // Named as its ribbon button is, so the two can be matched.
+                                        let r = ui_kit::checkbox_icon(ui, &b.label, &b.icon, &mut on);
+                                        crate::scenario::publish_handle(&format!("customize:{}", b.id), r.rect.center());
+                                        if r.changed() {
+                                            plugin_pins.push((b.id.clone(), on));
+                                        }
+                                    }
+                                });
+                            }
                         });
                 },
                 |ui| {
@@ -849,6 +940,11 @@ pub fn window(app: &mut SolveApp, ctx: &egui::Context) {
     }
     for (id, small) in sizes {
         set_small(app, &tab, id, small);
+    }
+    for (id, on) in plugin_pins {
+        if app.toolbar_custom.plugin_pinned(&id) != on {
+            app.toolbar_custom.toggle_plugin_pin(&id);
+        }
     }
     if reset_tab {
         reset(app, &tab);
@@ -1054,6 +1150,48 @@ mod migration_tests {
 }
 
 #[cfg(test)]
+mod tab_name_tests {
+    use super::*;
+
+    #[test]
+    fn renamed_and_reordered_tabs_show_everywhere_and_survive_saving() {
+        solidcraft_engine_app::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.sketch_tab_always = true;
+        h.app.preferences.hidden_toolbar_tabs = vec!["INSERT".into()];
+        let usual = crate::workspace::visible_tabs(&h.app);
+        h.app.toolbar_custom.load(&json!({
+            "version": 4,
+            "tab_names": {"MODEL": "  Features ", "INSPECT": "Evaluate", "SURFACE": "", "VIEW": "x".repeat(MAX_TAB_NAME + 1), "ANNOTATE": "a\nb"},
+            "tab_order": ["MODEL", "SURFACE", "INSPECT", "MODEL", "NOT A TAB", "INSERT"],
+        }));
+        let custom = &h.app.toolbar_custom;
+        assert_eq!(custom.tab_names.len(), 2, "empty, overlong and multi-line names are dropped: {:?}", custom.tab_names);
+        assert_eq!(custom.tab_names["MODEL"], "Features", "a name is trimmed");
+        assert_eq!(custom.tab_order, ["MODEL", "SURFACE", "INSPECT", "NOT A TAB", "INSERT"], "each tab once");
+        assert!(!custom.extra.contains_key("tab_names") && !custom.extra.contains_key("tab_order"), "known keys aren't kept as unknown");
+        let tabs = crate::workspace::visible_tabs(&h.app);
+        assert_eq!(tabs[..4], ["MODEL", "SKETCH", "SURFACE", "INSPECT"], "listed tabs first, Sketch after Model");
+        assert!(!tabs.contains(&"INSERT"), "a hidden tab stays hidden");
+        let rest: Vec<_> = usual.iter().filter(|t| !matches!(**t, "MODEL" | "SKETCH" | "SURFACE" | "INSPECT")).collect();
+        assert_eq!(tabs[4..].iter().collect::<Vec<_>>(), rest, "the others keep their usual order");
+        assert_eq!(crate::toolbar::tab_title(&h.app, "MODEL"), "Features");
+        assert_eq!(crate::toolbar::tab_title(&h.app, "SURFACE"), crate::toolbar::ribbon_label(&h.app, "SURFACE"));
+        let menu = toolbar_items(&h.app);
+        assert!(menu.iter().any(|item| item.label == "Features"), "the toolbar's menu names the tab as its tab does");
+        let saved = h.app.toolbar_custom.prefs();
+        let mut reloaded = ToolbarCustom::default();
+        reloaded.load(&saved);
+        assert_eq!(reloaded.tab_names, h.app.toolbar_custom.tab_names);
+        assert_eq!(reloaded.tab_order, h.app.toolbar_custom.tab_order);
+        reset_all(&mut h.app);
+        assert!(h.app.toolbar_custom.tab_names.is_empty() && h.app.toolbar_custom.tab_order.is_empty());
+        assert_eq!(crate::workspace::visible_tabs(&h.app), usual, "Reset All puts the tabs back");
+        assert!(ToolbarCustom::default().prefs().get("tab_names").is_none(), "nothing saved until a tab is renamed");
+    }
+}
+
+#[cfg(test)]
 mod plugin_pin_tests {
     use super::*;
 
@@ -1095,6 +1233,57 @@ mod plugin_pin_tests {
         assert_eq!(settings.plugin_unpinned.len(), 1);
         assert!(!settings.plugin_pinned("plugin_entry:workshop:run"));
         assert!(settings.plugin_pinned("solid.box"));
+    }
+
+    /// Customize Toolbar lists a plugin's command buttons on the Model tab (#34988): clearing a
+    /// row's check box takes that button off the ribbon, as the Plugins menu's pin does, and
+    /// ticking it puts the button back. Other tabs have no plugin buttons, so no rows.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn customize_toolbar_lists_plugin_buttons_and_removes_them_from_the_ribbon() {
+        use crate::scenario::{Harness, handle_at, rect_of};
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1800, "height": 1000}));
+        let root = h.dir.join("customize-plugin-buttons");
+        let package = root.join("toolbox");
+        std::fs::create_dir_all(&package).unwrap();
+        std::fs::write(package.join("entry.wasm"), []).unwrap();
+        let manifest = json!({
+            "id":"toolbox", "name":"Toolbox", "version":"1.0", "capabilities":["commands@0.1"],
+            "runtime":{"module":"entry.wasm","commands":[],"entries":[{"name":"one","effect":"read"},{"name":"two","effect":"read"}]}
+        });
+        std::fs::write(package.join("plugin.json"), manifest.to_string()).unwrap();
+        h.app.session.plugin_state.plugins_dir = Some(root);
+        crate::plugin_menu::refresh(&mut h.app);
+        let one = "plugin_entry:toolbox:one";
+        let two = "plugin_entry:toolbox:two";
+        assert_eq!(plugin_rows(&h.app, "MODEL").iter().map(|b| b.id.as_str()).collect::<Vec<_>>(), [one, two]);
+        assert!(plugin_rows(&h.app, "INSPECT").is_empty());
+
+        h.app.ui.tab = "MODEL".into();
+        h.app.toolbar_custom.customizing = true;
+        h.frames(3);
+        // The plugin rows come last: scroll the list to its end (scrolling past it does nothing).
+        let footer = rect_of("dialog:footer").unwrap();
+        let body = footer.center_top() - egui::vec2(0.0, 120.0);
+        for _ in 0..20 {
+            h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": -1000}));
+            h.frames(3);
+        }
+        let row = handle_at(&format!("customize:{one}")).expect("the plugin's button has a row");
+        assert!(row.y < footer.top(), "the row is in view above the footer: {row:?} {footer:?}");
+        assert!(handle_at(&format!("customize:{two}")).is_some());
+
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(!h.app.toolbar_custom.plugin_pinned(one), "clearing the row takes the button off the ribbon");
+        assert!(h.app.toolbar_custom.plugin_pinned(two), "the other button stays");
+        assert!(h.app.toolbar_custom.customizing, "the window stays open");
+
+        let row = handle_at(&format!("customize:{one}")).unwrap();
+        h.call("ui.click", json!({"x": row.x, "y": row.y}));
+        h.frames(2);
+        assert!(h.app.toolbar_custom.plugin_pinned(one), "ticking the row puts the button back");
     }
 
     #[test]

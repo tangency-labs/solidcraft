@@ -104,7 +104,7 @@ impl Face {
             return Ok(w);
         }
         // How far the node lies off the range, at the surface's speed along each parameter there.
-        let Some((_, su, sv)) = self.eval.derivs(on[0], on[1]) else {
+        let Some((_, su, sv)) = self.eval.derivs(on[0], on[1]).map(crate::vec::k3) else {
             return Err(format!("the surface does not evaluate at {on:?}"));
         };
         let off = (w[0] - on[0]).abs() * su.length() + (w[1] - on[1]).abs() * sv.length();
@@ -135,7 +135,8 @@ impl Face {
             return ask();
         }
         let Some(&other) = q.get(1 - d) else { return ask() };
-        let key = (d, other.to_bits(), reach.to_bits());
+        let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
+        let key = (d, bits(other), bits(reach));
         if let Some(&known) = self.lock().get(&key) {
             return Ok(known);
         }
@@ -159,7 +160,7 @@ impl Face {
     #[cfg(test)]
     pub(crate) fn derivs(&self, u: f64, v: f64) -> Option<(solidcore::Vec3, solidcore::Vec3, solidcore::Vec3)> {
         self.evaluated.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.eval.derivs(u, v)
+        self.eval.derivs(u, v).map(crate::vec::k3)
     }
 
     /// Evaluations made so far.
@@ -195,12 +196,12 @@ impl std::ops::Deref for Face {
 pub(crate) fn kernel_form(s: &EvalSurface) -> solidcore::eval::EvalSurface {
     use solidcore::eval::{EvalCurve, EvalSurface as K};
     match s {
-        EvalSurface::Plane { origin, du, dv } => K::Plane { origin: *origin, du: *du, dv: *dv },
+        EvalSurface::Plane { origin, du, dv } => K::Plane { origin: (*origin).into(), du: (*du).into(), dv: (*dv).into() },
         EvalSurface::Nurbs { degree, knots, count, ctrl, closed } => K::nurbs_closed(*degree, knots.clone(), *count, ctrl.clone(), *closed),
         EvalSurface::Revolved { profile, origin, axis, transform, swap } => K::Revolved {
             profile: EvalCurve::new(profile.degree, profile.knots.clone(), profile.ctrl.clone()),
-            origin: *origin,
-            axis: *axis,
+            origin: (*origin).into(),
+            axis: (*axis).into(),
             transform: *transform,
             swap: *swap,
         },

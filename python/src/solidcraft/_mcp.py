@@ -12,11 +12,13 @@ import shutil
 import subprocess
 import sys
 import threading
+from contextlib import suppress
 from typing import Any, Sequence
 
 from . import _download
 
 PROTOCOL = "2025-06-18"
+_PINNED_CLI_VALUES = frozenset({"pinned", "package"})
 
 
 class SolidCraftError(RuntimeError):
@@ -67,14 +69,23 @@ def installed_app_clis() -> list[str]:
     ]
 
 
-def locate_cli() -> tuple[str, str]:
-    """``(path, where it came from)`` of the ``solidcraft-cli`` to run: ``$SOLIDCRAFT_CLI``, one
-    bundled in the package, the one downloaded earlier for this version, one on ``PATH`` of the same
-    minor version or newer, then the installed SolidCraft app's of the same minor version or newer
-    (``installed_app_clis``), then a download of this version's own (``_download``)."""
-    env = os.environ.get("SOLIDCRAFT_CLI")
-    if env:
-        return env, "SOLIDCRAFT_CLI"
+def locate_cli(pinned: bool = False) -> tuple[str, str]:
+    """``(path, where it came from)`` of the ``solidcraft-cli`` to run.
+
+    By default (``pinned=False``), this checks ``$SOLIDCRAFT_CLI``, one bundled in the package,
+    the one downloaded earlier for this version, one on ``PATH`` of the same minor version or
+    newer, the installed SolidCraft app's of the same minor version or newer
+    (``installed_app_clis``), and then downloads this version's own (``_download``).
+
+    With ``pinned=True`` (or ``SOLIDCRAFT_CLI=package`` / ``SOLIDCRAFT_CLI=pinned``), only this
+    package's own version is used: bundled, cached for this version, or downloaded, skipping any
+    ``PATH`` or installed-app binary (and ignoring ``$SOLIDCRAFT_CLI`` when ``pinned=True``)."""
+    if not pinned:
+        env = os.environ.get("SOLIDCRAFT_CLI")
+        if env in _PINNED_CLI_VALUES:
+            pinned = True
+        elif env:
+            return env, "SOLIDCRAFT_CLI"
     bundled = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", _download.EXE)
     if os.path.isfile(bundled):
         return bundled, "bundled in this package"
@@ -83,20 +94,29 @@ def locate_cli() -> tuple[str, str]:
     if cached:
         return cached, "downloaded for this version"
     skipped = ""
-    found = shutil.which("solidcraft-cli")
-    if found:
-        ok, skipped = path_cli_ok(found, version)
-        if ok:
-            return found, "found on PATH"
-    for app in installed_app_clis():
-        if os.path.isfile(app) and os.access(app, os.X_OK) and app != found:
-            ok, why = path_cli_ok(app, version, "the installed SolidCraft app")
+    if not pinned:
+        found = shutil.which("solidcraft-cli")
+        if found:
+            ok, skipped = path_cli_ok(found, version)
             if ok:
-                return app, "the installed SolidCraft app"
-            skipped = f"{skipped}; {why}" if skipped else why
+                return found, "found on PATH"
+        for app in installed_app_clis():
+            if os.path.isfile(app) and os.access(app, os.X_OK) and app != found:
+                ok, why = path_cli_ok(app, version, "the installed SolidCraft app")
+                if ok:
+                    return app, "the installed SolidCraft app"
+                skipped = f"{skipped}; {why}" if skipped else why
     if not version:
+        if pinned:
+            raise SolidCraftError(
+                f"cannot locate this package's solidcraft-cli: this checkout has no generated bindings; {_download.HINT}"
+            )
         raise SolidCraftError(f"solidcraft-cli not found; {skipped + '; ' if skipped else ''}{_download.HINT}")
     if _download.disabled():
+        if pinned:
+            raise SolidCraftError(
+                f"solidcraft-cli {version} is not cached and SOLIDCRAFT_NO_DOWNLOAD is set; {_download.HINT}"
+            )
         raise SolidCraftError(
             f"solidcraft-cli not found and SOLIDCRAFT_NO_DOWNLOAD is set; {skipped + '; ' if skipped else ''}{_download.HINT}"
         )
@@ -106,16 +126,27 @@ def locate_cli() -> tuple[str, str]:
         raise SolidCraftError(f"{e}; {skipped + '; ' if skipped else ''}{_download.HINT}") from e
 
 
-def find_cli() -> str:
-    """The ``solidcraft-cli`` to run (``locate_cli``'s order); may download it the first time."""
-    return locate_cli()[0]
+def find_cli(pinned: bool = False) -> str:
+    """The ``solidcraft-cli`` to run (``locate_cli``'s order); may download it the first time.
+    A bare ``SOLIDCRAFT_CLI`` command name is returned as set (resolve it with ``shutil.which``
+    before opening or statting it). Pass ``pinned=True`` to always return the file path of this
+    package's own version."""
+    return locate_cli(pinned=pinned)[0]
+
+
+def _resolve_cli(cli: str | None) -> str:
+    if not cli:
+        return find_cli()
+    if isinstance(cli, str) and cli in _PINNED_CLI_VALUES:
+        return find_cli(pinned=True)
+    return cli
 
 
 class Client:
     """One ``solidcraft-cli mcp`` process and its MCP session."""
 
     def __init__(self, args: Sequence[str], cli: str | None = None) -> None:
-        argv = [cli or find_cli(), "mcp", "--structured", *args]
+        argv = [_resolve_cli(cli), "mcp", "--structured", *args]
         self._p = subprocess.Popen(
             argv,
             stdin=subprocess.PIPE,
@@ -127,10 +158,16 @@ class Client:
         )
         self._next = 0
         self._lock = threading.Lock()
-        init = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "solidcraft-python", "version": "0"}})
-        self.server_version: str = init.get("serverInfo", {}).get("version", "")
-        self.instructions: str = init.get("instructions", "")
-        self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        try:
+            init = self._rpc("initialize", {"protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": {"name": "solidcraft-python", "version": "0"}})
+            self.server_version: str = init.get("serverInfo", {}).get("version", "")
+            self.instructions: str = init.get("instructions", "")
+            self._send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        except BaseException:
+            # There is no Session yet to release the server. Keep the original handshake error.
+            with suppress(OSError):
+                self.close()
+            raise
 
     def _send(self, msg: dict) -> None:
         if self._p.stdin is None:
@@ -176,10 +213,17 @@ class Client:
         return list(self._rpc("tools/list", {}).get("tools", []))
 
     def close(self) -> None:
-        if self._p.poll() is None:
-            try:
-                if self._p.stdin:
-                    self._p.stdin.close()
-                self._p.wait(timeout=10)
-            except (OSError, subprocess.TimeoutExpired):
-                self._p.kill()
+        # A server that has already exited still leaves both ends of our pipes open.
+        if self._p.stdin is not None:
+            with suppress(OSError):
+                self._p.stdin.close()
+        try:
+            if self._p.poll() is None:
+                try:
+                    self._p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    self._p.kill()
+                    self._p.wait()
+        finally:
+            if self._p.stdout is not None:
+                self._p.stdout.close()

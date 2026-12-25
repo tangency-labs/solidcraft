@@ -1,10 +1,11 @@
-//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the camera target for f32.
+//! Sixteen-bin SAH BVH and immutable scene upload packing. World geometry is rebased around the scene centre (the camera target only when the scene cannot be centred) for f32.
 #[path = "planar_patches.rs"]
 mod planar_patches;
 use rayon::prelude::*;
 use sha2::{Digest, Sha256};
 use solidcraft_geom::prelude::*;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use solidcraft_kernel_api::Vec3;
 use solidcraft_render::{
@@ -88,7 +89,7 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
     for layer in layers {
         let q = origin / layer.size_mm();
         if !q.is_finite() || q.x.abs().max(q.y.abs()).max(q.z.abs()) > 1.0e12 {
-            return Err(invalid("the camera target is beyond the paint flake pattern's reach"));
+            return Err(invalid("the rebase origin is beyond the paint flake pattern's reach"));
         }
         let whole = Vec3::new(q.x.floor(), q.y.floor(), q.z.floor());
         let fraction = q - whole;
@@ -106,16 +107,189 @@ pub(super) fn flake_parameters(layers: &[solidcraft_viewport::flakes::FlakeLayer
 
 const HASH_CHUNK_ITEMS: usize = 8192;
 
+/// Largest distance (mm) between the camera target and the rebase origin for which the camera
+/// offset is passed to the shader as an f32 eye offset; beyond it geometry is rebased on the
+/// camera target again, as before the origin became camera independent.
+pub(super) const MAX_CAMERA_OFFSET_MM: f64 = 1e6;
+/// Largest half-extent (mm) of the vertex box around a scene-centred origin: the upload limit is
+/// 1e7 mm, kept with margin so a centred origin never rejects what the camera origin accepted.
+const MAX_CENTRED_HALF_EXTENT_MM: f64 = 9e6;
+
+/// The preferred point all GPU geometry, punctual lights, aging, volume and texture frames are
+/// expressed relative to. It is the centre of the scene's vertex box, so an orbit, pan or zoom (a
+/// different `camera.target`) keeps the prepared scene valid and only the uniform eye offset changes.
+/// Falls back to `camera_target` when the scene has no finite vertices, is too large to centre,
+/// or the camera is farther than [`MAX_CAMERA_OFFSET_MM`] from the centre. `pixel_mm` is the world
+/// size of one traced pixel at the target; see [`origin_from_extent`].
+#[cfg(test)]
+pub(super) fn rebase_origin(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
+    let extent = scene.meshes.iter().map(|body| vertex_extent(&body.mesh.positions)).fold(NO_VERTICES, merge_extent);
+    origin_from_extent(extent, camera_target, pixel_mm)
+}
+
+/// The origins a job may rebase on, in the order they are tried: the scene centre or its grid
+/// point ([`origin_from_extent`]), then the camera target, the frame every job used before the
+/// origin became camera independent. A job that cannot be prepared around the first (a volume
+/// box, a glass edge, a texture frame or a vertex past f32 reach there) is prepared around the
+/// second, so the centre never refuses what the camera target accepts. One entry when both are
+/// the same point. Vertex boxes come from `memo` when it knows the mesh: nothing is hashed here.
+pub(super) fn rebase_origins(scene: &ProductScene, camera_target: Vec3, pixel_mm: f64, memo: &MeshMemo) -> Vec<Vec3> {
+    let extent = scene.meshes.iter().map(|body| memo.extent(&body.mesh)).fold(NO_VERTICES, merge_extent);
+    let preferred = origin_from_extent(extent, camera_target, pixel_mm);
+    if preferred == camera_target { vec![camera_target] } else { vec![preferred, camera_target] }
+}
+
+/// Box of the vertices, `None` when any is non-finite. [`NO_VERTICES`] is the neutral element.
+type Extent = Option<(Vec3, Vec3)>;
+const NO_VERTICES: Extent =
+    Some((Vec3 { x: f64::INFINITY, y: f64::INFINITY, z: f64::INFINITY }, Vec3 { x: f64::NEG_INFINITY, y: f64::NEG_INFINITY, z: f64::NEG_INFINITY }));
+
+fn vertex_extent(positions: &[Vec3]) -> Extent {
+    let mut extent = NO_VERTICES;
+    for p in positions {
+        extent = merge_extent(extent, if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() { Some((*p, *p)) } else { None });
+    }
+    extent
+}
+
+fn merge_extent(a: Extent, b: Extent) -> Extent {
+    let ((alo, ahi), (blo, bhi)) = (a?, b?);
+    Some((Vec3::new(alo.x.min(blo.x), alo.y.min(blo.y), alo.z.min(blo.z)), Vec3::new(ahi.x.max(bhi.x), ahi.y.max(bhi.y), ahi.z.max(bhi.z))))
+}
+
+/// Largest distance (mm) from a grid origin to the farthest vertex: the upload limit, with margin.
+const MAX_GRID_ORIGIN_EXTENT_MM: f64 = 9.9e6;
+/// Relative spacing of f32 values (2^-23): a coordinate of magnitude `m` is stored in steps of up to `m` times this.
+const F32_RELATIVE_STEP: f64 = 1.0 / 8_388_608.0;
+/// The scene centre is kept as the origin while the f32 step of the camera's offset from it stays
+/// below this fraction of a pixel; past it the geometry the camera looks at, and the eye, are
+/// quantized in whole pixels.
+const CENTRE_STEP_PIXELS: f64 = 0.25;
+/// With the origin on the grid, the camera target is at most half a cell from it and its f32 step
+/// is at most this fraction of a pixel.
+const GRID_STEP_PIXELS: f64 = 1.0 / 16.0;
+
+/// The size of the origin grid cells (mm), a power of two, for traced pixels of `pixel_mm`.
+fn grid_cell(pixel_mm: f64) -> f64 {
+    let cell = pixel_mm * GRID_STEP_PIXELS / (0.5 * F32_RELATIVE_STEP);
+    2f64.powi(cell.log2().floor() as i32)
+}
+
+fn origin_from_extent(extent: Extent, camera_target: Vec3, pixel_mm: f64) -> Vec3 {
+    let Some((lo, hi)) = extent.filter(|(lo, hi)| lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z) else { return camera_target };
+    let bounds = solidcraft_geom::Aabb3 { min: lo, max: hi };
+    let (centre, size) = (bounds.center(), bounds.size());
+    let half = size.x.max(size.y).max(size.z) * 0.5;
+    let offset = camera_target - centre;
+    let reach = offset.x.abs().max(offset.y.abs()).max(offset.z.abs());
+    let near = reach <= MAX_CAMERA_OFFSET_MM;
+    if !(half <= MAX_CENTRED_HALF_EXTENT_MM && near) {
+        return camera_target;
+    }
+    // Far from the centre of a large scene and zoomed in, an f32 position relative to the centre is
+    // coarser than a pixel: the rays' origins and the vertices around the target would be quantized in
+    // steps of several pixels. Then the origin is the camera target rounded to a grid, whose cell shrinks
+    // with the pixel. The prepared scene stays valid for every camera whose target rounds to the same
+    // point, so a pan inside a cell still reuses it.
+    if !(pixel_mm.is_finite() && pixel_mm > 0.0) || reach * F32_RELATIVE_STEP <= pixel_mm * CENTRE_STEP_PIXELS {
+        return centre;
+    }
+    let cell = grid_cell(pixel_mm);
+    let snap = |value: f64| (value / cell).round() * cell;
+    let origin = Vec3::new(snap(camera_target.x), snap(camera_target.y), snap(camera_target.z));
+    // The upload accepts positions up to 1e7 mm from the origin: keep the vertex box inside it, with margin.
+    // When the grid point cannot hold the vertex box, the exact camera target may still (it is up to
+    // half a cell closer to the far side); the centre is the last resort, and the job then retries
+    // in the camera-target frame anyway (see [`rebase_origins`]).
+    let farthest = |from: Vec3| {
+        let spread = |axis: fn(&Vec3) -> f64| (axis(&lo) - axis(&from)).abs().max((axis(&hi) - axis(&from)).abs());
+        spread(|p| p.x).max(spread(|p| p.y)).max(spread(|p| p.z))
+    };
+    if origin.is_finite() && farthest(origin) <= MAX_GRID_ORIGIN_EXTENT_MM {
+        origin
+    } else if farthest(camera_target) <= MAX_GRID_ORIGIN_EXTENT_MM {
+        camera_target
+    } else {
+        centre
+    }
+}
+
 /// Exact immutable preparation identity for GPU geometry, BVH and optical certificates.
 ///
 /// Keyed on every captured mesh/appearance/optical field read by [`flatten_with_media`],
-/// the exact `f64` rebase origin (`camera.target`), and `nested_media`, so a cache hit
-/// is guaranteed bit-for-bit identical to a fresh build.
+/// the exact `f64` rebase origin actually used (see [`rebase_origins`]: independent of the camera
+/// while the scene centre can hold the scene, the camera target when it cannot), and
+/// `nested_media`, so a cache hit is guaranteed bit-for-bit identical to a fresh build, and a scene
+/// prepared in one frame never serves the other.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) struct PreparedKey {
     scene_hash: [u8; 32],
     origin_bits: [u64; 3],
     nested_media: bool,
+}
+
+/// Content digest and vertex box of one immutable mesh, remembered by the identity of its `Arc`.
+/// A `Weak` keeps the allocation (so its address cannot be reused by another mesh) without
+/// keeping the vertex data alive; the mesh cannot change while an `Arc` to it exists.
+struct MeshFacts {
+    mesh: std::sync::Weak<solidcraft_geom::Mesh>,
+    digest: [u8; 32],
+    extent: Extent,
+}
+
+/// Per-device memory of mesh digests, so that restarting a job over the same meshes (camera
+/// moves, validation followed by the job itself) hashes no geometry again.
+#[derive(Default)]
+pub(super) struct MeshMemo {
+    entries: std::sync::Mutex<HashMap<usize, MeshFacts>>,
+    /// Entries left after the last purge of dead meshes: the next purge waits until the table
+    /// has doubled, so inserting n meshes costs O(n) amortized instead of a full scan each.
+    swept: std::sync::atomic::AtomicUsize,
+}
+
+const MESH_MEMO_LIMIT: usize = 1 << 16;
+/// Below this many entries a purge of dead meshes is not worth a scan.
+const MESH_MEMO_SWEEP_FLOOR: usize = 64;
+
+impl MeshMemo {
+    /// The vertex box of `mesh`: the remembered one when its facts are known, otherwise a scan of
+    /// its positions. Nothing is hashed or remembered here.
+    fn extent(&self, mesh: &Arc<solidcraft_geom::Mesh>) -> Extent {
+        let id = Arc::as_ptr(mesh) as usize;
+        if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
+            && found.mesh.strong_count() > 0
+        {
+            return found.extent;
+        }
+        vertex_extent(&mesh.positions)
+    }
+
+    fn facts(&self, mesh: &Arc<solidcraft_geom::Mesh>, cancel: &CancelToken) -> Result<([u8; 32], Extent)> {
+        let id = Arc::as_ptr(mesh) as usize;
+        if let Some(found) = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&id)
+            && found.mesh.strong_count() > 0
+        {
+            return Ok((found.digest, found.extent));
+        }
+        let mut hasher = Sha256::new();
+        hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
+        hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+        let digest: [u8; 32] = hasher.finalize().into();
+        let extent = vertex_extent(&mesh.positions);
+        let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if entries.len() >= MESH_MEMO_LIMIT {
+            entries.clear();
+            self.swept.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+        if entries.len() >= self.swept.load(std::sync::atomic::Ordering::Relaxed).saturating_mul(2).max(MESH_MEMO_SWEEP_FLOOR) {
+            entries.retain(|_, facts| facts.mesh.strong_count() > 0);
+            self.swept.store(entries.len(), std::sync::atomic::Ordering::Relaxed);
+        }
+        entries.insert(id, MeshFacts { mesh: Arc::downgrade(mesh), digest, extent });
+        Ok((digest, extent))
+    }
 }
 
 fn hash_vec3(hasher: &mut Sha256, v: Vec3) {
@@ -279,7 +453,13 @@ fn hash_slice_parallel<T: Sync>(hasher: &mut Sha256, slice: &[T], cancel: &Cance
 }
 
 impl PreparedKey {
+    /// Key for an explicit `origin`, hashing every mesh (no memo): tests and one-off callers.
+    #[cfg(test)]
     pub(super) fn from_scene(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken) -> Result<Self> {
+        Self::with_memo(scene, origin, nested_media, cancel, &MeshMemo::default())
+    }
+
+    pub(super) fn with_memo(scene: &ProductScene, origin: Vec3, nested_media: bool, cancel: &CancelToken, memo: &MeshMemo) -> Result<Self> {
         cancel.check()?;
         let mut hasher = Sha256::new();
         hasher.update((scene.meshes.len() as u64).to_le_bytes());
@@ -302,11 +482,7 @@ impl PreparedKey {
                 hash_option_surface(&mut hasher, face.surface);
                 hash_option_transmission(&mut hasher, face.transmission);
             }
-            let mesh = &body.mesh;
-            hash_slice_parallel(&mut hasher, &mesh.positions, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.normals, cancel, hash_vec3_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.triangles, cancel, hash_tri_chunk)?;
-            hash_slice_parallel(&mut hasher, &mesh.tri_face, cancel, hash_u32_chunk)?;
+            hasher.update(memo.facts(&body.mesh, cancel)?.0);
         }
         Ok(Self { scene_hash: hasher.finalize().into(), origin_bits: [origin.x.to_bits(), origin.y.to_bits(), origin.z.to_bits()], nested_media })
     }
@@ -327,7 +503,8 @@ impl<T> Default for PreparedSceneCache<T> {
 }
 
 impl<T> PreparedSceneCache<T> {
-    /// Non-mutating lookup for read-only preflight validation.
+    /// Non-mutating lookup.
+    #[cfg(test)]
     pub(super) fn peek(&self, key: &PreparedKey) -> Option<&T> {
         self.entry.as_ref().filter(|(cached, _)| cached == key).map(|(_, value)| value)
     }
@@ -374,6 +551,11 @@ pub(super) struct Upload {
 fn invalid(message: &str) -> JobError {
     JobError::new(ErrorCode::InvalidScene, message)
 }
+/// A refusal of one body's glass, naming the body, as the overlap refusals do (#30319). Other
+/// errors (cancellation, limits) are left as they are.
+fn for_body(e: JobError, name: &str) -> JobError {
+    if e.code == ErrorCode::InvalidScene { JobError::new(e.code, format!("{}: {name}", e.message)) } else { e }
+}
 pub(super) fn reserved<T>(count: usize) -> Result<Vec<T>> {
     let mut v = Vec::new();
     v.try_reserve_exact(count).map_err(|_| JobError::new(ErrorCode::AllocationFailed, "path tracer allocation failed"))?;
@@ -410,6 +592,9 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
     for (body_index, body) in scene.meshes.iter().enumerate() {
         cancel.check()?;
         let body_start = triangles.len();
+        // Each kept triangle's index in the body's mesh, for a refusal to name it: a degenerate
+        // source triangle is skipped, so it is not its place among the kept ones (#30319).
+        let mut sources = Vec::new();
         let mut authored_optical = false;
         let mut faces = reserved(body.faces.len())?;
         faces.extend(body.faces.iter());
@@ -427,7 +612,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             }
             let position = *position - origin;
             if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
             }
             let normal = solidcraft_viewport::surface::unit_direction(*normal).map_err(|_| invalid("invalid mesh normal"))?;
             vector(&mut vertices, position, 0.0);
@@ -458,7 +643,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
             for (corner, &vertex) in indices.iter().enumerate() {
                 let position = *mesh.positions.get(vertex as usize).ok_or_else(|| invalid("triangle index out of bounds"))? - origin;
                 if !position.is_finite() || [position.x, position.y, position.z].iter().any(|x| x.abs() > 1e7) {
-                    return Err(invalid("path geometry must be finite and within 1e7 mm of the camera target"));
+                    return Err(invalid("path geometry must be finite and within 1e7 mm of the scene centre (rebase origin)"));
                 }
                 if let Some(v) = p.get_mut(corner) {
                     *v = position;
@@ -515,6 +700,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                     index as u32 + 1
                 }
             };
+            sources.push(index);
             triangles.push(Triangle {
                 p,
                 indices: global_indices,
@@ -528,7 +714,7 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
         if authored_optical && !triangles[body_start..].iter().any(|t| t.transmission.is_some()) {
             return Err(invalid("glass boundary has no nondegenerate optical triangles"));
         }
-        validate_medium(&triangles[body_start..], cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         // Prove the boundary actually sent to the shader as well as the source
         // seam topology. Rounding must not close an authored gap, collapse a
         // valid face, reverse its orientation or break its uploaded shell.
@@ -537,10 +723,11 @@ pub(super) fn flatten_with_media(scene: &ProductScene, origin: Vec3, cancel: &Ca
                 cancel.check()?;
             }
             if triangle.transmission.is_some() {
-                triangle.p = uploaded_optical_positions(triangle.p)?;
+                let source = sources.get(index).copied().unwrap_or(index);
+                triangle.p = uploaded_optical_positions(triangle.p).map_err(|e| for_body(e, &format!("{} triangle {source}", body.name)))?;
             }
         }
-        validate_medium(&triangles[body_start..], cancel)?;
+        validate_medium(&triangles[body_start..], &sources, &body.name, cancel)?;
         let body_triangles = &triangles[body_start..];
         if body_triangles.iter().any(|t| t.transmission.is_some()) {
             if media_bounds.len() >= solidcraft_render::job::MAX_GPU_DIELECTRICS {
@@ -791,12 +978,14 @@ impl MediumWeld {
 // tessellation duplicates face-seam vertices; compare their actual Euclidean
 // separation at the existing one-nanometre-in-mm tolerance, without modifying
 // uploaded geometry or merging chains beyond a representative's tolerance.
-fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
+/// `name` is the body's, which each refusal names (#30319).
+fn validate_medium(triangles: &[Triangle], sources: &[usize], name: &str, cancel: &CancelToken) -> Result<()> {
+    let refuse = |message: &str| invalid(&format!("{message}: {name}"));
     let Some(first) = triangles.iter().find(|t| t.transmission.is_some_and(|v| v.thin_wall_thickness_mm().is_none())) else {
         return Ok(());
     };
     if triangles.iter().any(|t| t.transmission != first.transmission || t.surface.dielectric_ior() != first.surface.dielectric_ior()) {
-        return Err(invalid("a closed glass body must use one homogeneous transmission medium; use separate bodies or thin walls"));
+        return Err(refuse("a closed glass body must use one homogeneous transmission medium; use separate bodies or thin walls"));
     }
     let vertex_count = triangles.len().checked_mul(3).ok_or_else(|| invalid("glass topology vertex count overflow"))?;
     let mut edges = reserved::<MediumEdge>(vertex_count)?;
@@ -812,7 +1001,8 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
         let keys = [weld.key(triangle.p[0])?, weld.key(triangle.p[1])?, weld.key(triangle.p[2])?];
         for (a, b) in [(0, 1), (1, 2), (2, 0)] {
             if keys[a] == keys[b] {
-                return Err(invalid("glass triangle collapses at the 1e-6 mm topology tolerance"));
+                let source = sources.get(index).copied().unwrap_or(index);
+                return Err(invalid(&format!("glass triangle collapses at the 1e-6 mm topology tolerance: {name} triangle {source}")));
             }
             let ordinal = i32::try_from(index + 1).map_err(|_| invalid("too many glass triangles"))?;
             edges.push(if keys[a] < keys[b] { (keys[a], keys[b], ordinal) } else { (keys[b], keys[a], -ordinal) });
@@ -822,10 +1012,10 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
     edges.sort_unstable();
     for edge in edges.chunks(2) {
         let [a, b] = edge else {
-            return Err(invalid("volume glass requires a closed mesh; use thin_wall_thickness_mm for sheets"));
+            return Err(refuse("volume glass requires a closed mesh; use thin_wall_thickness_mm for sheets"));
         };
         if a.0 != b.0 || a.1 != b.1 || a.2.signum() + b.2.signum() != 0 {
-            return Err(invalid("volume glass requires a closed, consistently outward-oriented mesh"));
+            return Err(refuse("volume glass requires a closed, consistently outward-oriented mesh"));
         }
         let first = medium_root(&mut parents, a.2.unsigned_abs() as usize - 1)?;
         let second = medium_root(&mut parents, b.2.unsigned_abs() as usize - 1)?;
@@ -833,7 +1023,7 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
     }
     // Groups with four or more coincident directed edges cannot be a two-manifold.
     if edges.windows(3).any(|e| e[0].0 == e[2].0 && e[0].1 == e[2].1) {
-        return Err(invalid("nonmanifold glass edge"));
+        return Err(refuse("nonmanifold glass edge"));
     }
     let component = medium_root(&mut parents, 0)?;
     for index in 0..parents.len() {
@@ -841,12 +1031,12 @@ fn validate_medium(triangles: &[Triangle], cancel: &CancelToken) -> Result<()> {
             cancel.check()?;
         }
         if medium_root(&mut parents, index)? != component {
-            return Err(invalid("closed dielectric body must contain exactly one connected shell"));
+            return Err(refuse("closed dielectric body must contain exactly one connected shell"));
         }
     }
-    validate_vertex_links(&mut edges, &mut parents, cancel)?;
+    validate_vertex_links(&mut edges, &mut parents, cancel).map_err(|e| for_body(e, name))?;
     if six_volume <= 0.0 || !six_volume.is_finite() {
-        return Err(invalid("glass mesh must enclose positive outward-oriented volume"));
+        return Err(refuse("glass mesh must enclose positive outward-oriented volume"));
     }
     cancel.check()
 }

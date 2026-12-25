@@ -138,7 +138,9 @@ fn curved_entry_rise(
     bb: Option<([f64; 3], [f64; 3])>,
     tol: f64,
 ) -> f64 {
-    if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
+    // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
+    // torus: its rise is found on its exact surface, as it was then.
+    if let Some(surf) = solidcraft_kernel::face_surface(body, face).filter(|s| !s.is_lemon()) {
         return analytic_entry_rise(body, face, analytic(&surf), position, foot, normal, reach, bb, tol);
     }
     let Some(face_n) = entry_face_outward_normal(body, face, foot, None) else {
@@ -170,8 +172,19 @@ fn curved_entry_rise(
     if total.is_finite() { total.max(0.0) } else { 0.0 }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The faces [`body_entry_rise`] looked at past the box cull, on this thread.
+    pub(crate) static FACES_LOOKED_AT: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// How far a planar or curved face of `body` containing `position` rises above the hole plane
 /// `(position, normal)` within `reach` of the axis.
+///
+/// Only a face holding `position` within `tol` counts (each kind of face below checks it with
+/// `point_lies_on_face`), and the kernel names the faces whose boxes lie within `tol` of it
+/// ([`Body::faces_near`]): the others are skipped before any exact test. Over the 8 calls of #11615's script (modelled threads, then holes) it
+/// looks at 8 faces in all, one a call, instead of the 1,169 faces of the bodies it is given.
 #[must_use]
 pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, tol: f64) -> f64 {
     if body.is_mesh() || !(reach > 0.0 && reach.is_finite()) {
@@ -184,7 +197,14 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
         return 0.0;
     }
     let mut best = 0.0_f64;
+    // None (a body the kernel cannot box): every face is looked at, as before.
+    let near = body.faces_near(position, tol);
     for face in 0..body.face_count() {
+        if near.as_ref().and_then(|n| n.get(face)).is_some_and(|near| !near) {
+            continue;
+        }
+        #[cfg(test)]
+        FACES_LOOKED_AT.with(|c| c.set(c.get() + 1));
         match solidcraft_kernel::face_label(body, face) {
             FaceLabel::Plane => {
                 let Some(fp) = body.planar_face(face) else { continue };
@@ -217,7 +237,9 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                 }
             }
             FaceLabel::Other => {
-                if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
+                // A lemon is labelled Other only by a kernel holding its body (loopback); it is
+                // read on its exact surface, as above.
+                if let Some(surf) = solidcraft_kernel::face_surface(body, face).filter(|s| !s.is_lemon()) {
                     if let FaceSurface::Plane { normal: fn_n, point } = surf {
                         let Some(rise) = k::planar_if_on_plane(arr(point), arr(fn_n.vec()), arr(position), arr(normal), reach, tol) else {
                             continue;

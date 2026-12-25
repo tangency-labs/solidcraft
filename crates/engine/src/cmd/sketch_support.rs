@@ -46,6 +46,11 @@ fn roots(c: &[f64], budget: &mut usize, cmd: &str) -> Result<Vec<f64>> {
     if c.len() == 1 {
         return Ok(Vec::new());
     }
+    // Each value on 0..1 is a weighted mean of the coefficients: all well clear of zero on one
+    // side, it has no root there, tangent or not, and spends no work looking (#34203).
+    if c.iter().all(|v| *v > 2.0 * eps) || c.iter().all(|v| *v < -2.0 * eps) {
+        return Ok(Vec::new());
+    }
     let d: Vec<f64> = c.windows(2).map(|w| (w[1] - w[0]) * (c.len() - 1) as f64).collect();
     let mut knots = roots(&d, budget, cmd)?;
     knots.extend([0.0, 1.0]);
@@ -230,6 +235,18 @@ mod tests {
         let found = hits(&circle, &target, &mut 10000).unwrap();
         assert_eq!(found.len(), 1, "degree fourteen tangent {found:?}");
         assert!(found[0].dist(Vec2::new(20.0, 0.0)) < 1e-7);
+    }
+
+    /// #34203: a zigzag span wholly below the line y = 100 has no root and spends no work, though
+    /// its height turns twice; one that crosses still needs the work.
+    #[test]
+    fn a_piece_clear_of_the_line_spends_no_work() {
+        let target = Seg2::Cubic { p0: Vec2::new(0.0, -10.0), p1: Vec2::new(3.0, 30.0), p2: Vec2::new(7.0, -30.0), p3: Vec2::new(10.0, 10.0) };
+        let above = Shape::Line { a: Vec2::new(1000.0, 100.0), b: Vec2::new(1002.0, 100.0) };
+        assert_eq!(hits(&above, &target, &mut 0).unwrap(), Vec::new());
+        let across = Shape::Line { a: Vec2::new(1000.0, 0.0), b: Vec2::new(1002.0, 0.0) };
+        assert!(hits(&across, &target, &mut 0).is_err());
+        assert_eq!(hits(&across, &target, &mut 10000).unwrap().len(), 3);
     }
 
     #[test]

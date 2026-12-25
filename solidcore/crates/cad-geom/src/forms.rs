@@ -33,7 +33,7 @@
 use crate::UnitVec3;
 use crate::det;
 use cad_values::Vec3;
-use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, TAU};
+use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_8, PI, TAU};
 
 /// A frame: its origin, its x axis and its y axis (z = x × y), not necessarily of unit length.
 pub type Axes = [[f64; 3]; 3];
@@ -202,6 +202,9 @@ fn face_quarters(a: [f64; 2], reach: f64) -> Option<((f64, usize), [f64; 2])> {
 #[must_use]
 pub fn params([a0, a1]: [f64; 2], (q0, n): (f64, usize)) -> [f64; 2] {
     let end = q0 + n as f64;
+    if q0.is_nan() || end.is_nan() || q0 > end {
+        return [f64::NAN, f64::NAN];
+    }
     [param(a0).clamp(q0, end), param(a1).clamp(q0, end)]
 }
 
@@ -320,6 +323,43 @@ pub fn line(start: [f64; 3], end: [f64; 3], [t0, t1]: [f64; 2]) -> (Vec<f64>, Ve
     let (a, d) = (v3(start), v3(end) - v3(start));
     let (p0, p1) = (a + d * t0, a + d * t1);
     (vec![t0, t0, t1, t1], vec![arr(p0), arr(p1)])
+}
+
+/// The piece of the ellipse on `frame` with `radii` from `ends[0]` to `ends[1]`, the short way
+/// (at most a quarter turn): one rational quadratic arc on the knots 0 and 1, built from its
+/// ends. For an ellipse far larger than the piece (a plane almost along a cylinder's axis cuts
+/// one more than 10⁹ mm long), whose centre, radii and whole quarters lie far outside the body:
+/// no control point here is a difference of numbers that size.
+///
+/// With `h` half the angle between the ends and `e` the ellipse's point from its centre at the
+/// angle half way, the arc's middle control point is `centre + e / cos h` and the middle of its
+/// chord is `centre + e cos h`: they are `e sin² h / cos h` apart, and the middle weight is
+/// `cos h`.
+///
+/// `None` for a frame without axes, radii that are not positive, or an arc that is empty or more
+/// than a quarter turn.
+#[must_use]
+pub fn conic_piece(frame: &Axes, [rx, ry]: [f64; 2], ends: [[f64; 3]; 2]) -> Option<RationalCurve> {
+    let (origin, x, y, _) = axes(frame)?;
+    if !(rx > 0.0 && ry > 0.0) {
+        return None;
+    }
+    let [a, b] = ends.map(v3);
+    let [t0, t1] = [a, b].map(|p| det::atan2((p - origin).dot(y) / ry, (p - origin).dot(x) / rx));
+    // the turn from one end to the other, within half a turn either way
+    let turn = (t1 - t0 + PI).rem_euclid(TAU) - PI;
+    let half = 0.5 * turn.abs();
+    if !(half > 0.0 && half <= 0.5 * FRAC_PI_2) {
+        return None;
+    }
+    let (sin_h, cos_h) = det::sin_cos(half);
+    let (sin_m, cos_m) = det::sin_cos(t0 + 0.5 * turn);
+    let out = x * (rx * cos_m) + y * (ry * sin_m);
+    let middle = (a + b) * 0.5 + out * (sin_h * sin_h / cos_h);
+    Some(RationalCurve {
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous: vec![hom(a, 1.0), hom(middle, cos_h), hom(b, 1.0)],
+    })
 }
 
 /// The NURBS form of the ellipse on `frame` with `radii` (x, y; a circle has two equal) over the
@@ -743,19 +783,44 @@ fn affine(matrix: &[[f64; 4]; 4], p: Vec3) -> Vec3 {
     )
 }
 
-/// A revolution's frame: the origin and unit axis, x the radial direction of the profile's
-/// first control point off the axis (angle zero), y = axis × x.
+/// [`revolution_axes`] as arrays: the frame's point, x, y and the unit axis. The kernel's
+/// evaluator builds a placed revolution's frame here too, so the app's forms and the kernel's
+/// start the revolution at the same point and angle.
+#[must_use]
+pub fn revolution_axes_of(
+    h: &[[f64; 4]],
+    origin: [f64; 3],
+    axis: [f64; 3],
+) -> Option<[[f64; 3]; 4]> {
+    let (o, x, y, k) = revolution_axes(h, origin, axis)?;
+    Some([arr(o), arr(x), arr(y), arr(k)])
+}
+
+/// A revolution's frame: a point of the axis and the unit axis, x the radial direction of the
+/// profile's first control point off the axis (angle zero), y = axis × x.
+///
+/// The point is the axis point nearest the profile's first control point, not `origin`, and x
+/// is made square to the axis a second time. A record's origin is the foot of the world origin
+/// on the axis, which for a part placed far out lies far along the axis from the profile
+/// (206 000 mm for a ball moved to (1e5, -2e5, 5e4)): there the radial part of a control
+/// point's offset carries the rounding of the whole offset, x leans along the axis by about
+/// 1e-12, and every ring is pushed off the axis by that lean times the distance along it,
+/// leaving the poles a small circle. Moving the point along the axis changes nothing else: each
+/// control point keeps its height along the axis and its radial part.
 fn revolution_axes(
     h: &[[f64; 4]],
     origin: [f64; 3],
     axis: [f64; 3],
 ) -> Option<(Vec3, Vec3, Vec3, Vec3)> {
     let (o, k) = (v3(origin), v3(axis).normalized()?);
+    let point = |h: &[f64; 4]| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]);
+    let along = h.first().map_or(0.0, |h| (point(h) - o).dot(k));
+    let o = if along.is_finite() { o + k * along } else { o };
     let x = h.iter().find_map(|h| {
-        let d = Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]) - o;
+        let d = point(h) - o;
         let r = d - k * d.dot(k);
         if r.len() > 1e-12 * (1.0 + d.len()) {
-            r.normalized()
+            (r - k * r.dot(k)).normalized()
         } else {
             None
         }
@@ -949,5 +1014,91 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A ball of radius 10 stretched 1.25 times along its axis (1, 2, 2) / 3 and centred at
+    /// (1e5, -2e5, 5e4), as a placed revolution's record holds it: the meridian's five control
+    /// points (south pole, corner, equator, corner, north pole) in the half-plane of
+    /// (2, 1, -2) / 3, and the record's origin the foot of the world origin on the axis,
+    /// 200 000 / 3 mm along it from the centre. The frame starts at the axis point nearest the
+    /// profile's first control point, the south pole, and its x axis, the equator's direction
+    /// (2, 1, -2) / 3, is square to the axis to the rounding of one unit vector. Before, the
+    /// frame's point was the record's origin and x leaned along the axis.
+    #[test]
+    fn a_revolution_far_from_the_origin_starts_its_frame_beside_its_profile() {
+        let k = Vec3::new(1.0, 2.0, 2.0) * (1.0 / 3.0);
+        let e = Vec3::new(2.0, 1.0, -2.0) * (1.0 / 3.0);
+        let c = Vec3::new(1e5, -2e5, 5e4);
+        let w = FRAC_1_SQRT_2;
+        let meridian = [
+            (0.0, -1.0, 1.0),
+            (1.0, -1.0, w),
+            (1.0, 0.0, 1.0),
+            (1.0, 1.0, w),
+            (0.0, 1.0, 1.0),
+        ];
+        let profile: Vec<[f64; 4]> = meridian
+            .iter()
+            .map(|&(a, z, wt)| {
+                let p = c + e * (10.0 * a) + k * (12.5 * z);
+                [p.x * wt, p.y * wt, p.z * wt, wt]
+            })
+            .collect();
+        let origin = c - k * c.dot(k);
+        let [o, x, y, axis] = revolution_axes_of(&profile, arr(origin), arr(k)).unwrap();
+        let (o, x, y, axis) = (v3(o), v3(x), v3(y), v3(axis));
+        let south = c - k * 12.5;
+        assert!(
+            (o - south).len() < 1e-9,
+            "frame point {o:?} against the south pole {south:?}"
+        );
+        assert!(
+            x.dot(axis).abs() <= 4.0 * f64::EPSILON,
+            "x leans along the axis by {}",
+            x.dot(axis)
+        );
+        assert!((x - e).len() < 1e-9, "x {x:?} against {e:?}");
+        assert!((y - axis.cross(x)).len() < 1e-15);
+        // The app's frame of the same record, placed by the identity, is this frame.
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let [fo, fx, _] = revolution_frame(&profile, arr(origin), arr(k), &identity).unwrap();
+        assert!((v3(fo) - o).len() < 1e-9 && (v3(fx) - x).len() < 1e-9);
+    }
+
+    #[test]
+    fn params_returns_nan_without_panicking_on_nan_quarter() {
+        let bad = params([0.0, 1.0], (f64::NAN, 1));
+        assert!(bad.iter().all(|v| v.is_nan()));
+        assert_eq!(params([0.0, FRAC_PI_2], (0.0, 1)), [0.0, 1.0]);
+    }
+
+    /// A plane leaning `lean` = 2·10⁻⁷ against the axis of a cylinder of radius 300 cuts an ellipse
+    /// with radii (300 / lean, 300). Its piece over 110 mm of the axis keeps the ends it is given,
+    /// and its middle lies on the ellipse: about the ellipse's centre, (x / rx)² + (y / ry)² = 1.
+    #[test]
+    fn a_short_piece_of_a_very_long_ellipse() {
+        let radii = [1.5e9, 300.0];
+        // near the angle π / 3, where x = rx cos t falls by rx sin t per radian
+        let t0 = std::f64::consts::FRAC_PI_3;
+        let t1 = t0 + 110.0 / (radii[0] * det::sin(t0));
+        let at = |t: f64| [radii[0] * det::cos(t), radii[1] * det::sin(t), 0.0];
+        let frame = [[0.0; 3], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let arc = conic_piece(&frame, radii, [at(t0), at(t1)]).unwrap();
+        let [p, q, r] = arc.homogeneous[..] else {
+            panic!("one arc");
+        };
+        assert_eq!([p, r], [at(t0), at(t1)].map(|a| [a[0], a[1], a[2], 1.0]));
+        // the point half way along a quadratic: the control points by 1, 2 and 1
+        let w = 0.25 * p[3] + 0.5 * q[3] + 0.25 * r[3];
+        let [x, y] = [0, 1].map(|i| (0.25 * p[i] + 0.5 * q[i] + 0.25 * r[i]) / w);
+        let off = (x / radii[0]) * (x / radii[0]) + (y / radii[1]) * (y / radii[1]) - 1.0;
+        assert!(off.abs() < 1e-9, "{off}");
+        assert!(conic_piece(&frame, radii, [at(t0), at(t0)]).is_none());
+        assert!(conic_piece(&frame, radii, [at(0.0), at(3.0)]).is_none());
     }
 }

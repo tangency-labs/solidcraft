@@ -214,16 +214,17 @@ type MidSections = std::collections::HashMap<[u64; 8], TsectPnt>;
 /// Stations are never edited once placed (the rounds and the span equalisation only insert),
 /// so the key names the span, and the section the solver found from them.
 fn mid_key(a: &TsectPnt, b: &TsectPnt) -> [u64; 8] {
+    let bits = |x: f64| if x == 0.0 { 0 } else { x.to_bits() };
     let (pa, pb) = (a.crv_pos(), b.crv_pos());
     [
-        a.curve_parameter.to_bits(),
-        pa.x.to_bits(),
-        pa.y.to_bits(),
-        pa.z.to_bits(),
-        b.curve_parameter.to_bits(),
-        pb.x.to_bits(),
-        pb.y.to_bits(),
-        pb.z.to_bits(),
+        bits(a.curve_parameter),
+        bits(pa.x),
+        bits(pa.y),
+        bits(pa.z),
+        bits(b.curve_parameter),
+        bits(pb.x),
+        bits(pb.y),
+        bits(pb.z),
     ]
 }
 
@@ -551,6 +552,32 @@ pub trait FilletSolverOps {
     ///
     /// The solver's failure.
     fn offset_radii_can_change(&self) -> Result<bool>;
+
+    /// Whether this solver evaluates a variable-radius law (`VariableRadiusFs`).
+    /// Returns `false` for constant-radius, constant-distance, and surface-surface solvers so
+    /// variable-radius extension pinch guards provably skip non-variable solvers.
+    fn has_variable_radius_law(&self) -> bool {
+        false
+    }
+
+    /// The solver's offset radius at `point`, when its offsets vary along the trace.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn offset_radius_at(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
+    /// Minimum radius allowed on a curved-support extension at `point`, if capped above
+    /// tolerance.
+    ///
+    /// # Errors
+    ///
+    /// The solver's failure.
+    fn extension_radius_floor(&mut self, _point: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
 
     /// `GetRadiusCornerParameters(rParams)` (virtual, the fork's 6eecf04): the parameters
     /// on the filleted edge where the radius has a corner, ascending. None by default.
@@ -1116,6 +1143,15 @@ fn demote_singularity(p: &mut TsectPnt) {
     }
 }
 
+/// Whether `surface` (peeling any offset wrapper) is planar (analytic plane or flat B-spline).
+fn is_planar_support(k: &Kernel, mut surface: &Surface, tol_3d: f64) -> bool {
+    while let SurfaceKind::OffsetSurface(offset) = surface.kind() {
+        surface = offset.base_surface();
+    }
+    matches!(surface.kind(), SurfaceKind::Plane(_))
+        || surface.is_planar(k, tol_3d).is_ok_and(|p| p.is_planar)
+}
+
 /// `sm_FlushCrv`: the piecewise cubic, C0 B-spline of `cntrl_poly` over the unique
 /// `knots` (end multiplicity 4, interior 3), appended to `curves`; nothing when there
 /// are no knots.
@@ -1639,6 +1675,7 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     angle_found_rad: None,
                     clipped: false,
                     boundary_hit: false,
+                    terminal_contact: false,
                 });
             }
             return Err(SolidError::invalid_input(
@@ -1652,6 +1689,58 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         *self.base.base.point_mut(prev)? = tsect;
         *self.base.base.point_mut(next)? = next_tsp;
         out
+    }
+
+    /// Not upstream (#30537): how far apart the blend's two contacts are at `point`: the
+    /// points of the base surfaces (the offsets set to zero) at the point's parameters.
+    ///
+    /// # Errors
+    ///
+    /// Those of the solver's offsets and of the evaluations.
+    fn contact_gap<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        point: &TsectPnt,
+    ) -> Result<f64> {
+        let si = &self.base.base;
+        solver.set_surfaces_to_zero_offset()?;
+        let contact0 = si.surface(SrfIndex::First).evaluate_point(
+            k,
+            si.uv_domains[0].clamp_point(point.uv_pos(SrfIndex::First)),
+        );
+        let contact1 = si.surface(SrfIndex::Second).evaluate_point(
+            k,
+            si.uv_domains[1].clamp_point(point.uv_pos(SrfIndex::Second)),
+        );
+        solver.reload_surface_offsets()?;
+        Ok(contact0?.distance(contact1?))
+    }
+
+    /// Not upstream (#30537): whether the blend has closed up at `point`, the trace's last
+    /// point: its two contacts lie within the trace's tolerance of each other there (the
+    /// distance under which the surface generator's section is a point,
+    /// `cross_section_at`) and did not at the trace's point before it. A blend narrower
+    /// than the tolerance all along (a size under the tolerance) has not closed up, and
+    /// neither has a trace of one point.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::contact_gap`].
+    fn closed_up<S: FilletSolverOps<FilletGeom = G>>(
+        &self,
+        solver: &mut S,
+        k: &Kernel,
+        point: &TsectPnt,
+    ) -> Result<bool> {
+        let si = &self.base.base;
+        let Some(&before) = si.curve_points().iter().rev().nth(1) else {
+            return Ok(false);
+        };
+        if self.contact_gap(solver, k, point)? >= si.this_approx_tol_3d {
+            return Ok(false);
+        }
+        Ok(self.contact_gap(solver, k, si.point(before)?)? >= si.this_approx_tol_3d)
     }
 
     /// The fork's 6eecf04 in `ComputeNextPoint`: where the step from `tsect` to `next_tsp`
@@ -1762,11 +1851,68 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             angle_found_rad: None,
             clipped: false,
             boundary_hit: false,
+            terminal_contact: false,
         };
 
         // Bottom line, SM_IP_CROSSING is the only case that can have a next point.
         if tsect.point_type != IntersectionPointType::Crossing {
             return Ok(out);
+        }
+
+        // Not upstream (#30537): on its extension the trace ends where the blend closes up
+        // (`tsect` is the trace's last point).
+        // Past the points it was given the trace follows the faces' continuations, only to
+        // carry the blend to the faces that end it. Where the continued faces come tangent
+        // to each other (two faces of a ruled loft, at the line their rulings converge to
+        // past the narrow section) the blend's two contacts become one point: there is no
+        // blend past it, and the offsets' intersection branches there. Marched through, the
+        // trace took the other branch and gave the surface a point section between its
+        // ends, off one rail by more than the model tolerance, which no skin can pass
+        // through: the round on an edge between two twisted loft faces failed at every
+        // radius.
+        if si.on_extension() && self.closed_up(solver, k, tsect)? {
+            return Ok(out);
+        }
+
+        // On an extension of a variable-radius trace where at least one support face is
+        // curved, stop once the extrapolated radius pinches to zero (below tolerance
+        // after having been above it, or non-positive): offsetting a curved surface past
+        // `r = 0` switches the offset onto the opposite side and flips the rails across
+        // the intersection edge, blowing up skinning. Two planar faces form a straight
+        // double cone through `r = 0` and keep their existing continuation.
+        let check_curved_pinch = si.on_extension()
+            && solver.has_variable_radius_law()
+            && solver.offset_radii_can_change()?
+            && !(is_planar_support(k, si.surface(SrfIndex::First), si.this_approx_tol_3d)
+                && is_planar_support(k, si.surface(SrfIndex::Second), si.this_approx_tol_3d));
+        let tsect_radius = if check_curved_pinch {
+            solver.offset_radius_at(tsect)?
+        } else {
+            None
+        };
+        let tsect_floor = if check_curved_pinch {
+            solver
+                .extension_radius_floor(tsect)?
+                .unwrap_or(si.this_approx_tol_3d)
+                .max(si.this_approx_tol_3d)
+        } else {
+            si.this_approx_tol_3d
+        };
+        if let Some(r) = tsect_radius {
+            if !r.is_finite() || r <= 0.0 {
+                out.terminal_contact = true;
+                return Ok(out);
+            }
+            if r < tsect_floor {
+                if let Some(&before) = si.curve_points().iter().rev().nth(1) {
+                    if let Some(prev_r) = solver.offset_radius_at(si.point(before)?)? {
+                        if prev_r >= tsect_floor {
+                            out.terminal_contact = true;
+                            return Ok(out);
+                        }
+                    }
+                }
+            }
         }
 
         // `dStepSize` is passed to StepSolve by reference: a clipped step comes back
@@ -1813,6 +1959,45 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
         // quit when NR iteration can't find a next step value
         if !step.found_answer {
             return Ok(out);
+        }
+
+        // On an extension of a variable-radius trace with a curved support face, never
+        // step past the pinch floor or allow a varying law to double back onto an earlier
+        // part of the edge curve: stop cleanly with `terminal_contact` rather than
+        // `boundary_hit` so the trace does not pile up microscopic steps against the floor.
+        if check_curved_pinch {
+            if let Some(next_r) = solver.offset_radius_at(next_tsp)? {
+                let reversed = if let (Some(cur_r), Some(&next_t), Some(&cur_t), Some(&before)) = (
+                    tsect_radius,
+                    next_tsp.user_doubles.first(),
+                    tsect.user_doubles.first(),
+                    si.curve_points().iter().rev().nth(1),
+                ) {
+                    let prev_pt = si.point(before)?.clone();
+                    let t_rev = prev_pt
+                        .user_doubles
+                        .first()
+                        .is_some_and(|&prev_t| (next_t - cur_t) * (cur_t - prev_t) < 0.0);
+                    t_rev
+                        && solver
+                            .offset_radius_at(&prev_pt)?
+                            .is_some_and(|prev_r| (next_r - cur_r) * (cur_r - prev_r) < 0.0)
+                } else {
+                    false
+                };
+                let next_floor = solver
+                    .extension_radius_floor(next_tsp)?
+                    .unwrap_or(tsect_floor)
+                    .max(si.this_approx_tol_3d);
+                let pinched = reversed
+                    || !next_r.is_finite()
+                    || next_r <= 0.0
+                    || (next_r < next_floor && tsect_radius.is_some_and(|r| r >= next_floor));
+                if pinched {
+                    out.terminal_contact = true;
+                    return Ok(out);
+                }
+            }
         }
 
         // compute rNextTSP point values -

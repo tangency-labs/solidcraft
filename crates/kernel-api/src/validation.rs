@@ -1,6 +1,6 @@
 //! How often a kernel's full check of a result runs while a model is evaluated: the mode's value
-//! and its words, moved verbatim from solidcore's adapter, which runs the checks
-//! (`solidcraft_kernel_solidcore::validation`). A value only: it checks nothing. And what one
+//! and its words, and what recorded work left ([`Recorded`]), moved verbatim from solidcore's
+//! adapter, which runs the checks (`solidcraft_kernel_solidcore::validation`). A value only: it checks nothing. And what one
 //! body's validity checks found ([`Validity`]), which a kernel's [`BodyChecks`] answer with.
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +19,18 @@ pub enum Validation {
     EachFeature,
     /// Never (experimental): a body the check would refuse is kept.
     Off,
+}
+
+/// What work under a recording [`Validation::Off`] left (the kernel's `validating_recorded`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    /// A step left its check to the end of the feature: under [`Validation::EachFeature`] the
+    /// bodies the feature keeps are checked (the kernel's `check_kept`).
+    pub deferred: bool,
+    /// The work is not what [`Validation::EachFeature`] would have done: a step skipped a check
+    /// it makes at once under the other modes, or the caller said so (the kernel's
+    /// `not_recordable`). Its bodies are not [`Validation::EachFeature`]'s, checked or not.
+    pub diverged: bool,
 }
 
 impl Validation {
@@ -76,4 +88,34 @@ pub trait BodyChecks: crate::Backend {
     /// # Errors
     /// The record cannot be made, or the check refuses it other than by a gap.
     fn largest_gap(&self, body: &Self::Form) -> Result<Option<f64>, String>;
+    /// The first edge of `body` that runs through the inside of one of its faces: two of its faces
+    /// cross. Not part of [`BodyChecks::validity`], the check a feature's result gets: asked for
+    /// on its own (a check on request, a certified export), as it costs a solve for each edge that
+    /// lies against a face it does not bound. A kernel without the test answers `Ok(None)`.
+    ///
+    /// # Errors
+    /// The record cannot be made, or the test could not run.
+    fn crossing(&self, body: &Self::Form) -> Result<Option<Crossing>, String> {
+        let _ = body;
+        Ok(None)
+    }
+}
+
+/// An edge of a body that runs through the inside of one of its faces ([`BodyChecks::crossing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Crossing {
+    /// The edge's index in the body's record (`None` where the record does not name it).
+    pub edge: Option<usize>,
+    /// The face's index in the body's record (`None` where the record does not name it).
+    pub face: Option<usize>,
+    /// A point where the edge passes through the face, in mm.
+    pub at: [f64; 3],
+}
+
+impl std::fmt::Display for Crossing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let index = |i: Option<usize>| i.map_or_else(|| "?".to_owned(), |i| i.to_string());
+        let [x, y, z] = self.at;
+        write!(f, "edge {} runs through face {} at ({x:.6}, {y:.6}, {z:.6})", index(self.edge), index(self.face))
+    }
 }

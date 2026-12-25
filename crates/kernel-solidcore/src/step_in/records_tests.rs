@@ -4,7 +4,7 @@
 //! broken one fails its import with the reason, never a panic.
 
 use super::super::{IDENTITY, StepMetadata, StepNode, step_import};
-use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_import, records_noted, records_text};
+use super::{ImportRecords, RecordBody, RecordMesh, SharedRecords, records_digest, records_import, records_noted, records_text};
 use crate::measure;
 use solidcore_record::brep::{self, Brep};
 
@@ -179,6 +179,125 @@ fn an_open_record_marked_closed_is_still_open() {
     assert_eq!(imp.report.solids, 0);
 }
 
+/// The washer's record with a loose square beside it, in one body: a closed region and an open
+/// shell, as a reader leaves a solid whose other faces it could not read.
+fn washer_and_loose_square() -> ImportRecords {
+    use solidcore_record::brep::{Loop, Shell};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let mut r = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    // Clear of the washer: 500 mm above where the sheet is written.
+    let far = ["0.,0.", "10.,0.", "10.,10.", "0.,10."].iter().fold(SQUARE_SHEET.to_string(), |text, at| {
+        text.replace(&format!("CARTESIAN_POINT('',({at},0.))"), &format!("CARTESIAN_POINT('',({at},500.))"))
+    });
+    let mut square = kept(&far).bodies.remove(0).brep.unwrap();
+    let all = r.bodies[0].brep.as_mut().unwrap();
+    let [s0, f0, e0, v0] = [all.shells.len(), all.faces.len(), all.edges.len(), all.vertices.len()].map(|n| u32::try_from(n).unwrap());
+    all.regions[0].shells.extend(square.regions[0].shells.iter().map(|s| s + s0));
+    for shell in &mut square.shells {
+        let Shell::Faces { faces, .. } = shell else { panic!("the square is a face") };
+        faces.iter_mut().for_each(|f| f.face += f0);
+    }
+    for l in square.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        let Loop::Edges { edges } = l else { panic!("the square has edges") };
+        edges.iter_mut().for_each(|u| u.edge += e0);
+    }
+    for e in &mut square.edges {
+        e.vertices = e.vertices.map(|v| v + v0);
+        e.uses.iter_mut().for_each(|u| u.face += f0);
+    }
+    all.shells.append(&mut square.shells);
+    all.faces.append(&mut square.faces);
+    all.edges.append(&mut square.edges);
+    all.vertices.append(&mut square.vertices);
+    *all = all.canonical().unwrap().brep;
+    let faces = all.faces.len() as u64;
+    r.bodies[0].face_origin = (0..faces).collect();
+    r
+}
+
+/// A body with a closed region and an open shell beside it is no solid: it has no volume, so the
+/// import does not count it as one.
+#[test]
+fn a_solid_with_loose_faces_beside_it_is_open() {
+    let r = washer_and_loose_square();
+    let brep = r.bodies[0].brep.as_ref().unwrap();
+    assert!(!r.bodies[0].sheet && brep.regions.len() > 1, "its record alone looks like a solid");
+    assert!(r.bodies[0].is_open());
+    let imp = records_import(&r).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    assert!(imp.bodies[0].body.is_surface() && !imp.bodies[0].closed);
+    assert_eq!((imp.report.parts, imp.report.solids), (1, 0));
+    // The washer alone is a solid.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/step-conformance");
+    let washer = kept(&std::fs::read_to_string(dir.join("washer.step")).unwrap());
+    let imp = records_import(&washer).unwrap();
+    assert!(!washer.bodies[0].is_open() && imp.bodies[0].closed);
+    assert_eq!(imp.report.solids, 1);
+}
+
+/// Every kind of solid is still counted as one: poles and seams (a sphere, a cone, a torus, a
+/// cylinder), a void, two lumps in one body, and a copy placed elsewhere.
+#[test]
+fn whole_solids_are_not_taken_for_open_bodies() {
+    use crate::BoolOp;
+    use solidcore_record::Vec3;
+    let cube = |at: f64, size: f64| crate::box_solid(Vec3::new(at, at, at), Vec3::new(at + size, at + size, at + size)).unwrap();
+    let cone = crate::revolve_about_axis(Vec3::ZERO, Vec3::Z, &[[0.0, 0.0], [5.0, 0.0], [0.0, 10.0]]).remove(0);
+    let shapes = [
+        ("sphere", crate::sphere(Vec3::ZERO, 5.0).unwrap()),
+        ("cone", cone),
+        ("torus", crate::torus(Vec3::ZERO, 10.0, 3.0).unwrap()),
+        ("cylinder", crate::cylinder(Vec3::ZERO, Vec3::Z, 5.0, 10.0).unwrap()),
+        ("void", crate::boolean(&cube(0.0, 20.0), &cube(5.0, 5.0), BoolOp::Cut).unwrap().unwrap()),
+        ("round void", crate::boolean(&cube(-10.0, 20.0), &crate::sphere(Vec3::ZERO, 5.0).unwrap(), BoolOp::Cut).unwrap().unwrap()),
+        ("two lumps", crate::boolean(&cube(0.0, 5.0), &cube(20.0, 5.0), BoolOp::Union).unwrap().unwrap()),
+    ];
+    for (name, body) in &shapes {
+        let input = [super::NativeRecordBody { name: (*name).into(), body, issues: Vec::new() }];
+        let (shared, made) = super::records_from_bodies("Part", &input).unwrap();
+        let mut records = ImportRecords::clone(&shared);
+        let mut copy = RecordBody { brep: None, face_origin: Vec::new(), copy_of: Some(0), ..records.bodies[0].clone() };
+        copy.placement = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 400.0, 0.0, 1.0]]);
+        records.bodies.push(copy);
+        records.tree[0].bodies = vec![0, 1];
+        let read = records_import(&records).unwrap();
+        let regions = records.bodies[0].brep.as_ref().unwrap().material_regions().len();
+        assert_eq!(regions, if *name == "two lumps" { 2 } else { 1 }, "{name}");
+        assert!(records.bodies.iter().all(|b| !b.is_open()), "{name}");
+        assert!(made.bodies[0].closed && read.bodies.len() == 2 && read.bodies.iter().all(|b| b.closed), "{name}: {:?}", read.warnings);
+        assert_eq!((made.report.solids, read.report.solids, read.report.parts), (1, 1, 1), "{name}: a part placed twice is one solid");
+        let volume = |b: &crate::Body| measure(b).unwrap().volume;
+        let v = volume(body);
+        assert!(read.bodies.iter().all(|b| (volume(&b.body) - v).abs() < 1e-6 * v), "{name}");
+    }
+}
+
+/// Why a body came in as surfaces is the same whether its records are made from bodies or read
+/// back, and a body beside it has no such reason.
+#[test]
+fn records_from_bodies_keep_why_a_body_came_in_as_surfaces() {
+    let open = records_import(&kept(SQUARE_SHEET)).unwrap().bodies.remove(0).body;
+    let solid = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let why = crate::ImportIssue {
+        kind: crate::IssueKind::ImportedAsSurfaces,
+        item: None,
+        part: "Open".into(),
+        paths: Vec::new(),
+        faces: 0,
+        times: 1,
+        detail: "Open: came in as surfaces".into(),
+    };
+    let inputs = [
+        super::NativeRecordBody { name: "Open".into(), body: &open, issues: vec![why] },
+        super::NativeRecordBody { name: "Box".into(), body: &solid, issues: Vec::new() },
+    ];
+    let (records, made) = super::records_from_bodies("Part", &inputs).unwrap();
+    let read = records_import(&records).unwrap();
+    let refused = |imp: &crate::StepImport| imp.bodies.iter().map(|b| b.refused.clone()).collect::<Vec<_>>();
+    assert_eq!(refused(&made), [Some("Open: came in as surfaces".to_string()), None]);
+    assert_eq!(refused(&read), refused(&made));
+}
+
 /// A copy of a record body is that body's part placed again: the same faces and volume where its
 /// own placement puts it, and the same file item and face sources, so the design knows both as one
 /// part, and the import's report counts it once. The copy carries no record of its own.
@@ -221,7 +340,7 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
         (vec![records.bodies[0].clone(), copy(usize::MAX)], "does not come before it"),
     ] {
         let n = bodies.len();
-        let r = ImportRecords { bodies, tree: Vec::new(), ..records.clone() };
+        let r = ImportRecords::new(bodies, Vec::new(), records.warnings.clone(), records.system.clone());
         let imp = records_import(&r).unwrap();
         assert!(imp.warnings.iter().any(|w| w.contains(why)), "{why}: {:?}", imp.warnings);
         assert!(!imp.bodies.is_empty() && imp.bodies.len() < n, "{why}: {}", imp.bodies.len());
@@ -231,14 +350,14 @@ fn a_copy_of_nothing_it_can_use_is_left_out_with_why() {
     if let Some(b) = broken.brep.as_mut() {
         b.edges.clear();
     }
-    let r = ImportRecords { bodies: vec![broken, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![broken, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert!(imp.bodies.is_empty() && imp.warnings.iter().any(|w| w.contains("was not imported")), "{:?}", imp.warnings);
     // A copy of an original whose own placement is refused still comes in where it is placed,
     // the part counted once.
     let mut unplaced = records.bodies[0].clone();
     unplaced.placement = Some([[f64::NAN; 4]; 4]);
-    let r = ImportRecords { bodies: vec![unplaced, copy(0)], tree: Vec::new(), ..records.clone() };
+    let r = ImportRecords::new(vec![unplaced, copy(0)], Vec::new(), records.warnings.clone(), records.system.clone());
     let imp = records_import(&r).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("not finite")), "{:?}", imp.warnings);
@@ -344,7 +463,7 @@ fn coarse_accuracy_import(record: &Brep, accuracy: f64, spline_top: Option<usize
             v_knots: vec![-0.016, -0.016, 1.0, 1.0],
             points: [(0.0, 0.0), (0.5, 0.008), (1.0, 0.0)].into_iter().map(|(x, bump)| vec![[x, -0.016 + bump, 1.0], [x, 1.0 + bump, 1.0]]).collect(),
         };
-        let (surface, _) = topology::surface(&surface).unwrap();
+        let (surface, _) = topology::surface(&surface, 0.0).unwrap();
         GeomWriter::new(&mut w).surface(&surface)
     });
     let empty = || Param::Str(String::new());
@@ -468,7 +587,7 @@ fn shared_records_wire_compatible_and_ptr_eq_short_circuit() {
     assert_ne!(nan_a, nan_b);
 }
 
-/// The zero-allocation streaming digest on [`ImportRecords`] matches
+/// The zero-allocation streaming digest of [`ImportRecords`] ([`records_digest`]) matches
 /// `text_key(&serde_json::to_string(r))` and SHA-256 of the serialised bytes bit-for-bit, caches
 /// lazily, starts fresh on [`Clone`], and refreshes after [`ImportRecords::invalidate_digest`].
 #[test]
@@ -516,17 +635,17 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     let (want_hash, want_len, _) = super::super::text_key(&text, None);
     let want_sha = format!("{:x}", Sha256::digest(text.as_bytes()));
 
-    let first = records.digest().unwrap();
+    let first = records_digest(&records).unwrap();
     assert_eq!(first.hash, want_hash);
     assert_eq!(first.bytes, want_len);
     assert_eq!(first.sha256, want_sha);
-    assert!(std::ptr::eq(first, records.digest().unwrap()), "subsequent calls return the cached digest");
+    assert!(std::ptr::eq(first, records_digest(&records).unwrap()), "subsequent calls return the cached digest");
 
     // Cloning does not carry a stale cache into a mutated clone.
     let mut cloned = records.clone();
     cloned.warnings.push("clone note".into());
     let cloned_text = records_text(&cloned).unwrap();
-    let cloned_digest = cloned.digest().unwrap();
+    let cloned_digest = records_digest(&cloned).unwrap();
     assert_eq!((cloned_digest.hash, cloned_digest.bytes, None), super::super::text_key(&cloned_text, None));
     assert_eq!(cloned_digest.sha256, format!("{:x}", Sha256::digest(cloned_text.as_bytes())));
     assert_ne!(cloned_digest.sha256, want_sha);
@@ -535,7 +654,7 @@ fn streaming_digest_matches_serialized_text_key_and_sha256_bit_for_bit() {
     records.warnings.push("mutated note".into());
     records.invalidate_digest();
     let mutated_text = records_text(&records).unwrap();
-    let mutated_digest = records.digest().unwrap();
+    let mutated_digest = records_digest(&records).unwrap();
     assert_eq!((mutated_digest.hash, mutated_digest.bytes, None), super::super::text_key(&mutated_text, None));
     assert_eq!(mutated_digest.sha256, format!("{:x}", Sha256::digest(mutated_text.as_bytes())));
 }

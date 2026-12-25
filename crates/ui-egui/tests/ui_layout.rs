@@ -4,6 +4,82 @@
 use serde_json::{Value, json};
 use solidcraft_ui_egui::scenario::{Harness, check, rect_of};
 
+/// Read the caption the start screen actually paints, then create the layout and compare its
+/// saved settings. A custom file's contents are unknown until it is opened.
+#[test]
+fn first_sheet_caption_matches_the_preferred_template_and_projection() {
+    use solidcraft_engine::doc::drawing::Units;
+    use solidcraft_engine::geom::cell::Projection;
+    use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+    let mut source = Harness::new();
+    source.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    source
+        .app
+        .run(
+            "drawing.create",
+            json!({
+                "template":"iso-a4-part", "first_sheet_paper":{"size":{"standard":"a4"},"orientation":"portrait"},
+                "units":"in", "projection":"third"
+            }),
+        )
+        .unwrap();
+    let file = source.dir.join("fixture.scdwgt");
+    source.app.run("drawing.template.save", json!({"path":file})).unwrap();
+
+    for (assembly, expected, width, height) in [
+        (false, "Standard view layout · fixture.scdwgt · First angle", 960, 640),
+        (true, "Standard view layout · ISO A1 · First angle · Model units", 1280, 720),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        if assembly {
+            h.app.run("component.create", json!({"name":"Bracket"})).unwrap();
+            h.app.run("solid.box", json!({"length":12,"width":8,"height":3})).unwrap();
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        }
+        let prefs = h.call(
+            "ui.prefs",
+            json!({
+                "part_drawing_template": file, "assembly_drawing_template": "iso-a1-assembly", "default_projection": "first"
+            }),
+        );
+        assert_eq!(prefs["ok"], true, "{prefs}");
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        solidcraft_ui_egui::workspace::enter(&mut h.app, "drawing").unwrap();
+        // Collect the first font atlas as well, so an optional screenshot has all its textures.
+        h.ctx = egui::Context::default();
+        solidcraft_ui_egui::fonts::setup_bundled_fonts(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        let size = egui::vec2(width as f32, height as f32);
+        for _ in 0..4 {
+            crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        }
+        let out = crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        let found = out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected));
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_DRAWING_CAPTION_CAPTURE") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::raster::raster(&mut h, &textures, out).save(dir.join(format!("drawing-start-{width}x{height}.png"))).unwrap();
+        }
+        assert!(found, "the sheet setup page should show {expected:?}");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:standard"}})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap();
+        assert_eq!(drawing.views.len(), 4);
+        assert_eq!(drawing.projection, Projection::First);
+        let (paper, orientation, units) = if assembly {
+            (PaperSize::A1, Orientation::Landscape, Units::FollowModel)
+        } else {
+            (PaperSize::A4, Orientation::Portrait, Units::Fixed { unit: "in".into() })
+        };
+        assert_eq!(drawing.sheets[0].sheet.size, SheetSize::Standard(paper));
+        assert_eq!(drawing.sheets[0].sheet.orientation, orientation);
+        assert_eq!(drawing.units, units);
+    }
+}
+
 /// A box body (its sketch finished) to give feature dialogs something to work on.
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -40,9 +116,10 @@ fn every_dialog_opens_at_the_right_within_its_width_limits() {
         h.frames(4);
         if h.app.dialog.is_some() {
             seen += 1;
-            // Wide cards use the kit's bounded table/timeline width.
+            // Wide cards use the kit's bounded table/timeline width. A motion study with no key
+            // yet has no table and is a card wide (#31525).
             let w = rect_of("dialog:outer").map_or(0.0, |r| r.width());
-            let limits = if matches!(spec.id, "config.table" | "config.configure" | "motion.study") {
+            let limits = if matches!(spec.id, "config.table" | "config.configure") {
                 let width = solidcraft_theme::Tokens::get().form_card_width * 3.0;
                 json!({"min":width - 4.0,"max":width + 2.0})
             } else if w > 400.0 {
@@ -60,6 +137,175 @@ fn every_dialog_opens_at_the_right_within_its_width_limits() {
     }
     assert!(seen > 20, "only {seen} commands opened a dialog");
     assert!(bad.is_empty(), "{} problems:\n{}", bad.len(), bad.join("\n"));
+}
+
+#[test]
+fn sheet_border_margins_apply_in_sheet_settings_at_both_window_sizes() {
+    use solidcraft_engine::geom::drawing_sheet::{DrawingBorderProfile, FILING_MARGIN_MM, Margins};
+    use solidcraft_ui_egui::{fonts, workspace};
+
+    fn click(h: &mut Harness, name: &str) {
+        h.step(&json!({"click": {"handle": name}})).unwrap();
+        h.frames(3);
+    }
+
+    fn open_editor(h: &mut Harness) {
+        for _ in 0..20 {
+            let at = rect_of("drawing:margins:edit").unwrap().center();
+            let viewport = rect_of("drawing:margins:viewport").unwrap().shrink(4.0);
+            if viewport.contains(at) {
+                click(h, "drawing:margins:edit");
+                assert!(rect_of("drawing:margins:left").is_some(), "the sheet's editor opens");
+                return;
+            }
+            let delta = if at.y < viewport.top() { 100 } else { -100 };
+            h.call("ui.scroll", json!({"x":viewport.center().x,"y":viewport.center().y,"delta":delta}));
+            for _ in 0..120 {
+                h.frame();
+                if !h.ctx.input(|input| input.is_scrolling()) {
+                    break;
+                }
+            }
+        }
+        panic!("the border margin editor cannot be reached in Sheet Settings");
+    }
+
+    fn fill(h: &mut Harness, name: &str, value: &str) {
+        click(h, name);
+        h.step(&json!({"key":"A", "cmd":true})).unwrap();
+        h.step(&json!({"text":value})).unwrap();
+        h.frames(2);
+    }
+
+    fn border(h: &Harness) -> DrawingBorderProfile {
+        h.app.session.drawing("drawing.inspect").unwrap().sheets[0].border.unwrap()
+    }
+
+    fn screenshot(h: &mut Harness, size: egui::Vec2) -> image::RgbaImage {
+        // The rasteriser receives the font atlas along with the first frame's textures.
+        h.ctx = egui::Context::default();
+        fonts::setup_fonts(&h.ctx);
+        solidcraft_theme::apply(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        for _ in 0..6 {
+            crate::raster::paint_at(h, &mut textures, vec![], size);
+        }
+        let output = crate::raster::paint_at(h, &mut textures, vec![], size);
+        let capture = crate::raster::raster(h, &textures, output);
+        h.ctx = egui::Context::default();
+        fonts::setup_fonts(&h.ctx);
+        h.ctx.enable_accesskit();
+        solidcraft_theme::apply(&h.ctx);
+        h.frames(4);
+        capture
+    }
+
+    for (width, height) in [(1280, 720), (960, 640)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.drawing_sheets_visibility = "multiple".into();
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        h.app.run("solid.box", json!({"length":100,"width":80,"height":20,"body_name":"Plate"})).unwrap();
+        h.app.run("drawing.create", json!({"name":"Mounting plate","standard_views":true})).unwrap();
+        workspace::enter(&mut h.app, "drawing").unwrap();
+        h.frames(4);
+        h.settle();
+        h.step(&json!({"start":"drawing.sheet.set"})).unwrap();
+        h.frames(4);
+        open_editor(&mut h);
+        let size = egui::vec2(width as f32, height as f32);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+        for name in ["left", "right", "top", "bottom", "filing", "apply", "ok", "cancel"] {
+            assert!(screen.contains_rect(rect_of(&format!("drawing:margins:{name}")).unwrap()), "{name} must fit at {size:?}");
+        }
+        let capture_dir = std::env::var_os("SOLIDCRAFT_SHEET_MARGIN_CAPTURE").map(std::path::PathBuf::from);
+        let before = capture_dir.as_ref().map(|_| screenshot(&mut h, size));
+        let initial = border(&h);
+        fill(&mut h, "drawing:margins:left", "36.75");
+        fill(&mut h, "drawing:margins:right", "25");
+        fill(&mut h, "drawing:margins:bottom", "20");
+        assert_eq!(border(&h), initial, "typing does not change the sheet");
+        h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"top_mm":22.5},"dpi":144})).unwrap();
+        h.frames(3);
+        let steps = h.app.session.undo.len();
+        click(&mut h, "drawing:margins:apply");
+        let applied = DrawingBorderProfile { margins: Margins { left_mm: 36.75, right_mm: 25.0, top_mm: 22.5, bottom_mm: 20.0 }, ..initial };
+        assert_eq!(border(&h), applied, "Apply keeps the external top margin, grid, labels, marks and line widths");
+        assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].dpi, 144.0);
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        if let (Some(dir), Some(before)) = (capture_dir, before) {
+            let after = screenshot(&mut h, size);
+            let mut pair = image::RgbaImage::new(before.width() + after.width(), before.height());
+            image::imageops::replace(&mut pair, &before, 0, 0);
+            image::imageops::replace(&mut pair, &after, i64::from(before.width()), 0);
+            std::fs::create_dir_all(&dir).unwrap();
+            pair.save(dir.join(format!("sheet-border-margins-{width}x{height}.png"))).unwrap();
+        }
+
+        fill(&mut h, "drawing:margins:top", "-5");
+        click(&mut h, "drawing:margins:apply");
+        assert_eq!(border(&h), applied, "an invalid margin cannot be applied");
+        fill(&mut h, "drawing:margins:top", "27");
+        fill(&mut h, "drawing:margins:left", "43.125");
+        click(&mut h, "drawing:margins:filing");
+        click(&mut h, "drawing:margins:ok");
+        let filed = border(&h);
+        assert!(filed.filing_margin);
+        assert_eq!(filed.margins.left_mm, 43.125, "the typed left margin is kept behind the filing override");
+        assert_eq!(filed.laid_out_margins().left_mm, FILING_MARGIN_MM);
+        assert_eq!(filed.margins.top_mm, 27.0);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(border(&h), applied);
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.frames(4);
+        assert_eq!(border(&h), filed);
+        open_editor(&mut h);
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:left", "72");
+        click(&mut h, "drawing:margins:cancel");
+        assert_eq!(border(&h), filed, "Cancel discards both edits");
+        open_editor(&mut h);
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:left", "5001");
+        click(&mut h, "drawing:margins:filing");
+        fill(&mut h, "drawing:margins:bottom", "24");
+        click(&mut h, "drawing:margins:ok");
+        assert_eq!(
+            border(&h),
+            DrawingBorderProfile { margins: Margins { bottom_mm: 24.0, ..filed.margins }, ..filed },
+            "turning filing back on discards an out-of-range left entry and permits other edits"
+        );
+        // A top margin of two fifths of the paper (its centre stays inside the border) leaves views outside:
+        // the command says how many.
+        let height = h.app.run("drawing.inspect", json!({})).unwrap()["sheets"][0]["size_mm"][1].as_f64().unwrap();
+        let top = (height * 0.4).round();
+        let reply = h.app.run("drawing.sheet.set", json!({"sheet":"Sheet 1","margins":{"top_mm":top}})).unwrap();
+        let outside = reply["outside"].as_array().map_or(0, Vec::len);
+        assert!(outside > 0, "{reply}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(4);
+        open_editor(&mut h);
+        fill(&mut h, "drawing:margins:top", &top.to_string());
+        click(&mut h, "drawing:margins:apply");
+        assert_eq!(border(&h).margins.top_mm, top);
+        let notice = format!("Views outside the drawing area ({outside})");
+        assert!(rect_of("drawing:margins:left").is_some(), "Apply keeps the editor open");
+        assert!(h.widget(&notice).is_some(), "the open editor names the views Apply left outside the border");
+        click(&mut h, "drawing:margins:cancel");
+        assert!(rect_of("drawing:margins:left").is_none(), "Cancel closes the editor");
+        assert!(h.widget(&notice).is_some(), "Sheet Settings still names them once the editor closes");
+        h.app
+            .session
+            .edit_drawing("drawing.sheet.set", |drawing| {
+                let sheet = std::sync::Arc::make_mut(&mut drawing.sheets[0]);
+                sheet.set_title_block(None);
+                sheet.border = None;
+                Ok(())
+            })
+            .unwrap();
+        h.frames(4);
+        assert!(rect_of("drawing:margins:edit").is_none(), "a borderless sheet has no margins to edit");
+    }
 }
 
 /// Windows that are not command dialogs: each fits on screen.
@@ -120,7 +366,11 @@ fn docked_ribbon_geometry_and_search() {
             });
             // Two outer paddings, two item gaps, and total keycap padding: the shared pill
             // padding (`space_10`) applies closed too, as in every other search field (#22642).
-            assert_eq!(search.width(), (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil());
+            // In a window smaller than the full layout (960) the tabs need the field's room, and it
+            // folds to its magnifier.
+            let whole = (hint_width + key_width + t.space_16 + t.space_4 * 4.0 + t.space_10 + t.space_2).ceil();
+            let folded = solidcraft_ui_kit::CommandSearch::compact_width(search.height());
+            assert_eq!(search.width(), if width < 960.0 { folded } else { whole }, "{width}");
             assert!(ribbon.contains_rect(search));
             assert!(search.left() > workspace.right());
             assert!(h.app.viewport.rect.unwrap().top() < ribbon.bottom(), "the ribbon overlays the viewport");
@@ -197,4 +447,119 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
         h.step(&json!({"click":{"handle":"button:sketch.finish"}})).unwrap();
         assert!(h.app.session.active_sketch.is_none());
     }
+}
+
+/// Pick the rectangle of a real image, move the placement on paper, then delete and undo it.
+#[test]
+fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
+    for (width, height) in [(1280, 720), (960, 640)] {
+        placed_sheet_image_interactions(width, height);
+    }
+}
+
+fn placed_sheet_image_interactions(width: u32, height: u32) {
+    use solidcraft_engine::{Sel, doc::ids};
+    use solidcraft_ui_egui::{drawing_sheet_page, fonts, workspace};
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":width,"height":height}));
+    let file = h.dir.join("inspection.png");
+    image::RgbImage::from_pixel(60, 40, image::Rgb([41, 98, 134])).save(&file).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":50,"height":30})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","position_mm":[120,165],"scale":"1:1"})).unwrap();
+    let initial = [200.0, 130.0, 260.0, 170.0];
+    let made = h.app.run("drawing.image.add", json!({"sheet":"Sheet 1","rect_mm":initial,"file":file})).unwrap();
+    let image = ids::decode(made["image"].as_str().unwrap()).unwrap();
+    let drawing = h.app.session.drawing("test").unwrap().id;
+    let read = |h: &Harness| h.app.session.drawing("test").unwrap().sheet_images.by_id(image).map(|p| p.rect_mm);
+    workspace::enter(&mut h.app, "drawing").unwrap();
+    // Keep every texture update from the real sheet for the optional review pictures.
+    h.ctx = egui::Context::default();
+    fonts::setup_fonts(&h.ctx);
+    solidcraft_theme::apply(&h.ctx);
+    h.ctx.enable_accesskit();
+    let size = egui::vec2(width as f32, height as f32);
+    let image_ready = |page: &Value| {
+        page["pictures"].as_array().is_some_and(|pictures| {
+            pictures.iter().any(|picture| {
+                picture["source"].as_u64() == Some(image)
+                    && picture["shown"] == "pixels"
+                    && picture["tiles"].as_u64().is_some_and(|tiles| tiles > 0)
+                    && picture["stale"] == false
+                    && picture["why"].is_null()
+            })
+        })
+    };
+    let mut textures = std::collections::HashMap::new();
+    let mut frame = |h: &mut Harness, events, picture: Option<&str>| {
+        let mut out = crate::raster::paint_at(h, &mut textures, events, size);
+        // Both evidence states require the placed image's pixels, including after its grid moves.
+        if picture.is_some() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let page = drawing_sheet_page::inspect(&h.app);
+                if image_ready(&page) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the image pixels did not become ready: {page}");
+                std::thread::yield_now();
+                out = crate::raster::paint_at(h, &mut textures, vec![], size);
+            }
+        }
+        if let (Some(name), Some(dir)) = (picture, std::env::var_os("SOLIDCRAFT_SHEET_IMAGE_CAPTURE")) {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::raster::raster(h, &textures, out).save(dir.join(format!("{name}-{width}x{height}.png"))).unwrap();
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        frame(&mut h, vec![], None);
+        let page = drawing_sheet_page::inspect(&h.app);
+        if page["working"] == false
+            && page["views"][0]["status"] == "drawn"
+            && page["views"][0]["out_of_date"] == false
+            && image_ready(&page)
+            && rect_of("sheet:paper").is_some()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the native sheet did not finish drawing: {page}");
+        std::thread::yield_now();
+    }
+    let paper = rect_of("sheet:paper").unwrap();
+    let mm = h.app.session.drawing("test").unwrap().sheets[0].sheet.size_mm().unwrap();
+    let screen = |x: f64, y: f64| egui::pos2(paper.left() + paper.width() * (x / mm.x) as f32, paper.bottom() - paper.height() * (y / mm.y) as f32);
+    let from = screen(230.0, 150.0);
+    let to = screen(270.0, 180.0);
+    frame(&mut h, vec![], Some("before-selection"));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut h, vec![egui::Event::PointerMoved(from)], None);
+    assert_eq!(drawing_sheet_page::inspect(&h.app)["hover"]["object"], made["image"], "hover identifies the placement");
+    frame(&mut h, vec![button(from, true)], None);
+    frame(&mut h, vec![button(from, false)], None);
+    let picked = [Sel::Drawing { drawing, object: image }];
+    assert_eq!(h.app.session.selection.as_slice(), picked);
+    let undo = h.app.session.undo.len();
+    frame(&mut h, vec![button(from, true)], None);
+    frame(&mut h, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))], None);
+    frame(&mut h, vec![egui::Event::PointerMoved(to)], None);
+    frame(&mut h, vec![button(to, false)], None);
+    let moved = read(&h).unwrap();
+    for (got, expected) in moved.into_iter().zip([240.0, 160.0, 300.0, 200.0]) {
+        assert!((got - expected).abs() < 0.1, "the whole rectangle follows the 40 × 30 mm drag: {moved:?}");
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    frame(&mut h, vec![], Some("after-drag"));
+    assert_eq!(drawing_sheet_page::inspect(&h.app)["hover"]["object"], made["image"]);
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.settle();
+    assert_eq!(read(&h), None);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&h), Some(moved), "undo Delete restores the moved image");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&h), Some(initial), "undo the drag restores its original rectangle");
 }

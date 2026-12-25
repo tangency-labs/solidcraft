@@ -45,17 +45,16 @@ pub mod limits;
 pub mod math;
 pub mod topology;
 
+pub mod attempts;
 mod beside;
 pub mod blend;
 pub mod boolean;
 pub mod curve;
 pub mod eval;
-pub mod faceted_exchange;
 pub mod geom;
 pub mod heal;
 pub mod intersect;
 pub mod mass;
-pub mod mesh_reduce;
 pub mod nurbs;
 pub mod offset;
 pub mod primitive;

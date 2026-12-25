@@ -145,7 +145,7 @@
     "ui.fillet_drop_missing_edges": "Kendu falta diren ertzak eta aplikatu",
     "ui.fillet_missing_edge": "Ertza falta da hemen: ({point})",
     "ui.fillet_missing_edges": "Jada existitzen ez diren gordetako ertzak: {count}. Gorriz daude «Ertzak» eremuaren goialdean. Kendu han, edo kendu denak eta aplikatu.",
-    "ui.fillet_continuity_curvature_note": "Kurbadura jarraitua: islan konkorrik gabeko sekzioa aurpegi lauekin elkartzen den tokian (G2).",
+    "ui.fillet_continuity_curvature_note": "Kurbadura jarraitua: islan konkorrik gabeko sekzioa aldameneko aurpegiekin elkartzen den tokian (G2).",
     "ui.fillet_types_tip": "Erradio konstantea: erradio bakarra ertz osoan.\nKorda-luzera: biribiltzearen zeharkako zabalera berdin mantentzen da, aurpegiak edozein angelutan elkartuta ere.\nErradio aldakorra: erradio bat mutur bakoitzean, eta gehiago ertzean zehar gehitzen badituzu.\nSpline: ertzean zeharreko erradioak zuk ezarritako kontrol-erradioei jarraitzen die.\nBi distantzia aukerak ondoko aurpegi bakoitzari bere atzerapena ematen dio.",
     "ui.fillet_flip_sides": "Trukatu aldeak",
     "ui.fillet_flip_sides_tip": "Trukatu zein aurpegik jasotzen duen 1. distantzia eta zeinek 2.a. 1. distantzia gorantz gehien begiratzen duen aurpegian hasten da.",

@@ -26,6 +26,15 @@ use crate::params::{self, MAX_STRING_LIST, json_brief};
 #[schemars(deny_unknown_fields)]
 pub struct ConfigTableParams {}
 
+/// Read the configuration table, optionally leaving out its cell values and rules.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigTableReadParams {
+    /// `short` returns column keys, row ids and names, the row count and active row. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
+}
+
 /// Switch to a configuration row: its parameter values, suppressions, materials and appearances
 /// are set, and its rules run. Always switched to, so a row can be opened and fixed whatever
 /// fails in it (#28994): failing features in `errors`, and on the row (`failures`, `warnings`,
@@ -42,6 +51,17 @@ pub struct ConfigRowParams {
     /// on a row that fails, such as finishing an edit in place.
     #[serde(default)]
     pub refuse_failures: bool,
+}
+
+/// Activate a configuration, optionally returning only its active row, errors and body changes.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConfigActivateParams {
+    #[serde(flatten)]
+    pub row: ConfigRowParams,
+    /// `short` omits the table, rule trace and style records. Default: full.
+    #[serde(default)]
+    pub reply: Option<RowReplyKind>,
 }
 
 /// Take the design's current values into a configuration row: each of its cells becomes what the
@@ -90,7 +110,7 @@ fn row<'de, D: Deserializer<'de>>(d: D) -> Result<RowRef, D::Error> {
     RowRef::read(&Value::deserialize(d)?).ok_or_else(|| D::Error::custom(whole("`row` is required")))
 }
 
-/// Add columns to the configuration table: parameters, feature and joint suppressions, and bodies' and
+/// Add columns to the configuration table: parameters, feature, occurrence and joint suppressions, and bodies' and
 /// components' materials and looks, each filled in every row with the design's current value. A
 /// column the table has is left as it is. With no rows yet, a "Default" row takes the current
 /// values and becomes the active row. One undo step.
@@ -109,6 +129,10 @@ pub struct ConfigConfigureParams {
     #[serde(default, deserialize_with = "joint_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "joint_keys_schema")]
     pub joints: Option<Vec<JointKey>>,
+    /// Occurrences whose suppression to configure, by placement id. At most 500.
+    #[serde(default, deserialize_with = "occurrence_ids", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<u64>", length(max = 500))]
+    pub occurrences: Option<Vec<u64>>,
     /// Bodies whose material to configure, by name.
     #[serde(default)]
     pub materials: Option<NameList>,
@@ -129,10 +153,13 @@ pub struct ConfigConfigureParams {
     #[serde(default, deserialize_with = "folder_keys", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "folder_keys_schema")]
     pub folders: Option<Vec<FolderKey>>,
+    /// Welds whose suppression to configure, each by the id weld.create returned. At most 500.
+    #[serde(default)]
+    pub welds: Option<Vec<u64>>,
 }
 
 /// Add a column to the configuration table, or delete one: give exactly one of `param`,
-/// `feature`, `joint`, `material`, `appearance`, `component_appearance`, `face_appearance` and `folder`.
+/// `feature`, `joint`, `occurrence`, `material`, `appearance`, `component_appearance`, `face_appearance` and `folder`.
 /// An added column is filled in every row with the design's current value; the rows are checked
 /// against the table's rules afterwards. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -150,6 +177,10 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "some_joint_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
     pub joint: Option<JointKey>,
+    /// An occurrence's placement id, to suppress just that copy in a row.
+    #[serde(default, deserialize_with = "some_occurrence_id", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "u64")]
+    pub occurrence: Option<u64>,
     /// A body, by name: its material in each row.
     #[serde(default, deserialize_with = "target_name", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
@@ -169,6 +200,9 @@ pub struct ConfigColumnParams {
     #[serde(default, deserialize_with = "some_folder_key", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "FolderKey")]
     pub folder: Option<FolderKey>,
+    /// A weld, by the id weld.create returned: whether each row suppresses it (#24180 W36).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weld: Option<u64>,
     /// Delete the column instead of adding it. Default: false.
     #[serde(default)]
     pub delete: Option<bool>,
@@ -217,14 +251,14 @@ pub struct ConfigRowEditParams {
     pub reply: Option<RowReplyKind>,
 }
 
-/// How `config.row` replies.
+/// How configuration commands reply.
 #[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum RowReplyKind {
-    /// The whole table, as `config.table` gives it.
+    /// The command's complete result.
     #[default]
     Full,
-    /// An acknowledgment of the row edited.
+    /// A compact summary of the result.
     Short,
 }
 
@@ -454,6 +488,15 @@ fn joint_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<JointKey>>, 
         .map(Some)
 }
 
+fn some_occurrence_id<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+    Value::deserialize(d)?.as_u64().map(Some).ok_or_else(|| D::Error::custom(whole("`occurrence` must be a placement id")))
+}
+
+fn occurrence_ids<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<u64>>, D::Error> {
+    let list = bounded_targets(Value::deserialize(d)?).map_err(D::Error::custom)?;
+    list.iter().map(|v| v.as_u64().ok_or_else(|| D::Error::custom(whole("`occurrence` must be a placement id")))).collect::<Result<_, _>>().map(Some)
+}
+
 fn joint_keys_schema(generator: &mut SchemaGenerator) -> Schema {
     let key = generator.subschema_for::<JointKey>();
     json_schema!({"type": "array", "items": key, "maxItems": MAX_COLUMNS})
@@ -584,10 +627,11 @@ fn target_name<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Err
 /// `config.column` takes exactly one target, as the handler counts them. (A target given as
 /// `null` counts, and its reader refuses it.)
 fn exactly_one_target(schema: &mut Schema) {
-    let one: Vec<Value> = ["param", "feature", "joint", "material", "appearance", "component_appearance", "face_appearance", "folder"]
-        .iter()
-        .map(|key| serde_json::json!({"required": [key]}))
-        .collect();
+    let one: Vec<Value> =
+        ["param", "feature", "joint", "occurrence", "material", "appearance", "component_appearance", "face_appearance", "folder", "weld"]
+            .iter()
+            .map(|key| serde_json::json!({"required": [key]}))
+            .collect();
     schema.insert("oneOf".into(), Value::Array(one));
 }
 
@@ -595,7 +639,7 @@ fn exactly_one_target(schema: &mut Schema) {
 /// 128 bytes, with the handler's message for anything else.
 fn row_name<'de, D: Deserializer<'de>>(d: D) -> Result<RowRef, D::Error> {
     match RowRef::read(&Value::deserialize(d)?) {
-        Some(RowRef::Name(name)) if !is_row_name(&name) => Err(D::Error::custom(whole("`name` is required"))),
+        Some(RowRef::Name(name)) if !is_row_name(&name) => Err(D::Error::custom(whole(row_name_refusal(Some(&name))))),
         Some(row) => Ok(row),
         None => Err(D::Error::custom(whole("`name` is required"))),
     }
@@ -624,9 +668,21 @@ fn some_row<'de, D: Deserializer<'de>>(d: D) -> Result<Option<RowRef>, D::Error>
     }
 }
 
+/// The most bytes a row's name takes once spaces at either end are dropped.
+pub(crate) const MAX_ROW_NAME_BYTES: usize = 128;
+
 fn is_row_name(name: &str) -> bool {
     let name = name.trim();
-    !name.is_empty() && name.len() <= 128
+    !name.is_empty() && name.len() <= MAX_ROW_NAME_BYTES
+}
+
+/// What `config.row` says of a `name` that is no row's name: text over the limit says how long it
+/// is, anything else (empty text, a missing name, another type) is a name that was not given.
+pub(crate) fn row_name_refusal(given: Option<&str>) -> String {
+    match given.map(|name| name.trim().len()) {
+        Some(len) if len > MAX_ROW_NAME_BYTES => format!("`name` is {len} bytes, and a row's name is at most {MAX_ROW_NAME_BYTES} bytes"),
+        _ => "`name` is required".into(),
+    }
 }
 
 /// `rename`: given, `null` included, it must be a row name ([`row_name`]), with the handler's
@@ -668,7 +724,7 @@ fn row_values<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Map<String, Valu
 
 fn row_values_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Cells to set, by column key as `config.table` lists it (`param:W`, `suppress:Block`, `suppress_joint:Angle1`, `material:Body1`…), or by a parameter's, suppressed feature's, or suppressed joint's name. A cell is an expression for a parameter, true or false (suppressed) for a feature or joint, a material's name for a material column, and a look's name or a look object for a look column; at most 4096 bytes. Each key must be a column the table has.",
+        "description": "Cells to set, by column key as `config.table` lists it (`param:W`, `suppress:Block`, `suppress_joint:Angle1`, `suppress_occurrence:42`, `material:Body1`…), or by a parameter's, suppressed feature's, or suppressed joint's name. A cell is an expression for a parameter, true or false (suppressed) for a feature, occurrence or joint, a material's name for a material column, and a look's name or a look object for a look column; at most 4096 bytes. Each key must be a column the table has.",
         "type": "object",
         "additionalProperties": {"type": ["string", "boolean", "number", "object"]}
     })
@@ -769,7 +825,7 @@ fn rule_index<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> 
 /// returns it after the switch.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ConfigTable {
-    /// Each column's key: `param:<name>`, `suppress:<feature>`, `suppress_joint:<joint>`, or a
+    /// Each column's key: `param:<name>`, `suppress:<feature>`, `suppress_joint:<joint>`, `suppress_occurrence:<id>`, or a
     /// material or appearance column's.
     pub columns: Vec<String>,
     /// Each column: its key, a label to show, and what it drives.
@@ -887,6 +943,63 @@ pub struct ConfigTableReply {
     #[serde(flatten)]
     pub table: ConfigTable,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `config.table` returns: the full table by default, or its row and column names.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigTableOutput {
+    Full(ConfigTableReply),
+    Short(ConfigTableSummary),
+}
+
+/// A configuration table without cells, rules, rebuild problems or style records.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigTableSummary {
+    pub columns: Vec<String>,
+    pub rows: Vec<ConfigRowSummary>,
+    pub row_count: usize,
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// A row's fixed id and name, in table order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigRowSummary {
+    pub id: u64,
+    pub name: String,
+}
+
+/// What `config.activate` returns: the full activation by default, or its essential results.
+#[derive(Debug, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum ConfigActivationOutput {
+    Full(ConfigActivation),
+    Short(ConfigActivationSummary),
+}
+
+/// The activated row and its failures, without repeating the configuration table.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConfigActivationSummary {
+    /// The active row's name, or null.
+    pub active: Option<String>,
+    pub row_count: usize,
+    /// The same feature failures as the full activation reply.
+    pub errors: Vec<String>,
+    /// The active row's failures (including joints and face colours), warnings and sketch problems.
+    #[serde(flatten)]
+    pub problems: RowProblems,
+    /// Why the style columns could not be applied, when present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub style_error: Option<String>,
+    pub created_bodies: Vec<String>,
+    /// Existing solids whose exact geometry or topology differs, and mesh bodies whose held shape was replaced.
+    pub changed_bodies: Vec<String>,
+    pub removed_bodies: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }

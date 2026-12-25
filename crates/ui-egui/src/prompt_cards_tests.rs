@@ -575,6 +575,54 @@ fn joint_tools_start_without_the_capture_question_and_modelling_still_asks() {
     let hinge = h.app.session.doc.assembly.joints[0].values[0].to_degrees();
     assert!((hinge - 45.0).abs() < 1e-6, "the driven pose stays as it was, got {hinge}");
 
+    // #31977: a command that cannot edit the design does not ask; where the moved part sits makes
+    // no difference to it. The buttons of the Inspect tab's Check panel:
+    for id in [
+        "inspect.measure",
+        "inspect.center_of_mass",
+        "component.properties",
+        "inspect.interference",
+        "inspect.draft",
+        "inspect.accessibility",
+        "contact.check",
+        "inspect.zebra",
+        "inspect.curvature_map",
+        "inspect.curvature_comb",
+        "inspect.isocurve",
+        "document.inspect",
+    ] {
+        assert!(!crate::browser::needs_capture(&h.app, id), "{id} only reads the design and must not ask for Capture Position");
+    }
+    // Section and Note add an undo step (a saved plane, a note in the design) and still ask.
+    for id in ["inspect.section", "note.add"] {
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} edits the design and asks");
+    }
+    // Other commands that add no undo step ask as before: they write the shown model out, or end
+    // a mode that moved parts.
+    for id in [
+        "file.save",
+        "file.save_as",
+        "file.export",
+        "doc.open",
+        "assemble.finish",
+        "assemble.cancel",
+        "component.edit_in_place",
+        "component.finish_edit",
+        "drawing.save_file",
+        "sheet.export_dxf",
+        "frame.export_cope_dxf",
+        "motion.export",
+        "render.start",
+        "library.export",
+    ] {
+        assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is a command");
+        assert!(crate::browser::needs_capture(&h.app, id), "{id} asks");
+    }
+    h.app.start("inspect.measure");
+    h.frames(3);
+    assert!(h.app.tree.capture_prompt.is_none(), "Measure opened the Capture Position question");
+    crate::dialogs::cancel(&mut h.app);
+
     // Modelling and saving still ask.
     assert!(crate::browser::needs_capture(&h.app, "sketch.create"));
     assert!(crate::browser::needs_capture(&h.app, crate::browser::SAVE));
@@ -652,12 +700,15 @@ fn esc_cancels_the_browser_delete_confirmation_and_the_arrow_keys_work_after() {
     assert!(h.app.menu.confirm.is_none(), "Esc closed the confirmation");
     assert!(h.app.session.doc.occurrences.iter().any(|o| o.id == occurrence), "Esc kept the component");
     let before = h.app.session.selection.clone();
-    // The clicked row may be the first or the last one the keys can reach.
-    for key in ["ArrowDown", "ArrowUp"] {
-        h.step(&json!({"key": key})).unwrap();
-        h.frames(3);
-        if h.app.session.selection != before {
-            break;
+    // The clicked row may be the first or the last one the keys can reach, and the keys stop on
+    // the folders between items too, which select nothing: a few presses each way.
+    'keys: for key in ["ArrowDown", "ArrowUp"] {
+        for _ in 0..6 {
+            h.step(&json!({"key": key})).unwrap();
+            h.frames(3);
+            if h.app.session.selection != before {
+                break 'keys;
+            }
         }
     }
     assert_ne!(h.app.session.selection, before, "the arrow keys move the Browser's selection again");

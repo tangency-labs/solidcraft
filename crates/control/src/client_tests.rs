@@ -103,6 +103,32 @@ fn a_call_is_one_round_trip_with_the_token() {
 }
 
 #[test]
+fn a_capability_checked_exchange_does_not_reconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let answer = |method| {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = String::new();
+            BufReader::new(&mut stream).read_line(&mut request).unwrap();
+            let v: Value = serde_json::from_str(&request).unwrap();
+            assert_eq!(v["method"], method, "{v}");
+            writeln!(stream, "{}", json!({"id":v["id"], "ok":true, "result":method})).unwrap();
+        };
+        answer("control.capabilities");
+        // The first socket closed. Only the following ordinary request may connect again.
+        answer("ui.view");
+    });
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.ask("control.capabilities", json!({})).unwrap();
+    let render = Request::new("ui.render", json!({"labels":"bodies"}));
+    assert!(matches!(c.exchange_on_current(render, true), Err(CallError::Lost(_))));
+    let view = c.call(Request::new("ui.view", json!({}))).unwrap();
+    assert_eq!(view, "ui.view");
+    server.join().unwrap();
+}
+
+#[test]
 fn a_wrong_token_or_none_is_refused() {
     let app = serve(0, Duration::ZERO, Duration::from_secs(10));
     for token in [Some("fedcba9876543210fedcba9876543210"), None] {
@@ -172,6 +198,72 @@ fn a_connection_closed_without_a_reply_is_lost() {
     let e = c.call(Request::new("document.inspect", json!({}))).unwrap_err();
     assert!(matches!(e, CallError::Lost(_)), "{e:?}");
     assert!(!c.is_connected());
+}
+
+/// The wait a request asks for is set on the socket its reply is read from. On Windows a cloned
+/// socket keeps its own receive timeout, so the reader and the writer are two sockets here, as
+/// they behave there: set on the writer alone, every reply was read with the connect-time
+/// `READ_TIMEOUT`, and a batch (`ONCE_TIMEOUT`) was reported lost after 300 s while the app ran it.
+#[test]
+fn a_read_timeout_is_set_on_the_socket_the_reply_is_read_from() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let reader = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let writer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    reader.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    writer.set_read_timeout(Some(READ_TIMEOUT)).unwrap();
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.conn = Some((BufReader::new(reader), writer));
+    for t in [ONCE_TIMEOUT, Duration::from_secs(2), READ_TIMEOUT] {
+        c.set_read_timeout(t);
+        let Some((reader, _)) = &c.conn else { panic!("the connection is kept") };
+        assert_eq!(reader.get_ref().read_timeout().unwrap(), Some(t));
+    }
+}
+
+/// A short wait asked for one request ends its read on time (on Windows it waited the
+/// connect-time 300 s instead): the app answering later is reported as not answering.
+#[test]
+fn a_short_read_timeout_ends_the_read_on_time() {
+    let app = serve(0, Duration::from_millis(1500), Duration::from_secs(10));
+    let mut c = Connection::new(APP, &addr(app.port()), Some(TOKEN));
+    let started = Instant::now();
+    let e = c.quick("document.inspect", json!({}), Duration::from_millis(200)).unwrap_err();
+    let CallError::Lost(m) = &e else { panic!("{e:?}") };
+    assert!(m.contains("did not answer"), "{m}");
+    assert!(started.elapsed() < Duration::from_millis(1200), "the read waited {:?}", started.elapsed());
+}
+
+/// On a patient connection (the Assistant's endpoint: the app holds every request up to its long
+/// wait, as a person may have to allow it) a request that outlasts the client's read timeout is
+/// still waited for, and its reply arrives: it is never "did not answer" while the app holds it.
+/// On any other connection the read timeout stays as it was.
+#[test]
+fn a_patient_connection_waits_for_the_app_past_the_read_timeout() {
+    for patient in [true, false] {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = channel::<ControlRequest>();
+        std::thread::spawn(move || {
+            for req in rx {
+                std::thread::sleep(Duration::from_millis(600));
+                let _ = req.reply.send(json!({"ok": true, "result": {"method": req.method}}));
+            }
+        });
+        let waits = ServerWaits { short: Duration::from_secs(5), long: Duration::from_secs(5), token: Duration::from_secs(5) };
+        let hub = Arc::new(Hub::new(Probe, || {}, 1 << 20).with_waits(waits));
+        let _stop = hub.listen_stoppable(listener, TOKEN.into(), tx, patient).unwrap();
+        let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+        let reply = c.exchange_with_timeout(Request::new("solid.slow", json!({})), true, Some(Duration::from_millis(150)));
+        if patient {
+            let reply = reply.unwrap_or_else(|e| panic!("patient: {e:?}"));
+            assert_eq!(reply["result"]["method"], json!("solid.slow"), "{reply}");
+        } else {
+            let e = reply.unwrap_err();
+            let CallError::Lost(m) = &e else { panic!("{e:?}") };
+            assert!(m.contains("did not answer"), "{m}");
+        }
+    }
 }
 
 /// A request the app says is still running is waited for through `control.pending`, on the same
@@ -366,4 +458,382 @@ fn read_only_request_skips_settle_earlier_when_outstanding() {
     let settled = c.pending();
     assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
     assert!(!c.has_outstanding());
+}
+
+/// A `Request::once` call (such as `engine.batch`) emits periodic `WaitProgress` updates while
+/// waiting for the app's reply, preserves a reply split across read-timeout wakes, and emits no
+/// sink updates when no sink is attached (#32750).
+#[test]
+fn once_request_emits_progress_updates_before_reply_and_preserves_split_reply() {
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        // First connection: slow reply split across read-timeout progress wakes.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        for _ in 0..2 {
+            progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for initial progress");
+        }
+        write!(stream, "{{\"id\":{},\"ok\":true,", req["id"]).unwrap();
+        stream.flush().unwrap();
+        progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for split-reply progress");
+        writeln!(stream, "\"result\":{{\"steps\":3}}}}").unwrap();
+        stream.flush().unwrap();
+
+        // Second connection: no progress sink attached.
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        let req: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(req["method"], "engine.batch");
+        writeln!(stream, "{}", json!({"id": req["id"], "ok": true, "result": {"steps": 1}})).unwrap();
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_progress_interval(Duration::from_millis(25));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&updates);
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = progress_tx.send(());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    batch.what = "`engine.batch` (3 steps)".into();
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"steps": 3}));
+
+    let first_count = {
+        let recorded = updates.lock().unwrap();
+        let running: Vec<&WaitProgress> = recorded.iter().filter(|u| u.message.contains("running in the app")).collect();
+        assert!(running.len() >= 3, "expected at least 3 progress updates before reply: {recorded:?}");
+        for u in &running {
+            assert!(u.message.contains("`engine.batch` (3 steps)"), "{u:?}");
+        }
+        for pair in recorded.windows(2) {
+            assert!(pair[1].progress > pair[0].progress, "progress must increase: {recorded:?}");
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+        recorded.len()
+    };
+
+    c.set_progress_sink(None);
+    let mut batch2 = Request::new("engine.batch", json!({"commands": []}));
+    batch2.once = true;
+    let reply2 = c.call(batch2).unwrap();
+    assert_eq!(reply2, json!({"steps": 1}));
+    assert_eq!(updates.lock().unwrap().len(), first_count, "cleared sink must receive no updates");
+    server.join().unwrap();
+}
+
+/// When a `Request::once` call emits progress during its initial wait and the app later hands it
+/// off as `"running": true`, progress counters stay strictly monotonic through `control.pending`
+/// until completion (#32750).
+#[test]
+fn once_request_progress_continues_monotonically_into_pending_wait() {
+    use std::sync::Mutex;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut read_req = || -> Value {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            serde_json::from_str(&line).unwrap()
+        };
+
+        let first = read_req();
+        assert_eq!(first["method"], "engine.batch");
+        for _ in 0..2 {
+            progress_rx.recv_timeout(Duration::from_secs(5)).expect("timed out waiting for pre-handoff progress");
+        }
+        writeln!(stream, "{}", json!({"id": first["id"], "ok": false, "running": true})).unwrap();
+
+        let p1 = read_req();
+        assert_eq!(p1["method"], "control.pending");
+        writeln!(stream, "{}", json!({"id": p1["id"], "ok": true, "result": {"pending": 1, "done": false}})).unwrap();
+
+        let p2 = read_req();
+        assert_eq!(p2["method"], "control.pending");
+        writeln!(
+            stream,
+            "{}",
+            json!({"id": p2["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"done_steps": 3}}}})
+        )
+        .unwrap();
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(15) });
+    c.set_progress_interval(Duration::from_millis(25));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&updates);
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = progress_tx.send(());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"done_steps": 3}));
+
+    let recorded = updates.lock().unwrap();
+    let still_idx = recorded.iter().position(|u| u.message.contains("still running")).expect("expected still-running handoff update");
+    assert!(still_idx >= 2, "expected progress updates before the still-running reply: {recorded:?}");
+    for pair in recorded.windows(2) {
+        assert!(pair[1].progress > pair[0].progress, "progress must not reset on pending handoff: {recorded:?}");
+    }
+    assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+    server.join().unwrap();
+}
+
+/// Settling an earlier in-flight request via `settle_earlier` carries the same progress counter
+/// into the subsequent request (and across a `"busy"` retry) so progress numbers remain strictly
+/// increasing on one token, while a silent fast request emits no `"finished in the app"` update
+/// (#32750).
+#[test]
+fn progress_counter_stays_strictly_increasing_from_settle_earlier_into_new_request() {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (progress_tx, progress_rx) = channel::<WaitProgress>();
+    let progress_rx = Arc::new(Mutex::new(progress_rx));
+    let pending_calls = Arc::new(AtomicUsize::new(0));
+    let busy_calls = Arc::new(AtomicUsize::new(0));
+
+    let server = std::thread::spawn(move || {
+        let mut handlers = Vec::new();
+        for _ in 0..3 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let progress_rx = Arc::clone(&progress_rx);
+            let pending_calls = Arc::clone(&pending_calls);
+            let busy_calls = Arc::clone(&busy_calls);
+            handlers.push(std::thread::spawn(move || {
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let wait_for_progress = |needle: &str, count: usize| {
+                    let rx = progress_rx.lock().unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    let mut seen = 0usize;
+                    while seen < count {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        assert!(!left.is_zero(), "timed out waiting for {count} `{needle}` progress events");
+                        let ev = rx.recv_timeout(left).unwrap_or_else(|_| panic!("timed out waiting for `{needle}` progress event"));
+                        if ev.message.contains(needle) {
+                            seen += 1;
+                        }
+                    }
+                };
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {}
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let reply = match req["method"].as_str() {
+                        Some("slow_old" | "slow_old_2") => {
+                            json!({"id": req["id"], "ok": false, "running": true})
+                        }
+                        Some("control.pending") => match pending_calls.fetch_add(1, Ordering::SeqCst) {
+                            0 | 1 | 3 | 4 | 6 => json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": false}}),
+                            2 => {
+                                wait_for_progress("slow_old", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 1}}}})
+                            }
+                            5 => {
+                                wait_for_progress("slow_old_2", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 2}}}})
+                            }
+                            7 => {
+                                wait_for_progress("an earlier request", 1);
+                                json!({"id": req["id"], "ok": true, "result": {"pending": 1, "done": true, "reply": {"ok": true, "result": {"settled": 3}}}})
+                            }
+                            other => panic!("unexpected control.pending call #{other}"),
+                        },
+                        Some("engine.batch") => {
+                            wait_for_progress("engine.batch", 2);
+                            json!({"id": req["id"], "ok": true, "result": {"batch": "ok"}})
+                        }
+                        Some("fast.noop") => {
+                            json!({"id": req["id"], "ok": true, "result": {"noop": true}})
+                        }
+                        Some("slow_after_busy") => {
+                            if busy_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                                json!({"id": req["id"], "ok": false, "busy": true})
+                            } else {
+                                wait_for_progress("slow_after_busy", 2);
+                                json!({"id": req["id"], "ok": true, "result": {"retried": true}})
+                            }
+                        }
+                        Some("control.capabilities") => {
+                            json!({"id": req["id"], "ok": true, "result": {"patient_wait_ms": 5000}})
+                        }
+                        other => panic!("unexpected method {other:?}"),
+                    };
+                    writeln!(stream, "{reply}").unwrap();
+                    stream.flush().unwrap();
+                }
+            }));
+        }
+        for h in handlers {
+            h.join().unwrap();
+        }
+    });
+
+    let mut c = Connection::new(APP, &addr(port), Some(TOKEN));
+    c.set_progress_interval(Duration::from_millis(15));
+    let updates: Arc<Mutex<Vec<WaitProgress>>> = Arc::new(Mutex::new(Vec::new()));
+
+    // Part 1: settle an earlier running request (`slow_old`), then wait on a slow `Request::once`.
+    c.set_waits(Waits { pending: Duration::ZERO, settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let err = c.call(Request::new("slow_old", json!({}))).unwrap_err();
+    assert!(matches!(err, CallError::StillRunning(_)), "{err:?}");
+    assert!(c.has_outstanding());
+
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let log = Arc::clone(&updates);
+    let tx = progress_tx.clone();
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = tx.send(u.clone());
+    })));
+
+    let mut batch = Request::new("engine.batch", json!({"commands": []}));
+    batch.once = true;
+    let reply = c.call(batch).unwrap();
+    assert_eq!(reply, json!({"batch": "ok"}));
+
+    {
+        let mut recorded = updates.lock().unwrap();
+        let old_count = recorded.iter().filter(|u| u.message.contains("slow_old")).count();
+        let batch_count = recorded.iter().filter(|u| u.message.contains("engine.batch")).count();
+        assert!(old_count >= 2, "expected settle_earlier progress for slow_old: {recorded:?}");
+        assert!(batch_count >= 3, "expected progress + completion for engine.batch: {recorded:?}");
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[1].progress > pair[0].progress,
+                "BUG-33957: progress counter regressed from {} to {} across settle_earlier into new request: {recorded:?}",
+                pair[0].progress,
+                pair[1].progress
+            );
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+        recorded.clear();
+    }
+
+    // Part 2: settle an earlier running request (`slow_old_2`), then run a fast silent request (`fast.noop`).
+    c.set_progress_sink(None);
+    c.set_waits(Waits { pending: Duration::ZERO, settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let err2 = c.call(Request::new("slow_old_2", json!({}))).unwrap_err();
+    assert!(matches!(err2, CallError::StillRunning(_)), "{err2:?}");
+
+    c.set_waits(Waits { pending: Duration::from_secs(5), settle: Duration::from_secs(5), poll: Duration::from_millis(10) });
+    let log = Arc::clone(&updates);
+    let tx = progress_tx.clone();
+    c.set_progress_sink(Some(Arc::new(move |u| {
+        log.lock().unwrap().push(u.clone());
+        let _ = tx.send(u.clone());
+    })));
+    let fast_reply = c.call(Request::new("fast.noop", json!({}))).unwrap();
+    assert_eq!(fast_reply, json!({"noop": true}));
+
+    {
+        let mut recorded = updates.lock().unwrap();
+        assert_eq!(recorded.len(), 2, "expected only settle_earlier updates for slow_old_2: {recorded:?}");
+        assert!(
+            recorded.iter().all(|u| !u.message.contains("fast.noop")),
+            "BUG-33957-SILENT: silent request after settle_earlier must not emit finished progress: {recorded:?}"
+        );
+        for pair in recorded.windows(2) {
+            assert!(pair[1].progress > pair[0].progress, "progress must increase: {recorded:?}");
+        }
+        recorded.clear();
+    }
+
+    // Part 3: `"busy"` refusal settles the unknown earlier request and keeps the counter across the retry.
+    let retry_reply = c.exchange_with_timeout(Request::new("slow_after_busy", json!({})), true, Some(Duration::from_millis(20))).unwrap();
+    assert_eq!((&retry_reply["ok"], &retry_reply["result"]), (&json!(true), &json!({"retried": true})));
+
+    {
+        let recorded = updates.lock().unwrap();
+        let earlier_count = recorded.iter().filter(|u| u.message.contains("an earlier request")).count();
+        let retry_count = recorded.iter().filter(|u| u.message.contains("slow_after_busy")).count();
+        assert!(earlier_count >= 2, "expected settle_earlier progress after busy refusal: {recorded:?}");
+        assert!(retry_count >= 3, "expected retry progress + completion: {recorded:?}");
+        for pair in recorded.windows(2) {
+            assert!(
+                pair[1].progress > pair[0].progress,
+                "BUG-33957-BUSY: progress counter regressed from {} to {} across busy retry: {recorded:?}",
+                pair[0].progress,
+                pair[1].progress
+            );
+        }
+        assert!(recorded.last().unwrap().message.contains("finished"), "{recorded:?}");
+    }
+
+    drop(c);
+    server.join().unwrap();
+}
+
+#[test]
+fn only_an_address_on_this_machine_is_a_control_address() {
+    for addr in ["127.0.0.1:7878", "127.0.0.2:7878", "[::1]:7878", "localhost:7878", "LocalHost:7878"] {
+        assert_eq!(not_loopback(addr), None, "{addr}");
+    }
+    for addr in ["example.com:7878", "192.168.1.10:7878", "[2001:db8::1]:7878", "0.0.0.0:7878", "localhost.example.com:7878", "7878"] {
+        let why = not_loopback(addr).unwrap_or_else(|| panic!("{addr} accepted"));
+        assert!(why.contains(addr) && why.contains("not on this machine"), "{addr}: {why}");
+    }
+}
+
+#[test]
+fn a_remote_address_is_never_connected_to() {
+    // Refused before any socket opens, so no request (and no token) is ever written.
+    let mut c = Connection::new(APP, "192.0.2.1:7878", Some(TOKEN));
+    let err = c.connect().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected, "{err}");
+    assert!(err.to_string().contains("not on this machine"), "{err}");
+    assert!(!c.is_connected());
+    assert_eq!(c.serial(), 0);
+}
+
+#[test]
+fn a_localhost_that_resolves_to_another_machine_is_never_connected_to() {
+    let mut c = Connection::new(APP, "localhost:7878", Some(TOKEN));
+    c.set_resolver(|_| Ok(vec![([192, 0, 2, 1], 7878).into()]));
+    for err in [c.connect().unwrap_err(), c.open_stream().unwrap_err()] {
+        assert_eq!(err.kind(), std::io::ErrorKind::NotConnected, "{err}");
+        assert!(err.to_string().contains("resolves to 192.0.2.1:7878, not this machine"), "{err}");
+    }
+    assert!(!c.is_connected());
+    assert_eq!(c.serial(), 0);
+}
+
+#[test]
+fn only_the_loopback_address_of_a_name_is_connected_to() {
+    static PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
+    let app = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let addr = app.local_addr().unwrap();
+    PORT.store(addr.port(), Ordering::SeqCst);
+    let mut c = Connection::new(APP, &format!("localhost:{}", addr.port()), Some(TOKEN));
+    c.set_resolver(|_| {
+        let port = PORT.load(Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], port).into(), ([127, 0, 0, 1], port).into()])
+    });
+    assert_eq!(c.open_stream().unwrap().peer_addr().unwrap(), addr);
 }

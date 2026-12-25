@@ -836,3 +836,223 @@ fn issue_21672_a_revolve_by_almost_nothing_is_refused() {
         "volume {volume}, want {want}"
     );
 }
+
+/// tangency-labs/solidcore#3689: a triangle with two corners on the x axis, (0, 0, 0)
+/// and (50, 0, 0), and its third at (x, 0, 100), turned a whole turn about the x axis.
+/// The side from (50, 0, 0) to the third corner sweeps a cone that ends on its apex;
+/// for x a little below 50 it leaves the axis almost square (49.9: the radius falls
+/// 1000 times faster than the height) and the cone is nearly flat. Before, the cone's
+/// radius at its apex came out about -7e-12, past the cone check's 1e-12
+/// (`Bad Cone Radius`), and the whole revolve was refused. In the mirrored triangle
+/// (corners (50, 0, 0), (100, 0, 0), (100 - x, 0, 100)) the nearly flat cone has its
+/// apex at its low end and built before. Every triangle also has a steep cone with its
+/// apex at the other end, and x 40 makes both cones ordinary. Each triangle is taken
+/// in both senses, so every side is swept both rising and falling along the axis.
+/// Every triangle has area 2500 and its centroid 100 / 3 from the axis, so by Pappus
+/// a turn of t radians sweeps t (100 / 3) 2500. A whole turn is two cones meeting at
+/// the circle of radius 100: two faces, the circle and each cone's seam (three edges),
+/// the two apexes and the third corner (three vertices). A quarter turn, which makes
+/// its cones on the partial sweep's path, adds the two caps: four faces; the side on
+/// the axis, the two other sides at each cap and the third corner's arc (six edges);
+/// the apexes and the third corner at each cap (four vertices).
+#[test]
+fn issue_3689_a_side_leaving_the_axis_almost_square_sweeps_a_valid_cone() {
+    use crate::geom::attribute::{AttributeStore, ObjectKey};
+    use crate::mass::integrator::properties::{brep_volume, PropertyAttributes};
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    let store = AttributeStore::default();
+    let key_of = |_| ObjectKey(0);
+    let attributes = PropertyAttributes {
+        store: &store,
+        key_of: &key_of,
+    };
+    let (o, x_axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0));
+    for (angle, topology) in [(360.0, (2, 3, 3)), (90.0, (4, 6, 4))] {
+        let want = f64::to_radians(angle) * (100.0 / 3.0) * 2500.0;
+        for x in [40.0, 49.0, 49.5, 49.9, 49.99] {
+            for (shape, corners, sense) in [
+                (
+                    "corners 0 and 50",
+                    [[0.0, 0.0, 0.0], [50.0, 0.0, 0.0], [x, 0.0, 100.0]],
+                ),
+                (
+                    "corners 50 and 100",
+                    [[50.0, 0.0, 0.0], [100.0, 0.0, 0.0], [100.0 - x, 0.0, 100.0]],
+                ),
+            ]
+            .into_iter()
+            .flat_map(|(shape, corners)| {
+                [(shape, corners, "forward"), (shape, corners, "backward")]
+            }) {
+                let name = format!("{shape} {sense}");
+                let [a, b, c] = corners;
+                let profile = if sense == "forward" {
+                    [segment(a, b), segment(b, c), segment(c, a)]
+                } else {
+                    [segment(a, c), segment(c, b), segment(b, a)]
+                };
+                let curves: Vec<Option<&Curve>> = profile.iter().map(Some).collect();
+                // with the fixes SolidCraft runs
+                let mut k = Kernel {
+                    fixes: crate::kernel::UpstreamFixes::all(),
+                    ..Kernel::default()
+                };
+                let mut body = create_rotational_sweep(&mut k, &curves, o, x_axis, angle, true)
+                    .unwrap_or_else(|e| panic!("{name}, x {x}, {angle} degrees: {e}"));
+                let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                assert_eq!(
+                    check.failure_count(),
+                    0,
+                    "{name}, x {x}, {angle} degrees: {:?}",
+                    check.lines()
+                );
+                let faces = crate::topology::brep::p1::faces(&body, None).unwrap();
+                let edges = crate::topology::brep::p1::edges(&body, None).unwrap();
+                let vertices = crate::topology::brep::p1::vertices(&body, None).unwrap();
+                assert_eq!(
+                    (faces.len(), edges.len(), vertices.len()),
+                    topology,
+                    "{name}, x {x}, {angle} degrees"
+                );
+                let cones = faces
+                    .into_iter()
+                    .filter(|&f| {
+                        let surface = crate::topology::face::p2::surface(&body, f)
+                            .unwrap()
+                            .expect("a surface");
+                        matches!(surface.kind(), SurfaceKind::Cone(c) if !c.is_cylinder_class())
+                    })
+                    .count();
+                assert_eq!(cones, 2, "{name}, x {x}, {angle} degrees");
+                assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+                let volume = brep_volume(&k, &mut body, 1e-8, &attributes).unwrap();
+                assert!(
+                    (volume - want).abs() < 1e-6 * want,
+                    "{name}, x {x}, {angle} degrees: volume {volume}, want {want}"
+                );
+            }
+        }
+    }
+}
+
+/// #35634: negative full turns (`angle_deg <= -359.99999`) must dispatch to the full-revolution
+/// builder with a negated axis (matching positive `angle_deg >= 359.99999`), rather than falling
+/// through into the capped partial-sweep path where coincident start/end caps or >360° turns
+/// produce invalid topology, and must still run `refuse_overlapping_revolution`.
+#[test]
+fn issue_35634_negative_full_turn_dispatches_full_revolution() {
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::brep::validation::{check_brep, CheckLevel};
+
+    let square = [
+        segment([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]),
+        segment([4.0, 0.0, 0.0], [4.0, 2.0, 0.0]),
+        segment([4.0, 2.0, 0.0], [2.0, 2.0, 0.0]),
+        segment([2.0, 2.0, 0.0], [2.0, 0.0, 0.0]),
+    ];
+    let curves: Vec<Option<&Curve>> = square.iter().map(Some).collect();
+    let (origin, y_axis) = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+    // Pappus: area 4, centroid at r = 3 -> volume = 2 * pi * 3 * 4 = 24 * pi.
+    let want_vol = 24.0 * std::f64::consts::PI;
+
+    let mut k = Kernel::default();
+    let pos_ref = create_rotational_sweep(&mut k, &curves, origin, -y_axis, 360.0, true).unwrap();
+    let pos_faces = crate::topology::brep::p1::faces(&pos_ref, None)
+        .unwrap()
+        .len();
+    assert_eq!(pos_faces, 4, "full revolution of a square has 4 faces");
+
+    for angle in [-359.99999, -360.0, -400.0] {
+        let mut body = create_rotational_sweep(&mut k, &curves, origin, y_axis, angle, true)
+            .unwrap_or_else(|e| panic!("angle {angle}: {e}"));
+        let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+        assert_eq!(
+            check.failure_count(),
+            0,
+            "angle {angle}: {:?}",
+            check.lines()
+        );
+        let faces = crate::topology::brep::p1::faces(&body, None).unwrap().len();
+        assert_eq!(
+            faces, pos_faces,
+            "angle {angle}: expected {pos_faces} full-revolution faces (no seam caps), got {faces}"
+        );
+        assert!(
+            crate::topology::brep::p2::is_manifold_solid(&body).unwrap(),
+            "angle {angle} must be a manifold solid"
+        );
+        let vol = brep_volume_default(&k, &mut body, 1e-8).unwrap();
+        assert!(
+            (vol - want_vol).abs() < 1e-6 * want_vol,
+            "angle {angle}: volume {vol}, want {want_vol}"
+        );
+    }
+
+    // Open profile revolved -360° about +Y must match +360° about -Y (negated axis).
+    let wall = segment([2.0, 0.0, 0.0], [2.0, 2.0, 0.0]);
+    let mut neg_sheet =
+        create_rotational_sweep(&mut k, &[Some(&wall)], origin, y_axis, -360.0, false).unwrap();
+    let check = check_brep(&mut k, &mut neg_sheet, CheckLevel::Level2).unwrap();
+    assert_eq!(check.failure_count(), 0, "{:?}", check.lines());
+    let neg_faces = crate::topology::brep::p1::faces(&neg_sheet, None).unwrap();
+    assert_eq!(neg_faces.len(), 1);
+    let pos_sheet =
+        create_rotational_sweep(&mut k, &[Some(&wall)], origin, -y_axis, 360.0, false).unwrap();
+    let pos_sheet_faces = crate::topology::brep::p1::faces(&pos_sheet, None).unwrap();
+    assert_eq!(pos_sheet_faces.len(), 1);
+    let neg_surf = crate::topology::face::p2::surface(&neg_sheet, neg_faces[0])
+        .unwrap()
+        .unwrap();
+    let pos_surf = crate::topology::face::p2::surface(&pos_sheet, pos_sheet_faces[0])
+        .unwrap()
+        .unwrap();
+    let (SurfaceKind::Cone(neg_cone), SurfaceKind::Cone(pos_cone)) =
+        (neg_surf.kind(), pos_surf.kind())
+    else {
+        panic!("expected cylinder surfaces for both -360° about +Y and +360° about -Y");
+    };
+    assert!(neg_cone.is_cylinder_class() && pos_cone.is_cylinder_class());
+    assert!(
+        (neg_cone.rev.position.z_axis() - pos_cone.rev.position.z_axis()).length() < 1e-12,
+        "negative full turn axis {:?} must match positive full turn with negated axis {:?}",
+        neg_cone.rev.position.z_axis(),
+        pos_cone.rev.position.z_axis()
+    );
+
+    // Crossing axial section must still be refused on negative full turns (matching +360°).
+    let crossing = [
+        segment([-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]),
+        segment([2.0, 0.0, 0.0], [2.0, 2.0, 0.0]),
+        segment([2.0, 2.0, 0.0], [-1.0, 2.0, 0.0]),
+        segment([-1.0, 2.0, 0.0], [-1.0, 0.0, 0.0]),
+    ];
+    let crossing_refs: Vec<Option<&Curve>> = crossing.iter().map(Some).collect();
+    assert!(
+        create_rotational_sweep(&mut k, &crossing_refs, origin, y_axis, -360.0, true).is_err(),
+        "crossing axial section at -360° must be refused"
+    );
+    assert!(
+        crate::sweep::api_brep::create_rotational_sweep_with_repetitions(
+            &mut k,
+            &crossing_refs,
+            origin,
+            y_axis,
+            -360.0,
+            1,
+            true,
+        )
+        .is_err(),
+        "crossing axial section at -360° (with repetitions) must be refused"
+    );
+
+    // Non-finite angles must never dispatch to the full-revolution builder.
+    for bad in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+        assert!(
+            create_rotational_sweep(&mut k, &curves, origin, y_axis, bad, true).is_err(),
+            "non-finite angle {bad} must be refused"
+        );
+    }
+}

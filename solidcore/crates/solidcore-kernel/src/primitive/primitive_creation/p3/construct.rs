@@ -38,7 +38,12 @@
 //! skin's control points leave the slab between the first and last planes and the
 //! plane-distance skin bounds the departure more tightly. Subdivision can prove the
 //! plane-distance skin stays in the slab and reaches less far than a chord-length skin
-//! that actually leaves it, even when the unrefined control nets suggest otherwise.
+//! that actually leaves it, even when the unrefined control nets suggest otherwise. Where the
+//! plane-distance skin is not taken and the ends are free, the chord-length nets decide
+//! (SolidCraft #15863): the end caps whose planes an interior control row goes behind are the
+//! ends that leave toward their neighbouring sections (`skinned_surface_with_chord_ends`), and
+//! that skin is built, or the loft fails with its cause: upstream's chord-length skin dips
+//! behind its end plane there and crosses its own cap.
 //! Not upstream (#15263): turning planar sections carry their winding along the
 //! centroid travel and align their cyclic seams by exact curve evaluations before
 //! joining. Parallel sections with coherent winding retain their correspondence.
@@ -71,6 +76,7 @@ use crate::error::{ignore_status, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
+use crate::geom::vector2d::Point2;
 use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamType};
@@ -87,8 +93,8 @@ use crate::surface::surface::{
     Surface,
 };
 use crate::sweep::skin_ends::{
-    end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_end_tangents, SkinEnd,
+    end_tangents_of, leave_regular, leaves_of, open_end_tangents, skinned_surface_leaving,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -250,6 +256,63 @@ fn integrated_centroid(a: &mut impl PrimitiveAccess, face: FaceRef) -> Result<Po
     .1)
 }
 
+/// The centre of a loop that is one full circle (one segment, a circle of a whole turn); `None`
+/// for any other loop.
+fn loop_circle_centre(composite: &CompositeCurve) -> Option<Point3> {
+    let [segment] = composite.segments() else {
+        return None;
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return None;
+    };
+    let turn = e.step_interval();
+    (e.is_circle() && (turn.max() - turn.min() - 360.0).abs() < 1e-9).then(|| e.position().origin())
+}
+
+/// The loop `composite`, one full circle about `centre`, turned about its own axis so that it
+/// starts at the angle of `target` (not upstream): the same circle, its curve the same but for
+/// where it starts, so its parameterisation keeps its shape and the skin's rulings between it
+/// and the circle before stay straight. `None` where it starts there already, to `tol` along
+/// the circle.
+///
+/// # Errors
+///
+/// Those of the join, the evaluation, the copy and the move.
+fn circle_turned_to(
+    k: &crate::kernel::Kernel,
+    composite: &CompositeCurve,
+    centre: Point3,
+    target: Point3,
+    tol: f64,
+) -> Result<Option<CompositeCurve>> {
+    let [segment] = composite.segments() else {
+        return Ok(None);
+    };
+    let crate::curve::curve::CurveKind::Ellipse(e) = segment.curve.kind() else {
+        return Ok(None);
+    };
+    let axis = e.position().z_axis();
+    let radius = e.x_radius().abs();
+    let joined = composite.clone().make_composite_nurb()?;
+    let start = joined.evaluate_point(joined.natural_interval().min())?;
+    let flat = |v: Vec3| v - axis * axis.dot(v);
+    let (u, w) = (flat(start - centre), flat(target - centre));
+    let angle = crate::math::det::atan2(axis.dot(u.cross(w)), u.dot(w));
+    // (a NaN angle keeps the loop as it is)
+    if angle.is_nan() || angle.abs() * radius <= tol {
+        return Ok(None);
+    }
+    let mut turn = Axis2Placement::IDENTITY;
+    turn.rotate_about_axis_at_point(angle, centre, axis);
+    let mut curve = segment.curve.copy(k)?;
+    curve.transform(k, &turn, None)?;
+    let mut turned = composite.clone();
+    let mut moved = segment.clone();
+    moved.curve = curve;
+    turned.set_segment(0, moved)?;
+    Ok(Some(turned))
+}
+
 /// Carry the winding through a turn before joining the section's constituent curves.
 /// Reorder the edge provenance with the curves, so skin history follows the new seam.
 fn align_section_loop(
@@ -403,6 +466,79 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
     })
 }
 
+/// Whether the faces `made` of `surface` over `domain` leave out a band of the box in u or in v
+/// (a piece the face builder dropped) across which the surface spans more than `tol`: measured
+/// along the band's middle line, between its two sides, at the middle of the other parameter
+/// and at both of its ends, the largest of the three. A band the surface crosses within `tol`
+/// everywhere measured (a profile curve shorter than the tolerance) is not counted.
+///
+/// # Errors
+///
+/// Those of the face domains and the evaluations.
+fn dropped_piece_longer_than(
+    a: &impl PrimitiveAccess,
+    brep: BrepId,
+    surface: &Surface,
+    domain: Extent2d,
+    made: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    let mut boxes = Vec::new();
+    for &f in made {
+        boxes.push(crate::topology::face::p2::uv_domain(a.brep(brep)?, f)?);
+    }
+    let k = a.kernel(brep)?;
+    let (lo, hi) = (domain.min(), domain.max());
+    for along_u in [true, false] {
+        let (start, end) = if along_u { (lo.x, hi.x) } else { (lo.y, hi.y) };
+        let mut spans: Vec<(f64, f64)> = boxes
+            .iter()
+            .map(|b| {
+                if along_u {
+                    (b.min().x, b.max().x)
+                } else {
+                    (b.min().y, b.max().y)
+                }
+            })
+            .collect();
+        spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+        // the gaps between the faces' spans, and before the first and after the last
+        let slack = 1e-9 * (end - start).abs();
+        let mut gaps = Vec::new();
+        let mut reached = start;
+        for (s0, s1) in spans {
+            if s0 > reached + slack {
+                gaps.push((reached, s0));
+            }
+            reached = reached.max(s1);
+        }
+        if end > reached + slack {
+            gaps.push((reached, end));
+        }
+        for (g0, g1) in gaps {
+            let (o0, o1) = if along_u { (lo.y, hi.y) } else { (lo.x, hi.x) };
+            let mut widest = 0.0_f64;
+            for t in [0.0, 0.5, 1.0] {
+                let o = o0 + t * (o1 - o0);
+                let at = |g: f64| {
+                    if along_u {
+                        Point2::new(g, o)
+                    } else {
+                        Point2::new(o, g)
+                    }
+                };
+                let p = surface.evaluate_point(k, at(g0))?;
+                let q = surface.evaluate_point(k, at(g1))?;
+                widest = widest.max((q - p).length());
+            }
+            if widest > tol {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Not upstream: section faces that are planes, three or more, all parallel to the first
 /// (within `EFF_ZERO_DEG`) and strictly in order along its normal.
 ///
@@ -420,7 +556,8 @@ fn side_surface(a: &impl PrimitiveAccess, face: FaceRef) -> Result<&Surface> {
 /// exact but can swing its other coordinates far out: a small section half a millimetre
 /// before the next and a few millimetres off its centre line (#15863) took the skin many
 /// millimetres past every section, where the chord-length skin dips a few hundredths behind
-/// its first plane.
+/// its first plane, crossing its own cap. There the ends whose planes the chord-length net goes
+/// behind ([`SectionPlanes::behind`]) leave toward their neighbouring sections instead.
 struct SectionPlanes {
     origin: Point3,
     unit: Vec3,
@@ -646,6 +783,32 @@ impl SectionPlanes {
     fn params(&self) -> &[f64] {
         &self.params
     }
+
+    /// Which of the two end caps' planes some control point of `surface` between its first
+    /// and last rows across the sections lies behind: its signed distance from the cap's own
+    /// plane (`end_planes`, a permitted tilt included), along the cap's outward normal, is
+    /// positive (both, for a weight that is not positive or a distance that is not a number).
+    /// The comparison takes no tolerance; the distance is computed in floating point. Those two
+    /// rows are the end sections' own control points, in their planes: with neither, the skin,
+    /// in the hull of its control points, reaches no farther behind either end plane than its
+    /// end sections do.
+    fn behind(&self, surface: &BSplineSurface) -> Result<[bool; 2]> {
+        let net = surface.control_point_net()?;
+        if net.weights.iter().any(|&w| w.is_nan() || w <= 0.0) {
+            return Ok([true, true]);
+        }
+        // The net is row-major: u rows of v_count points. The rows between the first and the
+        // last are the v_count * (u_count - 2) points after the first row.
+        let interior = net.v_count.saturating_mul(net.u_count.saturating_sub(2));
+        let mut behind = [false, false];
+        for &p in net.points.iter().skip(net.v_count).take(interior) {
+            for (out, &(origin, normal)) in behind.iter_mut().zip(&self.end_planes) {
+                let beyond = normal.dot(p - origin);
+                *out |= beyond.is_nan() || beyond > 0.0;
+            }
+        }
+        Ok(behind)
+    }
 }
 
 /// Distance of a coordinate interval from the range `[lo, hi]`, including subtraction rounding.
@@ -807,7 +970,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             new_faces,
             None,
         )
@@ -823,7 +986,7 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
@@ -833,7 +996,7 @@ impl PrimitiveCreation {
     /// # Errors
     ///
     /// Those of [`PrimitiveCreation::create_skin_from_faces`]; for a square end, those of
-    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar faces, an
+    /// [`crate::sweep::skin_ends::end_tangents_of`] (sections that are not planar, an
     /// end with no side to leave to) and of
     /// [`crate::sweep::skin_ends::skin_with_end_tangents`].
     #[allow(clippy::too_many_arguments)] // upstream's arguments, the ends and the trace
@@ -846,7 +1009,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -861,6 +1024,8 @@ impl PrimitiveCreation {
         let mut untraced: Option<NotTraced> = None;
         let mut previous_section: Option<(Point3, Vec3)> = None;
         let mut previous_loops: Vec<BSplineCurve> = Vec::new();
+        // (the centre of each of those loops that is one full circle)
+        let mut previous_circles: Vec<Option<Point3>> = Vec::new();
         // (the ends: each section's plane as its faces give it, before any turning)
         let mut section_planes: Vec<Option<(Point3, Vec3)>> = Vec::new();
         // (not upstream: how far each section's centroid may be from its point, 0 where it is
@@ -957,9 +1122,11 @@ impl PrimitiveCreation {
                 ));
             }
             let mut current_loops = Vec::new();
+            let mut current_circles = Vec::new();
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
+                let circle = loop_circle_centre(&composite);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !matched {
+                if align && !starts.matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -969,19 +1136,46 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
+                } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
+                    starts.matched,
+                    starts.align_circle_seams,
+                    circle,
+                    previous_circles.get(j),
+                ) {
+                    // (not upstream) a circle after a circle has no corner to pair: where it
+                    // starts is only where it was drawn from. Started at another angle than the
+                    // circle before, its wall would twist (a bore between two circles drawn from
+                    // +x and +y, found by SCX's truth catalogue), so it is started again at the
+                    // angle the circle before starts at (`circle_turned_to`, towards the circle
+                    // before's start moved by the step between the centres). A circle started
+                    // there already keeps its curve as it is. With `align_circle_seams` false the
+                    // circle keeps its start, as drawn (a ruled skin between circles drawn a
+                    // quarter turn apart: a hyperboloid).
+                    if let Some(previous) = previous_loops.get(j) {
+                        let from = previous.evaluate_point(previous.natural_interval().min())?;
+                        let target = centre + (from - *previous_centre);
+                        let tol = a.brep(brep)?.tolerance();
+                        if let Some(turned) =
+                            circle_turned_to(a.kernel(brep)?, &composite, centre, target, tol)?
+                        {
+                            composite = turned;
+                        }
+                    }
                 }
                 let (joined, breaks) = composite.make_composite_nurb_with_breaks()?;
-                if trace.is_some() && untraced.is_none() {
+                if untraced.is_none() {
                     let segments = edges.into_iter().map(Segment::Edge).collect();
-                    loop_spans.push((j, LoopSpans { breaks, segments }));
+                    loop_spans.push((j, LoopSpans::new(&composite, breaks, segments)?));
                 }
                 current_loops.push(joined.clone());
+                current_circles.push(circle);
                 skin_curves.push(joined);
                 layers.push(j);
             }
             previous_section = section;
             previous_radius = radius;
             previous_loops = current_loops;
+            previous_circles = current_circles;
         }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
@@ -999,11 +1193,16 @@ impl PrimitiveCreation {
         }
         // (the trace: where each section's knots went, when asked; the surface is the same
         // either way)
-        let want_maps = trace.is_some() && untraced.is_none();
+        let want_maps = untraced.is_none();
         // Not upstream: the directions square ends leave along, every layer alike. Free ends
         // ask nothing of the sections.
         let end_tangents = if ends == [SkinEnd::Free; 2] {
             [None, None]
+        } else if faces.is_empty() {
+            // Open (or non-planar wire) profiles have no faces: certify planes and arc-length
+            // centroids directly on the profile curves (tangency-labs/solidcore#3738).
+            let tol = a.brep(brep)?.tolerance();
+            open_end_tangents(a.kernel(brep)?, profiles, ends, tol)?
         } else {
             // (not upstream) the end sections and their neighbours with their integrated
             // centroids, as upstream takes them: a square end compares a centre's height with
@@ -1054,6 +1253,7 @@ impl PrimitiveCreation {
                     degree,
                     approx_tol,
                     params,
+                    starts.homogeneous_spacing,
                     want_maps,
                 );
             }
@@ -1065,6 +1265,7 @@ impl PrimitiveCreation {
                     degree,
                     deriv_surfs: Some([None, None]),
                     section_params: params,
+                    homogeneous_spacing: starts.homogeneous_spacing,
                     ..Default::default()
                 },
                 want_maps,
@@ -1084,12 +1285,20 @@ impl PrimitiveCreation {
         }
         // Not upstream: sections on parallel planes whose chord-length skin leaves the slab
         // between the first and last planes are skinned at their planes' distances, every
-        // layer alike, where that skin reaches less far out (`SectionPlanes`).
-        // A failure of the check or of the second build keeps the chord-length skins, as
-        // upstream builds them; only cancellation and unported calls stop the loft.
-        let replanned = (|| -> Result<Option<(Vec<_>, Vec<f64>)>> {
+        // layer alike, where that skin reaches less far out (`SectionPlanes`). A failure of
+        // that check or of that second build keeps the chord-length skins, as upstream builds
+        // them; only cancellation and unported calls stop the loft.
+        // Where the plane-distance skin is not taken and the ends are free, the chord-length
+        // nets themselves decide (#15863): the end caps whose planes some interior control
+        // row of a layer's chord-length net lies behind are the ends that leave toward their
+        // neighbouring sections (`skinned_surface_with_chord_ends`), every layer alike. That
+        // one skin is built, and a failure to build it stops the loft with its cause; a net
+        // behind neither plane keeps the chord-length skins, bit for bit.
+        // (an end the caller conditions keeps its condition, on upstream's compatible sections)
+        let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
+        let plan = (|| -> Result<SkinPlan<_>> {
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
-                return Ok(None);
+                return Ok(SkinPlan::ChordLength);
             };
             let tol = a.brep(brep)?.tolerance();
             let mut leaves = false;
@@ -1097,7 +1306,7 @@ impl PrimitiveCreation {
                 leaves = leaves || planes.leaves(s, tol)?;
             }
             if !leaves {
-                return Ok(None);
+                return Ok(SkinPlan::ChordLength);
             }
             let mut again = Vec::new();
             for curves in &layer_curves {
@@ -1131,17 +1340,51 @@ impl PrimitiveCreation {
                         (lo, hi),
                         tol,
                     )?);
-            Ok(closer.then(|| (again, planes.params().to_vec())))
+            if closer {
+                return Ok(SkinPlan::PlaneDistances(again, planes.params().to_vec()));
+            }
+            if !free_ends {
+                return Ok(SkinPlan::ChordLength);
+            }
+            // The ends some layer's chord-length net goes behind: only those leave toward
+            // their neighbours, every layer alike.
+            let mut left = [false, false];
+            for (s, _) in &surfaces {
+                let [first, last] = planes.behind(s)?;
+                left = [left[0] || first, left[1] || last];
+            }
+            Ok(if left == [false, false] {
+                SkinPlan::ChordLength
+            } else {
+                SkinPlan::ChordEnds(left)
+            })
         })();
         // The parameters the skins were made at: chord-length ones (`None`) or the planes'.
         let mut made_at: Option<Vec<f64>> = None;
-        match replanned {
-            Ok(Some((again, params))) => {
+        match plan {
+            Ok(SkinPlan::PlaneDistances(again, params)) => {
                 surfaces = again;
                 made_at = Some(params);
             }
+            Ok(SkinPlan::ChordEnds(left)) => {
+                // (free ends only: no leave rebuilds this skin below, so it is never asked
+                // for its parameters)
+                let mut chord_ends = Vec::new();
+                for curves in &layer_curves {
+                    chord_ends.push(skinned_surface_with_chord_ends(
+                        curves,
+                        left,
+                        degree,
+                        approx_tol,
+                        None,
+                        starts.homogeneous_spacing,
+                        want_maps,
+                    )?);
+                }
+                surfaces = chord_ends;
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Ok(None) | Err(_) => {}
+            Ok(SkinPlan::ChordLength) | Err(_) => {}
         }
         // Not upstream: both ends conditioned against each layer's free skin as built, at the
         // same parameters, when an end asks for an angle or a strength.
@@ -1163,6 +1406,7 @@ impl PrimitiveCreation {
                     leaves,
                     approx_tol,
                     made_at.as_deref(),
+                    starts.homogeneous_spacing,
                     want_maps,
                 )?;
                 // Not upstream: a conditioned wall that folds is refused in every mode.
@@ -1187,7 +1431,20 @@ impl PrimitiveCreation {
             // (a B-spline surface just made: never lazy)
             let domain = surface.natural_uv_domain_if_built();
             // fork c8f6a31 (WR-662): SER(CreateFacesFromSurface(..)).
-            a.surface_faces(brep, surface, domain, &mut made)?;
+            // Only joins between exact line segments get the finer angle rule.
+            // Curved and fitted section joints retain ordinary continuity splits.
+            let vertices: Vec<f64> = loop_spans
+                .iter()
+                .filter(|(l, _)| *l == layer)
+                .zip(maps.iter().flatten())
+                .flat_map(|((_, spans), map)| {
+                    spans
+                        .linear_breaks
+                        .iter()
+                        .filter_map(move |&b| map.as_ref()?.get(b))
+                })
+                .collect();
+            a.skin_faces(brep, surface, domain, &vertices, &mut made)?;
             new_faces.extend_from_slice(&made);
             if trace.is_some() && untraced.is_none() {
                 let sections: Vec<&LoopSpans> = loop_spans
@@ -1483,7 +1740,19 @@ impl PrimitiveCreation {
                 // (a B-spline surface just made: never lazy)
                 let domain = surface.natural_uv_domain_if_built();
                 let mut made = Vec::new();
+                // (kept to measure a piece the face builder drops, below)
+                let whole = surface.clone();
                 ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                // not upstream: the face builder drops a piece of the wall with no width (a
+                // profile curve running along the path) and makes the rest: the sweep would
+                // lack that curve's wall, a sheet with no word of it, found by SCX's truth
+                // catalogue. A dropped piece longer than the tolerance is refused.
+                if dropped_piece_longer_than(a, brep, &whole, domain, &made, tolerance)? {
+                    return Err(SolidError::invalid_input(
+                        OP,
+                        "a profile curve runs along the path: the wall it sweeps has no width",
+                    ));
+                }
                 // a corner arc whose inner radius is inside the approximation tolerance
                 // leaves a boundary close to a point. Surface test 5 refuses that, and moving
                 // the straight walls onto the bend's centre changes the volume. Refuse here;
@@ -1798,6 +2067,18 @@ fn profile_motions(
 
 /// The 3D curves of one cap's loops, as `planar_faces` takes them.
 type CapCurves = Vec<Option<Curve>>;
+
+/// Which skins a loft through sections on parallel planes is built from, one per layer.
+enum SkinPlan<S> {
+    /// The chord-length skins already built, as upstream.
+    ChordLength,
+    /// These skins, built at the planes' distances (the parameters given).
+    PlaneDistances(Vec<S>, Vec<f64>),
+    /// Skins whose first and last ends, as asked, leave toward their neighbouring sections
+    /// (`skinned_surface_with_chord_ends`): the ends whose cap planes some interior control
+    /// row of a chord-length net lies behind.
+    ChordEnds([bool; 2]),
+}
 
 /// The cap curves of a curve sweep (not upstream, WR-404, #411): the iso curves at the
 /// sweep's start and end of each composite's side faces that reach them. A path that

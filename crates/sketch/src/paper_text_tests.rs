@@ -302,7 +302,22 @@ fn each_script_has_its_list() {
         ('\u{fb1d}', "Hebrew"),
         ('\u{628}', "Arabic"),
         ('\u{fefc}', "Arabic"),
+        ('\u{0915}', "Devanagari"),
+        ('\u{a8e0}', "Devanagari"),
+        ('\u{11b00}', "Devanagari"),
+        ('\u{0995}', "Bengali"),
+        ('\u{0a15}', "Gurmukhi"),
+        ('\u{0a95}', "Gujarati"),
+        ('\u{0b15}', "Oriya"),
+        ('\u{0b95}', "Tamil"),
+        ('\u{11fc0}', "Tamil"),
+        ('\u{0c15}', "Telugu"),
+        ('\u{0c95}', "Kannada"),
+        ('\u{0d15}', "Malayalam"),
+        ('\u{0d95}', "Sinhala"),
+        ('\u{111e1}', "Sinhala"),
         ('\u{e01}', "Thai"),
+        ('\u{0e81}', "Lao"),
         ('\u{1100}', "Hangul"),
         ('\u{d55c}', "Hangul"),
         ('\u{3042}', "Kana"),
@@ -316,6 +331,47 @@ fn each_script_has_its_list() {
     }
     assert_eq!(crate::fonts::fallback::script_name('\u{4e2d}', han).1, Some("Korean"));
     assert_eq!(crate::fonts::fallback::script_name('\u{3042}', han).1, None);
+}
+
+#[test]
+fn indic_and_lao_lists_precede_directory_scan_and_name_the_script() {
+    let cases = [
+        ('\u{0915}', "NotoSansDevanagari-Regular.ttf", "Devanagari"),
+        ('\u{0995}', "NotoSansBengali-Regular.ttf", "Bengali"),
+        ('\u{0a15}', "NotoSansGurmukhi-Regular.ttf", "Gurmukhi"),
+        ('\u{0a95}', "NotoSansGujarati-Regular.ttf", "Gujarati"),
+        ('\u{0b15}', "NotoSansOriya-Regular.ttf", "Oriya"),
+        ('\u{0b95}', "NotoSansTamil-Regular.ttf", "Tamil"),
+        ('\u{0c15}', "NotoSansTelugu-Regular.ttf", "Telugu"),
+        ('\u{0c95}', "NotoSansKannada-Regular.ttf", "Kannada"),
+        ('\u{0d15}', "NotoSansMalayalam-Regular.ttf", "Malayalam"),
+        ('\u{0d95}', "NotoSansSinhala-Regular.ttf", "Sinhala"),
+        ('\u{0e81}', "NotoSansLao-Regular.ttf", "Lao"),
+    ];
+    let glyphs: Vec<_> = cases
+        .iter()
+        .map(|(ch, _, _)| crate::font_tests::Glyph { ch: *ch, advance: 600, contours: vec![crate::font_tests::block(0, 0, 500, 700)] })
+        .collect();
+    let bytes = crate::font_tests::build_font("Test Indic", &glyphs);
+    for (ch, file, name) in cases {
+        let folder = std::env::temp_dir().join(format!("solidcraft-fallback-indic-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("aaa.ttf"), &bytes).unwrap();
+        std::fs::write(folder.join(file), &bytes).unwrap();
+        let dirs = vec![folder.clone()];
+        let answer = crate::fonts::fallback::answers(&[Query::new(&dirs, Han::SimplifiedChinese, false, false, ch)], true).unwrap().remove(0);
+        assert_eq!(answer.map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned()).as_deref(), Some(file), "{name}");
+        let text = ch.to_string();
+        assert_eq!(paper_fallback_notes(&dirs, "", "", [text.as_str()]), [format!("{name} set in Test Indic")]);
+        let (runs, fonts) = mixed(paper_text_in(&dirs, &text, None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap());
+        assert_eq!(runs.len(), 1, "{name}");
+        assert_eq!(fonts.len(), 1, "{name}");
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+    // Web has no bundled Indic or Lao fonts: refused with WEB_COVERS instead of returning FontPending.
+    let e = paper_text_in(&[], "\u{0915}", None, "hi", AT, 5.0, 0.0, &TextStyle::default()).unwrap_err().to_string();
+    assert!(e.contains("no glyph for") && e.contains(crate::fonts::fallback::WEB_COVERS), "{e}");
 }
 
 /// A right-to-left line in a font with no Hebrew: its letters come from one that has them, shaped,
@@ -600,16 +656,26 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
 
 #[test]
 fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
-    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let callout = "⌴ ⌀12 ↧ 4\n⌵ ⌀10 × 90°";
     let style = TextStyle::default();
     let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
     let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
     assert_eq!(symbols.embed, Embed::Subset);
-    assert_eq!(symbols.glyphs.len(), 3);
+    assert_eq!(symbols.glyphs.len(), 4);
     assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
     let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
-    assert_eq!(text, "⌴↧⌵");
+    assert_eq!(text, "⌴⌀↧⌵⌀");
     assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
+}
+
+#[test]
+fn diameter_needs_no_font_search_and_keeps_the_letter_o_with_stroke_distinct() {
+    let folder = Folder::new("diameter", &[]);
+    let (runs, fonts) = mixed(paper_text_now(&folder.dirs(), "Ø ⌀12", None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌀");
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), "Ø ⌀12");
 }
 
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by
@@ -1107,8 +1173,7 @@ fn a_long_right_to_left_run_splits_at_whole_clusters_without_moving_glyphs() {
     assert!(runs.iter().flat_map(|run| &run.clusters).any(|cluster| cluster.glyphs.len() > 1));
 }
 
-/// The marks dimensions and tolerances write that the built-in font has are set as its own glyphs,
-/// never its missing-glyph box: Ø ° ± ′ ″ × ≤ ≥ (#4890 B3b).
+/// The built-in font still sets the Ø in older notes and the marks ° ± ′ ″ × ≤ ≥ (#4890 B3b).
 #[test]
 fn dimension_marks_are_the_built_in_fonts_own_glyphs() {
     let (runs, font) = set("\u{d8}12 30\u{b0} \u{b1}0.1 5\u{2032} 7\u{2033} 2\u{d7} \u{2264} \u{2265}", &TextStyle::default());

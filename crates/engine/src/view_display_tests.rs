@@ -31,6 +31,7 @@ fn sampler_keeps_style_precedence_hidden_references_text_and_disjoint_parts() {
                 height: 2.,
                 angle: 0.,
                 font: None,
+                color: None,
                 style: Default::default(),
                 exprs: Default::default(),
             },
@@ -451,6 +452,47 @@ fn a_sketch_colour_draws_the_finished_sketch_in_it() {
     assert!(drawn(None).iter().all(|l| l.1 == colors::SKETCH_DONE));
 }
 
+/// Custom text colours apply to finished sketches, but not while the sketch is being edited.
+#[test]
+fn text_curves_use_custom_colors_only_when_finished() {
+    let mut sk = Sketch::new();
+    line(&mut sk, 0.);
+
+    let custom = [230, 92, 161];
+    let text = sk
+        .add_link(
+            LinkKind::Text,
+            LinkSource::Text {
+                text: "A".into(),
+                at: Vec2::ZERO,
+                height: 2.,
+                angle: 0.,
+                font: None,
+                color: Some(custom),
+                style: Default::default(),
+                exprs: Default::default(),
+            },
+            &[LinkGeom::Line(Vec2::new(0., 1.), Vec2::new(2., 1.))],
+        )
+        .unwrap();
+
+    let text_curve = sk.curves.iter().position(|curve| curve.link.as_deref() == Some(text.as_str())).unwrap();
+
+    let mut text_colors = vec![None; sk.curves.len()];
+    text_colors[text_curve] = Some(custom);
+
+    let determined = vec![false; sk.curves.len()];
+    let sample = |_: &Sketch, i: usize, _: &Plane| vec![vec![Vec3::new(0., i as f64, 0.), Vec3::new(2., i as f64, 0.)]];
+
+    let finished = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, false, &determined, None, &text_colors, sample);
+    assert_eq!(finished[0].1, colors::SKETCH_DONE);
+    assert_eq!(finished[1].1, Rgb(custom[0], custom[1], custom[2]));
+
+    let active = sketch_lines_in_own_color_and_text(&sk, &Plane::XY, true, &determined, None, &text_colors, sample);
+    assert_eq!(active[0].1, colors::SKETCH);
+    assert_eq!(active[1].1, colors::SKETCH);
+}
+
 /// #18115: `sketch.set_color` gives a sketch a colour and takes it away; undo and redo step
 /// through both.
 #[test]
@@ -472,4 +514,31 @@ fn a_sketch_colour_is_set_cleared_undone_and_redone() {
     assert_eq!(s.doc.sketch_color(sketch), None);
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc.sketch_color(sketch), Some(own));
+}
+
+/// #28108: a text's colour is only display. A new one is drawn at once, from the design, while
+/// neither the sketch nor the extrude made from it is built again.
+#[test]
+fn a_new_text_colour_is_drawn_without_building_the_model_again() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Label"})).unwrap();
+    let text = s.execute("sketch.text", &json!({"text": "I", "at": [0, 0], "height": 10, "color": [255, 0, 0]})).unwrap();
+    let link = text["link"].as_str().unwrap().to_owned();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "Label", "profiles": [0], "distance": 2})).unwrap();
+    s.execute("browser.visibility", &json!({"visible": true, "items": [sketch]})).unwrap();
+    let drawn = |s: &Session, [r, g, b]: [u8; 3]| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        scene.lines.iter().any(|line| line.color == Rgb(r, g, b))
+    };
+    let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+    assert!(drawn(&s, red) && !drawn(&s, blue));
+
+    s.execute("sketch.edit", &json!({"sketch": "Label"})).unwrap();
+    s.execute("sketch.edit_text", &json!({"link": link, "color": blue})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the sketch again");
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the extrude again");
+    assert!(drawn(&s, blue) && !drawn(&s, red), "the finished sketch shows the new colour");
 }

@@ -12,7 +12,7 @@
 //! ([`SolidError::sm_status`]) and the error info noted. No recursion.
 
 use super::ball_regular::{ball_section_at, rolls_a_ball};
-use super::fit_size::ball_through;
+use super::fit_size::BallSearch;
 use super::tangent_rollover::{classify, contact_at, is_ball_at, off, side_of};
 use super::{FilletBody, FilletObject, FilletSession, SolverObject};
 use crate::blend::blend_refusal::{continuation_at, law_ends_apart, round_too_small, BlendRefusal};
@@ -153,9 +153,10 @@ impl FilletSession<'_> {
     }
 
     /// `DoFilleting`'s result with its refusal typed, its status unchanged: a Setback's
-    /// refusal noted on the way (a setback asked for too short or too long, or one whose
-    /// growth the rails' reach held: [`BlendRefusal::SetbackTooShort`],
-    /// [`BlendRefusal::SetbackTooLong`], [`BlendRefusal::SetbackUncertifiedWithinRails`]),
+    /// refusal noted on the way (a setback asked for too short or too long, a corner no
+    /// setback is certified to build, or one whose growth the rails' reach held:
+    /// [`BlendRefusal::SetbackTooShort`], [`BlendRefusal::SetbackTooLong`],
+    /// [`BlendRefusal::SetbackUncertified`], [`BlendRefusal::SetbackUncertifiedWithinRails`]),
     /// which the later steps return as their own failure; else a round that ends where its
     /// edge runs on tangentially ([`NoRoomReason::TangentContinuationEndUnsupported`]): the
     /// first such end's edge and vertex and the edge not blended that it runs on into
@@ -448,6 +449,7 @@ fn largest_round_reaching_its_face(
 ) -> Result<Option<(f64, Point3)>> {
     let p0 = edge::vertex(target, blended)?;
     let ends = [p0, edge::other_vertex(target, blended, p0)?];
+    let search = BallSearch::prepare_with_edge(k, target, solver)?;
     let mut found: Option<(f64, Point3)> = None;
     for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
         if e == blended {
@@ -465,7 +467,8 @@ fn largest_round_reaching_its_face(
         let ivl = edge::interval(target, e)?;
         let mut rho_at = |s: f64| -> Result<(f64, Point3)> {
             let q = side.evaluate_point(k, ivl.evaluate(s.clamp(0.0, 1.0)))?;
-            let rho = ball_through(k, target, solver, rail, q, max, None)?
+            let rho = search
+                .ball_through(k, target, solver, rail, q, max, None)?
                 .map_or(f64::NEG_INFINITY, |(rho, _)| rho);
             Ok((rho, q))
         };
