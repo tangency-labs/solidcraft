@@ -527,12 +527,27 @@ fn record_moved_aside(target: &Path, old: &Path) -> Result<(), String> {
     let Some(line) = moved_aside_line(target, &name) else { return Ok(()) };
     let mut lines = lines.unwrap_or_default();
     lines.push(line);
-    std::fs::write(&record, format!("{MOVED_ASIDE}\n{}\n", lines.join("\n"))).map_err(|e| format!("{}: {e}", record.display()))
+    write_moved_aside(&record, &lines).map_err(|e| format!("{}: {e}", record.display()))
+}
+
+/// Replace the record in one step, so a full disk never leaves a part of one: that would not be
+/// taken for a record any more, and would stop every later update.
+fn write_moved_aside(record: &Path, lines: &[String]) -> std::io::Result<()> {
+    let mut new = record.as_os_str().to_owned();
+    new.push(".new");
+    std::fs::write(&new, format!("{MOVED_ASIDE}\n{}\n", lines.join("\n"))).and_then(|()| std::fs::rename(&new, record)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&new);
+    })
 }
 
 /// Delete the files updates of `target` moved aside, as far as the record knows them and they have
-/// not changed since. One that still runs stays recorded for the next start.
+/// not changed since. One that still runs stays recorded for the next start. While there is no
+/// program at `target` (an update was cut off, or could not be undone) they are its last copy:
+/// they stay until an update has put one there.
 fn remove_moved_aside(target: &Path) {
+    if !target.is_file() {
+        return;
+    }
     let Ok((record, Some(lines))) = moved_aside(target) else { return };
     let Some(prefix) = target.file_name().map(|n| format!("{}.old", n.to_string_lossy())) else { return };
     let mut kept = lines.clone();
@@ -544,7 +559,7 @@ fn remove_moved_aside(target: &Path) {
     if kept.is_empty() {
         let _ = std::fs::remove_file(&record);
     } else if kept != lines {
-        let _ = std::fs::write(&record, format!("{MOVED_ASIDE}\n{}\n", kept.join("\n")));
+        let _ = write_moved_aside(&record, &kept);
     }
 }
 

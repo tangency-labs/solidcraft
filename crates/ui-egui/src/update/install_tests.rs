@@ -254,6 +254,54 @@ fn an_old_file_of_the_users_is_kept() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A program moved aside with nothing in its place is the last copy: it stays until an update has
+/// put a program there.
+#[test]
+fn the_last_copy_of_a_program_is_kept() {
+    let dir = scratch("last-copy");
+    let cli = dir.join("solidcraft-cli.exe");
+    let old = dir.join("solidcraft-cli.exe.old");
+    std::fs::write(&old, b"cli 1").unwrap();
+    let header = "Files the SolidCraft update moved aside, deleted at the next start (size, time, name):";
+    let record = format!("{header}\n5 {} solidcraft-cli.exe.old\n", super::install::file_ticks(&old).unwrap());
+    std::fs::write(dir.join("solidcraft-cli.exe.update-old"), record).unwrap();
+    let kept = ["solidcraft-cli.exe.old", "solidcraft-cli.exe.update-old"];
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert_eq!(names(&dir), kept, "at a start");
+    // An update that can't put the new program in place either.
+    assert!(swap(&cli, &dir.join("missing")).is_err());
+    assert_eq!(names(&dir), kept, "after a failed update");
+    assert_eq!(std::fs::read(&old).unwrap(), b"cli 1");
+    // A folder of the program's name is not a program.
+    std::fs::create_dir(&cli).unwrap();
+    clean_up_after_update(Some(&dir.join("solidcraft.exe")));
+    assert!(old.exists());
+    std::fs::remove_dir(&cli).unwrap();
+    std::fs::write(dir.join("new"), b"cli 2").unwrap();
+    swap(&cli, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft-cli.exe"]);
+    assert_eq!(std::fs::read(&cli).unwrap(), b"cli 2");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A record that can't be written stops the update before anything is moved, and leaves no part.
+#[test]
+fn a_record_that_cannot_be_written_changes_nothing() {
+    let dir = scratch("record-fails");
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, b"app 1").unwrap();
+    std::fs::write(dir.join("new"), b"app 2").unwrap();
+    // A folder where the record is prepared makes the write fail.
+    std::fs::create_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    assert!(swap(&exe, &dir.join("new")).is_err());
+    assert_eq!(std::fs::read(&exe).unwrap(), b"app 1");
+    assert_eq!(names(&dir), ["new", "solidcraft.exe", "solidcraft.exe.update-old.new"]);
+    std::fs::remove_dir(dir.join("solidcraft.exe.update-old.new")).unwrap();
+    swap(&exe, &dir.join("new")).unwrap();
+    assert_eq!(names(&dir), ["solidcraft.exe"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A program that is a link is still updated; the link stays under the old name.
 #[cfg(unix)]
 #[test]
