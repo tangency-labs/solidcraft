@@ -369,6 +369,7 @@ fn a_half_round_path_leaning_a_hair_toward_its_rail_is_followed_round() {
 /// followed (#38330): beside a path leaning 5 deg toward the rail, or a hair, one whose start is
 /// moved on along the path by 0.01, 0.5 or 5 mm (off the circle's plane) stays refused at 0.0% of
 /// the way, and one whose end stops short by as much, beside a path leaning away, says how far.
+/// So does one that starts with the path that leans toward it and stops 5 mm early.
 #[test]
 fn a_rail_starting_or_stopping_partway_beside_a_leaning_path_is_refused() {
     for lean in [0.01f64, 5.0] {
@@ -381,6 +382,7 @@ fn a_rail_starting_or_stopping_partway_beside_a_leaning_path_is_refused() {
             let from = |d: f64, sin: f64| json!([-10.0 + d * sin, -d * cos]);
             run(&mut s, "sketch.line", json!({"points": [from(gap, -sin), from(40.0, -sin)], "ids": ["late"]}));
             run(&mut s, "sketch.line", json!({"points": [from(0.0, sin), from(40.0 - gap, sin)], "ids": ["short"]}));
+            run(&mut s, "sketch.line", json!({"points": [from(0.0, -sin), from(35.0, -sin)], "ids": ["early"]}));
             run(&mut s, "sketch.finish", json!({}));
             let mut refusal = |path: &str, rail: &str| {
                 let rails = json!([{"sketch": "Part", "curves": [rail]}]);
@@ -388,8 +390,10 @@ fn a_rail_starting_or_stopping_partway_beside_a_leaning_path_is_refused() {
             };
             let e = refusal("Toward", "late");
             assert!(e.contains("only 0.0% of the way along it: the rail has to run the whole length"), "{lean} {gap}: {e}");
-            let e = refusal("Away", "short");
-            assert!(e.contains("mm short of the path's end"), "{lean} {gap}: {e}");
+            for (path, rail) in [("Away", "short"), ("Toward", "early")] {
+                let e = refusal(path, rail);
+                assert!(e.contains("mm short of the path's end"), "{path} {lean} {gap}: {e}");
+            }
         }
     }
 }

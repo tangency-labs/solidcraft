@@ -335,11 +335,12 @@ fn railed_stations(plane: &Plane, pts: &[Vec3], tangents: &[Vec3], mitre: &[Opti
 /// those take the rail's head ([`level_head`], #38330). Only a rail refused without it does.
 fn rail_hits(rail: &[Vec3], plane: &Plane, pts: &[Vec3], tangents: &[Vec3], run: &[f64], tol: f64) -> Result<Vec<Vec3>> {
     let (starts, copy) = cad_geom::polyline::rail_beside_path(rail, pts, plane.normal(), tol).unwrap_or((false, false));
-    let refused = match rail_hits_after(rail, pts, tangents, run, tol, copy, Vec::new()) {
-        Err(e) if starts => e,
-        met => return met,
-    };
-    level_head(rail, pts, tangents, run, tol).and_then(|head| rail_hits_after(rail, pts, tangents, run, tol, copy, head).ok()).ok_or(refused)
+    let met = rail_hits_after(rail, pts, tangents, run, tol, copy, Vec::new());
+    if met.is_ok() || !starts {
+        return met;
+    }
+    // Followed from its start, a rail that stops short farther on is refused for that.
+    level_head(rail, pts, tangents, run, tol).map_or(met, |head| rail_hits_after(rail, pts, tangents, run, tol, copy, head))
 }
 
 /// [`rail_hits`] from the first station `hits` has no point for on. `copy`: the rail ends as it
