@@ -109,7 +109,7 @@ use super::consumed::{plane, Plane};
 use super::p1::OffsetExecutive;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::offset::{LoopCrossing, OffsetFailure};
-use crate::error::{Failure, Result};
+use crate::error::{Failure, Result, SM_FALSE, SM_TRUE};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent3d::Extent3d;
 use crate::kernel::Kernel;
@@ -126,7 +126,7 @@ use crate::topology::brep::local_operation::{band_axis, Meridian};
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
 use crate::topology::face::{p2 as face2, p4 as face4};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
 use solidcore_kernel::eval::ray_tensor::{curve_value, Interval};
 
 const OP: &str = "offset::eliminated_strip";
@@ -650,6 +650,27 @@ fn retains_end_run(
     Ok(false)
 }
 
+/// Whether face use `fu` of face `p` lies on empty space: on the body's outside, or in a cavity
+/// closed all round with material on the face's other side (a slot that ends inside a block:
+/// solidcraft#37404). A region the kernel is unsure of is neither empty nor material.
+///
+/// # Errors
+///
+/// Those of the topology queries.
+fn beside_empty_space(b: &Brep, p: FaceId, fu: FaceuseId) -> Result<bool> {
+    let Some(region) = eu::faceuse_region(b, fu)? else {
+        return Ok(false);
+    };
+    if b.infinite_region() == Some(region) {
+        return Ok(true);
+    }
+    let [Some(up), Some(down)] = face2::face_side_regions(b, p)? else {
+        return Ok(false);
+    };
+    let behind = if up == region { down } else { up };
+    Ok(b.region(region)?.is_void() == SM_TRUE && b.region(behind)?.is_void() == SM_FALSE)
+}
+
 /// The two rails of original face `p`, a plane strip or a sector of a band of revolution,
 /// where its inset by `d` is empty between them (the module notes), `tan_tol_deg` the
 /// tangency tolerance and `unmoved` the faces the offset leaves in place. `None` for any
@@ -667,15 +688,11 @@ pub(super) fn rails(
     unmoved: &[FaceId],
     merge_results: bool,
 ) -> Result<Option<Eliminated>> {
-    // the face is on the body's outside: `plane` gives its normal out of the material
+    // `plane` gives the face's normal out of the material
     let Some(fu) = face2::outer_faceuse(b, p)? else {
         return Ok(None);
     };
-    let outside = match (b.faceuse(fu)?.shell, b.infinite_region()) {
-        (Some(shell), Some(infinite)) => b.shell(shell)?.region == Some(infinite),
-        _ => false,
-    };
-    if !outside {
+    if !beside_empty_space(b, p, fu)? {
         return Ok(None);
     }
     let loopuses = b.faceuse(fu)?.loopuses.clone();
