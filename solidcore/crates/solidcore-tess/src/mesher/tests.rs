@@ -1954,7 +1954,7 @@ fn a_stopped_chords_excess_counts_each_rule_on_its_own() {
 
 /// #33085: the edges of a long thread or coil have thousands of nodes, and their gaps are looked for
 /// on the worker pool, a run of an edge's nodes at a time. They are still what measuring every
-/// node against every chord gives, to the last bit, for each edge long enough to be shared out: one
+/// node against every chord gives, to the last bit, on edges long enough to be shared out: one
 /// at least on either body, the coil's 0.2 of its size from the circle at its other end.
 #[test]
 fn edge_gaps_of_long_edges_are_those_of_every_chord() {
@@ -1977,8 +1977,13 @@ fn edge_gaps_of_long_edges_are_those_of_every_chord() {
             }
             tol *= 0.25;
         }
-        let mut near = 0;
-        for (e, gap) in gaps.into_iter().enumerate().filter(|(e, _)| long(&nodes[*e])) {
+        // Every pair of chords costs the square of their number: a few long edges are enough, two
+        // with a neighbour in reach and one without.
+        let of = |near: bool| -> Vec<usize> { (0..gaps.len()).filter(|&e| long(&nodes[e]) && (gaps[e] < reach) == near).collect() };
+        let (near, far) = (of(true), of(false));
+        assert!(!near.is_empty(), "{name}: no long edge near another");
+        for &e in near.iter().take(2).chain(far.first()) {
+            let gap = gaps[e];
             let mut direct = reach;
             for f in &b.faces {
                 let es: Vec<usize> = face_edges(f).map(|oe| oe.edge as usize).collect();
@@ -1997,8 +2002,6 @@ fn edge_gaps_of_long_edges_are_those_of_every_chord() {
                 }
             }
             assert_eq!(gap.to_bits(), direct.to_bits(), "{name}, edge {e}: {gap}, directly {direct}");
-            near += usize::from(gap < reach);
         }
-        assert!(near > 0, "{name}: no long edge near another");
     }
 }
