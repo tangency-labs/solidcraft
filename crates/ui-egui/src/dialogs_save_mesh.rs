@@ -1067,12 +1067,13 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                 let mut line = tr!("ui.saved_to", path = path);
                 // A part left out of the rows is said plainly, and stays until it is dismissed: the size
                 // would not cover it.
-                let left: Vec<&str> = result
-                    .get("warnings")
-                    .and_then(Value::as_array)
-                    .map_or(Vec::new(), |all| all.iter().filter_map(Value::as_str).filter(|w| w.contains("not laid out")).collect());
+                let warnings = result.get("warnings").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
+                let warned = |of: &str| -> Vec<&str> { warnings.iter().filter_map(Value::as_str).filter(|w| w.contains(of)).collect() };
+                let left = warned("not laid out");
+                // The rows also turn each part onto its print face: one that kept its way up is named too.
+                let lying = if result.get("side_by_side").is_some() { warned("was exported as it lies") } else { Vec::new() };
                 if !left.is_empty() {
-                    line = format!("{line}{skipped_suffix}\n{}", left.join("\n"));
+                    line = format!("{line}{skipped_suffix}\n{}", [left, lying].concat().join("\n"));
                     app.set_localized_status_sticky(line);
                     return;
                 }
@@ -1082,6 +1083,10 @@ pub(crate) fn report(app: &mut SolveApp, result: &Value) {
                     line = format!("{line}. {}", tr!("ui.save_mesh_laid_out", width = &size("width"), depth = &size("depth")));
                 }
                 line.push_str(&skipped_suffix);
+                if !lying.is_empty() {
+                    app.set_localized_status_sticky(format!("{line}\n{}", lying.join("\n")));
+                    return;
+                }
                 say(app, line);
             }
         },
@@ -2430,11 +2435,17 @@ mod tests {
         report(&mut h.app, &result);
         let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
         assert!(said.contains(&size) && !sticky, "{said}");
-        result["side_by_side"]["left"] = json!(1);
-        result["warnings"] = json!([warning]);
+        // All in the rows, one of them not on the print face it was marked with: named, with the size.
+        let lying = "`Lid` was exported as it lies: its print face is gone";
+        result["warnings"] = json!([lying]);
         report(&mut h.app, &result);
         let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
-        assert!(said.contains(warning) && !said.contains(&size) && sticky, "{said}");
+        assert!(said.contains(lying) && said.contains(&size) && sticky, "{said}");
+        result["side_by_side"]["left"] = json!(1);
+        result["warnings"] = json!([warning, lying]);
+        report(&mut h.app, &result);
+        let (said, sticky) = h.app.status.as_ref().map(|s| (s.0.clone(), s.2)).unwrap_or_default();
+        assert!(said.contains(lying) && said.contains(warning) && !said.contains(&size) && sticky, "{said}");
     }
 
     /// #22558: a send to a slicer whose own one-window setting is off names that setting in the

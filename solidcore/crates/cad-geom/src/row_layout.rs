@@ -72,9 +72,17 @@ pub fn rows(sizes: &[Vec2], gap: f64) -> Option<RowLayout> {
 }
 
 /// How far each part goes, given its box, so that all of them stand on z = 0, seen from above in
-/// [`rows`] `gap` apart. `None` when a box is empty or not finite.
+/// [`rows`] `gap` apart. `None` when a box is empty or not finite, along any axis.
 #[must_use]
 pub fn on_the_bed(boxes: &[Aabb3], gap: f64) -> Option<Vec<Vec3>> {
+    let real = |b: &Aabb3| {
+        let ends = [(b.min.x, b.max.x), (b.min.y, b.max.y), (b.min.z, b.max.z)];
+        ends.iter()
+            .all(|(least, most)| least.is_finite() && most.is_finite() && least <= most)
+    };
+    if !boxes.iter().all(real) {
+        return None;
+    }
     let sizes: Vec<Vec2> = boxes.iter().map(footprint).collect();
     let layout = rows(&sizes, gap)?;
     let to = boxes.iter().zip(layout.centres).map(|(b, at)| {
@@ -181,7 +189,15 @@ mod tests {
         let whole = there.iter().fold(Aabb3::EMPTY, |all, b| all.union(b));
         let reach = footprint(&whole);
         assert!((reach.x - size.x).abs() < 1e-9 && (reach.y - size.y).abs() < 1e-9);
+        // a box is refused for any axis it has no length along, up as well as from above
         assert_eq!(on_the_bed(&[Aabb3::EMPTY], 5.0), None);
+        let one = |min: Vec3, max: Vec3| on_the_bed(&[boxes[1], Aabb3 { min, max }], 5.0);
+        let (o, far) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 1.0, 1.0));
+        assert!(one(o, far).is_some());
+        for z in [f64::NAN, f64::INFINITY, 2.0] {
+            assert_eq!(one(Vec3::new(0.0, 0.0, z), far), None, "from z = {z}");
+        }
+        assert_eq!(one(o, Vec3::new(1.0, 1.0, f64::NAN)), None);
     }
 
     /// Four equal squares go two by two: a 2 x 2 square of 10 mm boxes and one 5 mm gap is
