@@ -246,9 +246,10 @@ fn rational_point_within(a: [f64; 4], b: [f64; 4], tol: f64) -> bool {
 /// What torus face `face` lies on, where the record holds its surface as a spline that is a
 /// torus (an arc revolved or swept round a bend and kept as a spline, such as a turned barrel's
 /// side): the torus the kernel reads off the spline's circles and proves it lies on, to the
-/// rounding of its stored points ([`solidcore_ops::face_surface::spline_torus`]). A spline that
-/// only comes near a torus, as a round swept along a bend without turning with it does, is
-/// none.
+/// rounding of its stored points, or else the one it lies on within the model's zone tolerance,
+/// as a STEP file's spline written with fewer digits does
+/// ([`solidcore_ops::face_surface::spline_torus`]). A spline farther than that from a torus,
+/// as a round swept along a bend without turning with it is, is none.
 fn torus_of_face(b: &Body, face: usize) -> Option<FaceSurface> {
     let torus = solidcore_ops::face_surface::spline_torus(b.record(), face).ok()??;
     let at = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);

@@ -18,7 +18,7 @@ use solidcore::nurbs::math::CPoint;
 use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_tool::p2::elevate_degree;
 use solidcore::surface::implicit::Implicit;
-use solidcore::surface::recognise::{analytic_of_form, torus_of, ProvedTorus};
+use solidcore::surface::recognise::{analytic_of_form, torus_of, RecognisedTorus};
 use solidcore::surface::surface::Surface;
 
 /// A frame tilted off every world axis: its axis along (1, 2, 3), its x square to it.
@@ -88,8 +88,13 @@ fn close(a: f64, b: f64, size: f64) -> bool {
 }
 
 fn axis_along(a: Vec3) -> bool {
+    axis_along_within(a, 1e-9)
+}
+
+/// Whether `a` is along the tilted axis, its cosine with it within `tol` of 1.
+fn axis_along_within(a: Vec3, tol: f64) -> bool {
     let (_, _, z) = tilted();
-    (a.dot(z).abs() - 1.0).abs() <= 1e-9
+    (a.dot(z).abs() - 1.0).abs() <= tol
 }
 
 /// The distance from `p` to the tilted axis through `origin`.
@@ -206,7 +211,7 @@ fn a_lemon_form_is_its_torus_past_the_axis() {
     for (form, major, minor, past) in [(lemon, 10.0, 24.0, true), (ring, 10.0, 2.0, false)] {
         let domain = form.natural_uv_domain();
         let found = torus_of(&k, &Surface::from(form), &domain).unwrap();
-        let Some(ProvedTorus {
+        let Some(RecognisedTorus {
             implicit:
                 Implicit::Torus {
                     centre: c,
@@ -215,6 +220,7 @@ fn a_lemon_form_is_its_torus_past_the_axis() {
                     minor: n,
                 },
             past_axis,
+            exact: true,
         }) = found
         else {
             panic!("not a torus: {found:?}");
@@ -228,14 +234,19 @@ fn a_lemon_form_is_its_torus_past_the_axis() {
     }
 }
 
-/// The torus of `form` over `domain`, as its centre, axis, ring and tube radii and its part.
-fn torus_over(
-    k: &Kernel,
-    form: BSplineSurface,
-    domain: &Extent2d,
-) -> Option<(Vec3, Vec3, f64, f64, bool)> {
+/// The torus of `form` over `domain`, proved, as its centre, axis, ring and tube radii and its
+/// part; `None` where none is proved.
+fn torus_over(k: &Kernel, form: BSplineSurface, domain: &Extent2d) -> Option<Found> {
+    found_over(k, form, domain).and_then(|(found, exact)| exact.then_some(found))
+}
+
+/// A torus found: its centre, axis, ring and tube radii and its part (past the axis).
+type Found = (Vec3, Vec3, f64, f64, bool);
+
+/// The torus of `form` over `domain`, as [`torus_over`] gives it, and whether it is proved.
+fn found_over(k: &Kernel, form: BSplineSurface, domain: &Extent2d) -> Option<(Found, bool)> {
     match torus_of(k, &Surface::from(form), domain).unwrap() {
-        Some(ProvedTorus {
+        Some(RecognisedTorus {
             implicit:
                 Implicit::Torus {
                     centre,
@@ -244,9 +255,85 @@ fn torus_over(
                     minor,
                 },
             past_axis,
-        }) => Some((centre, axis, major, minor, past_axis)),
+            exact,
+        }) => Some(((centre, axis, major, minor, past_axis), exact)),
         _ => None,
     }
+}
+
+/// `form` with each control point's coordinates and weight written with `digits` significant
+/// digits and read back, as a STEP file with fewer digits holds them.
+fn written_with(form: &BSplineSurface, digits: usize) -> BSplineSurface {
+    let round = |x: f64| -> f64 { format!("{:.*e}", digits - 1, x).parse().unwrap() };
+    let nurb = form.gw_nurb().unwrap();
+    let rows: Vec<Vec<CPoint>> = nurb
+        .rows()
+        .map(|row| {
+            row.iter()
+                .map(|c| {
+                    let w = round(c.w);
+                    let at = |x: f64| round(x / c.w) * w;
+                    CPoint::new(at(c.x), at(c.y), at(c.z), w)
+                })
+                .collect()
+        })
+        .collect();
+    let (p, q) = nurb.degrees();
+    let rounded = solidcore::nurbs::srf_basic::Surface::new(
+        rows,
+        p,
+        q,
+        nurb.u_knots().to_vec(),
+        nurb.v_knots().to_vec(),
+    )
+    .unwrap();
+    BSplineSurface::from_nurb(rounded, true)
+}
+
+/// A torus's form written with 8 significant digits, as some STEP files hold it, is still that
+/// torus, though not to the rounding of its numbers: its control points (at most 112 from the
+/// origin here) move by at most half a unit in their 8th digit, 5e-6 in each coordinate, so
+/// its points by no more than √3 × 5e-6 = 8.7e-6, inside the zone tolerance of 1e-5. The ring
+/// torus and the lemon of the tests above keep their radii within 1e-4 and their parts; a
+/// sphere's form written so is a sphere, not a torus of ring radius 0.
+#[test]
+fn a_torus_form_written_with_8_digits_is_that_torus() {
+    let k = Kernel::default();
+    let centre = Vec3::new(5.0, -5.0, 100.0);
+    let (s30, c30) = det::sin_cos(30.0_f64.to_radians());
+    let lemon = [
+        (14.0, 0.0, 1.0),
+        (14.0, 24.0 * s30 / c30, c30),
+        (
+            -10.0 + 24.0 * (2.0 * c30 * c30 - 1.0),
+            48.0 * s30 * c30,
+            1.0,
+        ),
+    ];
+    for (meridian, major, minor, past) in [
+        (arc(10.0, 0.0, 2.0), 10.0, 2.0, false),
+        (lemon.to_vec(), 10.0, 24.0, true),
+    ] {
+        let form = written_with(&revolve(centre, &meridian, 2), 8);
+        let domain = form.natural_uv_domain();
+        let found = found_over(&k, form, &domain);
+        let Some(((c, axis, m, n, past_axis), exact)) = found else {
+            panic!("ring {major} tube {minor}: not a torus");
+        };
+        assert!(!exact, "{found:?}");
+        assert!(
+            axis_along_within(axis, 1e-6) && (c - centre).length() <= 1e-4,
+            "{found:?}"
+        );
+        assert!(
+            (m - major).abs() <= 1e-4 && (n - minor).abs() <= 1e-4 && past_axis == past,
+            "{found:?}"
+        );
+    }
+    let sphere = written_with(&revolve(centre, &arc(0.0, 0.0, 4.0), 2), 8);
+    let domain = sphere.natural_uv_domain();
+    let found = found_over(&k, sphere, &domain);
+    assert!(found.is_none(), "{found:?}");
 }
 
 /// A torus's form raised by one degree along its meridian (u), along its turn (v) and along
@@ -321,7 +408,7 @@ fn a_face_on_the_torus_span_of_a_longer_form_is_that_torus() {
     };
     let whole = form().natural_uv_domain();
     assert_eq!((whole.min().x, whole.max().x), (0.0, 2.0));
-    assert!(torus_over(&k, form(), &whole).is_none());
+    assert!(found_over(&k, form(), &whole).is_none());
     let face = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
     let found = torus_over(&k, form(), &face);
     let Some((c, axis, major, minor, past_axis)) = found else {
@@ -337,24 +424,42 @@ fn a_face_on_the_torus_span_of_a_longer_form_is_that_torus() {
     );
 }
 
-/// A torus's form with the middle control point of its meridian moved 1e-6 out is a conic's
-/// arc turned about the axis, not a circle's: within a tolerance that covers the move it is
-/// the torus, and proved, it is none.
+/// A torus's form with the middle control point of its meridian moved by `d` out is a conic's
+/// arc turned about the axis, not a circle's. The meridian's point at `t` moves by
+/// `d B₁(t) W / Σ Bᵢ(t) wᵢ` outwards, at most `(√2 − 1) d` at its middle, and leaves its circle
+/// by at most 0.322 `d` (measured along the arc); a least-squares circle through the moved arc
+/// still misses it by 0.099 `d`. Moved 1e-6, it is within 3.3e-7 of the torus, inside the zone
+/// tolerance of 1e-5: the torus, not proved. Moved 1e-2, it is 1e-3 from every circle, a
+/// hundred times the zone tolerance: no torus. Within a tolerance that covers the first move,
+/// `analytic_of_form` too gives the torus, not proved.
 #[test]
-fn a_form_near_a_torus_is_no_torus() {
+fn a_form_near_a_torus_is_one_only_within_the_zone_tolerance() {
     let k = Kernel::default();
     let centre = Vec3::new(5.0, -5.0, 100.0);
-    let mut meridian = arc(10.0, 0.0, 2.0);
-    meridian[1].0 += 1e-6;
-    let form = revolve(centre, &meridian, 2);
-    let loose = analytic_of_form(&k, &form, 1e-4).unwrap().unwrap();
+    let moved = |d: f64| {
+        let mut meridian = arc(10.0, 0.0, 2.0);
+        meridian[1].0 += d;
+        revolve(centre, &meridian, 2)
+    };
+    let loose = analytic_of_form(&k, &moved(1e-6), 1e-4).unwrap().unwrap();
     assert!(
         !loose.exact && matches!(loose.implicit, Implicit::Torus { .. }),
         "{loose:?}"
     );
+    let form = moved(1e-6);
     let domain = form.natural_uv_domain();
-    let proved = torus_of(&k, &Surface::from(form), &domain).unwrap();
-    assert!(proved.is_none(), "{proved:?}");
+    let near = found_over(&k, form, &domain);
+    let Some(((_, _, major, minor, false), false)) = near else {
+        panic!("moved 1e-6: {near:?}");
+    };
+    assert!(
+        (major - 10.0).abs() <= 1e-5 && (minor - 2.0).abs() <= 1e-5,
+        "{near:?}"
+    );
+    let form = moved(1e-2);
+    let domain = form.natural_uv_domain();
+    let far = found_over(&k, form, &domain);
+    assert!(far.is_none(), "moved 1e-2: {far:?}");
 }
 
 #[test]

@@ -35,7 +35,7 @@
 //! | [`analytic_of_form`] | (none)   |
 //! | [`Recognised`]       | (none)   |
 //! | [`torus_of`]         | (none)   |
-//! | [`ProvedTorus`]      | (none)   |
+//! | [`RecognisedTorus`]  | (none)   |
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
@@ -44,6 +44,7 @@ use std::borrow::Cow;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::geom::matrix::Matrix;
+use crate::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use crate::kernel::Kernel;
 use crate::math::{Point2, Vec3};
 use crate::nurbs::b_spline_surface::{BSplineSurface, SurfParamType};
@@ -192,9 +193,9 @@ pub fn analytic_of_form(k: &Kernel, form: &BSplineSurface, tol: f64) -> Result<O
     Ok(None)
 }
 
-/// A torus a surface is, proved on it ([`torus_of`]).
+/// A torus a surface is ([`torus_of`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ProvedTorus {
+pub struct RecognisedTorus {
     /// The torus ([`Implicit::Torus`]): its centre, its axis, its ring's radius (above 0)
     /// and its tube's.
     pub implicit: Implicit,
@@ -202,40 +203,117 @@ pub struct ProvedTorus {
     /// centre: the lemon of a spindle torus (its tube wider than its ring), each of whose
     /// points is the tube's radius from the ring point across the axis.
     pub past_axis: bool,
+    /// Whether the surface is that torus to the rounding of its stored points (proved by
+    /// [`lies_on`]); otherwise it is within the model's zone tolerance of it at every point of
+    /// a dense grid ([`within`]), as a form whose points were written with fewer digits is.
+    pub exact: bool,
 }
 
 /// The torus the surface `s` is over the parameter box `domain`: its NURBS form cut to the box
 /// ([`BSplineSurface::copy_sub_patch`], which only inserts knots, so the part is the same
-/// surface), and on that part the torus [`AnalyticSupport::derive`] reads off its rational
+/// surface), and that part's torus, in two steps.
+///
+/// First the proof: the torus [`AnalyticSupport::derive`] reads off the form's rational
 /// quadratic circles, proved on it to the rounding of its stored points ([`lies_on`]), with
 /// numbers within [`NUMBERS_REL`] of its size. These are [`analytic_of_form`]'s proof and bound
 /// for a torus, with no candidate fitted first: that fit takes only a ring radius above 0, and
 /// a lemon's meridian circle has its centre across the axis. A form of a higher degree than
 /// (2, 2) has its circles read at degree 2 ([`circles_at_degree_two`]) and the torus read off
-/// them proved on the form itself. A form that only comes near a torus is none, however near;
+/// them proved on the form itself. Which part of the torus the form lies on is read as the
+/// torus's own conventions read it (`Torus::conventions_on`): a point of the torus is on its
+/// tube centre's side exactly where its distance from the centre, squared, is above `r² − R²`,
+/// which is read at the form's sample point farthest from the axis, the one farthest from where
+/// the two parts meet.
+///
+/// Where the proof fails, the torus fitted to the form's samples: the first kind of
+/// [`analytic_of_form`]'s fit that holds them, where it is a torus, and else the torus whose
+/// meridian circle has its centre across the axis ([`Samples::meridian_torus`], a lemon), taken
+/// where every sample and every point of [`within`]'s grid lies within the model's zone
+/// tolerance of it (the session's `SM_ZONE_TOL_3D`, 1e-5 mm by default, within which two
+/// surfaces are one to a boolean): `exact` false. This is [`analytic_of_form`]'s second step,
+/// at that tolerance, for a form whose points were written with fewer digits (8 significant
+/// digits put a point some 5e-6 mm off at 100 mm). It is sampled, not proved. A form that only
+/// comes nearer a torus than its points' rounding but farther than the zone tolerance is none;
 /// a box that covers part of a longer form is a torus where that part is one.
 ///
-/// The part of the torus the form lies on is read as the torus's own conventions read it
-/// (`Torus::conventions_on`): a point of the torus is on its tube centre's side exactly where
-/// its distance from the centre, squared, is above `r² − R²`, which is read at the form's
-/// sample point farthest from the axis, the one farthest from where the two parts meet.
-///
-/// `None` for a surface with no NURBS form, a box the form cannot be cut to, a form with no
-/// torus's structure or off the torus read off it, one that spans no area, and a ring radius or
-/// a tube radius that is not above 0.
+/// `None` for a surface with no NURBS form, a box the form cannot be cut to, a form that spans
+/// no area or is no torus by either step, and a ring radius or a tube radius that is not a
+/// number above 0.
 ///
 /// # Errors
 ///
 /// Those of making the form; [`SolidError::Unported`] and cancellation from the derivation;
 /// those of [`lies_on`] and of evaluating the form.
-pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<ProvedTorus>> {
+pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<RecognisedTorus>> {
     let Some(whole) = crate::blend::fillet_section::station::as_b_spline(k, s)? else {
         return Ok(None);
     };
     let Ok(form) = whole.copy_sub_patch(domain) else {
         return Ok(None);
     };
-    let Some(circles) = circles_at_degree_two(&form)? else {
+    let Some(samples) = Samples::of(k, &form)? else {
+        return Ok(None);
+    };
+    if let Some(proved) = proved_torus(k, &form, &samples)? {
+        return Ok(Some(proved));
+    }
+    let zone = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
+    // the samples' first kind that fits them within the zone tolerance, as `analytic_of_form`
+    // takes it: a simpler kind (a sphere, of a ring radius 0) is that kind, not a torus
+    let fitted = match samples.fit(zone)? {
+        Some(torus @ Implicit::Torus { .. }) => torus,
+        Some(_) => return Ok(None),
+        None => {
+            // a lemon, which that fit leaves out: its meridian circle's centre across the axis
+            let Some((origin, axis)) = samples.axis()? else {
+                return Ok(None);
+            };
+            match samples.meridian_torus(origin, axis, &samples.meridian(origin, axis))? {
+                Some(lemon @ Implicit::Torus { major, .. })
+                    if major < 0.0 && samples.sane(&lemon) && samples.holds(&lemon, zone) =>
+                {
+                    lemon
+                }
+                _ => return Ok(None),
+            }
+        }
+    };
+    let Implicit::Torus {
+        centre,
+        axis,
+        major,
+        minor,
+    } = fitted
+    else {
+        return Ok(None);
+    };
+    if !within(&form, &fitted, zone)? {
+        return Ok(None);
+    }
+    Ok(Some(RecognisedTorus {
+        implicit: Implicit::Torus {
+            centre,
+            axis,
+            major: major.abs(),
+            minor,
+        },
+        past_axis: major < 0.0,
+        exact: false,
+    }))
+}
+
+/// [`torus_of`]'s first step on the form `form` with its samples `samples`: the torus read off
+/// its circles and proved on it, and its part. `None` where none is proved.
+///
+/// # Errors
+///
+/// As [`torus_of`].
+fn proved_torus(
+    k: &Kernel,
+    form: &BSplineSurface,
+    samples: &Samples,
+) -> Result<Option<RecognisedTorus>> {
+    let Some(circles) = circles_at_degree_two(form)? else {
         return Ok(None);
     };
     let Some((
@@ -254,12 +332,9 @@ pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<Pro
         return Ok(None);
     }
     // a torus read off circles brought down to degree 2 is proved on the form itself
-    if matches!(circles, Cow::Owned(_)) && !lies_on(&form, &implicit)? {
+    if matches!(circles, Cow::Owned(_)) && !lies_on(form, &implicit)? {
         return Ok(None);
     }
-    let Some(samples) = Samples::of(k, &form)? else {
-        return Ok(None);
-    };
     if !samples.sane(&implicit) {
         return Ok(None);
     }
@@ -277,9 +352,10 @@ pub fn torus_of(k: &Kernel, s: &Surface, domain: &Extent2d) -> Result<Option<Pro
     };
     let reach = far - centre;
     let past_axis = at_most(reach.dot(reach) + major * major - minor * minor, 0.0);
-    Ok(Some(ProvedTorus {
+    Ok(Some(RecognisedTorus {
         implicit,
         past_axis,
+        exact: true,
     }))
 }
 
@@ -566,15 +642,7 @@ impl Samples {
     /// The cylinder, cone and torus about the axis through `origin` along the unit `axis`
     /// that fit the samples' meridian points `(h, rho)` best, in that order.
     fn revolved(&self, origin: Vec3, axis: Vec3) -> Result<Vec<Implicit>> {
-        let meridian: Vec<(f64, f64)> = self
-            .points
-            .iter()
-            .map(|p| {
-                let d = *p - origin;
-                let h = d.dot(axis);
-                (h, (d - axis * h).length())
-            })
-            .collect();
+        let meridian = self.meridian(origin, axis);
         let mut out = Vec::new();
         // a cylinder: rho constant
         let radius = mean(meridian.iter().map(|m| m.1));
@@ -609,11 +677,48 @@ impl Samples {
                 tan_angle: at(&x, 1),
             });
         }
-        // a torus: the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
+        // a torus of a ring radius above 0
+        if let Some(torus @ Implicit::Torus { major, .. }) =
+            self.meridian_torus(origin, axis, &meridian)?
+        {
+            if major > 0.0 {
+                out.push(torus);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The samples' meridian points `(h, rho)` about the axis through `origin` along the unit
+    /// `axis`: each one's height along the axis and its distance from it.
+    fn meridian(&self, origin: Vec3, axis: Vec3) -> Vec<(f64, f64)> {
+        self.points
+            .iter()
+            .map(|p| {
+                let d = *p - origin;
+                let h = d.dot(axis);
+                (h, (d - axis * h).length())
+            })
+            .collect()
+    }
+
+    /// The torus about the axis through `origin` along the unit `axis` whose meridian circle
+    /// fits the samples' meridian points `meridian` best (least squares, heights and radii
+    /// scaled by the size). Its ring radius is that circle's centre's distance from the axis,
+    /// below 0 where the centre lies across the axis (a lemon), so its distance
+    /// ([`Implicit::distance`]) is from the part of the torus the samples are on. `None` where
+    /// the equations are singular or the tube's radius is not a number above 0.
+    fn meridian_torus(
+        &self,
+        origin: Vec3,
+        axis: Vec3,
+        meridian: &[(f64, f64)],
+    ) -> Result<Option<Implicit>> {
+        let s = 1.0 / self.size;
+        // the meridian circle (h - h0)^2 + (rho - R)^2 = r^2, linear as
         // h^2 + rho^2 = 2 h0 h + 2 R rho + c
         let mut m = [0.0_f64; 9];
         let mut rhs = [0.0_f64; 3];
-        for &(h, rho) in &meridian {
+        for &(h, rho) in meridian {
             let (h, rho) = (h * s, rho * s);
             let row = [2.0 * h, 2.0 * rho, 1.0];
             for r in 0..3 {
@@ -627,19 +732,19 @@ impl Samples {
                 }
             }
         }
-        if let Some(x) = solve(3, &m, &rhs)? {
-            let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
-            let minor = (c + h0 * h0 + major * major).sqrt();
-            if major > 0.0 && minor.is_finite() && minor > 0.0 {
-                out.push(Implicit::Torus {
-                    centre: origin + axis * (h0 * self.size),
-                    axis,
-                    major: major * self.size,
-                    minor: minor * self.size,
-                });
-            }
-        }
-        Ok(out)
+        let Some(x) = solve(3, &m, &rhs)? else {
+            return Ok(None);
+        };
+        let (h0, major, c) = (at(&x, 0), at(&x, 1), at(&x, 2));
+        let minor = (c + h0 * h0 + major * major).sqrt();
+        Ok(
+            (major.is_finite() && minor.is_finite() && minor > 0.0).then(|| Implicit::Torus {
+                centre: origin + axis * (h0 * self.size),
+                axis,
+                major: major * self.size,
+                minor: minor * self.size,
+            }),
+        )
     }
 }
 
