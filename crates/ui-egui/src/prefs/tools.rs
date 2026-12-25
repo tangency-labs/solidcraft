@@ -303,20 +303,27 @@ fn extrude_start(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::help_icon(ui, help);
         }
     });
-    ui.horizontal(|ui| {
-        ui_kit::settings_control_width(ui, t.space_24 * 6.0, |ui| {
-            let mut selected = ExtrudeStart::ALL.iter().position(|v| *v == app.preferences.extrude_start).unwrap_or(0);
-            let options = ExtrudeStart::ALL.map(|choice| app.tr_by_id(choice.label_id()));
-            let response = ui_kit::dropdown(ui, "pref_extrude_start", &mut selected, &options).backing_on_hover_text(help);
-            crate::scenario::publish_target("prefs:extrude_start", response.rect);
-            if let Some(choice) = ExtrudeStart::ALL.get(selected) {
-                app.preferences.extrude_start = *choice;
+    ui_kit::settings_search::fold_empty(ui, |ui| {
+        ui.horizontal(|ui| {
+            let before = ui_kit::settings_search::hits(ui);
+            ui_kit::settings_control_width(ui, t.space_24 * 6.0, |ui| {
+                let mut selected = ExtrudeStart::ALL.iter().position(|v| *v == app.preferences.extrude_start).unwrap_or(0);
+                let options = ExtrudeStart::ALL.map(|choice| app.tr_by_id(choice.label_id()));
+                let response = ui_kit::dropdown(ui, "pref_extrude_start", &mut selected, &options).backing_on_hover_text(help);
+                crate::scenario::publish_target("prefs:extrude_start", response.rect);
+                if let Some(choice) = ExtrudeStart::ALL.get(selected) {
+                    app.preferences.extrude_start = *choice;
+                }
+            });
+            // The length has no words of its own to search for: it shows with the choice it belongs to.
+            if ui_kit::settings_search::suppress_chrome(ui) && ui_kit::settings_search::hits(ui) == before {
+                return;
             }
-        });
-        ui_kit::settings_search::enabled_group(ui, app.preferences.extrude_start == ExtrudeStart::Custom, |ui| {
-            ui_kit::settings_control_width(ui, t.space_24 * 5.0, |ui| {
-                let (_, response) = ui_kit::text_field_reserving(ui, &mut app.preferences.extrude_custom_distance, "10 mm", 0.0);
-                crate::scenario::publish_target("prefs:extrude_custom_distance", response.rect);
+            ui.add_enabled_ui(app.preferences.extrude_start == ExtrudeStart::Custom, |ui| {
+                ui_kit::settings_control_width(ui, t.space_24 * 5.0, |ui| {
+                    let (_, response) = ui_kit::text_field_reserving(ui, &mut app.preferences.extrude_custom_distance, "10 mm", 0.0);
+                    crate::scenario::publish_target("prefs:extrude_custom_distance", response.rect);
+                });
             });
         });
     });

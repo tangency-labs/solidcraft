@@ -18036,6 +18036,7 @@ mod settings_search_tests {
             let row = crate::scenario::rect_of(target).unwrap_or_else(|| panic!("{query}: {target} is a result"));
             let below = f64::from(row.top()) - top;
             assert!(below < room, "{query}: {target} is {below} points below {heading}");
+            assert!(crate::scenario::rect_of("prefs:extrude_custom_distance").is_none(), "{query}: the length of another setting is not a result");
         }
     }
 
