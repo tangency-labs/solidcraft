@@ -263,18 +263,16 @@ fn curved_part(sag: f64, slope: f64, lower: [f64; 2], upper: [f64; 2]) -> Body {
         .unwrap()
 }
 
-/// Exact volume of [`curved_part`] with the curved wall moved out by `out[0]` and the flat wall
-/// moved out by `out[1]`. Over each smooth piece between `0`, `S`, the moved walls' crossing, and
-/// `END`, composite Simpson's rule (64 panels) integrates `(BACK - front(x)) (upper(x) - lower(x))`
-/// to better than `1e-12`.
+/// Exact closed-form volume of [`curved_part`] with the curved wall moved out by `out[0]` and the
+/// flat wall moved out by `out[1]`. On each piece between `0`, `S`, the moved walls' crossing, and
+/// `END`, the height is linear in `x` and the front is either linear (quadratic integrand, exact by
+/// Simpson's rule) or `cy ± sqrt(r^2 - (x - h)^2)` (integrated analytically in closed form).
 fn curved_by_hand(sag: f64, slope: f64, lower: [f64; 2], upper: [f64; 2], out: [f64; 2]) -> f64 {
     let h = S / 2.0;
     let cy = -(h * h - sag * sag) / (2.0 * sag);
     let r0 = (h * h + sag * sag) / (2.0 * sag.abs());
     let r = if sag < 0.0 { r0 + out[0] } else { r0 - out[0] };
     let y0 = -out[1] * (1.0 + slope * slope).sqrt();
-    let arc_slope_at_s = if sag < 0.0 { h / cy } else { -h / (-cy) };
-    let inside_corner = slope < arc_slope_at_s;
 
     // Intersect circle (x - h)^2 + (y - cy)^2 = r^2 with line y = slope*(x - S) + y0.
     // Let u = x - h, so x - S = u - h and y - cy = slope*u + (y0 - slope*h - cy).
@@ -291,36 +289,41 @@ fn curved_by_hand(sag: f64, slope: f64, lower: [f64; 2], upper: [f64; 2], out: [
         x2
     };
 
-    let y_arc = |x: f64| {
-        let dx = x - h;
-        let dy = (r * r - dx * dx).max(0.0).sqrt();
-        if sag < 0.0 {
-            cy - dy
+    let sign = if sag < 0.0 { -1.0 } else { 1.0 };
+    let piece = |a: f64, b: f64, on_arc: bool| {
+        if (b - a).abs() < 1e-15 {
+            return 0.0;
+        }
+        let mid = 0.5 * (a + b);
+        if !on_arc {
+            let section = |x: f64| {
+                (BACK - (slope * (x - S) + y0)) * (height(40.0, upper, x) - height(0.0, lower, x))
+            };
+            return (b - a) / 6.0 * (section(a) + 4.0 * section(mid) + section(b));
+        }
+        // On one side of S, height(x) = 40 + k * (x - S) = c0 + c1 * u with u = x - h.
+        let k = if mid < S {
+            upper[0] - lower[0]
         } else {
-            cy + dy
-        }
+            upper[1] - lower[1]
+        };
+        let c0 = 40.0 - k * h;
+        let c1 = k;
+        let antideriv = |x: f64| {
+            let u = x - h;
+            let sq = (r * r - u * u).max(0.0).sqrt();
+            let poly = (BACK - cy) * (c0 * u + 0.5 * c1 * u * u);
+            let i0 = 0.5 * (u * sq + r * r * (u / r).clamp(-1.0, 1.0).asin());
+            let i1 = -(sq * sq * sq) / 3.0;
+            poly - sign * (c0 * i0 + c1 * i1)
+        };
+        antideriv(b) - antideriv(a)
     };
-    let y_flat = |x: f64| slope * (x - S) + y0;
-    let section = |x: f64, on_arc: bool| {
-        let front = if on_arc { y_arc(x) } else { y_flat(x) };
-        (BACK - front) * (height(40.0, upper, x) - height(0.0, lower, x))
-    };
-    let simpson = |a: f64, b: f64, on_arc: bool| {
-        let n = 64_i32;
-        let step = (b - a) / f64::from(n);
-        let mut sum = section(a, on_arc) + section(b, on_arc);
-        for i in 1..n {
-            let x = a + step * f64::from(i);
-            sum += if i % 2 == 0 { 2.0 } else { 4.0 } * section(x, on_arc);
-        }
-        sum * step / 3.0
-    };
-    let _ = inside_corner;
     let mut xs = [0.0, S, corner, END];
     xs.sort_by(f64::total_cmp);
     xs.windows(2)
         .filter_map(|w| match w {
-            &[a, b] => Some(simpson(a, b, 0.5 * (a + b) < corner)),
+            &[a, b] => Some(piece(a, b, 0.5 * (a + b) < corner)),
             _ => None,
         })
         .sum()
