@@ -4740,6 +4740,9 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
 
     // Check whether the point is inside of the domain of the surfaces.
     let next_tsp = v.intersector().point(next)?.clone();
+    let prev_tsp = prev1
+        .map(|p| v.intersector().point(p).cloned())
+        .transpose()?;
     let mut on_boundary = false;
     for s in [SrfIndex::First, SrfIndex::Second] {
         // let tol scale to surface domain size
@@ -4751,10 +4754,34 @@ pub fn test_point_with<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
         // check NextTSP to see if its crossing a boundary
         let (on, bi_norm) = domain.is_point_on_boundary(next_tsp.uv_pos(s), tol);
         let d = next_tsp.uv_deriv(s);
-        if on
-            && ((bi_norm.x != 0.0 && d.x.abs() > ang_tol)
-                || (bi_norm.y != 0.0 && d.y.abs() > ang_tol))
-        {
+
+        // Not upstream (tangency-labs/solidcraft#36044): a curve that starts along a side and
+        // bends in from it can take a step so flat that the point is still on the side, though
+        // its tangent points in by now. It has not left the domain there. A step that has moved
+        // off the side, within the tolerance of it, stops as upstream, and so does one from a
+        // point whose tangent pointed in already: rounds that end on a chamfered notch need
+        // that (tangency-labs/solidcraft#40640).
+        let from_side = prev_tsp.as_ref().map(|p| {
+            let (prev_on, side) = domain.is_point_on_boundary(p.uv_pos(s), tol);
+            let side = if prev_on { side } else { Vec2::ZERO };
+            (side, p.uv_deriv(s), next_tsp.uv_pos(s) - p.uv_pos(s))
+        });
+        let still = EFF_ZERO * (1.0 + size);
+        let bends_in = |side: f64, prev_side: f64, prev_d: f64, moved: f64, d: f64| {
+            prev_side == side
+                && prev_d.abs() <= ang_tol
+                && (0.0..=still).contains(&(side * moved))
+                && side * d > ang_tol
+        };
+        let crosses =
+            |side: f64, d: f64, bends_in: bool| side != 0.0 && d.abs() > ang_tol && !bends_in;
+        let (in_x, in_y) = from_side.map_or((false, false), |(side, prev_d, moved)| {
+            (
+                bends_in(bi_norm.x, side.x, prev_d.x, moved.x, d.x),
+                bends_in(bi_norm.y, side.y, prev_d.y, moved.y, d.y),
+            )
+        });
+        if on && (crosses(bi_norm.x, d.x, in_x) || crosses(bi_norm.y, d.y, in_y)) {
             on_boundary = true;
         }
 
@@ -5676,6 +5703,43 @@ mod tests {
             Some(true)
         );
         assert!(si.start_points().is_empty());
+    }
+
+    /// tangency-labs/solidcraft#36044: a trace that starts along a side of the domain and bends
+    /// in from it is not done while a step still lies on the side. Every other step that lies on
+    /// a side and crosses it is.
+    #[test]
+    fn a_step_that_bends_in_from_a_side_is_not_done() {
+        let k = &Kernel::default();
+        let (a, b) = two_planes();
+        // `u` and its derivative at the first point of the trace and at the step's end
+        let done = |from: (f64, f64), to: (f64, f64)| {
+            let mut si = intersector(k, &a, &b);
+            let point = |si: &_, (u, du): (f64, f64), at: f64| {
+                let mut p = crossing(si, u, at);
+                p.uv_pos_mut(SrfIndex::First).x = u;
+                p.uv_deriv_mut(SrfIndex::First).x = du;
+                p.uv_pos_mut(SrfIndex::Second).x = 0.5;
+                p
+            };
+            let first = point(&si, from, 0.25);
+            let first = si.alloc_point(first);
+            si.add_point_to_curve(first).expect("curve");
+            let next = point(&si, to, 0.2501);
+            let next = si.alloc_point(next);
+            si.test_point(k, next).expect("test")
+        };
+        // along the side, then in, with the point still on it
+        assert_eq!(done((0.0, 0.0), (0.0, 1.0)), Some(false));
+        assert_eq!(done((1.0, 0.0), (1.0, -1.0)), Some(false));
+        // the tangent pointed in already
+        assert_eq!(done((0.0, 1.0), (0.0, 1.0)), Some(true));
+        // moved off the side, within the tolerance of it
+        assert_eq!(done((0.0, 0.0), (1.0e-10, 1.0)), Some(true));
+        // out over the side, from the inside to it, and over a seam
+        assert_eq!(done((0.0, 0.0), (0.0, -1.0)), Some(true));
+        assert_eq!(done((0.5, 1.0), (1.0, 1.0)), Some(true));
+        assert_eq!(done((1.0, 0.0), (0.0, 1.0)), Some(true));
     }
 
     #[test]
