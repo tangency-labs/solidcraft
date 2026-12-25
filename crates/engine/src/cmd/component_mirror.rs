@@ -175,6 +175,10 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
+    // An opposite-hand part's bodies count in the mass, or not, as the part's own do.
+    for feature in mirrored.iter().filter_map(|m| m.feature) {
+        super::super::features::copies_weigh_as_their_sources(s, feature);
+    }
     let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }

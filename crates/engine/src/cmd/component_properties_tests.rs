@@ -1239,6 +1239,86 @@ fn a_body_left_out_of_the_mass_weighs_nothing() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A mirrored copy of a body left out of the mass is left out too, as a patterned copy is
+/// (#38025), in the same undo step. A copy of a body that counts counts, and each can be set on
+/// its own afterwards.
+#[test]
+fn a_mirrored_copy_is_left_out_of_the_mass_with_its_body() {
+    let plane = json!({"origin": [0, 0, 0], "normal": [0, 1, 0]});
+    for (command, params) in
+        [("solid.mirror", json!({"plane": plane})), ("solid.pattern.rectangular", json!({"dir1": [0, 1, 0], "count1": 2, "spacing1": 50}))]
+    {
+        let mut s = Session::default();
+        for (name, y) in [("Cable", 20), ("Block", 40)] {
+            let size = json!({"length": 100, "width": 10, "height": 10, "corner": [0, y, 0], "body_name": name, "operation": "new"});
+            run(&mut s, "solid.box", size);
+        }
+        run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+        let steps = s.undo.len();
+        let copy_of = |s: &mut Session, body: &str| {
+            let mut params = params.clone();
+            params["bodies"] = json!([body]);
+            let feature = run(s, command, params)["feature"].as_u64().unwrap();
+            s.model.state().bodies.iter().find(|b| b.feature == feature).unwrap().name.clone()
+        };
+        let cable = copy_of(&mut s, "Cable");
+        assert_eq!(s.undo.len(), steps + 1, "{command}");
+        let block = copy_of(&mut s, "Block");
+        assert!(!s.doc.adds_mass(&cable) && s.doc.adds_mass(&block), "{command}: {:?}", s.doc.massless_bodies);
+        // Only the blocks count: 10 cm³ each.
+        let total = |s: &mut Session| run(s, "component.properties", json!({"component": "root"}))["total"]["mass_g"].clone();
+        let one = 10.0 * s.doc.density("Block");
+        close(&total(&mut s), 2.0 * one);
+        run(&mut s, "body.mass", json!({"body": cable, "include": true}));
+        assert!(!s.doc.adds_mass("Cable"), "{command}: the body itself stays out");
+        close(&total(&mut s), 3.0 * one);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.doc.massless_bodies.iter().collect::<Vec<_>>(), ["Cable"], "{command}: undone with the copy");
+    }
+}
+
+/// Several bodies mirrored together, one of them on another placement of its part: each copy takes
+/// the setting of its own body.
+#[test]
+fn bodies_mirrored_together_each_keep_their_own_mass_setting() {
+    let mut s = Session::default();
+    let (component, _, counted) = box_at(&mut s, "Link", 20.0);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [30, 0, 0], "body_name": "Cable", "operation": "new"}));
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.copy", json!({"component": component, "translate": [0, 50, 0]}));
+    let plane = json!({"origin": [0, 0, 0], "normal": [1, 0, 0]});
+    let bodies = json!(["Cable (Link:2)", counted]);
+    let feature = run(&mut s, "solid.mirror", json!({"bodies": bodies, "plane": plane}))["feature"].as_u64().unwrap();
+    let copies: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    assert_eq!(copies.len(), 2);
+    for copy in copies {
+        // The cable is 40 × 2 × 2, the counted box 10 × 10 × 10.
+        let measured = run(&mut s, "inspect.measure", json!({"bodies": [copy]}));
+        let is_cable = (measured["bodies"][0]["volume_mm3"].as_f64().unwrap() - 160.0).abs() < 1e-6;
+        assert_eq!(s.doc.adds_mass(&copy), !is_cable, "{copy}: {:?}", s.doc.massless_bodies);
+    }
+}
+
+/// The bodies of an opposite-hand part count in the mass, or not, as the part's own do.
+#[test]
+fn an_opposite_hand_part_leaves_out_of_the_mass_what_its_part_does() {
+    let mut s = Session::default();
+    let (component, _, _) = box_at(&mut s, "Link", 0.0);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": "Cable", "operation": "new"}));
+    run(&mut s, "body.mass", json!({"body": "Cable", "include": false}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plane = json!({"origin": [0, 0, 0], "normal": [1, 0, 0]});
+    let made = run(&mut s, "component.mirror", json!({"components": ["Link"], "plane": plane, "as": "opposite_hand"}));
+    let mirrored = made["mirrored"][0]["component"].clone();
+    let mass = |s: &mut Session, c: &Value| run(s, "component.properties", json!({"component": c}))["total"]["mass_g"].as_f64().unwrap();
+    let own = mass(&mut s, &json!(component));
+    close(&json!(mass(&mut s, &mirrored)), own);
+    assert_eq!(s.doc.massless_bodies.len(), 2, "{:?}", s.doc.massless_bodies);
+}
+
 /// A mesh body shows its triangle edges when set to, the other bodies keep their look, and a
 /// solid is refused: it has no triangles of its own. Saved in the design, kept across a rename,
 /// one undo step.

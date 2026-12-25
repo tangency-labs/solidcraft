@@ -5643,6 +5643,23 @@ pub(crate) fn copy_pairs_for(s: &Session, id: u64, sources: &[String]) -> Option
     Some(pairs)
 }
 
+/// Leave each copy feature `id` has just made out of the mass (`body.mass`) if the body it was made
+/// from is left out, and count it if that body counts.
+pub(super) fn copies_weigh_as_their_sources(s: &mut Session, id: u64) {
+    let Some(sources) = s.doc.feature(id).and_then(|f| copy_sources_of(s, Some(id), &f.kind)) else { return };
+    for (copy, source) in copy_pairs_for(s, id, &sources).unwrap_or_default() {
+        let counts = s.doc.adds_mass(&source);
+        if counts == s.doc.adds_mass(&copy) {
+            continue;
+        }
+        if counts {
+            s.doc_mut().massless_bodies.remove(&copy);
+        } else {
+            s.doc_mut().massless_bodies.insert(copy);
+        }
+    }
+}
+
 /// Copy each source body's body-level appearance and collision shape onto its copies created by
 /// feature `id`. Physical material is inherited dynamically via
 /// [`solidcraft_doc::Document::resolved_body_material`], so copies only carry an entry in
@@ -7167,6 +7184,9 @@ fn mirror(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if !combine || bodies.len() == 1 {
         copies_keep_looks(s, &reply, &bodies)?;
+        if let Some(id) = reply.get("feature").and_then(Value::as_u64) {
+            copies_weigh_as_their_sources(s, id);
+        }
     }
     if let Some(note) = warning {
         append_reply_warning(&mut reply, &note);
