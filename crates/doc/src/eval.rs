@@ -5677,6 +5677,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Those cut by a flared hole in a bend were cut by a plain one as wide as its wide end,
         // which is refused now (#37943): they rebuild once too.
         "sheet-unfolded-flare-in-bend-37943".hash(&mut h);
+        // Saved sheets with a hole cut while unfolded that touched a bend line, or ran over it by a
+        // hair, had a speck cut in the bend or a nick in the hole: they rebuild once too.
+        "sheet-unfolded-cut-touching-a-bend".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)), .. })
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())

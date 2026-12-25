@@ -3034,6 +3034,8 @@ fn onto_panels(
     let mut through_laps: BTreeSet<usize> = BTreeSet::new();
     // Unfolded, the flat's pieces: what of a panel's chart lies on another's material there.
     let mut laid: Vec<(Piece, Region2)> = Vec::new();
+    // Unfolded, each region of the flat the cut took from one panel alone, with that panel.
+    let mut single: Vec<(usize, Region2)> = Vec::new();
     if let Some(walls) = walls.filter(|w| !w.is_empty()) {
         let fold =
             if sk.unfolded { None } else { Some(crate::sheet_surface_convert::fold_onto(&sk.sheet, &dev, &sk.places).map_err(|e| e.to_string())?) };
@@ -3045,6 +3047,7 @@ fn onto_panels(
                 // on a roll alone is kept here too: laid flat, the roll's surface has no slab
                 // for a reading of its own.
                 if !spans_joint(&pieces, g, tol)? && !holder(&pieces, g).is_some_and(|p| rolled(sk, p)) {
+                    single.extend(holder(&pieces, g).map(|i| (i, g.clone())));
                     continue;
                 }
                 let anchor = holder(&pieces, g).ok_or("leaves no panel of the sheet any material: not supported yet")?;
@@ -3315,8 +3318,17 @@ fn onto_panels(
             .iter()
             .filter(|(piece, _)| !matches!(piece, Piece::Zone(_)))
             .partition(|(piece, _)| matches!(*piece, Piece::Panel(i) | Piece::Tab(_, i) if i == p));
-        let back = dev.placements.get(p).copied().flatten().map(|pl| pl.inverse());
+        let placed = dev.placements.get(p).copied().flatten();
+        let back = placed.map(|pl| pl.inverse());
         let elsewhere = |g: &Region2| -> std::result::Result<bool, String> {
+            // What the cut took from one other panel alone is that panel's, also where this
+            // panel's chart, which runs on under the bend, reaches a hair past the bend's far line.
+            if placed.is_some_and(|place| {
+                let x = place.point(g.interior_point());
+                single.iter().any(|(i, r)| *i != p && region_holds(r, x))
+            }) {
+                return Ok(true);
+            }
             let Some(back) = back else { return Ok(false) };
             let slack = tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0);
             let on = |pieces: &[&(Piece, Region2)]| -> std::result::Result<bool, String> {
@@ -3705,7 +3717,6 @@ fn held(
 /// Whether region `g` of the flat takes material from a bend's zone (or a tab of one) or from more
 /// than one panel, of the flat's `pieces`: a cut across a joint.
 fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::result::Result<bool, String> {
-    let slack = tol * 10.0 * perimeter(std::slice::from_ref(g)).max(1.0);
     // Boxes that hold the loops (see [`loop_box`]): a pair whose boxes are apart has nothing in
     // common.
     let gb = loop_box(&g.outer);
@@ -3717,7 +3728,9 @@ fn spans_joint(pieces: &[(Piece, Region2)], g: &Region2, tol: f64) -> std::resul
         }
         let shared =
             planar_regions_boolean(std::slice::from_ref(g), std::slice::from_ref(region), BoolOp::Intersect, tol).map_err(|e| e.to_string())?;
-        if area(&shared) <= slack {
+        // Only a strip as thin as the booleans leave along a shared edge is nothing. Judged by the
+        // outline of the whole cut instead, a wide hole could run 0.01 mm into a bend unseen.
+        if area(&shared) <= tol * 10.0 * perimeter(&shared) {
             continue;
         }
         match *piece {

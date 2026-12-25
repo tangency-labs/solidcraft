@@ -16680,6 +16680,57 @@ fn a_hole_beside_a_sharply_folded_bend_cuts_no_slit_in_it() {
     }
 }
 
+/// A 100 x 60 base with an edge flange, unfolded, and one hole cut in the flat that touches a bend
+/// line from its panel, or runs over the line by a hair: a round one of radius 12, and a square one
+/// with a corner on the line. It is one hole of the drawn shape in the flat, with no speck of its
+/// own in the bend and no nick where it crosses the line. The bend starts (R + t) tan(angle / 2)
+/// short of the base's edge and is angle (R + K t) wide in the flat. The flat loses the hole's area
+/// times the thickness, π 12² t or 100 t, and so does the sheet folded again if the hole only
+/// touches the line.
+#[test]
+fn a_hole_that_touches_a_bend_line_cuts_no_speck_in_the_bend() {
+    let half_diagonal = 50.0_f64.sqrt();
+    for (t, radius, k, degrees) in [(0.8, 0.4, 0.31, 15.0_f64), (1.5, 0.825, 0.44, 60.0), (1.0, 1.0, 0.31, 95.0)] {
+        let turn = degrees.to_radians();
+        let start = 100.0 - (radius + t) * (turn / 2.0).det_tan();
+        let end = start + turn * (radius + k * t);
+        for (round, reach, hole) in [(true, 12.0, PI * 144.0 * t), (false, half_diagonal, 100.0 * t)] {
+            for over in [0.0, 0.003, 0.01] {
+                for x in [start - reach + over, end + reach - over] {
+                    let case = format!("{degrees}°, round {round}, {over} over, at x {x}");
+                    let mut s = Session::default();
+                    run(&mut s, "sheet.manage_rules", json!({"name": "r", "thickness": t, "k_factor": k, "bend_radius": radius, "active": true}));
+                    base(&mut s, 100.0, 60.0);
+                    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 0]], "height": 60, "angle": format!("{degrees} deg")}));
+                    let folded = exact_volume(&s);
+                    run(&mut s, "sheet.unfold", json!({"fixed": [1, 30, t]}));
+                    let flat = exact_volume(&s);
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hole"}));
+                    if round {
+                        run(&mut s, "sketch.circle.center", json!({"center": [x, 30], "radius": reach}));
+                    } else {
+                        let corners = json!([[x - reach, 30], [x, 30.0 - reach], [x + reach, 30], [x, 30.0 + reach]]);
+                        run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
+                    }
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "solid.extrude", json!({"sketch": "Hole", "distance": 4, "direction": "symmetric", "operation": "cut"}));
+                    let cut = exact_volume(&s);
+                    run(&mut s, "sheet.refold", json!({}));
+                    let refolded = exact_volume(&s);
+                    assert!((flat - cut - hole).abs() < 1e-5, "{case}: the flat lost {}, not {hole}", flat - cut);
+                    if over == 0.0 {
+                        assert!((folded - refolded - hole).abs() < 1e-5, "{case}: folded again it lost {}, not {hole}", folded - refolded);
+                    }
+                    let pattern = run(&mut s, "sheet.flat_pattern", json!({"summary": true}));
+                    let shapes = pattern["cutout_shapes"].as_array().unwrap();
+                    assert_eq!(shapes.len(), 1, "{case}: {shapes:?}");
+                    assert_eq!(shapes[0]["circle"].is_object(), round, "{case}: {shapes:?}");
+                }
+            }
+        }
+    }
+}
+
 /// The 100 x 60 x 2 flange (R 4, K = 0.5) with a 60 high edge flange folded 150°, unfolded. The
 /// bend is (4 + 1) · 150° = 13.09 wide in the flat from x 100, its middle at x 106.545. A cut
 /// there lies on the bend alone, on neither panel, and is not another panel's (#37412): a Ø10
