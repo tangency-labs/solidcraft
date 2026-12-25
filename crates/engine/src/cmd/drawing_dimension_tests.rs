@@ -8587,6 +8587,23 @@ fn a_dimension_measures_to_the_centre_of_a_slot_and_follows_it() {
     let middle = (one + other) / 2.0;
     assert!((middle - 33.0).abs() < 1e-4, "the slot grew: {centres:?}");
     reads(&run(&mut s, "drawing.dimension.inspect", json!({"dimension": up["dimension"]})), middle, "33.00");
+
+    // The band's end in place of one of the slot's: two round edges of the plate, but of no slot, so
+    // the dimension is lost and reads nothing halfway between them.
+    let band = add(&mut s, view, json!({"linear": {"a": [0, 0, 5], "b": {"centre": [65, 30, 5]}, "direction": "vertical"}}));
+    let band_end = band["record"]["kind"]["linear"]["b"]["edges"][0].as_str().unwrap().to_string();
+    let id = ids::decode(up["dimension"].as_str().unwrap()).unwrap();
+    let mut record = (**s.drawing("test").unwrap()).clone();
+    let dimension = record.dimensions.iter_mut().find(|d| d.id == id).unwrap();
+    let DimensionKind::Linear { b: ModelPoint::Body(point), .. } = &mut Arc::make_mut(dimension).kind else { panic!("{up}") };
+    point.edges[1] = band_end;
+    s.edit_drawing("test", |d| {
+        *d = record;
+        Ok(())
+    })
+    .unwrap();
+    let lost = run(&mut s, INSPECT, json!({"dimension": up["dimension"]}));
+    assert_eq!((lost["status"].as_str(), lost.get("value")), (Some("lost"), None), "{lost}");
 }
 
 /// A doorstop seen from the front: a block 40 wide and 30 high with a half-round top of radius 20,
