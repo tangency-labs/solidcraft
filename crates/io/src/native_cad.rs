@@ -506,7 +506,7 @@ fn cadmpeg_options(name: &str) -> solidcraft_cadmpeg::ImportOptions {
 }
 
 /// `file`'s name without its folders.
-pub(crate) fn file_name(file: &str) -> String {
+fn file_name(file: &str) -> String {
     std::path::Path::new(file).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string())
 }
 

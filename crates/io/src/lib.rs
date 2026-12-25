@@ -968,9 +968,13 @@ pub(crate) fn records_import_feature(read: RecordsRead, file: &str, names: StepN
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "Import".into());
     let body_names: Vec<String> = imp.bodies.iter().map(|b| body_name(b, names)).collect();
-    let skip: Vec<u64> = if freecad { imp.bodies.iter().zip(0u64..).filter(|(b, _)| b.hidden).map(|(_, i)| i).collect() } else { Vec::new() };
+    // A FreeCAD part placed both in sight and out of it (an object and a link to it) is one body
+    // of the design: it is shown, not left out with the hidden placement.
+    let shown: std::collections::HashSet<u64> =
+        if freecad { imp.bodies.iter().filter(|b| !b.hidden).map(|b| b.source_item).collect() } else { Default::default() };
+    let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden && !shown.contains(&b.source_item)).collect();
+    let skip: Vec<u64> = if freecad { invisible.iter().zip(0u64..).filter(|(hidden, _)| **hidden).map(|(_, i)| i).collect() } else { Vec::new() };
     let skip = if skip.len() == imp.bodies.len() { Vec::new() } else { skip };
-    let invisible: Vec<bool> = imp.bodies.iter().map(|b| b.hidden).collect();
     // As a STEP import's: the root product's name; else the only body's name; else the file name.
     let name = match (imp.tree.as_slice(), body_names.as_slice()) {
         ([root], _) if !generic_name(&root.name) => root.name.clone(),

@@ -11,30 +11,10 @@ use std::collections::{HashMap, HashSet};
 use cadmpeg_ir::NativeRecord;
 use cadmpeg_ir::appearance::AppearanceTarget;
 use cadmpeg_ir::document::CadIr;
-use cadmpeg_ir::products::RepresentationContent;
+use cadmpeg_ir::products::{ProductDefinitionKind, RepresentationContent};
 use cadmpeg_ir::tessellation::Meshed;
 
-/// What an import does with the shapes a FreeCAD file hides.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum HiddenShapes {
-    /// They are left out, a warning saying how many, unless the file shows no shape at all: then
-    /// all of them are read, shown.
-    #[default]
-    LeaveOut,
-    /// They are read as the others are, and marked hidden.
-    Include,
-}
-
-/// The hidden shapes [`HiddenShapes::LeaveOut`] left out.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LeftOut {
-    /// The solids and surfaces, and the meshes that are parts of their own.
-    pub shapes: usize,
-    /// The objects of the file they belong to.
-    pub objects: usize,
-    /// How many of [`LeftOut::shapes`] only `Document.xml` hides.
-    pub by_document: usize,
-}
+use crate::{HiddenShapes, LeftOut};
 
 /// The records of a FreeCAD file's native arena `name`; none for another format.
 fn arena<'a>(ir: &'a CadIr, name: &str) -> impl Iterator<Item = &'a NativeRecord> + use<'a> {
@@ -80,8 +60,14 @@ fn native_key(object: &str) -> &str {
 /// Mark hidden in `ir` what a FreeCAD file's `Document.xml` hides and its `GuiDocument.xml` says
 /// nothing about, by the rule cadmpeg applies to the latter: a file saved without a window reads as
 /// the same file saved with one. A hidden object that a shown link places stays shown, as the link
-/// shows it. Returns the keys ([`object_key`]) of the objects marked so.
+/// shows it, and what a hidden part or assembly holds is hidden with it, by either statement. Returns
+/// the keys ([`object_key`]) of the objects hidden by `Document.xml` alone.
 pub(crate) fn mark_hidden_by_document(ir: &mut CadIr) -> HashSet<String> {
+    if ir.native.namespace("fcstd").is_none() {
+        return HashSet::new();
+    }
+    // What the views hide first, so that the rest is known to be hidden by the document alone.
+    hide_with_holder(ir);
     let views: HashMap<&str, String> = arena(ir, "gui_view_providers").filter_map(|p| Some((p.id(), text(p, "object")?))).collect();
     let said_by_view: HashSet<&str> = arena(ir, "gui_properties")
         .filter(|p| says_visible(p).is_some())
@@ -113,7 +99,7 @@ pub(crate) fn mark_hidden_by_document(ir: &mut CadIr) -> HashSet<String> {
             (o.native_ref.as_ref().map(|n| n.as_str()) != Some(object.as_str())).then_some(native_key(object))
         })
         .collect();
-    let marked: HashSet<String> = hidden.iter().map(|o| native_key(o)).filter(|key| !linked.contains(key)).map(str::to_string).collect();
+    let mut marked: HashSet<String> = hidden.iter().map(|o| native_key(o)).filter(|key| !linked.contains(key)).map(str::to_string).collect();
     for body in &mut ir.geometry.bodies {
         if body.visible.is_none() && object_key(body.id.as_str()).is_some_and(|key| marked.contains(key)) {
             body.visible = Some(false);
@@ -127,7 +113,63 @@ pub(crate) fn mark_hidden_by_document(ir: &mut CadIr) -> HashSet<String> {
             *visible = Some(false);
         }
     }
+    marked.extend(hide_with_holder(ir));
     marked
+}
+
+/// Hide in `ir` the shapes of every definition the document places only out of sight, itself or in a
+/// part or assembly that is hidden, and return the keys of their objects. A folder is no such holder:
+/// hiding it hides none of what it lists, each of which has a visibility of its own.
+fn hide_with_holder(ir: &mut CadIr) -> HashSet<String> {
+    let definitions = &ir.model.product_definitions;
+    let folders: HashSet<&str> = definitions.iter().filter(|d| d.kind == Some(ProductDefinitionKind::Group)).map(|d| d.id.as_str()).collect();
+    for occurrence in &mut ir.model.occurrences {
+        if folders.contains(occurrence.prototype.as_str()) {
+            occurrence.visible = None;
+        }
+    }
+    let occurrences: HashMap<&str, (&str, bool)> =
+        ir.model.occurrences.iter().map(|o| (o.id.as_str(), (o.prototype.as_str(), o.visible != Some(false)))).collect();
+    if occurrences.values().all(|(_, shown)| *shown) {
+        return HashSet::new();
+    }
+    let held: HashMap<&str, Vec<(&str, bool)>> =
+        definitions.iter().map(|d| (d.id.as_str(), d.occurrences.iter().filter_map(|o| occurrences.get(o.as_str()).copied()).collect())).collect();
+    let placed: HashSet<&str> = occurrences.values().map(|(definition, _)| *definition).collect();
+    // The definitions reached from the document, through every placement or through shown ones alone.
+    let reached = |through_hidden: bool| {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut next: Vec<&str> = held.keys().copied().filter(|d| !placed.contains(d)).collect();
+        while let Some(definition) = next.pop() {
+            if seen.insert(definition) {
+                let below = held.get(definition).into_iter().flatten();
+                next.extend(below.filter(|(_, shown)| *shown || through_hidden).map(|(d, _)| *d));
+            }
+        }
+        seen
+    };
+    let (all, shown) = (reached(true), reached(false));
+    let unseen: HashSet<String> = all.difference(&shown).map(|d| (*d).to_string()).collect();
+    let bodies: HashSet<String> =
+        definitions.iter().filter(|d| unseen.contains(d.id.as_str())).flat_map(|d| &d.bodies).map(|b| b.as_str().to_string()).collect();
+    let mut hidden = HashSet::new();
+    for body in &mut ir.geometry.bodies {
+        if body.visible != Some(false) && bodies.contains(body.id.as_str()) {
+            body.visible = Some(false);
+            hidden.extend(object_key(body.id.as_str()).map(str::to_string));
+        }
+    }
+    for mesh in &mut ir.model.tessellations {
+        let object = mesh.source_object.as_ref().map(|s| native_key(s.object_id.as_str()).to_string());
+        if let Meshed::Definition { definition, visible, .. } = &mut mesh.of
+            && *visible != Some(false)
+            && unseen.contains(definition.as_str())
+        {
+            *visible = Some(false);
+            hidden.extend(object);
+        }
+    }
+    hidden
 }
 
 /// Leave the hidden shapes of a FreeCAD file out of `ir`, or with [`HiddenShapes::Include`] only

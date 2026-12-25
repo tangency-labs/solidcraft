@@ -44,8 +44,6 @@ mod validation;
 #[doc(hidden)]
 pub mod staged;
 
-pub use hidden::{HiddenShapes, LeftOut};
-
 /// The size limit [`ImportOptions::new`] sets, and the size cadmpeg's decoding caps are scaled
 /// against: the default limit for STEP and the other CAD files read as an Import feature.
 pub const DEFAULT_MAX_BYTES: u64 = 512 << 20;
@@ -216,6 +214,28 @@ pub fn formats() -> &'static [FormatInfo] {
 /// they are none of [`Format`]'s, a STEP file included.
 pub fn detect(bytes: &[u8]) -> Option<Format> {
     solidcraft_kernel::guard("cadmpeg detect", || Ok(decode::contents_format(bytes))).ok().flatten()
+}
+
+/// What an import does with the shapes a FreeCAD file hides.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenShapes {
+    /// They are left out, a warning saying how many, unless the file shows no shape at all: then
+    /// all of them are read, shown.
+    #[default]
+    LeaveOut,
+    /// They are read as the others are, and marked hidden.
+    Include,
+}
+
+/// The hidden shapes [`HiddenShapes::LeaveOut`] left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LeftOut {
+    /// The solids and surfaces, and the meshes that are parts of their own.
+    pub shapes: usize,
+    /// The objects of the file they belong to.
+    pub objects: usize,
+    /// How many of [`LeftOut::shapes`] only `Document.xml` hides.
+    pub by_document: usize,
 }
 
 /// How [`import`] reads a file.

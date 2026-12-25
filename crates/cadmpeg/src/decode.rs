@@ -10,8 +10,7 @@ use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::validate::validate_neutral_for_decode;
 use cadmpeg_registry::{DETECTION_PREFIX_LEN, InputCatalog, ResolveSourceError, ResolvedSource, forced_input};
 
-use crate::hidden::{self, HiddenShapes, LeftOut};
-use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format};
+use crate::{DEFAULT_MAX_BYTES, ExchangeError, Format, HiddenShapes, LeftOut, hidden};
 
 /// Caps for hostile input: cadmpeg's tight `service` profile, its caps scaled with the size limit
 /// `limit` (never below `service`) and that limit on the input. The service profile already admits a detailed part's 8 million entities:

@@ -561,7 +561,7 @@ fn freecad_hidden_intermediate_shapes_are_not_imported() {
 }
 
 /// An object of [`drawn`]: its name and type, the `Visibility` its own properties state and its
-/// view's, a property holding what it links to, and whether it keeps the block's shape.
+/// view's, a property holding what it links to, and the shape it keeps, if it keeps one.
 #[derive(Clone, Copy)]
 struct Object {
     name: &'static str,
@@ -569,21 +569,42 @@ struct Object {
     visible: Option<bool>,
     view: Option<bool>,
     links: &'static str,
-    shape: bool,
+    shape: Option<Shape>,
 }
 
-/// An object that keeps a shape, hidden or not as its own properties say.
-const fn part(name: &'static str, visible: Option<bool>) -> Object {
-    Object { name, kind: "Part::Feature", visible, view: None, links: "", shape: true }
+/// The shape an [`Object`] keeps: the block of `block.FCStd` or the finished bracket of
+/// `bracket.FCStd`, told apart by their volumes ([`BLOCK`], [`BRACKET`]).
+#[derive(Clone, Copy)]
+enum Shape {
+    Block,
+    Bracket,
 }
 
-/// A FreeCAD file of `objects`, each shape the 10 × 20 × 30 mm block of `block.FCStd`: saved with a
-/// window (a `GuiDocument.xml`) when one of them has a view's `Visibility`.
+/// 10 × 20 × 30 mm³.
+const BLOCK: i64 = 6000;
+/// 7840 − 50π mm³, rounded.
+const BRACKET: i64 = 7683;
+
+/// An object that keeps the block.
+const fn block(name: &'static str, visible: Option<bool>) -> Object {
+    Object { name, kind: "Part::Feature", visible, view: None, links: "", shape: Some(Shape::Block) }
+}
+
+/// An object that keeps the bracket.
+const fn bracket(name: &'static str, visible: Option<bool>) -> Object {
+    Object { shape: Some(Shape::Bracket), ..block(name, visible) }
+}
+
+/// A FreeCAD file of `objects`, saved with a window (a `GuiDocument.xml`) when one of them has a
+/// view's `Visibility`.
 fn drawn(objects: &[Object]) -> Vec<u8> {
     use std::io::{Cursor, Read, Write};
-    let mut block = String::new();
-    let mut source = zip::ZipArchive::new(Cursor::new(BLOCK_FCSTD)).unwrap();
-    source.by_name("Block.Shape.brp").unwrap().read_to_string(&mut block).unwrap();
+    let stored = |file: &[u8], name: &str| {
+        let mut text = String::new();
+        zip::ZipArchive::new(Cursor::new(file)).unwrap().by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    };
+    let shapes = [stored(BLOCK_FCSTD, "Block.Shape.brp"), stored(BRACKET_FCSTD, "Bracket.Shape.brp")];
     let visibility = |v: Option<bool>| {
         v.map_or_else(String::new, |v| format!(r#"<Property name="Visibility" type="App::PropertyBool"><Bool value="{v}"/></Property>"#))
     };
@@ -594,47 +615,43 @@ fn drawn(objects: &[Object]) -> Vec<u8> {
         listed += &format!(r#"<Object type="{}" name="{name}" id="{}"/>"#, o.kind, id + 1);
         let shape = format!(r#"<Property name="Shape" type="Part::PropertyPartShape"><Part file="{name}.Shape.brp"/></Property>"#);
         let label = format!(r#"<Property name="Label" type="App::PropertyString"><String value="{name}"/></Property>"#);
-        let own = [label.as_str(), o.links, if o.shape { &shape } else { "" }, &visibility(o.visible)].concat();
+        let own = [label.as_str(), o.links, o.shape.map_or("", |_| &shape), &visibility(o.visible)].concat();
         data += &format!(r#"<Object name="{name}"><Properties Count="{}">{own}</Properties></Object>"#, count(&own));
         let view = visibility(o.view);
         views += &format!(r#"<ViewProvider name="{name}"><Properties Count="{}">{view}</Properties></ViewProvider>"#, count(&view));
     }
     let n = objects.len();
     let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
-    let mut entry = |name: String, text: &str| {
+    let mut entry = |name: &str, text: &str| {
         out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
         out.write_all(text.as_bytes()).unwrap();
     };
+    let xml = "<?xml version='1.0' encoding='utf-8'?>";
     entry(
-        "Document.xml".into(),
+        "Document.xml",
         &format!(
-            r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
+            r#"{xml}<Document SchemaVersion="4" ProgramVersion="1.1R20260928 (Git shallow)" FileVersion="1"><Properties Count="0"/><Objects Count="{n}">{listed}</Objects><ObjectData Count="{n}">{data}</ObjectData></Document>"#
         ),
     );
     if objects.iter().any(|o| o.view.is_some()) {
-        entry(
-            "GuiDocument.xml".into(),
-            &format!(
-                r#"<?xml version='1.0' encoding='utf-8'?><Document SchemaVersion="1"><ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#
-            ),
-        );
+        entry("GuiDocument.xml", &format!(r#"{xml}<Document SchemaVersion="1"><ViewProviderData Count="{n}">{views}</ViewProviderData></Document>"#));
     }
-    for o in objects.iter().filter(|o| o.shape) {
-        entry(format!("{}.Shape.brp", o.name), &block);
+    for (o, shape) in objects.iter().filter_map(|o| Some((o, o.shape?))) {
+        entry(&format!("{}.Shape.brp", o.name), &shapes[shape as usize]);
     }
     out.finish().unwrap().into_inner()
 }
 
-/// The bodies an import of `bytes` builds, each with whether it starts hidden, sorted by name, and
-/// the warnings that say what became of hidden shapes.
-fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShapes) -> (Vec<(String, bool)>, Vec<String>) {
+/// The bodies an import of `bytes` builds, a part placed twice being two, each by its volume (mm³,
+/// rounded) and whether it starts hidden, and the warnings that say what became of hidden shapes.
+fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShapes) -> (Vec<(i64, bool)>, Vec<String>) {
     let options = crate::formats::ReadOptions { reader, hidden, ..Default::default() };
     let sf = crate::step_import_feature_with(bytes, "steps.FCStd", &options).unwrap_or_else(|e| panic!("{reader:?}: {e}"));
     let solidcraft_doc::FeatureKind::Import { skip, .. } = &sf.kind else { panic!("not an Import feature") };
-    let bodies = sf.body_names.iter().zip(&sf.invisible).zip(0u64..).filter(|(_, i)| !skip.contains(i));
-    let mut bodies: Vec<_> = bodies.map(|((name, hidden), _)| (name.clone(), *hidden)).collect();
+    let built = sf.import.bodies.iter().zip(&sf.invisible).zip(0u64..).filter(|(_, i)| !skip.contains(i));
+    let mut bodies: Vec<_> = built.map(|((b, hidden), _)| (solidcraft_kernel::measure(&b.body).unwrap().volume.round() as i64, *hidden)).collect();
     bodies.sort();
-    (bodies, sf.warnings.iter().filter(|w| w.contains("hid")).cloned().collect())
+    (bodies, sf.warnings.iter().filter(|w| w.contains("left out") || w.contains("were imported")).cloned().collect())
 }
 
 /// #26600: the shapes a file hides are left out of the import of its stored solids, by what its
@@ -643,29 +660,31 @@ fn brought_in(bytes: &[u8], reader: crate::StepReader, hidden: crate::HiddenShap
 #[test]
 fn freecad_hidden_shapes_are_left_out_unless_asked_for() {
     use crate::HiddenShapes::{Include, LeaveOut};
-    let shown = |name: &str| (name.to_string(), false);
-    let hidden = |name: &str| (name.to_string(), true);
-    let window = |name, visible, view| Object { view: Some(view), ..part(name, visible) };
+    let window = |o: Object, view| Object { view: Some(view), ..o };
     for reader in READERS {
         for (tag, file) in [
-            ("no window", drawn(&[part("Cut", Some(false)), part("Fuse", Some(false)), part("Last", Some(true))])),
-            ("window", drawn(&[window("Cut", Some(false), false), window("Fuse", None, false), window("Last", Some(true), true)])),
+            ("no window", drawn(&[bracket("Cut", Some(false)), bracket("Fuse", Some(false)), block("Last", Some(true))])),
+            (
+                "window",
+                drawn(&[window(bracket("Cut", Some(false)), false), window(bracket("Fuse", None), false), window(block("Last", Some(true)), true)]),
+            ),
         ] {
             let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
-            assert_eq!(bodies, [shown("Last")], "{reader:?} {tag}");
+            assert_eq!(bodies, [(BLOCK, false)], "{reader:?} {tag}");
             assert_eq!(warnings.len(), 1, "{reader:?} {tag}: {warnings:?}");
-            assert!(warnings[0].contains("2 hidden shapes of 2 objects") && warnings[0].contains("include_hidden"), "{warnings:?}");
+            assert!(warnings[0].contains("2 hidden shapes of 2 objects left out") && warnings[0].contains("include_hidden"), "{warnings:?}");
             let (bodies, warnings) = brought_in(&file, reader, Include);
-            assert_eq!(bodies, [hidden("Cut"), hidden("Fuse"), shown("Last")], "{reader:?} {tag}");
+            assert_eq!(bodies, [(BLOCK, false), (BRACKET, true), (BRACKET, true)], "{reader:?} {tag}");
             assert!(warnings.is_empty(), "{reader:?} {tag}: {warnings:?}");
         }
         // What the view says goes before what the object says, and an object with neither is shown.
-        let file = drawn(&[window("Viewed", Some(false), true), part("Unsaid", None), part("Off", Some(false))]);
+        let file = drawn(&[window(bracket("Viewed", Some(false)), true), block("Unsaid", None), bracket("Off", Some(false))]);
         let (bodies, warnings) = brought_in(&file, reader, LeaveOut);
-        assert_eq!(bodies, [shown("Unsaid"), shown("Viewed")], "{reader:?}");
+        assert_eq!(bodies, [(BLOCK, false), (BRACKET, false)], "{reader:?}");
         assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object left out"), "{reader:?}: {warnings:?}");
         // Nothing hidden, nothing to say.
-        assert_eq!(brought_in(&drawn(&[part("A", None), part("B", Some(true))]), reader, LeaveOut), (vec![shown("A"), shown("B")], vec![]));
+        let all = brought_in(&drawn(&[block("A", None), bracket("B", Some(true))]), reader, LeaveOut);
+        assert_eq!(all, (vec![(BLOCK, false), (BRACKET, false)], vec![]), "{reader:?}");
     }
 }
 
@@ -673,40 +692,41 @@ fn freecad_hidden_shapes_are_left_out_unless_asked_for() {
 /// which of its shapes is wanted.
 #[test]
 fn a_freecad_file_that_hides_every_shape_brings_them_all() {
-    let file = drawn(&[part("A", Some(false)), part("B", Some(false))]);
+    let file = drawn(&[block("A", Some(false)), bracket("B", Some(false))]);
     for reader in READERS {
         let (bodies, warnings) = brought_in(&file, reader, crate::HiddenShapes::LeaveOut);
-        assert_eq!(bodies, [("A".to_string(), false), ("B".to_string(), false)], "{reader:?}");
+        assert_eq!(bodies, [(BLOCK, false), (BRACKET, false)], "{reader:?}");
         assert!(warnings.len() == 1 && warnings[0].contains("all 2 it hides were imported"), "{reader:?}: {warnings:?}");
     }
 }
 
-/// A shown link brings in the hidden object it places, and a shown container only its shown
-/// children, the others counted.
+/// What a link or a container shows or hides: a shown link brings in the hidden object it places, a
+/// hidden one takes nothing away from a shown object, a hidden container hides what it holds, and a
+/// hidden folder nothing. What is left out is counted.
 #[test]
-fn freecad_links_show_hidden_objects_and_containers_do_not() {
-    let linked = r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name="Tool"/></Property>"#;
-    let link = |visible| Object { name: "Link", kind: "App::Link", visible: Some(visible), view: None, links: linked, shape: false };
+fn freecad_links_and_containers_show_and_hide_what_they_place() {
     let group =
         r#"<Property name="Group" type="App::PropertyLinkList"><LinkList count="2"><Link value="In"/><Link value="Off"/></LinkList></Property>"#;
-    let container = |visible| Object { name: "Box", kind: "App::Part", visible: Some(visible), view: None, links: group, shape: false };
+    let tool = r#"<Property name="LinkedObject" type="App::PropertyXLink"><XLink file="" stamp="" name="Tool"/></Property>"#;
+    let holder = |kind, links, visible| Object { name: "Holder", kind, visible: Some(visible), view: None, links, shape: None };
+    let linked = |shown, link| vec![bracket("Tool", Some(shown)), holder("App::Link", tool, link), block("Last", Some(true))];
+    let held = |kind, shown| vec![bracket("In", Some(true)), bracket("Off", Some(false)), holder(kind, group, shown), block("Last", Some(true))];
+    let (last, shown) = ((BLOCK, false), (BRACKET, false));
     for reader in READERS {
-        let bodies = |objects: &[Object]| {
-            let (bodies, warnings) = brought_in(&drawn(objects), reader, crate::HiddenShapes::LeaveOut);
-            (bodies.into_iter().filter(|(_, hidden)| !hidden).count(), warnings)
-        };
-        let (n, warnings) = bodies(&[part("Tool", Some(false)), link(true), part("Last", Some(true))]);
-        assert_eq!((n, warnings), (2, vec![]), "{reader:?}: the link shows the tool");
-        let (n, warnings) = bodies(&[part("Tool", Some(false)), link(false), part("Last", Some(true))]);
-        assert_eq!(n, 1, "{reader:?}: nothing shows the tool");
-        assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
-        let (n, warnings) = bodies(&[part("In", Some(true)), part("Off", Some(false)), container(true)]);
-        assert_eq!(n, 1, "{reader:?}: the container shows one of its two");
-        assert!(warnings.len() == 1 && warnings[0].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
-        // A hidden container hides what it holds: counted too, never dropped without a word.
-        let (n, warnings) = bodies(&[part("In", Some(true)), part("Off", Some(false)), container(false), part("Last", Some(true))]);
-        assert_eq!((n, warnings.len()), (1, 2), "{reader:?}: {warnings:?}");
-        assert!(warnings[0].contains("1 body in groups") && warnings[1].contains("1 hidden shape of 1 object"), "{reader:?}: {warnings:?}");
+        for (what, objects, bodies, left_out) in [
+            // The tool where it is and where the link puts it.
+            ("a shown link to a hidden tool", linked(false, true), vec![last, shown, shown], None),
+            ("a hidden link to a shown tool", linked(true, false), vec![last, shown, shown], None),
+            ("a hidden link to a hidden tool", linked(false, false), vec![last], Some("1 hidden shape of 1 object")),
+            ("a shown container", held("App::Part", true), vec![last, shown], Some("1 hidden shape of 1 object")),
+            ("a hidden container", held("App::Part", false), vec![last], Some("2 hidden shapes of 2 objects")),
+            ("a hidden folder", held("App::DocumentObjectGroup", false), vec![last, shown], Some("1 hidden shape of 1 object")),
+        ] {
+            let (built, warnings) = brought_in(&drawn(&objects), reader, crate::HiddenShapes::LeaveOut);
+            assert_eq!(built, bodies, "{reader:?}: {what}: {warnings:?}");
+            assert_eq!(warnings.len(), usize::from(left_out.is_some()), "{reader:?}: {what}: {warnings:?}");
+            assert!(left_out.is_none_or(|n| warnings[0].contains(n)), "{reader:?}: {what}: {warnings:?}");
+        }
     }
 }
 

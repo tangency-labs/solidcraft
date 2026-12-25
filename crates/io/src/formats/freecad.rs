@@ -55,7 +55,9 @@ pub(super) fn read(file: &SourceFile<'_>, options: &ReadOptions) -> Result<Impor
     } else {
         restated(file.bytes, file.path, options.names, options.hidden)?.0
     };
-    settle_hidden(&mut feature, file.path, options.hidden);
+    if options.hidden == HiddenShapes::Include {
+        build_hidden(&mut feature);
+    }
     Ok(Imported::Brep(Box::new(BrepRead { feature, y_up: None })))
 }
 
@@ -66,22 +68,10 @@ pub(crate) fn restated(bytes: &[u8], file: &str, names: StepNames, hidden: Hidde
     Ok((crate::restated_import_feature(read.step, read.warnings, bytes, file, names, None)?, read.left_out))
 }
 
-/// The bodies that are hidden without being hidden shapes of their own, as those of a hidden group
-/// are: built, to start hidden ([`StepFeature::invisible`]), when `hidden` asks for them, else left
-/// unbuilt with a warning that says how many.
-fn settle_hidden(feature: &mut StepFeature, file: &str, hidden: HiddenShapes) {
-    let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind else { return };
-    match (hidden, skip.len()) {
-        (_, 0) => {}
-        (HiddenShapes::Include, _) => skip.clear(),
-        (HiddenShapes::LeaveOut, n) => feature.warnings.insert(
-            0,
-            format!(
-                "{}: {n} bod{} in groups or links the file hides left out; import the file with `include_hidden: true` to bring them in, hidden",
-                crate::native_cad::file_name(file),
-                if n == 1 { "y" } else { "ies" },
-            ),
-        ),
+/// Build the shapes the file hides too, which start hidden ([`StepFeature::invisible`]).
+fn build_hidden(feature: &mut StepFeature) {
+    if let solidcraft_doc::FeatureKind::Import { skip, .. } = &mut feature.kind {
+        skip.clear();
     }
 }
 
