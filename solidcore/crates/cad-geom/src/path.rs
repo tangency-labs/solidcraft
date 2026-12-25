@@ -716,7 +716,11 @@ pub fn folding_bend(path: &[PathSpan], plane: &Plane, segs: &[Seg2]) -> Option<F
     let curve = |s: &PathSpan| match s.flat().unwrap_or(*s) {
         PathSpan::Curve {
             plane,
-            seg: seg @ (Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. }),
+            seg:
+                seg @ (Seg2::Cubic { .. }
+                | Seg2::Conic { .. }
+                | Seg2::Bezier { .. }
+                | Seg2::Rational { .. }),
         } => Some((plane, seg)),
         PathSpan::Curve { .. }
         | PathSpan::Line { .. }
@@ -800,7 +804,8 @@ fn section_reach(plane: &Plane, segs: &[Seg2], start: Vec3, d: Vec3) -> f64 {
                 Some(_) | None => ends,
             }
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => (0..=64)
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => (0
+            ..=64)
             .map(|i| along(seg.point_at(f64::from(i) / 64.0)))
             .fold(most, f64::max),
     })
