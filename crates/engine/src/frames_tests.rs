@@ -3988,6 +3988,194 @@ fn a_scale_about_a_moved_part_saved_by_0_72_0_opens_as_it_was_saved() {
     plate_fills(&s, [-320.0, 0.0, -40.0], [-200.0, 90.0, -10.0], "another corner");
 }
 
+/// A 40 x 30 x 10 plate in the root and a 10 x 10 x 20 post at (60, 0, 0) of a part moved 100 along
+/// x, so shown from 160 to 170.
+fn plate_and_moved_post() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Post part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [60, 0, 0], "body_name": "Post"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Post part:1", "translate": [100, 0, 0], "capture": true}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "operation": "new", "body_name": "Plate"}));
+    s
+}
+
+fn body_fills(s: &Session, body: &str, low: [f64; 3], high: [f64; 3], what: &str) {
+    let got = world_bbox(s, body);
+    assert!(near(got.0, Vec3::from(low)) && near(got.1, Vec3::from(high)), "{what}, {body}: {got:?}, want {low:?} to {high:?}");
+}
+
+fn reopened(s: &Session) -> Session {
+    Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+}
+
+/// Bodies of two parts are scaled as one where the parts are shown (#40872), whichever is named
+/// first and whichever part is active. A point x goes to 2x - b about b: about the origin the plate
+/// runs from 0 to 80 and the post from 320 to 340; about the centre of the box from 0 to 170,
+/// b = (85, 15, 10), from -85 to -5 and from 235 to 255; about (160, 0, 0) from -160 to -80 and
+/// from 160 to 180. Each was scaled by the same numbers in its own part: the post came to 220, 185
+/// and 60. The post's part 30 further, the post is 60 further about the origin, and about the
+/// centre b = 100 the plate runs from -100 to -20 and the post from 280 to 300.
+#[test]
+fn bodies_of_two_parts_are_scaled_as_one_where_the_parts_are_placed() {
+    let origin = [([0.0; 3], [80.0, 60.0, 20.0]), ([320.0, 0.0, 0.0], [340.0, 20.0, 40.0])];
+    let centre = [([-85.0, -15.0, -10.0], [-5.0, 45.0, 10.0]), ([235.0, -15.0, -10.0], [255.0, 5.0, 30.0])];
+    let typed = [([-160.0, 0.0, 0.0], [-80.0, 60.0, 20.0]), ([160.0, 0.0, 0.0], [180.0, 20.0, 40.0])];
+    let far_origin = [origin[0], ([380.0, 0.0, 0.0], [400.0, 20.0, 40.0])];
+    let far_centre = [([-100.0, -15.0, -10.0], [-20.0, 45.0, 10.0]), ([280.0, -15.0, -10.0], [300.0, 5.0, 30.0])];
+    let cases = [
+        (json!({}), origin, Some(far_origin)),
+        (json!({"about": {"type": "origin"}}), origin, Some(far_origin)),
+        (json!({"origin": [0, 0, 0]}), origin, None),
+        (json!({"about": "centre"}), centre, Some(far_centre)),
+        (json!({"origin": [160, 0, 0]}), typed, None),
+        (json!({"about": {"point": [160, 0, 0]}}), typed, None),
+    ];
+    let fill = |s: &Session, [plate, post]: [([f64; 3], [f64; 3]); 2], what: &str| {
+        body_fills(s, "Plate", plate.0, plate.1, what);
+        body_fills(s, "Post", post.0, post.1, what);
+    };
+    for (about, wanted, far) in cases {
+        for (bodies, active) in [(["Plate", "Post"], "root"), (["Post", "Plate"], "root"), (["Plate", "Post"], "Post part")] {
+            let what = format!("{about}, {bodies:?}, {active} active");
+            let mut s = plate_and_moved_post();
+            run(&mut s, "component.activate", json!({"component": active}));
+            let mut scale = about.clone();
+            scale["bodies"] = json!(bodies);
+            scale["factor"] = json!(2);
+            run(&mut s, "solid.scale", scale);
+            fill(&s, wanted, &what);
+            run(&mut s, "edit.undo", json!({}));
+            body_fills(&s, "Post", [160.0, 0.0, 0.0], [170.0, 10.0, 20.0], &what);
+            run(&mut s, "edit.redo", json!({}));
+            fill(&s, wanted, &what);
+            fill(&reopened(&s), wanted, &what);
+            if let Some(far) = far {
+                run(&mut s, "occurrence.move", json!({"occurrence": "Post part:1", "translate": [30, 0, 0], "capture": true}));
+                fill(&s, far, &what);
+                fill(&reopened(&s), far, &what);
+            }
+        }
+    }
+}
+
+/// Copies of bodies of two parts and of their Scale, pasted 500 along y, are the originals 500
+/// further, scaled about the origin or their centre.
+#[test]
+fn a_copy_of_a_scale_of_two_parts_lies_as_the_original_does() {
+    for about in [json!({}), json!({"about": "centre"})] {
+        let mut s = plate_and_moved_post();
+        let mut scale = about.clone();
+        scale["bodies"] = json!(["Plate", "Post"]);
+        scale["factor"] = json!(2);
+        run(&mut s, "solid.scale", scale);
+        let features: Vec<Value> = s.doc.features.iter().filter(|f| f.name.starts_with("Box") || f.name == "Scale1").map(|f| json!(f.id)).collect();
+        assert_eq!(features.len(), 3);
+        run(&mut s, "timeline.copy", json!({"features": features}));
+        run(&mut s, "timeline.paste", json!({"component": "root", "translate": [0, 500, 0]}));
+        for body in ["Plate", "Post"] {
+            let (was, copy) = (world_bbox(&s, body), world_bbox(&s, &format!("{body} (2)")));
+            let along = Vec3::new(0.0, 500.0, 0.0);
+            assert!(near(copy.0, was.0 + along) && near(copy.1, was.1 + along), "{about}, {body}: {copy:?}, the original {was:?}");
+        }
+    }
+}
+
+/// One body, and bodies of one part, are scaled as they were before bodies of several parts were
+/// scaled as one (#40872). The post alone, shown from 160 to 170, came to these places in 0.72.0:
+/// without a point about its own part's origin, at x = 100. Two bodies of a part moved and turned
+/// come out the same to the last bit with `placed` and without it, which is how older designs are read.
+#[test]
+fn bodies_of_one_part_are_scaled_as_they_were() {
+    let alone = [
+        (json!({}), 220.0),
+        (json!({"about": {"type": "origin"}}), 220.0),
+        (json!({"origin": [0, 0, 0]}), 320.0),
+        (json!({"origin": [160, 0, 0]}), 160.0),
+        (json!({"about": {"point": [160, 0, 0]}}), 160.0),
+        (json!({"about": "centre"}), 155.0),
+    ];
+    for (about, x) in alone {
+        let mut s = plate_and_moved_post();
+        let mut scale = about.clone();
+        scale["bodies"] = json!(["Post"]);
+        scale["factor"] = json!(2);
+        run(&mut s, "solid.scale", scale);
+        let got = world_bbox(&s, "Post");
+        assert!((got.0.x - x).abs() < 1e-6 && (got.1.x - x - 20.0).abs() < 1e-6, "{about}: {got:?}, want x from {x}");
+        plate_fills(&s, [0.0; 3], [40.0, 30.0, 10.0], "not scaled");
+    }
+    for about in [json!({}), json!({"about": "centre"}), json!({"origin": [13, 7, 3]}), json!({"about": {"point": [13, 7, 3]}})] {
+        for factor in [json!({"factor": 2}), json!({"factors": [2, 3, 0.5]})] {
+            let (mut s, _) = plate_and_post((true, 30.0), (true, 100.0));
+            let mut scale = about.clone();
+            scale["bodies"] = json!(["Post", "Pin"]);
+            scale.as_object_mut().unwrap().extend(factor.as_object().unwrap().clone());
+            run(&mut s, "solid.scale", scale);
+            let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+            let kind = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Scale1").unwrap();
+            let own = kind.as_object_mut().unwrap().remove("placed");
+            let picked = kind.get_mut("about").and_then(Value::as_object_mut).and_then(|a| a.remove("placed"));
+            assert!(own.is_some() || picked.is_some(), "{about}: no mark in {kind}");
+            let older = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+            for body in ["Post", "Pin"] {
+                assert_eq!(world_bbox(&s, body), world_bbox(&older, body), "{about}, {factor}, {body}");
+            }
+        }
+    }
+}
+
+/// `scale-of-bodies-of-two-parts-0.72.0.sc`: three plates in the root, each scaled by 2 with a post
+/// of a part moved 100 along x, about no point, the centre and (160, 0, 0). 0.72.0 scaled each body
+/// by the same numbers in its own part (b = 0, 35 and 160 in both). The design opens and rebuilds as
+/// it was saved (#40872), and stays so when a Scale is edited or redefined with the same point and
+/// bodies: tripled, x goes to 3x - 2b in each part. A point picked anew is as in a new Scale.
+#[test]
+fn scales_of_bodies_of_two_parts_saved_by_0_72_0_open_as_they_were_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scale-of-bodies-of-two-parts-0.72.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    s.refresh();
+    let along = |s: &Session, wanted: [[f64; 4]; 3], what: &str| {
+        for (i, [plate, plate_end, post, post_end]) in (1..).zip(wanted) {
+            for (body, low, high) in [("Plate", plate, plate_end), ("Post", post, post_end)] {
+                let got = world_bbox(s, &format!("{body} {i}"));
+                assert!((got.0.x - low).abs() < 1e-6 && (got.1.x - high).abs() < 1e-6, "{what}, {body} {i}: {got:?}, want x {low} to {high}");
+            }
+        }
+    };
+    let saved = [[0.0, 80.0, 220.0, 240.0], [-35.0, 45.0, 185.0, 205.0], [-160.0, -80.0, 60.0, 80.0]];
+    along(&s, saved, "opened");
+    run(&mut s, "timeline.compute_all", json!({}));
+    along(&s, saved, "computed again");
+    along(&reopened(&s), saved, "saved and opened again");
+    let tripled = [[0.0, 120.0, 280.0, 310.0], [-70.0, 50.0, 210.0, 240.0], [-320.0, -200.0, -40.0, -10.0]];
+    let mut edited = reopened(&s);
+    let mut redefined = reopened(&s);
+    for i in 1..=3 {
+        run(&mut edited, "timeline.edit", json!({"feature": format!("Scale{i}"), "set": {"factor": "3"}}));
+        let mut params = json!({"bodies": [format!("Plate {i}"), format!("Post {i}")], "factor": 3});
+        match i {
+            2 => params["about"] = json!("centre"),
+            3 => params["origin"] = json!([160, 0, 0]),
+            _ => {}
+        }
+        run(&mut redefined, "timeline.redefine", json!({"feature": format!("Scale{i}"), "command": "solid.scale", "params": params}));
+    }
+    along(&edited, tripled, "edited");
+    along(&redefined, tripled, "redefined");
+    // About (0, 0, 0), (160, 0, 0) and the centre at 85: 3x, 3x - 320 and 3x - 170 for all of them.
+    let anew = [json!({"about": {"type": "origin"}}), json!({"origin": [160, 0, 0]}), json!({"about": "centre"})];
+    for (i, mut params) in (1..).zip(anew) {
+        params["bodies"] = json!([format!("Plate {i}"), format!("Post {i}")]);
+        params["factor"] = json!(3);
+        run(&mut redefined, "timeline.redefine", json!({"feature": format!("Scale{i}"), "command": "solid.scale", "params": params}));
+    }
+    along(&redefined, [[0.0, 120.0, 480.0, 510.0], [-320.0, -200.0, 160.0, 190.0], [-170.0, -50.0, 310.0, 340.0]], "a point picked anew");
+}
+
 /// Replace Face puts a face onto the plane of a face of another part where that part is shown
 /// (#40625), whichever part is placed how and whichever is active: read in the target's own part,
 /// the plate's end at x = 40 went to 60, not to the post's face at 160.

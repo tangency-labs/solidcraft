@@ -1047,7 +1047,9 @@ pub struct ScaleParams {
     /// the scale; a `factor` given too has no effect but must still evaluate.
     #[serde(default)]
     pub factors: Option<ScaleFactors>,
-    /// A fixed point that stays where it is, in mm. Default: the origin. Not with `about`.
+    /// A fixed point that stays where it is, in mm. Bodies of several parts are scaled as one about it,
+    /// where they stand. Default: the design origin, or for bodies of one part that part's own.
+    /// Not with `about`.
     #[serde(default)]
     pub origin: Option<Point3>,
     /// What stays where it is, found again each time the design updates: `"centre"` (the centre

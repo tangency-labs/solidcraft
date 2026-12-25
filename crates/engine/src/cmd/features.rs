@@ -10656,11 +10656,26 @@ pub(crate) fn envelope_in(s: &mut Session, p: &Value, component: u64, margin: Ex
     out
 }
 
-/// Whether a Scale given the point `at` takes it from where its part is placed, which can be
-/// another one than the bodies' (`ScaleAbout::Pick::placed`). A point given by its place alone and
-/// the origin are on no part.
-pub(super) fn scale_point_is_placed(at: &GeoRef) -> bool {
-    !matches!(at, GeoRef::Point { .. } | GeoRef::Origin)
+/// Sets a Scale to have its bodies scaled as one where their parts are placed, about its point where
+/// the part of that is, as one made now does (`FeatureKind::scales_as_placed`). `st` is the model
+/// before it. Bodies of one part have that part's origin for the design origin, as they always had.
+pub(super) fn scale_as_placed(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, kind: &mut FeatureKind) {
+    use solidcraft_doc::ScaleAbout::Pick;
+    let several = scales_several_parts(doc, st, kind);
+    let FeatureKind::Scale { about, placed, .. } = kind else { return };
+    match about {
+        Some(Pick { at, placed }) => *placed = several || !matches!(at, GeoRef::Origin),
+        _ => *placed = true,
+    }
+}
+
+/// Whether the bodies of a Scale are of more than one part, or one was moved into its part from
+/// another and keeps the place it had. `st` is the model before it.
+fn scales_several_parts(doc: &solidcraft_doc::Document, st: &solidcraft_doc::ModelState, kind: &FeatureKind) -> bool {
+    let FeatureKind::Scale { bodies, body_features, .. } = kind else { return false };
+    let names = bodies.iter().map(|n| n.0.as_str()).chain(body_features.iter().flat_map(|id| st.feature_body_names(id.0)));
+    let mut parts = names.filter_map(|n| st.body(n)).map(|b| (doc.model_body_component(b), doc.model_body_offset(b)));
+    parts.next().is_some_and(|first| parts.any(|part| part != first))
 }
 
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
@@ -10722,24 +10737,31 @@ fn scale(s: &mut Session, p: &Value) -> Result<Value> {
                 Some(body) => super::construct::geo_on_body(s, Some(v), cmd, "about", &body)?,
                 None => super::construct::geo(s, Some(v), cmd, "about")?,
             };
-            let placed = scale_point_is_placed(&at);
-            Some(solidcraft_doc::ScaleAbout::Pick { at, placed })
+            Some(solidcraft_doc::ScaleAbout::Pick { at, placed: false })
         }
     };
-    add_feature(
-        s,
-        p,
-        FeatureKind::Scale {
-            bodies: bodies.into_iter().map(BodyName).collect(),
-            body_features,
-            origin: Position(origin),
-            about,
-            factor,
-            factors,
-            turn: None,
-            keeps_thread_records: false,
-        },
-    )
+    let mut kind = FeatureKind::Scale {
+        bodies: bodies.into_iter().map(BodyName).collect(),
+        body_features,
+        origin: Position(origin),
+        about,
+        placed: false,
+        factor,
+        factors,
+        turn: None,
+        keeps_thread_records: false,
+    };
+    let st = s.model.state();
+    // Without a point it scales about the origin: the design's for bodies of several parts, which
+    // have no origin in common of their own.
+    if p.get("origin").is_none_or(Value::is_null)
+        && scales_several_parts(&s.doc, &st, &kind)
+        && let FeatureKind::Scale { about: about @ None, .. } = &mut kind
+    {
+        *about = Some(solidcraft_doc::ScaleAbout::Pick { at: GeoRef::Origin, placed: true });
+    }
+    scale_as_placed(&s.doc, &st, &mut kind);
+    add_feature(s, p, kind)
 }
 
 fn delete_face(s: &mut Session, p: &Value) -> Result<Value> {

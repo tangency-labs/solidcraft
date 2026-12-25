@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/scale-of-bodies-of-two-parts-0.72.0.sc` | SolidCraft | made for the test, not from anyone's model: three pairs of boxes in two parts and three Scales, saved with SolidCraft 0.72.0 | MIT OR Apache-2.0 |

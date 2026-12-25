@@ -2565,6 +2565,12 @@ pub enum FeatureKind {
         /// What it scales about, found again on each evaluation: the bodies' centre or a pick.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         about: Option<ScaleAbout>,
+        /// The bodies are scaled as one where their parts are placed (#40872): `origin` is in the
+        /// first body's part, and the bodies' centre is that of them all as they stand. A Scale
+        /// saved without it scales each body by the same numbers in its own part, which takes bodies of
+        /// parts placed apart to other places. A pick has its own ([`ScaleAbout::Pick`]'s `placed`).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        placed: bool,
         #[walk(unitless = "Scale factor")]
         factor: Expr,
         /// Per-axis factors instead of `factor`.
@@ -6532,6 +6538,15 @@ mod opt_point_expr {
 }
 
 impl FeatureKind {
+    /// Whether this is a Scale whose bodies are scaled as one where their parts are placed, about
+    /// its point where the part of that is (`placed`, its own or its pick's).
+    pub fn scales_as_placed(&self) -> bool {
+        match self {
+            FeatureKind::Scale { about: Some(ScaleAbout::Pick { placed, .. }), .. } | FeatureKind::Scale { placed, .. } => *placed,
+            _ => false,
+        }
+    }
+
     /// A plastic part feature: a boss, lip, snap fit or rest (its result depends on the plastic
     /// rules).
     pub fn is_plastic(&self) -> bool {

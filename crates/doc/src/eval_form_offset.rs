@@ -248,6 +248,7 @@ mod tests {
             body_features: Vec::new(),
             origin: Default::default(),
             about: None,
+            placed: false,
             factor: "1.001".into(),
             factors: None,
             turn: None,

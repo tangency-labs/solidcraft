@@ -260,6 +260,14 @@ fn try_bring_external_feature(
     if affected_bodies.is_empty() {
         return None;
     }
+    // Bodies of several parts scaled as one are scaled about one point: a copy of one of the parts
+    // has not all of them, and can be without the one that point is given in.
+    if let FeatureKind::Scale { bodies, .. } = &f.kind
+        && f.kind.scales_as_placed()
+        && (comp_set.len() != 1 || bodies.iter().any(|b| !affected_bodies.contains(&b.0)))
+    {
+        return None;
+    }
 
     let (target_comp, needs_delta, require_identity) = match mode {
         KindFrameMode::BodyFrame => {

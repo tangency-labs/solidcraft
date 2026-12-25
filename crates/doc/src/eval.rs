@@ -10825,18 +10825,33 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         reads.paths.push(anchor.path.clone());
         reads.paths.push(anchor.author_path.clone());
     }
-    // A Scale about a point of a part takes it into its bodies' part: it reads where both are
-    // placed, the part of a sketch or a construction point above.
-    if let FeatureKind::Scale { bodies, body_features, about: Some(ScaleAbout::Pick { at, placed: true }), .. } = &f.kind {
-        match crate::construct::stands_on(doc, st, f.component, at) {
-            Some(crate::construct::StandsOn::Component(_)) => {}
-            Some(crate::construct::StandsOn::Body(body)) => reads.placed_body(st, &body.name),
-            None => reads.all = true,
+    // A Scale of its bodies as one where their parts are placed reads where each is from the first:
+    // its fixed point is in the first one's part, and their centre is found there. A point of a part
+    // is taken into that part too: it reads where both are placed.
+    if let FeatureKind::Scale { bodies, body_features, about, .. } = &f.kind
+        && f.kind.scales_as_placed()
+    {
+        let of_features: Vec<&str> = st.into_iter().flat_map(|st| body_features.iter().flat_map(move |id| st.feature_body_names(id.0))).collect();
+        match about {
+            Some(ScaleAbout::Pick { at, .. }) if !matches!(at, crate::construct::GeoRef::Point { .. }) => {
+                match crate::construct::stands_on(doc, st, f.component, at) {
+                    Some(crate::construct::StandsOn::Component(id)) => {
+                        reads.components.insert(id);
+                    }
+                    Some(crate::construct::StandsOn::Body(body)) => reads.placed_body(st, &body.name),
+                    None => reads.all = true,
+                }
+            }
+            _ => {
+                let first = bodies.first().map(|n| n.0.as_str()).or_else(|| of_features.first().copied());
+                frame = first.and_then(|name| st.and_then(|st| st.body(name))).map(|b| body_world(doc, b));
+            }
         }
-        for body in bodies {
-            reads.placed_body(st, body);
+        // One body alone about a point of its own reads nothing outside its part.
+        if frame.is_none() || bodies.len() + of_features.len() > 1 {
+            bodies.iter().map(|n| n.0.as_str()).chain(of_features).for_each(|body| reads.placed_body(st, body));
         }
-        reads.all |= !body_features.is_empty();
+        reads.all |= st.is_none() && !body_features.is_empty();
     }
     if let FeatureKind::Pattern { pattern: PatternKind::Rectangular { reference1, reference2, .. }, .. } = &f.kind {
         for end in reference1.iter().chain(reference2) {
@@ -36684,8 +36699,9 @@ fn converted_body(record: solidcraft_kernel::api::record::brep::Brep) -> Result<
 }
 
 /// The centre of the exact bounding box of a Scale's bodies, as the features before it leave
-/// them.
-fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crate::Mat>) -> Result<Vec3> {
+/// them. With `frame`, the bodies stand where their parts are placed and the box is that frame's;
+/// without it, each is taken in the coordinates of its own part.
+fn bodies_centre(doc: &Document, st: &ModelState, bodies: &[crate::BodyName], frame: Option<&crate::Mat>, turn: Option<&crate::Mat>) -> Result<Vec3> {
     let square = match turn {
         Some(t) => Some(crate::mat_inverse(t).ok_or_else(|| DocError::Invalid("the scale's `turn` is not a rotation".into()))?),
         None => None,
@@ -36693,8 +36709,15 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&crat
     let mut bb: Option<(Vec3, Vec3)> = None;
     for n in bodies {
         let b = st.bodies.iter().find(|b| &b.name == n).ok_or_else(|| DocError::Unknown(format!("body `{n}`")))?;
-        let x = match &square {
-            Some(m) => kernel::transform_matrix(&b.body, *m)?.exact_bounds()?,
+        // A body of a part placed apart, as `frame` has it.
+        let from = frame.map(|to| (body_world(doc, b), to)).filter(|(from, to)| from != *to);
+        let there = from.map(|(from, to)| crate::construct::frame_between(&from, to)).transpose()?;
+        let seen = match (there, square) {
+            (Some(there), Some(square)) => Some(crate::mat_mul(&square, &there)),
+            (there, square) => there.or(square),
+        };
+        let x = match seen {
+            Some(m) => kernel::transform_matrix(&b.body, m)?.exact_bounds()?,
             None => b.body.exact_bounds()?,
         };
         bb = Some(match bb {
@@ -39322,7 +39345,7 @@ fn eval_feature_kind(
         FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
             eval_finger_joint(doc, vals, f, st, bodies, *count, clearance, *inverted, edge_offset.as_ref(), warning)
         }
-        FeatureKind::Scale { bodies, body_features, origin, about, factor, factors, turn, keeps_thread_records } => {
+        FeatureKind::Scale { bodies, body_features, origin, about, placed: _, factor, factors, turn, keeps_thread_records } => {
             let resolved_bodies = resolve_body_inputs(doc, st, f, bodies, body_features, warning)?;
             if !body_features.is_empty() && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) && resolved_bodies.len() > 1 {
                 check_same_body_frame(doc, st, &resolved_bodies, "scaled")?;
@@ -39344,15 +39367,12 @@ fn eval_feature_kind(
             // The turned directions count only when the factors differ: three that are the same
             // are a uniform scale, about the same centre.
             let along = turn.as_ref().filter(|_| k != [k[0]; 3]);
-            // The frame of the first body, for a point taken from where its part is placed: the
-            // point and the directions are read there, as the command reads its vectors.
-            let first = match about {
-                Some(ScaleAbout::Pick { placed: true, .. }) => resolved_bodies.first().and_then(|n| st.body(n)).map(|b| body_world(doc, b)),
-                _ => None,
-            };
+            // The frame of the first body, for bodies scaled as one where their parts are placed:
+            // the point and the directions are read there, as the command reads its vectors.
+            let first = f.kind.scales_as_placed().then(|| resolved_bodies.first().and_then(|n| st.body(n)).map(|b| body_world(doc, b))).flatten();
             let o = match about {
                 None => origin.0,
-                Some(ScaleAbout::Centre) => bodies_centre(st, &resolved_bodies, along)?,
+                Some(ScaleAbout::Centre) => bodies_centre(doc, st, &resolved_bodies, first.as_ref(), along)?,
                 Some(ScaleAbout::Pick { at, .. }) => {
                     let ctx = crate::construct::Ctx { doc, vals, st, depth: 0, component: f.component };
                     match &first {

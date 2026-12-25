@@ -1040,8 +1040,8 @@ pub(crate) fn scale_point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
 }
 
 /// [`scale_point`] for a Scale that takes its point from where the part it is on is placed:
-/// `bodies` is the frame the scaled bodies stand in, in the design. A fixed point and the design
-/// origin stand on no part, and are read as the bodies' own.
+/// `bodies` is the frame of the first scaled body, in the design. A fixed point is on no part, and is
+/// read in that frame.
 pub(crate) fn placed_scale_point(ctx: &Ctx, g: &GeoRef, bodies: &crate::Mat) -> Result<Vec3> {
     let p = scale_point(ctx, g)?;
     let from = match stands_on(ctx.doc, Some(ctx.st), ctx.component, g) {
@@ -1060,11 +1060,12 @@ pub(crate) enum StandsOn<'a> {
     Body(&'a ModelBody),
 }
 
-/// What the point of `g` is on ([`StandsOn`]), for a feature of `component`. `None` for a fixed
-/// point and the design origin, and where the body is not found (without `st`, none is).
+/// What the point of `g` is on ([`StandsOn`]), for a feature of `component`: the design origin is on
+/// the root. `None` for a fixed point, and where the body is not found (without `st`, none is).
 pub(crate) fn stands_on<'a>(doc: &Document, st: Option<&'a ModelState>, component: u64, g: &GeoRef) -> Option<StandsOn<'a>> {
     let owner = |feature: u64| Some(StandsOn::Component(doc.feature(feature).map_or(component, |f| f.component)));
     let body = match g {
+        GeoRef::Origin => return Some(StandsOn::Component(0)),
         GeoRef::ConstructPoint { feature } => return owner(feature.0),
         GeoRef::SketchPoint { sketch, .. } | GeoRef::SketchCurve { sketch, .. } => return owner(*sketch),
         // A component's origin point, which is found as this feature's component sees it.

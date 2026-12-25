@@ -435,6 +435,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             explicit_planes(plane);
         }
         if let Some(made) = scaled {
+            // Bodies of several parts scaled about the design origin (#40872): copies moved from
+            // theirs have the point that goes with them.
+            if translate.is_some()
+                && let FeatureKind::Scale { about: Some(solidcraft_doc::ScaleAbout::Pick { at, placed: true }), .. } = &mut kind
+                && *at == GeoRef::Origin
+            {
+                *at = GeoRef::Point { p: solidcraft_doc::apply_point(&solidcraft_doc::mat_mul(&shift, &to_target), cad_values::Vec3::ZERO) };
+            }
             kind.transform_geometry_on_bodies(&m, copied_frames.get(&made).unwrap_or(&solidcraft_doc::IDENTITY));
         } else if moved {
             kind.transform_geometry(&m);
