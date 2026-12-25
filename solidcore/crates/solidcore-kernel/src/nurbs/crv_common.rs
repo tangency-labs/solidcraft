@@ -126,8 +126,13 @@ pub enum AngleType {
     Ellipse,
 }
 
-/// The sine of a quadratic segment's sweep (about 15 degrees) under which its middle control point
-/// is taken from the circle instead of from the end tangents.
+/// The sine of a quadratic segment's sweep under which its middle control point is taken from the
+/// circle instead of from the end tangents.
+///
+/// The two agree but for rounding. The intersection of the tangents is off along them by the
+/// ends' rounding over the sine of the sweep, so at this value (about 15 degrees) by four times
+/// that rounding, and without bound under it; the point from the circle is off by the rounding
+/// alone at any sweep. Over it the intersection stays, so those arcs keep their bits.
 const SHORT_ARC_SINE: f64 = 0.25;
 
 /// Point `C + r cos(a) X + r sin(a) Y` and unit tangent `-sin(a) X + cos(a) Y`.
@@ -223,7 +228,12 @@ fn quadratic_arc_min_arcs_with_work(
         // arc takes the point there: its tangents are nearly parallel, and their intersection
         // slides along them by the ends' rounding over the sweep (not upstream).
         let p1 = if det::sin(dangle) < SHORT_ARC_SINE && dtheta < 90.0 {
-            circle_pt(c, x, y, r / w1, angle - 0.5 * dangle).0
+            let (p1, _) = circle_pt(c, x, y, r / w1, angle - 0.5 * dangle);
+            // (the intersection refuses a non-finite arc itself)
+            if !p1.to_array().iter().all(|v| v.is_finite()) {
+                return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+            }
+            p1
         } else {
             let l0 = LineSeg::new(p0, t0, false);
             let l2 = LineSeg::new(p2, t2, false);
@@ -924,6 +934,39 @@ mod tests {
                     assert!((v - 1.0).abs() < 1e-9, "{atp:?} {ctp:?} {v}");
                 }
             }
+        }
+    }
+
+    /// A short arc's middle control point is not intersected, which refused these.
+    #[test]
+    fn a_non_finite_short_arc_is_rejected() {
+        let good = unit_arc(0.0, 5.0);
+        assert!(quadratic_arc_tol(&good, DEFAULT_ANGLE_TOL).is_ok());
+        let centre = |v: f64| Vec3::new(0.0, v, 0.0);
+        for bad in [
+            Arc {
+                r: f64::NAN,
+                ..good
+            },
+            Arc {
+                r: f64::INFINITY,
+                ..good
+            },
+            Arc {
+                center: centre(f64::NAN),
+                ..good
+            },
+            Arc {
+                center: centre(f64::NEG_INFINITY),
+                ..good
+            },
+        ] {
+            let e = quadratic_arc_tol(&bad, DEFAULT_ANGLE_TOL).unwrap_err();
+            assert_eq!(
+                e.nurbs_failure(),
+                Some(&NurbsFailure::Input),
+                "{bad:?}: {e}"
+            );
         }
     }
 

@@ -1,1 +1,1 @@
-boolean: a circular arc of under about 15 degrees has its middle control point on its circle to rounding, so the wall over it is its cylinder (tangency-labs/solidcore#3800)
+boolean: a circular arc of under about 15 degrees has its middle control point worked out from its circle instead of from its end tangents, so the wall over it is its cylinder (tangency-labs/solidcore#3800)
