@@ -760,6 +760,58 @@ fn default_plate() -> Session {
     s
 }
 
+/// The plate in #40693, with a 30 mm flange along y = 0.
+fn flanged_default_plate() -> Session {
+    let mut s = default_plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 30}));
+    s
+}
+
+/// The default steel's 90° bend starts 2.5 + 2.5 mm into the plate and extends
+/// one allowance toward the flange. A square cut across the end changes only x.
+fn check_plate_zone(s: &mut Session, end: f64) {
+    let f = flat(s);
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - end).abs() < 1e-7, "{f}");
+    assert_eq!(f["bends"].as_array().unwrap().len(), 1, "{f}");
+    assert!((f["bends"][0]["length"].as_f64().unwrap() - end).abs() < 1e-7, "{f}");
+    let allowance = PI / 2.0 * (2.5 + 0.44 * 2.5);
+    let zones: Vec<[f64; 4]> = serde_json::from_value(f["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1, "{f}");
+    for (got, want) in zones[0].into_iter().zip([0.0, end, 5.0 - allowance, 5.0]) {
+        assert!((got - want).abs() < 1e-7, "{got} vs {want}: {f}");
+    }
+    assert_eq!(run(s, "sheet.flat_pattern", json!({"summary": true}))["bend_zones"], f["bend_zones"]);
+}
+
+#[test]
+fn bend_zone_spans_the_uncut_plate() {
+    check_plate_zone(&mut flanged_default_plate(), 100.0);
+}
+
+#[test]
+fn bend_zone_ends_at_the_offset_face() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "solid.offset_face", json!({"faces": [[100, 30, 1]], "distance": -3}));
+    check_plate_zone(&mut s, 97.0);
+}
+
+#[test]
+fn bend_zone_ends_at_the_box_cut() {
+    let mut s = flanged_default_plate();
+    run(&mut s, "solid.box", json!({"corner": [97, -50, -50], "length": 6, "width": 160, "height": 100, "operation": "cut", "targets": ["Plate"]}));
+    check_plate_zone(&mut s, 97.0);
+}
+
+/// The base still reaches x = 200 below the notch, but the wall and its bend stop at x = 150.
+#[test]
+fn bend_zone_stops_at_a_notch_even_where_the_base_runs_on() {
+    let f = flat(&mut cut_across_the_wall());
+    assert!((f["flat_size_mm"][0].as_f64().unwrap() - 200.0).abs() < 1e-7, "{f}");
+    assert!((f["bends"][0]["length"].as_f64().unwrap() - 150.0).abs() < 1e-7, "{f}");
+    let zone = &f["bend_zones"][0];
+    assert!(zone[0].as_f64().unwrap().abs() < 1e-7 && (zone[1].as_f64().unwrap() - 150.0).abs() < 1e-7, "{f}");
+}
+
 /// A bore of radius `r`, 20 long, lying along x in the default plate from x 40 to 60 about
 /// y = 30, its axis `z` up, cut from it: what the cut says.
 fn bore(s: &mut Session, r: f64, z: f64) -> std::result::Result<Value, String> {
@@ -1077,6 +1129,27 @@ impl Flanged {
             Err(e) => panic!("{e}"),
         }
     }
+}
+
+/// A slot across the middle splits the bend line, but the zone still spans both ends.
+/// A cut across its full length leaves no zone to report between the two panels.
+#[test]
+fn bend_zone_has_one_box_for_both_stretches_and_none_when_removed() {
+    let f = Flanged::new();
+    let report = |span| {
+        let (_, sheet) = f.cut(vec![f.rect(span, [-1.0, f.width + 1.0])]);
+        super::super::surface_flat_json(&sheet).unwrap()
+    };
+    let split = report([40.0, 60.0]);
+    assert_eq!(split["bends"].as_array().unwrap().len(), 2, "{split}");
+    let zones: Vec<[f64; 4]> = serde_json::from_value(split["bend_zones"].clone()).unwrap();
+    assert_eq!(zones.len(), 1, "{split}");
+    let [x0, x1, y0, y1] = zones[0];
+    assert!(((x1 - x0).max(y1 - y0) - f.length).abs() < 1e-7, "{split}");
+
+    let removed = report([-5.0, f.length + 5.0]);
+    assert_eq!(removed["bends"], json!([]), "{removed}");
+    assert_eq!(removed["bend_zones"], json!([]), "{removed}");
 }
 
 /// A circle of radius `r` round `c`.

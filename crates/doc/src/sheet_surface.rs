@@ -16,7 +16,7 @@ use solidcraft_kernel::BoolOp;
 
 use crate::sheet::FlatWork;
 use crate::sheet_surface_cuts::{holds, near_each_other, region_holds};
-use crate::{DocError, Result};
+use crate::{DocError, Result, SurfaceSheet};
 
 /// Entry `index` of `list`, the `what` (say "face") an id read from a record or from a sheet's
 /// own lists names: [`DocError::Missing`] where the list has no such entry, never a panic.
@@ -680,6 +680,33 @@ pub(crate) fn join_pieces(pieces: &[(Piece, Region2)], work: &mut FlatWork) -> R
         })
         .collect();
     Ok(stage("joining the sheet's pieces", put_back(joined, carried, work))?.geometry)
+}
+
+impl SurfaceSheet {
+    /// One box per bend zone with material left, in bend order. A slot can split the
+    /// center line into several stretches, all within the same zone. A cut that takes
+    /// the entire zone leaves no box.
+    pub fn bend_zone_bounds(&self) -> Result<Vec<Aabb2>> {
+        let mut boxes = Vec::with_capacity(self.bends.len());
+        for bend in &self.bends {
+            // Use the same grid as the zone laid out in `pieces` so shared edges coincide.
+            let zone = on_grid(&bend.zone);
+            let reach = loop_box(&zone.outer);
+            // Keep distant pieces and holes out of the planar boolean, as in `meeting`.
+            let nearby: Vec<_> = self
+                .regions
+                .iter()
+                .filter(|r| reach.meets(&loop_box(&r.outer)))
+                .map(|r| Region2 { outer: r.outer.clone(), holes: r.holes.iter().filter(|h| reach.meets(&loop_box(h))).cloned().collect() })
+                .collect();
+            let left = solidcraft_kernel::planar_regions_boolean(&[zone], &nearby, BoolOp::Intersect, CLOSE)?;
+            let bounds = left.iter().fold(Aabb2::EMPTY, |b, r| b.union(&r.bounds()));
+            if !bounds.is_empty() {
+                boxes.push(bounds);
+            }
+        }
+        Ok(boxes)
+    }
 }
 
 /// How long (mm) an edge two pieces of the flat share must be to join them: far longer than the
