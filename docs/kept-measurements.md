@@ -1,0 +1,66 @@
+# Kept measurements
+
+A distance, a diameter or another figure that the design remembers and measures again after every change: "is the gap between pin and plate still 0.1 mm?". The design keeps what is measured, never the number, so a saved number can't be out of date.
+
+## Commands
+
+| Command | Does |
+|---|---|
+| `measurement.add` | keeps a measurement: `value`, one or two `items`, and a `name` (default: what it measures and a number, such as `Distance 1`) |
+| `measurement.list` | measures every kept measurement in the design as it is shown now; it changes nothing and adds no undo step |
+| `measurement.edit` | renames a measurement, or picks what it measures again (`items`), under the same id |
+| `measurement.delete` | takes one out of the design |
+
+Adding, editing and deleting are one undo step each. All four need no window and open no dialog, so they run the same from a script, MCP and the control channel:
+
+```json
+{"commands": [
+  {"command": "measurement.add", "params": {"name": "Pin gap", "value": "distance", "items": [
+    {"type": "face", "body": "Pin", "at": [24.9, 20, 5]},
+    {"type": "face", "body": "Plate", "at": [25, 20, 5]}
+  ]}},
+  {"command": "measurement.list", "params": {}}
+]}
+```
+
+An item is a `face`, an `edge` or a whole `body`. A face or an edge is picked by a point on it (`at`, where the design shows it) or by its `index`; which one a point lies on is decided with exact geometry. Points of a sketch, vertices, construction geometry and the faces and edges of a mesh body have no lasting name yet and are refused.
+
+## What is measured
+
+The numbers are those of `inspect.measure`.
+
+| `value` | Of | Unit |
+|---|---|---|
+| `distance` | two items: the closest distance | `mm` |
+| `center_distance` | two items: between centres or axes | `mm` |
+| `max_distance` | two items: the farthest distance | `mm` |
+| `angle` | two items, or one arc's sweep | `deg` |
+| `diameter`, `radius` | one circle, arc or round face | `mm` |
+| `length` | one edge | `mm` |
+| `area` | one face | `mm2` |
+| `volume` | one closed body | `mm3` |
+
+`exact` says whether the number was read off the exact shape. It is `false` where `inspect.measure` reads the display mesh, such as a farthest distance between flat faces or the distance from a face to a whole body: such a number is only about right. A mesh body's triangles are its exact shape. The distances also give their two ends, `from` and `to`.
+
+## Where it stands now
+
+Each measurement has a `state`, and each of its items too. Only an `ok` one has a number. Any other says `why`, and never the number it had before.
+
+- `ok`: everything was found and measured.
+- `not_now`: something it measures is not in the model now but still in the design: a feature that makes it is suppressed or behind the history marker, or another configuration is active. It comes back by itself.
+- `lost`: what made it was deleted or replaced, or its placed component was removed. `measurement.edit` with new `items` picks it again.
+- `unchecked`: it is there but could not be measured, or a newer version saved a value this one does not know.
+
+Faces, edges and bodies are found as a [review markup](review-markups.md) finds them, by the same code: by the lasting name, then by the point picked, and through a renamed or joined body. A body another feature made, given a deleted body's name, does not take over its measurements.
+
+They are looked up in the body's own component, then measured in the placement they were picked in, kept with its full path. So a moved component keeps its measurements and gives the new distance, and two placements of one component stay two things. A position not captured yet counts, as does an exploded view: the number belongs to what is shown.
+
+## What is saved
+
+`measurements` in the design, only when there are any: the `id`, the `name`, the `value` and the `items` with their body, the feature that made it, the lasting name, the point picked (in the body's own coordinates), the active configuration and the placement. At most 1,000 a design.
+
+Nothing is measured while the design is edited, only when `measurement.list` is called.
+
+## Tests
+
+`crates/engine/src/cmd/markups_tests.rs`, beside the markups that share the lookup.

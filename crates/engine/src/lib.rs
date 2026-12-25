@@ -8955,7 +8955,7 @@ impl Session {
     /// `{"error": …}`.
     pub fn measure_items(&self, items: &[Sel]) -> Value {
         let v = serde_json::to_value(items).unwrap_or(Value::Null);
-        cmd::measure_items(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
+        cmd::measure_selections(self, &v).unwrap_or_else(|e| serde_json::json!({ "error": e.to_string() }))
     }
 
     /// Run a script: a JSON array of `{"command": id, "params": {...}}` (or an object with a

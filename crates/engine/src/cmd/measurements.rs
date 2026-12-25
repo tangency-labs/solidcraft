@@ -21,7 +21,7 @@ use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
 use super::markups::{self, Found, Words};
-use super::measure_sel::{OnMesh, measured_items};
+use super::measure_sel::{OnMesh, measure_items};
 use crate::params::bad;
 use crate::schema::inspect::MeasuredItems;
 use crate::schema::measurements::{
@@ -252,7 +252,7 @@ fn measure(s: &Session, scene: &Scene, value: &str, picks: Vec<Value>) -> Result
     let cmd = "measurement.list";
     let measure: Measure =
         serde_json::from_value(Value::from(value)).map_err(|_| bad(cmd, format!("this version can't measure `{value}`: update SolidCraft")))?;
-    let (out, on_mesh) = measured_items(s, &scene.world, &Value::Array(picks))?;
+    let (out, on_mesh) = measure_items(s, &scene.world, &Value::Array(picks))?;
     let found = figure(measure, &out, on_mesh).filter(|n| n.value.is_finite());
     found.ok_or_else(|| {
         let of = match measure {

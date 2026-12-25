@@ -1221,16 +1221,16 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 
 /// `inspect.measure` with `items`: one or two selections, or three or more round ones for
 /// their spacing.
-pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
+pub(crate) fn measure_selections(s: &Session, items: &Value) -> Result<Value> {
     let st = s.world_state()?;
-    let (out, _) = measured_items(s, &st, items)?;
+    let (out, _) = measure_items(s, &st, items)?;
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() })
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }
 
-/// What [`measure_items`] answers, measured in the placed model `st`, and which of its figures
+/// What [`measure_selections`] answers, measured in the placed model `st`, and which of its figures
 /// were read off the display mesh: `measurement.list` measures many in one model.
-pub(super) fn measured_items(s: &Session, st: &solidcraft_doc::ModelState, items: &Value) -> Result<(MeasuredItems, OnMesh)> {
+pub(super) fn measure_items(s: &Session, st: &solidcraft_doc::ModelState, items: &Value) -> Result<(MeasuredItems, OnMesh)> {
     let cmd = "inspect.measure";
     let list = items.as_array().ok_or_else(|| bad(cmd, "`items` must be a list of selections"))?;
     if list.is_empty() {

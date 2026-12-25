@@ -587,7 +587,11 @@ fn a_markup_on_a_body_converted_to_sheet_metal_stays_on_it() {
 fn plate_pin_and_stop() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
-    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"}),
+    );
     run(
         &mut s,
         "solid.cylinder",
@@ -754,11 +758,7 @@ fn a_kept_measurement_follows_its_body_and_never_another_one_given_its_name() {
 
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block", "name": "Block"}));
-    run(
-        &mut s,
-        "solid.pattern.rectangular",
-        json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
-    );
+    run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     let copies: Vec<&String> = names.iter().filter(|n| *n != "Block").collect();
     assert_eq!(copies.len(), 2, "{names:?}");
