@@ -2505,8 +2505,8 @@ fn intersect3(a: I3, b: I3) -> I3 {
 type LineRoot = ([f64; 3], [[f64; 3]; 3]);
 
 /// Newton root and inverse Jacobian for `G(a, b) − mx0 − τ mu = 0`, warm-started from
-/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere or
-/// jumps to a far branch).
+/// `guess` (falling back to the grid when Newton fails, and with `near` when it leads nowhere, on
+/// an open net, or jumps to a far branch).
 fn solve_line_root(
     net: &Net,
     mx0: Vec3,
@@ -2553,8 +2553,12 @@ fn solve_line_root(
         Ok(off.is_some_and(|off| off <= net.tolerance))
     };
     let mut root = newton(start, &at, &inverse_of_columns3)?;
-    // (a start carried from a distant piece that leads nowhere is no start to carry on either)
-    if let (Some(y), true) = (root, near && carried.is_some()) {
+    // (a start carried from a distant piece that leads nowhere is no start to carry on either. Not
+    // on a net closed round its turn: the grid's point nearest the line can be the one across the
+    // turn, which the line meets too, and a wall reached to there was carried on by the whole turn's
+    // width and closed on itself no more. There the piece is left undecided and halved)
+    let closed = net.is_closed();
+    if let (Some(y), true) = (root, near && carried.is_some() && !closed) {
         if !meets(y)? {
             root = None;
         }
@@ -2582,7 +2586,7 @@ fn solve_line_root(
                         newton([a, b, (p - mx0).dot(mu)], &at, &inverse_of_columns3)?
                     {
                         let [_, _, tau_n] = near;
-                        if tau_n.abs() < tau_r.abs() && meets(near)? {
+                        if tau_n.abs() < tau_r.abs() && (closed || meets(near)?) {
                             root = Some(near);
                         }
                     }

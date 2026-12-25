@@ -560,6 +560,14 @@ fn cut_back(
     }
     let normal = normal.unitize()?;
     let tolerance = b.tolerance();
+    let held = match net::Net::of(k, net, tolerance)? {
+        None => net::Net::of_kept_sweep(k, net, tolerance)?,
+        held => held,
+    };
+    // (a net closed round its turn is followed whatever is said of its edge)
+    if held.as_ref().is_some_and(net::Net::is_closed) {
+        return Ok(true);
+    }
     let mut beside = None;
     for edgeuse in edge::edgeuses(b, e, None, None)? {
         if eu::face(b, edgeuse)? == Some(wall) {
@@ -595,10 +603,6 @@ fn cut_back(
     if torus {
         return Ok(false);
     }
-    let held = match net::Net::of(k, net, tolerance)? {
-        None => net::Net::of_kept_sweep(k, net, tolerance)?,
-        held => held,
-    };
     held.map_or(Ok(false), |held| held.runs_one_way(normal))
 }
 

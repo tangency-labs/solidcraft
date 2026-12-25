@@ -263,3 +263,40 @@ fn a_second_move_under_a_smaller_lip_keeps_it() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+/// Full turns of a bulging wall, the flat end moved out and then the round wall in (#36371): the search
+/// for how far the wall must carry on met it across the turn, so that it was carried on by its own
+/// width and the second move was refused, "its surface opens across its seam". 0.72.0 builds them:
+/// 270.3026, 5258.5512, 8077.9286 and 35190.5726 mm³. The volumes are pi times the integral of the
+/// radius squared along the wall's circle, smaller by the second move, over the longer height.
+#[test]
+fn a_full_turns_wall_moves_in_after_its_end_moved_out() {
+    for (arc, out, inward, command) in [
+        ([3.708, 4.497, 3.73, 4.99], 0.199, 0.1497, "solid.offset_face"),
+        ([10.964, 13.593, 12.14, 10.232], 0.3904, 0.307, "solid.transform_face"),
+        ([11.315, 14.216, 9.972, 15.396], 1.0853, 0.4619, "solid.offset_face"),
+        ([22.931, 25.366, 22.404, 18.311], 1.5104, 0.5493, "solid.offset_face"),
+    ] {
+        let mut s = revolved(arc, 360.0);
+        let [r0, rm, r1, h]: [f64; 4] = arc;
+        let whole = volume(&mut s);
+        assert!((whole - below(arc, 360.0, 0.0)).abs() < 1e-6 * whole, "{arc:?}: {whole}");
+        let end = json!([-r0 / 4.0, 0, 0]);
+        let params =
+            if command == "solid.offset_face" { json!({"faces": [end], "distance": out}) } else { json!({"face": end, "translate": [0, 0, -out]}) };
+        run(&mut s, command, params);
+        run(&mut s, "solid.offset_face", json!({"faces": [[-rm, 0, h / 2.0]], "distance": -inward}));
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{arc:?}: {:?}", s.model.results);
+        // the wall's circle: its centre's depth and distance from the axis, and its radius
+        let (ax, ay, bx, by) = (rm - r0, h / 2.0, r1 - r0, h);
+        let d = 2.0 * (ax * by - ay * bx);
+        let (a, b) = (ax * ax + ay * ay, bx * bx + by * by);
+        let (cx, cy) = ((by * a - ay * b) / d, (ax * b - bx * a) / d);
+        let radius = (cx * cx + cy * cy).sqrt() - inward;
+        let at = |depth: f64| r0 + cx + (radius * radius - (depth - cy) * (depth - cy)).sqrt();
+        // the same circle through the moved wall's ends and middle, from the end's new place
+        let moved = [at(-out), at((h - out) / 2.0), at(h), h + out];
+        let (volume, want) = (volume(&mut s), below(moved, 360.0, 0.0));
+        assert!((volume - want).abs() < 1e-6 * want, "{arc:?}: {volume} against {want}");
+    }
+}
