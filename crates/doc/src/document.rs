@@ -155,6 +155,12 @@ pub enum PlaneRef {
         /// reference: use its XZ instead whenever the current axis is square to XY.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         auto_base: bool,
+        /// `line` is a sketch line, and the plane turns about it the way it is drawn (`true`) or the
+        /// other way (`false`): whichever it was made with, so the plane keeps its tilt as the line
+        /// turns (#38476). Absent in older designs, where the way is read from the line's direction
+        /// on each evaluation ([`crate::construct::canonical_dir`]) and changes as it passes 135°.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        along_line: Option<bool>,
     },
     /// A construction plane feature (by id).
     Construction {
@@ -342,6 +348,51 @@ pub enum ProfileSel {
     /// finds its region and a curve pick its curves after a parameter change. An entry is a
     /// selection of one profile and never a mixed list itself; the profiles come in entry order.
     Mixed { picks: Vec<ProfileSel> },
+}
+
+/// A planar 3D loop of a sketch by the curves of its outer boundary.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct Loop3d {
+    /// The sketch and the index in `profiles_3d` these curves were saved for. A release that does
+    /// not know the curves keeps them unread when it gives the patch another loop, or a loop of
+    /// another sketch: they don't hold for that one.
+    pub sketch: SketchId,
+    pub index: usize,
+    /// The boundary's curve ids, each once, sorted.
+    pub curves: Vec<String>,
+    /// Which one it is among the sketch's loops bounded by exactly these curves, in their order (a
+    /// single curve that crosses itself bounds several).
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub nth: usize,
+    /// Another loop of the sketch was bounded by these curves too, by some of them alone, or by all
+    /// of them and more, when they were saved: having them all, or only them, does not make a loop
+    /// this one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exact: bool,
+    /// The highest number a curve of the sketch had when these were saved, by the letters before
+    /// it (`w` → 4 for `w1` to `w4`): a curve numbered higher was drawn after.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub last: std::collections::BTreeMap<String, u64>,
+}
+
+impl Loop3d {
+    /// Whether these curves were saved for the loop at `index` of `sketch`.
+    pub fn names(&self, sketch: u64, index: usize) -> bool {
+        self.sketch.0 == sketch && self.index == index
+    }
+
+    /// Whether the curve `id` was drawn after these were saved. `false` where its id can't tell.
+    pub fn is_newer(&self, id: &str) -> bool {
+        numbered_id(id).is_some_and(|(letters, n)| self.last.get(letters).is_none_or(|last| n > *last))
+    }
+}
+
+/// A curve id the sketch numbered itself, as its letters and its number (`w12` → `w`, 12).
+pub(crate) fn numbered_id(id: &str) -> Option<(&str, u64)> {
+    let letters = id.trim_end_matches(|c: char| c.is_ascii_digit());
+    let n = id.strip_prefix(letters)?.parse().ok()?;
+    (!letters.is_empty() && letters.chars().all(|c| c.is_ascii_alphabetic())).then_some((letters, n))
 }
 
 impl ProfileSel {
@@ -1382,6 +1433,16 @@ impl<'de> Deserialize<'de> for FlangeEdge {
     }
 }
 
+/// A stored Align allows either world travel or source-local frame movement.
+/// Preserve the original array for world travel. Older readers cannot evaluate
+/// the frame form as a normal-only alignment, so they keep the feature unread.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(untagged)]
+pub enum AlignAxes {
+    World(Vec<Dir>),
+    Frame { match_axes: [bool; 6] },
+}
+
 /// One side of an Align by frames (#6257): an origin and a z direction, found again from the
 /// geometry each time the design is evaluated, so the bodies follow it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
@@ -1396,6 +1457,27 @@ pub enum AlignFrame {
 }
 
 impl AlignFrame {
+    /// Apply identical placement rules to saved body features and one-shot occurrence moves.
+    pub fn motion(from: &crate::Mat, to: &crate::Mat, flip: bool, angle: f64, enabled: [bool; 6]) -> Result<crate::Mat> {
+        if !enabled.contains(&true) {
+            return Err(DocError::Invalid("Enable at least one local move or turn".into()));
+        }
+        cad_geom::affine::match_frames(from, to, flip, angle, enabled)
+            .map_err(|_| DocError::Invalid("No unique alignment with these frame directions. Check the picks or enable another turn.".into()))
+    }
+
+    /// All three directions of an oriented pick. A sketch supplies its own
+    /// in-plane axes, including when its plane is later repositioned.
+    pub fn placement(&self, doc: &Document, st: &crate::ModelState) -> Result<crate::Mat> {
+        let id = match self {
+            Self::Origin { origin } => return crate::joints::resolve_for_align(doc, st, origin, false),
+            Self::SketchPoint { sketch, .. } | Self::SketchCurve { sketch, .. } => sketch.0,
+        };
+        let (p, z) = self.resolve(doc, st)?;
+        let plane = st.sketch(id).ok_or_else(|| DocError::Unknown(format!("sketch {id}")))?.plane;
+        crate::joints::frame_of(p, z, Some(plane.x)).ok_or_else(|| DocError::Invalid("Align needs a valid sketch plane".into()))
+    }
+
     /// The frame's origin and unit z in the model state `st` (its component's coordinates).
     pub fn resolve(&self, doc: &Document, st: &crate::ModelState) -> Result<(Vec3, Vec3)> {
         let sketch = |id: &SketchId| st.sketch(id.0).ok_or_else(|| DocError::Unknown(format!("sketch {id}")));
@@ -1447,6 +1529,10 @@ impl FoldSide {
         }
     }
 }
+
+/// Unstitch's refusal of both `faces` and `edges`: which comes first is not said (a face picked may
+/// lie in a set of faces an edge cuts off).
+pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or edges to open, not both";
 
 /// Feature definitions.
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
@@ -2250,6 +2336,13 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// An end above g0 between two circles leaves at speeds measured between points on them
+        /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
+        /// loft saved before: its speeds are its control points', which crease it at the quarters,
+        /// so its shape stays as it was (`format/pending/loft-measured-ends.rs`), whatever an edit
+        /// changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_ends: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -2393,11 +2486,11 @@ pub enum FeatureKind {
         #[walk(picks_faces)]
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_faces: Vec<Position>,
-        /// With `tool_sheet` `body`: more surface bodies that cut, each whole and as it is, after
+        /// With `tool_sheet` `body`: more bodies that cut, each whole and as it is, after
         /// the tool's body (#13303). Each cuts the pieces it crosses.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_bodies: Vec<BodyName>,
-        /// With `tool_sheet` `body`: upstream features whose live surface bodies cut alongside
+        /// With `tool_sheet` `body`: upstream features whose live bodies cut alongside
         /// `tool` and `tool_bodies`, each whole and as it is.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_body_features: Vec<FeatureId>,
@@ -2474,6 +2567,11 @@ pub enum FeatureKind {
         /// splits leave it off.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         drawn_polylines: bool,
+        /// With `sketch`: each spline cuts flat faces as one edge where it can, not one per
+        /// span. Off in designs saved before this, so that what is built on a span's edge or
+        /// face still finds it; new splits turn it on, and an edit keeps what the split had.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole_curves: bool,
         /// With 3D curves and no `direction`: a closed curve lying on the faces cuts them
         /// everywhere its sweep meets them (the far side of a cylinder too), not along itself
         /// only. Only designs saved before that set it, so they rebuild as they were saved; new
@@ -3004,11 +3102,10 @@ pub enum FeatureKind {
         /// bodies follow. Replaces `to`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         to_plane: Option<PlaneRef>,
-        /// Point-to-point alignment: the directions the offset moves along (the chosen world
-        /// X/Y/Z axes in the frame of the bodies being moved). `None`: all three axes, the
-        /// offset in full.
+        /// Chosen world directions for a point move, or six source-local switches
+        /// (translations then turns in X/Y/Z order) for matching complete frames.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        axes: Option<Vec<Dir>>,
+        axes: Option<AlignAxes>,
         /// A frame on the bodies (#6257), found again on every evaluation: its origin and z are
         /// the `from` point and normal. Replaces `from`, `from_normal` and `from_plane`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4017,6 +4114,11 @@ pub enum FeatureKind {
         /// patched in the plane it lies in (#741).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profiles_3d: Vec<usize>,
+        /// What each of `profiles_3d` is bounded by, in the same order: the loop is found again by
+        /// these curves on every evaluation, whatever its index has become (#36913). Empty in
+        /// designs saved before, which go by the index until the patch is edited.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        loops_3d: Vec<Loop3d>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4037,7 +4139,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         shown_pick: bool,
     },
-    /// Surface bodies sewn along shared edges into the first one (a solid when they close).
+    /// Surface bodies sewn along shared edges into the first one (a solid when they close, unless
+    /// `stays_surface`).
     Stitch {
         bodies: Vec<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -4048,6 +4151,11 @@ pub enum FeatureKind {
         /// Whether an open sheet is the intended result; does not change what gets sewn.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         allow_open: bool,
+        /// A result whose shells close stays a closed surface body, to be trimmed and matched
+        /// further, until a Stitch without it makes it a solid. Unset (and in designs saved before
+        /// it), a result that closes is a solid.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        stays_surface: bool,
         /// Source-scoped refined Form seam. Ordinary Stitch has no seam record.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         form_seam: Option<Box<crate::forms::RefinedWeldSeam>>,
@@ -4100,10 +4208,15 @@ pub enum FeatureKind {
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
+    /// With `edges` (and no `faces`), the body is opened along the edges at those points instead:
+    /// each an open edge of every face it bounded, the faces one body unless the cuts separate
+    /// them (each set cut off a surface body of its own). Designs saved before have none.
     Unstitch {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<Position>,
     },
     /// A surface body with the faces at `faces` (every face when empty) turned over.
     ReverseNormal {
@@ -4220,6 +4333,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// `stays_surface` is followed along a body's edges (`path_body`) too (#36288). Sweeps
+        /// saved before it say `stays_surface` there and made a solid of a result that closes
+        /// all the same: without this they still do, so what is built on them keeps its result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge_path_stays: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.
@@ -4289,6 +4407,13 @@ pub enum FeatureKind {
         /// anew has it.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         measured_spacing: bool,
+        /// An end above g0 between two circles leaves at speeds measured between points on them
+        /// (#38055), as in every loft made since, so about one axis the loft is round. Off in a
+        /// loft saved before: its speeds are its control points', which crease it at the quarters,
+        /// so its shape stays as it was (`format/pending/loft-measured-ends.rs`), whatever an edit
+        /// changes: only a loft made anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_ends: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
@@ -4660,7 +4785,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
     },
-    /// A surface body of one face trimmed back from its edges by `distance` measured along the
+    /// A surface body trimmed back from its outline by `distance` measured along the
     /// face, the surface unchanged (#34969): what is left is the region of the face at least
     /// that far from every edge (an outline offset inwards, rounded where the face turns in),
     /// the regions `keep` points (in the body's own frame) lie in.
@@ -4770,6 +4895,13 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
+        /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
+        /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
+        /// then goes about that centre, where the earlier steps leave the bodies, plus this.
+        /// `origin` is where it was when made. Older moves have none and turn about `origin`
+        /// (`format/pending/move-follows-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows_bodies: Option<[f64; 3]>,
     },
     /// A non-parametric base feature: bodies imported from a STEP file, or from a file read
     /// through cadmpeg as B-rep records. The STEP text or the records are kept in the design
@@ -5383,6 +5515,11 @@ pub struct TrimCurves {
     /// the sketch lies. `direction` then has no say.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub face_normal: bool,
+    /// Each spline cuts a flat sheet as one edge where it can, not one per span. Off in designs
+    /// saved before this, so that what is built on a span's edge or face still finds it; new
+    /// trims turn it on, and an edit keeps what the trim had.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub whole_curves: bool,
 }
 
 /// What of the tool body cuts in a Split Body by a face (#9305).
@@ -5909,6 +6046,10 @@ pub struct CoilSizing {
 impl crate::walk::Walk for CoilSizing {}
 
 fn is_zero_i8(v: &i8) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 
@@ -7318,6 +7459,9 @@ pub struct Feature {
     /// design opens; one that could not be stays here and is read the old way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub old_cap_names: Vec<String>,
+    /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sheet_faces: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7640,8 +7784,12 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
-        let sources = bodies.len();
+        // A feature mirror has a layout only when it left a buried rib copy out.
+        let (sources, join) = match &self.kind {
+            FeatureKind::Pattern { bodies, join, .. } => (bodies.len(), *join),
+            FeatureKind::Mirror { .. } => (0, false),
+            _ => return None,
+        };
         if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
@@ -7661,7 +7809,7 @@ impl Feature {
                 .collect();
             // Fewer names than places were stored for a Join's pieces one after another, so none of
             // them is a skipped copy's (#36370).
-            if *join && !self.pattern_names_by_place && self.body_names.len() < copies {
+            if join && !self.pattern_names_by_place && self.body_names.len() < copies {
                 names.iter_mut().for_each(String::clear);
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
@@ -8102,6 +8250,11 @@ pub struct Document {
     /// be done, so a later open does it; ignored by equality.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub pieces_named_before: bool,
+    /// The build that saved this design stores the name of a join's piece with each new step, but left older steps
+    /// of some designs without one and asked nothing (#38829): such a step's pieces may have the wrong names in the
+    /// saved model too. Never saved; ignored by equality.
+    #[serde(skip)]
+    pub pieces_never_asked: bool,
     /// The joins that keep pieces which only touch in one body because an older build saved them so
     /// (#37253), by feature id: set with their [`Feature::touching`] as the design opens, and
     /// taken out when that is changed. One the user asked for one body is not among them. It changes no
@@ -8248,6 +8401,12 @@ pub struct Document {
     /// shows its look, as on any body ([`Self::material_from_file`]).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub file_materials: std::collections::BTreeMap<String, String>,
+    /// Per face of a body kept as it was saved (by its name there) that something is on, the face
+    /// of the rebuilt body it is, as that body was before any edit of the features behind the kept
+    /// one: written by a save after such an edit, when only the session still knows that body
+    /// ([`crate::face_anchor::KeptFace`]).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub kept_faces: std::collections::BTreeMap<String, crate::face_anchor::KeptFace>,
     /// The flat face per body (by body name) that a slicer export lays on the print bed.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub print_faces: std::collections::BTreeMap<String, crate::config::ConfigFaceTarget>,
@@ -8947,6 +9106,7 @@ impl Document {
             load_warnings: Vec::new(),
             faces_renumbered: false,
             pieces_named_before: false,
+            pieces_never_asked: false,
             joins_saved_as_one: Default::default(),
             body_name_log: BodyNameLog::default(),
             newer_file: None,
@@ -8989,6 +9149,7 @@ impl Document {
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
             massless_bodies: Default::default(),
+            kept_faces: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -9436,6 +9597,7 @@ impl Document {
             load_warnings,
             faces_renumbered: _,
             pieces_named_before: _,
+            pieces_never_asked: _,
             // Set with the joins' `touching`, which `features` compares.
             joins_saved_as_one: _,
             // which parts the built beads touch: read from the beads, never an edit
@@ -9478,6 +9640,7 @@ impl Document {
             param_comments,
             materials,
             file_materials,
+            kept_faces,
             print_faces,
             plugin_screens,
             collision_shapes,
@@ -9571,6 +9734,7 @@ impl Document {
             && *param_comments == other.param_comments
             && *materials == other.materials
             && *file_materials == other.file_materials
+            && *kept_faces == other.kept_faces
             && *print_faces == other.print_faces
             && *plugin_screens == other.plugin_screens
             && *collision_shapes == other.collision_shapes
@@ -10605,6 +10769,7 @@ impl Document {
             plain_face_names: false,
             piece_face_names: false,
             old_cap_names: Vec::new(),
+            require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
@@ -11161,13 +11326,13 @@ impl Document {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 Ok(b.offset(length(distance)?))
             }
-            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base } => {
+            PlaneRef::AtAngle { base, axis_origin, axis_dir, angle, line, direction_only, pivot, through_axis, auto_base, along_line } => {
                 let b = self.resolve_plane_in(vals, base, depth + 1, component, st)?;
                 let a = Self::eval_in(vals, angle, Kind::Angle)?;
                 let (axis_origin, axis_dir) = match line {
                     Some(g) => {
                         let st = st.ok_or_else(|| DocError::Invalid("this plane is built from the model: evaluate first".into()))?;
-                        crate::construct::model_axis_in(Some(self), st, g, component)?
+                        crate::construct::turning_axis_in(self, st, g, component, *along_line)?
                     }
                     None => {
                         let [x, y, z] = axis_origin;
