@@ -188,3 +188,44 @@ fn a_split_bevel_0_71_0_gave_one_round_gets_both_when_its_design_is_opened() {
     let want = 7583.37553771163;
     assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
 }
+
+/// The volumes by hand of a 100 x 100 x 10 plate with one top edge rounded by more than its height, for
+/// each radius: the ball touches the top and the bottom edge, as #30466 asks. 100 mm of the section less
+/// what is between the arc, the top and the side.
+const PAST_THE_SIDE: [(f64, f64); 2] = [(30.0, 93126.73062556106), (90.0, 86577.02983158565)];
+
+/// #39728: a line across the plate cuts the bottom edge, or both edges, in two. The round ends on the
+/// bottom edge as without the line; it was rolled on past it and took more than half the plate.
+#[test]
+fn a_round_past_a_side_with_a_line_across_it_ends_on_the_far_edge() {
+    let (bottom, side, top, back) = ([50, 20, 0], [0, 20, 5], [50, 20, 10], [100, 20, 5]);
+    for (radius, want) in PAST_THE_SIDE {
+        for lines in [&[][..], &[bottom], &[bottom, side], &[bottom, side, top, back]] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 10, "body_name": "Plate"}));
+            for face in lines {
+                run(&mut s, "solid.split_face", json!({"faces": [face], "body": "Plate", "plane": {"origin": [0, 40, 0], "normal": [0, 1, 0]}}));
+            }
+            run(&mut s, "solid.fillet", json!({"edges": [[0, 20, 10]], "radius": radius}));
+            assert!(rel(volume(&mut s), want) < 1e-9, "radius {radius}, {} lines: {} vs {want}", lines.len(), volume(&mut s));
+        }
+    }
+}
+
+/// #39728: `fillet-split-plate-rolled-past-0.71.0.sc`, saved by SolidCraft 0.71.0, is the plate above with
+/// all four lines at radius 90. It opens as saved, the note says Plate came out differently, and Undo
+/// shows the round that ends on the bottom edge.
+#[test]
+fn a_split_plate_0_71_0_rounded_past_its_side_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-split-plate-rolled-past-0.71.0.sc");
+    let saved = 37808.086087762276;
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "shown as 0.71.0 saved it at first: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently"), "{said}");
+    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    let (_, want) = PAST_THE_SIDE[1];
+    assert!(rel(volume(&mut s), want) < 1e-9, "{} vs {want}", volume(&mut s));
+}
