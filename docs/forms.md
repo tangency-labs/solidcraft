@@ -706,6 +706,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
 | `form.edit` | Reopen a saved Form feature |
 | `form.blend.import`, `form.blend.export` | Blender interchange |
+| `form.mesh.import` | Open OBJ, STL or 3MF meshes as editable cages |
 
 Consult each command's input/output schema for exact parameters and limits.
 Blender import reads bounded mesh cages, units, supported object transforms,
@@ -715,6 +716,40 @@ applying modifiers. Animated keys and unsupported objects are reported.
 Cage export retains editable quads and subdivision settings. Export with `surface: true`
 writes evaluated CAD triangle meshes without a subdivision modifier; evaluating
 an active Form for export does not finish or mutate the live editor.
+
+Mesh import (`form.mesh.import`, **Import mesh…** beside **Import .blend…**)
+opens each mesh of an OBJ, STL or 3MF file as an editable cage, staged like a
+Blender import: Finish saves the Forms, Cancel discards them. An OBJ object or
+group is one Form, and its faces keep the corners the file gives them: quads
+stay quads, and a face of five or more corners stays one face. STL and 3MF files
+hold only triangles, so each triangle becomes a triangle face; nothing joins
+them into quads. Corners closer than the weld distance of a mesh export (a
+millionth of the mesh's size) are merged, so the separate corners of an STL's
+triangles become shared points. Nothing else is changed: in an OBJ or 3MF the
+number of corners joined is reported, a face that loses a corner that way is
+reported, a face left with fewer than three corners is left out and reported,
+and a face that comes back to a corner it already passed refuses its mesh.
+Points no face uses (`v` lines of an OBJ without a face) are left out. STL and
+OBJ coordinates are millimetres unless `units` names another unit (the app asks,
+as it does for a mesh import); a 3MF file states its own. The cage then has to
+be one a Form can edit: every edge on one or two faces, all faces wound the same
+way, every corner on one fan of faces and at most 64 faces at one corner, faces
+of 3 to 32 corners, coordinates within 100000 mm, at most 40000 points and 30000
+faces. A mesh that is not is left out and named with the reason; what the reader
+skipped in the file (lines, points, unreadable faces) is reported the same way.
+Meshes of one name are numbered (`Clip`, `Clip (2)`), and a file of more than 16
+meshes needs `objects` to name the ones to open; the panel cannot pick meshes by
+name. A closed mesh with a second shell inside it, wound inwards, finishes to
+one body with a cavity. Mesh files carry no creases or subdivision level: the
+cage opens with none, at level 2 or the highest level that fits the preview
+budget. The file is read whole first, up to 256 MiB and within the limits its
+format has in a mesh import; the limits of a cage and of one import are checked
+only after that.
+
+Triangle faces smooth unevenly, and these tools take only four-sided faces:
+Insert Point, Insert Edge and Insert Edge Loop, Weld, Unweld, Match boundary,
+Thicken, local refinement and .blend cage export. Use an OBJ with four-sided
+faces where you can; after an import of triangles only, the app says so.
 
 ## Known gaps and review boundaries
 
@@ -775,6 +810,13 @@ an active Form for export does not finish or mutate the live editor.
   operation.
 - Blender interchange covers a subset of the evaluator. Animated keys and
   unsupported modifiers or transforms require a cage evaluated in Blender.
+- Mesh import keeps triangles as triangles: a dense triangle mesh gives a
+  dense, irregular cage, and there is no option yet to join triangle pairs
+  into quads. Corners are merged and nothing else. A corner lying on another
+  face's side (a T-junction) is not joined to it: a closed mesh keeps a slit
+  there, an opening of no width, and a sheet where that leaves a corner on two
+  fans of faces is refused. Two pieces meeting on a whole face are refused,
+  not merged.
 - Earlier browser checks covered primitive creation, surface selection, insertion,
   scaling, extrusion, draft recovery and source-only reopening on WebGPU and
   WebGL. Fresh checks are required after integration; those earlier cases do not

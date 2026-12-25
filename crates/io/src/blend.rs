@@ -7,10 +7,14 @@ use std::io::Read;
 
 mod dna;
 mod mesh;
+pub(crate) use mesh::compact;
 mod write;
 
 pub const MAX_BLEND_BYTES: usize = 256 << 20;
 const SUBSURF_USE_CREASE: u64 = 1 << 4;
+/// Most control points and faces of all the cages one import opens together.
+pub(crate) const MAX_TOTAL_POINTS: usize = 200_000;
+pub(crate) const MAX_TOTAL_FACES: usize = 150_000;
 
 #[derive(Clone, Debug)]
 pub struct Object {

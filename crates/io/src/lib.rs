@@ -25,6 +25,7 @@ mod dxf_out;
 mod e57;
 mod excellon;
 pub mod export_stamp;
+pub mod form_mesh;
 pub mod formats;
 mod gerber;
 mod gerber_area;
@@ -3009,6 +3010,7 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
         corner_normals: Vec::new(),
         // Export writes triangles; a fan diagonal is a reader's mark on a polygon's split.
         fan_diagonals: Vec::new(),
+        polygons: Vec::new(),
     };
     Ok((object, clean, notes))
 }
@@ -3503,6 +3505,20 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
         }
     }
     Ok((tris, left_out))
+}
+
+/// An STL file as one mesh named after `file`, every triangle with corners of its own, and the
+/// warnings for what was left out.
+pub(crate) fn stl_mesh_object(bytes: &[u8], file: &str) -> Result<(MeshObject, Vec<String>)> {
+    let (facets, left_out) = read_stl_counting(bytes)?;
+    if facets.is_empty() {
+        return Err(IoError::Invalid("STL has no triangles".into()));
+    }
+    let positions: Vec<Vec3> = facets.iter().flatten().map(|v| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64)).collect();
+    let n = u32::try_from(facets.len()).map_err(|_| IoError::Invalid("STL too large".into()))?;
+    drop(facets);
+    let triangles = (0..n).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
+    Ok((MeshObject { name: mesh_stem(file), positions, triangles, ..Default::default() }, left_out.warnings()))
 }
 
 /// Whether some line of `text` starts with the word `facet`, in any case.

@@ -76,6 +76,10 @@ pub struct MeshObject {
     /// them out of the drawn edges; the 3MF writer leaves them out (a triangle file has
     /// nothing to mark).
     pub fan_diagonals: Vec<[u32; 2]>,
+    /// Each face as the file has it, its corners in order, when the reader was asked for them
+    /// (an OBJ read as Forms, [`crate::form_mesh`]); empty otherwise. The triangles are those
+    /// faces split up.
+    pub polygons: Vec<Vec<u32>>,
 }
 
 impl MeshObject {

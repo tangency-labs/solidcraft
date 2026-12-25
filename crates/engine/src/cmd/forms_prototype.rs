@@ -12,6 +12,7 @@ mod blend;
 mod extrude;
 #[cfg(test)]
 mod freeze_tests;
+mod mesh;
 mod pipe;
 mod pull;
 mod refined_weld;
@@ -52,6 +53,7 @@ const PIPE: TypedContract<params::Pipe> = TypedContract::new();
 const EXTRUDE: TypedContract<params::Extrude> = TypedContract::new();
 const BLEND_IMPORT: TypedContract<params::BlendImport> = TypedContract::new();
 const BLEND_EXPORT: TypedContract<params::BlendExport> = TypedContract::new();
+const MESH_IMPORT: TypedContract<params::MeshImport> = TypedContract::new();
 
 /// The Form editor's state, as `Form::inspect` gives it: the reply of the commands whose notes end
 /// with it.
@@ -67,6 +69,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.blend.import","Import Blender Forms",crate::checked!("form.blend.import",blend::import)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&BLEND_IMPORT).output(output_schema_for::<params::BlendReply>)
         .params("path: .blend file; objects?: exact names (default all supported mesh objects, maximum 16). Open editable cages with units, transforms and creases; Finish saves staged Forms, Cancel discards the import. Unsupported objects are reported."),
+    CommandSpec::new("form.mesh.import","Import Mesh as Form",crate::checked!("form.mesh.import",mesh::import)).icon("edit").at("SURFACE","FORMS")
+        .noundo().doc_only().contract(&MESH_IMPORT).output(output_schema_for::<params::BlendReply>)
+        .params("path: .obj, .stl or .3mf file; objects?: exact mesh names (default all, maximum 16); units?: mm|cm|m|in|ft for STL and OBJ (mm). Open each mesh as an editable cage: OBJ faces keep their corners, each STL or 3MF triangle is a face, corners within the export weld distance are merged; for OBJ and 3MF the joins are reported, and so is every face that loses a corner that way. Meshes of one name are numbered (`Clip (2)`). A mesh that is not a manifold, consistently wound cage within budget is reported by name and left out. Finish saves staged Forms, Cancel discards the import."),
     CommandSpec::new("form.blend.export","Export Blender Forms",crate::checked!("form.blend.export",blend::export)).icon("edit").at("SURFACE","FORMS")
         .noundo().doc_only().contract(&BLEND_EXPORT).output(output_schema_for::<params::BlendReply>)
         .params("path: .blend destination; surface?: false (editable quad cages with subdivision and creases) or true (evaluated CAD triangle meshes, no subdivision modifier); features?: saved feature ids (cages require Forms); name?: current editor object name; tolerance?, operation?, targets?: active Form fitting/Finish options. Default: current editor and staged Forms, otherwise saved Forms for cages or current bodies for surfaces. Export never finishes the live editor."),
@@ -2447,6 +2452,181 @@ mod tests {
         std::fs::remove_file(&destination).unwrap();
         let _ = std::fs::remove_file(folder.join("export.blend.bak"));
         std::fs::remove_dir(folder).unwrap();
+    }
+    /// A sheet of 44 by 44 quads: 1936 faces, 7744 at level 1 and 30976 at level 2, more than the
+    /// 30000 a preview may have. It opens at level 1, and the reply says so; the part staged
+    /// beside it keeps its level 2.
+    #[test]
+    fn an_import_replies_with_the_level_its_first_form_opens_at() {
+        let folder = std::env::temp_dir().join(format!(
+            "solidcraft-form-level-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        let mut text = String::from("o Sheet\n");
+        for i in 0..45 * 45 {
+            text.push_str(&format!("v {} {} 0\n", i % 45, i / 45));
+        }
+        for i in (0..44 * 45).filter(|i| i % 45 != 44) {
+            text.push_str(&format!("f {} {} {} {}\n", i + 1, i + 2, i + 47, i + 46));
+        }
+        text.push_str("o Tile\nv 60 0 0\nv 61 0 0\nv 61 1 0\nv 60 1 0\nf 2026 2027 2028 2029\n");
+        let cages = solidcraft_io::form_mesh::read(text.as_bytes(), "sheet.obj", 1.0, &[]).unwrap().objects;
+        let (obj, blend) = (folder.join("sheet.obj"), folder.join("sheet.blend"));
+        std::fs::write(&obj, text).unwrap();
+        std::fs::write(&blend, solidcraft_io::blend::write(&cages).unwrap()).unwrap();
+        for (command, path) in [("form.mesh.import", obj), ("form.blend.import", blend)] {
+            let mut s = Session::default();
+            let reply = s.execute(command, &json!({"path":path})).unwrap();
+            let expected = json!([{"name":"Sheet","points":2025,"faces":1936,"levels":1},{"name":"Tile","points":4,"faces":1,"levels":2}]);
+            assert_eq!(reply["objects"], expected, "{command}");
+            assert_eq!(s.forms_prototype.as_ref().unwrap().levels, 1, "{command}");
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    #[test]
+    fn mesh_import_stages_obj_polygons_and_stl_triangles_as_forms_that_finish() {
+        let folder = std::env::temp_dir().join(format!(
+            "solidcraft-form-mesh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        // A quad box and a pyramid (a quad base and four triangles), as an OBJ draws them.
+        let obj = folder.join("cages.obj");
+        std::fs::write(
+            &obj,
+            "o Box\nv 0 0 0\nv 8 0 0\nv 8 8 0\nv 0 8 0\nv 0 0 8\nv 8 0 8\nv 8 8 8\nv 0 8 8\n\
+             f 1 4 3 2\nf 5 6 7 8\nf 1 2 6 5\nf 2 3 7 6\nf 3 4 8 7\nf 4 1 5 8\n\
+             o Pyramid\nv 20 0 0\nv 28 0 0\nv 28 8 0\nv 20 8 0\nv 24 4 6\nf 9 12 11 10\nf 9 10 13\nf 10 11 13\nf 11 12 13\nf 12 9 13\n",
+        )
+        .unwrap();
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"size":10,"segments":[1,1,1]})).unwrap();
+        let original = s.forms_prototype.as_ref().unwrap().cage.clone();
+        let reply = s.execute("form.mesh.import", &json!({"path":obj})).unwrap();
+        assert_eq!(reply["objects"], json!([{"name":"Box","points":8,"faces":6,"levels":2},{"name":"Pyramid","points":5,"faces":5,"levels":2}]));
+        assert_eq!(reply["rejected"], json!([]));
+        let form = s.forms_prototype.as_ref().unwrap();
+        assert!(form.cage.faces.iter().all(|f| f.len() == 4), "the OBJ's quads stay quads");
+        assert_eq!(form.imported.as_ref().unwrap().object, "Box");
+        assert_eq!(form.parts.len(), 1);
+        assert!(s.doc.features.is_empty());
+        s.execute("form.prototype.undo", &json!({})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().cage, original);
+        s.execute("form.prototype.redo", &json!({})).unwrap();
+        // Staged objects are finished or cancelled before another import.
+        assert!(s.execute("form.mesh.import", &json!({"path":obj})).is_err());
+        s.execute("form.prototype.finish_options", &json!({"tolerance":"0.05 mm"})).unwrap();
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.features.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["Box", "Pyramid"]);
+        for f in &s.doc.features {
+            assert!(s.model.result(f.id).unwrap().error.is_none(), "{}", f.name);
+        }
+        // One named mesh only: the pyramid keeps its quad and its four triangles.
+        let mut picked = Session::default();
+        picked.execute("form.mesh.import", &json!({"path":obj,"objects":["Pyramid"]})).unwrap();
+        let form = picked.forms_prototype.as_ref().unwrap();
+        assert!(form.parts.is_empty());
+        assert_eq!(form.cage.faces.iter().map(Vec::len).collect::<Vec<_>>(), [4, 3, 3, 3, 3]);
+        // An STL octahedron in centimetres: eight triangle faces on six welded points, 10 mm out.
+        let corner = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let mut positions = Vec::new();
+        for (sx, sy, sz) in
+            [(1., 1., 1.), (-1., 1., 1.), (-1., -1., 1.), (1., -1., 1.), (1., 1., -1.), (-1., 1., -1.), (-1., -1., -1.), (1., -1., -1.)]
+        {
+            let (a, b, c) = (corner(sx, 0., 0.), corner(0., sy, 0.), corner(0., 0., sz));
+            positions.extend(if sx * sy * sz > 0.0 { [a, b, c] } else { [a, c, b] });
+        }
+        let triangles = (0..8u32).map(|i| [3 * i, 3 * i + 1, 3 * i + 2]).collect();
+        let stl = folder.join("octahedron.stl");
+        std::fs::write(&stl, solidcraft_io::stl_binary(&[solidcraft_geom::Mesh { positions, triangles, ..Default::default() }], "octahedron"))
+            .unwrap();
+        let mut s = Session::default();
+        let reply = s.execute("form.mesh.import", &json!({"path":stl,"units":"cm"})).unwrap();
+        assert_eq!(reply["objects"], json!([{"name":"octahedron","points":6,"faces":8,"levels":2}]));
+        let points = s.forms_prototype.as_ref().unwrap().control_positions();
+        let reach = points.iter().map(|p| p.x.abs().max(p.y.abs()).max(p.z.abs())).fold(0.0, f64::max);
+        assert!((reach - 10.0).abs() < 1e-5, "{reach}");
+        s.execute("form.prototype.commit", &json!({})).unwrap();
+        assert_eq!(s.doc.features.len(), 1);
+        assert!(s.model.result(s.doc.features[0].id).unwrap().error.is_none(), "a cage of triangles finishes to CAD");
+        // Refusals: a 3MF states its own unit, another kind of file is not a mesh, and a file
+        // with no editable cage says why each mesh was left out.
+        let mut s = Session::default();
+        let refused = |s: &mut Session, p: Value| s.execute("form.mesh.import", &p).unwrap_err().to_string();
+        assert_eq!(
+            refused(&mut s, json!({"path":folder.join("x.3mf"),"units":"mm"})),
+            "`units` applies to STL and OBJ files only: a 3MF file states its own"
+        );
+        assert_eq!(refused(&mut s, json!({"path":folder.join("x.step")})), "choose an OBJ, STL or 3MF file");
+        let fan = folder.join("fan.obj");
+        std::fs::write(&fan, "o Fan\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 -1 0\nv 0 0 1\nf 1 2 3\nf 2 1 4\nf 1 2 5\n").unwrap();
+        assert_eq!(
+            refused(&mut s, json!({"path":fan})),
+            "no supported control cages: Fan: not an editable cage: subdivision: nonmanifold edge or inconsistent winding"
+        );
+        assert!(s.forms_prototype.is_none());
+        // A named mesh that is refused says why.
+        let pair = folder.join("pair.obj");
+        std::fs::write(
+            &pair,
+            "o Good\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no Fan\nv 5 0 0\nv 6 0 0\nv 5 1 0\nv 5 -1 0\nv 5 0 1\nf 4 5 6\nf 5 4 7\nf 4 5 8\n",
+        )
+        .unwrap();
+        assert_eq!(
+            refused(&mut s, json!({"path":pair,"objects":["Good","Fan"]})),
+            "each selected object must identify one supported mesh: Fan: not an editable cage: subdivision: nonmanifold edge or inconsistent winding"
+        );
+        // More meshes than one import takes: the way on is to name some.
+        let many = folder.join("many.obj");
+        let text: String =
+            (0..17).map(|k| format!("o T{k}\nv {k} 0 0\nv {k}.5 0 0\nv {k} 1 0\nf {} {} {}\n", 3 * k + 1, 3 * k + 2, 3 * k + 3)).collect();
+        std::fs::write(&many, text).unwrap();
+        assert_eq!(refused(&mut s, json!({"path":many})), "the file has 17 meshes; name up to 16 of them in `objects`");
+        s.execute("form.mesh.import", &json!({"path":many,"objects":["T3","T16"]})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().parts.len(), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+    /// A closed mesh with a second shell inside it, wound inwards (a hollow part as an STL holds
+    /// it): what Finish makes of the cage.
+    #[test]
+    fn a_mesh_with_an_inner_shell_finishes_to_a_body_with_a_cavity() {
+        let folder = std::env::temp_dir().join(format!(
+            "solidcraft-form-mesh-cavity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&folder).unwrap();
+        // A cube of edge `size` centred on the origin, outward or inward, as twelve triangles.
+        let cube = |size: f64, inward: bool| {
+            let h = size / 2.0;
+            let positions: Vec<Vec3> = (0..8)
+                .map(|i| Vec3::new(if i & 1 == 1 { h } else { -h }, if i & 2 == 2 { h } else { -h }, if i & 4 == 4 { h } else { -h }))
+                .collect();
+            let outward: [[u32; 3]; 12] =
+                [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]];
+            let triangles = outward.iter().map(|&[a, b, c]| if inward { [a, c, b] } else { [a, b, c] }).collect();
+            solidcraft_geom::Mesh { positions, triangles, ..Default::default() }
+        };
+        let finish = |name: &str, meshes: &[solidcraft_geom::Mesh]| {
+            let path = folder.join(format!("{name}.stl"));
+            std::fs::write(&path, solidcraft_io::stl_binary(meshes, name)).unwrap();
+            let mut s = Session::default();
+            s.execute("form.mesh.import", &json!({"path":path})).unwrap();
+            let id = s.execute("form.prototype.commit", &json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+            let state = s.model.state();
+            let bodies: Vec<_> = state.bodies.iter().filter(|b| b.feature == id).collect();
+            assert_eq!(bodies.len(), 1, "{name}: one body");
+            crate::kernel::measure(&bodies[0].body).unwrap().volume
+        };
+        let outer = finish("outer", &[cube(10.0, false)]);
+        let inner = finish("inner", &[cube(4.0, false)]);
+        let hollow = finish("hollow", &[cube(10.0, false), cube(4.0, true)]);
+        assert!(inner > 0.0 && outer > inner, "{outer} {inner}");
+        assert!((hollow - (outer - inner)).abs() <= 1e-3 * outer, "hollow {hollow}, outer {outer}, inner {inner}");
+        std::fs::remove_dir_all(folder).unwrap();
     }
     #[test]
     fn pipe_sources_and_rigid_offsets_use_the_author_component_frame_once() {
@@ -8870,6 +9050,8 @@ mod tests {
             ("form.blend.import", json!({}), "invalid parameters for `form.blend.import`: `path` is required"),
             ("form.prototype.transform", json!({}), "invalid parameters for `form.prototype.transform`: `matrix` is required"),
             ("form.blend.import", json!({"path":42}), "invalid parameters for `form.blend.import`: `path`"),
+            ("form.mesh.import", json!({}), "invalid parameters for `form.mesh.import`: `path` is required"),
+            ("form.mesh.import", json!({"path":"a.stl","units":"furlong"}), "invalid parameters for `form.mesh.import`: `units`"),
             ("form.pipe", json!({"diameter":"x"}), "invalid parameters for `form.pipe`: `diameter`"),
             ("form.surface", json!({"body":"Support","face":null}), "invalid parameters for `form.surface`: `face`"),
             ("form.prototype.match", json!({"body":"Support","edge":"x"}), "invalid parameters for `form.prototype.match`: `edge`"),

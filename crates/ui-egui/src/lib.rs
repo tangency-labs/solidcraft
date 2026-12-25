@@ -2825,6 +2825,7 @@ impl SolveApp {
                     | "form.pipe"
                     | "form.extrude"
                     | "form.blend.import"
+                    | "form.mesh.import"
                     | "form.edit_face"
             ) {
                 forms_prototype::opened(self);
@@ -3331,6 +3332,7 @@ impl SolveApp {
                     documents::forget_sketch_views(self);
                     documents::release_panels(self);
                     documents::reset_chat(self);
+                    import_options::forget_forms(self);
                     // The design in the tab now reads its links by itself within the folders of
                     // whoever replaced it, when that is a model that reaches files only through the
                     // app; none for the user, an MCP client or an agent program, and never those
@@ -3735,6 +3737,10 @@ impl SolveApp {
         }
         if matches!(id, "form.blend.import" | "form.blend.export") {
             forms_prototype::pick_blend(self, id == "form.blend.import");
+            return;
+        }
+        if id == "form.mesh.import" {
+            forms_prototype::pick_mesh(self);
             return;
         }
         if id == "ui.palette" {
@@ -5962,20 +5968,22 @@ impl SolveApp {
         !self.file_load.idle()
             || self.file_picker_busy()
             || self.file_question_open()
+            // Another design's questions about Forms too: their files are still to be read.
+            || self.mesh_units.is_some()
+            || !self.import_options_waiting.is_empty()
             || self.dialog.is_some()
             || self.insert_read.is_some()
             || self.dropped_pick.is_some()
     }
 
     /// A question is waiting whose answer opens, reloads or imports a file, and so could change
-    /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
-    /// plugin's form or refusal, a plugin install review, a network access question, save changes,
-    /// revert, a design opened elsewhere, a workshop link, an existing drawing, linked files in
-    /// other folders, or designs to recover.
+    /// the design shown: a file's import options or mesh unit (shown or waiting, but not one for
+    /// Forms in another design, [`import_options::asks_here`]), an importer plugin's form or
+    /// refusal, a plugin install review, a network access question, save changes, revert, a design
+    /// opened elsewhere, a workshop link, an existing drawing, linked files in other folders, or
+    /// designs to recover.
     fn file_question_open(&self) -> bool {
-        self.mesh_units.is_some()
-            || self.import_options.is_some()
-            || !self.import_options_waiting.is_empty()
+        import_options::asks_here(self)
             || !self.plugin_menu.dialogs.is_empty()
             || self.file_load.has_refusal()
             || self.plugin_install.ask.is_some()
