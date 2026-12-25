@@ -333,6 +333,10 @@ pub struct LoftShape {
     /// control points, so a loft through arcs, ellipses or conics keeps the shape it was made with
     /// then. Off, they are spaced by points on them, and where the loft lies does not change it.
     pub homogeneous_spacing: bool,
+    /// An end above `g0` between two circles leaves by the distances between their arcs' control
+    /// points, as before #38055, so a loft made then keeps the shape it had, creased at the arcs'
+    /// ends. Off, it leaves by the distances between the circles' points: round about one axis.
+    pub control_point_ends: bool,
 }
 
 impl Default for LoftShape {
@@ -343,6 +347,7 @@ impl Default for LoftShape {
             continuity: [crate::Continuity::G0; 2],
             draft: [0.0; 2],
             homogeneous_spacing: false,
+            control_point_ends: false,
         }
     }
 }

@@ -8907,6 +8907,46 @@ fn colour_names_come_in_with_their_colours_and_go_out_again() {
     assert_eq!(back_paint.faces.iter().map(|f| f.name.as_deref()).collect::<Vec<_>>(), [Some("Accent")]);
 }
 
+/// #38463: a file can style the outside (`.POSITIVE.`) and the inside (`.NEGATIVE.`) of one face
+/// apart. The outside's colour and see-through part are the face's, whichever is listed first; the
+/// inside's are used only where nothing styles the outside.
+#[test]
+fn a_face_styled_apart_on_its_two_sides_takes_its_outside() {
+    // One side's style from `#id`: red 0.6 outside, grey 0.9 inside; `clear` is its transparency.
+    let usage = |id: u64, side: &str, red: &str, clear: Option<&str>| {
+        let [a, b, c, d, e, t] = [1, 2, 3, 4, 5, 6].map(|k| id + k);
+        let (extra, see_through) = clear.map_or(Default::default(), |v| (format!(",#{t}"), format!("#{t}=SURFACE_STYLE_TRANSPARENT({v});\n")));
+        format!(
+            "#{id}=SURFACE_STYLE_USAGE(.{side}.,#{a});\n#{a}=SURFACE_SIDE_STYLE('',(#{b}{extra}));\n#{b}=SURFACE_STYLE_FILL_AREA(#{c});\n#{c}=FILL_AREA_STYLE('',(#{d}));\n#{d}=FILL_AREA_STYLE_COLOUR('',#{e});\n#{e}=COLOUR_RGB('',{red},0.5,0.5);\n{see_through}"
+        )
+    };
+    let cube = cube_entities();
+    let face = cube.split('\n').find(|l| l.contains("=ADVANCED_FACE(")).and_then(|l| l.split('=').next()).unwrap().to_string();
+    let read = |usages: &str, order: &str| {
+        let mut t = String::from(HEAD);
+        t += &cube;
+        t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n";
+        t += &format!("#70=STYLED_ITEM('',(#71),{face});\n#71=PRESENTATION_STYLE_ASSIGNMENT(({order}));\n{usages}");
+        t += TAIL;
+        let imp = step_import(&t).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let paint = imp.bodies[0].body.paint().unwrap();
+        assert_eq!(paint.faces.len(), 1);
+        (paint.faces[0].color[0], paint.faces[0].opacity)
+    };
+    let (outside, inside) = (usage(80, "POSITIVE", "0.6", None), usage(90, "NEGATIVE", "0.9", Some("0.5")));
+    let both = outside.clone() + &inside;
+    for order in ["#80,#90", "#90,#80"] {
+        assert_eq!(read(&both, order), (0.6, 1.0), "{order}: the outside, which is not see-through");
+    }
+    assert_eq!(read(&(usage(80, "BOTH", "0.6", Some("0.25")) + &inside), "#80,#90"), (0.6, 0.75), "both sides, then the inside again");
+    assert_eq!(read(&inside, "#90"), (0.9, 0.5), "the inside alone");
+    // The inside styled by an item of its own, after the outside's.
+    let apart = format!("#75=STYLED_ITEM('',(#76),{face});\n#76=PRESENTATION_STYLE_ASSIGNMENT((#90));\n");
+    assert_eq!(read(&(apart + &both), "#80"), (0.6, 1.0), "two styled items: the outside, which is not see-through");
+}
+
 /// A body an `INVISIBILITY` record names, through its styled item, its representation or a
 /// presentation layer it is assigned to, is read hidden; the body is still there, so it can be
 /// shown again.
