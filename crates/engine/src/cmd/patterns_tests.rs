@@ -245,6 +245,51 @@ fn mirrored_bodies_keep_face_appearances_after_rebuild_and_reopen() {
     }
 }
 
+/// An opposite-hand part is the exact mirror image: it keeps the body's material and appearance
+/// and the colours given to faces, as a mirrored body does.
+#[test]
+fn an_opposite_hand_component_keeps_face_appearances() {
+    fn look(s: &Session, body: &str, point: [f64; 3]) -> Option<([u8; 3], f64)> {
+        let state = s.model.state();
+        let body = state.body(body).unwrap();
+        let face = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::from(point)).unwrap();
+        s.doc.authored_face_colors(body).into_iter().find(|(index, _)| *index == face).map(|(_, l)| (l.color, l.opacity))
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"height", "expression":"10 mm"}));
+    run(&mut s, "component.create", json!({"name":"Arm"}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":"height","corner":[10,0,0],"body_name":"ArmBody"}));
+    run(&mut s, "material.assign", json!({"bodies":["ArmBody"],"material":"Steel"}));
+    run(&mut s, "appearance.assign", json!({"bodies":["ArmBody"],"color":"#2050cc","opacity":0.5}));
+    run(&mut s, "appearance.assign", json!({"body":"ArmBody","faces":[[15,5,10]],"color":"#ff0000","opacity":0.6}));
+    run(&mut s, "component.activate", json!({"component":"root"}));
+    let before = s.doc.appearances.clone();
+    run(&mut s, "component.mirror", json!({"components":["Arm"],"plane":"YZ","as":"opposite_hand"}));
+    let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "ArmBody").unwrap();
+    let top = |s: &Session| {
+        let state = s.model.state();
+        let bounds = state.body(&copy).unwrap().mesh().bounds();
+        [bounds.center().x, bounds.center().y, bounds.max.z]
+    };
+    assert_eq!(look(&s, &copy, top(&s)), Some(([255, 0, 0], 0.6)));
+    assert_eq!(s.doc.appearances.bodies.get(&copy), s.doc.appearances.bodies.get("ArmBody"));
+    assert!(s.doc.appearances.bodies.contains_key(&copy));
+    assert_eq!(s.doc.body_material(&copy), "Steel");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.appearances, before);
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "parameters.change", json!({"name":"height","expression":"20 mm"}));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for session in [&s, &reopened] {
+        assert_eq!(look(session, "ArmBody", [15., 5., 20.]), Some(([255, 0, 0], 0.6)));
+        assert_eq!(look(session, &copy, top(session)), Some(([255, 0, 0], 0.6)));
+    }
+    // A later colour of the source still reaches the copy.
+    run(&mut s, "appearance.assign", json!({"bodies":["ArmBody"],"color":"#00ff00"}));
+    assert_eq!(s.doc.appearances.bodies.get(&copy), s.doc.appearances.bodies.get("ArmBody"));
+}
+
 #[test]
 fn a_mirrored_curved_face_keeps_its_appearance() {
     let mut s = Session::default();
