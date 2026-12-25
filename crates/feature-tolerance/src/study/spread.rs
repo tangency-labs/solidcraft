@@ -21,8 +21,9 @@ pub struct ClosingSpread {
     /// [`RANGE_SIGMAS`] standard deviations beyond the mean, and no further than bounded processes
     /// let the dimension get.
     pub range: Range,
-    /// Every process is normal, so that the failure rates are exact for a sum. Otherwise they take
-    /// the sum of other shapes as normal.
+    /// Every variable has a normal process, so that the failure rates are exact for a sum. Otherwise
+    /// they take other shapes as normal, or are the most that variables known only by their limits
+    /// allow.
     pub all_normal: bool,
     /// The variables without a process.
     pub limits_only: Vec<usize>,
@@ -42,14 +43,15 @@ pub struct VarianceShare {
 }
 
 /// The expected shares of assemblies outside the requirement, 0 to 1. With variables known only by
-/// their limits each is the rate at their worst.
+/// their limits each is the most there can be on its own.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FailureRates {
     /// Below the requirement's minimum; 0 without one.
     pub below: f64,
     /// Above the requirement's maximum; 0 without one.
     pub above: f64,
-    /// Either.
+    /// Either. Less than `below + above` when variables known only by their limits cannot be at the
+    /// worst for both sides at once.
     pub outside: f64,
 }
 
@@ -86,15 +88,19 @@ impl ClosingSpread {
         let failures = requirement.map(|requirement| {
             // Reaching a limit meets it, as in the worst case.
             let room = |limit: f64| closing.rounding + limit.abs() * f64::EPSILON;
-            let below = requirement.min.map_or(0.0, |min| sum.below(min - room(min)));
-            let above = requirement.max.map_or(0.0, |max| sum.above(max + room(max)));
-            FailureRates { below, above, outside: (below + above).min(1.0) }
+            let lower = requirement.min.map(|min| min - room(min));
+            let upper = requirement.max.map(|max| max + room(max));
+            FailureRates {
+                below: lower.map_or(0.0, |limit| sum.below(limit)),
+                above: upper.map_or(0.0, |limit| sum.above(limit)),
+                outside: sum.outside(lower, upper),
+            }
         });
         Ok(Some(Self {
             mean: Range { min: sum.mean_min, max: sum.mean_max },
             sigma: sum.sigma,
             range: Range { min: sum.min, max: sum.max },
-            all_normal,
+            all_normal: all_normal && limits_only.is_empty(),
             limits_only,
             shares: varying.into_iter().map(|(at, variable)| VarianceShare { variable, share: sum.shares.get(at).copied().unwrap_or(0.0) }).collect(),
             failures,
