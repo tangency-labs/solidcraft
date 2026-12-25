@@ -1216,6 +1216,38 @@ fn a_point_at_the_center_of_mass_stays_on_a_pattern_copy_when_the_pattern_moves_
     no_errors(&s);
 }
 
+/// #36623: the body at a component's first placement has its own name. When that placement goes,
+/// the next one is the first: the point that weighed the body there fails and says why, and never
+/// moves to the other placement.
+#[test]
+fn a_point_at_the_center_of_mass_never_moves_to_another_placement() {
+    let twice = || {
+        let mut s = part_placed_twice();
+        weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+        s
+    };
+    let mut s = twice();
+    run(&mut s, "selection.delete", json!({"occurrences": ["Part:1"]}));
+    assert_weighed(&s, "first placement deleted", &[("Near", &["Block (Part:1)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+
+    let mut s = twice();
+    run(&mut s, "selection.delete", json!({"occurrences": ["Part:2"]}));
+    assert_weighed(&s, "second placement deleted", &[("Near", &["Block"], Some(cube_at(0.0))), ("Far", &["Block (Part:2)"], None)]);
+
+    let mut s = part_placed_twice();
+    run(&mut s, "component.create", json!({"name": "Holder", "grounded": false}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": "Part:1", "parent": "Holder"}));
+    weigh_near_and_far(&mut s, "Block", "Block (Part:2)");
+    run(&mut s, "component.delete", json!({"component": "Holder"}));
+    assert_weighed(&s, "its holder deleted", &[("Near", &["Block (Holder:1/Part:1)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+
+    // A Combine makes the placement it changes a component of its own, after the points.
+    let mut s = twice();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 20, "corner": [-10, 0, 0], "body_name": "Bar", "operation": "new"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Bar"], "operation": "join"}));
+    assert_weighed(&s, "first placement joined", &[("Near", &["Block (2)"], None), ("Far", &["Block"], Some(cube_at(1.0)))]);
+}
+
 /// A rename changes the names a construction goes with its bodies by, in the model too: a Move
 /// right after it takes along what was built on the renamed body, the center of mass (#36623) and
 /// an axis through its cylinder alike.

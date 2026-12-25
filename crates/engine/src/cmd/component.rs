@@ -1080,6 +1080,8 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // With the names each gone feature saved for its bodies, a suppressed one's included.
     let mut dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
     dead.extend(s.placed_names_of_deleted((&placed_doc, &placed_state), &gone_bodies));
+    // A part placed outside them too stays, and can have lost its first placement here.
+    super::sketch_project::follow_removed_placements(s, (&placed_doc, &placed_state));
     // The names no body holds any more are looked for in the model as it is now.
     s.refresh();
     s.forget_deleted_bodies(dead);

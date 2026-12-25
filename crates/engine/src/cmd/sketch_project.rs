@@ -963,6 +963,15 @@ pub(super) fn follow_placements(
     }
 }
 
+/// [`follow_placements`] once placements were removed from `s`, each body left where it was.
+pub(super) fn follow_removed_placements(s: &mut Session, was: (&Document, &solidcraft_doc::ModelState)) {
+    let left: std::collections::HashSet<u64> = s.doc.occurrences.iter().map(|o| o.id).collect();
+    let st = s.model.state();
+    follow_placements(s.doc_mut(), &st, was, |_, own, component, path| {
+        path.iter().all(|o| left.contains(o)).then(|| (own.to_string(), component, path.to_vec()))
+    });
+}
+
 fn collect_placed_renames<'r>(
     doc: &Document,
     st: &solidcraft_doc::ModelState,
