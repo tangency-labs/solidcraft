@@ -6030,7 +6030,8 @@ fn shell_taking_short_walls(
     let kept = again.and_then(|made| {
         let shell = &made.shell;
         let whole = !wall_room::opening_lost(kernel, original, shell, faces, wall)?
-            && wall_room::wall_kept(kernel, original, shell, faces, wall)?;
+            && wall_room::wall_kept(kernel, original, shell, faces, wall)?
+            && !super::cavity::left_solid(kernel, original, faces, wall, shell)?;
         Ok(whole.then_some(made))
     });
     match kept {
@@ -6203,11 +6204,12 @@ pub(in crate::offset) fn shell_brep_of_half_walls(
     .shell;
     // the moved faces can touch the body's other cuts otherwise than the body's own do, and the
     // hollow then lose walls, or end in a face that is no inset: only one that keeps them all, each
-    // as thick as asked, is taken
+    // as thick as asked, and leaves none of the hollow solid is taken
     let distance = options.offset.distance;
     if walls_stand(kernel, original, &made, faces)?
         && wall_kept(kernel, original, &made, faces, -distance)?
         && hollow_of_insets(kernel, original, &made, faces, -distance)?
+        && !super::cavity::left_solid(kernel, original, faces, -distance, &made)?
     {
         return Ok(made);
     }
