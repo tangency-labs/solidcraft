@@ -2478,7 +2478,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 crate::dialogs::restore_variable_radii(&mut kept, radius2, mid);
                 kept.insert("swap_ends".into(), json!(swap_ends));
                 if let Some(start) = start {
-                    kept.insert("start".into(), pt(start.0));
+                    kept.insert("start".into(), shown(start));
                 }
             }
             // Each face comes back at its saved point, on its own body: the point is also the
