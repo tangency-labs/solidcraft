@@ -711,7 +711,8 @@ pub(super) fn rails(
             continue;
         }
         // (solidcraft#37004) one of its corners is reentrant
-        if !k.short_walls.left_alone() && super::short_wall::closes(k, b, p, [ua, ub], d, parallel)?
+        if !k.short_walls.left_alone()
+            && super::short_wall::closes(k, b, p, [ua, ub], d, parallel, unmoved)?
         {
             k.short_walls.note();
             return Ok(Some(Eliminated::Mated([e1, e2])));
@@ -797,7 +798,7 @@ pub(super) fn rails_outward(
         if e1 == e2 || f1 == f2 || unmoved.contains(&f1) || unmoved.contains(&f2) {
             continue;
         }
-        if super::short_wall::closes(k, b, p, [ua, ub], -d, parallel)? {
+        if super::short_wall::closes(k, b, p, [ua, ub], -d, parallel, unmoved)? {
             k.short_walls.note();
             return Ok(Some([e1, e2]));
         }

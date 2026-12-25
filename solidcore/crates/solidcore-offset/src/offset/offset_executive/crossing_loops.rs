@@ -456,8 +456,9 @@ struct SharedRuns<'a> {
     b: &'a Brep,
     inp: &'a CrossingInputs<'a>,
     cuts: LoopCuts,
-    /// Each node's point and the two loops that share a stretch ending there.
-    ends: Vec<(Point3, [usize; 2])>,
+    /// Each node's point, the loops that share a stretch ending there, and whether every such
+    /// stretch cancels.
+    ends: Vec<(Point3, Vec<usize>, bool)>,
 }
 
 impl SharedRuns<'_> {
@@ -472,7 +473,8 @@ impl SharedRuns<'_> {
     /// [`WallContact::RunAlong`] for such a stretch elsewhere, for one a hole and the outer loop
     /// run along the same way, and
     /// for one that ends at no vertex of either loop (two curves that part inside both edges);
-    /// [`LoopCrossing::ThreeAtOnePoint`] where two stretches of different loops end at one point.
+    /// [`LoopCrossing::ThreeAtOnePoint`] where two stretches of different loops end at one point
+    /// and one of them stays.
     fn join(
         &mut self,
         kernel: &Kernel,
@@ -517,7 +519,7 @@ impl SharedRuns<'_> {
             let (Some(p), true) = (point, vertices.iter().any(Option::is_some)) else {
                 return Err(refused());
             };
-            let node = self.end_at(p, loops)?;
+            let node = self.end_at(p, loops, cancels)?;
             for ((vertex, &gg), t) in vertices.into_iter().zip(&uses).zip(ts) {
                 if let Some(v) = vertex {
                     self.cuts.at_vertex.insert(v, node);
@@ -561,18 +563,30 @@ impl SharedRuns<'_> {
         Ok(None)
     }
 
-    /// The node of `loops` at `p`, a new one where none is there yet.
-    fn end_at(&mut self, p: Point3, loops: [usize; 2]) -> Result<i64> {
-        for (i, (q, joined)) in self.ends.iter().enumerate() {
+    /// The node of `loops` at `p`, a new one where none is there yet. Stretches that go
+    /// (`cancels`) may end there of any number of loops (two slots two walls apart, both two walls
+    /// from the side of the block, solidcraft#37404): each loop comes to `p` once and leaves it
+    /// once, and what is left of them is joined there as at any end.
+    fn end_at(&mut self, p: Point3, loops: [usize; 2], cancels: bool) -> Result<i64> {
+        for (i, (q, joined, all_cancel)) in self.ends.iter_mut().enumerate() {
             if p.distance(*q) <= self.inp.tol_3d {
-                return if *joined == loops {
-                    index_i64(i)
-                } else {
-                    Err(unresolved(LoopCrossing::ThreeAtOnePoint))
-                };
+                if loops.iter().any(|l| !joined.contains(l)) {
+                    if !(cancels && *all_cancel) {
+                        return Err(unresolved(LoopCrossing::ThreeAtOnePoint));
+                    }
+                    joined.extend(
+                        loops
+                            .iter()
+                            .filter(|l| !joined.contains(l))
+                            .copied()
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                *all_cancel &= cancels;
+                return index_i64(i);
             }
         }
-        self.ends.push((p, loops));
+        self.ends.push((p, loops.to_vec(), cancels));
         index_i64(self.ends.len() - 1)
     }
 
@@ -585,10 +599,9 @@ impl SharedRuns<'_> {
         let loops = [*at(self.inp.loop_of, c.a)?, *at(self.inp.loop_of, c.b)?];
         let e = edge_of(self.b, *at(self.inp.edgeuses, c.a)?)?;
         let p = edge_curve(self.b, e)?.evaluate_point(kernel, c.t_a)?;
-        Ok(self
-            .ends
-            .iter()
-            .any(|(q, joined)| *joined == loops && p.distance(*q) <= self.inp.tol_3d))
+        Ok(self.ends.iter().any(|(q, joined, _)| {
+            loops.iter().all(|l| joined.contains(l)) && p.distance(*q) <= self.inp.tol_3d
+        }))
     }
 }
 

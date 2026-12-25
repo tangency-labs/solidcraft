@@ -1645,7 +1645,8 @@ fn opposite(b: &Brep, f: FaceId, e: EdgeId) -> Result<Option<EdgeId>> {
 
 /// The walls from `p` on past its corner `q` with face `f`, across edge `e`: each with its corner
 /// on the side of `p`, up to the first that does not close alone within `d`, and that one.
-/// `None` where one of them is not ruled along `v`.
+/// `None` where one of them is not ruled along `v`, or is one of `unmoved`: the walls do not close
+/// against an open face as they do against one that moves.
 #[allow(clippy::too_many_arguments)] // the section's frame, as its callers hold it
 fn beside(
     k: &Kernel,
@@ -1657,6 +1658,7 @@ fn beside(
     flat: &impl Fn(Point3) -> P2,
     (v, slack): (Vec3, f64),
     (d, parallel): (f64, f64),
+    unmoved: &[FaceId],
 ) -> Result<Option<Vec<(Section, P2)>>> {
     let tol = b.tolerance();
     let mut seen = vec![p, f];
@@ -1664,6 +1666,9 @@ fn beside(
     let (mut from, mut near, mut face, mut edge) = (wall, q, f, e);
     for _ in 0..MAX_NEIGHBOURS {
         k.check_cancelled("offset::offset_executive::short_wall")?;
+        if unmoved.contains(&face) {
+            return Ok(None);
+        }
         let Some(section) = of(face)? else {
             return Ok(None);
         };
@@ -1691,7 +1696,8 @@ fn beside(
 
 /// Whether the inset by `d` of wall `p` is empty between the neighbours beyond its opposite
 /// edge uses `ua` and `ub` (the module notes), `parallel` the sine of the tangency tolerance;
-/// with `d` below zero, whether its place in the body grown by `-d` is.
+/// with `d` below zero, whether its place in the body grown by `-d` is. The offset leaves the faces
+/// `unmoved` in place.
 ///
 /// # Errors
 ///
@@ -1703,6 +1709,7 @@ pub(super) fn closes(
     uses: [EdgeuseId; 2],
     d: f64,
     parallel: f64,
+    unmoved: &[FaceId],
 ) -> Result<bool> {
     let Some(Across {
         edges: [e1, e2],
@@ -1752,6 +1759,7 @@ pub(super) fn closes(
             &flat,
             (v, slack),
             (d, parallel),
+            unmoved,
         )
     };
     if let (Some(before), Some(after)) = (row(f1, e1, ends[0])?, row(f2, e2, ends[1])?) {
