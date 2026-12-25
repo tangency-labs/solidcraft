@@ -25924,8 +25924,15 @@ mod pipe_sweep_error_tests {
     }
 }
 
+/// `wire` carried by the placement `matrix`. A reflection turns a drawn arc the other way round its
+/// mapped normal, so the normal is reversed: the arc keeps its sweep, not the rest of its circle.
 pub fn map_wire(wire: &mut solidcraft_sketch::Wire, matrix: &Mat) {
     wire.map(|p| crate::apply_point(matrix, p), |v| crate::apply_vector(matrix, v));
+    if let Some(arc) = &mut wire.arc
+        && crate::assembly::linear_determinant(matrix) < 0.0
+    {
+        arc.normal = -arc.normal;
+    }
 }
 
 /// A feature's sketch as its component sees it: a sketch of another component that is placed
@@ -31359,10 +31366,18 @@ fn pattern_tool_positions(
         FeatureKind::Fillet { edges, .. } | FeatureKind::Chamfer { edges, .. } => {
             Ok(centre(st.blend_edges.get(&src.id).map_or_else(|| crate::plain(edges), Clone::clone).as_slice()))
         }
-        FeatureKind::OffsetFace { faces, .. }
-        | FeatureKind::Draft { faces, .. }
-        | FeatureKind::DeleteFace { faces, .. }
-        | FeatureKind::SplitFace { faces, .. } => Ok(centre(&crate::plain(faces))),
+        FeatureKind::OffsetFace { faces, .. } | FeatureKind::Draft { faces, .. } | FeatureKind::DeleteFace { faces, .. } => {
+            Ok(centre(&crate::plain(faces)))
+        }
+        // Each pick is kept in its own body's frame, and the copies are made in this one.
+        FeatureKind::SplitFace { faces, face_bodies, .. } => {
+            let one = if face_bodies.is_empty() { kept_in(doc, st, own, src) } else { None };
+            let shown = |(i, p): (usize, Vec3)| {
+                let own_body = face_bodies.get(i).and_then(|name| st.body(name)).and_then(|b| body_in(doc, own, b));
+                own_body.or(one).map_or(p, |frame| crate::apply_point(&frame, p))
+            };
+            Ok(centre(&crate::plain(faces).into_iter().enumerate().map(shown).collect::<Vec<_>>()))
+        }
         // The bodies a Stitch sewed in are part of its result now: that body's middle.
         FeatureKind::Stitch { form_seam: None, .. } => match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
             Some(b) => Ok(vec![(single, [b.body.exact_bounds()?.center(); 2])]),

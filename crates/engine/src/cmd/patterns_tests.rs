@@ -8901,6 +8901,36 @@ fn mirror_of_a_split_face_by_a_3d_curve_cuts_only_the_mirrored_side() {
     assert_eq!((face_areas(&s, "Cyl").len(), patches(&s)), (5, 2));
 }
 
+/// #31010: a mirror of a Split Face by a drawn 3D arc splits the mirrored face by the same quarter
+/// arc, not by the other three quarters of its circle: a reflection turns the arc the other way
+/// round its mapped normal. A circular pattern, which only turns the arc, makes the same pieces.
+#[test]
+fn mirror_of_a_split_face_by_a_3d_arc_keeps_the_arcs_sweep() {
+    for (copy, params) in [
+        ("solid.mirror", json!({"features": ["F"], "plane": "YZ"})),
+        ("solid.pattern.circular", json!({"features": ["F"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 20, "center": [0, 0, 10], "body_name": "Block"}));
+        run(&mut s, "sketch.create3d", json!({"name": "S"}));
+        // A quarter circle of radius sqrt(200) about (20, 0, -2).
+        let top = 200.0_f64.sqrt() - 2.0;
+        run(&mut s, "sketch.arc3d", json!({"start": [20, -10, 8], "through": [20, 0, top], "end": [20, 10, 8]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.split_face", json!({"body": "Block", "faces": [[20, 0, 18]], "sketch": "S", "name": "F"}));
+        let mut pieces = face_changes(&[800.0; 4], &face_areas(&s, "Block")).0;
+        pieces.retain(|area| *area < 800.0);
+        assert_eq!(pieces.len(), 2, "{pieces:?}");
+        let r = run(&mut s, copy, params);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy}: {r}");
+        let mut copied: Vec<f64> = face_areas(&s, "Block").into_iter().filter(|area| *area < 800.0 - 1e-6).collect();
+        assert_eq!(copied.len(), 4, "{copy}: {copied:?}");
+        copied.dedup_by(|a, b| (*a - *b).abs() < 1e-4);
+        assert_eq!(copied.len(), 2, "{copy}: {copied:?}");
+        assert!(copied.iter().zip(&pieces).all(|(a, b)| (a - b).abs() < 1e-4), "{copy}: {copied:?} {pieces:?}");
+    }
+}
+
 /// #31010: a copy of a Split Face whose moved picks land on no face fails as the Split Face itself
 /// would, saying where, and is not left in the timeline: a pattern 60 along x of the split alone
 /// finds no face of the box there.
@@ -8924,6 +8954,33 @@ fn pattern_markers_of_a_split_face_mark_the_copied_picks() {
     let mut at: Vec<[i64; 3]> = markers.iter().map(|m| m.positions[0]).map(|p| [p.x, p.y, p.z].map(|c| (c * 1000.0).round() as i64)).collect();
     at.sort_unstable();
     assert_eq!(at, [[-20000, 0, 5000], [0, -20000, 5000], [0, 20000, 5000]], "{markers:?}");
+}
+
+/// #31010: each pick of a Split Face is kept in its own body's frame, so the marker of its copy
+/// stands at the middle of the picks where they are shown: with `B` in a part moved by 20 along y,
+/// the picks at y = 5 and 25 copied by 3 along x are marked at (5, 15, 10), not at y = 5; and a
+/// split made in that part alone is marked on the part.
+#[test]
+fn pattern_markers_of_a_split_face_follow_each_picks_own_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "A"}));
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "body_name": "B"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [0, 20, 0]}));
+    let plane = json!({"origin": [4, 0, 0], "normal": [1, 0, 0]});
+    let both = json!({"faces": [[2, 5, 10], [2, 25, 10]], "face_bodies": ["A", "B"], "plane": plane, "name": "Both"});
+    run(&mut s, "solid.split_face", both);
+    let plane = json!({"origin": [0, 0, 5], "normal": [0, 0, 1]});
+    run(&mut s, "solid.split_face", json!({"faces": [[10, 25, 2]], "body": "B", "plane": plane, "name": "One"}));
+    for (name, at) in [("Both", [5.0, 15.0, 10.0]), ("One", [13.0, 25.0, 2.0])] {
+        let params = json!({"features": [name], "dir1": [1, 0, 0], "count1": 2, "spacing1": 3});
+        let markers = s.pattern_markers("solid.pattern.rectangular", &params).unwrap();
+        assert_eq!(markers.len(), 1, "{name}: {markers:?}");
+        let p = markers[0].positions[0];
+        let off = [p.x, p.y, p.z].iter().zip(at).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max);
+        assert!(off < 1e-9, "{name}: {p}");
+    }
 }
 
 /// #31010: what a mirror and a pattern still refuse, each saying which feature cannot be copied
