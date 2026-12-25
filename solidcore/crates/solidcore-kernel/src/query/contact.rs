@@ -4286,6 +4286,61 @@ mod tests {
     }
 
     #[test]
+    fn a_plate_turning_into_a_blocks_edge_is_measured_from_that_edge() {
+        // A plate 100 x 4 x 50 hinged on the z axis swings toward a block whose edge stands at
+        // (80, 30). The plate's far face is the plane y cos t - x sin t = 4, so that edge is
+        // 30 cos t - 80 sin t - 4 from it, and past the edge the two overlap.
+        let touch = det::atan2(30.0, 80.0) - det::asin(4.0 / det::hypot(80.0, 30.0));
+        let identity = cad_geom::affine::IDENTITY;
+        let scale = 112.0;
+        for t in [
+            0.0,
+            0.1,
+            0.3,
+            touch - 1e-3,
+            touch - 1e-6,
+            touch - 1e-8,
+            touch + 1e-6,
+            touch + 1e-3,
+        ] {
+            let (sin, cos) = (det::sin(t), det::cos(t));
+            let turned = [
+                [cos, sin, 0.0, 0.0],
+                [-sin, cos, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ];
+            let expected = (30.0 * cos - 80.0 * sin - 4.0).max(0.0);
+            for plate_first in [true, false] {
+                let mut k = Kernel::default();
+                let mut plate = create_box(&mut k, Point3::ZERO, 100.0, 4.0, 50.0).unwrap();
+                crate::topology::brep::mirror::transform_matrix(&mut k, &mut plate, &turned, false)
+                    .unwrap();
+                let mut block =
+                    create_box(&mut k, Point3::new(60.0, 30.0, 0.0), 20.0, 20.0, 50.0).unwrap();
+                let precision = scale * 1e-6 / 8.0;
+                let placement =
+                    GapPlacement::new(&identity, &identity, precision, f64::INFINITY).unwrap();
+                // Setting up two boxes takes about 730 polls.
+                k.set_cancel_token(crate::kernel::CancelToken::with_fuel(1_200));
+                let (a, b) = if plate_first {
+                    (&mut plate, &mut block)
+                } else {
+                    (&mut block, &mut plate)
+                };
+                let gap = solid_gap(&k, a, b, &placement).unwrap();
+                let at = format!("{t} plate first {plate_first}: {gap:?}, expected {expected}");
+                assert_eq!(gap.verdict, Verdict::Yes, "{at}");
+                assert!(
+                    gap.lower <= expected + 1e-12 && expected - 1e-12 <= gap.upper,
+                    "{at}"
+                );
+                assert!(gap.upper - gap.lower <= precision, "{at}");
+            }
+        }
+    }
+
+    #[test]
     fn a_trim_part_on_a_diagonal_arc_clears_a_rectangle_its_box_meets() {
         // a sixteenth of a quarter circle of radius 2 about 45 degrees, as the rational
         // quadratic's control points: its box's outer corner stands about 0.1 off the arc
