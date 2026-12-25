@@ -1001,6 +1001,27 @@ fn a_part_at_a_curved_faces_centre_stays_where_0_69_0_saved_it_until_picked_agai
     }
 }
 
+/// The same file as `solidcraft-cli run --in` opens it ([`Session::opened_container_at`]): this shows
+/// every part at its saved place and solves the joints at the first change after that. There 0.72.0
+/// moved the pin to the exact centre, (0, 212.206591); at 4 mm thick 0.69.0 has it where it was, at
+/// (0.034280, 211.771690) (#39653). (The plate's cut is 6 mm deep: a thicker one is a full disc on top.)
+#[test]
+fn a_part_at_a_curved_faces_centre_stays_there_at_the_first_change_after_run_in() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-half-disc-centre-0.69.0.sc");
+    let bytes = std::fs::read(&path).unwrap();
+    let (mut s, warnings) = Session::opened_container_at(&bytes, path.to_str().unwrap(), Default::default(), true).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let seated = |s: &Session, z: f64, when: &str| {
+        let at = place(s, "Pin", Vec3::new(1501.0, 1501.0, 20.0));
+        assert!(near(at, Vec3::new(0.034_279_667, 211.771_690_495, z)), "{when}: {at:?}");
+    };
+    seated(&s, 5.0, "opened");
+    for (thickness, z) in [("4 mm", 4.0), ("3 mm", 3.0)] {
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": thickness}));
+        seated(&s, z, thickness);
+    }
+}
+
 #[test]
 fn origins_on_a_body_placed_by_an_offset_agree_named_or_not() {
     // A plate made at the origin, then placed by an offset (turned a quarter about x, moved):
