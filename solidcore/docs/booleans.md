@@ -737,6 +737,48 @@ The sites move to the rule one at a time (§10, "The coincidence rule in migrati
   cylinder's seam moves these controls. If the projected ellipse fits within both
   parameter bounds, the face keeps its exact rational trim. Its annular area then
   agrees with the two spatial boundary circles at every seam orientation.
+- curves that only come near each other (`settle_grazes`, `intersect/curve_class/near_miss.rs`,
+  which `intersect_edges` and `intersect_edges_mut` ask). Three surfaces that nearly share a
+  tangent line meet in three curves that pass close by each other without crossing: a cone's
+  bottom rim a gap e inside a prism's flat, the prism's bottom edge there, and the hyperbola
+  the cone leaves on the flat, e / tan(half angle) above that edge. Each pair of the three is
+  classified in another face pair, at the sum of the zone tolerances and with a separation
+  proof for some kinds of curve only (above), so at e = 1.25e-5 and 60° the rim met the edge
+  and the edge met the hyperbola while the hyperbola was proved clear of the rim. No set of
+  vertices has that, and a corner of the prism stayed whole or the boolean refused
+  (`a_cone_just_touching_a_prisms_flats_cuts_every_corner`, `solidcore-ops/tests/boolean.rs`).
+  Across the common tangent the three curves are the corners of the triangle the surfaces'
+  tangent planes make. Each face pair reads that triangle from the three surfaces and groups
+  its corners: two are one place within the coincidence reach of each other, or where each is
+  within it of the third. A grouping cannot hold two pairs together and the third apart. A
+  contact that stands is put at the curves' closest approach, since the solve accepts any
+  point within its tolerance, which on two nearly tangent curves can be 4e-3 mm away, or
+  gives the whole stretch within it, which shrinks to one of its ends when it is classified.
+  Curves that cross or touch, runs to an end of either curve, seams, gap repairs, blends, surfaces of no analytic kind
+  and edges that do not lie where their surfaces meet are left to the classifier as before.
+  The rule needs the curves themselves to be right. Where the plane stands a hair outside the
+  rim, the cone/plane section is the exact hyperbola (`section_touching_a_rim`,
+  `surface/cone/p3.rs`): the curve fitted there passed midway between the rim and the edge,
+  so its closest approach to the edge was 1.4e-4 mm beside the rim's.
+  The vertex a rim starts at is no corner, so it follows the rim: a straight curve is proved
+  clear of it and the whole rim as other curves are (`NativeSupport::straight_or_curve`,
+  `curve/contact.rs`), and it splits a line edge of the other operand
+  (`split_edges_at_vertices`) only within the coincidence reach.
+- a cone's seam that ends beside a flat (`boolean/rim_start.rs`). Where the vertex a rim starts
+  at is itself beside the flat, the cone's seam starts there too and crosses the flat a hair
+  from it. That adds a third place no grouping of the curves takes in: at e = 1.25e-5 and a cone
+  widening by tan 60°, the vertex's foot on the flat's edge is 1.25e-5 from the vertex (two
+  places), the crossing 7.2e-6 from the foot (one place) and 1.44e-5 from the vertex. The vertex
+  made of the foot and the crossing then ends a piece of the seam 1.44e-5 long whose other end
+  its tolerance must not reach, and the boolean refused. The seam is the surface's
+  parameterisation, so before a union, a difference or an intersection it is turned about the
+  cone's axis (`turn_seam`, `topology/brep/seam_turn.rs`), with those of the cones and cylinders
+  it runs on into, to the one of eight angles farthest from the other operand's faces. Only a
+  seam that crosses a face of the other operand within ten contact tolerances of its end is
+  turned, and only where the vertex, its foot and the crossing are not one place already. No
+  tolerance changes. The result keeps the turned seam: back on its old ruling it would end in
+  that short piece again. Where the boolean of the turned bodies fails, the operands are taken
+  as they came (`merge_with_seams_turned`, `boolean/api_brep.rs`).
 
 Still on the intersection tolerance:
 - an intersection curve along an edge (`edge_solutions`, `intersect/curve_class/p9.rs`).

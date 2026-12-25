@@ -6162,8 +6162,9 @@ fn shell_trying_clearances(
 /// rim's axis (#31454). A shell made with a seam turned so keeps poles on its rim; it is the
 /// answer only where the one with the sphere placed is refused. The bands of
 /// [`Clearance::SlantedRims`] come after all of these, on a fresh copy too, so that a shell one
-/// of them builds keeps the seams it has (#36539); they are not tried where a shell with a
-/// pole on its rim was already made. `Ok(Err(_))` means no further
+/// of them builds keeps the seams it has (#36539), and [`Clearance::CutRims`] after those in the
+/// same way; neither is tried where a shell with a pole on its rim was already made.
+/// `Ok(Err(_))` means no further
 /// shell was built: it holds the last retry's refusal, `None` where no clearance turned a seam
 /// to try or no try was refused for a reason of its own (an unported step, work given up).
 fn shell_with_rim_clearance(
@@ -6184,10 +6185,12 @@ fn shell_with_rim_clearance(
         tori,
         Clearance::SpherePoles,
         Clearance::SlantedRims,
+        Clearance::CutRims(options.offset.distance),
     ] {
-        let fresh = matches!(clearance, Clearance::SpherePoles | Clearance::SlantedRims);
+        let last = matches!(clearance, Clearance::SlantedRims | Clearance::CutRims(_));
+        let fresh = last || clearance == Clearance::SpherePoles;
         // a shell already made, its pole on a rim, stands
-        if clearance == Clearance::SlantedRims && pole_on_rim.is_some() {
+        if last && pole_on_rim.is_some() {
             break;
         }
         if fresh {

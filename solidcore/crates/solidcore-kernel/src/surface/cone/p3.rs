@@ -354,6 +354,16 @@ fn sweep_end_on_the_lens(
 /// rim, on the cone above it. `None` keeps the general intersector: no lens within that
 /// tolerance, the apex inside the height, or the touch off the sweep.
 ///
+/// A plane that stands a hair outside the rim (`lens < 0`, #37653) cuts the cone in the same
+/// branch, whole, and exactly: its vertex is on the wall, `-lens / |slope|` above the rim, so
+/// no tolerance is spent on it. It is given here where the rim or the rim's plane is within
+/// the intersection tolerance of the branch: there the general intersector took the rim and
+/// the side of the plane's patch along it for one contact, and drew the fitted curve through
+/// the point midway between the two. At slope 1 and 4.25e-6 outside it left the section by
+/// 4.8e-6 there, over 5e-4 to either side, and met that side 1.4e-4 beside the place the rim
+/// did. The boolean then had one place where another face had two, and was refused. Farther
+/// out the general intersector meets no such pair, and keeps the section.
+///
 /// # Errors
 ///
 /// Those of the angles and the plane's trim.
@@ -404,12 +414,18 @@ fn section_touching_a_rim(
     // (#24264: a wall of slope 1e-3 a hair inside its rim put the vertex 1e-3 below it,
     // and 1e-5 inside a wall of slope 1 put it 1.4e-5 off). Only a vertex within the
     // contact tolerance of the touch is the touch.
+    let contact = contact_tol_3d(k);
     let off = lens * det::hypot(1.0, slope) / slope.abs();
-    if !(lens >= 0.0
+    let touches = lens >= 0.0 && far > d && within_contact_tol(off, contact, size);
+    // A plane outside the rim (#37653): the branch's vertex is `gap` from the rim across the
+    // axis and `gap / |slope|` along it. (A wall that ends within the contact tolerance of the
+    // plane has no branch to speak of, and stays the general intersector's.)
+    let gap = -lens;
+    let clears = gap > 0.0
         && far > d
-        && off.is_finite()
-        && within_contact_tol(off, contact_tol_3d(k), size))
-    {
+        && !within_contact_tol(far - d, contact, size)
+        && within_contact_tol(min2(gap, gap / slope.abs()), 2.0 * contact, size);
+    if !off.is_finite() || !(touches || clears) {
         return Ok(None);
     }
     // the touch, from the axis
@@ -424,11 +440,17 @@ fn section_touching_a_rim(
         // The point at `u` lies `atan(t sinh u)` round the axis from the touch
         // (counterclockwise), with `t` the side `axis x dir` takes of `axis x normal`;
         // the sweep holds the touch, so its part within a quarter turn either side is one
-        // interval round it.
+        // interval round it, and at most one more beyond the sweep's gap.
         let touch_deg = axis.ccw_angle_between(position.x_axis(), dir)? * 180.0 / PI;
         let mut rel = (touch_deg - start) % 360.0;
         if rel < 0.0 {
             rel += 360.0;
+        }
+        // Past the gap of a sweep of more than three quarters of a turn the wall comes back
+        // within the branch's reach of the touch: two pieces, the general intersector's.
+        let reach = det::acos(d / far) * 180.0 / PI;
+        if 360.0 - rel < reach || 360.0 - (end - start - rel) < reach {
+            return Ok(None);
         }
         let before = (-rel).max(-90.0);
         let after = (end - start - rel).min(90.0);
@@ -455,16 +477,34 @@ fn section_touching_a_rim(
     };
     let apex = origin + apex_h * axis;
     let (a, b) = (d / slope.abs(), d);
-    let curve = Curve::from(crate::curve::hyperbola::Hyperbola::new(
-        apex - distance * normal,
-        sigma * axis,
-        axis.cross(normal).unitize_or_z(),
-        u_range,
-        a,
-        b,
-        3,
-    ));
-    let pieces = plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?;
+    let center = apex - distance * normal;
+    let across = axis.cross(normal).unitize_or_z();
+    let branch = |range: Extent1d| {
+        Curve::from(crate::curve::hyperbola::Hyperbola::new(
+            center,
+            sigma * axis,
+            across,
+            range,
+            a,
+            b,
+            3,
+        ))
+    };
+    let curve = branch(u_range);
+    let pieces = if clears {
+        // The vertex stands inside the patch, within `tol` of the side along the rim: the
+        // trim's solve may give a point or a stretch beside it, where the branch does not
+        // leave the patch. It is one curve through there.
+        let trimmed = plane.trim_curve_to_plane_domain_joined(k, other_domain, &curve, tol)?;
+        rejoined(
+            k,
+            trimmed,
+            |p| det::asinh((p - center).dot(across) / b),
+            branch,
+        )?
+    } else {
+        plane.trim_curve_to_plane_domain(k, other_domain, &curve, tol)?
+    };
     // Not upstream (#33610): a point piece (the trim's touch, where the hyperbola grazes a
     // side of the plane's domain from outside) is a touch, typed as the sphere's, the
     // surface of revolution's and the extrusion's plane sections type theirs. Its interval
@@ -484,6 +524,48 @@ fn section_touching_a_rim(
         add(&mut out, piece, kind);
     }
     Ok(Some(out))
+}
+
+/// Not upstream (#37653): the pieces of one curve a trim gave, in its order, with each run of
+/// pieces that share an end made one again. `parameter` is the curve's parameter at a point
+/// of it and `over` the curve over an interval of that parameter. A point piece (a touch)
+/// stays as it is.
+///
+/// # Errors
+///
+/// Those of the evaluations at the pieces' ends.
+fn rejoined(
+    k: &Kernel,
+    pieces: Vec<Curve>,
+    parameter: impl Fn(Point3) -> f64,
+    over: impl Fn(Extent1d) -> Curve,
+) -> Result<Vec<Curve>> {
+    let mut out: Vec<Curve> = Vec::new();
+    // the last piece in `out`, where it is no point: its start's parameter and its end
+    let mut last: Option<(f64, Point3)> = None;
+    for piece in pieces {
+        if piece.is_degenerate(k, EFF_ZERO, None)? {
+            out.push(piece);
+            last = None;
+            continue;
+        }
+        let ivl = piece.natural_interval();
+        let start = piece.evaluate_point(k, ivl.min())?;
+        let end = piece.evaluate_point(k, ivl.max())?;
+        // (two evaluations of the trim's one parameter there)
+        let shared =
+            last.filter(|(_, p)| p.distance(start) <= EFF_ZERO * (1.0 + p.max_dimension()));
+        let (from, piece) = match shared {
+            Some((from, _)) => {
+                out.pop();
+                (from, over(Extent1d::from_min_max(from, parameter(end))))
+            }
+            None => (parameter(start), piece),
+        };
+        out.push(piece);
+        last = Some((from, end));
+    }
+    Ok(out)
 }
 
 /// Not upstream (#24264): whether the piece over `piece` (within `u_range`) of the
@@ -3280,6 +3362,99 @@ mod tests {
         for (curve, kind) in out.curves_3d.iter().zip(&out.curve_types) {
             assert!(!curve.is_degenerate(&k, EFF_ZERO, None).unwrap());
             assert_eq!(*kind, TsectCurveType::Crossing);
+        }
+    }
+
+    /// The wall `r = 1 + z` over `z` in 0..1 swept `sweep_deg` from `start_deg`, cut by the
+    /// plane `x = 1 + gap` as two faces are; the plane's patch ends at the rim's plane
+    /// `z = 0` (#37653).
+    fn section_beside_the_rim(
+        k: &Kernel,
+        gap: f64,
+        sweep: [f64; 2],
+        approx_tol: Option<f64>,
+    ) -> (bool, SurfaceIntersection) {
+        let mut c = Cone::new_bounded(
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            1.0,
+            2.0,
+            sweep[0],
+            sweep[1],
+            1.0,
+            false,
+            false,
+            false,
+        );
+        c.make_nurb(k).unwrap();
+        let wall = axial_domain(k, &c, 0.0, 1.0);
+        let domain = Extent2d::from_bounds(-2.0, 0.0, 2.0, 1.5);
+        let mut plane = Plane::new(
+            Vec3::new(1.0 + gap, 0.0, 0.0),
+            Vec3::Y,
+            Vec3::Z,
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &domain,
+        );
+        plane.make_nurb().unwrap();
+        let zone = Some(1e-5);
+        c.intersect_with_plane_owned(
+            k,
+            &wall,
+            &plane,
+            PlaneOwner::Face(zone),
+            &domain,
+            approx_tol,
+            [zone, zone],
+        )
+        .unwrap()
+    }
+
+    /// #37653: a plane a hair outside the rim meets the wall in one whole branch of
+    /// `(1 + z)^2 - y^2 = (1 + gap)^2`, its vertex `(1 + gap, 0, gap)` on the wall and
+    /// never midway between the rim and the patch's side. Farther out, or with the wall
+    /// coming back past its sweep's gap (270 degrees and more, reach `acos(1/2) = 60`
+    /// degrees), the general intersector keeps the section.
+    #[test]
+    fn a_plane_a_hair_outside_the_rim_cuts_one_exact_branch() {
+        let k = Kernel::default();
+        for approx_tol in [None, Some(5e-6)] {
+            for gap in [1e-9, 1.25e-6, 4.25e-6, 1.05e-5, 1.9e-5] {
+                let (more, out) = section_beside_the_rim(&k, gap, [0.0, 360.0], approx_tol);
+                assert!(!more, "gap {gap}");
+                assert_eq!(out.curve_types, [TsectCurveType::Crossing], "gap {gap}");
+                assert_eq!(out.curves_3d.len(), 1, "gap {gap}");
+                let curve = &out.curves_3d[0];
+                let ivl = curve.natural_interval();
+                let d = 1.0 + gap;
+                for i in 0..=64 {
+                    let t = ivl.min() + ivl.length() * f64::from(i) / 64.0;
+                    let p = curve.evaluate_point(&k, t).unwrap();
+                    assert!((p.x - d).abs() < 1e-12, "gap {gap}: {p:?}");
+                    let off = (1.0 + p.z) * (1.0 + p.z) - p.y * p.y - d * d;
+                    assert!(off.abs() < 1e-11, "gap {gap}: {p:?}");
+                    assert!(p.z > gap - 1e-12, "gap {gap}: {p:?}");
+                }
+                let vertex = curve.evaluate_point(&k, ivl.mid()).unwrap();
+                assert!(
+                    vertex.distance(Vec3::new(d, 0.0, gap)) < 1e-9,
+                    "gap {gap}: {vertex:?}"
+                );
+                // both ends on the wall's far rim, `z = 1`, `r = 2`
+                let half = sqrt(4.0 - d * d);
+                let mut ends = [ivl.min(), ivl.max()].map(|t| curve.evaluate_point(&k, t).unwrap());
+                ends.sort_by(|p, q| p.y.total_cmp(&q.y));
+                for (p, y) in ends.into_iter().zip([-half, half]) {
+                    assert!(p.distance(Vec3::new(d, y, 1.0)) < 1e-9, "gap {gap}: {p:?}");
+                }
+            }
+            let (more, _) = section_beside_the_rim(&k, 1e-3, [0.0, 360.0], approx_tol);
+            assert!(more, "a plane well outside the rim");
+            // the wall from 30 degrees round to 10: the touch at 0 (360) is on it, and so
+            // are both sides of the gap from 10 to 30
+            let (more, _) = section_beside_the_rim(&k, 4.25e-6, [30.0, 370.0], approx_tol);
+            assert!(more, "a wall that comes back past its gap");
         }
     }
 }

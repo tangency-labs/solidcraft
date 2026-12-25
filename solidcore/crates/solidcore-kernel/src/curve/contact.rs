@@ -42,15 +42,21 @@ impl<'a> NativeSupport<'a> {
         }
     }
 
-    /// An analytic ellipse or a native positive-weight B-spline over its actual trim.
+    /// An analytic ellipse, or a hyperbola or a native positive-weight B-spline over its
+    /// actual trim.
     pub(crate) fn curve(curve: &'a Curve, interval: &Extent1d) -> Option<Self> {
         if curve.dim() != 3 {
             return None;
         }
         let geometry = match curve.kind() {
             CurveKind::Ellipse(ellipse) => Geometry::Ellipse(ellipse, RadialSupport::curve(curve)?),
-            CurveKind::BSpline(_) => {
-                let hull = curve.hull_points_over(interval)?;
+            // (a hyperbola is evaluated through its rational B-spline, so it lies in the hull
+            // of that one's control points)
+            CurveKind::BSpline(_) | CurveKind::Hyperbola(_) => {
+                let hull = match curve.kind() {
+                    CurveKind::Hyperbola(h) => h.base().hull_points_over(interval)?,
+                    _ => curve.hull_points_over(interval)?,
+                };
                 if hull.is_empty()
                     || !hull.iter().all(|(p, e)| {
                         [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0
@@ -68,6 +74,42 @@ impl<'a> NativeSupport<'a> {
         })
     }
 
+    /// [`Self::curve`], and a straight line by the two ends of its trim: for a curve tested
+    /// against a rim's marker vertex and the whole rim
+    /// (`intersect::point_class::PeriodicTrimWitness`), so that a line proved clear of the
+    /// rim is not held to it by the vertex where the rim's parameter starts (#37653).
+    pub(crate) fn straight_or_curve(curve: &'a Curve, interval: &Extent1d) -> Option<Self> {
+        if curve.dim() != 3 || !matches!(curve.kind(), CurveKind::Line(_)) {
+            return Self::curve(curve, interval);
+        }
+        let hull = curve.hull_points_over(interval)?;
+        if hull.len() != 2
+            || !hull
+                .iter()
+                .all(|(p, e)| [p.x, p.y, p.z, *e].iter().all(|v| v.is_finite()) && *e >= 0.0)
+        {
+            return None;
+        }
+        Some(Self {
+            geometry: Geometry::Hull(hull),
+            owner_zone: curve.owner_zone_tol_3d(),
+        })
+    }
+
+    /// The direction from this straight line square across to `point`; `None` for any other
+    /// geometry, or a point on the line.
+    fn across_to(&self, point: Point3) -> Option<Vec3> {
+        let Geometry::Hull(hull) = &self.geometry else {
+            return None;
+        };
+        let [(a, _), (b, _)] = hull.as_slice() else {
+            return None;
+        };
+        let along = (*b - *a).unitize().ok()?;
+        let to = point - *a;
+        (to - along * to.dot(along)).unitize().ok()
+    }
+
     /// A radial or projection lower bound proves the native supports farther apart
     /// than their coincidence reach. Unknown data and unsupported pairs give no proof.
     pub(crate) fn disjoint(&self, k: &Kernel, zone: f64, other: &Self, other_zone: f64) -> bool {
@@ -78,6 +120,14 @@ impl<'a> NativeSupport<'a> {
             if a.disjoint(k, zone, b, other_zone) {
                 return true;
             }
+        }
+        // the way square across a line to the other's centre, where one of them is a line
+        let across = other
+            .origin()
+            .and_then(|o| self.across_to(o))
+            .or_else(|| self.origin().and_then(|o| other.across_to(o)));
+        if across.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n)) {
+            return true;
         }
         let normal = match (&self.geometry, &other.geometry) {
             (Geometry::Ellipse(ellipse, _), _) | (_, Geometry::Ellipse(ellipse, _)) => {
@@ -102,7 +152,19 @@ impl<'a> NativeSupport<'a> {
             }
             _ => None,
         };
-        let Some(normal) = normal else { return false };
+        normal.is_some_and(|n| self.separated_along(k, zone, other, other_zone, n))
+    }
+
+    /// Whether the projections onto the direction `normal` are farther apart than the
+    /// supports' coincidence reach at the zones `zone` and `other_zone`.
+    fn separated_along(
+        &self,
+        k: &Kernel,
+        zone: f64,
+        other: &Self,
+        other_zone: f64,
+        normal: Vec3,
+    ) -> bool {
         let Some(axis) = unit(xyz(normal)) else {
             return false;
         };
@@ -424,5 +486,36 @@ mod tests {
             }
         }
         assert!(apart > 500 && near > 500, "apart {apart}, near {near}");
+    }
+
+    /// #37653: the branch a cone of 60 degrees leaves on a flat `gap` outside its rim,
+    /// against the point the rim starts at, square across from the branch's vertex. The flat
+    /// is the plane of the branch, so the two are proved apart where the gap is over the
+    /// coincidence reach of two zones of 1e-5 (1e-5), and only there.
+    #[test]
+    fn a_hyperbola_is_proved_clear_of_a_point_beside_its_plane() {
+        let k = Kernel::default();
+        let slope = crate::math::det::tan(crate::math::PI / 3.0);
+        for (gap, apart) in [
+            (4.25e-6, false),
+            (0.9e-5, false),
+            (1.05e-5, true),
+            (1.9e-5, true),
+        ] {
+            let d = 5.0 + gap;
+            let interval = Extent1d::from_min_max(-1.0, 1.0);
+            let branch = Curve::from(crate::curve::hyperbola::Hyperbola::new(
+                Point3::new(d, 0.0, -5.0 / slope),
+                Vec3::Z,
+                Vec3::Y,
+                interval,
+                d / slope,
+                d,
+                3,
+            ));
+            let support = NativeSupport::curve(&branch, &interval).unwrap();
+            let start = NativeSupport::point(Point3::new(5.0, 0.0, 0.0));
+            assert_eq!(support.disjoint(&k, 1e-5, &start, 1e-5), apart, "gap {gap}");
+        }
     }
 }

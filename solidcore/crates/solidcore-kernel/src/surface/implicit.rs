@@ -118,6 +118,38 @@ impl Implicit {
             }
         }
     }
+
+    /// The unit normal at `x` of this surface moved out or in to pass through `x`: the
+    /// gradient of [`Self::signed_distance`]. `None` where it has none (on a cone's or a
+    /// torus's axis, at a sphere's centre or on a torus's centre circle).
+    #[must_use]
+    pub fn unit_normal(&self, x: Vec3) -> Option<Vec3> {
+        let unit = |v: Vec3| {
+            let length = v.length();
+            (length.is_finite() && length > 0.0).then(|| v * (1.0 / length))
+        };
+        // the unit vector from the axis through `o` to `x`
+        let radial = |o: Vec3, axis: Vec3| {
+            let v = x - o;
+            unit(v - axis * v.dot(axis))
+        };
+        match *self {
+            Self::Plane { normal, .. } => unit(normal),
+            Self::Cone {
+                origin,
+                axis,
+                tan_angle,
+                ..
+            } => unit(radial(origin, axis)? - axis * tan_angle),
+            Self::Sphere { centre, .. } => unit(x - centre),
+            Self::Torus {
+                centre,
+                axis,
+                major,
+                ..
+            } => unit(x - (centre + radial(centre, axis)? * major)),
+        }
+    }
 }
 
 /// A polynomial in Bernstein form over a patch, degrees `(p, q)`, `c[i (q + 1) + j]`.
