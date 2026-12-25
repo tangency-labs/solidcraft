@@ -9577,6 +9577,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         browser_order,
         named_views,
         named_selections,
+        measurements,
         home_view,
         saved_sections,
         notes,
@@ -9656,6 +9657,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_order == b.browser_order
         && *named_views == b.named_views
         && *named_selections == b.named_selections
+        && *measurements == b.measurements
         && *home_view == b.home_view
         && *saved_sections == b.saved_sections
         && *notes == b.notes

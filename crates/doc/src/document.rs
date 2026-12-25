@@ -8496,6 +8496,9 @@ pub struct Document {
     /// Named Section Analyses: sets of cutting planes that can be shown again (#20649).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub saved_sections: Vec<crate::saved_sections::SavedSection>,
+    /// Kept measurements (#39287): what is measured again when it is asked for, never the number.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub measurements: Vec<crate::measurements::KeptMeasurement>,
     /// Construction planes dragged to a size of their own, by feature id: `[x0, y0, x1, y1]` in the
     /// plane's own coordinates, mm. Others are drawn at their automatic size. Display only.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -9039,6 +9042,7 @@ impl Document {
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
             .chain(self.notes.iter().filter_map(|n| n.id.number()))
+            .chain(self.measurements.iter().filter_map(|m| m.id.number()))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
@@ -9073,6 +9077,7 @@ impl Document {
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
             .chain(self.notes.iter().filter_map(|n| n.id.number()))
+            .chain(self.measurements.iter().filter_map(|m| m.id.number()))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
             .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
@@ -9195,6 +9200,7 @@ impl Document {
             named_selections: Vec::new(),
             home_view: None,
             saved_sections: Vec::new(),
+            measurements: Vec::new(),
             plane_extents: std::collections::BTreeMap::new(),
             view_frame: None,
             notes: Vec::new(),
@@ -9233,7 +9239,7 @@ impl Document {
     /// Update all document maps, tables, and browser lists simultaneously for a batch of accepted
     /// `(old, new)` body renames (safe for both chains and cycles), running one pass over list
     /// collections (`appearances.faces`, `configs.columns`, `browser_groups`, `named_selections`,
-    /// `browser_order`).
+    /// `browser_order`, `measurements`).
     pub fn rename_body_keys_batch(&mut self, pairs: &[(String, String)]) {
         if pairs.is_empty() {
             return;
@@ -9390,6 +9396,21 @@ impl Document {
         }
         for (_, v) in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")) {
             v.iter_mut().for_each(rename);
+        }
+        // Kept measurements follow their body as saved selections do. One of a body that is gone
+        // stays gone when another body its feature made takes the name: found by that name it would
+        // give that body's value. A body another feature made is told apart by its maker.
+        let features = &self.features;
+        let made_with = |maker: u64, new: &str| {
+            let old = pairs.iter().filter(|(_, n)| *n == new).map(|(old, _)| *old);
+            features.iter().any(|f| f.id == maker && old.clone().chain([new]).any(|name| f.body_names.iter().any(|b| b == name)))
+        };
+        for item in self.measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+            if let Some(&new) = renames.get(item.body.as_str()) {
+                item.body = new.to_string();
+            } else if targets.contains(item.body.as_str()) && made_with(item.maker, &item.body) {
+                item.gone = true;
+            }
         }
     }
 
@@ -9688,6 +9709,7 @@ impl Document {
             named_selections,
             home_view,
             saved_sections,
+            measurements,
             plane_extents,
             view_frame,
             notes,
@@ -9724,6 +9746,7 @@ impl Document {
             && *named_views == other.named_views
             && *named_selections == other.named_selections
             && *saved_sections == other.saved_sections
+            && *measurements == other.measurements
             && *plane_extents == other.plane_extents
             && *notes == other.notes
             && *annotations == other.annotations

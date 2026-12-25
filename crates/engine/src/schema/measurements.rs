@@ -1,0 +1,178 @@
+//! Contracts and result types for the kept measurement commands in `cmd/measurements.rs` (#39287).
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use solidcraft_doc::ids::ObjectId;
+
+use super::types::{Point3, present};
+
+/// What a kept measurement measures of its items, as `inspect.measure` gives it. Two items:
+/// `distance` (the closest), `center_distance` (between centres or axes), `max_distance` (the
+/// farthest) and `angle`. One item: `diameter` and `radius` (a circle, an arc, a round face),
+/// `length` (an edge), `area` (a face), `volume` (a closed body) and `angle` (an arc's sweep).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementValue {
+    Distance,
+    CenterDistance,
+    MaxDistance,
+    Angle,
+    Diameter,
+    Radius,
+    Length,
+    Area,
+    Volume,
+}
+
+/// The kind of thing a kept measurement measures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementItemKind {
+    Face,
+    Edge,
+    Body,
+}
+
+/// A face, an edge or a whole body to measure.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementPick {
+    #[serde(rename = "type")]
+    pub kind: MeasurementItemKind,
+    /// The body, as the design shows it (`model.info`): one placement of a component's body.
+    pub body: String,
+    /// A point on the face or edge (mm), where the design shows it.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point3")]
+    pub at: Option<Point3>,
+    /// The face or edge by its index (`model.faces`, `model.edges`), in place of `at` or with it.
+    /// Only for this call: the design keeps the lasting name.
+    #[serde(default)]
+    pub index: Option<usize>,
+}
+
+/// Keep a measurement with the design. What is measured is saved, never the number:
+/// `measurement.list` measures it again in the design as it is then.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementAddParams {
+    /// Its name (1 to 128 characters). Default: what it measures and a number, such as `Distance 1`.
+    #[serde(default)]
+    pub name: Option<String>,
+    pub value: MeasurementValue,
+    /// The one or two things to measure.
+    #[schemars(length(min = 1, max = 2))]
+    pub items: Vec<MeasurementPick>,
+}
+
+/// Measure every kept measurement in the design as it is shown now (takes nothing).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementListParams {}
+
+/// Rename a kept measurement, or pick what it measures again.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementEditParams {
+    /// The measurement's id.
+    pub measurement: u64,
+    /// Its new name (1 to 128 characters).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The things to measure from now on, as in `measurement.add`: for one that is lost.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 2))]
+    pub items: Option<Vec<MeasurementPick>>,
+}
+
+/// Delete a kept measurement.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct MeasurementDeleteParams {
+    /// The measurement's id.
+    pub measurement: u64,
+}
+
+/// Where a kept measurement, or one of its items, stands in the design now.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MeasurementState {
+    /// Found and measured.
+    Ok,
+    /// Not in the model now but still in the design: the history marker, a suppression or another
+    /// configuration leaves it out. It comes back by itself.
+    NotNow,
+    /// Deleted or replaced: nothing makes it any more.
+    Lost,
+    /// It is there but could not be measured.
+    Unchecked,
+}
+
+/// One thing a kept measurement measures.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementItem {
+    /// `face`, `edge` or `body`.
+    #[serde(rename = "type")]
+    pub kind: String,
+    /// The body as the design shows it now; for one that is not there, its own name.
+    pub body: String,
+    /// The lasting name of the face or edge.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The placement it is measured in: occurrence ids from the top. Absent at the design's root.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<Vec<u64>>,
+    pub state: MeasurementState,
+}
+
+/// A kept measurement measured now. Only one whose `state` is `ok` has a number, in the field its
+/// unit names; any other says `why` and never the number it had before.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementRow {
+    #[schemars(with = "u64")]
+    pub id: ObjectId,
+    pub name: String,
+    /// What it measures, as `measurement.add` takes it.
+    pub value: String,
+    pub state: MeasurementState,
+    /// A distance, diameter, radius or length.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mm: Option<f64>,
+    /// An angle, in degrees.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deg: Option<f64>,
+    /// An area.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mm2: Option<f64>,
+    /// A volume.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mm3: Option<f64>,
+    /// Whether the number was read off the exact shape (`false`: off the display mesh, so it is
+    /// only about right). A mesh body's triangles are its exact shape.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exact: Option<bool>,
+    /// A distance: where it starts on the first item (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from: Option<[f64; 3]>,
+    /// A distance: where it ends on the second item (mm).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to: Option<[f64; 3]>,
+    /// Why there is no number, in words that name no id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    pub items: Vec<MeasurementItem>,
+}
+
+/// The result of `measurement.list`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementList {
+    /// In the order they were added.
+    pub measurements: Vec<MeasurementRow>,
+}
+
+/// The result of `measurement.delete`: the id that was removed.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MeasurementDeleted {
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
+}

@@ -362,6 +362,7 @@ mod materials;
 mod measure_exact;
 pub(crate) mod measure_sel;
 mod measure_shape;
+mod measurements;
 mod mesh;
 pub(crate) use mesh::nearest_facet;
 pub(crate) mod cap_names;
@@ -1083,6 +1084,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
+    v.extend(measurements::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
     v.extend(kept_body::COMMANDS.iter());

@@ -452,7 +452,7 @@ fn linked_rename(old: &ModelState, old_bodies: &[&ModelBody], new: &[&ModelBody]
 }
 
 /// The features of the design that pick faces and edges of the linked bodies, and its named
-/// selections of them, name them as the history that now builds the bodies does: the Import
+/// selections and kept measurements of them, name them as the history that now builds the bodies does: the Import
 /// feature's face names (`F<import>:link:...`) do not exist once it is gone.
 fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodies: &[&ModelBody], ids: &BTreeSet<u64>) {
     let state = next.model.state();
@@ -507,6 +507,16 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
             }
         }
     }
+    let mut measurements = next.doc.measurements.clone();
+    for item in measurements.iter_mut().flat_map(|m| m.items.iter_mut()) {
+        let made = old_bodies.iter().any(|b| b.name == item.body && b.feature == item.maker);
+        let Some(now_body) = now.iter().find(|b| made && b.name == item.body) else { continue };
+        item.maker = now_body.feature;
+        let named = item.at.filter(|_| !item.name.is_empty());
+        if let Some(name) = named.and_then(|at| linked_rename(old, old_bodies, &now, &item.name, Vec3::from(at))) {
+            item.name = name;
+        }
+    }
     drop(state);
     let d = next.doc_mut();
     for (id, faces, edges) in features {
@@ -516,6 +526,7 @@ fn rename_picks_of_linked_bodies(next: &mut Session, old: &ModelState, old_bodie
         }
     }
     d.named_selections = selections;
+    d.measurements = measurements;
 }
 
 /// Joints on the placements `own` name faces of features that are gone: give them the names of
@@ -1121,6 +1132,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     part.named_views.clear();
     part.home_view = None;
     part.saved_sections.clear();
+    part.measurements.clear();
     part.configs = Default::default();
     part.assembly = Default::default();
     // Routes belong to the host root, even when all their anchors are inside the extracted component.
