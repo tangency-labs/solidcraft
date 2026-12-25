@@ -1,0 +1,20 @@
+{
+  "ar": {
+    "error.emboss_plane_orientation": "يجب أن يواجه مستوى الرسم الجدار المحدد: موازيًا للمحور وخارجه"
+  },
+  "en": {
+    "error.emboss_plane_orientation": "the sketch plane must face the selected wall: parallel to the axis and outside it"
+  },
+  "he": {
+    "error.emboss_plane_orientation": "מישור הסקיצה חייב לפנות אל הדופן שנבחרה: מקביל לציר ומחוצה לו"
+  },
+  "ja": {
+    "error.emboss_plane_orientation": "スケッチ平面は選択した壁に向いている必要があります: 軸に平行で、軸の外側"
+  },
+  "vi": {
+    "error.emboss_plane_orientation": "mặt phẳng phác thảo phải hướng về thành đã chọn: song song với trục và nằm ngoài trục"
+  },
+  "zh": {
+    "error.emboss_plane_orientation": "草图平面必须朝向所选的壁：与轴平行且位于轴外"
+  }
+}

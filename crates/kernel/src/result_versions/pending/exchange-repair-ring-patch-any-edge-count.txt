@@ -1,1 +1,0 @@
-exchange: Repair patches a hole of fewer than three corners whatever its count of edges, G1 to curved walls meeting in a corner, and sews it on the rim's own knots (#27981)

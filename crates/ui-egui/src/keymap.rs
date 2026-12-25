@@ -3902,4 +3902,27 @@ mod card_tests {
         assert!(scenario::handle_at("keymap:remove:test.no_icon").is_none());
         assert!(scenario::handle_at("keymap:reset:test.no_icon").is_none());
     }
+
+    /// #35580: Edit Feature on a key opens the selected feature for editing, as the History bar's
+    /// Edit Feature does, instead of running with no feature; with none selected it says so.
+    #[test]
+    fn an_edit_feature_shortcut_edits_the_selected_feature() {
+        for command in ["timeline.edit", "timeline.redefine"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.run("solid.box", json!({"length":10,"width":10,"height":10})).unwrap();
+            let id = h.app.session.doc.features.last().unwrap().id;
+            bind(&mut h.app, command, "Alt+Shift+F11", true).unwrap();
+            press(&mut h.app, "Alt+Shift+F11", false);
+            h.frames(2);
+            assert!(h.app.dialog.is_none(), "{command}: nothing selected, nothing opens");
+            let (text, _, error) = h.app.status.clone().expect("a status line says what to select");
+            assert!(error && text == tr!("timeline.select_one_feature"), "{command}: {text}");
+            h.app.session.selection = vec![solidcraft_engine::Sel::Feature { id }];
+            press(&mut h.app, "Alt+Shift+F11", false);
+            h.frames(2);
+            let editing = h.app.dialog.as_ref().and_then(|d| d.editing).map(|(feature, _)| feature);
+            assert_eq!(editing, Some(id), "{command}: the selected feature opens for editing");
+        }
+    }
 }

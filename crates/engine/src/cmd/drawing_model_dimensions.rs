@@ -65,7 +65,7 @@ pub static COMMANDS: &[CommandSpec] =
         .contract(&CONTRACT)
         .output(output_schema_for::<FromModelResult>)
         .params(
-            "view: a saved view's id; sketch?: a sketch's id or name (only its dimensions); feature?: a feature's id or name (only its \
+            "view: a saved view's id or unambiguous saved Browser name, printed label text, or structural label (trimmed, case-sensitive; ids take priority); sketch?: a sketch's id or name (only its dimensions); feature?: a feature's id or name (only its \
              own dimensions and its sketch's); body?: a body's name (only dimensions of features that made a face of it); the filters \
              narrow together → {added: [{dimension, from}], skipped: [{from, reason, why, shown_as?}]}, in timeline order, then the \
              sketch's own order: the model's own dimensions brought into the view as dimensions of the drawing, each placed where \
@@ -115,7 +115,7 @@ impl Measure {
 fn from_model(s: &mut Session, p: &Value) -> Result<Value> {
     let request: FromModelParams = crate::schema::read(FROM_MODEL, p)?;
     let record = s.drawing(FROM_MODEL)?.clone();
-    let view = request.view.0;
+    let view = request.view.resolve(s, FROM_MODEL)?;
     let on = record.view(view).ok_or_else(|| bad(FROM_MODEL, format!("the drawing has no view {}", ids::encode(view))))?;
     if let Some(why) = crate::drawing_view::no_model_edges(on) {
         return Err(bad(FROM_MODEL, why));

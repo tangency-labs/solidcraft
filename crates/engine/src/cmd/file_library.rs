@@ -177,7 +177,7 @@ fn transfer(s: &mut Session, p: &Value, moving: bool) -> Result<Value> {
         return Err(bad("", format!("Keep a supported design extension ({extensions})")));
     }
     solidcraft_io::vfs::check(destination).map_err(|e| EngineError::Other(format!("File operation failed: {e}")))?;
-    let original = solidcraft_io::vfs::read(path, solidcraft_io::MAX_DESIGN_BYTES).map_err(|e| EngineError::Other(e.to_string()))?;
+    let original = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Design).map_err(|e| EngineError::Other(e.to_string()))?;
     // Validate before a filesystem mutation, and keep external component links pointing
     // to the same originals when moving a saved assembly to another folder.
     // Its drawings' sources follow the same rule as its component links.
@@ -565,6 +565,61 @@ mod tests {
         }
         assert_eq!(std::fs::read(&original).unwrap(), before);
         assert_eq!(std::fs::read(&invalid).unwrap(), b"broken");
+    }
+
+    #[test]
+    fn library_copy_and_move_honor_configured_design_size_limit() {
+        use solidcraft_io::limits::{self, FileLimits, GB, MB};
+        struct Defaults;
+        impl Drop for Defaults {
+            fn drop(&mut self) {
+                let _ = limits::set_override(None);
+                let _ = limits::set_preferred(FileLimits::DEFAULT);
+            }
+        }
+        let _turn = crate::tests::large_step_import::FILE_LIMITS_TURN.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _defaults = Defaults;
+        assert_eq!(limits::effective(), FileLimits::DEFAULT);
+        let f = Fixture::new();
+        // Sparse files: nothing is written, and a refusal reads nothing.
+        let sparse = |name: &str, len: u64| {
+            let path = f.0.join(name);
+            std::fs::File::create(&path).unwrap().set_len(len).unwrap();
+            path
+        };
+        let over_default = sparse("OverDefault.sc", 256 * MB + 1);
+        let over_raised = sparse("OverRaised.sc", GB + 100 * MB);
+        let destination = f.0.join("Copy.sc");
+        let mut s = session();
+        for command in ["file.copy", "file.move"] {
+            let error = s.execute(command, &json!({"path": over_default, "destination": destination})).unwrap_err().to_string();
+            assert!(
+                error.contains("too large")
+                    && error.contains("257 MB")
+                    && error.contains("256 MB")
+                    && error.contains("design files")
+                    && error.contains(limits::how_to_raise()),
+                "{command}: {error}"
+            );
+            assert!(over_default.exists() && !destination.exists(), "{command}");
+        }
+        limits::set_preferred(FileLimits { design: GB, ..FileLimits::DEFAULT }).unwrap();
+        for command in ["file.copy", "file.move"] {
+            let error = s.execute(command, &json!({"path": over_default, "destination": destination})).unwrap_err().to_string();
+            assert!(!error.contains("too large"), "{command}: {error}");
+            assert!(over_default.exists() && !destination.exists(), "{command}");
+            let error = s.execute(command, &json!({"path": over_raised, "destination": destination})).unwrap_err().to_string();
+            assert!(
+                error.contains("too large")
+                    && error.contains("1.1 GB")
+                    && error.contains("1 GB")
+                    && !error.contains("256 MB")
+                    && error.contains("design files")
+                    && error.contains(limits::how_to_raise()),
+                "{command}: {error}"
+            );
+            assert!(over_raised.exists() && !destination.exists(), "{command}");
+        }
     }
 
     #[test]

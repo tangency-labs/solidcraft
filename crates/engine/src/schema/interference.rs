@@ -12,7 +12,7 @@ use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
-use super::clearance::{Overlap, SkipWithin, ThreadEngagement, ThreadHandMismatch, Unchecked};
+use super::clearance::{AssumedThreadEngagement, Overlap, SkipWithin, ThreadEngagement, ThreadHandMismatch, Unchecked};
 use super::config::NameList;
 use super::motion::{PartPlace, PartRef};
 
@@ -63,6 +63,17 @@ pub struct InterferenceParams {
     /// `thread_engagements`. Default false: they are reported as any other pair.
     #[serde(default, deserialize_with = "super::clearance::ignore_thread_engagement_key")]
     pub ignore_thread_engagement: Option<bool>,
+    /// True reads a threaded part of the library in a plain hole of another body as a thread
+    /// engagement when a bore on the screw's axis, over its threaded stretch, is between the
+    /// thread's minor diameter and its tap drill (0.1 mm over), no thread is declared on that axis
+    /// in the body, and the volume the two share is no more than the thread's ring holds over the
+    /// length bore and thread overlap: a tapped hole drawn as a drilled one. Such a pair is listed
+    /// in `assumed_thread_engagements` (an assumption, to be checked) instead of `interferences`.
+    /// A hole smaller than the minor diameter, or any volume the ring does not explain (a head
+    /// sunk into the body, a hole too short), stays an interference. Default false: the reply is
+    /// as without it.
+    #[serde(default, deserialize_with = "super::clearance::thread_from_drill_key")]
+    pub thread_from_drill: Option<bool>,
     /// List only the largest this many overlaps in `interferences`, by volume, largest first (0: none
     /// listed, for the totals alone). `count` still counts them all, and `total_volume_mm3` and
     /// `omitted` say what the list leaves out. Default (or `null`): all of them, as before.
@@ -196,6 +207,11 @@ pub struct InterferenceResult {
     /// `ignore_thread_engagement`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub thread_engagements: Vec<ThreadEngagement>,
+    /// With `thread_from_drill`: the pairs left out of `interferences` that are a threaded part in
+    /// a plain hole at the tap-drill diameter of its thread, with no thread declared on the hole.
+    /// Each says it is an assumption. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assumed_thread_engagements: Vec<AssumedThreadEngagement>,
     /// The pairs of `interferences` that are a threaded part on the axis of a tapped hole of its
     /// size but of the other hand: why they are no thread engagement. They stay in
     /// `interferences`. Absent when there are none.
@@ -211,7 +227,7 @@ pub struct InterferenceResult {
     pub skipped_pairs: usize,
     /// The pairs whose boxes overlap.
     pub pairs_candidate: usize,
-    /// Of those, the pairs cleared by their meshes, without a boolean.
+    /// Of those, the pairs cleared by their exact boxes or exact contact test, without a boolean.
     pub pairs_cleared: usize,
     /// The pairs intersected exactly.
     pub pairs_intersected: usize,

@@ -186,7 +186,14 @@ pub(crate) fn insert_row<P: Blend>(p: usize, knots: &[f64], ctrl: &[P], u: f64) 
         return Err(SplineError::TooLarge("too many knots".into()));
     }
     check_knots(knots)?;
-    let k = find_span(knots, p, n, u).ok_or_else(|| SplineError::Invalid(format!("knot {u} is outside the domain")))?;
+    let outside = || SplineError::Invalid(format!("knot {u} is outside the domain"));
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return Err(outside());
+    };
+    if !(lo <= u && u <= hi) {
+        return Err(outside());
+    }
+    let k = find_span(knots, p, n, u).ok_or_else(outside)?;
     let kn = |i: usize| knots.get(i).copied().unwrap_or(0.0);
     let pt = |i: usize| ctrl.get(i).copied().unwrap_or(P::ZERO);
     let mut q = Vec::with_capacity(n + 1);
@@ -231,6 +238,13 @@ pub fn insert_to_multiplicity(p: usize, knots: &[f64], ctrl: &[HPoint], us: &[f6
     if !in_order {
         let (mut k, mut c) = (knots.to_vec(), ctrl.to_vec());
         for &u in us {
+            if c.len() > p && k.len() == c.len() + p + 1 && check_knots(&k).is_ok() {
+                if let (Some(&lo), Some(&hi)) = (k.get(p), k.get(c.len())) {
+                    if !(lo <= u && u <= hi) {
+                        return Err(SplineError::Invalid(format!("knot {u} is outside the domain")));
+                    }
+                }
+            }
             while k.iter().filter(|x| **x == u).count() < times {
                 (k, c) = insert_knot(p, &k, &c, u)?;
             }
@@ -331,6 +345,20 @@ fn span_of(len: usize, at: &impl Fn(usize) -> Option<f64>, p: usize, n: usize, u
     Some(k)
 }
 
+/// The knots and control points of a B-spline (degree `p`) that shape it on `[a, b]`, a
+/// sub-interval of its domain: those of the spans `[a, b]` meets, from the control point `p`
+/// before the span of `a` to the last of the span `b` ends. A B-spline of its own, the same
+/// curve on `[a, b]`.
+fn spans_met<'a>(p: usize, knots: &'a [f64], ctrl: &'a [HPoint], a: f64, b: f64) -> (&'a [f64], &'a [HPoint]) {
+    let n = ctrl.len();
+    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
+    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
+    match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
+        (Some(k), Some(c)) => (k, c),
+        _ => (knots, ctrl),
+    }
+}
+
 /// The piece of a B-spline (degree `p`, knots, homogeneous control points) on `[a, b]`, a
 /// sub-interval of its domain, as a clamped B-spline of its own whose domain is exactly
 /// `[a, b]`: the same points at the same parameters. Exact up to rounding: Boehm insertion of
@@ -350,12 +378,7 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
     // run on them alone (knot insertion changes control points only within p spans of the
     // knot), where copying the whole curve for each insertion made cutting a curve into its
     // spans quadratic in them.
-    let ia = knots.get(..n).map_or(p, |k| k.partition_point(|&x| x <= a)).saturating_sub(1).max(p);
-    let ib = knots.get(p + 1..=n).map_or(n, |k| p + 1 + k.partition_point(|&x| x < b)).min(n);
-    let (lk, lc) = match (knots.get(ia - p..ib + p + 1), ctrl.get(ia - p..ib)) {
-        (Some(k), Some(c)) => (k, c),
-        _ => (knots, ctrl),
-    };
+    let (lk, lc) = spans_met(p, knots, ctrl, a, b);
     // The knots a cut reads are the window's: a knot equal to `a` or `b` lies in it (the window
     // runs p knots past each end's span), so counting there gives the multiplicity, and no step
     // reads a knot outside it. Every cut checks them, inserting or not; the whole curve's knot
@@ -396,6 +419,93 @@ pub fn segment(p: usize, knots: &[f64], ctrl: &[HPoint], a: f64, b: f64) -> Spli
         return invalid("segment counts");
     }
     Ok((out, points))
+}
+
+/// The most times [`strays`] halves a piece before it stops looking and answers that the curve
+/// strays.
+const MAX_STRAY_CUTS: usize = 256;
+
+/// Whether the B-spline (`knots`, homogeneous control points; the degree is what their counts
+/// leave) goes farther than `within` from the straight segment `from`-`to` anywhere between the
+/// parameters `range` (in either order; a part outside the domain is not looked at): what a
+/// polyline's segment is accepted by.
+///
+/// It is decided for the whole piece, not at sample parameters. A spline with positive weights
+/// lies in the hull of its control points, and the distance from a segment is convex, so a piece
+/// whose control points are all within `within` is within it. A clamped piece's first and last
+/// control points are on the curve, so one of them farther off is a point of the curve farther
+/// off. Otherwise the piece is halved; each half's control points lie closer to its curve.
+///
+/// `false` where there is no such bound to give: `within` is not a positive finite number, a
+/// weight is not positive, or the spline is not valid. `true` when 256 halvings
+/// (or the parameters' last bits) leave it open, or a piece meets too many spans to be cut
+/// ([`MAX_KNOTS`]; a shorter one meets fewer), so that `false` from a bound always holds.
+pub fn strays(
+    knots: &[f64],
+    ctrl: &[HPoint],
+    range: [f64; 2],
+    [from, to]: [Vec3; 2],
+    within: f64,
+) -> bool {
+    use cad_geom::vec_geom::Vec3Geom as _;
+    let n = ctrl.len();
+    let Some(p) = knots
+        .len()
+        .checked_sub(n + 1)
+        .filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p))
+    else {
+        return false;
+    };
+    let (Some(&lo), Some(&hi)) = (knots.get(p), knots.get(n)) else {
+        return false;
+    };
+    let [a, b] = range;
+    let (start, end) = (a.min(b).max(lo), a.max(b).min(hi));
+    if !(within > 0.0 && within.is_finite() && start < end) {
+        return false;
+    }
+    let off = |q: Vec3| q.dist_to_segment(from, to);
+    // of the spans it meets alone, so that a long curve's knots do not keep a short piece whole
+    let (knots, ctrl) = spans_met(p, knots, ctrl, start, end);
+    let whole = match segment(p, knots, ctrl, start, end) {
+        Ok(whole) => whole,
+        Err(e) => return matches!(e, SplineError::TooLarge(_)),
+    };
+    let mut open = vec![([start, end], whole)];
+    let mut cuts = 0;
+    while let Some(([u, v], (piece_knots, piece))) = open.pop() {
+        let mut inside = true;
+        for h in &piece {
+            match h.project() {
+                Some(q) if h.w > 0.0 => inside &= off(q) <= within,
+                _ => return false,
+            }
+        }
+        if inside {
+            continue;
+        }
+        if piece
+            .first()
+            .into_iter()
+            .chain(piece.last())
+            .filter_map(|h| h.project())
+            .any(|q| off(q) > within)
+        {
+            return true;
+        }
+        let m = 0.5 * (u + v);
+        if cuts >= MAX_STRAY_CUTS || !(u < m && m < v) {
+            return true;
+        }
+        cuts += 1;
+        for half in [[u, m], [m, v]] {
+            match segment(p, &piece_knots, &piece, half[0], half[1]) {
+                Ok(cut) => open.push((half, cut)),
+                Err(e) => return matches!(e, SplineError::TooLarge(_)),
+            }
+        }
+    }
+    false
 }
 
 /// Bernstein polynomial `Bᵢ,ₚ(x)`.
@@ -531,6 +641,16 @@ impl NurbsSurface {
         self.ctrl.get(j * self.count[0] + i).copied().unwrap_or(HPoint::ZERO)
     }
 
+    /// The largest distance of a control point from the first: the size of the whole surface, also
+    /// where its corners coincide or lie along one line (a tube's all lie on its seam). Every point
+    /// of the surface is within it of the first control point, by the convex hull of the net.
+    pub fn reach(&self) -> f64 {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let mut points = self.ctrl.iter().filter_map(|h| h.project());
+        let Some(first) = points.next() else { return 0.0 };
+        points.map(|p| p.dist(first)).fold(0.0, f64::max)
+    }
+
     /// The parameter domain `[[u₀, u₁], [v₀, v₁]]`.
     pub fn domain(&self) -> [[f64; 2]; 2] {
         let d = |k: usize| {
@@ -545,6 +665,58 @@ impl NurbsSurface {
         crate::tensor::point(self.degree, &self.knots, self.count, &self.ctrl, [u, v], |h| [h.x, h.y, h.z, h.w])
             .map(|[x, y, z]| Vec3::new(x, y, z))
             .ok_or_else(|| SplineError::Invalid(format!("the surface cannot be evaluated at ({u}, {v})")))
+    }
+
+    /// The surface's area seen along the unit vector `normal` (what faces away counts against what
+    /// faces it), and the least and the greatest area it covers there per unit of the parameters.
+    /// Those two have opposite signs where the surface folds back over itself, seen that way.
+    /// Sampled at five points each way of every knot span, its ends included, so a fold between
+    /// them can be missed; `None` where it can't be evaluated.
+    pub fn seen_along(&self, normal: Vec3) -> Option<(f64, [f64; 2])> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        // Boole's rule over a span: exact for polynomials of degree 5.
+        const NODES: [(f64, f64); 5] = [(0.0, 7.0 / 90.0), (0.25, 32.0 / 90.0), (0.5, 12.0 / 90.0), (0.75, 32.0 / 90.0), (1.0, 7.0 / 90.0)];
+        let nodes = |[lo, hi]: [f64; 2], knots: &[f64]| -> Vec<(f64, f64)> {
+            let mut breaks: Vec<f64> = knots.iter().copied().filter(|t| (lo..=hi).contains(t)).collect();
+            breaks.dedup();
+            let spans = breaks.windows(2).filter_map(|w| if let [a, b] = w { Some((*a, *b)) } else { None });
+            spans.flat_map(|(a, b)| NODES.map(|(x, w)| ((a + (b - a) * x).clamp(a, b), w * (b - a)))).collect()
+        };
+        let ([du, dv], [ku, kv]) = (self.domain(), &self.knots);
+        let (us, vs) = (nodes(du, ku), nodes(dv, kv));
+        let (mut area, mut least, mut greatest) = (0.0, f64::INFINITY, f64::NEG_INFINITY);
+        for &(v, wv) in &vs {
+            for &(u, wu) in &us {
+                let (_, su, sv) = self.derivs([u, v])?;
+                let facing = su.cross(sv).dot(normal);
+                if !facing.is_finite() {
+                    return None;
+                }
+                area += facing * wu * wv;
+                least = facing.min(least);
+                greatest = facing.max(greatest);
+            }
+        }
+        Some((area, [least, greatest]))
+    }
+
+    /// The widest gap between this surface along the straight parameter line `line` and `other`
+    /// along `other_line`, at `steps + 1` even steps of both from end to end: 0 where two patches
+    /// share a seam. It samples, so it is not a bound.
+    pub fn widest_gap_along(&self, line: [[f64; 2]; 2], other: &NurbsSurface, other_line: [[f64; 2]; 2], steps: u32) -> SplineResult<f64> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        let at = |[a, b]: [[f64; 2]; 2], t: f64| [a[0] * (1.0 - t) + b[0] * t, a[1] * (1.0 - t) + b[1] * t];
+        let mut widest = 0.0_f64;
+        for i in 0..=steps {
+            let t = f64::from(i) / f64::from(steps.max(1));
+            let ([u, v], [s, w]) = (at(line, t), at(other_line, t));
+            let gap = self.eval(u, v)?.dist(other.eval(s, w)?);
+            if !gap.is_finite() {
+                return invalid("the gap between two surfaces is not a finite number");
+            }
+            widest = widest.max(gap);
+        }
+        Ok(widest)
     }
 
     /// An exact rational isoparametric curve segment. `dir` is its varying
@@ -741,6 +913,47 @@ pub(crate) mod tests {
         (0..=200).map(|k| k as f64 / 200.0).collect()
     }
 
+    /// #38273: the bilinear patch on (0, 0), (40, 0), (12, 12), (0, 40), which folds over itself at
+    /// (12, 12): seen from above, its area is the loop's 480 (the fold counts against it), and the
+    /// area it covers per unit there is the cross product of the sides at that corner,
+    /// (12, -28) x (-28, 12) = -640; at (0, 0) it is 1600. Seen from below all signs turn. With
+    /// (30, 30) for the corner nothing faces away.
+    #[test]
+    fn a_patch_seen_from_above_says_where_it_folds() {
+        let up = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+        let down = Vec3 { x: 0.0, y: 0.0, z: -1.0 };
+        let ends = || vec![0.0, 0.0, 1.0, 1.0];
+        let patch = |k: f64| {
+            let net = [[0.0, 0.0], [40.0, 0.0], [0.0, 40.0], [k, k]].map(|[x, y]| Vec3 { x, y, z: 2.0 });
+            NurbsSurface::new([1, 1], [ends(), ends()], &net, &[1.0; 4]).unwrap()
+        };
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9 * b.abs();
+        let (area, [least, greatest]) = patch(12.0).seen_along(up).unwrap();
+        assert!(near(area, 480.0) && near(least, -640.0) && near(greatest, 1600.0), "{area} {least} {greatest}");
+        let (area, [least, greatest]) = patch(12.0).seen_along(down).unwrap();
+        assert!(near(area, -480.0) && near(least, -1600.0) && near(greatest, 640.0), "{area} {least} {greatest}");
+        let (area, [least, _]) = patch(30.0).seen_along(up).unwrap();
+        assert!(near(area, 1200.0) && least > 0.0, "{area} {least}");
+    }
+
+    /// A square tube 6 × 8 across and 24 long, closed on a seam along z: its four corners lie on
+    /// the seam and say only that it is 24 long, but the control point across the square's
+    /// diagonal at the far end is `√(6² + 8² + 24²) = 26` from the first. Weights move no control
+    /// point: with the homogeneous points scaled by them, the reach is the same. A surface shrunk
+    /// to a point reaches 0.
+    #[test]
+    fn a_surfaces_reach_is_the_farthest_control_point_from_its_first() {
+        let ring = [(1.0, 2.0), (7.0, 2.0), (7.0, 10.0), (1.0, 10.0), (1.0, 2.0)];
+        let points: Vec<Vec3> = [3.0, 27.0].iter().flat_map(|&z| ring.iter().map(move |&(x, y)| Vec3::new(x, y, z))).collect();
+        let knots = [vec![0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 4.0], vec![0.0, 0.0, 1.0, 1.0]];
+        for weights in [[1.0; 10], [1.0, 2.0, 0.5, 4.0, 1.0, 0.25, 1.0, 2.0, 8.0, 1.0]] {
+            let tube = NurbsSurface::new([1, 1], knots.clone(), &points, &weights).unwrap();
+            assert!((tube.reach() - 26.0).abs() < 1e-12, "{}", tube.reach());
+        }
+        let point = NurbsSurface::new([1, 1], knots, &[Vec3::new(5.0, 5.0, 5.0); 10], &[1.0; 10]).unwrap();
+        assert_eq!(point.reach(), 0.0);
+    }
+
     #[test]
     fn basis_partition_of_unity_non_negative_compact_support() {
         let p = 3;
@@ -781,6 +994,31 @@ pub(crate) mod tests {
             }
         }
         assert!(worst < 1e-5, "derivative error {worst}");
+    }
+
+    /// A cubic with as many knots as a spline may have, its control points at y 1 up to its middle
+    /// and at y -1 past it, over [0, 1]. A stretch from inside one half to inside the other cannot
+    /// take the knots its two cuts add to the whole curve's, but it strays by 1 from the axis and
+    /// is told so; within 1.5 of the axis everywhere, it does not stray by that. The whole curve,
+    /// clamped already, is cut nowhere.
+    #[test]
+    fn a_stretch_of_a_spline_at_the_knot_limit_is_still_judged() {
+        let n = MAX_KNOTS - 4;
+        let spans = (n - 3) as f64;
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=n - 3).map(|i| i as f64 / spans));
+        knots.extend([1.0; 3]);
+        assert_eq!(knots.len(), MAX_KNOTS);
+        let at = |x: f64, y: f64| Vec3 { x, y, z: 0.0 };
+        let ctrl: Vec<HPoint> = (0..n)
+            .map(|i| HPoint::weighted(at(i as f64 / (n - 1) as f64, if i < n / 2 { 1.0 } else { -1.0 }), 1.0))
+            .collect();
+        assert!(segment(3, &knots, &ctrl, 0.3, 0.7).is_err());
+        for range in [[0.3, 0.7], [0.0, 1.0]] {
+            let ends = [at(range[0], 0.0), at(range[1], 0.0)];
+            assert!(strays(&knots, &ctrl, range, ends, 0.5), "{range:?}");
+            assert!(!strays(&knots, &ctrl, range, ends, 1.5), "{range:?}");
+        }
     }
 
     #[test]
@@ -1073,6 +1311,53 @@ pub(crate) mod tests {
         }
     }
 
+    #[test]
+    fn insert_knot_rejects_domain_rounding_slack_outside_domain() {
+        let p = 2;
+        let ctrl3 = [
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 2.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 0.0, 0.0), 1.0),
+        ];
+        let ctrl5 = [
+            HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(1.0, 1.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(2.0, 0.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(3.0, 1.0, 0.0), 1.0),
+            HPoint::weighted(Vec3::new(4.0, 0.0, 0.0), 1.0),
+        ];
+        let cases: &[(&[f64], &[HPoint])] = &[
+            (&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0], &ctrl3),
+            (&[-2.5, -2.5, -2.5, 10.0, 10.0, 10.0], &ctrl3),
+            (&[-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &ctrl5),
+        ];
+        for &(knots, ctrl) in cases {
+            let n = ctrl.len();
+            let (lo, hi) = (knots[p], knots[n]);
+            let slack = lo.abs().max(hi.abs()).max(1.0) * f64::EPSILON;
+            for u in [lo - slack, lo - 4.0 * slack, hi + slack, hi + 4.0 * slack] {
+                assert!(find_span(knots, p, n, u).is_some(), "expected {u} inside find_span slack for {knots:?}");
+                assert!(insert_knot(p, knots, ctrl, u).is_err(), "insert_knot must reject {u} for {knots:?}");
+                assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 2).is_err(), "insert_to_multiplicity must reject {u} for {knots:?}");
+                assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 0).is_err(), "insert_to_multiplicity(times=0) must reject {u} for {knots:?}");
+            }
+            for u in [lo, hi] {
+                let (nk, nq) = insert_knot(p, knots, ctrl, u).unwrap();
+                check_knots(&nk).unwrap();
+                assert_eq!(nq.len(), n + 1);
+            }
+        }
+        let unclamped = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 1).is_err());
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[5.0], 1).is_err());
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 0).is_err());
+        let s = random_surface(7, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], [2, 2]);
+        assert!(s.insert_knot(Dir::S, -f64::EPSILON).is_err());
+        assert!(s.insert_knot(Dir::T, 1.0 + f64::EPSILON).is_err());
+        assert!(s.insert_knot(Dir::S, 0.0).is_ok());
+        assert!(s.insert_knot(Dir::T, 1.0).is_ok());
+    }
+
     pub(crate) fn random_surface(seed: u64, ku: Vec<f64>, kv: Vec<f64>, degree: [usize; 2]) -> NurbsSurface {
         let mut rng = Lcg(seed);
         let n = (ku.len() - degree[0] - 1) * (kv.len() - degree[1] - 1);
@@ -1109,6 +1394,24 @@ pub(crate) mod tests {
         // A clamped surface interpolates its corner control points.
         let corner = c.eval(3.0, 1.5).unwrap();
         assert!(corner.dist(c.point(0, 0).project().unwrap()) < 1e-12);
+    }
+
+    #[test]
+    fn the_gap_between_two_surfaces_is_measured_along_matching_parameter_lines() {
+        let flat = |z: [f64; 2]| {
+            let points = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)].map(|(x, y)| Vec3::new(x, y, if x == 0.0 { z[0] } else { z[1] }));
+            NurbsSurface::new([1, 1], [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]], &points, &[1.0; 4]).unwrap()
+        };
+        let (a, b) = (flat([0.0, 0.0]), flat([0.0, 0.5]));
+        let (near, far) = ([[0.0, 0.0], [0.0, 1.0]], [[1.0, 0.0], [1.0, 1.0]]);
+        let gap = |line, other| a.widest_gap_along(line, &b, other, 8).unwrap();
+        // They share the edge x = 0, stand 0.5 apart at x = 1, and that edge run backwards is not
+        // the same line.
+        assert_eq!(gap(near, near), 0.0);
+        assert_eq!(gap(far, far), 0.5);
+        assert_eq!(gap(near, [near[1], near[0]]), 1.0);
+        // Off the domain there is nothing to measure.
+        assert!(a.widest_gap_along([[0.0, 0.0], [0.0, 2.0]], &b, near, 8).is_err());
     }
 
     #[test]

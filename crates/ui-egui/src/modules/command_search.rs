@@ -99,11 +99,7 @@ pub(crate) fn command_score(q: &str, label: &str) -> u32 {
 pub type SearchMatch = (&'static str, &'static str, &'static str, Option<(&'static str, &'static str)>);
 
 fn available_in_workspace(app: &SolveApp, id: &str) -> bool {
-    if crate::drawing_workspace::active(app) {
-        id.starts_with("drawing.") || matches!(id, "assembly.bom" | "sheet.flat_pattern" | "document.metadata")
-    } else {
-        !id.starts_with("drawing.")
-    }
+    if crate::drawing_workspace::active(app) { crate::drawing_workspace::runs_on_sheet(id) } else { !id.starts_with("drawing.") }
 }
 
 /// Commands matching `q`, best first. With an empty query, recent commands come first, then

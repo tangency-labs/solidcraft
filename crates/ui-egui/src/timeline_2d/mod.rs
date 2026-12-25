@@ -217,6 +217,43 @@ mod tests {
         h.frames(3);
     }
 
+    /// Holds the bottom History's top edge dragged by `dy` points (positive is down) without letting
+    /// go, and returns the preview's rectangle and the 1D/2D switch label painted on it, if any.
+    fn hold_top_edge(h: &mut Harness, dy: f32) -> (egui::Rect, Option<&'static str>) {
+        use crate::panel_runtime::{HostControlTarget, HostPointerTarget};
+        let frame = h.app.universal_panel_frame().unwrap();
+        let section = frame.layout.sections.iter().find(|s| s.instance.0 == "history").unwrap().section.clone();
+        let edge = frame
+            .controls
+            .iter()
+            .find(|c| matches!(&c.target, HostControlTarget::Pointer(HostPointerTarget::Resize { section: s, .. }) if *s == section))
+            .unwrap();
+        let at = crate::panel_runtime::egui_rect(edge.bounds).center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+        h.frame_with(vec![button(at, true)]);
+        for step in 1..=8 {
+            h.frame_with(vec![egui::Event::PointerMoved(at + egui::vec2(0.0, dy * step as f32 / 8.0))]);
+        }
+        let preview = h.app.universal_panel_frame().and_then(|frame| frame.preview.clone()).expect("the drag shows a preview");
+        let label = ["Show 1D Timeline", "Show 2D Timeline"]
+            .into_iter()
+            .find(|label| h.shapes.iter().any(|clipped| matches!(&clipped.shape, egui::Shape::Text(text) if text.galley.text() == *label)));
+        (crate::panel_runtime::egui_rect(preview.bounds), label)
+    }
+
+    /// Lets go of a held panel edge where the pointer is.
+    fn release_pointer(h: &mut Harness) {
+        let at = h.ctx.input(|input| input.pointer.latest_pos()).unwrap_or_default();
+        h.frame_with(vec![egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: Default::default(),
+        }]);
+        h.frames(3);
+    }
+
     /// Clicks the host control for `target` and lets the frame settle.
     fn click_control(h: &mut Harness, target: &crate::panel_runtime::HostControlTarget) {
         let frame = h.app.universal_panel_frame().unwrap();
@@ -226,9 +263,66 @@ mod tests {
         h.frames(3);
     }
 
+    /// Sets the History row's height in every layout the saved settings hold (each is JSON kept as text).
+    fn set_saved_history_height(value: &mut serde_json::Value, height: f32) -> usize {
+        match value {
+            serde_json::Value::Array(items) => items.iter_mut().map(|item| set_saved_history_height(item, height)).sum(),
+            serde_json::Value::Object(fields) => fields.values_mut().map(|field| set_saved_history_height(field, height)).sum(),
+            serde_json::Value::String(text) => {
+                let Ok(mut record) = serde_json::from_str::<serde_json::Value>(text) else { return 0 };
+                let Some(sections) = record.pointer_mut("/layout/sections").and_then(|sections| sections.as_array_mut()) else { return 0 };
+                let mut changed = 0;
+                for section in sections.iter_mut().filter(|s| s["tabs"].as_array().is_some_and(|tabs| tabs.contains(&json!("history")))) {
+                    section["size"]["height"] = json!(height);
+                    changed += 1;
+                }
+                *text = record.to_string();
+                changed
+            }
+            _ => 0,
+        }
+    }
+
+    /// Settings saved by a version whose 2D Timeline went down to one row open in the view they were
+    /// saved in: a height below today's two rows comes back as two rows, the others as they were.
+    #[test]
+    fn a_saved_history_height_opens_in_the_view_it_was_saved_in() {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.timeline_2d = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.frames(4);
+        let two_rows = canvas::MIN_DOCK_HEIGHT + panel_rect(&h, "history").unwrap().height() - grid_height(&h);
+        let tall: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+        let strip = panel_rect(&h, "history").unwrap().height();
+        let low: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+
+        let one_row = two_rows - canvas::ROW_HEIGHT;
+        for (settings, saved, opens, is_2d) in [
+            (&tall, one_row, two_rows, true),
+            (&tall, 170.0, two_rows, true),
+            (&tall, two_rows + 10.0, two_rows + 10.0, true),
+            (&low, strip, strip, false),
+        ] {
+            let mut settings = settings.clone();
+            assert!(set_saved_history_height(&mut settings, saved) > 0, "the settings hold the History row");
+            *h.app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+            h.app.load_prefs(&settings.to_string());
+            h.app.home.open = false;
+            h.frames(4);
+            assert_eq!(panel_rect(&h, "history").unwrap().height(), opens, "saved at {saved}");
+            assert_eq!(crate::panel_runtime::timeline_tall(&h.app), is_2d, "saved at {saved}");
+            assert_eq!(h.app.preferences.timeline_2d, is_2d, "saved at {saved}");
+        }
+    }
+
     /// The bottom History is the 2D Timeline once its row is tall: the preference raises it to the
     /// standard height, its top edge resizes it (skipping the gap below the 2D minimum, where it
-    /// snaps back to the one-row strip), and turning the preference off lowers it.
+    /// snaps back to the one-row strip), and turning the preference off lowers it. Across that gap
+    /// the row keeps the view it has until the drag is well past the middle (hysteresis), and while
+    /// a release would switch, the preview shows the switch's label.
     #[test]
     fn test_timeline_2d_is_the_history_panel_taller_and_resizes() {
         let mut h = Harness::new();
@@ -242,9 +336,36 @@ mod tests {
 
         drag_top_edge(&mut h, -60.0);
         assert_eq!(panel_rect(&h, "history").unwrap().height(), start.height() + 60.0);
-        drag_top_edge(&mut h, 300.0);
-        assert!(!crate::panel_runtime::timeline_tall(&h.app), "dragged into the gap it snaps to the strip");
+        let chrome = panel_rect(&h, "history").unwrap().height() - grid_height(&h);
+        let two_rows = canvas::MIN_DOCK_HEIGHT + chrome;
+        h.app.preferences.timeline_2d = false;
+        h.frames(4);
+        let strip = panel_rect(&h, "history").unwrap().height();
+        h.app.preferences.timeline_2d = true;
+        h.frames(4);
+        let gap = two_rows - strip;
+
+        // From 2D, a drag into the middle of the gap stops at two rows and stays 2D.
+        let tall = panel_rect(&h, "history").unwrap().height();
+        drag_top_edge(&mut h, tall - (strip + gap / 2.0));
+        assert!(crate::panel_runtime::timeline_tall(&h.app));
+        assert_eq!(grid_height(&h), canvas::MIN_DOCK_HEIGHT, "two rows at least");
+        // Near the strip the preview drops to it and names the switch; nothing switches before release.
+        let (shown, label) = hold_top_edge(&mut h, two_rows - (strip + gap * 0.1));
+        assert_eq!((shown.height(), label), (strip, Some("Show 1D Timeline")));
+        assert!(crate::panel_runtime::timeline_tall(&h.app));
+        release_pointer(&mut h);
+        assert!(!crate::panel_runtime::timeline_tall(&h.app), "released near the strip it switches to 1D");
         assert!(!h.app.preferences.timeline_2d, "the preference follows the row");
+
+        // From 1D, the same middle keeps the strip; near the 2D minimum it switches, labelled.
+        drag_top_edge(&mut h, -gap / 2.0);
+        assert!(!crate::panel_runtime::timeline_tall(&h.app), "the middle of the gap keeps the strip");
+        let (shown, label) = hold_top_edge(&mut h, -gap * 0.9);
+        assert_eq!((shown.height(), label), (two_rows, Some("Show 2D Timeline")));
+        release_pointer(&mut h);
+        assert!(crate::panel_runtime::timeline_tall(&h.app) && h.app.preferences.timeline_2d);
+        assert_eq!(grid_height(&h), canvas::MIN_DOCK_HEIGHT);
 
         h.app.preferences.timeline_2d = true;
         h.frames(4);
@@ -1454,10 +1575,10 @@ mod tests {
         h.call("ui.resize", json!({"width": 1400, "height": 900}));
         h.frames(2);
 
-        // 1. Verify minimum height leaves scrollbar clearance below the first row
-        let one_row_bottom = canvas::HEADER_TOTAL_HEIGHT + canvas::ROW_HEIGHT;
-        assert_eq!(canvas::MIN_DOCK_HEIGHT, one_row_bottom + canvas::SCROLLBAR_RESERVE_HEIGHT);
-        assert!(canvas::MIN_DOCK_HEIGHT >= one_row_bottom + 8.0);
+        // 1. Verify minimum height shows two rows and leaves scrollbar clearance below them
+        let two_rows_bottom = canvas::HEADER_TOTAL_HEIGHT + 2.0 * canvas::ROW_HEIGHT;
+        assert_eq!(canvas::MIN_DOCK_HEIGHT, two_rows_bottom + canvas::SCROLLBAR_RESERVE_HEIGHT);
+        assert!(canvas::MIN_DOCK_HEIGHT >= two_rows_bottom + 8.0);
 
         // Dragging the top edge all the way down stops at the minimum height
         drag_top_edge(&mut h, 120.0);
