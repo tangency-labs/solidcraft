@@ -138,6 +138,11 @@
 //! proof is that of a strip: every edge of either face is a line, so each face lies within the
 //! hull of its corners, all of which lie within the tolerance of the other plane.
 //!
+//! Two such faces that bound their bodies on the same side are one patch too: a wall's end along
+//! the side of another wall it shares a corner with, 1.1e-5 off it at its other corner. There the
+//! strip rule above, read for one face, and the sector, read for the other, could disagree
+//! (walls of two heights). A union and an intersection keep one copy, a difference none.
+//!
 //! | Rust | What |
 //! |------|------|
 //! | [`touching_strip`] | the face of the other operand that a face touches along such a strip |
@@ -583,11 +588,12 @@ fn lines_along(b: &Brep, edges: &[EdgeId], at: Point3, normal: Vec3, reach: f64)
 }
 
 /// The face of `opposite`, one at its edge `mate`, that the plane face `f` of `source` touches
-/// along a strip (the module's "Two plane faces touching along a strip"): the two bodies lie on
-/// opposite sides, every edge of either face is related to an edge of the other, both lie within
-/// the intersection tolerance of each other's plane, and the coincidence rule reads them as two
-/// surfaces. `None` where there is none. `mated` gives the edge of `opposite` that an edge of
-/// `source` is related to.
+/// along a strip (the module's "Two plane faces touching along a strip"), and whether the two
+/// bound their bodies on the same side: every edge of either face is related to an edge of the
+/// other, and both lie within the intersection tolerance of each other's plane. Two that face
+/// each other and that the coincidence rule reads as one surface are left to the sector. `None`
+/// where there is none. `mated` gives the edge of `opposite` that an edge of `source` is related
+/// to.
 ///
 /// # Errors
 ///
@@ -599,7 +605,7 @@ pub(crate) fn touching_strip(
     opposite: &Brep,
     mate: EdgeId,
     mated: impl Fn(EdgeId) -> Option<EdgeId>,
-) -> Result<Option<FaceId>> {
+) -> Result<Option<(FaceId, bool)>> {
     let Some((origin, own)) = outward_plane(source, f)? else {
         return Ok(None);
     };
@@ -609,8 +615,9 @@ pub(crate) fn touching_strip(
         let Some((at, normal)) = outward_plane(opposite, g)? else {
             continue;
         };
-        // facing each other, at an angle the sector does not decide at the edge
-        if own.dot(normal) >= 0.0 || own.cross(normal).length() > SECTOR_CLEAR_ANGLE.sin() {
+        // at an angle the sector does not decide at the edge
+        let same_side = own.dot(normal) > 0.0;
+        if own.cross(normal).length() > SECTOR_CLEAR_ANGLE.sin() {
             continue;
         }
         let theirs = face4::edges(opposite, g, None, false, None)?;
@@ -622,9 +629,9 @@ pub(crate) fn touching_strip(
             && lines_along(opposite, &theirs, origin, own, reach)?
             && bounds_material(source, f)?
             && bounds_material(opposite, g)?
-            && faces_on_other_surfaces(k, source, f, opposite, g)?
+            && (same_side || faces_on_other_surfaces(k, source, f, opposite, g)?)
         {
-            return Ok(Some(g));
+            return Ok(Some((g, same_side)));
         }
     }
     Ok(None)

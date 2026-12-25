@@ -1861,7 +1861,7 @@ fn classify_edge_faces(
             let pair = if reverse {
                 let mated = |e| intersector.other_edge_mate(e);
                 touching_strip(kernels.other(), other, source_face, primary, edge_id, mated)?
-                    .map(|pf| (pf, source_face))
+                    .map(|(pf, same)| (pf, source_face, same))
             } else {
                 let mated = |e| intersector.edge_mate(e);
                 touching_strip(
@@ -1872,14 +1872,14 @@ fn classify_edge_faces(
                     other_edge,
                     mated,
                 )?
-                .map(|of| (source_face, of))
+                .map(|(of, same)| (source_face, of, same))
             };
-            let undecided = |&(pf, of): &(FaceId, FaceId)| {
+            let undecided = |&(pf, of, _): &(FaceId, FaceId, bool)| {
                 let (pf, of) = (Entity::Face(pf), Entity::Face(of));
                 !state.primary_marks.is_marked(kernels.primary, pf, marks.0)
                     && !state.other_marks.is_marked(kernels.other(), of, marks.1)
             };
-            if let Some((pf, of)) = pair.filter(undecided) {
+            if let Some((pf, of, same_side)) = pair.filter(undecided) {
                 intersector.relate_faces(primary, pf, other, of)?;
                 state
                     .primary_marks
@@ -1887,7 +1887,7 @@ fn classify_edge_faces(
                 state
                     .other_marks
                     .mark(kernels.other(), Entity::Face(of), marks.1);
-                match coincident_keep(operation, false, false, None) {
+                match coincident_keep(operation, same_side, false, None) {
                     Some(true) => {
                         faces.keep.push(pf);
                         faces.other_keep.push(of);
