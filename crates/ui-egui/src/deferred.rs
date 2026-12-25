@@ -342,6 +342,27 @@ fn computes_whole(id: &str) -> bool {
     id == crate::break_links::COMMAND
 }
 
+impl DocJobs {
+    /// Whether a part drag's release still computes for this design behind another tab.
+    pub(crate) fn has_release(&self) -> bool {
+        self.released.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn put_release(&mut self, released: Option<crate::joint_drag::Released>, job: Option<Deferred>) {
+        self.released = released;
+        self.deferred = job;
+    }
+
+    /// Take a part drag's release out of these jobs, its computation dropped.
+    pub(crate) fn take_release(&mut self) -> Option<crate::joint_drag::Released> {
+        let released = self.released.take()?;
+        self.deferred.take_if(|job| released.is(job.serial));
+        self.queue.retain(|(_, _, serial)| !released.is(*serial));
+        Some(released)
+    }
+}
+
 impl SolveApp {
     /// Swap the active design's [`DocJobs`] for `incoming`, the jobs of the design taking its
     /// place, and hand back the outgoing ones.
@@ -357,6 +378,15 @@ impl SolveApp {
             released: std::mem::replace(&mut self.released, incoming.released),
             chat_jobs: std::mem::replace(&mut self.chat_jobs, incoming.chat_jobs),
         }
+    }
+
+    /// [`DocJobs::take_release`] for the design shown.
+    pub(crate) fn take_release(&mut self) -> Option<crate::joint_drag::Released> {
+        crate::joint_drag::hide_released(self);
+        let released = self.released.take()?;
+        self.deferred.take_if(|job| released.is(job.serial));
+        self.deferred_queue.retain(|(_, _, serial)| !released.is(*serial));
+        Some(released)
     }
 
     /// The active design's revision moved from `before` to `after` only to refresh the views
@@ -617,6 +647,10 @@ impl SolveApp {
     /// Run the command computing as the operation `serial` now, waiting for the rest of its
     /// evaluation: for what can't go on without it.
     pub(crate) fn finish_heavy(&mut self, serial: u64) {
+        // It would be refused now, and lands once the file operation is over.
+        if self.file_operation_runs() {
+            return;
+        }
         let Some(mut job) = self.deferred.take_if(|job| job.serial == serial) else { return };
         // A design changed meanwhile was evaluated for nothing: the command computes here.
         if job.revision == self.session.revision && !job.finished() {
@@ -643,6 +677,12 @@ impl SolveApp {
         crate::dim_view::forget_dropped(self);
         crate::break_links::forget_dropped(self);
         crate::joint_drag::forget_dropped(self);
+        // A drag's release would be refused while a file dialog is open or a file is read or
+        // written, and its part go back: it lands after, or before the save that follows.
+        if self.released.as_ref().is_some_and(|r| self.deferred.as_ref().is_some_and(|job| r.is(job.serial))) && self.file_operation_runs() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            return;
+        }
         if let Some(job) = &mut self.deferred {
             if !job.finished() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -677,9 +717,9 @@ impl SolveApp {
                 let key = format!("history:{}", job.serial);
                 if changed {
                     // The design changed meanwhile: computed again for the design as it is now.
-                    crate::joint_drag::hide_released(self);
                     let r = self.run_heavy_as(&id, params, job.serial);
                     if !self.heavy_waiting(job.serial) {
+                        crate::joint_drag::hide_released(self);
                         self.heavy_finished(job.serial, &r);
                     }
                 } else if !superseded {

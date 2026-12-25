@@ -302,6 +302,17 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         let name = if session.doc.name.trim().is_empty() { "Untitled" } else { session.doc.name.trim() };
         unkept.push(format!("{name}: {why}"));
     };
+    // A part let go whose move still computes is unsaved work too: the design takes it now.
+    for slot in app.docs.background_mut() {
+        if let Err(e) = crate::joint_drag::land_behind(slot) {
+            lost(&slot.session, e);
+        }
+    }
+    if let Some(released) = app.take_release()
+        && let Err(e) = released.run_on(&mut app.session)
+    {
+        lost(&app.session, e);
+    }
     let Some(mut a) = app.autosave.take() else {
         for session in app.docs.background().chain([&app.session]) {
             if session.is_dirty() {

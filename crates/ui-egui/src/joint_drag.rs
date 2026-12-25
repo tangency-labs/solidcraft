@@ -746,6 +746,20 @@ pub(crate) struct Released {
     pending: BTreeMap<u64, Mat>,
 }
 
+impl Released {
+    /// Whether it computes as the operation `serial`.
+    pub(crate) fn is(&self, serial: u64) -> bool {
+        self.serial == serial
+    }
+
+    /// Run it on `session`, its design, without the window: for a design behind another tab, or
+    /// as the app closes.
+    pub(crate) fn run_on(self, session: &mut solidcraft_engine::Session) -> Result<(), String> {
+        session.drag_preview.take_if(|p| Arc::ptr_eq(&p.design, &self.design));
+        session.execute(self.command, &self.params).map(|_| ()).map_err(|e| e.to_string())
+    }
+}
+
 /// Apply the release of a drag whose last frame is still shown (`Session::drag_preview`), which
 /// began on `began`: at once when it computes within the app's wait, else off the window thread.
 pub(crate) fn release(app: &mut SolveApp, command: &'static str, params: Value, began: (Arc<Document>, Arc<ModelState>, BTreeMap<u64, Mat>)) {
@@ -776,9 +790,8 @@ fn landed(app: &mut SolveApp, command: &str, params: &Value, result: &Result<Val
         // The reach is `continuous` like the frames, which the journal skips: the release is the
         // drag's one command, so it is written down.
         crate::issue_report::ticket::record_released(app, command, params, result);
-    } else {
-        crate::joint_handles::driven(app, result);
     }
+    crate::joint_handles::driven(app, result);
 }
 
 /// The outcome of the operation `serial`, run once its evaluation came in: a release computing as
@@ -800,6 +813,22 @@ pub(crate) fn forget_dropped(app: &mut SolveApp) {
             app.released = None;
         }
     }
+    follow_design(app);
+}
+
+/// The design changed while a release computes: the frame it keeps is shown over the design as it
+/// now is, where the release computes again, so the part does not go back meanwhile.
+fn follow_design(app: &mut SolveApp) {
+    let SolveApp { session, released: Some(r), .. } = app else { return };
+    if Arc::ptr_eq(&r.design, &session.doc) && r.pending == session.pending_moves {
+        return;
+    }
+    let Some(shown) = session.drag_preview.as_mut().filter(|p| Arc::ptr_eq(&p.design, &r.design)) else { return };
+    shown.design = session.doc.clone();
+    shown.moves.retain(|id, _| session.doc.occurrences.iter().any(|o| o.id == *id));
+    r.design = session.doc.clone();
+    r.pending = session.pending_moves.clone();
+    r.world = crate::open_meshing::session_world(session);
 }
 
 /// Stop showing the frame a release computing kept: its command is about to run, or never will.
@@ -813,10 +842,17 @@ pub(crate) fn hide_released(app: &mut SolveApp) {
 
 /// Land the release still computing, if any, waiting for the rest of its evaluation: what comes
 /// next (a save, another tab) takes the design as it is, and the part is where the view shows it.
+/// During a file operation, which refuses commands, it stays computing and lands after.
 pub(crate) fn land(app: &mut SolveApp) {
     if let Some(serial) = app.released.as_ref().map(|r| r.serial) {
         app.finish_heavy(serial);
     }
+}
+
+/// Land the release still computing for the design in `slot`, behind another tab: one let go in a
+/// window of its own.
+pub(crate) fn land_behind(slot: &mut crate::documents::DocSlot) -> Result<(), String> {
+    slot.jobs.take_release().map_or(Ok(()), |r| r.run_on(&mut slot.session))
 }
 
 /// The design, world and uncaptured moves the frame a release computing still shows began on.
@@ -881,9 +917,11 @@ pub fn cancel(app: &mut SolveApp) -> bool {
 /// The design leaves the view (another tab comes in): no drag goes on to the next one. A shown
 /// drag is cancelled, its frame not left with the design; one whose frames ran on the design
 /// has it where its last frame put it and only ends. A release still computing lands first, so
-/// a tab in the background always has its parts where they were left.
+/// a tab in the background has its parts where they were left; one a file operation holds back
+/// goes with its design and lands when that is shown again.
 pub(crate) fn leave(app: &mut SolveApp) {
     land(app);
+    hide_released(app);
     if !cancel(app) {
         app.viewport.joint_drag = None;
     }
@@ -1677,6 +1715,112 @@ mod tests {
         gate.send(()).unwrap();
         super::leave(&mut h.app);
         assert!(h.app.released.is_none() && arm_at(&h, end).dist(end) > 1.0);
+    }
+
+    /// Frames until the worker is done with the release, which has not landed.
+    fn computed(h: &mut Harness) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !h.app.deferred.as_mut().expect("the release waits").finished() {
+            assert!(std::time::Instant::now() < deadline, "the release did not compute");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        h.frames(5);
+    }
+
+    /// A Save As dialog open while a release finishes computing holds it: the file chosen has the
+    /// part where it was let go, and after Cancel the release lands by itself.
+    #[test]
+    fn a_save_dialog_holds_a_slow_release_and_the_file_has_the_part() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-release-dialog-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arm.sc");
+        for chosen in [Some(path.to_string_lossy().into_owned()), None] {
+            let (mut h, end, _, shown_y, gate) = computing_release();
+            let undo = h.app.session.undo.len();
+            let answer = std::rc::Rc::new(std::cell::RefCell::new(None::<Option<String>>));
+            let asked = answer.clone();
+            h.app.services.pick_save = Some(Box::new(move |_, _| {
+                let asked = asked.clone();
+                Box::pin(std::future::poll_fn(move |cx| match asked.borrow_mut().take() {
+                    Some(path) => std::task::Poll::Ready(path),
+                    None => {
+                        cx.waker().wake_by_ref();
+                        std::task::Poll::Pending
+                    }
+                }))
+            }));
+            crate::toolbar::save_as(&mut h.app);
+            assert!(h.app.file_picker_busy(), "the dialog is open");
+            gate.send(()).unwrap();
+            computed(&mut h);
+            assert!(h.app.released.is_some() && h.app.file_picker_busy(), "the release waits for the dialog");
+            assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "the view keeps the last frame");
+            *answer.borrow_mut() = Some(chosen.clone());
+            settle(&mut h);
+            assert!(arm_at(&h, end).dist(end) > 1.0 && (shown_arm_reach(&h) - shown_y).abs() < 1e-6);
+            assert_eq!(h.app.session.undo.len(), undo + 1);
+            if chosen.is_some() {
+                crate::save_job::tick(&mut h.app, true);
+                let mut saved = solidcraft_engine::Session::default();
+                saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+                assert_eq!(joints::joint_values(&saved.doc.assembly), joints::joint_values(&h.app.session.doc.assembly));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The last frame stays over a design changed meanwhile, until the release computed again for
+    /// it lands.
+    #[test]
+    fn a_slow_release_computed_again_keeps_its_last_frame() {
+        let (mut h, end, _, shown_y, gate) = computing_release();
+        run(&mut h, "parameters.add", json!({"name": "width", "expression": "10 mm"}));
+        h.frames(2);
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "over the changed design");
+        let first = h.app.deferred.as_ref().unwrap().started;
+        gate.send(()).unwrap();
+        computed(&mut h);
+        assert!(h.app.released.is_some() && h.app.deferred.as_ref().unwrap().started >= first, "it computes again");
+        assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-9, "while it computes again");
+        gate.send(()).unwrap();
+        settle(&mut h);
+        assert!(arm_at(&h, end).dist(end) > 1.0 && (shown_arm_reach(&h) - shown_y).abs() < 1e-6);
+    }
+
+    /// A design let go in a window of its own computes its release behind the shown tab: closing
+    /// asks about it, and Save All and the recovery copies take the part where it was let go.
+    #[test]
+    fn a_release_behind_another_tab_is_unsaved_work_and_is_saved() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-release-behind-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("arm.sc");
+        for save_all in [true, false] {
+            let (mut h, end, _, _, _gate) = computing_release();
+            let arm = occurrence(&h, "Arm");
+            h.app.session.path = Some(path.to_string_lossy().into_owned());
+            h.app.session.mark_saved();
+            let released = h.app.released.take();
+            let deferred = h.app.deferred.take();
+            crate::documents::new_design(&mut h.app);
+            {
+                let slot = h.app.docs.background_mut().next().expect("the arm's design behind the new one");
+                slot.jobs.put_release(released, deferred);
+            }
+            assert!(crate::documents::any_dirty(&h.app), "closing asks about it");
+            if save_all {
+                h.app.run("file.save_all", json!({})).unwrap();
+                let mut saved = solidcraft_engine::Session::default();
+                saved.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+                let slot = h.app.docs.background_mut().next().unwrap();
+                assert_eq!(joints::joint_values(&saved.doc.assembly), joints::joint_values(&slot.session.doc.assembly));
+            } else {
+                crate::recovery_ui::close(&mut h.app);
+            }
+            let slot = h.app.docs.background_mut().next().unwrap();
+            assert!(!slot.jobs.has_release());
+            assert!(apply_point(&joints::occurrence_world(&slot.session.doc, arm), end).dist(end) > 1.0);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Drag modes which commit each frame have no scratch pose. A caller follows the committed
