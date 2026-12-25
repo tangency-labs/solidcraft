@@ -1200,6 +1200,68 @@ fn step_export_with_pmi_lists_the_surface_textures_it_leaves_out() {
     assert_eq!(reply["pmi"]["not_written"], json!([left_out(&first["id"]), left_out(&second["id"])]));
 }
 
+/// #36560: a surface texture's symbol with its lettering, at the drawing's 3.5 mm: whatever it says,
+/// all of it is in its box and its tip is at the one place its leader starts from. The reference
+/// line, from the shoulder of the long leg, is over the widest of its texts. A text no font can set
+/// leaves an ellipsis and a reason.
+#[test]
+fn a_surface_texture_symbol_holds_its_lettering_and_its_tip_never_moves() {
+    use crate::drawing_scene::texture::{TIP_MM, lettered, symbol};
+    use solidcraft_geom::paper::Item;
+    use solidcraft_geom::surface_texture::Indication;
+    use solidcraft_sketch::PaperFonts;
+
+    let fonts = PaperFonts::new("", "en", false);
+    let iso = |lines: Value| json!({"standard": "iso_21920_1_2021", "lines": lines});
+    let limit = |parameter: &str, tolerance: &str, um: f64| json!({"parameter": parameter, "tolerance": tolerance, "limit_um": um, "acceptance": "sixteen_percent"});
+    let asme = json!({"standard": "asme_y14_36_2018", "unit": "microinch", "lines": [{"parameter": "Ra", "maximum": 32, "minimum": 16}]});
+    let specifications = [
+        iso(json!([limit("Ra", "upper", 0.8)])),
+        iso(json!([limit("Ra", "upper", 3.2), limit("Ra", "lower", 1.6), limit("Rmax", "upper", 12.5)])),
+        asme,
+    ];
+    for specification in &specifications {
+        for kind in ["any_process", "removal_required", "removal_prohibited"] {
+            for lay in [Value::Null, json!("parallel"), json!("circular"), json!("multidirectional")] {
+                for process in [Value::Null, json!("cylindrical grinding, then polished")] {
+                    let indication = json!({"specification": specification, "kind": kind, "lay": lay, "process": process, "all_round": true});
+                    let indication: Indication = serde_json::from_value(indication).unwrap();
+                    let symbol = symbol(&indication, &fonts).unwrap();
+                    assert!(!symbol.pending && symbol.refused.is_none(), "{indication:?}");
+                    symbol.scene.validate().unwrap();
+                    let [group] = &symbol.scene.groups[..] else { panic!("one group") };
+                    let bounds = crate::drawing_scene::group_bounds(group, &symbol.scene.fonts);
+                    assert!(bounds.min.x >= 0.0 && bounds.min.y >= 0.0, "{indication:?}: {bounds:?}");
+                    assert!(bounds.max.x < symbol.scene.size_mm.x && bounds.max.y < symbol.scene.size_mm.y, "{indication:?}: {bounds:?}");
+                    // The first stroke runs from the short leg over the tip and the shoulder along the reference line.
+                    let Item::Stroke { path, .. } = &group.items[0] else { panic!("the legs first") };
+                    let (tip, shoulder, end) = (path[1].start(), path[2].start(), path[2].end());
+                    assert_eq!(tip, TIP_MM);
+                    let texts: Vec<_> = group.items.iter().filter_map(|i| if let Item::Text(run) = i { Some(run) } else { None }).collect();
+                    assert!(!texts.is_empty());
+                    for run in texts {
+                        assert!(
+                            run.origin.x > shoulder.x && run.origin.x + run.reach() < end.x,
+                            "{indication:?}: {run:?} between {shoulder:?} and {end:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let one: Indication = serde_json::from_value(at_most("Ra", 0.8)).unwrap();
+    // A noncharacter: no font has a glyph for it.
+    let unset = (0..200)
+        .map(|_| lettered(&one, &["\u{10ffff}".to_owned()], &fonts).unwrap())
+        .find(|s| {
+            std::thread::sleep(std::time::Duration::from_millis(if s.pending { 50 } else { 0 }));
+            !s.pending
+        })
+        .expect("the search for a font ends");
+    assert!(unset.refused.is_some());
+    assert!(unset.scene.groups[0].items.iter().any(|i| matches!(i, Item::Text(_))), "an ellipsis stands for it");
+}
+
 /// `annotation.check` (RFC 0025, S5): every finding with its fix, and nothing refused or changed.
 #[test]
 fn annotation_check_lists_what_breaks_each_rule_with_its_fix_and_changes_nothing() {
@@ -2121,6 +2183,9 @@ fn the_annotations_type_filter_hides_one_kind_by_its_key() {
     // Weld symbols are a kind of the folder too (RFC 0025 §4.6), so their key is taken.
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds"));
+    // and surface textures (#36560)
+    run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/textures"], "visible": false}));
+    assert!(s.folder_hidden("c0/annotations/textures"));
     // and so is one weld's symbol, by its weld's id (W87)
     run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/welds/3"], "visible": false}));
     assert!(s.folder_hidden("c0/annotations/welds/3"));

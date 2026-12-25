@@ -1766,12 +1766,12 @@ mod tests {
         let brush: Vec<_> = SECTIONS.iter().filter(|s| s.ids.contains(&"sketch.brush_3d")).map(|s| (s.tab, s.panel)).collect();
         assert_eq!(brush, [("ANNOTATE", "MARKUP")]);
         assert!(!panels("INSPECT").contains(&"ANNOTATE"), "Inspect › Annotate is gone");
-        let drawing = SECTIONS.iter().find(|s| s.tab == "DRAWING ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
-        let model = SECTIONS.iter().find(|s| s.tab == "ANNOTATE" && s.panel == "GD&T").map(|s| s.ids.len());
-        assert_eq!(drawing, model, "the same GD&T tools, in the same order");
-        let labels: Vec<_> =
-            ["annotation.frame.add", "annotation.datum.add"].iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
-        assert_eq!(labels, [Some("GD&T"), Some("Datum")], "the drawing's names");
+        let tools = |tab: &str| SECTIONS.iter().find(|s| s.tab == tab && s.panel == "GD&T").map(|s| s.ids).unwrap_or_default();
+        assert_eq!(tools("DRAWING ANNOTATE"), ["drawing.gdt", "drawing.datum"]);
+        // The same GD&T tools, in the same order, then Surface Texture (#36560).
+        assert_eq!(tools("ANNOTATE"), ["annotation.frame.add", "annotation.datum.add", "annotation.texture.add"]);
+        let labels: Vec<_> = tools("ANNOTATE").iter().map(|id| RIBBON_LABELS.iter().find(|(c, _)| c == id).map(|(_, l)| *l)).collect();
+        assert_eq!(labels, [Some("GD&T"), Some("Datum"), Some("Surface Text.")], "the drawing's names");
         let note = |id: &str| RIBBON_LABELS.iter().find(|(c, _)| *c == id).map(|(_, l)| *l);
         assert_eq!(note("note.add"), note("drawing.note"), "Note, as the drawing says it");
         let mut h = crate::scenario::Harness::new();

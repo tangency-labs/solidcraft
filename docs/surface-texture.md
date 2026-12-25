@@ -12,7 +12,17 @@ On the model, `annotation.texture.add`, `.edit`, `.inspect` and `.delete` (#3656
 for a missing acceptance rule. `annotation.list` lists the textures. `annotation.check` reports a
 lost or split face, and two textures on one face that ask for different things of one parameter:
 only there is a microinch compared with a micrometre, by its exact ratio of 0.0254. A STEP
-export with PMI lists each texture under `pmi.not_written`. The window doesn't show them yet.
+export with PMI lists each texture under `pmi.not_written`.
+
+In the window, **Annotate › GD&T › Surface Text.** (`crates/ui-egui/src/model_gdt.rs`, the same tool
+as the frames and datums) puts one on a face. Its panel holds what the record holds
+(`crates/ui-egui/src/surface_texture.rs`): each standard keeps its own parameters while the panel is
+open, no value is converted, and OK waits for a missing limit or acceptance rule. Until then the
+symbol being placed reads `Ra ?`. The view draws `preview_geometry` at the drawing's text height of
+3.5 mm with the sheet's text and stroke painter (`solidcraft_engine::drawing_scene::texture`), at a
+constant size on screen like a frame, its leader starting at the symbol's tip. `at` is that tip. A
+number is written as it is saved. A design with only surface textures says after a STEP export how
+many weren't written.
 
 `Indication` contains an explicit standard, symbol kind (any process, removal
 required, removal prohibited), ordered parameter lines, optional lay and process,

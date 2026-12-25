@@ -1,11 +1,13 @@
-//! Model annotations in the view (RFC 0025, S1b): the datum features and feature control frames of
-//! each shown annotation plane, drawn on the model with the drawing's own GD&T strokes (#7362's
-//! geometry, as a drawing sheet draws them), at a constant size on screen, so they read at any zoom.
+//! Model annotations in the view (RFC 0025, S1b): the datum features, feature control frames and
+//! surface textures of each shown annotation plane, drawn on the model with the drawing's own GD&T
+//! strokes (#7362's geometry, as a drawing sheet draws them) and the surface texture symbol
+//! ([`crate::surface_texture`]), at a constant size on screen, so they read at any zoom.
 //!
 //! - A frame's corner and a datum's box stand at their place on their plane; the box faces the
 //!   screen. A leader runs to what they control: a dot on a face, an arrowhead on an edge, the
 //!   filled datum triangle for a datum. A frame on a size dimension points at the feature the
-//!   dimension sizes (a hole's centre).
+//!   dimension sizes (a hole's centre). A surface texture stands with its tip at its place, and its
+//!   leader runs from the tip as a frame's does from its box.
 //! - A lost reference is drawn at its last good place in the warning colour, with a ✕ (D26: shape,
 //!   never colour alone), and is never moved to other geometry.
 //! - A plane that can't be worked out any more (its construction plane was deleted) stays where it
@@ -32,6 +34,7 @@ use solidcraft_engine::geom::prelude::*;
 use solidcraft_theme::Tokens;
 
 use crate::SolveApp;
+use crate::surface_texture::{self, Symbol};
 use crate::viewport::Proj;
 
 /// The smallest height of an annotation's text on screen, points: a little over the UI's body text,
@@ -67,6 +70,53 @@ pub(crate) fn view_pixels_per_mm(app: &SolveApp, proj: &Proj) -> f32 {
 pub(crate) enum Kind {
     Frame,
     Datum,
+    Texture,
+}
+
+impl Kind {
+    /// The command that edits one, and what names it there and in [`Kind::delete`]'s.
+    pub(crate) fn edit(self) -> (&'static str, &'static str) {
+        match self {
+            Kind::Frame => ("annotation.frame.edit", "frame"),
+            Kind::Datum => ("annotation.datum.edit", "datum"),
+            Kind::Texture => ("annotation.texture.edit", "texture"),
+        }
+    }
+
+    /// The command that deletes one.
+    pub(crate) fn delete(self) -> &'static str {
+        match self {
+            Kind::Frame => "annotation.frame.delete",
+            Kind::Datum => "annotation.datum.delete",
+            Kind::Texture => "annotation.texture.delete",
+        }
+    }
+}
+
+/// What annotation `id` is, when it is a frame, a datum or a surface texture on `plane`.
+pub(crate) fn kind_on(plane: &AnnotationPlane, id: u64) -> Option<Kind> {
+    let is = |found: bool, kind: Kind| found.then_some(kind);
+    is(plane.frames.iter().any(|f| f.id == id), Kind::Frame)
+        .or_else(|| is(plane.datums.iter().any(|d| d.id == id), Kind::Datum))
+        .or_else(|| is(plane.textures.iter().any(|t| t.id == id), Kind::Texture))
+}
+
+/// What an annotation's box holds, laid out at its paper size.
+#[derive(Clone)]
+pub(crate) enum Layout {
+    /// A frame's or a datum's strokes.
+    Gdt(gdt::Layout),
+    /// A surface texture symbol, with its lettering.
+    Texture(Symbol),
+}
+
+impl Layout {
+    pub(crate) fn size_mm(&self) -> Vec2 {
+        match self {
+            Layout::Gdt(layout) => layout.size_mm,
+            Layout::Texture(symbol) => symbol.size_mm,
+        }
+    }
 }
 
 /// One annotation as the view draws it.
@@ -74,9 +124,9 @@ pub(crate) enum Kind {
 pub(crate) struct Placed {
     pub(crate) id: u64,
     pub(crate) kind: Kind,
-    layout: gdt::Layout,
+    layout: Layout,
     /// Its place on its plane, in the design's frame: a frame's lower-left corner, a datum box's
-    /// lower middle.
+    /// lower middle, a surface texture's tip.
     at: Vec3,
     /// Where its leader ends on the model, when it has one.
     end: Option<Vec3>,
@@ -109,6 +159,8 @@ struct Worked {
     /// The ones drawn.
     shown: Arc<Vec<Placed>>,
     planes: Arc<Vec<PlaneView>>,
+    /// A surface texture's text waits for the search for its font: they are worked out again soon.
+    pending: bool,
 }
 
 thread_local! {
@@ -137,6 +189,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
     let mut all = Vec::new();
     let mut planes = Vec::new();
+    let mut pending = false;
     for plane in &doc.annotations.planes {
         // A face's plane is kept as found on the model; a plane on a construction plane or a view
         // is in its component's frame.
@@ -155,8 +208,8 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         let standard = doc.annotations.standard_in_use(plane.component, &doc.units);
         let plane_component = plane.component;
         let to_world = |p: Vec2| frame.map_or(Vec3::new(p.x, p.y, 0.0), |f| f.to_world(p));
-        let mut add = |id: u64, kind: Kind, layout: gdt::Result<gdt::Layout>, at: [f64; 2], controls: &ModelControls| {
-            let Ok(layout) = layout else { return };
+        let mut add = |id: u64, kind: Kind, layout: Option<Layout>, at: [f64; 2], controls: &ModelControls| {
+            let Some(layout) = layout else { return };
             let (status, end) = doc.resolve_model_controls(&app.session.model, plane, controls);
             let dimension_lost = matches!(controls, ModelControls::Dimension { constraint } if now.as_ref().is_some_and(|n| n.is_lost(constraint)));
             let lost = plane_lost || dimension_lost || !matches!(status, Status::Ok);
@@ -179,15 +232,21 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
         };
         for datum in &plane.datums {
             let identifier = gdt::DatumIdentifier { standard, letters: datum.letters.clone() };
-            add(datum.id, Kind::Datum, identifier.layout(Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM }), datum.at, &datum.controls);
+            let layout = identifier.layout(Style { text_height_mm: drawing_scene::gdt::TEXT_HEIGHT_MM }).ok().map(Layout::Gdt);
+            add(datum.id, Kind::Datum, layout, datum.at, &datum.controls);
         }
         for f in &plane.frames {
-            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)), f.at, &f.controls);
+            add(f.id, Kind::Frame, drawing_scene::gdt::frame_items(&f.frame(standard)).ok().map(Layout::Gdt), f.at, &f.controls);
+        }
+        for texture in &plane.textures {
+            let symbol = Symbol::of(&texture.indication, &app.preferences.language);
+            pending |= symbol.as_ref().is_some_and(|s| s.pending);
+            add(texture.id, Kind::Texture, symbol.map(Layout::Texture), texture.at, &texture.controls);
         }
         planes.push(PlaneView { id: plane.id, plane: frame, lost: plane_lost, now });
     }
     let shown = Arc::new(all.iter().filter(|p| p.shown).cloned().collect());
-    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes) });
+    let worked = Arc::new(Worked { all: Arc::new(all), shown, planes: Arc::new(planes), pending });
     WORKED.with(|c| *c.borrow_mut() = Some((key.0, key.1, worked.clone())));
     worked
 }
@@ -222,7 +281,7 @@ fn leader_end(_plane: &AnnotationPlane, controls: &ModelControls, found: Option<
 
 /// Where `p`'s box stands on screen, when its place is in front of the camera.
 pub(crate) fn screen_rect(app: &SolveApp, p: &Placed, proj: &Proj) -> Option<Rect> {
-    Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm, view_pixels_per_mm(app, proj)))
+    Some(box_rect(p.kind, proj.to_screen(p.at)?, p.layout.size_mm(), view_pixels_per_mm(app, proj)))
 }
 
 /// Draws the shown annotations over the model.
@@ -257,9 +316,14 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
             painter.line_segment([c + vec2(-r, r), c + vec2(r, -r)], stroke);
         }
     }
+    if worked(app).pending {
+        // Drawn without the text that waits for its font: worked out again for the next frame.
+        WORKED.with(|c| *c.borrow_mut() = None);
+        painter.ctx().request_repaint_after(std::time::Duration::from_millis(16));
+    }
 }
 
-/// One frame or datum box at `rect` on screen, with its leader to `end`, in `ink` on the panel
+/// One annotation's box at `rect` on screen, with its leader to `end`, in `ink` on the panel
 /// colour faded by `fade`, at `scale` points per paper mm: as the view draws a placed one, and the
 /// GD&T tool its preview.
 #[allow(clippy::too_many_arguments)]
@@ -268,16 +332,27 @@ pub(crate) fn paint_box(
     rect: Rect,
     end: Option<Pos2>,
     kind: Kind,
-    layout: &gdt::Layout,
+    layout: &Layout,
     ink: egui::Color32,
     fade: f32,
     scale: f32,
 ) {
-    if let Some(end) = end {
-        leader(painter, rect, end, kind, ink, scale / BASE_PIXELS_PER_MM);
+    // A surface texture's leader starts at the tip, inside the box, so it is drawn over the panel.
+    let (from, over) = match kind {
+        Kind::Frame | Kind::Datum => (rect, false),
+        Kind::Texture => (Rect::from_min_size(surface_texture::tip(rect, scale), egui::Vec2::ZERO), true),
+    };
+    if let Some(end) = end.filter(|_| !over) {
+        leader(painter, from, end, kind, ink, scale / BASE_PIXELS_PER_MM);
     }
     painter.rect_filled(rect.expand(pad(scale)), 2.0, Tokens::get().panel.gamma_multiply(fade));
-    crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink);
+    if let Some(end) = end.filter(|_| over) {
+        leader(painter, from, end, kind, ink, scale / BASE_PIXELS_PER_MM);
+    }
+    match layout {
+        Layout::Gdt(layout) => crate::drawing_workspace::gdt::paint_layout(painter, rect, layout, ink),
+        Layout::Texture(symbol) => symbol.paint(painter, rect, ink),
+    }
 }
 
 /// The panel margin around a box at `scale` points per paper mm, which also counts as the box
@@ -287,12 +362,14 @@ fn pad(scale: f32) -> f32 {
 }
 
 /// Where a box of `size_mm` (paper) stands on screen with its place at `at` (screen), at `scale`
-/// points per paper mm ([`pixels_per_mm`]): a frame's lower-left corner, a datum box's lower middle.
+/// points per paper mm ([`pixels_per_mm`]): a frame's lower-left corner, a datum box's lower middle,
+/// a surface texture's tip.
 pub(crate) fn box_rect(kind: Kind, at: Pos2, size_mm: Vec2, scale: f32) -> Rect {
     let size = vec2(size_mm.x as f32, size_mm.y as f32) * scale;
     let min = match kind {
         Kind::Frame => pos2(at.x, at.y - size.y),
         Kind::Datum => pos2(at.x - size.x / 2.0, at.y - size.y),
+        Kind::Texture => surface_texture::corner(at, scale) - vec2(0.0, size.y),
     };
     Rect::from_min_size(min, size)
 }
@@ -303,12 +380,14 @@ pub(crate) fn plane_of(app: &SolveApp, id: u64) -> Option<cad_values::Plane> {
     worked(app).planes.iter().find(|p| p.id == id).and_then(|p| p.plane)
 }
 
-/// Placed frame or datum `id`'s plane as it lies now, and its place on it (mm on the plane): where
+/// Placed annotation `id`'s plane as it lies now, and its place on it (mm on the plane): where
 /// a drag moves it from.
 pub(crate) fn place_of(app: &SolveApp, id: u64) -> Option<(cad_values::Plane, [f64; 2])> {
     let (plane, at) = app.session.doc.annotations.planes.iter().find_map(|p| {
         let frame = p.frames.iter().find(|f| f.id == id).map(|f| f.at);
-        frame.or_else(|| p.datums.iter().find(|d| d.id == id).map(|d| d.at)).map(|at| (p.id, at))
+        let datum = || p.datums.iter().find(|d| d.id == id).map(|d| d.at);
+        let texture = || p.textures.iter().find(|t| t.id == id).map(|t| t.at);
+        frame.or_else(datum).or_else(texture).map(|at| (p.id, at))
     })?;
     Some((plane_of(app, plane)?, at))
 }
@@ -385,7 +464,7 @@ fn leader(painter: &egui::Painter, rect: Rect, end: Pos2, kind: Kind, ink: egui:
     let dir = along / len;
     let side = vec2(-dir.y, dir.x);
     let (length, half) = match kind {
-        Kind::Frame => (10.0 * grow, 3.0 * grow),
+        Kind::Frame | Kind::Texture => (10.0 * grow, 3.0 * grow),
         Kind::Datum => (7.0 * grow, 6.0 * grow),
     };
     let base = end - dir * length;
@@ -401,6 +480,7 @@ pub(crate) fn folder_key(component: u64) -> String {
 pub(crate) const DIMENSIONS: &str = "dimensions";
 pub(crate) const FRAMES: &str = "frames";
 pub(crate) const DATUMS: &str = "datums";
+pub(crate) const TEXTURES: &str = "textures";
 pub(crate) const NOTES: &str = "notes";
 
 /// Whether the view draws note `note` (not hidden itself): its component's Annotations folder and
@@ -430,11 +510,12 @@ fn shown_kind(app: &SolveApp, p: &Placed) -> bool {
     let kind = match p.kind {
         Kind::Frame => FRAMES,
         Kind::Datum => DATUMS,
+        Kind::Texture => TEXTURES,
     };
     !app.session.folder_hidden(&folder_key(p.component)) && !app.session.folder_hidden(&kind_key(p.component, kind))
 }
 
-/// The Annotations folder's menu: show or hide each kind of annotation (dimensions, frames, datums),
+/// The Annotations folder's menu: show or hide each kind of annotation (dimensions, frames, datums...),
 /// one `browser.visibility` step each; then Show/Hide for the whole folder.
 pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
@@ -442,6 +523,7 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
         (DIMENSIONS, tr!("ui.annotations_show_dimensions"), tr!("ui.annotations_hide_dimensions")),
         (FRAMES, tr!("ui.annotations_show_frames"), tr!("ui.annotations_hide_frames")),
         (DATUMS, tr!("ui.annotations_show_datums"), tr!("ui.annotations_hide_datums")),
+        (TEXTURES, tr!("ui.annotations_show_textures"), tr!("ui.annotations_hide_textures")),
         (NOTES, tr!("ui.annotations_show_notes"), tr!("ui.annotations_hide_notes")),
         (crate::model_weld_symbols::WELDS, tr!("ui.annotations_show_welds"), tr!("ui.annotations_hide_welds")),
     ]
@@ -460,8 +542,8 @@ pub(crate) fn folder_items(app: &SolveApp, component: u64) -> Vec<crate::ui_kit:
 
 /// The Annotations folder of component `component` in the Browser, beside its Joints (RFC 0025,
 /// §5.2): shown only when the component has an annotation plane. Each plane is a row with its eye;
-/// under it, its datum features and feature control frames, each marked when what it references is
-/// lost. The folder's eye hides them all.
+/// under it, its datum features, feature control frames and surface textures, each marked when what
+/// it references is lost. The folder's eye hides them all.
 /// A right-click on the folder's row asks for its menu (the type filter), and one on a plane,
 /// frame, datum or note row for that one's menu (#29110): where, and for what.
 pub(crate) fn browser_rows(
@@ -508,7 +590,7 @@ pub(crate) fn browser_rows(
         let plane_key = format!("annotation_plane:{}", plane.id);
         let plane_open = is_open(app, &plane_key, true);
         let plane_notes = notes_on(app, component, Some(plane.id));
-        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty() || !plane_notes.is_empty();
+        let has_children = !plane.datums.is_empty() || !plane.frames.is_empty() || !plane.textures.is_empty() || !plane_notes.is_empty();
         let r = node_row(
             rows,
             Spec { key: &plane_key, ..Default::default() },
@@ -526,7 +608,7 @@ pub(crate) fn browser_rows(
                 ..Default::default()
             },
         );
-        // A right-click on a plane, a frame, a datum or a note opens its own menu, which deletes it (#29110).
+        // A right-click on a plane, an annotation on it or a note opens its own menu, which deletes it (#29110).
         if let Some(at) = r.secondary {
             menu = Some((at, crate::context_menu::Target::AnnotationPlane { id: plane.id }));
         }
@@ -549,7 +631,8 @@ pub(crate) fn browser_rows(
             .datums
             .iter()
             .map(|d| (d.id, "drawing_datum", format!("[{}]", d.letters), DATUMS))
-            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)));
+            .chain(plane.frames.iter().map(|f| (f.id, "drawing_gdt", frame_label(f, standard), FRAMES)))
+            .chain(plane.textures.iter().map(|t| (t.id, "drawing_surface_texture", surface_texture::label(&t.indication), TEXTURES)));
         for (id, icon, label, kind) in children {
             // A kind the type filter hides reads faded, as a hidden plane's do.
             let kind_hidden = app.session.folder_hidden(&kind_key(component, kind));
@@ -576,7 +659,7 @@ pub(crate) fn browser_rows(
                 crate::model_gdt::edit(app, id);
             }
         }
-        // The notes on the plane, after its frames, read faded when the Notes eye hides them.
+        // The notes on the plane, after them, read faded when the Notes eye hides them.
         let notes_hidden = app.session.folder_hidden(&kind_key(component, NOTES));
         menu = note_rows(app, rows, &plane_notes, depth + 2, plane.hidden || !folder_shown || notes_hidden).or(menu);
     }
