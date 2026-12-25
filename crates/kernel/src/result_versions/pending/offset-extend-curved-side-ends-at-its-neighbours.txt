@@ -1,1 +1,1 @@
-offset: Surface Extend builds a curved sheet's side whose neighbours miss the moved side itself (at a rounded or an inside corner), refused before (#37051)
+offset: Surface Extend builds a curved sheet's side whose neighbours miss the moved side itself (at a rounded or an inside corner), and one of a trimmed sheet whose geodesics start a rounding off a knot line of its surface, both refused before (#37051)

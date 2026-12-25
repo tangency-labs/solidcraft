@@ -5,15 +5,15 @@
 //! Not upstream. [`super::extend_trim`]'s construction carried onto a curved surface, its
 //! straight lines the surface's geodesics:
 //! - The picked edge moves `distance` outward across the surface: to its geodesic offset
-//!   ([`geodesic_offset`]), each point the end of the geodesic of length `distance` that leaves
-//!   the edge square to it, away from the face (the side the face's outer loop does not wind
+//!   ([`geodesic_offset`](crate::curve::geodesic_offset::geodesic_offset)), each point the end of
+//!   the geodesic of length `distance` that leaves the edge square to it, away from the face (the side the face's outer loop does not wind
 //!   round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge is offset piece
 //!   by piece between its knots (a rational circle's quarters, a cubic's simple knots: the
 //!   offset's interpolant converges slowly across any of them); one whose pieces' offsets do
 //!   not meet (a corner within the edge) is refused.
 //! - Each neighbouring edge is carried on along the geodesic leaving its end along its end
-//!   tangent ([`geodesic_from`]: on a plane a straight line, as [`super::extend_trim`] carries
-//!   it; on a cylinder a ruling, a circle or a helix) to where it meets the moved edge carried
+//!   tangent ([`geodesic_from`](crate::curve::geodesic_offset::geodesic_from): on a plane a
+//!   straight line, as [`super::extend_trim`] carries it; on a cylinder a ruling, a circle or a helix) to where it meets the moved edge carried
 //!   on past its ends, each end along the geodesic leaving it along its own direction there:
 //!   the moved edge's end where the line touches it, else where the line crosses the moved
 //!   edge, else where it crosses its continuation (the moved edge then carried on to the corner
@@ -51,8 +51,7 @@
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
-    geodesic_end, geodesic_from, geodesic_offset, geodesic_offset_between, GeodesicError, Overrun,
-    Side,
+    from_point, offset_between, offset_by, GeodesicError, KnotLines, Overrun, Shoot, Side,
 };
 use crate::error::{native_failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -213,7 +212,8 @@ fn overran(e: GeodesicError) -> SolidError {
 ///   ([`ExtendRefusal::PastContinuation`]) or crosses the face's own outline, or past the other
 ///   end of a neighbour that heads outward ([`ExtendRefusal::CrossesOutline`]);
 /// - `InvalidInput`: a distance not finite and positive; `e` not an edge of `f`'s outer loop;
-///   the picked edge's geodesic offset refused otherwise ([`geodesic_offset`]: the surface is
+///   the picked edge's geodesic offset refused otherwise
+///   ([`geodesic_offset`](crate::curve::geodesic_offset::geodesic_offset): the surface is
 ///   singular on its way);
 /// - `Unsupported`: a plane, a vertex loop, an outer loop of fewer than three edges, an edge the
 ///   outer loop runs along twice (a seam), a face whose outer loop does not run round it
@@ -240,7 +240,8 @@ pub fn extend_trim_on_surface(
 /// [`extend_trim_on_surface`] for a caller that has another extension for a face this one does not
 /// fit (one that is its surface's whole box), whose result there stays what it was: only where
 /// both neighbours, carried on, meet the moved edge in the loop's order, and the grown trim passes
-/// no side of the surface but those the first look told. Refused otherwise.
+/// no side of the surface but those the first look told. Refused otherwise, also where a geodesic
+/// that starts a rounding off a knot line of the surface does not settle for that.
 ///
 /// # Errors
 ///
@@ -665,17 +666,21 @@ fn crosses_itself(k: &Kernel, outer: &[(NewCurve, bool)], tol: f64) -> Result<bo
 }
 
 /// The geodesic from `from` along `d` on `s` (over `dom`), `reach` long, within a tenth of `tol`
-/// ([`geodesic_from`]): on its own arc length from 0.
+/// ([`from_point`]), the knot lines beside it read as `lines` says: on its own arc length from 0.
 fn geodesic(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     from: Point3,
     d: Vec3,
     reach: f64,
     tol: f64,
 ) -> Result<Curve> {
-    let g = geodesic_from(k, s, dom, from, d, reach, 0.1 * tol).map_err(overran)?;
+    let stop = 0.1 * tol;
+    let g = Shoot::new(k, s, dom, None, reach, Side::Left, stop)
+        .and_then(|shoot| from_point(&shoot.reading(lines), from, d, stop))
+        .map_err(overran)?;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(g.worst <= 0.1 * tol) {
         // the geodesic is not within a tenth of the tolerance
@@ -723,6 +728,7 @@ fn corner(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     from: Point3,
     d: Vec3,
     moved: &Curve,
@@ -731,7 +737,7 @@ fn corner(
     reach: f64,
     tol: f64,
 ) -> Result<Option<Corner>> {
-    let line = geodesic(k, s, dom, from, d, reach, tol)?;
+    let line = geodesic(k, s, dom, lines, from, d, reach, tol)?;
     let dropped = line.drop_point(
         k,
         &line.natural_interval(),
@@ -759,7 +765,7 @@ fn corner(
             added: None,
         }));
     }
-    let on = geodesic(k, s, dom, end, away, reach, tol)?;
+    let on = geodesic(k, s, dom, lines, end, away, reach, tol)?;
     let Some((p, t_on, along)) = first_crossing(k, &line, &on, from, tol)? else {
         return Ok(None);
     };
@@ -802,6 +808,7 @@ fn settled(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     c: &ends::Corner<'_>,
     tip: Tip<'_>,
     met: Option<Corner>,
@@ -823,10 +830,10 @@ fn settled(
             point: tip.end,
             t: Some(tip.t),
             side: ends::Side::Square,
-            along: Some(geodesic(k, s, dom, c.at, c.out, distance, tol)?),
+            along: Some(geodesic(k, s, dom, lines, c.at, c.out, distance, tol)?),
             added: None,
         }),
-        Runs::Into => on_neighbour(k, s, dom, c, tip, distance, tol),
+        Runs::Into => on_neighbour(k, s, dom, lines, c, tip, distance, tol),
     }
 }
 
@@ -907,6 +914,7 @@ fn on_neighbour(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     c: &ends::Corner<'_>,
     tip: Tip<'_>,
     distance: f64,
@@ -935,7 +943,7 @@ fn on_neighbour(
     // the continuation, if the surface goes on past the moved edge's end; one the integration
     // does not settle is a failure to say, not a surface that ends, unless the neighbour runs
     // through the end itself
-    let on = match geodesic(k, s, dom, tip.end, tip.away, reach, tol) {
+    let on = match geodesic(k, s, dom, lines, tip.end, tip.away, reach, tol) {
         Err(e @ SolidError::NotConverged { .. }) if !at_end => return Err(e),
         found => native_failure(found)?,
     };
@@ -1005,9 +1013,10 @@ fn on_neighbour(
     })
 }
 
-/// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`geodesic_offset`]),
+/// `curve` over `ivl` offset `distance` along `s` (over `dom`) to `side` ([`offset_by`], the
+/// surface's knot lines beside the curve read as `lines` says),
 /// within a tenth of `tol` (measured at each span's middle and quarter points against the
-/// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
+/// geodesics shot there, [`offset_between`]: not proved), and each piece whose distance
 /// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
 /// face is built again from it, so a piece proved off the surface between the points measured
 /// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between
@@ -1027,6 +1036,7 @@ fn offset_by_pieces(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
+    lines: KnotLines,
     curve: &Curve,
     ivl: &Extent1d,
     distance: f64,
@@ -1062,12 +1072,12 @@ fn offset_by_pieces(
         let mut part = curve.copy(k)?;
         let mut span = Extent1d::from_raw(*a, *z);
         part.trim(k, &mut span, TrimMode::Silent)?;
-        let off =
-            geodesic_offset(k, s, dom, &part, &span, distance, side, 0.1 * tol).map_err(overran)?;
+        let shoot = Shoot::new(k, s, dom, Some(&part), distance, side, 0.1 * tol)
+            .map_err(overran)?
+            .reading(lines);
+        let off = offset_by(&shoot, &span, 0.1 * tol).map_err(overran)?;
         // read at the spans' quarter points too, not only their middles
-        let between =
-            geodesic_offset_between(k, s, dom, &part, &span, &off, distance, side, 0.1 * tol)
-                .map_err(overran)?;
+        let between = offset_between(&shoot, &span, &off).map_err(overran)?;
         #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
         if !(off.worst.max(between) <= 0.1 * tol) {
             // the offset is not within a tenth of the tolerance
@@ -1168,8 +1178,16 @@ fn trimmed(
     } else {
         Side::Right
     };
+    // A trim that does not settle is refused, so its geodesics take a start a rounding off a knot
+    // line as on it. A caller with another extension to fall back on keeps the reading it had:
+    // which of a sheet's sides it grows by the trim decides which can be extended after them.
+    let lines = if carried_only {
+        KnotLines::PassedBy
+    } else {
+        KnotLines::Met
+    };
     let ivl = picked.interval;
-    let moved = offset_by_pieces(k, on, &dom, &picked.curve, &ivl, distance, side, tol)?;
+    let moved = offset_by_pieces(k, on, &dom, lines, &picked.curve, &ivl, distance, side, tol)?;
     // the moved edge's parameters at the loop's start and end of it, and the loop's sense on it
     let (t_start, t_end, sense) = if picked.same {
         (ivl.min(), ivl.max(), 1.0)
@@ -1178,9 +1196,10 @@ fn trimmed(
     };
     // the moved edge's ends and its directions there, as the geodesics reach them (not through
     // the offset's fit)
-    let end = |t: f64| {
-        geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol).map_err(overran)
-    };
+    let shoot = Shoot::new(k, on, &dom, Some(&picked.curve), distance, side, 0.1 * tol)
+        .map_err(overran)?
+        .reading(lines);
+    let end = |t: f64| shoot.end_at(t).map_err(overran);
     let ((m0, d0), (m1, d1)) = (end(t_start)?, end(t_end)?);
     // the way the moved edge leaves the picked one's start, or its end: to the right of the run
     // where the face lies to its left about `on`'s normal
@@ -1229,6 +1248,7 @@ fn trimmed(
             k,
             on,
             &dom,
+            lines,
             c.at,
             c.carried,
             tip.moved,
@@ -1263,8 +1283,8 @@ fn trimmed(
                 ends::curvature(k, &picked.curve, t, at_max, c.out)
             };
             (
-                settled(k, on, &dom, &c0, tip0, a, bend(&c0)?, distance, tol)?,
-                settled(k, on, &dom, &c1, tip1, z, bend(&c1)?, distance, tol)?,
+                settled(k, on, &dom, lines, &c0, tip0, a, bend(&c0)?, distance, tol)?,
+                settled(k, on, &dom, lines, &c1, tip1, z, bend(&c1)?, distance, tol)?,
             )
         }
     };
@@ -1339,6 +1359,7 @@ mod ends_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::curve::geodesic_offset::{geodesic_offset, geodesic_offset_between};
     use crate::geom::axis2_placement::Axis2Placement;
     use crate::math::det;
     use crate::nurbs::math::CPoint;
@@ -1611,7 +1632,17 @@ mod tests {
         let edge = b.edge(top).unwrap();
         let c = edge.curve.clone().unwrap();
         k.context.set_proof_work(Some(ProofWork::new(0)));
-        let got = offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, TOL);
+        let got = offset_by_pieces(
+            &k,
+            &s,
+            &dom,
+            KnotLines::Met,
+            &c,
+            &edge.interval,
+            5.0,
+            Side::Left,
+            TOL,
+        );
         assert!(
             matches!(&got, Err(SolidError::OutOfFuel { operation, .. })
                 if *operation == "curve::curve::p2::Curve"),
@@ -2162,7 +2193,17 @@ mod tests {
         let edge = b.edge(top).unwrap();
         let c = edge.curve.clone().unwrap();
         // into the face (on its own box): the pieces' offsets themselves
-        match offset_by_pieces(&k, &s, &dom, &c, &edge.interval, 5.0, Side::Left, TOL) {
+        match offset_by_pieces(
+            &k,
+            &s,
+            &dom,
+            KnotLines::Met,
+            &c,
+            &edge.interval,
+            5.0,
+            Side::Left,
+            TOL,
+        ) {
             Err(SolidError::Unsupported { reason, .. }) => {
                 assert!(reason.contains("corner within it"), "{reason}");
             }
@@ -2463,7 +2504,18 @@ mod tests {
         let ivl = edge.natural_interval();
         let flat = narrow_bump_sheet(0.0);
         let dom = flat.natural_uv_domain_with_nurb(&k).unwrap();
-        let moved = offset_by_pieces(&k, &flat, &dom, &edge, &ivl, 2.0, Side::Left, TOL).unwrap();
+        let moved = offset_by_pieces(
+            &k,
+            &flat,
+            &dom,
+            KnotLines::Met,
+            &edge,
+            &ivl,
+            2.0,
+            Side::Left,
+            TOL,
+        )
+        .unwrap();
         let p = moved.evaluate_point(&k, 0.52125).unwrap();
         assert!(p.distance(Point3::new(8.34, 7.0, 0.0)) <= 1e-9, "{p:?}");
         // its gap was enclosed (proved), not taken on the measured gaps alone
@@ -2498,7 +2550,17 @@ mod tests {
         let under = off.curve.evaluate_point(&k, 0.52125).unwrap();
         assert!(under.distance(top) >= 40.0 * TOL, "{under:?} {top:?}");
         assert!(matches!(
-            offset_by_pieces(&k, &bumped, &dom, &edge, &ivl, 2.0, Side::Left, TOL),
+            offset_by_pieces(
+                &k,
+                &bumped,
+                &dom,
+                KnotLines::Met,
+                &edge,
+                &ivl,
+                2.0,
+                Side::Left,
+                TOL
+            ),
             Err(SolidError::Unsupported { .. })
         ));
     }
