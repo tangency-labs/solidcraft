@@ -473,6 +473,10 @@ pub struct StepInserted {
     /// With `pmi: true`: what of the file's semantic PMI came in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pmi: Option<PmiRead>,
+    /// The layups a STEP file describes for its composite parts, as `inspect.layups` lists them.
+    /// Absent when it describes none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_layups: Option<super::layups::FileLayups>,
 }
 
 /// What `file.insert_step` with `pmi: true` brought in of the file's semantic PMI.

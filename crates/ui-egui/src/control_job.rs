@@ -190,6 +190,8 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.free_occurrences",
     "inspect.holes",
     "inspect.interference",
+    // Parses the design's STEP text again.
+    "inspect.layups",
     "inspect.socket_reach",
     "inspect.terminals",
     // Rebuilds the design once per value, 200 at most.

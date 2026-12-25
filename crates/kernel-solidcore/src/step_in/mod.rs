@@ -9,6 +9,7 @@
 
 mod checks;
 mod free_curves;
+mod layups;
 pub mod p21;
 mod parallel;
 mod pmi;
@@ -26,6 +27,7 @@ use crate::{KernelError, Result};
 pub use checks::HealedBody;
 pub use checks::ImportChecks;
 pub use checks::ImportHeals;
+pub use layups::step_read_layups;
 use p21::{Entity, Exchange, Param};
 pub use pmi::{ReadPmi, step_read_pmi};
 /// What an import brought in and its warnings, as values: kernel-api's, so a build without
@@ -388,7 +390,7 @@ struct Reader {
     aspect_materials: HashMap<(u64, u64), FileMaterial>,
     /// Representation → the product definitions whose own shape it is (one of their shape
     /// representations, or one linked to them), in id order; filled only when the file states a
-    /// material.
+    /// material, or for its layups.
     rep_owner: HashMap<u64, Vec<u64>>,
     /// The product definition whose shape the walk is reading: set by [`Reader::node`], and by a
     /// mapped item whose representation is another part's own shape (a mapped-item assembly)
@@ -1015,6 +1017,14 @@ impl Reader {
                 }
                 Target::Items { definition: None, .. } => {}
             }
+        }
+        self.own_representations();
+    }
+
+    /// Fill `rep_owner`, which reading something of the parts' own needs.
+    fn own_representations(&mut self) {
+        if !self.rep_owner.is_empty() {
+            return;
         }
         let mut owned: Vec<(u64, Vec<u64>)> = self.pd_reps.iter().map(|(pd, reps)| (*pd, reps.clone())).collect();
         owned.sort();
@@ -2653,6 +2663,39 @@ impl LiveReading {
             rd.stated = solidcore_step::validation::read(&ex);
         }
         rd.read_materials();
+        let mut tree = Self::structure(&mut rd);
+        let source_single_root = tree.len() == 1;
+        if let Some(index) = body_index {
+            if rd.cancelled || cancelled() {
+                return Err(crate::watch::cancelled_error("STEP import"));
+            }
+            let count = rd.plan.len();
+            let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
+                return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
+            };
+            rd.uses.clear();
+            rd.uses.insert(selected.item, 1);
+            rd.plan.push(selected);
+            rd.solid_items = 1;
+            tree.retain_mut(|node| retain_step_body(node, index));
+        }
+        Ok(LiveReading {
+            rd,
+            tree,
+            source_single_root,
+            body_index,
+            key,
+            small: text.len() <= KEEP_SMALL_BYTES,
+            single,
+            heal: crate::heals_tolerance_defects(),
+            stored,
+        })
+    }
+
+    /// Walk the product structure of an indexed file: its roots, and in `rd.plan` the solids to
+    /// convert, none of them converted yet.
+    fn structure(rd: &mut Reader) -> Vec<StepNode> {
+        let ex = rd.ex.clone();
         // Roots: product definitions that are nobody's component.
         let child_pds: HashSet<u64> =
             rd.children.values().flatten().filter_map(|n| ex.get(*n).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id)).collect();
@@ -2734,32 +2777,7 @@ impl LiveReading {
                 });
             }
         }
-        let source_single_root = tree.len() == 1;
-        if let Some(index) = body_index {
-            if rd.cancelled || cancelled() {
-                return Err(crate::watch::cancelled_error("STEP import"));
-            }
-            let count = rd.plan.len();
-            let Some(selected) = std::mem::take(&mut rd.plan).into_iter().nth(index) else {
-                return Err(KernelError::Invalid(format!("STEP body_index {index} is out of range: the file has {count} body slots")));
-            };
-            rd.uses.clear();
-            rd.uses.insert(selected.item, 1);
-            rd.plan.push(selected);
-            rd.solid_items = 1;
-            tree.retain_mut(|node| retain_step_body(node, index));
-        }
-        Ok(LiveReading {
-            rd,
-            tree,
-            source_single_root,
-            body_index,
-            key,
-            small: text.len() <= KEEP_SMALL_BYTES,
-            single,
-            heal: crate::heals_tolerance_defects(),
-            stored,
-        })
+        tree
     }
 
     /// Convert the next solid (or batch of solids); false once all are converted (or the

@@ -90,7 +90,12 @@ impl LayupTable {
     #[must_use]
     pub fn thickness(&self) -> Option<f64> {
         let broken = |f: &LayupFinding| {
-            matches!(f.kind, LayupFindingKind::BrokenChain | LayupFindingKind::TooMany | LayupFindingKind::EmptyLayer)
+            matches!(
+                f.kind,
+                LayupFindingKind::BrokenChain
+                    | LayupFindingKind::TooMany
+                    | LayupFindingKind::EmptyLayer
+            )
         };
         if self.plies.is_empty() || self.findings.iter().any(broken) {
             return None;
@@ -438,8 +443,14 @@ mod tests {
     #[test]
     fn layers_add_up_and_plies_beside_one_another_do_not() {
         let t = Some(0.125);
-        assert_eq!(table(&[(1, t), (2, t), (3, t), (4, t)]).thickness(), Some(0.5));
-        assert_eq!(table(&[(1, t), (2, t), (2, t), (3, t)]).thickness(), Some(0.375));
+        assert_eq!(
+            table(&[(1, t), (2, t), (3, t), (4, t)]).thickness(),
+            Some(0.5)
+        );
+        assert_eq!(
+            table(&[(1, t), (2, t), (2, t), (3, t)]).thickness(),
+            Some(0.375)
+        );
     }
 
     /// No sum is given where it would be wrong: a layer without a thickness, one with two, an

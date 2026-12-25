@@ -249,7 +249,8 @@ impl Book<'_> {
         let mut out: Vec<LayupDocument> = Vec::new();
         for other in Index::of(&index.related, id) {
             let Some((product, p)) = self.product(*other) else { continue };
-            let is_document = self.ex.get(*other).is_some_and(is_specification) || Index::of(&index.categories, product).iter().any(|c| c == "document");
+            let is_document =
+                self.ex.get(*other).is_some_and(is_specification) || Index::of(&index.categories, product).iter().any(|c| c == "document");
             if is_document {
                 out.push(LayupDocument { number: name(p.first()), name: name(p.get(1)) });
             }
@@ -257,7 +258,10 @@ impl Book<'_> {
         let referred = Index::of(&index.documents, id);
         self.spend(referred.len());
         out.extend(
-            referred.iter().filter_map(|d| self.ex.get(*d)?.record("DOCUMENT")).map(|p| LayupDocument { number: name(p.first()), name: name(p.get(1)) }),
+            referred
+                .iter()
+                .filter_map(|d| self.ex.get(*d)?.record("DOCUMENT"))
+                .map(|p| LayupDocument { number: name(p.first()), name: name(p.get(1)) }),
         );
         out.dedup();
         out

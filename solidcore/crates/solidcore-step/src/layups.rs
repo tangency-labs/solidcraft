@@ -40,7 +40,7 @@ pub const MAX_AREAS: usize = 100_000;
 /// Most tables read from one file.
 const MAX_TABLES: usize = 10_000;
 /// Most references followed for a file's layups, in all.
-const MAX_WORK: usize = 5_000_000;
+const MAX_WORK: usize = 2_000_000;
 /// Most lines of [`FileLayups::not_read`].
 const MAX_NOTES: usize = 200;
 /// Most characters of a name kept.
@@ -285,7 +285,9 @@ impl Index {
                 }
                 continue;
             }
-            if let Some(p) = inherited(e, &["PLY_ORIENTATION_ANGLE", "LAID_ORIENTATION_ANGLE", "DRAPED_ORIENTATION_ANGLE"], "REPRESENTATION_RELATIONSHIP") {
+            if let Some(p) =
+                inherited(e, &["PLY_ORIENTATION_ANGLE", "LAID_ORIENTATION_ANGLE", "DRAPED_ORIENTATION_ANGLE"], "REPRESENTATION_RELATIONSHIP")
+            {
                 if let (Some(basis), Some(angle)) = (id_at(p, 2), id_at(p, 3)) {
                     out.bases.entry(angle).or_default().push(basis);
                 }
@@ -672,7 +674,13 @@ impl<'a> Book<'a> {
             && !self.found.tables.values().any(|(kind, _)| *kind == LayupTableKind::Assembly)
         {
             let n = self.found.assembly_layers.len();
-            not_read.push(format!("{} of a composite assembly {} in no table: {}{}", some(n, "layer", "layers"), are(n), self.called(*first), and_more(n)));
+            not_read.push(format!(
+                "{} of a composite assembly {} in no table: {}{}",
+                some(n, "layer", "layers"),
+                are(n),
+                self.called(*first),
+                and_more(n)
+            ));
         }
     }
 
@@ -749,7 +757,9 @@ impl<'a> Book<'a> {
             let (read, also) = match what {
                 "tables" => (Some(tables.len()), Some(tables.iter().filter(|c| is_of_whole_part(c.table.kind)).count())),
                 _ if !is_read => (None, None),
-                "sequences" => (Some(tables.iter().flat_map(|c| &c.layers).filter(|id| self.found.layers.contains(id)).collect::<HashSet<_>>().len()), None),
+                "sequences" => {
+                    (Some(tables.iter().flat_map(|c| &c.layers).filter(|id| self.found.layers.contains(id)).collect::<HashSet<_>>().len()), None)
+                }
                 "plies" => (Some(number(Some(ConstituentKind::Ply))), Some(number(None))),
                 "cores" => (Some(number(Some(ConstituentKind::Core))), None),
                 "materials" => (materials(rows()), None),

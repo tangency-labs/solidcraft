@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
+use solidcore_record::step::layups::StatedLayup;
 
 /// One product occurrence in the file's assembly tree.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -316,6 +317,35 @@ pub struct ImportedBody<B> {
     /// The physical material the file states for the body: on its solid's shape aspect, else on
     /// its part. `None` when it states none.
     pub material: Option<FileMaterial>,
+}
+
+/// The layups a STEP file describes for its composite parts, and the imported bodies of those.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ReadLayups {
+    /// By part, as the file gives them.
+    pub parts: Vec<PartLayup>,
+    /// What of the file's layup records is in none of them, one sentence each.
+    pub not_read: Vec<String>,
+}
+
+/// The layup of one part.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PartLayup {
+    /// What the file says of it, in the part's own coordinates.
+    pub layup: StatedLayup,
+    /// The bodies the import made of the part, one for each place the file puts it at.
+    pub bodies: Vec<LayupBody>,
+}
+
+/// An imported body of a part with a layup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayupBody {
+    /// Its index in [`StepImport::bodies`].
+    pub index: usize,
+    /// The file places it mirrored, so an angle turns the other way there.
+    pub mirrored: bool,
+    /// The file places it scaled or sheared, so a length is another one there.
+    pub scaled: bool,
 }
 
 /// A physical material as a STEP file states it: its name, its density, or both.

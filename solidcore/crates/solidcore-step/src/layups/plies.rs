@@ -92,20 +92,22 @@ impl Book<'_> {
         let known = rosettes.is_empty() || of_table(&angle);
         if !known && facts.angles.len() > 1 {
             let n = facts.angles.len();
-            row.findings.push(finding(LayupFindingKind::Ambiguous, format!("it states {n} angles, none to a direction of this table: the first is given")));
+            row.findings
+                .push(finding(LayupFindingKind::Ambiguous, format!("it states {n} angles, none to a direction of this table: the first is given")));
         }
         row.angle = Some(angle.value);
         match angle.basis.map(|basis| self.reference(basis)) {
-            None => row.findings.push(finding(
-                LayupFindingKind::AngleWithoutReference,
-                "the file does not say which direction its angle starts from",
-            )),
+            None => {
+                row.findings.push(finding(LayupFindingKind::AngleWithoutReference, "the file does not say which direction its angle starts from"))
+            }
             Some(Err(why)) => {
-                row.findings.push(finding(LayupFindingKind::AngleWithoutReference, format!("the direction its angle starts from cannot be read: {why}")));
+                row.findings
+                    .push(finding(LayupFindingKind::AngleWithoutReference, format!("the direction its angle starts from cannot be read: {why}")));
             }
             Some(Ok(reference)) => {
                 if !known {
-                    let of = if reference.name.is_empty() { format!("#{}", reference.id) } else { format!("\"{}\" (#{})", reference.name, reference.id) };
+                    let of =
+                        if reference.name.is_empty() { format!("#{}", reference.id) } else { format!("\"{}\" (#{})", reference.name, reference.id) };
                     let detail = format!("its angle starts from {of}, which is not one of this table's directions");
                     row.findings.push(finding(LayupFindingKind::ReferenceNotOfTable, detail));
                 }
@@ -183,7 +185,11 @@ impl Book<'_> {
         let product = self.product(material).map_or(&[][..], |(_, p)| p);
         let (number, own) = (name(product.first()), name(product.get(1)));
         if own.is_empty() {
-            let detail = if number.is_empty() { format!("its material #{material} has no name") } else { format!("its material has a number, \"{number}\", and no name") };
+            let detail = if number.is_empty() {
+                format!("its material #{material} has no name")
+            } else {
+                format!("its material has a number, \"{number}\", and no name")
+            };
             facts.findings.push(finding(LayupFindingKind::MaterialWithoutName, detail));
         }
         let documents = Index::of(&self.index.documents, material);
@@ -243,7 +249,9 @@ impl Book<'_> {
                 (Some(why), _) => finding(LayupFindingKind::NotRead, format!("its angle cannot be read: {why}")),
                 (None, Some(record)) => finding(
                     LayupFindingKind::NotRead,
-                    format!("it states no angle, and the file gives directions as {record}, a form of the standard's first edition that is not read yet"),
+                    format!(
+                        "it states no angle, and the file gives directions as {record}, a form of the standard's first edition that is not read yet"
+                    ),
                 ),
                 (None, None) => finding(LayupFindingKind::NoAngle, "the file gives it no angle"),
             });
@@ -367,7 +375,8 @@ impl Book<'_> {
                     if let Some(Measured::Angle(offset)) = self.measured(setting) {
                         out.offset = out.offset.or(Some(offset));
                     } else if setting.has("BOOLEAN_REPRESENTATION_ITEM") {
-                        let value = if setting.is_complex() { setting.record("BOOLEAN_LITERAL").and_then(<[Param]>::first) } else { setting.params().get(1) };
+                        let value =
+                            if setting.is_complex() { setting.record("BOOLEAN_LITERAL").and_then(<[Param]>::first) } else { setting.params().get(1) };
                         out.reversed = out.reversed.or(value.and_then(Param::as_bool));
                     }
                 }

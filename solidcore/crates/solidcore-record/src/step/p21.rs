@@ -941,7 +941,9 @@ pub fn names_any(text: &str, names: &[&str]) -> bool {
                 rest = after_blanks(rest.get(1..).unwrap_or(&[]));
                 // A semicolon inside a string is not the end: after that comes the next instance
                 // or the end of the section.
-                let section_ends = rest.get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"ENDSEC"));
+                let section_ends = rest
+                    .get(..6)
+                    .is_some_and(|w| w.eq_ignore_ascii_case(b"ENDSEC"));
                 if section_ends || rest.first().is_none_or(|c| *c == b'#') {
                     break;
                 }

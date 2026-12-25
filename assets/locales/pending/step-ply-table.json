@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect.layups": "Inspect Composite Layups"
+  },
+  "ar": {
+    "cmd.inspect.layups": "فحص طبقات المواد المركبة"
+  },
+  "de": {
+    "cmd.inspect.layups": "Lagenaufbau prüfen"
+  },
+  "he": {
+    "cmd.inspect.layups": "בדיקת שכבות חומר מרוכב"
+  },
+  "ja": {
+    "cmd.inspect.layups": "複合材の積層を調べる"
+  },
+  "ko": {
+    "cmd.inspect.layups": "복합재 적층 검사"
+  },
+  "vi": {
+    "cmd.inspect.layups": "Kiểm tra lớp vật liệu composite"
+  },
+  "zh": {
+    "cmd.inspect.layups": "检查复合材料铺层"
+  }
+}

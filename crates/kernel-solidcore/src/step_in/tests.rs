@@ -11626,6 +11626,98 @@ fn mapped_template_product_adds_no_standalone_cube() {
     assert_eq!(imp.tree.iter().map(|n| n.name.as_str()).collect::<Vec<_>>(), ["row"]);
 }
 
+/// The ply table of the part `#part` of the formation `#formation`, numbered from `#at`: one layer
+/// with one ply that states nothing else.
+fn one_ply(at: u64, part: u64, formation: u64) -> String {
+    let n = |k: u64| at + k;
+    format!(
+        "#{at}=PLY_LAMINATE_TABLE('plies','',#{formation},$);\n#{}=MAKE_FROM_USAGE_OPTION('','','',#{part},#{at},1,'',$);\n\
+         #{}=PLY_LAMINATE_SEQUENCE_DEFINITION('L1','',#{formation},$);\n#{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{at},#{},$);\n\
+         #{}=PRODUCT('P','Ply 1','',());\n#{}=PRODUCT_DEFINITION_FORMATION('','',#{});\n#{}=PRODUCT_DEFINITION('','',#{},$);\n\
+         #{}=NEXT_ASSEMBLY_USAGE_OCCURRENCE('','','',#{},#{},$);\n",
+        n(1),
+        n(2),
+        n(3),
+        n(2),
+        n(4),
+        n(5),
+        n(4),
+        n(6),
+        n(5),
+        n(7),
+        n(2),
+        n(6)
+    )
+}
+
+/// Each layup of `text`, imported whole or as its one body `body_index`: its part, the plies of its
+/// tables, and its bodies as (index, mirrored, scaled).
+fn layups_of(text: &str, body_index: Option<usize>) -> Vec<(Option<u64>, usize, Vec<(usize, bool, bool)>)> {
+    let imp = step_import_selection_shared(text, body_index).unwrap();
+    let read = step_read_layups(text, body_index, true, imp.bodies.len()).unwrap();
+    assert_eq!(read.not_read, Vec::<String>::new());
+    let of = |p: &solidcraft_kernel_api::import::PartLayup| {
+        let plies = p.layup.tables.iter().map(|t| t.plies.len()).sum();
+        (p.layup.part, plies, p.bodies.iter().map(|b| (b.index, b.mirrored, b.scaled)).collect())
+    };
+    read.parts.iter().map(of).collect()
+}
+
+/// A layup comes with the bodies of its part, and says which of them the file places mirrored: the
+/// cube in the row at x = 60 is mirrored in x, where the other two are only moved. The records make
+/// no body and no warning, and a file without them has no layup.
+#[test]
+fn a_layup_comes_with_its_parts_bodies() {
+    assert_eq!(layups_of(WASHER, None), vec![]);
+    let washer = stating(WASHER, &one_ply(500, 12, 11));
+    assert_eq!(layups_of(&washer, None), vec![(Some(12), 1, vec![(0, false, false)])]);
+    let (plain, with) = (step_import(WASHER).unwrap(), step_import(&washer).unwrap());
+    assert_eq!((with.bodies.len(), with.warnings, with.report.issues), (plain.bodies.len(), plain.warnings, plain.report.issues));
+
+    let axes = "#5092=DIRECTION('',(0.,0.,1.));\n#5093=DIRECTION('',(-1.,0.,0.));\n";
+    let row = mapped_cube_row(&(MAPPED_CUBE_PRODUCT.to_string() + axes + &one_ply(6000, 93, 92)))
+        .replace("#5021=AXIS2_PLACEMENT_3D('',#5020,$,$)", "#5021=CARTESIAN_TRANSFORMATION_OPERATOR_3D('','',#5093,$,#5020,1.,#5092)");
+    let imp = step_import(&row).unwrap();
+    let mirrored = imp.bodies.iter().position(|b| (measure(&b.body).unwrap().bbox.max.x - 60.0).abs() < 1e-6).unwrap();
+    let want: Vec<(usize, bool, bool)> = (0..3).map(|i| (i, i == mirrored, false)).collect();
+    assert_eq!(layups_of(&row, None), vec![(Some(93), 1, want)]);
+}
+
+/// A part the file places twice, once scaled: the second body says so. An import of one body has
+/// that body's layup alone, and none when it is of another part.
+#[test]
+fn a_layup_says_which_body_is_scaled() {
+    let twice = stating(&with_scaled_instance(&lifted_bezier_block(2e-4), (2.0, 2.0, 2.0)), &(one_ply(90_000, 50, 53) + &one_ply(91_000, 70, 73)));
+    assert_eq!(layups_of(&twice, None), vec![(Some(50), 1, vec![(0, false, false), (1, false, true)]), (Some(70), 1, vec![])]);
+    assert_eq!(layups_of(&twice, Some(1)), vec![(Some(50), 1, vec![(0, false, true)])]);
+}
+
+/// The entities of the file `text`, each id raised by `by`.
+fn renumbered(text: &str, by: u64) -> String {
+    let data = text.split("DATA;\n").nth(1).and_then(|t| t.split("ENDSEC;").next()).unwrap();
+    let mut pieces = data.split('#');
+    let mut out = pieces.next().unwrap().to_string();
+    for piece in pieces {
+        let digits = piece.find(|c: char| !c.is_ascii_digit()).unwrap();
+        out += &format!("#{}{}", piece[..digits].parse::<u64>().unwrap() + by, &piece[digits..]);
+    }
+    out
+}
+
+/// Where a solid of the file could not be read the bodies are fewer than its solids, and a layup
+/// still comes with the body of its own part: the first washer's shell is missing, so the second
+/// one's body is the import's first.
+#[test]
+fn a_layup_finds_its_body_past_one_that_failed() {
+    let solid = WASHER.lines().find(|l| l.contains("=MANIFOLD_SOLID_BREP(")).unwrap();
+    let broken = WASHER.replace(solid, "#99=MANIFOLD_SOLID_BREP('',#99999);");
+    assert!(solid.starts_with("#99="), "{solid}");
+    let text = stating(&broken, &(renumbered(WASHER, 1000) + &one_ply(500, 12, 11) + &one_ply(5000, 1012, 1011)));
+    let imp = step_import(&text).unwrap();
+    assert_eq!((imp.bodies.len(), imp.bodies[0].source_item), (1, 1099));
+    assert_eq!(layups_of(&text, None), vec![(Some(12), 1, vec![]), (Some(1012), 1, vec![(0, false, false)])]);
+}
+
 #[test]
 fn repeated_mapped_placements_count_toward_the_discovery_limit() {
     let text = mapped_cube_row(MAPPED_CUBE_PRODUCT);
