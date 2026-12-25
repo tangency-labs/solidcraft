@@ -621,18 +621,18 @@ fn region_by_clear_rays(
     parameters: &[f64],
     start: Point3,
 ) -> Result<Option<RegionId>> {
-    let targets = edges.len() * parameters.len();
-    let fired = targets.min(CLEAR_RAYS);
+    let targets: Vec<(EdgeId, f64)> = edges
+        .iter()
+        .flat_map(|&e| parameters.iter().map(move |&parameter| (e, parameter)))
+        .collect();
+    let fired = targets.len().min(CLEAR_RAYS);
     let tolerance = b.tolerance();
     let mut votes: Vec<(RegionId, usize)> = Vec::new();
     let mut clear = 0;
     for ray in 0..fired {
         k.check_cancelled(OP)?;
-        let target = ray * targets / fired;
-        let (Some(&e), Some(&parameter)) = (
-            edges.get(target / parameters.len()),
-            parameters.get(target % parameters.len()),
-        ) else {
+        let target = (ray * targets.len()).checked_div(fired);
+        let Some(&(e, parameter)) = target.and_then(|i| targets.get(i)) else {
             continue;
         };
         let record = b.edge(e)?;
