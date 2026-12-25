@@ -14,8 +14,14 @@ pub fn largest_fit_note(size: &str, largest: f64) -> String {
 /// The note naming the largest scale of a two-sided chamfer's distances that fits: "the largest
 /// that fits is 0.6 times the distances given".
 pub fn scale_fit_note(scale: f64) -> String {
-    format!("the largest that fits is {} times the distances given", trimmed_mm(scale))
+    format!("{SCALE_FITS}{}{SCALE_UNIT}", trimmed_mm(scale))
 }
+
+/// The words before the scale [`scale_fit_note`] names.
+const SCALE_FITS: &str = "the largest that fits is ";
+
+/// The words after the scale [`scale_fit_note`] names.
+const SCALE_UNIT: &str = " times the distances given";
 
 /// The note on a blend's refusal as too large that names a smaller `size` (radius, distance) the
 /// blend was built at (solidcore's refusal of a blend of one size: it builds the size it names):
@@ -32,6 +38,14 @@ const BUILDS_AT: &str = "it builds at a ";
 /// [`built_fit_note`]).
 fn fit_note_start(why: &str) -> Option<usize> {
     why.find("the largest ").or_else(|| why.find(BUILDS_AT))
+}
+
+/// Where the size note starting at `start` ends: after its millimetres, or after the words of a
+/// scale, which has none.
+fn fit_note_end(why: &str, start: usize) -> Option<usize> {
+    let note = why.get(start..)?;
+    let unit = if note.starts_with(SCALE_FITS) { SCALE_UNIT } else { " mm" };
+    Some(start + note.find(unit)? + unit.len())
 }
 
 /// Whether a refusal already names a smaller size: the largest that fits
@@ -54,24 +68,25 @@ pub fn blend_too_large(why: &str) -> bool {
         || names_largest_fit(why)
 }
 
-/// `why` with the size it names ([`largest_fit_note`], [`built_fit_note`]) replaced by
-/// `largest`: a feature's search the largest it built. `why` itself where it names none.
+/// `why` with the size it names ([`largest_fit_note`], [`scale_fit_note`], [`built_fit_note`])
+/// replaced by `largest`: a feature's search the largest it built. `why` itself where it names none.
 pub fn with_fit_note(why: &str, size: &str, largest: f64) -> String {
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
-    let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(start + len + 3..).unwrap_or_default());
+    let Some(end) = fit_note_end(why, start) else { return why.to_owned() };
+    let (head, tail) = (why.get(..start).unwrap_or_default(), why.get(end..).unwrap_or_default());
     format!("{head}{}{tail}", largest_fit_note(size, largest))
 }
 
-/// `why` without the size it names ([`largest_fit_note`], [`built_fit_note`]): the clause
-/// "the largest … that fits is … mm" or "it builds at a … of … mm" and the "; " or ": " before
-/// it. `why` itself where it names none.
+/// `why` without the size it names ([`largest_fit_note`], [`scale_fit_note`],
+/// [`built_fit_note`]): the clause "the largest … that fits is … mm", "the largest that fits is …
+/// times the distances given" or "it builds at a … of … mm" and the "; " or ": " before it. `why`
+/// itself where it names none.
 pub fn without_fit_note(why: &str) -> String {
     let Some(start) = fit_note_start(why) else { return why.to_owned() };
-    let Some(len) = why.get(start..).and_then(|rest| rest.find(" mm")) else { return why.to_owned() };
+    let Some(end) = fit_note_end(why, start) else { return why.to_owned() };
     let head = why.get(..start).unwrap_or_default();
     let head = head.strip_suffix("; ").or_else(|| head.strip_suffix(": ")).unwrap_or(head);
-    format!("{head}{}", why.get(start + len + 3..).unwrap_or_default())
+    format!("{head}{}", why.get(end..).unwrap_or_default())
 }
 
 /// `v` to the micrometre, without trailing zeros.
@@ -184,5 +199,14 @@ mod tests {
         assert_eq!(named_fit(&built), Some(2.5));
         assert_eq!(named_blend_fit(&built), Some(BlendFit::Radius(2.5)));
         assert_eq!(without_fit_note(&built), "the round leaves the face");
+    }
+
+    /// #39432: a scale is replaced and taken out as a size in mm is. Its clause has no " mm", so it
+    /// stayed in the refusal beside the size a search had built.
+    #[test]
+    fn a_scale_is_replaced_and_taken_out_as_a_size_is() {
+        let why = format!("the bands overlap; {} (tangent chain, 2 mm)", scale_fit_note(13.084681));
+        assert_eq!(with_fit_note(&why, "distance", 0.42), "the bands overlap; the largest distance that fits is 0.42 mm (tangent chain, 2 mm)");
+        assert_eq!(without_fit_note(&why), "the bands overlap (tangent chain, 2 mm)");
     }
 }

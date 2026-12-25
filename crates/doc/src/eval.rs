@@ -1728,6 +1728,13 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
     }
 }
 
+/// Whether the refusal of a two-sided chamfer names a fit to try instead: one named as a scale of
+/// its distances is below 1. A scale of 1 or more is no smaller than the sizes just refused: what
+/// limits them is not what the scale was measured on (#39432).
+fn names_smaller_fit(why: &str) -> bool {
+    kernel::names_largest_fit(why) && !matches!(kernel::named_blend_fit(why), Some(kernel::BlendFit::Scale(scale)) if scale >= 1.0)
+}
+
 /// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
 /// size the search for a fitting radius tries is ([`kernel::fillet_max_each`]). `None` where they
 /// no longer build: the fillet is then reduced as a new one is, so keeping them refuses nothing.
@@ -15315,6 +15322,29 @@ mod largest_fit_tests {
         }
         let smaller = format!("{why}; {}", kernel::largest_fit_note("radius", 0.999));
         assert_eq!(without_unusable_fit(&smaller, 1.0), smaller);
+    }
+
+    /// #39432: an equal chamfer refused with a scale of its distances names the distance the search
+    /// built, and only that.
+    #[test]
+    fn the_distance_built_stands_in_place_of_a_scale() {
+        let why = "the chamfer is larger than the faces beside its edges allow: one blend runs inside the band another takes off a face they share";
+        for scale in [0.6, 13.084681] {
+            let e = with_largest_fit(format!("{why}; {}", kernel::scale_fit_note(scale)), "distance", || {
+                Ok(kernel::FitSearch { found: Some((0.42, kernel::box_solid(Vec3::ZERO, Vec3::ONE)?)), smallest_refused: None, tried: 1 })
+            });
+            assert_eq!(e, kernel::KernelError::TooLarge(format!("{why}; the largest distance that fits is 0.42 mm")));
+        }
+    }
+
+    /// #39432: a scale of 1 or more names no smaller chamfer than the one refused.
+    #[test]
+    fn a_scale_of_one_or_more_is_no_smaller_fit() {
+        for (scale, smaller) in [(0.999, true), (1.0, false), (2.81679, false)] {
+            assert_eq!(names_smaller_fit(&format!("too large; {}", kernel::scale_fit_note(scale))), smaller, "{scale}");
+        }
+        assert!(names_smaller_fit(WHY));
+        assert!(!names_smaller_fit("too large"));
     }
 }
 
@@ -36231,9 +36261,10 @@ fn chamfer_with(
                     _ => return Err(e.into()),
                 }
             }
-            // A refusal as too large that names no fit: as for an equal chamfer, it names the
-            // largest scale of its sizes that builds, or says that none tried builds (#19691).
-            Err(kernel::KernelError::TooLarge(why)) if !kernel::names_largest_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+            // A refusal as too large that names no smaller fit: as for an equal chamfer, it names
+            // the largest scale of its sizes that builds, or says that none tried builds (#19691).
+            Err(kernel::KernelError::TooLarge(why)) if !names_smaller_fit(&why) && EVAL_VALIDATION.get() != kernel::Validation::Off => {
+                let why = kernel::without_fit_note(&why);
                 let why = match kernel::chamfer_sides_max_why(b, edges, d, s, first) {
                     Ok(kernel::FitSearch { found: Some((scale, _)), .. }) => match s {
                         kernel::ChamferSide::Distance(_) => format!("{why}; {}", kernel::scale_fit_note(scale)),
