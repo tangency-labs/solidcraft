@@ -1,1 +1,0 @@
-make: a patch of a planar 3D-sketch loop takes the loop's exact arcs, not their display samples (#32991)

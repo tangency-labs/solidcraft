@@ -750,6 +750,95 @@ fn circular_body_pattern_direction_controls_preview_and_survive_reopening() {
     assert_eq!(params["params"]["reversed"], false, "the reopened body pattern can change direction again");
 }
 
+/// #36068: a Rectangular Pattern of bodies set by Quantity and Total Length takes no negative
+/// length, so each direction has Flip direction, as a pattern of features has. It is off until
+/// clicked, the preview goes where the applied copies do, and editing the pattern keeps it.
+#[test]
+fn rectangular_body_pattern_total_length_flips_each_direction_and_survives_reopening() {
+    use solidcraft_engine::doc::{FeatureKind, PatternDistance, PatternKind};
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Block"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Block".into() }];
+    h.step(&json!({"start":"solid.pattern.rectangular"})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[0].accept, crate::selection::BODIES);
+    d.inputs[1].items = vec![Sel::Axis { name: "X".into(), feature: None }];
+    d.inputs[2].items = vec![Sel::Axis { name: "Y".into(), feature: None }];
+    d.extra.insert("distance1".into(), json!("count_total"));
+    d.extra.insert("distance2".into(), json!("count_total"));
+    let Kind::PatternRect { count, extent, count2, extent2, .. } = &mut d.kind else { panic!("rectangular pattern dialog") };
+    (*count, *extent, *count2, *extent2) = ("3".into(), "59.74 mm".into(), "2".into(), "40 mm".into());
+    let before = h.app.session.doc.to_json();
+    h.frames(3);
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    for key in ["reversed", "reversed2"] {
+        assert_ne!(params[key], true, "off until it is clicked: {params}");
+    }
+    for row in ["dialog:row:Alignment", "dialog:row:Alignment 2"] {
+        assert!(crate::scenario::rect_of(row).is_some(), "a pattern of bodies shows {row}");
+    }
+    for handle in ["dialog:Alignment:Flip direction", "dialog:Alignment 2:Flip direction"] {
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+    }
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let (command, params) = commands[0].clone();
+    assert_eq!(params["bodies"], json!(["Block"]));
+    assert_eq!((&params["distance1"], &params["extent1"], &params["reversed"]), (&json!("count_total"), &json!("59.74 mm"), &json!(true)));
+    assert_eq!((&params["distance2"], &params["extent2"], &params["reversed2"]), (&json!("count_total"), &json!("40 mm"), &json!(true)));
+    wait_feature_preview(&mut h);
+    // The seed fills 0 to 10 mm each way. The copies end 59.74 mm and 40 mm back from its far
+    // sides: at x = 10 - 59.74 and y = 10 - 40.
+    let low = |state: &solidcraft_engine::doc::ModelState| {
+        state.bodies.iter().map(|b| b.mesh().bounds().min).fold([f64::INFINITY; 2], |low, min| [low[0].min(min.x), low[1].min(min.y)])
+    };
+    let preview = h.app.session.preview_world(&commands).unwrap();
+    let previewed = low(&preview.after);
+    assert_eq!(preview.after.bodies.len(), 6);
+    assert!((previewed[0] + 49.74).abs() < 1e-6 && (previewed[1] + 30.0).abs() < 1e-6, "{previewed:?}");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.doc.to_json(), before, "Cancel keeps the source design");
+
+    h.app.run(&command, params).unwrap();
+    let applied = h.app.session.world_state().unwrap();
+    assert_eq!(applied.bodies.len(), 6);
+    assert_eq!(low(&applied), previewed, "the result is where the preview was");
+
+    // Reopened and redefined with nothing changed, both directions stay flipped.
+    let id = h.app.session.doc.features.last().unwrap().id;
+    h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
+    h.frames(3);
+    let (edit, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(edit, "timeline.redefine");
+    h.app.dialog = None;
+    h.app.run(&edit, params).unwrap();
+    let kind = &h.app.session.doc.feature(id).unwrap().kind;
+    assert!(
+        matches!(
+            kind,
+            FeatureKind::Pattern {
+                pattern: PatternKind::Rectangular {
+                    distance1: PatternDistance::CountTotal,
+                    distance2: PatternDistance::CountTotal,
+                    reversed: true,
+                    reversed2: true,
+                    ..
+                },
+                ..
+            }
+        ),
+        "{kind:?}"
+    );
+    assert_eq!(low(&h.app.session.world_state().unwrap()), previewed);
+
+    // And one direction can be turned back on its own.
+    h.app.dialog = crate::dialogs::for_feature(&h.app, id, None);
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Alignment:Flip direction"}})).unwrap();
+    let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((&params["params"]["reversed"], &params["params"]["reversed2"]), (&json!(false), &json!(true)));
+}
+
 #[track_caller]
 fn wait_feature_preview(h: &mut crate::scenario::Harness) {
     // A large faceted thread can outlive 300 UI frames on a busy CI host. This checks
@@ -3615,6 +3704,66 @@ fn fair_surface_dialog_defaults_picks_and_edit_values() {
     assert_eq!(cmds[0].1, json!({"body":"Sheet", "faces":[], "strength":0.4, "iterations":7, "keep_edges":false, "tolerance":"0.2 mm"}));
 }
 
+/// Edit Feature on an Unstitch that opens edges (#34051): the dialog has no box for them, keeps
+/// them and sends them back as they were, beside the body. Another body picked, or faces picked
+/// instead, leaves them behind: they were picked on that body, and Unstitch takes faces or edges.
+#[test]
+fn unstitch_edges_survive_edit_feature() {
+    use solidcraft_engine::doc::{BodyName, FeatureKind, IDENTITY, Position};
+    let app = app_with(json!([]));
+    let feature = FeatureKind::Unstitch { body: BodyName::from("Sheet"), faces: vec![], edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))] };
+    let (kind, mut inputs, extra) = crate::dialogs_surface::for_feature(&app, &feature, &IDENTITY, &[]).unwrap();
+    let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
+    let cmds = crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap();
+    assert_eq!(cmds[0].0, "surface.unstitch");
+    assert_eq!(cmds[0].1, json!({"body": "Sheet", "faces": [], "edges": [[0.0, 0.0, 10.0]]}));
+    inputs[0].items = vec![Sel::Face { body: "Sheet".into(), index: 0, point: Vec3::new(1.0, 2.0, 3.0) }];
+    assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Sheet", "faces": [[1.0, 2.0, 3.0]]}));
+    inputs[0].items = vec![Sel::Body { name: "Other".into() }];
+    assert_eq!(crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap()[0].1, json!({"body": "Other", "faces": []}));
+}
+
+/// The same in a part moved by (20, 30, 40) (#34051): the tube's edge at (0, 0) in the part is
+/// picked where it is shown, (20, 30, 50); Edit Feature sends it back there, and OK leaves the
+/// feature as it was. With the part dragged 5 further along x and the drag not captured yet, it
+/// is shown, and sent back, at (25, 30, 50), and OK still leaves the feature as it was.
+#[test]
+fn unstitch_edges_survive_edit_feature_in_a_moved_part() {
+    let mut app = app_with(json!([
+        {"command":"component.create","params":{"name":"Part","grounded":false}},
+        {"command":"occurrence.move","params":{"occurrence":"Part:1","translate":[20,30,40],"axis":[0,0,1],"angle":"0 deg"}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"S"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[0,0],"p1":[20,20]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.extrude","params":{"sketch":"S","distance":20,"body_name":"W"}},
+        {"command":"surface.unstitch","params":{"body":"W","edges":[[20,30,50]]}}
+    ]));
+    let feature = app.session.doc.features.last().unwrap().clone();
+    assert!(matches!(&feature.kind, solidcraft_engine::doc::FeatureKind::Unstitch { edges, .. } if edges.len() == 1));
+    let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((command.as_str(), &params["command"]), ("timeline.redefine", &json!("surface.unstitch")), "{params}");
+    let p = &params["params"];
+    let shown: Vec<f64> = p["edges"][0].as_array().unwrap_or_else(|| panic!("{params}")).iter().filter_map(serde_json::Value::as_f64).collect();
+    assert!(shown.len() == 3 && shown.iter().zip([20.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
+    assert!(p.get("edges_body").is_none(), "{params}");
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
+
+    let part = app.session.doc.find_component("Part").unwrap();
+    let occurrence = app.session.doc.occurrence_of(part).unwrap();
+    let (id, mut dragged) = (occurrence.id, occurrence.transform);
+    dragged[3][0] += 5.0;
+    app.session.pending_moves.insert(id, dragged);
+    let d = crate::dialogs::for_feature(&app, feature.id, None).unwrap();
+    let (command, params) = apply_commands(&app, &d).unwrap().remove(0);
+    let shown: Vec<f64> =
+        params["params"]["edges"][0].as_array().unwrap_or_else(|| panic!("{params}")).iter().filter_map(serde_json::Value::as_f64).collect();
+    assert!(shown.len() == 3 && shown.iter().zip([25.0, 30.0, 50.0]).all(|(a, b)| (a - b).abs() < 1e-9), "{params}");
+    app.session.execute(&command, &params).unwrap();
+    assert_eq!(app.session.doc.feature(feature.id).unwrap().kind, feature.kind);
+}
+
 #[test]
 fn match_surface_dialog_defaults_picks_and_edit_values() {
     use solidcraft_engine::doc::kernel::Continuity;
@@ -3751,7 +3900,15 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         let Kind::Surface(k) = kind else { panic!("expected a surface dialog") };
         (k.clone(), crate::dialogs_surface::commands(&app, &k, &inputs, &extra).unwrap().remove(0))
     };
-    let fillet = FeatureKind::SurfaceFillet { a: a.clone(), b: b.clone(), radius: "3 mm".into(), trim: FilletTrim::First, extend: true };
+    let fillet = FeatureKind::SurfaceFillet {
+        a: a.clone(),
+        b: b.clone(),
+        radius: "3 mm".into(),
+        trim: FilletTrim::First,
+        extend: true,
+        section: Default::default(),
+        picks_on_bodies: true,
+    };
     let (k, (id, p)) = edit(&fillet);
     assert!(matches!(k, Surf::Fillet { trim: 1, extend: true, .. }));
     assert_eq!(id, "surface.fillet");
@@ -3768,6 +3925,8 @@ fn surface_fillet_and_chamfer_dialogs_pick_a_face_on_each_side() {
         flip: true,
         trim: FilletTrim::None,
         extend: false,
+        picks_on_bodies: true,
+        up: None,
     };
     let (k, (id, p)) = edit(&chamfer);
     assert!(matches!(k, Surf::Chamfer { ctype: 2, flip: true, trim: 2, .. }));
@@ -5325,7 +5484,7 @@ fn split_body_by_a_curved_face_sends_it_as_a_tool() {
 
 /// #9305: the Split Body panel cuts with a surface body's picked faces as they are, or with the
 /// whole surface body. A 10 mm cube from (0, 0, 5), and a sheet of two faces across it: y = 5
-/// for x -3…5, then rising 1 in 2 to (13, 9), 20 mm high. "Whole surface body" sends the tool
+/// for x -3…5, then rising 1 in 2 to (13, 9), 20 mm high. "Whole body" sends the tool
 /// face alone; "Picked faces" sends the other face too, and the cube splits into
 /// 437.5 and 562.5 mm³ (the first face extended would halve it). Editing the split shows the
 /// choice and the other face again, and running it keeps the parts.
@@ -5380,7 +5539,7 @@ fn split_body_panel_sends_picked_faces_or_the_whole_surface_body() {
     assert!(parts(volumes(&app)), "{:?}", volumes(&app));
 }
 
-/// #13303: with "Whole surface body", the Split Body panel takes more surface bodies, picked
+/// #13303: with "Whole body", the Split Body panel takes more surface bodies, picked
 /// several at once. A 10 mm cube from (0, 0, 5), and flat surfaces at x = 3 (the tool), x = 8
 /// and y = 6, each 20 mm high across it. A face picked on the tool's own body is not sent again.
 /// The cube splits into slabs 3, 5 and 2 mm wide along x, each cut 6 and 4 mm along y, 10 mm
@@ -5436,10 +5595,12 @@ fn split_body_panel_sends_several_whole_surface_bodies() {
 }
 
 /// Split Body's Splitting tool takes a whole surface body, picked in the browser or with the body
-/// filter, as a face of it with "Whole surface body" does, and more surface bodies with it. The
+/// filter, as a face of it with "Whole body" does, and more surface bodies with it. The
 /// cube and surfaces of `split_body_panel_sends_several_whole_surface_bodies`, and a bent sheet
 /// whose first face extended would halve the cube: picked whole, it cuts 437.5 and 562.5 mm³ off
-/// as its two faces do. The body being split and a solid are refused when picked, and on OK.
+/// as its two faces do. A solid picked whole cuts along its faces (#2588): `Corner` reaches 3 mm
+/// along x, 4 along y and 3 down into the cube, 36 mm³. The body being split is refused when
+/// picked, and on OK.
 #[test]
 fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     use crate::dialogs::{Kind, SPLIT_TOOL_BODIES};
@@ -5480,22 +5641,33 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
         switched.prepare_add_pick(&app.session, plane);
         switched.pick(&app.session, plane.clone());
     }
-    switched.pick(&app.session, Sel::Body { name: "Block".into() });
+    // The body it splits is refused as its own tool, which leaves the planes picked.
+    switched.pick(&app.session, Sel::Body { name: "Cube".into() });
     assert_eq!(switched.inputs[1].items, planes);
     switched.pick(&app.session, Sel::Body { name: "Bend".into() });
     assert_eq!(switched.inputs[1].items, [Sel::Body { name: "Bend".into() }]);
 
-    // The body it splits and a solid are refused, saying why, and the tool stays empty.
-    for (name, why) in
-        [("Cube", crate::tr!("ui.split_body.tool_body_itself").to_string()), ("Block", crate::tr!("ui.split_body.tool_body_solid", body = "Block"))]
-    {
-        let d = tool_pick(&mut app, name);
-        assert!(d.inputs[1].items.is_empty(), "{name}: {:?}", d.inputs[1].items);
-        assert_eq!(d.error.as_deref(), Some(why.as_str()), "{name}");
-        let mut forced = d.clone();
-        forced.inputs[1].items = vec![Sel::Body { name: name.into() }];
-        assert_eq!(apply_commands(&app, &forced).err(), Some(why), "{name} on OK");
-    }
+    // The body it splits is refused, saying why, and the tool stays empty.
+    let why = crate::tr!("ui.split_body.tool_body_itself").to_string();
+    let d = tool_pick(&mut app, "Cube");
+    assert!(d.inputs[1].items.is_empty(), "{:?}", d.inputs[1].items);
+    assert_eq!(d.error.as_deref(), Some(why.as_str()));
+    let mut forced = d.clone();
+    forced.inputs[1].items = vec![Sel::Body { name: "Cube".into() }];
+    assert_eq!(apply_commands(&app, &forced).err(), Some(why), "on OK");
+
+    // A solid picked whole cuts along its faces.
+    app.session
+        .execute("solid.box", &json!({"corner": [7, 6, 12], "length": 5, "width": 5, "height": 5, "operation": "new", "body_name": "Corner"}))
+        .unwrap();
+    let d = tool_pick(&mut app, "Corner");
+    assert_eq!((d.inputs[1].items.as_slice(), d.error.as_deref()), ([Sel::Body { name: "Corner".into() }].as_slice(), None));
+    let (command, p) = apply_commands(&app, &d).unwrap().remove(0);
+    assert_eq!((p["tool"]["body"].as_str(), p["tool_sheet"].as_str()), (Some("Corner"), Some("body")), "{p}");
+    app.session.execute(&command, &p).unwrap();
+    assert!(near(volumes(&app), &[36.0, 964.0]), "{:?}", volumes(&app));
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.undo", &json!({})).unwrap();
 
     // A bent sheet picked whole cuts with both its faces, whatever the Cut with choice says.
     let d = tool_pick(&mut app, "Bend");
@@ -5519,7 +5691,7 @@ fn split_body_panel_takes_a_whole_surface_body_as_its_tool() {
     let want = [80.0, 120.0, 120.0, 180.0, 200.0, 300.0];
     assert!(near(volumes(&app), &want), "{:?}", volumes(&app));
 
-    // Edited, it shows as a face of the tool with "Whole surface body" and the other bodies.
+    // Edited, it shows as a face of the tool with "Whole body" and the other bodies.
     app.edit_feature(split);
     let d = app.dialog.take().unwrap();
     assert!(matches!(d.kind, Kind::Split { sheet: 2, trim: false }));
@@ -9420,6 +9592,102 @@ fn feature_body_selection_guards_and_align_feature_picks() {
         crate::dialogs_align::world_motion(&app.session, &preview, &cmds).is_some(),
         "Align preview world_motion must work for body_features-only picks"
     );
+}
+
+/// Cell Grid UI wires mixed body and upstream feature target picks (`targets` + `target_features`),
+/// `dialogs_targets::sync` preserves feature-only Target Bodies picks across frames, and non-Coil
+/// primitives keep `BODIES` in Target Bodies so they never emit unsupported `target_features`.
+#[test]
+fn feature_body_selection_cell_grid_and_target_bodies_sync() {
+    let mut app = app_with(json!([
+        {"command": "solid.box", "params": {"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"}},
+        {"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Pad", "name": "PadBox"}},
+        {"command": "solid.pattern.rectangular", "params": {"bodies": ["Pad"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 15, "name": "PadPat"}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "GridSk"}},
+        {"command": "sketch.rectangle.two_point", "params": {"p0": [4, 4], "p1": [36, 36]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let pat_id = app.session.doc.find_feature("PadPat").unwrap().id;
+    let sketch_id = app.session.doc.find_feature("GridSk").unwrap().id;
+
+    // 1. Cell Grid accepts mixed Sel::Body + Sel::Feature, emits both, and restores both on Edit.
+    app.session.selection.clear();
+    app.start("solid.cell_grid");
+    {
+        let d = app.dialog.as_mut().unwrap();
+        assert_eq!(d.inputs[1].accept, crate::selection::BODY_OR_FEATURE, "Cell Grid Bodies must accept features");
+        d.inputs[0].items = vec![Sel::Profile { sketch: sketch_id, index: 0 }];
+        d.inputs[1].items = vec![Sel::Body { name: "Plate".into() }, Sel::Feature { id: pat_id }];
+    }
+    let cg_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cg_cmds[0].0, "solid.cell_grid");
+    assert_eq!(cg_cmds[0].1["targets"], json!(["Plate"]));
+    assert_eq!(cg_cmds[0].1["target_features"], json!([pat_id]));
+    let cg_reply = app.run(&cg_cmds[0].0, cg_cmds[0].1.clone()).unwrap();
+    let cg_id = cg_reply["feature"].as_u64().unwrap();
+    app.dialog = None;
+
+    let reopened_cg = crate::dialogs::for_feature(&app, cg_id, None).unwrap();
+    assert_eq!(
+        reopened_cg.inputs[1].items,
+        vec![Sel::Body { name: "Plate".into() }, Sel::Feature { id: pat_id }],
+        "Editing Cell Grid must restore both static targets and target_features"
+    );
+
+    // 2. Extrude Cut with a feature-only Target Bodies pick must keep the pick across `targets::sync`
+    //    and mark `picked_by_hand` true (never wiping `Sel::Feature` as if Target Bodies were empty).
+    app.session.selection.clear();
+    app.start("solid.extrude");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: sketch_id, index: 0 }];
+        if let crate::dialogs::Kind::Extrude { operation, auto_op, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+            *auto_op = false;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Target Bodies input");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE);
+        d.inputs[t_idx].items = vec![Sel::Feature { id: pat_id }];
+        // Sync multiple times (including after a profile/key change) and confirm the feature stays.
+        crate::dialogs::targets::sync(s, d);
+        assert_eq!(d.inputs[t_idx].items, vec![Sel::Feature { id: pat_id }]);
+        assert!(crate::dialogs::targets::picked_by_hand(&d.inputs, &d.auto_targets));
+    }
+    let ex_cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(ex_cmds[0].0, "solid.extrude");
+    assert!(ex_cmds[0].1.get("targets").is_none());
+    assert_eq!(ex_cmds[0].1["target_features"], json!([pat_id]));
+    app.dialog = None;
+
+    // 3. Non-Coil primitives keep `BODIES` in Target Bodies and never emit `target_features`;
+    //    Coil keeps `BODY_OR_FEATURE`.
+    app.start("solid.box");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Primitive { operation, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Box Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODIES, "Box must not offer feature picks yet");
+    }
+    app.dialog = None;
+
+    app.start("solid.coil");
+    {
+        let s = &app.session;
+        let d = app.dialog.as_mut().unwrap();
+        if let crate::dialogs::Kind::Primitive { operation, .. } = &mut d.kind {
+            *operation = crate::op_auto::CUT;
+        }
+        crate::dialogs::targets::sync(s, d);
+        let t_idx = d.inputs.iter().position(|i| i.label == crate::dialogs::targets::TARGETS).expect("Coil Target Bodies");
+        assert_eq!(d.inputs[t_idx].accept, crate::selection::BODY_OR_FEATURE, "Coil accepts target_features");
+    }
+    app.dialog = None;
 }
 
 /// Living Hinge and Split Body dialogs accept `Sel::Feature` picks in their dynamic body inputs,

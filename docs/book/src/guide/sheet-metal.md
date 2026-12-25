@@ -10,8 +10,10 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
   would make has no closed-form flat, so the flange is refused, naming the curve. Draw a contour's
   corners sharp: the rule gives every bend its radius. An arc between two lines whose inside radius
   is under about five thicknesses (DIN 6935's line, where the neutral fiber settles at mid-thickness)
-  is read as a corner drawn in: the lines run on to where they meet, which bends at the rule's radius,
-  and the flange says so. Any other arc is a roll that keeps its radius.
+  and which turns at most 150° is read as a corner drawn in: the lines run on to where they meet, which
+  bends at the rule's radius, and the flange says so, with how far the bend starts from where it was
+  drawn. Any other arc is a roll that keeps its radius. In a turn past 150° the arc sets how far apart
+  its two sides lie, so it stays as drawn.
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
@@ -651,8 +653,9 @@ drawing is the same part, only its units are different; the bend table's CSV sta
 ```
 
 `"bend_lines"` (default `true`) and `"markings"` (default `true`) keep or leave out the bend
-centre lines and the letters' contours with the bend notes — for a cutter that would cut or etch
-them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
+centre lines and the letters' contours with the notes of bends and formed beads — for a cutter that
+would cut or etch them. The notes beside hardware holes don't follow `"markings"`: they are written
+only when `"hardware_notes": true` asks for them. **Export DXF…** opens these options before the save picker, from the flat-pattern panel
 or the Sheet Metal ribbon. The choices apply to that export only.
 
 | Layer | Colour | Line | Holds |
@@ -662,7 +665,7 @@ or the Sheet Metal ribbon. The choices apply to that export only.
 | `TEXT` | 2 yellow | continuous | the letters that text cut through the sheet, with their counters; only with `"text": "cut"`, the default |
 | `ETCH` | 6 magenta | continuous | letters as single contours, to be marked and not cut: `"text": "etch"`, and always text machined to a depth |
 | `BEND_UP`, `BEND_DOWN` | 1 red, 5 blue | `DASHED` | the bend centre lines, by direction |
-| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line, only with `"bend_notes": true` |
+| `BEND_NOTES` | 8 grey | continuous | the note beside each bend line and formed bead, only with `"bend_notes": true` and not with `"markings": false` |
 | `POCKET_…` | 3 green | continuous | pockets, a layer for each depth (see below) |
 | `PERFORATION` | 3 green | continuous | the holes of a perforation field |
 | `HARDWARE` | 8 grey | continuous | the note beside each press-in hardware hole, `M3 nut` or `M4 stud 10 mm`, as high as `note_height`; only with `"hardware_notes": true`, and not with `"layers": "single"` |

@@ -36,6 +36,13 @@ fn no_errors(s: &Session) {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
 
+fn reopened_from(doc: &Value) -> Session {
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&doc.to_string()).unwrap());
+    t.refresh();
+    no_errors(&t);
+    t
+}
+
 fn reopened(s: &Session) -> Session {
     let mut t = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     t.refresh();
@@ -367,6 +374,103 @@ fn the_end_faces_of_a_pipe_take_a_sketch_that_follows_the_pipe() {
     assert!(end(&t).abs() < 1e-9);
     for name in ["SolidStart", "HollowStart", "HollowEnd"] {
         healthy(&t, name);
+    }
+}
+
+/// #19178: the flat ends of a coil, made with its own round section or from a sketch's profile,
+/// take a sketch that attaches by the end's history name and survives a save.
+#[test]
+fn the_ends_of_a_coil_take_a_sketch() {
+    use solidcraft_kernel::api::record::Vec3;
+    let mut s = crate::session();
+    // As in the report: 20 mm across, 5 turns of 4 mm, a round section of 2 mm. It starts at
+    // (10, 0, 0) and ends 20 mm above.
+    run(&mut s, "solid.coil", json!({"diameter": 20, "revolutions": 5, "pitch": 4, "section": "circular", "section_size": 2, "body_name": "Spring"}));
+    // A coil from a 1 mm square on the YZ plane, centred 18.5 mm off the axis: 3 turns of 8 mm.
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Groove"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [18, 1], "p1": [19, 2]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.coil", json!({"sketch": "Groove", "revolutions": 3, "pitch": 8, "operation": "new", "body_name": "Thread"}));
+    no_errors(&s);
+    let ends = [
+        ("SpringStart", ":start", Vec3::new(10., 0., 0.)),
+        ("SpringEnd", ":end", Vec3::new(10., 0., 20.)),
+        ("ThreadStart", ":start", Vec3::new(0., 18.5, 1.5)),
+        ("ThreadEnd", ":end", Vec3::new(0., 18.5, 25.5)),
+    ];
+    for (name, _, at) in ends {
+        sketch_on(&mut s, [at.x, at.y, at.z], name);
+    }
+    for (name, role, at) in ends {
+        let FaceAttachmentStatus::Healthy { plane, target, .. } = status(&s, name) else { panic!("{name}: {:?}", status(&s, name)) };
+        assert_eq!(target.certificate, Some(FaceCertificate::Lineage), "{name}");
+        assert!(target.name.ends_with(role), "{name}: {}", target.name);
+        assert!((at - plane.origin).dot(plane.normal()).abs() < 1e-9, "{name}: {plane:?}");
+    }
+    let t = reopened(&s);
+    for (name, ..) in ends {
+        healthy(&t, name);
+    }
+}
+
+/// A round on the edge of a coil's end, saved under the names builds before #19178 gave the
+/// coil's ends (`F1:face:<k>`, the face's number in the body the coil built) and opened again:
+/// the same edge is rounded.
+#[test]
+fn a_round_on_a_coil_saved_under_numbered_names_opens() {
+    let mut s = crate::session();
+    // A 4 mm square section 20 mm off the axis: its start's outer edge runs up x = 22 at y = 0.
+    run(&mut s, "solid.coil", json!({"diameter": 40, "revolutions": 1.5, "pitch": 8, "section": "square", "section_size": 4, "body_name": "Coil"}));
+    let names = solidcraft_doc::naming::face_names(&s.model.state().bodies[0]).to_vec();
+    let coil = names.iter().find(|name| name.ends_with(":start")).and_then(|name| name.split_once(':')).unwrap().0.to_string();
+    let mut renames: Vec<(String, String)> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| name.ends_with(":start") || name.ends_with(":end"))
+        .map(|(k, name)| (name.clone(), format!("{coil}:face:{k}")))
+        .collect();
+    assert_eq!(renames.len(), 2, "{names:?}");
+    renames.sort_by_key(|(name, _)| std::cmp::Reverse(name.len()));
+    run(&mut s, "solid.fillet", json!({"edges": [[22, 0, 0]], "radius": 0.5, "name": "Round"}));
+    no_errors(&s);
+    let measure = |s: &Session| solidcraft_kernel::measure(&s.model.state().bodies[0].body).unwrap();
+    let made = measure(&s);
+
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let round = doc["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Round").unwrap();
+    let edge = round["edge_names"][0].as_str().unwrap().to_string();
+    let old = renames.iter().fold(edge.clone(), |e, (name, old)| e.replace(name.as_str(), old));
+    assert!(old != edge && !old.contains(":start"), "{edge} -> {old}");
+    round["edge_names"][0] = json!(old);
+
+    let t = reopened_from(&doc);
+    let opened = measure(&t);
+    assert!((opened.volume - made.volume).abs() < 1e-6, "the same edge is rounded");
+    assert!((opened.centroid - made.centroid).len() < 1e-6, "{:?} is not {:?}", opened.centroid, made.centroid);
+}
+
+/// `coil-joined-and-cut-rounds-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: `Post`, a
+/// cylinder with a coil joined to it and a 0.5 mm round on an edge of the coil's start, and `Rod`,
+/// one with such a coil cut from it and a round on an edge of the cut's start. A joined or cut
+/// coil's faces are numbered by their places in the finished body (`F2:face:11|F2:face:9` is the
+/// first round's edge), which the coil alone can't give, so they keep those names: both rounds
+/// build again and the bodies are as they were saved (bherbruck on #34715).
+#[test]
+fn rounds_on_a_joined_and_a_cut_coil_saved_by_0_69_0_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/coil-joined-and-cut-rounds-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    };
+    let saved = volumes(&s);
+    assert_eq!(saved.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Post", "Rod"]);
+    let said = s.settle_recheck(true).join(" ");
+    no_errors(&s);
+    assert!(!said.contains("came out differently"), "{said}");
+    for ((name, was), (_, now)) in saved.iter().zip(volumes(&s)) {
+        assert!((now - was).abs() < 1e-6 * was, "{name}: {now} mm³, saved {was} mm³");
     }
 }
 

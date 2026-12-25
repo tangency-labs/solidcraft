@@ -583,8 +583,8 @@ pub struct FlangeParams {
     pub flip: Option<bool>,
     /// Contour: the open chain's lines and arcs (curve ids), 1 to 1000. Draw its corners sharp:
     /// each bends at the rule's radius. An arc between two lines, its inside radius under about
-    /// five thicknesses, is read as such a corner, drawn in; any other arc is a roll that keeps
-    /// its radius. An arc must meet the curves beside it tangentially.
+    /// five thicknesses and turning at most 150 degrees, is read as such a corner, drawn in; any
+    /// other arc is a roll that keeps its radius. An arc must meet the curves beside it tangentially.
     #[serde(default)]
     pub curves: Option<StringList>,
     /// Contour: how far the flange runs from the sketch plane, positive.
@@ -1573,11 +1573,12 @@ pub struct ExportDxfParams {
     /// is always on ETCH. Default: cut.
     #[serde(default)]
     pub text: Option<DxfTextParam>,
-    /// A note beside each bend line on layer BEND_NOTES, `B1 UP 90° R1`. Default: false.
+    /// A note beside each bend line, `B1 UP 90° R1`, and each formed bead, `BEAD UP D2 W10`, on
+    /// layer BEND_NOTES. Default: false.
     #[serde(default)]
     pub bend_notes: Option<bool>,
-    /// How high those notes' letters are, in mm. Default: 3; only a call with `bend_notes` uses
-    /// it, but a value out of range is refused either way.
+    /// How high the letters of `bend_notes` and `hardware_notes` are, in mm. Default: 3; a call
+    /// with neither doesn't use it, but a value out of range is refused either way.
     #[serde(default)]
     pub note_height: Option<DxfNoteHeight>,
     /// A note beside each press-in hardware hole on layer HARDWARE, `M3 nut`, as high as
@@ -1589,8 +1590,9 @@ pub struct ExportDxfParams {
     /// a cutter that would cut them.
     #[serde(default)]
     pub bend_lines: Option<bool>,
-    /// The markings: the letters' contours on TEXT/ETCH and the bend notes. Default: true; false
-    /// leaves them out, for a cutter that would etch them.
+    /// The markings: the letters' contours on TEXT/ETCH and the notes of bends and formed beads.
+    /// Default: true; false leaves them out, for a cutter that would etch them. The notes beside
+    /// hardware holes are asked for on their own (`hardware_notes`).
     #[serde(default)]
     pub markings: Option<bool>,
     /// roles: the layer for each role (and, with `hardware_notes`, layer HARDWARE).
