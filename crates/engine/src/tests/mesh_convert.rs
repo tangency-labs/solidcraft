@@ -2660,22 +2660,41 @@ fn a_sketch_on_a_folded_mesh_converted_by_0_69_1_stays_on_its_face() {
 fn a_sketch_on_a_folded_mesh_united_with_a_post_stays_on_its_face() {
     let side = Vec3::new(24., 15., 10.) * (240. / 901. + 0.5 / 901f64.sqrt());
     for (file, centre) in [("folded-pyramid-post-side-0.69.1.sc", side), ("folded-pyramid-post-base-0.69.1.sc", Vec3::new(0., 0., -0.5))] {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
-        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
-        run(&mut opened, "doc.open", json!({"path": path}));
-        let _ = opened.settle_recheck(true);
-        run(&mut opened, "edit.undo", json!({}));
-        assert_no_errors(&opened);
-        let m = run(&mut opened, "inspect.measure", json!({}));
-        let body = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{file}: {m}"));
-        let united = body("pfirst");
-        assert_eq!(united["faces"], 15, "{file}: {united}");
-        assert!(rel(united["volume_mm3"].as_f64().unwrap(), 60. + 0.64 * (10. - 3.06)) < 1e-9, "{file}: {united}");
-        let block = body("Body1");
-        assert!(rel(block["volume_mm3"].as_f64().unwrap(), 0.04) < 1e-9, "{file}: {block}");
-        for (at, expected) in block["center_of_mass"].as_array().unwrap().iter().zip([centre.x, centre.y, centre.z]) {
-            assert!((at.as_f64().unwrap() - expected).abs() < 1e-9, "{file}: {block}");
-        }
+        assert_block_on_the_pyramid_with_a_post(file, centre);
+    }
+}
+
+/// `folded-pyramid-post-side-0.72.0.sc` and `folded-pyramid-post-wall-0.72.0.sc`, saved by the 0.72.0
+/// release CLI: the same mesh, with the same block on that side, or on the post's wall y = 4.6 at the
+/// point of its plane nearest the origin. 0.72.0 united the two parts, both sides of the fold kept,
+/// into one solid of 16 faces and named them by their places in it, not by the mesh's facets. The
+/// saved names still find the same faces of the 15 there are now.
+#[test]
+fn a_sketch_on_a_folded_mesh_united_with_a_post_by_0_72_0_stays_on_its_face() {
+    let side = Vec3::new(24., 15., 10.) * (240. / 901. + 0.5 / 901f64.sqrt());
+    for (file, centre) in [("folded-pyramid-post-side-0.72.0.sc", side), ("folded-pyramid-post-wall-0.72.0.sc", Vec3::new(0., 4.1, 0.))] {
+        assert_block_on_the_pyramid_with_a_post(file, centre);
+    }
+}
+
+/// The saved design `file` rebuilt: the pyramid and its post are one solid, and the block on it has its
+/// centre at `centre`.
+fn assert_block_on_the_pyramid_with_a_post(file: &str, centre: Vec3) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let _ = opened.settle_recheck(true);
+    run(&mut opened, "edit.undo", json!({}));
+    assert_no_errors(&opened);
+    let m = run(&mut opened, "inspect.measure", json!({}));
+    let body = |name: &str| m["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name).unwrap_or_else(|| panic!("{file}: {m}"));
+    let united = body("pfirst");
+    assert_eq!(united["faces"], 15, "{file}: {united}");
+    assert!(rel(united["volume_mm3"].as_f64().unwrap(), 60. + 0.64 * (10. - 3.06)) < 1e-9, "{file}: {united}");
+    let block = body("Body1");
+    assert!(rel(block["volume_mm3"].as_f64().unwrap(), 0.04) < 1e-9, "{file}: {block}");
+    for (at, expected) in block["center_of_mass"].as_array().unwrap().iter().zip([centre.x, centre.y, centre.z]) {
+        assert!((at.as_f64().unwrap() - expected).abs() < 1e-9, "{file}: {block}");
     }
 }
 
