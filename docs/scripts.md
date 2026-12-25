@@ -98,6 +98,11 @@ Press-in hardware in a sheet metal body that came out the same has a line of its
 changed, such as a stud's or a standoff's. That line gives both lengths instead of volumes, and ends with
 "it is shown as rebuilt".
 
+A sketch the rebuild has somewhere else, or no longer solves, has a line too, with how far its points or
+radii moved at most. It ends the same way. A design with no body keeps no model: there only sketches with
+a line or circle tangent to a spline, conic or ellipse are compared, with the design an older version
+stored, and the line is on stderr alone.
+
 The JSON report of `run` and `eval` has the same lines in `rebuilt_differently`, a list that is there
 only when something differs. When `run --results` prints a plain list of results (without `--timings` or
 `--profile`, and with no failed step), the list has no room for it: read stderr there. The exit status
