@@ -25,7 +25,7 @@
     "update.quit_leave_them": "Dejarlos en marcha",
     "update.running_busy": "{count} programas de SolidCraft en funcionamiento",
     "update.running_busy_one": "1 programa de SolidCraft en funcionamiento",
-    "update.running_quick_look": "{count} extensiones de Vista Previa rápida",
-    "update.running_quick_look_one": "1 extensión de Vista Previa rápida"
+    "update.running_quick_look": "{count} extensiones de Vista rápida",
+    "update.running_quick_look_one": "1 extensión de Vista rápida"
   }
 }
