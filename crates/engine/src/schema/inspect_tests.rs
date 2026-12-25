@@ -7,7 +7,8 @@ use super::{
     BodyFeaturesParams, BodyListParams, ClassifyPointsParams, ClassifyPointsResult, ColoredComponentsParams, ColoredComponentsResult, CommandEntry,
     CommandsParams, DescribeParams, DistanceToBodyParams, DistanceToBodyResult, DocInfoParams, DocInfoResult, DocumentInspectParams,
     DocumentInspectResult, DocumentRevisionParams, MaterialAssignParams, MaterialAssignResult, MaterialListParams, MaterialListResult, MeasureParams,
-    MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelThreads, ModelThreadsParams, RevisionResult, SketchInspectParams, SketchInspected,
+    MeasureResult, ModelBodyFeatures, ModelEdges, ModelFaces, ModelSection, ModelSectionParams, ModelThreads, ModelThreadsParams, RevisionResult,
+    SketchInspectParams, SketchInspected,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
@@ -17,6 +18,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DescribeParams>(), &["command"]);
     assert_keys(input_schema_for::<BodyListParams>(), &["body"]);
+    assert_keys(input_schema_for::<ModelSectionParams>(), &["body", "offset_mm", "plane", "tolerance_mm"]);
     assert_keys(input_schema_for::<ClassifyPointsParams>(), &["body", "face", "points"]);
     assert_keys(input_schema_for::<DistanceToBodyParams>(), &["body", "points"]);
     assert_keys(input_schema_for::<ModelThreadsParams>(), &[]);
@@ -1615,6 +1617,146 @@ fn distance_to_body_refuses_mesh_and_open_surface_bodies() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.patch", json!({"sketch":"S", "body_name":"Sheet"}));
     assert!(matches!(s.execute(id, &json!({"body":"Sheet", "points":[[1,1,1]]})), Err(crate::EngineError::BadParams { .. })));
+}
+
+/// #26375 item 3: `model.section` returns exact closed outer and hole loops in plane coordinates
+/// for boxes, holes, cylinders, flush faces, misses, explicit planes, construction planes and
+/// placed component occurrences without modifying the design.
+#[test]
+fn model_section_returns_exact_loops_holes_and_empty_misses_without_editing() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut s, "solid.box", json!({"length":20, "width":10, "height":12, "body_name":"Clamp"}));
+    run(&mut s, "solid.cylinder", json!({"radius":3, "height":12, "base":[10,5,0], "operation":"cut", "targets":["Clamp"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":6, "height":10, "base":[40,0,0], "body_name":"Pin"}));
+    run(&mut s, "construct.plane.offset", json!({"base":"XY", "offset":6, "name":"CutHeight"}));
+    let before = s.doc.clone();
+    let revision = s.design_token();
+    let id = "model.section";
+
+    // Box with through-hole cut at Z = 6 mm via offset_mm: 1 region with 4-line rectangle outer and 1 circular hole.
+    let r = run(&mut s, id, json!({"body":"Clamp", "plane":"XY", "offset_mm":6.0}));
+    matches::<ModelSection>(id, &r, false);
+    assert_eq!(r["body"], "Clamp");
+    assert_eq!(r["plane"]["origin"], json!([0.0, 0.0, 6.0]));
+    assert_eq!(r["plane"]["x_dir"], json!([1.0, 0.0, 0.0]));
+    assert_eq!(r["plane"]["y_dir"], json!([0.0, 1.0, 0.0]));
+    assert_eq!(r["plane"]["normal"], json!([0.0, 0.0, 1.0]));
+    let regions = r["regions"].as_array().unwrap();
+    assert_eq!(regions.len(), 1, "{r}");
+    let outer = regions[0]["outer"].as_array().unwrap();
+    assert_eq!(outer.len(), 4, "rectangular outer loop has 4 lines: {r}");
+    assert!(outer.iter().all(|seg| seg["type"] == "line"), "{r}");
+    let mut xs = Vec::new();
+    let mut ys = Vec::new();
+    for seg in outer {
+        for key in ["a", "b"] {
+            xs.push(num(&seg[key][0]));
+            ys.push(num(&seg[key][1]));
+        }
+    }
+    let min_x = xs.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_x = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let min_y = ys.iter().copied().fold(f64::INFINITY, f64::min);
+    let max_y = ys.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_x - 0.0).abs() < 1e-4 && (max_x - 20.0).abs() < 1e-4, "{r}");
+    assert!((min_y - 0.0).abs() < 1e-4 && (max_y - 10.0).abs() < 1e-4, "{r}");
+
+    let holes = regions[0]["holes"].as_array().unwrap();
+    assert_eq!(holes.len(), 1, "through-hole yields 1 hole loop: {r}");
+    let hole = holes[0].as_array().unwrap();
+    assert!(hole.iter().all(|seg| seg["type"] == "arc"), "circular hole is exact arc(s): {r}");
+    let hole_sweep: f64 = hole.iter().map(|seg| num(&seg["sweep_rad"])).sum();
+    assert!((hole_sweep + std::f64::consts::TAU).abs() < 1e-4, "hole loop runs clockwise (-2pi), got {hole_sweep}: {r}");
+    assert!((num(&hole[0]["radius"]) - 3.0).abs() < 1e-4, "{r}");
+    assert!((num(&hole[0]["center"][0]) - 10.0).abs() < 1e-4 && (num(&hole[0]["center"][1]) - 5.0).abs() < 1e-4, "{r}");
+
+    // Named construction plane at Z = 6 mm gives the same section.
+    let by_name = run(&mut s, id, json!({"body":"Clamp", "plane":"CutHeight"}));
+    matches::<ModelSection>(id, &by_name, false);
+    assert_eq!(by_name["plane"]["origin"], json!([0.0, 0.0, 6.0]));
+    assert_eq!(by_name["regions"].as_array().map(Vec::len), Some(1));
+
+    // Cylinder cut at Z = 5 mm gives one counter-clockwise circular outer loop of radius 6 mm.
+    let cyl = run(&mut s, id, json!({"body":"Pin", "plane":{"origin":[0, 0, 5], "normal":[0, 0, 1]}}));
+    matches::<ModelSection>(id, &cyl, false);
+    let cyl_outer = cyl["regions"][0]["outer"].as_array().unwrap();
+    assert!(cyl_outer.iter().all(|seg| seg["type"] == "arc"), "{cyl}");
+    let cyl_sweep: f64 = cyl_outer.iter().map(|seg| num(&seg["sweep_rad"])).sum();
+    assert!((cyl_sweep - std::f64::consts::TAU).abs() < 1e-4, "outer circle runs CCW (+2pi), got {cyl_sweep}: {cyl}");
+    assert!((num(&cyl_outer[0]["radius"]) - 6.0).abs() < 1e-4, "{cyl}");
+
+    // Plane flush with the top face (Z = 12 mm) still reads the exact face region.
+    let flush = run(&mut s, id, json!({"body":"Clamp", "plane":"XY", "offset_mm":12.0}));
+    matches::<ModelSection>(id, &flush, false);
+    assert_eq!(flush["regions"].as_array().map(Vec::len), Some(1));
+
+    // Plane missing the body (Z = 50 mm above a 12 mm clamp) returns empty regions, not an error.
+    let miss = run(&mut s, id, json!({"body":"Clamp", "plane":"XY", "offset_mm":50.0}));
+    matches::<ModelSection>(id, &miss, false);
+    assert_eq!(miss["regions"].as_array().map(Vec::len), Some(0), "{miss}");
+
+    // Read-only: document and revision token are completely unchanged.
+    assert_eq!(s.doc, before);
+    assert_eq!(s.design_token(), revision);
+}
+
+#[test]
+fn model_section_uses_placed_occurrence_world_coordinates() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    let part = run(&mut s, "component.create", json!({"name":"ClampPart", "grounded":false}));
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Jaw"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    run(&mut s, "occurrence.copy", json!({"component":part["component"], "translate":[50, 20, 30]}));
+    let copy_name = "Jaw (ClampPart:2)";
+    // At Z = 5 mm the moved copy (Z in 30..40) is missed.
+    let missed = run(&mut s, "model.section", json!({"body":copy_name, "plane":"XY", "offset_mm":5.0}));
+    assert_eq!(missed["regions"].as_array().map(Vec::len), Some(0), "{missed}");
+    // At Z = 35 mm the moved copy is cut at X in [50, 60], Y in [20, 30].
+    let hit = run(&mut s, "model.section", json!({"body":copy_name, "plane":"XY", "offset_mm":35.0}));
+    matches::<ModelSection>("model.section", &hit, false);
+    let outer = hit["regions"][0]["outer"].as_array().unwrap();
+    assert_eq!(outer.len(), 4, "{hit}");
+    let min_x = outer.iter().map(|seg| num(&seg["a"][0]).min(num(&seg["b"][0]))).fold(f64::INFINITY, f64::min);
+    let max_x = outer.iter().map(|seg| num(&seg["a"][0]).max(num(&seg["b"][0]))).fold(f64::NEG_INFINITY, f64::max);
+    assert!((min_x - 50.0).abs() < 1e-4 && (max_x - 60.0).abs() < 1e-4, "{hit}");
+}
+
+#[test]
+fn model_section_refuses_mesh_and_hostile_inputs_in_every_mode() {
+    let id = "model.section";
+    let mut mesh_session = mesh_box_session();
+    assert!(matches!(mesh_session.execute(id, &json!({"body":"Mesh", "plane":"XY"})), Err(crate::EngineError::BadParams { .. })));
+
+    let bad_inputs = [
+        json!({}),
+        json!({"body": "", "plane": "XY"}),
+        json!({"body": "Nope", "plane": "XY"}),
+        json!({"body": "Block", "plane": "NoSuchPlane"}),
+        json!({"body": "Block", "plane": {"origin": [0, 0, 0], "normal": [0, 0, 0]}}),
+        json!({"body": "Block", "plane": "XY", "offset_mm": "5"}),
+        json!({"body": "Block", "plane": "XY", "offset_mm": 1e12}),
+        json!({"body": "Block", "plane": "XY", "tolerance_mm": 0.0}),
+        json!({"body": "Block", "plane": "XY", "tolerance_mm": -0.01}),
+        json!({"body": "Block", "plane": "XY", "tolerance_mm": 2.0}),
+        json!({"body": "Block", "plane": "XY", "tolerance_mm": null}),
+    ];
+    for mode in [ParamCheck::Off, ParamCheck::Warn, ParamCheck::Strict] {
+        let mut s = Session { param_check: mode, ..Session::default() };
+        run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+        for params in &bad_inputs {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| s.execute(id, params)));
+            assert!(result.is_ok(), "panicked in {mode:?} on {params}");
+            assert!(matches!(result.unwrap(), Err(crate::EngineError::BadParams { .. })), "{mode:?}: {params}");
+        }
+    }
+    // Unknown key warns in Warn mode and refuses in Strict mode.
+    let mut warn = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    run(&mut warn, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    let warned = run(&mut warn, id, json!({"body":"Block", "plane":"XY", "offset_mm":5.0, "extra":1}));
+    assert!(warned.get("param_warnings").is_some(), "{warned}");
+    let mut strict = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    run(&mut strict, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    assert!(matches!(strict.execute(id, &json!({"body":"Block", "plane":"XY", "extra":1})), Err(crate::EngineError::BadParams { .. })));
 }
 
 /// An assembly inventory lists placements, not just definitions (#21797). The three boxes'
