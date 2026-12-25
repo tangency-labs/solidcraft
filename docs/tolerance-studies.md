@@ -45,3 +45,53 @@ A refusal names the row, counted from 0, and its name:
 
 [`inspect.tolerance_stack`](tolerance-stacks.md) remains for chains with coatings, statistics and
 links to design parameters or drawing dimensions.
+
+## Solving for one variable
+
+`tolerance.study.solve` takes the same study and finds one variable from a closing dimension's
+requirement, in the worst case. It changes nothing: the answer is a reply, never a study's new value.
+Add `solve` to the request:
+
+| `find` | Answers | What counts of the variable itself |
+|---|---|---|
+| `setting` | the one nominal value that serves every assembly | its tolerance |
+| `travel` | the shortest way it must adjust when it is set anew in each assembly | its tolerance, as the setting error |
+| `tolerance` | how far it may deviate | its nominal value |
+
+A shim closes a gap of 0.40 to 0.60 mm, 0.15 to 0.35 mm must stay, and three shims are in stock:
+
+```json
+{
+  "variables": [
+    {"name": "Gap", "nominal": 0.5, "tolerance": 0.1},
+    {"name": "Shim", "nominal": 0, "tolerance": 0}
+  ],
+  "closing_dimensions": [
+    {
+      "name": "Play",
+      "equation": {
+        "kind": "linear",
+        "terms": [{"variable": "Gap"}, {"variable": "Shim", "coefficient": -1}]
+      },
+      "requirement": {"min": 0.15, "max": 0.35}
+    }
+  ],
+  "solve": {
+    "find": "setting",
+    "variable": "Shim",
+    "available": {"kind": "list", "values": [0.2, 0.25, 0.3]}
+  }
+}
+```
+
+Only 0.25 mm works, and only when it is exact: with ±0.01 mm on the shim `possible` is false and
+`misses_by` is 0.01. `{"kind": "steps", "from": 0.2, "to": 0.3, "step": 0.05}` tries the same three.
+
+- **`misses_by`** is how far the best answer still passes the requirement on its worse side. A gap of
+  0.50 ±0.40 mm that must stay in 0.20 to 0.80 mm misses it by 0.10 mm, whatever its nominal value.
+- **`travel`** ends where the requirement is just met in the two extreme assemblies. A real adjuster
+  needs some reserve on top.
+- **`tolerance`** gives `plus` and `minus` with their signs and the smaller of them as `symmetric`.
+  When none is possible, `fits_when_moved` says whether another nominal value would leave some.
+- **`closing_dimension`** names the one to solve when the study has several. The others are not
+  checked with the answer; put it into the study and evaluate that.

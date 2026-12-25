@@ -6,6 +6,8 @@
 //! carry a [`Requirement`]. [`evaluate`] gives each closing dimension's nominal value and worst
 //! case, checks both limits of its requirement and names the variables behind each violated one.
 //!
+//! [`solve`] turns the question round and finds one variable from the requirement.
+//!
 //! Every length is in mm. Variables are named by their index here; names are for messages.
 //!
 //! # Adding to a study
@@ -28,6 +30,7 @@ pub mod equation;
 mod limits;
 mod refusal;
 mod requirement;
+pub mod solve;
 mod variable;
 
 pub use closing::{Closing, ClosingDimension, ClosingResult, Influence};
