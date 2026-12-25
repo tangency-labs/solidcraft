@@ -7,9 +7,22 @@ fn main() {
         println!("cargo::warning=package inputs: {error}");
         std::process::exit(1);
     }
-    // Only a local rebuild that passed the saved-model comparison depends on this code.
-    // Keep it separate from the modelling source in crates/io/build.rs.
-    println!("cargo::rerun-if-changed=src/cmd/open_saved_model.rs");
-    let comparison = include_str!("src/cmd/open_saved_model.rs").replace("\r\n", "\n");
-    println!("cargo::rustc-env=SOLIDCRAFT_OPEN_COMPARISON={:x}", Sha256::digest(comparison));
+    // The code deciding whether to keep a saved body or accept its rebuild is separate
+    // from the modelling source in crates/io/build.rs. Include the comparison and the
+    // modules that settle kept bodies, piece names and saved geometry around it.
+    let mut comparison = Sha256::new();
+    for (path, source) in [
+        ("src/cmd/open_saved_model.rs", include_str!("src/cmd/open_saved_model.rs")),
+        ("src/cmd/kept_body.rs", include_str!("src/cmd/kept_body.rs")),
+        ("src/cmd/piece_names.rs", include_str!("src/cmd/piece_names.rs")),
+        ("src/cmd/remove_history.rs", include_str!("src/cmd/remove_history.rs")),
+    ] {
+        println!("cargo::rerun-if-changed={path}");
+        comparison.update(path.as_bytes());
+        comparison.update([0]);
+        let source = source.replace("\r\n", "\n");
+        comparison.update((source.len() as u64).to_le_bytes());
+        comparison.update(source.as_bytes());
+    }
+    println!("cargo::rustc-env=SOLIDCRAFT_OPEN_COMPARISON={:x}", comparison.finalize());
 }

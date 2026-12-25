@@ -13868,12 +13868,21 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name), path).unwrap();
         let file = solidcraft_io::read_design_file_once(path, None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         let rebuilt = Session::opened(file.doc, None);
-        // Seed the old entry with this build's model, under the original content digest.
+        // Seed pre-versioned and earlier-comparison entries with this build's model.
         let cache = import_cache().unwrap().within(OPENED_DESIGNS);
-        let key = solidcraft_io::ImportCache::design_key(file.content.as_deref().unwrap(), path);
-        cache.write(&key, &rebuilt.doc, &rebuilt.model.saved(&rebuilt.doc).unwrap(), &json!({})).unwrap();
-        let (_, current) = cache.read_design(&key).unwrap();
-        assert!(current, "the kept model is current by modelling source");
+        let content = file.content.as_deref().unwrap();
+        let earlier = format!("compared:{}:{content}", "0".repeat(64));
+        let saved = rebuilt.model.saved(&rebuilt.doc).unwrap();
+        for content in [content, &earlier] {
+            let key = solidcraft_io::ImportCache::design_key(content, path);
+            cache.write(&key, &rebuilt.doc, &saved, &json!({})).unwrap();
+            let (_, current) = cache.read_design(&key).unwrap();
+            assert!(current, "the kept model is current by modelling source");
+        }
+        let current = super::read_design(&mut Session::default(), path, false, false).unwrap().0.content.unwrap();
+        assert_eq!(current, format!("compared:{}:{content}", env!("SOLIDCRAFT_OPEN_COMPARISON")));
+        let key = solidcraft_io::ImportCache::design_key(&current, path);
+        assert!(cache.read_design(&key).is_none(), "the earlier comparison must not satisfy this one");
 
         let params = json!({"path": path});
         let mut opened = Session::default();
