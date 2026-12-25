@@ -1,0 +1,1 @@
+blend: a curved face moved by a blend beside a flat face that stays ends on the side of their old edge it moves to, as Offset Face now does (#40027)

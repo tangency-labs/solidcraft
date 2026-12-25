@@ -535,7 +535,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   another is cut there is no offset of the edge (a piece of the intersection that a periodic
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
-  by that curve.
+  by that curve. Beside a plane that a local operation keeps, a curved face moved along its
+  normal carries their edge across the plane one way only, so a curve on the other side of the old
+  edge is no candidate, however near (`way_across_kept_plane`): a plane meets a wall with a groove
+  beside it on both sides of the groove. Where only such a curve is found, the move is refused
+  (`OffsetFailure::FacesApart`).
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image

@@ -53,6 +53,9 @@
 //!   face's side. Two curved faces require a proved unique physical component
 //!   ([`unique_cone_meeting`]); otherwise they are refused explicitly before SSI.
 //!   Midpoint distance cannot identify a retained curved branch.
+//! - **A curved face moved beside a kept plane (solidcraft#40027).** The edge runs across the
+//!   plane one way as the face moves, so a branch on the other side of the old edge is another
+//!   one, however near (`way_across_kept_plane`, `lies_the_other_way`).
 //! - **Four faces at a vertex (WR-666, the only path).** The fork's
 //!   tangency-labs/smlib@2e1bb8c: the tangency
 //!   tolerance is half a degree, `trim_extended_edge` keeps a near-tangent trim point where
@@ -668,7 +671,8 @@ fn ignore_soft<T>(r: Result<T>) -> Result<Option<T>> {
 }
 
 /// A trim miss can leave an edge for the later merge. A failed proof of which
-/// branch to retain cannot: preserve its reason before the unmated-edge path. Nor can a
+/// branch to retain cannot, nor an edge whose faces meet only on another branch: preserve its
+/// reason before the unmated-edge path. Nor can a
 /// defect (the kernel's fault, [`SolidError::is_defect`]): it is passed on with its reason,
 /// never read as an edge that does not mate.
 fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
@@ -678,6 +682,7 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
                 e.failure().map(|f| &f.reason),
                 Some(Reason::Offset(
                     OffsetFailure::ExactCurveUncut
+                        | OffsetFailure::FacesApart { .. }
                         | OffsetFailure::TangentBranchUncertified
                         | OffsetFailure::PeriodicBranchAmbiguous
                 ))
@@ -9751,6 +9756,109 @@ impl OffsetGeometryCreation {
         }
     }
 
+    /// Not upstream (solidcraft#40027): where a local operation moves the curved face of one of
+    /// `uses` along its normal beside a plane it keeps, the middle of their edge and the
+    /// direction in that plane, across the edge, in which the edge goes.
+    ///
+    /// Between the old surface and the new one lie the surfaces at every distance between, and
+    /// the edge's offset is the curve the plane's section with them runs through from the old
+    /// edge. That curve moves across the plane at the distance's rate over the sine of the angle
+    /// between the faces, which is never 0, so it never turns back: it ends on the side it
+    /// starts to. The side is read off the first step: `w` from the edge to the new surface (its
+    /// nearest point of `after`) runs along the moved face's normal, and the edge goes to the
+    /// side of the kept face's binormal that `w` leans to.
+    ///
+    /// `None` where neither or both faces move, for any other pair of surfaces, where `w` is no
+    /// step along the normal at the edge (the face moved another way, or another part of it is
+    /// nearer) or is square to the plane, all to `sine`, and where a step fails, but for a
+    /// cancelled or unported call.
+    fn way_across_kept_plane<O: ClassObject>(
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        executive: &impl OffsetExecutive<O>,
+        edge: O,
+        uses: [O; 2],
+        after: [(O, &Extent2d); 2],
+        sine: f64,
+    ) -> Result<Option<(Point3, Vec3)>> {
+        let mut read = || -> Result<Option<(Point3, Vec3)>> {
+            let [first, second] = uses;
+            let (Some(first_face), Some(second_face)) =
+                (brep.edgeuse_face(first)?, brep.edgeuse_face(second)?)
+            else {
+                return Ok(None);
+            };
+            let [first_after, second_after] = after;
+            let (kept, moved, (plane, _), (surface, domain)) = match (
+                executive.moves_face_surface(first_face),
+                executive.moves_face_surface(second_face),
+            ) {
+                (false, true) => (first, second, first_after, second_after),
+                (true, false) => (second, first, second_after, first_after),
+                _ => return Ok(None),
+            };
+            let flat = |s: &Surface| matches!(s.kind(), SurfaceKind::Plane(_));
+            if !flat(surface_of(brep, plane)?) || flat(surface_of(brep, surface)?) {
+                return Ok(None);
+            }
+            let at = edgeuse_normalized_evaluate(k, brep, kept, 0.5, false, false, true)?;
+            let options = DropPointOptions::default();
+            let new = surface_of(brep, surface)?;
+            let on = new.drop_point::<NoObject>(k, at, domain, &options)?;
+            if !on.success {
+                return Ok(None);
+            }
+            let step = new.evaluate_point(k, on.result_uv)? - at;
+            let size = step.length();
+            let tolerance = brep.edge_tolerance(edge)?.max(brep.brep_tolerance(edge)?);
+            if size.is_nan() || size <= tolerance {
+                return Ok(None);
+            }
+            let into_moved = brep.edgeuse_middle_binormal(k, moved)?;
+            let into_kept = brep.edgeuse_middle_binormal(k, kept)?;
+            let (along, side) = (step.dot(into_moved) / size, step.dot(into_kept) / size);
+            Ok((along.abs() <= sine && side.abs() > sine).then(|| (at, into_kept * side.signum())))
+        };
+        match read() {
+            Err(e) if e.is_unported_or_cancelled() => Err(e),
+            Err(_) => Ok(None),
+            found => found,
+        }
+    }
+
+    /// Whether `curve` passes the edge's middle `at` on the side away from `way`
+    /// ([`Self::way_across_kept_plane`]), by more than `tol`. `false` where its point nearest
+    /// `at` is an open curve's end: it does not pass the middle, and its side is not told.
+    ///
+    /// # Errors
+    ///
+    /// Those of the drop and the evaluations.
+    fn lies_the_other_way(
+        k: &Kernel,
+        curve: &Curve,
+        (at, way): (Point3, Vec3),
+        tol: f64,
+    ) -> Result<bool> {
+        let whole = curve.natural_interval();
+        let on = curve.drop_point(k, &whole, at, None, tol, None, SolverOperation::Minimize)?;
+        if !on.success {
+            return Ok(false);
+        }
+        let point = curve.evaluate_point(k, on.parameter)?;
+        if (point - at).dot(way) >= -tol {
+            return Ok(false);
+        }
+        if curve.is_closed(k, &whole, tol)? {
+            return Ok(true);
+        }
+        for end in [whole.min(), whole.max()] {
+            if distance(curve.evaluate_point(k, end)?, point) <= tol {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// `MateEdges(ctx, exec, pEdgeuse, pOtherEdgeuse, pOffsetEdgeuse,
     /// pOtherOffsetEdgeuse, eMarkType)`: mates two offset edge uses by extending their
     /// faces' surfaces and intersecting them (at a quarter of the B-rep tolerance, 20
@@ -9763,7 +9871,9 @@ impl OffsetGeometryCreation {
     /// surface, cross in a local operation (`OffsetExecutive::crosses_at`), only the curves
     /// on the curved face's side of the edge are candidates; where they are two cylinders on
     /// parallel axes, one of them moved, those on the kept face's side
-    /// ([`Self::kept_cylinder_use`]).
+    /// ([`Self::kept_cylinder_use`]). At an edge between a plane that stays and a curved face
+    /// that moves, no curve on the side of the old edge the edge can't go to is a candidate
+    /// ([`Self::way_across_kept_plane`]).
     /// A disappearing periodic seam instead requires the unique branch incident
     /// to its already mated opposite boundary; midpoint distance does not select it.
     ///
@@ -9780,6 +9890,8 @@ impl OffsetGeometryCreation {
     /// where the only curves that can be trimmed stop at a node short of the edge's end
     /// ([`Self::stops_where_another_goes_on`]) or bend the other way than the edge
     /// ([`bends_the_other_way`]);
+    /// [`OffsetFailure::FacesApart`] where a moved curved face meets the kept plane beside it only
+    /// on the wrong side of the old edge;
     /// [`OffsetFailure::PeriodicBranchAmbiguous`] where multiple SSI branches claim
     /// the same periodic boundary event;
     /// when no intersection curve can be trimmed ([`OffsetFailure::TangentEndOffCurve`]
@@ -9931,6 +10043,21 @@ impl OffsetGeometryCreation {
 
         let (ext_surface1, domain1) = executive.get_create_extended_surface(k, brep, surf1)?;
         let (ext_surface2, domain2) = executive.get_create_extended_surface(k, brep, surf2)?;
+        // (solidcraft#40027) a plane can meet a moved wall on both sides of the old edge, as at a
+        // groove beside a flat end, and the nearer meeting need not be the edge's
+        let way = if crossing_tangent {
+            None
+        } else {
+            Self::way_across_kept_plane(
+                k,
+                brep,
+                executive,
+                edge,
+                [edgeuse, other_edgeuse],
+                [(ext_surface1, &domain1), (ext_surface2, &domain2)],
+                det::sin(self.tangency_tol_radians().abs().min(PI / 2.0)),
+            )?
+        };
 
         // locals for surf/surf intersection
         let ssi_tol = brep.brep_tolerance(edge)? / 4.0;
@@ -10077,6 +10204,8 @@ impl OffsetGeometryCreation {
         let mut off_curve: Option<SolidError> = None;
         // (#36869) a curve was no candidate because it is on another branch, or half of one
         let mut other_branch = false;
+        // (solidcraft#40027) a curve was no candidate because it is on the wrong side of the edge
+        let mut other_side = false;
         let mut min_dist = BIG_DOUBLE;
         // (not upstream) the chosen curve's trim points that no neighbour gave
         let mut min_dropped = usize::MAX;
@@ -10201,6 +10330,15 @@ impl OffsetGeometryCreation {
                         curve.evaluate_point(k, my_trim.interval.evaluate(0.5))?
                     };
                     ((sample_pnt - orig_mid).dot(into_curved) > 0.0).then_some(my_trim)
+                }
+                (my_trim, _) => my_trim,
+            };
+            let my_trim = match (my_trim, way) {
+                (Some(_), Some(way))
+                    if Self::lies_the_other_way(k, curve_of(brep, c3)?, way, ssi_tol)? =>
+                {
+                    other_side = true;
+                    None
                 }
                 (my_trim, _) => my_trim,
             };
@@ -10374,6 +10512,14 @@ impl OffsetGeometryCreation {
         let Some((curve_3d_found, uv_curve1_found, uv_curve2_found)) = min_curve else {
             if other_branch {
                 return Err(failed(OP_MATE, OffsetFailure::TangentBranchUncertified));
+            }
+            if other_side {
+                let face = brep.edgeuse_face(edgeuse)?;
+                if let Some((_, EntityRef::Face(face))) =
+                    face.and_then(|face| brep.topology_entity(face))
+                {
+                    return Err(failed(OP_MATE, OffsetFailure::FacesApart { face }));
+                }
             }
             return Err(
                 off_curve.unwrap_or_else(|| failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed))
@@ -12843,6 +12989,11 @@ mod tests {
             mating_result::<()>(Err(failed(OP_MATE, OffsetFailure::ExtendedEdgeUntrimmed)))
                 .unwrap(),
             None
+        );
+        // (solidcraft#40027) faces that meet only on another branch are refused, not merged later
+        let face = FaceId::from_index(0);
+        assert!(
+            mating_result::<()>(Err(failed(OP_MATE, OffsetFailure::FacesApart { face }))).is_err()
         );
         // a defect is passed on, never read as an edge that does not mate
         let defect =
