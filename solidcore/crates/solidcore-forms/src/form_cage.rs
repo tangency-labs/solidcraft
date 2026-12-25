@@ -548,6 +548,19 @@ pub fn offset_aims(
         ));
     }
     let areas = face_areas(points, faces)?;
+    // A sum of vector areas gives a direction once it is longer than the 1e-9 [`unit`] takes,
+    // scaled down with the faces where the largest is smaller than 1: so a sheet of small faces,
+    // subdivided, keeps its normals and mitres.
+    let least = 1e-9
+        * areas
+            .iter()
+            .map(|a| a.length())
+            .fold(0.0, f64::max)
+            .min(1.0);
+    let direction = |v: Vec3| {
+        let length = v.length();
+        (length.is_finite() && length > least).then(|| v / length)
+    };
     let mut around = vec![Vec::new(); count];
     for (f, face) in faces.iter().enumerate() {
         for &v in face {
@@ -567,14 +580,16 @@ pub fn offset_aims(
         .iter()
         .enumerate()
         .map(|(v, round)| {
-            let plain = unit(sum(&mut round.iter()))
+            let plain = direction(sum(&mut round.iter()))
                 .map(|n| n * distance)
                 .ok_or_else(|| bad("undefined limit normal"));
             let Some([one, other]) = two_sides(faces, round, v, &sharp) else {
                 return plain;
             };
-            let (Some(n1), Some(n2)) = (unit(sum(&mut one.iter())), unit(sum(&mut other.iter())))
-            else {
+            let (Some(n1), Some(n2)) = (
+                direction(sum(&mut one.iter())),
+                direction(sum(&mut other.iter())),
+            ) else {
                 return plain;
             };
             let bend = 1.0 + n1.dot(n2);
@@ -1206,6 +1221,14 @@ mod tests {
         assert_eq!(mitred[0], Vec3::new(-2.0, 0.0, 2.0));
         assert_eq!(mitred[1], Vec3::new(-2.0, 0.0, 2.0));
         assert_eq!(mitred[2], Vec3::Z * 2.0);
+        // Ten micrometres a side the fold keeps its normals and its mitre, though its vector
+        // areas, 1e-10, are shorter than the 1e-9 a unit vector takes.
+        let small: Vec<Vec3> = points.iter().map(|&p| p * 1e-5).collect();
+        let tiny = offset_aims(&small, &faces, &[], 6, 2e-5).unwrap();
+        assert!((tiny[0] - Vec3::new(-1.0, 0.0, 1.0) * (2.0_f64.sqrt() * 1e-5)).length() < 1e-17);
+        let tiny = offset_aims(&small, &faces, &[[1, 0]], 6, 2e-5).unwrap();
+        assert!((tiny[0] - Vec3::new(-2e-5, 0.0, 2e-5)).length() < 1e-17);
+        assert!((tiny[2] - Vec3::Z * 2e-5).length() < 1e-17);
         // Folded back to 150°: n1 · n2 = cos 150°, so the mitre would be 2 / sin 15° = 7.7 long;
         // it keeps twice the distance along the bisector.
         let (s, c) = (det::sin(PI / 6.0), det::cos(PI / 6.0));
@@ -1269,6 +1292,11 @@ mod tests {
         turned[1] = Vec3::Z * 2.0;
         let bound = bound_aims(&fold, &faces, &[[0, 1]], &turned, 2.0).unwrap();
         assert!((bound[1] - Vec3::new(-half, 0.0, half)).length() < 1e-12);
+        // The same fold ten micrometres a side, every length scaled alike.
+        let small: Vec<Vec3> = fold.iter().map(|&p| p * 1e-5).collect();
+        let scaled: Vec<Vec3> = aims.iter().map(|&a| a * 1e-5).collect();
+        let bound = bound_aims(&small, &faces, &[[0, 1]], &scaled, 2e-5).unwrap();
+        assert!((bound[0] - Vec3::new(-half, 0.0, half) * 1e-5).length() < 1e-17);
         // Faces ten times wider: the mitre steps less than 0.75 of them and stays as it is;
         // outside the fold it steps away from them and stays too.
         let wide: Vec<Vec3> = fold.iter().map(|&p| p * 10.0).collect();

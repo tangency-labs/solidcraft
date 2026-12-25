@@ -272,10 +272,14 @@ impl Symmetry {
     /// Puts the copy Thicken made of a symmetric sheet on its partners' images: the first `sheet`
     /// points of `cage` are the sheet this symmetry belongs to, the next `sheet` their copies.
     /// The copy is solved for, so a sheet symmetric only to rounding can come out farther apart
-    /// than the partner tolerance; each pair goes to their mean, as [`Self::constrain`] does.
+    /// than the partner tolerance; each pair then goes to their mean, as [`Self::constrain`]
+    /// does. A copy found symmetric as it is keeps its coordinates.
     pub fn align_copy(&self, cage: &mut Cage, sheet: usize) -> Result<()> {
         if self.partners.len() != sheet || cage.points.len() != sheet.saturating_mul(2) {
             return Err(bad("the copy does not match the symmetric sheet"));
+        }
+        if self.rederive(cage).and_then(|found| found.validate_reflection(cage)).is_ok() {
+            return Ok(());
         }
         let mut paired = self.clone();
         paired.partners.extend(self.partners.iter().map(|&p| p + sheet));
@@ -324,6 +328,20 @@ mod tests {
             symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
             let found = symmetry.rederive(&thick).unwrap_or_else(|error| panic!("case {case}: {error}"));
             found.validate_reflection(&thick).unwrap();
+        }
+    }
+    #[test]
+    fn a_flat_sheet_symmetric_within_the_tolerance_keeps_its_copy_as_thickened() {
+        // Columns at x = -1, 0 and 1.0000005: mirrored within the partner tolerance. The flat
+        // copy is found symmetric as it is, so it stays the sheet moved by the thickness, to the
+        // bit, rather than going to the partners' mean of 1.00000025.
+        let points = [0.0, 1.0].iter().flat_map(|&y| [-1.0, 0.0, 1.000_000_5].map(|x| Vec3::new(x, y, 0.0))).collect();
+        let sheet = Cage { points, faces: vec![vec![0, 1, 4, 3], vec![1, 2, 5, 4]], ..Default::default() };
+        let symmetry = Symmetry::new(&sheet, 0).unwrap();
+        let mut thick = sheet.thicken(2.0, true).unwrap();
+        symmetry.align_copy(&mut thick, sheet.points.len()).unwrap();
+        for (copy, source) in thick.points[6..].iter().zip(&sheet.points) {
+            assert_eq!(*copy, *source + Vec3::Z * 2.0);
         }
     }
     #[test]

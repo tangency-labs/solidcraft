@@ -1799,6 +1799,27 @@ mod tests {
         }
     }
     #[test]
+    fn a_sheet_of_tiny_faces_thickens_as_the_released_thicken_did() {
+        // 3 x 3 faces 0.05 µm wide, flat and with a sharp crease along x = 0.05 µm, 0.01 µm
+        // thick. Twice subdivided, the faces at a rim corner have a vector area of 3e-10, below the
+        // 1e-9 a unit vector takes; on the cage, 5e-9, so the released Thicken took the sheet. The
+        // copy is the sheet moved by the thickness, to the bit.
+        let size = 5e-5;
+        for creased in [false, true] {
+            let points = (0..4).flat_map(|j| (0..4).map(move |i| Vec3::new(size * i as f64, size * j as f64, 0.0))).collect();
+            let faces = (0..3).flat_map(|j| (0..3).map(move |i| vec![j * 4 + i, j * 4 + i + 1, (j + 1) * 4 + i + 1, (j + 1) * 4 + i])).collect();
+            let mut sheet = Cage { points, faces, ..Default::default() };
+            if creased {
+                sheet = sheet.with_creases(&[[1, 5], [5, 9], [9, 13]], &[], 10.0).unwrap();
+            }
+            assert!(crate::pull::point_normals(&sheet.points, &sheet.faces).unwrap().iter().all(Option::is_some));
+            let thick = sheet.thicken(1e-5, true).unwrap();
+            for (copy, source) in thick.points[16..].iter().zip(&sheet.points) {
+                assert_eq!(*copy, *source + Vec3::Z * 1e-5, "creased {creased}");
+            }
+        }
+    }
+    #[test]
     fn a_crease_point_dragged_off_a_wavy_sheet_keeps_the_aims_its_neighbours_had() {
         // A wavy sheet of 4 x 4 faces with columns 10, 3, 10 and 3 mm wide and rows 10, 5, 10 and
         // 3 mm, sharp along x = 10 from the rim to the last row, the crease's second point dragged
