@@ -1263,11 +1263,17 @@ corner lies more than a pitch above the lower flank's, proved in intervals, the 
 neighbouring grooves meet on the cylinder and no tooth holds cavity; an M6 × 1 groove (root P/8
 wide, 60° flanks) does from a wall of 0.875 cos 30° = 0.758. The cavity is then made from a private
 copy with the teeth filled to the root cylinder, except the lowest turn: the copy is the body less
-a hole of radius R from 1.2 pitches past the end cap's groove, and less a screw sweep with the
-thread's own motion, a turn and a half from the cap, of a section from the groove's middle line 1.3
-pitches on. Only the lowest turn's lower flank and the end cap keep insets of their own. A thread
-with no end cap, which runs out of the body at both ends, is filled by one hole of radius R. This
-is done only where no material lies inside the flanks' inner end all along the filled length (a
+a hole of radius R from 1.2 pitches past the end cap's groove to a tenth of a pitch past the
+thread's far end, and less a screw sweep with the thread's own motion, a turn and a half from the
+cap, of a section from the groove's middle line 1.3 pitches on. Only the lowest turn's lower flank
+and the end cap keep insets of their own. A thread with no end cap is filled by one hole of radius
+R from a tenth of a pitch before its lowest face to a tenth past its highest. The hole runs along
+the thread only: past it, material within R of the axis is not a tooth (a shoulder, or a narrower
+plain hole on from the thread, such as a bracket's clearance hole under its tapped arm), and a hole
+run on through it left the wall round it R − r too thick. So each open end of the thread must open
+into a space at least as wide as the root: a cylinder of radius R from a hundredth to a tenth of a
+pitch past it, clear of the faces the teeth end on, meets no material (`opens`). This is done only
+there, and where no material lies inside the flanks' inner end all along the filled length (a
 boolean intersection with a slimmer coaxial cylinder is empty): there the bore's inset covers what
 the grooves' insets leave inside, and the filling takes off teeth only, not a core the groove winds
 round. The copy is used only where it is a manifold solid whose remaining screw walls are copies of
@@ -1283,7 +1289,10 @@ meets in pieces. The copy makes the cavity only, so its turns are not put back. 
 block tapped M6 × 1 shells with a wall of 1.2 in about 2 s, with its flanks flush or not and with
 acid-3's notch at a corner; it was refused after minutes
 (`a_tapped_blocks_closed_shell_fills_the_consumed_teeth`, `solidcore-ops/src/offset/tests.rs`;
-`a_thread_is_filled_only_where_the_bore_is_open_inside_it`, `consumed_thread.rs`; with the notch,
+`a_thread_is_filled_only_where_the_bore_is_open_inside_it` and
+`a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out`, `consumed_thread.rs`; an
+M8 × 1.25 bracket with a clearance hole under its tapped arm,
+`a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole`; with the notch,
 `a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds`, SolidCraft's
 `crates/engine/tests/shell_regressions.rs`).
 

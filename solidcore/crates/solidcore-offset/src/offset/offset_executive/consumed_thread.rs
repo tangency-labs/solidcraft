@@ -17,18 +17,23 @@
 //!
 //! The source of the inner offset is then the body with the teeth filled to the root cylinder
 //! but for that lowest turn: the body less a hole of radius R from 1.2 pitches past the end
-//! cap's groove, and less a screw sweep, with the thread's own motion, of a section from the
-//! groove's middle line 1.3 pitches on, over a turn and a half from the cap, reaching in from
-//! the root to a little inside the bore's wall (never on it). That sweep's first
-//! face lies inside the groove, its cap in the end cap's plane and its outer wall on the root
-//! cylinder, so it meets no flank. A thread with no end cap is filled by one hole of radius R.
-//! This is done only where no material lies inside the flanks' inner end all along the filled
-//! length: there the bore's inset covers what the grooves' insets leave inside, and the filling
-//! takes off teeth only, not a core the groove winds round or a web across the bore. The
-//! shell's outer operand keeps the thread.
+//! cap's groove to a tenth of a pitch past the thread's far end, and less a screw sweep, with
+//! the thread's own motion, of a section from the groove's middle line 1.3 pitches on, over a
+//! turn and a half from the cap, reaching in from the root to a little inside the bore's wall
+//! (never on it). That sweep's first face lies inside the groove, its cap in the end cap's plane
+//! and its outer wall on the root cylinder, so it meets no flank. A thread with no end cap is
+//! filled by one hole of radius R from a tenth of a pitch before its lowest face to a tenth past
+//! its highest. The hole stops there: past the thread, material within R of the axis is not a
+//! tooth (a shoulder, or a narrower plain hole on from the thread). So each open end of the
+//! thread must open into a space as wide as the root, with no material within R from a
+//! hundredth to a tenth of a pitch past it (clear of the faces the teeth end on, which the
+//! probe would only touch). This is done only there, and where no material lies inside the
+//! flanks' inner end all along the filled length: there the bore's inset covers what the
+//! grooves' insets leave inside, and the filling takes off teeth only, not a core the groove
+//! winds round or a web across the bore. The shell's outer operand keeps the thread.
 //!
 //! Upstream: none (regularized inner offsets).
-//! Deviations: a fixed number of topology walks, three booleans and the interval inverses'
+//! Deviations: a fixed number of topology walks, five booleans and the interval inverses'
 //! budgets (48 contractions, 4096 cells). No recursion.
 
 use std::f64::consts::{PI, TAU};
@@ -60,6 +65,12 @@ const LOW_TURNS: f64 = 1.5;
 const HOLE_FROM: f64 = 1.2;
 /// How far the lowest turn's sweep reaches past the groove's middle line, in pitches.
 const LOW_HEIGHT: f64 = 1.3;
+/// How far the filling runs on past the thread's open ends, in pitches: clear of the faces the
+/// teeth end on there.
+const PAST: f64 = 0.1;
+/// Where the look for material past an open end starts, in pitches: clear of the faces the
+/// teeth end on, which the probe would only touch.
+const GAP: f64 = 0.01;
 
 /// A point in the screw's axial frame: its height along the axis and its radial vector.
 fn axial(motion: &ScrewMotion, p: Point3) -> (f64, Vec3) {
@@ -459,13 +470,32 @@ fn end_cap(b: &Brep, th: &Thread, screws: &[FaceId], tol: f64) -> Result<Option<
     }
 }
 
-/// The body's reach from the screw's origin: every vertex lies within it.
-fn reach(b: &Brep, motion: &ScrewMotion) -> Result<f64> {
-    let mut far: f64 = 0.0;
-    for v in bp1::vertices(b, None)? {
-        far = far.max((vertex::point(b, v)? - motion.origin()).length());
+/// The lowest and highest heights along the axis of the faces' vertices: the thread's length.
+fn span(b: &Brep, motion: &ScrewMotion, faces: &[FaceId]) -> Result<(f64, f64)> {
+    let mut span = (f64::INFINITY, f64::NEG_INFINITY);
+    for &f in faces {
+        for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+            let (z, _) = axial(motion, vertex::point(b, v)?);
+            span = (span.0.min(z), span.1.max(z));
+        }
     }
-    Ok(far)
+    Ok(span)
+}
+
+/// Whether the thread's end at the height `end` opens, along the unit `out` (the axis or its
+/// reverse), into a space at least as wide as the root: no material within the root's radius of
+/// the axis from `GAP` to `PAST` pitches past it, so the filling's hole, run on to `PAST`, takes
+/// off nothing beyond the thread. `false` where the probe is not made.
+fn opens(k: &mut Kernel, b: &Brep, th: &Thread, end: f64, out: Vec3) -> Result<bool> {
+    let rise = th.motion.pitch().abs();
+    let from = th.motion.origin() + th.motion.axis() * end + out * (GAP * rise);
+    let Some(beyond) = made(k, |k| {
+        let probe = hole(k, from, out, th.root, (PAST - GAP) * rise)?;
+        boolean_intersection(k, b.clone_standing_for_self_keeping_definitions()?, probe)
+    }) else {
+        return Ok(false);
+    };
+    Ok(bp1::faces(&beyond, None)?.is_empty())
 }
 
 /// A unit vector square to the unit `d`.
@@ -588,8 +618,9 @@ fn half_turns(
 
 /// The source of the inner offset of `b` by the wall `t` with a consumed internal thread's teeth
 /// filled (module comment); `None` where `b` has no such thread, the wall leaves a tooth some
-/// cavity, material lies inside the flanks, or the filled body is not the one described (a
-/// second end cap, a thread that does not run out of the body at its far end).
+/// cavity, material lies inside the flanks, an open end of the thread does not open into a space
+/// as wide as the root (a shoulder, or a narrower hole on past it), or the filled body is not
+/// the one described (a second end cap).
 pub(super) fn regularize(
     k: &mut Kernel,
     b: &Brep,
@@ -605,7 +636,7 @@ pub(super) fn regularize(
     };
     // the roots: coaxial cylinders at the root radius beside the flanks, the material outside;
     // and the innermost wall beside them, the flanks' inner end or a crest of the bore
-    let mut roots = 0;
+    let mut roots = Vec::new();
     let mut innermost = th.inner;
     for &f in &screws {
         for g in neighbours(b, f)? {
@@ -614,14 +645,16 @@ pub(super) fn regularize(
                     if !outside {
                         return Ok(None);
                     }
-                    roots += 1;
+                    if !roots.contains(&g) {
+                        roots.push(g);
+                    }
                 } else {
                     innermost = innermost.min(r);
                 }
             }
         }
     }
-    if roots == 0 || !teeth_consumed(&th, t)? {
+    if roots.is_empty() || !teeth_consumed(&th, t)? {
         return Ok(None);
     }
     let Some(cap) = end_cap(b, &th, &screws, tol)? else {
@@ -629,19 +662,38 @@ pub(super) fn regularize(
     };
     let axis = th.motion.axis();
     let pitch = th.motion.pitch();
-    let far = 4.0 * reach(b, &th.motion)? + 10.0 * pitch.abs();
-    // the filled length: through the body with no end cap, else from a pitch before the cap's
-    // groove on along the turns
+    let rise = pitch.abs();
+    let thread: Vec<FaceId> = screws.iter().chain(&roots).copied().collect();
+    let (low, high) = span(b, &th.motion, &thread)?;
+    // the filled length, along the thread only and a little on past each open end, which opens
+    // into a space as wide as the root (else the hole would take off material beyond the thread,
+    // which is not a tooth): from the lowest to the highest of the thread's faces with no end
+    // cap, else from a pitch before the cap's groove on to the thread's far end
     let (start, along, length) = match cap {
-        EndCap::Open => (th.motion.origin() - axis * far, axis, 2.0 * far),
+        EndCap::Open => {
+            if !opens(k, b, &th, low, axis * -1.0)? || !opens(k, b, &th, high, axis)? {
+                return Ok(None);
+            }
+            let start = th.motion.origin() + axis * (low - PAST * rise);
+            (start, axis, high - low + 2.0 * PAST * rise)
+        }
         EndCap::At { middle, sense, .. } => {
             let along = if sense * pitch > 0.0 {
                 axis
             } else {
                 axis * -1.0
             };
+            let end = if along.dot(axis) > 0.0 { high } else { low };
+            if !opens(k, b, &th, end, along)? {
+                return Ok(None);
+            }
+            // the far end's distance from the cap's groove, past the plain hole's start
+            let ahead = (end - middle) * along.dot(axis);
+            if ahead <= HOLE_FROM * rise {
+                return Ok(None);
+            }
             let o = th.motion.origin() + axis * middle;
-            (o - along * pitch.abs(), along, far + pitch.abs())
+            (o - along * rise, along, rise + ahead + PAST * rise)
         }
     };
     // the bore is open inside the flanks all along it, so the bore's inset covers what the
@@ -681,7 +733,6 @@ pub(super) fn regularize(
             radial,
             sense,
         } => {
-            let rise = pitch.abs();
             let o = th.motion.origin() + axis * middle;
             let at = |r: f64, v: f64| o + radial * r + along * v;
             let top = LOW_HEIGHT * rise;
@@ -693,7 +744,15 @@ pub(super) fn regularize(
             );
             let sweep_axis = if sense > 0.0 { axis } else { axis * -1.0 };
             let filled = made(k, |k| {
-                let plain = hole(k, o + along * (HOLE_FROM * rise), along, th.root, far)?;
+                // on from the plain hole's start to where the filled length ends
+                let plain_from = rise + HOLE_FROM * rise;
+                let plain = hole(
+                    k,
+                    start + along * plain_from,
+                    along,
+                    th.root,
+                    length - plain_from,
+                )?;
                 let source =
                     boolean_difference(k, b.clone_standing_for_self_keeping_definitions()?, plain)?;
                 let profile = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
@@ -831,6 +890,65 @@ mod tests {
         assert!(filled.face_list().len() < open.face_list().len() / 2);
         let cored = tapped(&mut k, 10.0);
         assert!(regularize(&mut k, &cored, &[], 1.2).unwrap().is_none());
+    }
+
+    /// A 20 x 20 x 12 block bored to radius 2.5 through and grooved M6 x 1 from z = `groove_from`
+    /// up out of the top, with (`after`) a 20 x 20 x 8 block on top of it bored through to that
+    /// radius: past the thread's top end, a shoulder or a counterbore.
+    fn tapped_under(k: &mut Kernel, groove_from: f64, after: Option<f64>) -> Brep {
+        let axis = Point3::new(10.0, 10.0, 0.0);
+        let block = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 12.0).unwrap();
+        let bore = hole(k, axis - Vec3::Z, Vec3::Z, 2.5, 14.0).unwrap();
+        let bored = boolean_difference(k, block, bore).unwrap();
+        let turns = 13.0 - groove_from;
+        let groove = m6_groove(k, axis + Vec3::Z * groove_from, 1.0, turns);
+        let tapped = boolean_difference(k, bored, groove).unwrap();
+        let Some(r) = after else {
+            return tapped;
+        };
+        let top = create_box(k, Point3::new(0.0, 0.0, 12.0), 20.0, 20.0, 8.0).unwrap();
+        let bore = hole(k, axis + Vec3::Z * 11.0, Vec3::Z, r, 10.0).unwrap();
+        let top = boolean_difference(k, top, bore).unwrap();
+        crate::boolean::api_brep::boolean_union(k, tapped, top).unwrap()
+    }
+
+    /// solidcore#3361 review: the filling's hole of the root's radius runs along the thread only.
+    /// Past the thread's top end, a plain hole of radius 2.75 (between the bore's 2.5 and the
+    /// root's 3) leaves material within the root's radius that is no tooth: the body is left to
+    /// the plain offset, with no end cap (a thread through the lower block) and with one (a
+    /// thread from z = 4). A counterbore of radius 3.5 there is as wide as the root: the body is
+    /// filled, and the filling takes off nothing of the upper block.
+    #[test]
+    fn a_thread_is_filled_only_along_its_length_and_where_its_ends_open_out() {
+        use crate::mass::integrator::properties::brep_volume_default;
+        let mut k = Kernel::default();
+        for groove_from in [-1.0, 4.0] {
+            let shoulder = tapped_under(&mut k, groove_from, Some(2.75));
+            assert!(
+                regularize(&mut k, &shoulder, &[], 1.2).unwrap().is_none(),
+                "groove from {groove_from}: a plain hole narrower than the root past the thread"
+            );
+            let alone = tapped_under(&mut k, groove_from, None);
+            let mut alone = regularize(&mut k, &alone, &[], 1.2)
+                .unwrap()
+                .expect("a thread out of the top is filled");
+            let counterbored = tapped_under(&mut k, groove_from, Some(3.5));
+            let mut counterbored = regularize(&mut k, &counterbored, &[], 1.2)
+                .unwrap()
+                .expect("a thread into a counterbore is filled");
+            let upper = 8.0 * (400.0 - PI * 3.5 * 3.5);
+            let alone = brep_volume_default(&k, &mut alone, 1e-9).unwrap();
+            let got = brep_volume_default(&k, &mut counterbored, 1e-9).unwrap() - alone;
+            assert!(
+                (got - upper).abs() < 1e-6 * upper,
+                "groove from {groove_from}: the upper block {got}, want {upper}"
+            );
+            if groove_from < 0.0 {
+                // the lower block filled to the root's radius all along
+                let want = 20.0 * 20.0 * 12.0 - PI * 9.0 * 12.0;
+                assert!((alone - want).abs() < 1e-6 * want, "{alone}, want {want}");
+            }
+        }
     }
 
     /// solidcore#3361: the groove's flank faces, one per piece of each turn, each with its own

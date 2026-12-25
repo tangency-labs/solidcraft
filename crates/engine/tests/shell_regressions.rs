@@ -939,3 +939,31 @@ fn a_closed_shell_of_a_tapped_block_with_a_notch_at_a_corner_builds() {
     assert!(want < -1.0, "the notch {want}");
     assert!((got - want).abs() < 1e-9 * tapped, "the notch takes {got} off the tapped block's shell, {want} off the bored block's");
 }
+
+/// solidcore#3361 review: a bracket's upper arm tapped M8 × 1.25 (root R = 4) over a Ø6.974
+/// clearance hole through its lower arm, closed-shelled 1.031 mm inward. The cavity round the
+/// clearance hole stops at r + t, r = 3.487; the filling's hole of radius R ran on through the
+/// lower arm and stopped it at R + t, π((R + t)² − (r + t)²) · 4.031 = 62.035 mm³ short.
+#[test]
+fn a_closed_shell_of_a_tapped_bracket_stops_at_the_clearance_hole() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 30.87, "width": 30.87, "height": 17.946, "corner": [0, 0, 0], "body_name": "P"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 25.715, "width": 32.87, "height": 4.093, "corner": [5.155, -1, 6.093], "operation": "cut", "targets": ["P"]}),
+    );
+    run(&mut s, "solid.cylinder", json!({"radius": 3.487, "height": 8.093, "base": [15.435, 15.435, -1], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3.3235, "height": 9.26, "base": [15.435, 15.435, 9.686], "operation": "cut", "targets": ["P"]}));
+    run(&mut s, "solid.thread", json!({"face": [18.7585, 15.435, 14.066], "designation": "M8x1.25", "modeled": true}));
+    let before = volume(&s);
+    run(&mut s, "solid.shell", json!({"faces": [], "thickness": 1.031, "direction": "inside", "body": "P"}));
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1, "one body");
+    assert_eq!(st.bodies[0].body.shell_count(), 2, "the outside and the cavity");
+    assert!(st.bodies[0].body.validity().is_empty(), "{:?}", st.bodies[0].body.validity());
+    let cavity = before - volume(&s);
+    assert!((cavity - 7910.952).abs() < 1e-3, "the cavity {cavity}, want 7910.952");
+}
