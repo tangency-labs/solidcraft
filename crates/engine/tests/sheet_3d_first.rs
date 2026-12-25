@@ -305,8 +305,8 @@ fn check_3_the_k_factor_moves_no_panel_bend_cut_or_corner() {
     }
 }
 
-/// Check 3, perforation. With no panel named, a pattern is anchored to the sheet's base flange, here the plate,
-/// so the plate's holes stay where they are. It runs on through the bend as it does on the blank, so on the wall, past the bend,
+/// Check 3, perforation. With no panel named, a pattern is anchored to the plate here, which is both the sheet's
+/// first panel and its largest, so the plate's holes stay where they are. It runs on through the bend as it does on the blank, so on the wall, past the bend,
 /// each hole moves toward the bend by the change in the bend's length: for 90°, π/2 x 2 mm x (0.5 - 0.25) =
 /// 0.785 mm.
 #[test]
@@ -517,8 +517,12 @@ fn masters_are_where_they_belong(s: &mut Session) {
     }
 }
 
-/// Set for a process whose flat fails (check 8).
-const NO_FLAT: &str = "SOLIDCRAFT_TEST_NO_FLAT";
+/// Which of its two times a process of check 8 builds the parts, [`FLAT_ON`] or [`FLAT_OFF`], and the file it
+/// writes their shapes to.
+const PASS: &str = "SOLIDCRAFT_TEST_FLAT";
+const SHAPES: &str = "SOLIDCRAFT_TEST_SHAPES";
+const FLAT_ON: &str = "on";
+const FLAT_OFF: &str = "off";
 /// The commands that turn the part into its flat or back.
 const LAYS_FLAT: [&str; 2] = ["sheet.unfold", "sheet.refold"];
 /// The commands that read the flat, and leave the part as it is.
@@ -546,7 +550,8 @@ fn metal(s: &Session) -> f64 {
 /// 7, which bring panels curved both ways, a closed one, a rip against a curved wall and a chain of flanges.
 ///
 /// A few of the rig's have corner reliefs. A relief's size is measured on the blank, along the lengths of the two
-/// bends it lies between, which takes no sheet laid out.
+/// bends it lies between, which takes no sheet laid out. The perforated ones are plates with no bend: their holes
+/// lie on the plate itself, which takes none either.
 ///
 /// The plate, wall and lip of check 7: each bend takes 3 + 2 = 5 mm of the panels beside it, so they are 55, 20
 /// and 15 long, and a bend is a quarter of a ring from 3 to 5: (55 + 20 + 15) 200 + 2 π/4 (5² - 3²) 100 =
@@ -592,7 +597,8 @@ fn parts_that_need_no_flat() -> Vec<Part> {
     all
 }
 
-/// Check 8. Every part of [`parts_that_need_no_flat`], built twice in a process of its own.
+/// Check 8. Every part of [`parts_that_need_no_flat`], built twice, each time in a process of its own, so nothing
+/// the first one kept can answer for the second.
 ///
 /// First as a user builds it: nothing folds a flat, and the measure is the one by hand. Then with the flat failing
 /// at every call: the same measure, and the volume, area and corners of the first time to the last bit. An engine
@@ -603,61 +609,89 @@ fn parts_that_need_no_flat() -> Vec<Part> {
 #[test]
 fn check_8_every_part_builds_with_the_flat_failing() {
     const NAME: &str = "sheet_3d_first::check_8_every_part_builds_with_the_flat_failing";
-    if std::env::var_os(NO_FLAT).is_none() {
-        let exe = std::env::current_exe().unwrap();
-        let out = std::process::Command::new(exe).args(["--exact", NAME, "--nocapture"]).env(NO_FLAT, "1").output().unwrap();
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        assert!(said.contains("1 passed") || said.contains("1 failed"), "the test ran in its own process: {said}");
-        assert!(out.status.success(), "{said}");
+    if let Some(pass) = std::env::var_os(PASS) {
+        let wrong = build_every_part(pass == FLAT_ON);
+        assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
         return;
     }
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let started = [FLAT_ON, FLAT_OFF].map(|pass| {
+        let shapes = dir.path().join(pass);
+        let mut test = std::process::Command::new(&exe);
+        test.args(["--exact", NAME, "--nocapture"]).env(PASS, pass).env(SHAPES, &shapes);
+        let test = test.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn().unwrap();
+        (pass, shapes, test)
+    });
+    let mut wrong = Vec::new();
+    let [with, without] = started.map(|(pass, shapes, test)| {
+        let out = test.wait_with_output().unwrap();
+        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(said.contains("1 passed") || said.contains("1 failed"), "the test ran in its own process: {said}");
+        if !out.status.success() {
+            wrong.push(format!("with the flat {pass}: {said}"));
+        }
+        std::fs::read_to_string(shapes).unwrap()
+    });
+    let all = parts_that_need_no_flat().len();
+    assert_eq!((with.lines().count(), without.lines().count()), (all, all), "each process built every part");
+    // Where a part didn't build, the process has said so.
+    for (with, without) in with.lines().zip(without.lines()).filter(|(a, b)| a != b && !a.ends_with(NOT_BUILT) && !b.ends_with(NOT_BUILT)) {
+        wrong.push(format!("it comes out different with the flat off: {with}\nnot {without}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// What stands for the shape of a part that didn't build.
+const NOT_BUILT: &str = "not built";
+
+/// Builds every part of check 8, with the flat on or failing at every call, and says what is wrong. Writes each
+/// part's volume, area and corners, every digit of them, to the file [`SHAPES`] names, a line for each part.
+fn build_every_part(flat_on: bool) -> Vec<String> {
+    use std::fmt::Write as _;
     let said = |e: Box<dyn std::any::Any + Send>| {
         e.downcast_ref::<String>().cloned().or_else(|| e.downcast_ref::<&str>().map(|s| (*s).to_string())).unwrap_or_default()
     };
-    // The part, its volume, area and corners; or why it isn't what it is by hand.
-    let build = |part: &Part| {
+    if !flat_on {
+        solidcraft_feature_sheet_metal::the_flat_fails_from_now_on();
+    }
+    let (mut wrong, mut shapes) = (Vec::new(), String::new());
+    for part in &parts_that_need_no_flat() {
+        let name = &part.name;
+        let before = solidcraft_feature_sheet_metal::folds_so_far();
         let made = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let s = (part.build)();
             near((part.measure)(&s), part.want, part.by, "its measure by hand");
-            let shape = (size(&s), corners(&s));
+            let shape = format!("{:?} {:?}", size(&s), corners(&s));
             (s, shape)
         }));
-        made.map_err(said)
-    };
-    let all = parts_that_need_no_flat();
-    let mut wrong = Vec::new();
-    let mut first = Vec::new();
-    for part in &all {
-        let before = solidcraft_feature_sheet_metal::folds_so_far();
-        let made = build(part);
         let folds = solidcraft_feature_sheet_metal::folds_so_far() - before;
-        if folds > 0 {
-            wrong.push(format!("{}: its solid is folded from the flat ({folds} times)", part.name));
+        if flat_on && folds > 0 {
+            wrong.push(format!("{name}: its solid is folded from the flat ({folds} times)"));
         }
-        if let Err(e) = &made {
-            wrong.push(format!("{}: {e}", part.name));
+        let shape = match made {
+            Err(e) => {
+                wrong.push(format!("{name}: {}", said(e)));
+                NOT_BUILT.to_string()
+            }
+            Ok((_, shape)) if flat_on => shape,
+            Ok((mut s, shape)) => {
+                match s.execute("sheet.flat_pattern", &json!({})).map_err(|e| e.to_string()) {
+                    Err(e) if e.contains("switched the flat off") || (!part.lies_flat && e.contains(NO_FLAT_PATTERN)) => {}
+                    Err(e) => wrong.push(format!("{name}: asked for its flat, it says {e}")),
+                    Ok(_) => wrong.push(format!("{name}: it still has a flat, so the switch doesn't reach it")),
+                }
+                shape
+            }
+        };
+        writeln!(shapes, "{name}: {shape}").unwrap();
+    }
+    std::fs::write(std::env::var_os(SHAPES).unwrap(), shapes).unwrap();
+    if !flat_on {
+        let masters = std::panic::catch_unwind(|| masters_are_where_they_belong(&mut plate_wall_and_lip()));
+        if let Err(e) = masters {
+            wrong.push(format!("the masters of a plate, a wall and a lip: {}", said(e)));
         }
-        first.push(made.ok().map(|(_, shape)| shape));
     }
-    solidcraft_feature_sheet_metal::the_flat_fails_from_now_on();
-    let mut built = 0;
-    for (part, first) in all.iter().zip(first) {
-        let name = &part.name;
-        match build(part) {
-            Err(e) => wrong.push(format!("{name}, with the flat off: {e}")),
-            Ok((_, shape)) if first.is_some_and(|first| first != shape) => wrong.push(format!("{name}: it comes out different with the flat off")),
-            Ok((mut s, _)) => match s.execute("sheet.flat_pattern", &json!({})) {
-                Err(e) => match e.to_string() {
-                    e if e.contains("switched the flat off") || (!part.lies_flat && e.contains(NO_FLAT_PATTERN)) => built += 1,
-                    e => wrong.push(format!("{name}: asked for its flat, it says {e}")),
-                },
-                Ok(_) => wrong.push(format!("{name}: it still has a flat, so the switch doesn't reach it")),
-            },
-        }
-    }
-    let masters = std::panic::catch_unwind(|| masters_are_where_they_belong(&mut plate_wall_and_lip()));
-    if let Err(e) = masters {
-        wrong.push(format!("the masters of a plate, a wall and a lip, with the flat off: {}", said(e)));
-    }
-    assert!(wrong.is_empty(), "{built} of {} parts built with no flat. What is wrong:\n{}", all.len(), wrong.join("\n"));
+    wrong
 }
