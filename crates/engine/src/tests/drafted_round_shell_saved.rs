@@ -11,8 +11,14 @@ use super::*;
 /// The room is 8 - 1.0585 high with its walls 1.0585 from the block's and corners of 5 - 1.0585: 28_789 mm³ over its
 /// height. The chamfer's offset takes 1.5 + (sqrt(2) - 1) 1.0585 off its rim both ways, 456 mm³ round the rim of 243 mm:
 /// 28_333 mm³ in all, within 0.1 % for the small round's own offset. The block and the shell are 0.71.0's own.
+///
+/// "Certify geometry" is off, as in the design and by default in the app. With it on, 0.71.0 refuses this shell too.
 #[test]
 fn a_shell_of_a_drafted_rounded_block_saved_by_0_71_0_rebuilds() {
+    solidcraft_kernel::rigor::following_designs(rebuilds);
+}
+
+fn rebuilds() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/drafted-pentagon-round-shell-0.71.0.sc");
     let (block, shell) = (34_941.547_554_683, 6_588.575_188_479);
     assert!(rel(block - shell, 28_333.0) < 0.001, "the room by hand");
