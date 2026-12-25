@@ -1,1 +1,1 @@
-offset: Surface Extend sews a sheet held to the others by a vertex alone back with them, on that vertex and in one shell, where the extension moves none of the vertices where they meet, and Delete Face keeps such faces one shell (#40112)
+offset: Surface Extend puts a sheet held to the others by a vertex alone back on each such vertex the extension leaves in place, in one shell with them, and Delete Face keeps such faces one shell (#40112)

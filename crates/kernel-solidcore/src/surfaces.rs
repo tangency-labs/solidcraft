@@ -25,7 +25,7 @@ use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
-use crate::body::Body;
+use crate::body::{Body, OpsForm};
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
 use crate::{KernelError, OffsetKeptApart, Result, record};
@@ -2890,6 +2890,96 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
 fn sheet_unsewn(pieces: &[(Brep, Vec<FaceProv>)], unchecked: &[Vec<usize>], operands: &[&Body]) -> Result<Body> {
     let (c, faces) = pieces_joined(pieces, unchecked)?;
     Ok(record::attach(c.body()?, &record::counts(operands), faces, &[]))
+}
+
+/// A vertex of a body where sheets that are sewn back apart met: a sheet held to the others by a
+/// vertex alone (stitched at a point, or by the two ends of an edge two others share). Its point,
+/// and the body's faces that use it.
+#[derive(Clone, Debug)]
+pub(crate) struct Held {
+    pub point: [f64; 3],
+    pub faces: Vec<usize>,
+}
+
+/// [`sheet_of`]'s unsewn body of `pieces` (faces of one body, as their histories name them), each
+/// vertex of `held` one vertex again: in each piece with a face that used it, the kernel finds the
+/// piece's vertex on its point, within `reach` (`solidcore_ops::pick::vertices`), and those
+/// vertices become one. A piece whose corner moved off the point keeps the corner it has, and
+/// nothing else of the pieces is joined: where an extension reaches another sheet, the two stay
+/// as they are. With nothing held, [`sheet_of`] unsewn.
+pub(crate) fn sheet_held(pieces: Vec<(Brep, Vec<FaceProv>)>, held: &[Held], reach: f64, operands: &[&Body]) -> Result<Body> {
+    if held.is_empty() {
+        return sheet_unsewn(&pieces, &[], operands);
+    }
+    let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
+    let (mut parts, offsets) = Parts::joined(&records)?;
+    let mut up: Vec<usize> = (0..parts.vertices.len()).collect();
+    let mut forms: Vec<Option<Option<OpsForm>>> = vec![None; pieces.len()];
+    for h in held {
+        let mut first: Option<usize> = None;
+        for (k, (record, faces)) in pieces.iter().enumerate() {
+            let used = faces.iter().flat_map(|p| p.origins.iter()).any(|o| matches!(o, FaceOrigin::Face { face, .. } if h.faces.contains(face)));
+            if !used {
+                continue;
+            }
+            let Some(slot) = forms.get_mut(k) else { continue };
+            if slot.is_none() {
+                *slot = Some(piece_form(record)?);
+            }
+            let Some(Some(form)) = slot.as_ref() else { continue };
+            let Some(v) = vertex_at(form, record, h.point, reach)? else { continue };
+            let Some(at) = offsets.get(k).map(|o| o[2] + v) else { continue };
+            match first {
+                None => first = Some(at),
+                Some(f) => join(&mut up, f, at),
+            }
+        }
+    }
+    let mut same = |v: &mut u32| -> Result<()> {
+        *v = index(root(&mut up, *v as usize))?;
+        Ok(())
+    };
+    for e in &mut parts.edges {
+        for v in &mut e.vertices {
+            same(v)?;
+        }
+    }
+    for (f, _) in &mut parts.faces {
+        for l in &mut f.loops {
+            if let b::Loop::Vertex { vertex } = l {
+                same(vertex)?;
+            }
+        }
+    }
+    let c = parts.canonical()?;
+    let prov = |part: usize| owner(&offsets, part, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned());
+    let faces = c.faces.iter().map(|p| prov(*p)).collect();
+    Ok(record::attach(c.body()?, &record::counts(operands), faces, &[]))
+}
+
+/// The kernel's form of a piece [`sheet_held`] joins, or `None` where the kernel does not take its
+/// record: then none of its vertices is found, and it stays apart as before. A stop is passed on.
+fn piece_form(record: &Brep) -> Result<Option<OpsForm>> {
+    match Body::from_record(record.clone()).and_then(|b| b.ops_body_result("sew back", || invalid("a mesh"))) {
+        Ok(form) => Ok(Some(form)),
+        Err(e @ KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The index in `record` of its vertex the kernel finds on `point`, within `reach`, through its
+/// form `form` (made from `record`, whose vertices it lists in the record's order); `None` where
+/// no vertex is there or two are. A stop is passed on.
+fn vertex_at(form: &OpsForm, record: &Brep, point: [f64; 3], reach: f64) -> Result<Option<usize>> {
+    let (ops, _) = &**form;
+    match solidcore_ops::pick::vertices(ops, &[point], reach) {
+        Ok(Ok(picked)) => Ok(picked.first().copied().filter(|v| *v < record.vertices.len())),
+        Ok(Err(_)) => Ok(None),
+        Err(e) => match crate::body::ops_failure("sew back", e) {
+            e @ KernelError::Stopped(_) => Err(e),
+            _ => Ok(None),
+        },
+    }
 }
 
 /// The pieces in one record, with the history of each of its faces (`None` where one has none).
