@@ -923,6 +923,13 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.
+- **A chamfer that reaches in under a post** (#39562). The chamfer executive carries the chamfer of
+  an edge on under a post or block that stands on a flat face beside it, and takes what the post
+  stands on. The application (`solidcore-ops/src/blend/round_into_wall.rs`, `under_posts` and
+  `give_back_under_posts`) plans the feet that close into loops before the chamfer, by
+  `round_into_wall::plan`, and afterwards joins on the part's own material within each foot, as deep
+  as the chamfer can reach. The chamfer stands as made where that adds nothing or fails, and where
+  the material given back would undo the chamfer of another edge.
   The rounds are the opening of the body by the ball (convex edges, one radius), and the
   opening has a face the edges do not name: the cylinder the ball leaves rolling on the two
   planes alone, between the points where it comes to rest on a third face. Since
