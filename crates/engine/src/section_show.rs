@@ -17,9 +17,15 @@ fn walls(planes: &[SectionPlane], slices: &BTreeMap<u64, f64>, show: SectionShow
     if show == SectionShow::Face
         && let [c] = walls[..]
     {
-        walls.push(SectionPlane { id: c.id, origin: solidcraft_kernel::form_maths::translate(c.origin, c.normal, -SLICE_MIN_MM), normal: -c.normal });
+        walls.push(behind(c));
     }
     walls
+}
+
+/// The plane that keeps a sliver ([`SLICE_MIN_MM`]) behind `wall`.
+fn behind(wall: SectionPlane) -> SectionPlane {
+    let origin = solidcraft_kernel::form_maths::translate(wall.origin, wall.normal, -SLICE_MIN_MM);
+    SectionPlane { id: wall.id, origin, normal: -wall.normal }
 }
 
 impl SectionState {
@@ -43,5 +49,27 @@ impl Session {
     /// The half-spaces the section hides now: none while it draws outlines on the whole model.
     pub fn section_cuts(&self) -> Vec<SectionPlane> {
         if self.section_show == SectionShow::Outline { Vec::new() } else { self.section_drawn() }
+    }
+
+    /// While the section shows its cut faces alone, the half-spaces that leave each of them as a
+    /// sliver ([`SLICE_MIN_MM`]) of the body it cuts: its wall, the plane behind it, and the
+    /// section's other walls, which bound it. For an export drawn from what is left of a body; none
+    /// while the section shows the model.
+    pub fn section_faces(&self) -> Vec<Vec<SectionPlane>> {
+        if self.section_show != SectionShow::Face {
+            return Vec::new();
+        }
+        let walls = section_cuts(&self.section, &self.section_slices);
+        // A slice no thicker than the sliver is one: its two walls are each behind the other.
+        let thin = |c: &SectionPlane| self.section_slices.get(&c.id).is_some_and(|t| *t <= SLICE_MIN_MM);
+        let mut faces = Vec::with_capacity(walls.len());
+        for (i, wall) in walls.iter().enumerate() {
+            if thin(wall) && walls.iter().take(i).any(|c| c.id == wall.id) {
+                continue;
+            }
+            let others = walls.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, c)| *c);
+            faces.push(std::iter::once(*wall).chain((!thin(wall)).then(|| behind(*wall))).chain(others).collect());
+        }
+        faces
     }
 }

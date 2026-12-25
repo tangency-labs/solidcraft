@@ -11349,9 +11349,11 @@ fn same_plane(app: &SolveApp, c: &solidcraft_engine::SectionPlane, p: &solidcraf
     same_cut((c.origin, c.normal), (p.origin, p.normal)) && app.session.section_slices.get(&c.id).copied() == p.slice
 }
 
-/// The saved section a plane of the section is (one of its planes is that cut), if any.
+/// The saved section a plane of the section is (one of its planes is that cut), if any: of several
+/// with that cut, the first that shows of the model what the section on show does (#40154).
 pub(crate) fn saved_section_of(app: &SolveApp, c: &solidcraft_engine::SectionPlane) -> Option<String> {
-    app.session.doc.saved_sections.iter().find(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p))).map(|x| x.name.clone())
+    let cut = app.session.doc.saved_sections.iter().filter(|x| x.planes.iter().any(|p| !p.hidden && same_plane(app, c, p)));
+    cut.min_by_key(|x| x.show_as != app.session.section_show).map(|x| x.name.clone())
 }
 
 /// The planes of the section a saved section is, on show or hidden.

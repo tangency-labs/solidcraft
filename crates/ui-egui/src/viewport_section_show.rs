@@ -84,6 +84,16 @@ pub(crate) fn choose(d: &mut Dialog, saved: &SavedSection) {
     d.extra.insert(KEY.into(), serde_json::json!(saved.show_as));
 }
 
+/// Whether what is on show on `planes`, all the planes of the saved section `name`, is another
+/// saved section: one of the same planes with the section's Show choice, which this one lacks.
+pub(crate) fn another_shows(app: &SolveApp, name: &str, planes: &[SectionPlane]) -> bool {
+    let now = app.session.section_show;
+    let saved = &app.session.doc.saved_sections;
+    let ids = |planes: &[SectionPlane]| planes.iter().map(|c| c.id).collect::<Vec<_>>();
+    saved.iter().any(|x| x.name == name && x.show_as != now)
+        && saved.iter().any(|x| x.show_as == now && ids(&crate::dialogs::saved_section_planes(app, &x.name)) == ids(planes))
+}
+
 /// Let the dialog show what the section on show does.
 pub(crate) fn follow_section(d: &mut Dialog) {
     d.extra.remove(KEY);

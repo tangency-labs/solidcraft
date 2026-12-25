@@ -343,6 +343,44 @@ fn the_dialogs_show_choice_previews_and_is_saved() {
     assert_eq!(kept, [(saved.name.as_str(), SectionShow::Outline), ("Twin", SectionShow::Model)]);
 }
 
+/// Two saved sections on one plane that differ in what they show (#40154): the one on show is the
+/// one Edit saves and the browser lights, and the other one's eye switches to it.
+#[test]
+fn of_two_saved_sections_on_one_plane_the_one_on_show_is_edited() {
+    use crate::browser::{saved_section_shown, set_saved_section_shown};
+    use solidcraft_engine::SectionShow;
+    let mut h = box_in_view();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, 15, 0], "normal": [0, -1, 0]}})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Open"})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Faces"})).unwrap();
+    let of = |h: &Harness| crate::dialogs::saved_section_of(&h.app, h.app.session.section.first().unwrap());
+    let lit = |h: &Harness| ["Open", "Faces"].map(|name| saved_section_shown(&h.app, name));
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Faces"), [false, true]));
+
+    crate::dialogs::edit_section(&mut h.app);
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra.get("saved"), Some(&json!("Faces")));
+    set_offset(&mut h, "2 mm");
+    ok(&mut h);
+    let saved = |h: &Harness| h.app.session.doc.saved_sections.iter().map(|x| (x.name.clone(), x.show_as, x.planes[0].origin.y)).collect::<Vec<_>>();
+    let kept = saved(&h);
+    assert_eq!((kept[0].0.as_str(), kept[0].1, kept[0].2), ("Open", SectionShow::Model, 15.0), "untouched");
+    assert_eq!((kept[1].0.as_str(), kept[1].1), ("Faces", SectionShow::Face));
+    assert!((kept[1].2 - 15.0).abs() > 1.0, "moved: {kept:?}");
+
+    // On one plane again, the eye of the one not on show switches to it.
+    h.app.run("inspect.section.show", json!({"section": "Open"})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "face"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Faces"})).unwrap();
+    set_saved_section_shown(&mut h.app, "Open", true);
+    assert_eq!((h.app.session.section.len(), h.app.session.section_show), (1, SectionShow::Model));
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Open"), [true, false]));
+    // Neither shows only outlines: the cut is still both of them.
+    h.app.run("inspect.section", json!({"show_as": "outline"})).unwrap();
+    assert_eq!((of(&h).as_deref(), lit(&h)), (Some("Open"), [true, true]));
+}
+
 /// An edit's preview follows the Show choice too (#40154): with Cut face the resized box is there
 /// only for its cut, its twelve triangles in the section's stream, and with the others whole again.
 #[test]
