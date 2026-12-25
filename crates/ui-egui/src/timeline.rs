@@ -587,6 +587,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
             AxisDef::TwoPoints { .. } => "axis_two_points",
             AxisDef::Edge { .. } => "axis_edge",
+            AxisDef::Principal { .. } => "axis_principal",
         },
         FeatureKind::ConstructionPoint { def } => match def {
             PointDef::At { .. } => "point_vertex",
@@ -2668,6 +2669,7 @@ mod tests {
             ("two_planes", AxisDef::TwoPlanes { a: point(), b: point() }),
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
+            ("principal", AxisDef::Principal { bodies: vec!["Block".into()], number: 1 }),
         ] {
             cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }

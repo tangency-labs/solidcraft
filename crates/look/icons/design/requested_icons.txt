@@ -16,6 +16,7 @@ auto_constrain	false
 axis	false
 axis_edge	false
 axis_normal_to_face	false
+axis_principal	false
 axis_through_cylinder	false
 axis_two_planes	false
 axis_two_points	false

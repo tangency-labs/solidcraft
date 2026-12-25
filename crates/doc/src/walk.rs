@@ -840,7 +840,7 @@ impl Walk for AxisDef {
     fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(ExprItemMut<'a>)) {
         plane_exprs_mut(self.refs_mut(), f)
     }
-    construct_geometry!();
+    construct_geometry!(bodies, bodies_mut);
 }
 
 /// A Scale's base point: its pick walks as a construction reference does; the bodies' centre has

@@ -643,6 +643,7 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "construct.axis.two_planes",
                     "construct.axis.two_points",
                     "construct.axis.edge",
+                    "construct.axis.principal",
                 ],
             },
             CommandGroup {

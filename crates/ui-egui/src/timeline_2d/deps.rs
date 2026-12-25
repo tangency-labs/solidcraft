@@ -727,6 +727,7 @@ fn collect_axis_prereqs(def: &AxisDef, prereqs: &mut BTreeSet<u64>, name_to_id: 
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }
+        AxisDef::Principal { bodies, .. } => prereqs.extend(bodies.iter().filter_map(|body| body_producers.get(body.as_ref()))),
     }
 }
 

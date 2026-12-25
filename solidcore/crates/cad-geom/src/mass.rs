@@ -67,6 +67,41 @@ pub fn weighted_center(bodies: &[(f64, f64, Vec3)]) -> Option<Vec3> {
     Some(moment / mass).filter(|c| mass.abs() > 1e-300 && c.is_finite())
 }
 
+/// `inertia` of `mass` about its centre of mass, taken about a point `d` from that centre
+/// instead (parallel-axis theorem): I + m (|d|² E − d dᵀ).
+pub fn shifted_inertia(inertia: &[[f64; 3]; 3], mass: f64, d: Vec3) -> [[f64; 3]; 3] {
+    let dv = [d.x, d.y, d.z];
+    let d2 = d.dot(d);
+    let mut out = *inertia;
+    for (i, (row, di)) in out.iter_mut().zip(dv).enumerate() {
+        for (j, (cell, dj)) in row.iter_mut().zip(dv).enumerate() {
+            *cell += mass * (if i == j { d2 } else { 0.0 } - di * dj);
+        }
+    }
+    out
+}
+
+/// The inertia tensor about their common centre of mass of bodies weighed together as
+/// [`weighted_center`] weighs them, each given as its volume, its density, its own centre of mass
+/// and its inertia about that centre at unit density: that centre and the tensor, which is for
+/// densities over the largest one. `None` where they weigh nothing or a result is not finite.
+pub fn weighted_inertia(bodies: &[(f64, f64, Vec3, [[f64; 3]; 3])]) -> Option<(Vec3, [[f64; 3]; 3])> {
+    let weighed: Vec<_> = bodies.iter().map(|&(volume, density, center, _)| (volume, density, center)).collect();
+    let center = weighted_center(&weighed)?;
+    let top = bodies.iter().map(|b| b.1).fold(0.0f64, f64::max);
+    let mut sum = [[0.0f64; 3]; 3];
+    for (volume, density, own, inertia) in bodies {
+        let share = if top > 0.0 { density / top } else { 1.0 };
+        let about = shifted_inertia(&inertia.map(|row| row.map(|x| x * share)), volume * share, *own - center);
+        for (row, add) in sum.iter_mut().zip(about) {
+            for (cell, x) in row.iter_mut().zip(add) {
+                *cell += x;
+            }
+        }
+    }
+    sum.iter().flatten().all(|x| x.is_finite()).then_some((center, sum))
+}
+
 /// Volume and centroidal inertia of a uniformly filled triangle mesh at unit density.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MeshMassProperties {
@@ -190,7 +225,7 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
 
 #[cfg(test)]
 mod tests {
-    use super::{closed_mesh_mass_properties, closed_surface_volume, weighted_center};
+    use super::{closed_mesh_mass_properties, closed_surface_volume, weighted_center, weighted_inertia};
     use cad_values::Vec3;
 
     /// Two 20 mm cubes 80 mm apart: midway at one density, (10·1 + 90·2)/3 = 63.333 with the far
@@ -207,6 +242,37 @@ mod tests {
         assert_eq!(weighted_center(&[]), None);
         assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
         assert_eq!(weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]), None);
+    }
+
+    /// A 40 × 20 × 10 mm block weighed as two 20 mm halves has the block's own tensor,
+    /// V/12 (b² + c²) on the diagonal, whatever the density they share. With the far half twice
+    /// as dense the tensor about X is 1.5 of a half's double (both on the X axis), and about Y the
+    /// halves' own plus their share at 40/3 and 20/3 mm from the common centre.
+    #[test]
+    fn the_inertia_of_two_halves_is_that_of_the_whole() {
+        let own = |a: f64, b: f64, c: f64| {
+            let v = a * b * c / 12.0;
+            [[v * (b * b + c * c), 0.0, 0.0], [0.0, v * (a * a + c * c), 0.0], [0.0, 0.0, v * (a * a + b * b)]]
+        };
+        let half = own(20.0, 20.0, 10.0);
+        let at = |x: f64| Vec3::new(x, 0.0, 0.0);
+        for density in [7.85, 1e-307] {
+            let (center, sum) = weighted_inertia(&[(4000.0, density, at(10.0), half), (4000.0, density, at(30.0), half)]).unwrap();
+            assert!(center.dist(at(20.0)) < 1e-12);
+            let whole = own(40.0, 20.0, 10.0);
+            for (row, want) in sum.iter().zip(whole) {
+                for (x, w) in row.iter().zip(want) {
+                    assert!((x - w).abs() < 1e-6, "{sum:?} {whole:?}");
+                }
+            }
+        }
+        let (center, sum) = weighted_inertia(&[(4000.0, 2.0, at(10.0), half), (4000.0, 4.0, at(30.0), half)]).unwrap();
+        assert!(center.dist(at(70.0 / 3.0)) < 1e-12);
+        assert!((sum[0][0] - 1.5 * half[0][0]).abs() < 1e-6, "{sum:?}");
+        let far = 2000.0 * (40.0f64 / 3.0).powi(2) + 4000.0 * (20.0f64 / 3.0).powi(2);
+        assert!((sum[1][1] - 1.5 * half[1][1] - far).abs() < 1e-6, "{sum:?}");
+        assert_eq!(weighted_inertia(&[]), None);
+        assert_eq!(weighted_inertia(&[(1.0, 1.0, Vec3::ZERO, [[f64::NAN; 3]; 3])]), None);
     }
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.

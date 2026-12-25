@@ -15,10 +15,10 @@ use super::CommandSpec;
 use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, string_list, vec3};
 use crate::schema::construct::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
+    AxisEdgeParams, AxisNormalToFaceParams, AxisPrincipalParams, AxisPrincipalResult, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
     PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
     PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointMassCenterParams,
-    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams,
+    PointThreePlanesParams, PointTwoEdgesParams, PointVertexParams, PrincipalAxes,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
@@ -39,6 +39,7 @@ const POINT_CENTER_CONTRACT: TypedContract<PointCenterParams> = TypedContract::n
 const POINT_EDGE_PLANE_CONTRACT: TypedContract<PointEdgePlaneParams> = TypedContract::new();
 const POINT_ALONG_PATH_CONTRACT: TypedContract<PointAlongPathParams> = TypedContract::new();
 const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract::new();
+const AXIS_PRINCIPAL_CONTRACT: TypedContract<AxisPrincipalParams> = TypedContract::new();
 const POINT_MASS_CENTER_CONTRACT: TypedContract<PointMassCenterParams> = TypedContract::new();
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
@@ -80,6 +81,12 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&AXIS_EDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("edge: ref (a straight edge or sketch line); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+    CommandSpec::new("construct.axis.principal", "Axis Along Principal Axis", crate::checked!("construct.axis.principal", axis_principal)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("axis_principal")
+        .contract(&AXIS_PRINCIPAL_CONTRACT)
+        .output(output_schema_for::<AxisPrincipalResult>)
+        .params("bodies: one or more body names, weighed together as construct.point.mass_center weighs them; which: 1 (the smallest moment of inertia), 2, 3 (the largest) or \"all\" (the three as steps of their own, undone as one; not when editing a step), numbered and pointed as component.properties gives them; each axis goes through the center of mass and is found again on every rebuild; where the shape leaves its direction free (two equal moments), it takes the nearest axis of the component and `warning` says so; when an edit makes two moments change places, axes 1 and 2 (or 2 and 3) change places too; reverse?: bool (Reverse direction: the axis points the other way; default false); name? (with \"all\": the start of the three names)"),
     CommandSpec::new("construct.point.vertex", "Point At Vertex", crate::checked!("construct.point.vertex", point_at)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_vertex")
@@ -538,6 +545,34 @@ fn axis_edge(s: &mut Session, p: &Value) -> Result<Value> {
     axis(s, p, AxisDef::Edge { edge })
 }
 
+fn axis_principal(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "construct.axis.principal";
+    let bodies = weighed_bodies(s, cmd, p)?;
+    let which = p.get("which").and_then(PrincipalAxes::parse).ok_or_else(|| bad(cmd, "`which` must be 1, 2, 3 or \"all\""))?;
+    let PrincipalAxes::One(number) = which else {
+        if s.redefining.is_some() {
+            return Err(bad(cmd, "a step is one axis: `which` must be 1, 2 or 3 when editing it"));
+        }
+        // Each a step of its own, so one of them can be edited or deleted alone; one command, so
+        // one undo.
+        let mut p = p.clone();
+        let name = str_(&p, "name").map(str::to_string);
+        let (mut first, mut made) = (None, Vec::new());
+        for number in 1..=3u8 {
+            if let Some(name) = &name {
+                p["name"] = format!("{name} {number}").into();
+            }
+            let reply = axis(s, &p, AxisDef::Principal { bodies: bodies.clone(), number })?;
+            made.extend(reply.get("feature").and_then(Value::as_u64));
+            first.get_or_insert(reply);
+        }
+        let mut reply = first.unwrap_or_default();
+        reply["features"] = made.into();
+        return Ok(reply);
+    };
+    axis(s, p, AxisDef::Principal { bodies, number })
+}
+
 fn point_of_picks(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let def = picked_point(s, cmd, p)?.ok_or_else(|| bad(cmd, "not a point made of picks"))?;
     point(s, p, def)
@@ -771,16 +806,18 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
     }))
 }
 
-/// An axis as its command and saved references, each under the parameter of the command that
-/// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
-pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
-    match def {
+/// An axis made of picks as its command and saved references, each under the parameter of the
+/// command that takes it. Edit Feature fills the command's form from it. `None`: a principal
+/// axis, which is made of whole bodies.
+pub fn picked_axis_refs(def: &AxisDef) -> Option<(&'static str, Vec<(&'static str, &GeoRef)>)> {
+    Some(match def {
         AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
         AxisDef::Edge { edge } => ("construct.axis.edge", vec![("edge", edge)]),
-    }
+        AxisDef::Principal { .. } => return None,
+    })
 }
 
 fn plane_tangent(s: &mut Session, p: &Value) -> Result<Value> {

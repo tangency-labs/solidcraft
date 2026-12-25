@@ -73,6 +73,67 @@ pub struct AxisEdgeParams {
     pub common: AxisCommon,
 }
 
+/// Add a construction axis along a principal axis of inertia of bodies, or all three, found again
+/// on each rebuild.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AxisPrincipalParams {
+    /// The bodies weighed together, by name (at least one), as `construct.point.mass_center`
+    /// weighs them. The axes meet at their centre of mass.
+    pub bodies: StringList,
+    pub which: PrincipalAxes,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: AxisCommon,
+}
+
+/// Which principal axes of inertia to add.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PrincipalAxes {
+    One(u8),
+    All,
+}
+
+impl PrincipalAxes {
+    /// `1`, `2`, `3` (a number, or as text) or `all`.
+    pub fn parse(v: &serde_json::Value) -> Option<Self> {
+        match (v.as_str(), v.as_u64()) {
+            (Some("all"), _) => Some(PrincipalAxes::All),
+            (Some("1"), _) | (_, Some(1)) => Some(PrincipalAxes::One(1)),
+            (Some("2"), _) | (_, Some(2)) => Some(PrincipalAxes::One(2)),
+            (Some("3"), _) | (_, Some(3)) => Some(PrincipalAxes::One(3)),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for PrincipalAxes {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        PrincipalAxes::parse(&serde_json::Value::deserialize(d)?).ok_or_else(|| serde::de::Error::custom("must be 1, 2, 3 or \"all\""))
+    }
+}
+
+impl JsonSchema for PrincipalAxes {
+    fn schema_name() -> std::borrow::Cow<'static, str> {
+        "PrincipalAxes".into()
+    }
+    fn json_schema(_: &mut schemars::SchemaGenerator) -> schemars::Schema {
+        schemars::json_schema!({
+            "description": "Which axis: 1 (the smallest moment of inertia), 2 or 3 (the largest), as Properties numbers them, or \"all\" for the three of them, each a step of its own.",
+            "enum": [1, 2, 3, "all", "1", "2", "3"]
+        })
+    }
+}
+
+/// What `construct.axis.principal` returns: the feature, the first of them with `which: all`.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct AxisPrincipalResult {
+    #[serde(flatten)]
+    pub feature: super::features::FeatureResult,
+    /// With `which: all`: the three axes, by id, in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub features: Option<Vec<u64>>,
+}
+
 /// Add a construction point at a vertex or point.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]

@@ -8212,6 +8212,7 @@ fn hole_start_digest(doc: &Document, f: &Feature) -> u64 {
 fn mass_digest(doc: &Document, f: &Feature, st: Option<&ModelState>) -> u64 {
     let bodies = match &f.kind {
         FeatureKind::ConstructionPoint { def } => def.bodies(),
+        FeatureKind::ConstructionAxis { def, .. } => def.bodies(),
         _ => &[],
     };
     if bodies.is_empty() {
@@ -11611,6 +11612,9 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         FeatureKind::ConstructionAxis { def, .. } => {
             for r in def.refs() {
                 reads.geo_with_anchor(doc, f.component, st, r, &mut h, &mut has_captured_anchor);
+            }
+            for body in def.bodies() {
+                reads.placed_body(st, &body.0);
             }
         }
         FeatureKind::ConstructionPoint { def } => {
@@ -38584,11 +38588,15 @@ fn eval_feature_kind(
         }
         FeatureKind::ConstructionAxis { def, reverse } => {
             let cst = construction_state(doc, st, f.component)?;
-            let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
-            let (origin, dir) = crate::construct::resolve_axis(&ctx, def)?;
+            let ((origin, dir), bodies) = if let crate::construct::AxisDef::Principal { bodies, number } = def {
+                let weighed = crate::weigh::Weighed::at_step(doc, f, st, &cst, bodies, warning)?;
+                (weighed.principal_axis(*number, warning)?, weighed.bodies)
+            } else {
+                let ctx = crate::construct::Ctx { doc, vals, st: &cst, depth: 0, component: f.component };
+                (crate::construct::resolve_axis(&ctx, def)?, crate::construct::source_bodies(&ctx, &def.refs()))
+            };
             // Reverse direction (#30164): what reads the axis reads it pointing the other way.
             let dir = if *reverse { -dir } else { dir };
-            let bodies = crate::construct::source_bodies(&ctx, &def.refs());
             st.construct.push(crate::construct::Construct {
                 feature: f.id,
                 name: f.name.clone(),

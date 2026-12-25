@@ -1,0 +1,65 @@
+{
+  "en": {
+    "cmd.construct.axis.principal": "Axis Along Principal Axis",
+    "dialog.principal_axes_all": "All three axes",
+    "dialog.principal_axis_tip": "Axis 1 has the smallest moment of inertia, axis 3 the largest.",
+    "help.construct.axis.principal": "Creates construction axes along the principal axes of inertia of the bodies you pick, through their center of mass, weighed by their materials. Axis 1 has the smallest moment of inertia, axis 3 the largest, as in Properties. They are worked out again on every rebuild from the bodies as they are at the step. If a change makes two moments change places, their axes change places too. Where the shape leaves a direction free, as across a cylinder, the axis takes the nearest axis of the component and its step says so."
+  },
+  "ar": {
+    "cmd.construct.axis.principal": "محور على امتداد محور رئيسي",
+    "dialog.principal_axes_all": "المحاور الثلاثة",
+    "dialog.principal_axis_tip": "للمحور 1 أصغر عزم قصور ذاتي وللمحور 3 أكبره.",
+    "help.construct.axis.principal": "ينشئ محاور إنشاء على امتداد محاور القصور الذاتي الرئيسية للأجسام التي تختارها، مرورًا بمركز كتلتها، مرجّحة بحسب موادها. للمحور 1 أصغر عزم قصور ذاتي وللمحور 3 أكبره، كما في الخصائص. تُحسب من جديد عند كل إعادة بناء من الأجسام كما هي عند الخطوة. إذا أدى تغيير إلى تبادل عزمين موضعيهما، يتبادل محوراهما أيضًا. وحيث يترك الشكل الاتجاه حرًا، كما في عرض الأسطوانة، يأخذ المحور أقرب محور للمكوّن وتذكر خطوته ذلك."
+  },
+  "de": {
+    "cmd.construct.axis.principal": "Achse entlang einer Hauptachse",
+    "dialog.principal_axes_all": "Alle drei Achsen",
+    "dialog.principal_axis_tip": "Achse 1 hat das kleinste Trägheitsmoment, Achse 3 das größte.",
+    "help.construct.axis.principal": "Erstellt Konstruktionsachsen entlang der Hauptträgheitsachsen der gewählten Körper durch ihren Massenschwerpunkt, gewichtet nach ihren Materialien. Achse 1 hat das kleinste Trägheitsmoment, Achse 3 das größte, wie in den Eigenschaften. Sie werden bei jeder Neuberechnung aus den Körpern bestimmt, wie sie bei dem Schritt sind. Tauschen zwei Momente durch eine Änderung die Reihenfolge, tauschen auch ihre Achsen. Wo die Form eine Richtung offen lässt, etwa quer zu einem Zylinder, nimmt die Achse die nächstliegende Achse der Komponente, und ihr Schritt weist darauf hin."
+  },
+  "en-GB": {
+    "help.construct.axis.principal": "Creates construction axes along the principal axes of inertia of the bodies you pick, through their centre of mass, weighed by their materials. Axis 1 has the smallest moment of inertia, axis 3 the largest, as in Properties. They are worked out again on every rebuild from the bodies as they are at the step. If a change makes two moments change places, their axes change places too. Where the shape leaves a direction free, as across a cylinder, the axis takes the nearest axis of the component and its step says so."
+  },
+  "es": {
+    "cmd.construct.axis.principal": "Eje según un eje principal",
+    "dialog.principal_axes_all": "Los tres ejes",
+    "dialog.principal_axis_tip": "El eje 1 tiene el menor momento de inercia y el eje 3 el mayor.",
+    "help.construct.axis.principal": "Crea ejes de construcción según los ejes principales de inercia de los cuerpos que elijas, por su centro de masas, ponderados por sus materiales. El eje 1 tiene el menor momento de inercia y el eje 3 el mayor, como en Propiedades. Se vuelven a calcular en cada reconstrucción con los cuerpos tal como están en el paso. Si un cambio intercambia dos momentos, sus ejes también se intercambian. Donde la forma deja libre la dirección, como de través en un cilindro, el eje toma el eje más cercano del componente y su paso lo indica."
+  },
+  "fr": {
+    "cmd.construct.axis.principal": "Axe suivant un axe principal",
+    "dialog.principal_axes_all": "Les trois axes",
+    "dialog.principal_axis_tip": "L’axe 1 a le plus petit moment d’inertie, l’axe 3 le plus grand.",
+    "help.construct.axis.principal": "Crée des axes de construction suivant les axes principaux d’inertie des corps sélectionnés, passant par leur centre de gravité, pondérés par leurs matériaux. L’axe 1 a le plus petit moment d’inertie, l’axe 3 le plus grand, comme dans les propriétés. Ils sont recalculés à chaque reconstruction à partir des corps tels qu’ils sont à l’étape. Si une modification intervertit deux moments, leurs axes s’intervertissent aussi. Lorsque la forme laisse la direction libre, comme en travers d’un cylindre, l’axe prend l’axe le plus proche du composant et son étape le signale."
+  },
+  "he": {
+    "cmd.construct.axis.principal": "ציר לאורך ציר ראשי",
+    "dialog.principal_axes_all": "כל שלושת הצירים",
+    "dialog.principal_axis_tip": "לציר 1 מומנט ההתמד הקטן ביותר ולציר 3 הגדול ביותר.",
+    "help.construct.axis.principal": "יוצר צירי בנייה לאורך צירי ההתמד הראשיים של הגופים שבחרת, דרך מרכז המסה שלהם, משוקללים לפי החומרים שלהם. לציר 1 מומנט ההתמד הקטן ביותר ולציר 3 הגדול ביותר, כמו במאפיינים. הם מחושבים מחדש בכל בנייה מחדש לפי הגופים כפי שהם בשלב. אם שינוי מחליף בין שני מומנטים, גם הצירים שלהם מתחלפים. כאשר הצורה משאירה את הכיוון חופשי, כמו לרוחב גליל, הציר מקבל את הציר הקרוב ביותר של הרכיב והשלב שלו מציין זאת."
+  },
+  "ja": {
+    "cmd.construct.axis.principal": "主軸に沿った軸",
+    "dialog.principal_axes_all": "3本すべての軸",
+    "dialog.principal_axis_tip": "軸1の慣性モーメントが最小、軸3が最大です。",
+    "help.construct.axis.principal": "選んだボディの重心を通り、材料で重み付けした慣性主軸に沿って構築軸を作ります。プロパティと同じく、軸1の慣性モーメントが最小、軸3が最大です。再構築のたびに、そのステップでのボディから計算し直します。変更によって2つのモーメントの大小が入れ替わると、軸も入れ替わります。円柱を横切る向きのように形状から方向が決まらない場合、軸はコンポーネントの最も近い軸に合わせ、ステップにそのことを表示します。"
+  },
+  "ko": {
+    "cmd.construct.axis.principal": "주축을 따르는 축",
+    "dialog.principal_axes_all": "세 축 모두",
+    "dialog.principal_axis_tip": "축 1의 관성 모멘트가 가장 작고 축 3이 가장 큽니다.",
+    "help.construct.axis.principal": "선택한 바디를 재료로 가중한 질량 중심을 지나 관성 주축을 따르는 구성축을 만듭니다. 특성에서와 같이 축 1의 관성 모멘트가 가장 작고 축 3이 가장 큽니다. 재구성할 때마다 해당 단계의 바디로 다시 계산합니다. 변경으로 두 모멘트의 순서가 바뀌면 축도 서로 바뀝니다. 원통을 가로지르는 방향처럼 형상이 방향을 정하지 않으면 축은 컴포넌트의 가장 가까운 축을 따르고 단계에 그 사실을 표시합니다."
+  },
+  "vi": {
+    "cmd.construct.axis.principal": "Trục dọc theo trục chính",
+    "dialog.principal_axes_all": "Cả ba trục",
+    "dialog.principal_axis_tip": "Trục 1 có mô men quán tính nhỏ nhất, trục 3 lớn nhất.",
+    "help.construct.axis.principal": "Tạo các trục dựng dọc theo các trục quán tính chính của các thân khối bạn chọn, đi qua trọng tâm của chúng, tính theo vật liệu. Trục 1 có mô men quán tính nhỏ nhất, trục 3 lớn nhất, như trong Thuộc tính. Chúng được tính lại ở mỗi lần dựng lại từ các thân khối như ở bước đó. Nếu một thay đổi làm hai mô men đổi chỗ thì trục của chúng cũng đổi chỗ. Khi hình dạng để hướng tự do, như theo phương ngang của hình trụ, trục lấy trục gần nhất của thành phần và bước của nó cho biết điều đó."
+  },
+  "zh": {
+    "cmd.construct.axis.principal": "沿主轴的轴",
+    "dialog.principal_axes_all": "全部三个轴",
+    "dialog.principal_axis_tip": "轴 1 的惯性矩最小，轴 3 的最大。",
+    "help.construct.axis.principal": "沿所选实体的惯性主轴创建构造轴，通过其按材料加权的质心。与属性中一样，轴 1 的惯性矩最小，轴 3 的最大。每次重建时都会按该步骤处的实体重新计算。如果更改使两个惯性矩的大小互换，对应的轴也会互换。当形状不能确定方向时（例如圆柱的横向），轴取部件中最接近的坐标轴，并在其步骤中说明。"
+  }
+}

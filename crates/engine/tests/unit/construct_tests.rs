@@ -503,7 +503,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
         let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &s.doc.feature(id).unwrap().kind else {
             panic!("{command}: not a construction axis");
         };
-        let (found, refs) = crate::cmd::picked_axis_refs(def);
+        let (found, refs) = crate::cmd::picked_axis_refs(def).unwrap();
         assert_eq!(found, command);
         let (keys, saved): (&[&str], &[&GeoRef]) = match def {
             AxisDef::ThroughFace { face } => (&["face"], &[face]),
@@ -511,6 +511,7 @@ fn every_axis_kind_reports_its_command_and_reference_parameters() {
             AxisDef::TwoPlanes { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::TwoPoints { a, b } => (&["a", "b"], &[a, b]),
             AxisDef::Edge { edge } => (&["edge"], &[edge]),
+            AxisDef::Principal { .. } => panic!("{command}: not made of picks"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
@@ -1074,6 +1075,181 @@ fn a_point_at_the_center_of_mass_needs_bodies() {
     run(&mut s, "surface.unstitch", json!({"body": "A", "faces": [[10, 10, 20]]}));
     let error = s.execute("construct.point.mass_center", &json!({"bodies": ["A"]})).unwrap_err().to_string();
     assert!(error.contains("`A` is not weighed: it encloses no volume"), "{error}");
+}
+
+/// A block `long` (40 mm) × 20 × 10 mm turned 30° about Z, with its three principal axes named
+/// `Axis 1` to `Axis 3` (the values of #36623).
+fn turned_block() -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "long", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": "long", "width": 20, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Block"], "which": "all", "name": "Axis"}));
+    s
+}
+
+/// `v` turned 30° about Z.
+fn turned(v: Vec3) -> Vec3 {
+    let (sin, cos) = (0.5, 3.0f64.sqrt() / 2.0);
+    Vec3::new(v.x * cos - v.y * sin, v.x * sin + v.y * cos, v.z)
+}
+
+/// The three axes are the ones Properties gives, through the same centre of mass.
+fn as_properties(s: &mut Session, bodies: Value, names: [&str; 3]) {
+    let total = run(s, "component.properties", json!({}))["total"].clone();
+    let vector = |v: &Value| serde_json::from_value::<[f64; 3]>(v.clone()).map(Vec3::from).unwrap();
+    let center = mass_center(s, bodies);
+    assert!(center.dist(vector(&total["center_of_mass"])) < 1e-9);
+    for (i, name) in names.into_iter().enumerate() {
+        let (origin, dir) = axis(s, name);
+        assert!(exactly(origin, center), "{name}: {origin:?} {center:?}");
+        assert!(dir.dist(vector(&total["principal_axes"][i])) < 1e-9, "{name}: {dir:?} {}", total["principal_axes"][i]);
+    }
+}
+
+/// #36623: a 40 × 20 × 10 mm block turned 30° about Z has the moments 41.67, 141.67 and 166.67
+/// per unit of mass, (b² + c²) / 12, about its long side, its 20 mm side and Z. The three axes are
+/// steps of their own made in one undo step.
+#[test]
+fn principal_axes_of_a_turned_block_run_along_its_sides() {
+    let mut s = turned_block();
+    let center = turned(Vec3::new(20.0, 10.0, 5.0));
+    for (name, side) in [("Axis 1", turned(Vec3::X)), ("Axis 2", turned(Vec3::Y)), ("Axis 3", Vec3::Z)] {
+        let (origin, dir) = axis(&s, name);
+        assert!(exactly(origin, center) && exactly(dir, side), "{name}: {origin:?} {dir:?}");
+        assert_eq!(step_notes(&s, name), (None, None));
+    }
+    as_properties(&mut s, json!(["Block"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    let features = s.doc.features.len();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.doc.features.len(), construction_axes(&s).len()), (features - 3, 0), "one undo takes the three back");
+    let reply = run(&mut s, "construct.axis.principal", json!({"bodies": ["Block"], "which": "all"}));
+    assert_eq!(reply["features"].as_array().map(Vec::len), Some(3), "{reply}");
+    assert_eq!(reply["feature"], reply["features"][0]);
+}
+
+/// #36623: longer than 20 mm the block has its smallest moment about its long side, shorter about
+/// the 20 mm one: axes 1 and 2 change places as the length passes it, in the reopened design too.
+/// What stands on an axis goes with it.
+#[test]
+fn principal_axes_follow_their_moments_through_an_edit() {
+    let mut s = turned_block();
+    run(&mut s, "construct.plane.square_to_line", json!({"line": {"axis": "Axis 1"}, "point": {"point": [0, 0, 0]}, "name": "Cap"}));
+    assert!(exactly(plane(&s, "Cap").normal(), turned(Vec3::X)));
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut s = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!(exactly(axis(&s, "Axis 1").1, turned(Vec3::X)));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "15 mm"}));
+    assert!(parallel(axis(&s, "Axis 1").1, turned(Vec3::Y)), "{:?}", axis(&s, "Axis 1"));
+    assert!(parallel(axis(&s, "Axis 2").1, turned(Vec3::X)), "{:?}", axis(&s, "Axis 2"));
+    assert!(exactly(axis(&s, "Axis 1").0, turned(Vec3::new(7.5, 10.0, 5.0))));
+    assert!(parallel(plane(&s, "Cap").normal(), turned(Vec3::Y)));
+    as_properties(&mut s, json!(["Block"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    no_errors(&s);
+}
+
+/// #36623: a cylinder 40 mm long and 20 mm across has one axis its shape fixes, axis 1, with half
+/// of r² = 50 about it and (3 r² + h²) / 12 = 158.33 about every line across it. Axes 2 and 3
+/// take the component's nearest axes, and their steps say so.
+#[test]
+fn principal_axes_across_a_cylinder_are_told_to_be_free() {
+    let mut s = crate::session();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "axis": [0, 0, 1], "base": [5, 6, 7], "body_name": "Rod"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": "all", "name": "Axis"}));
+    for (name, side) in [("Axis 1", Vec3::Z), ("Axis 2", Vec3::X), ("Axis 3", Vec3::Y)] {
+        let (origin, dir) = axis(&s, name);
+        assert!(origin.dist(Vec3::new(5.0, 6.0, 27.0)) < 1e-6 && exactly(dir, side), "{name}: {origin:?} {dir:?}");
+    }
+    assert_eq!(step_notes(&s, "Axis 1"), (None, None));
+    for (name, number) in [("Axis 2", 2), ("Axis 3", 3)] {
+        let (error, warning) = step_notes(&s, name);
+        assert_eq!(error, None);
+        assert!(warning.as_ref().is_some_and(|w| w.contains(&format!("does not fix the direction of principal axis {number}"))), "{name}: {warning:?}");
+    }
+    as_properties(&mut s, json!(["Rod"]), ["Axis 1", "Axis 2", "Axis 3"]);
+}
+
+/// #36623: the axes weigh each body by its density, as Center of Mass does: the cubes 80 mm apart
+/// have their smallest moment along the line between them, whatever their materials, and the
+/// centre it goes through moves with them. A body left out of the mass no longer counts, which
+/// leaves one cube, whose axes are all free.
+#[test]
+fn principal_axes_weigh_bodies_by_their_materials() {
+    let mut s = balanced_cubes();
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["A", "B"], "which": 1, "name": "Line"}));
+    let line = |s: &Session| axis(s, "Line");
+    assert!(exactly(line(&s).0, Vec3::new(50.0, 10.0, 10.0)) && exactly(line(&s).1, Vec3::X), "{:?}", line(&s));
+    run(&mut s, "material.assign", json!({"bodies": ["B"], "material": "Dense"}));
+    assert!(exactly(line(&s).0, Vec3::new(190.0 / 3.0, 10.0, 10.0)), "{:?}", line(&s));
+    // A third block beside B turns the axis by how much it weighs.
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [80, 60, 0], "body_name": "C", "operation": "new"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["A", "B", "C"], "which": "all", "name": "Axis"}));
+    let light = axis(&s, "Axis 1").1;
+    as_properties(&mut s, json!(["A", "B", "C"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "material.assign", json!({"bodies": ["C"], "material": "Dense"}));
+    let dense = axis(&s, "Axis 1").1;
+    assert!(dense.dist(light) > 0.01, "{light:?} {dense:?}");
+    as_properties(&mut s, json!(["A", "B", "C"]), ["Axis 1", "Axis 2", "Axis 3"]);
+    run(&mut s, "body.mass", json!({"body": "B", "include": false}));
+    assert!(exactly(line(&s).0, Vec3::new(10.0, 10.0, 10.0)), "{:?}", line(&s));
+    assert!(step_notes(&s, "Line").1.is_some_and(|w| w.contains("does not fix the direction")));
+    // Nothing left to weigh: the reason, and no axis.
+    run(&mut s, "body.mass", json!({"body": "A", "include": false}));
+    assert!(step_notes(&s, "Line").0.is_some_and(|e| e.contains("Include in Mass is off for `A`; Include in Mass is off for `B`")));
+    assert!(construction_axes(&s).iter().all(|a| a.1 != "Line"));
+}
+
+/// #36623: a step is one axis. Editing it can make it another one or turn it round, never three;
+/// Reverse direction holds through a rebuild.
+#[test]
+fn a_principal_axis_is_edited_as_one_axis() {
+    let mut s = turned_block();
+    let command = "construct.axis.principal";
+    let features = s.doc.features.len();
+    let edit = |s: &mut Session, params: Value| s.execute("timeline.redefine", &json!({"feature": "Axis 2", "command": command, "params": params}));
+    edit(&mut s, json!({"bodies": ["Block"], "which": 3, "reverse": true})).unwrap();
+    assert!(exactly(axis(&s, "Axis 2").1, Vec3::ZERO - Vec3::Z), "{:?}", axis(&s, "Axis 2"));
+    run(&mut s, "parameters.change", json!({"name": "long", "expression": "50 mm"}));
+    assert!(exactly(axis(&s, "Axis 2").1, Vec3::ZERO - Vec3::Z), "{:?}", axis(&s, "Axis 2"));
+    let error = edit(&mut s, json!({"bodies": ["Block"], "which": "all"})).unwrap_err().to_string();
+    assert!(error.contains("a step is one axis"), "{error}");
+    assert_eq!(s.doc.features.len(), features);
+    let before = (*s.doc).clone();
+    for params in [
+        json!({"bodies": ["Block"]}),
+        json!({"bodies": ["Block"], "which": 0}),
+        json!({"bodies": ["Block"], "which": 4}),
+        json!({"bodies": ["Block"], "which": "long"}),
+        json!({"bodies": [], "which": 1}),
+        json!({"bodies": ["Nope"], "which": 1}),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{params}");
+        assert_eq!(*s.doc, before, "{params}");
+    }
+    // A number no command writes, from a damaged design, is a failed step with a reason.
+    let mut doc = (*s.doc).clone();
+    for f in &mut doc.features {
+        if let solidcraft_doc::FeatureKind::ConstructionAxis { def: solidcraft_doc::construct::AxisDef::Principal { number, .. }, .. } = &mut f.kind {
+            *number = 9;
+        }
+    }
+    let s = crate::session_new(doc);
+    assert!(step_notes(&s, "Axis 1").0.is_some_and(|e| e.contains("no principal axis 9")));
+}
+
+/// #36623: axes made in a turned component are those of the body in that component's frame and
+/// go with each placement: the free ones of a cylinder take the component's axes, not the world's.
+#[test]
+fn principal_axes_in_a_turned_component_take_its_axes() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 40, "axis": [0, 0, 1], "base": [0, 0, 0], "body_name": "Rod"}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "origin": [0, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"}));
+    run(&mut s, "construct.axis.principal", json!({"bodies": ["Rod"], "which": 2, "name": "Across"}));
+    let own = s.model.state().construct.iter().find(|c| c.name == "Across").map(|c| c.geom.clone()).unwrap();
+    assert!(matches!(own, solidcraft_doc::construct::ConstructGeom::Axis { dir, .. } if exactly(dir, Vec3::X)), "{own:?}");
+    assert!(exactly(axis(&s, "Across").1, turned(Vec3::X)), "{:?}", axis(&s, "Across"));
+    no_errors(&s);
 }
 
 #[test]
