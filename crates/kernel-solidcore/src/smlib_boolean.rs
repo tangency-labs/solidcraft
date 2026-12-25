@@ -406,7 +406,7 @@ mod smlib {
                 Err(ref err)
                     if op == BoolOp::Union
                         && (ka.is_none() || kb.is_none())
-                        && (matches!(err, solidcraft_smlib::Error::NotSolid)
+                        && (err.is_no_solid()
                             || matches!(
                                 err,
                                 solidcraft_smlib::Error::Solidcore(msg)

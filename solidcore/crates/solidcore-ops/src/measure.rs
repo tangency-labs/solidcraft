@@ -1474,7 +1474,7 @@ impl Body {
         measure_body("check_solid", self, |k, b| {
             Ok(match outward_solid_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }
@@ -1490,7 +1490,7 @@ impl Body {
         measure_body("check_solid_allowing_kinks", self, |k, b| {
             Ok(match solid_allowing_kinks_failure(k, b)? {
                 None => Ok(()),
-                Some(test) => Err(Error::NotSolidBecause(test)),
+                Some(test) => Err(Error::NotSolidBecause(test, None)),
             })
         })?
     }

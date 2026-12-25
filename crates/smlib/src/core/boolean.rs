@@ -76,7 +76,7 @@ pub(crate) fn boolean_tagged(a: &Body, b: &Body, op: BooleanOp) -> Result<Option
     let Err(ref err) = first else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && matches!(err, Error::NotSolid)) {
+    if !(err.is_radial_sector_failure() || op == BooleanOp::Union && err.is_no_solid()) {
         return first;
     }
     let ta = super::history::tag(a, 0)?;
@@ -136,7 +136,7 @@ pub(crate) fn boolean_tagged_owned(a: std::result::Result<&Body, Body>, b: std::
     let Some((sa, sb)) = shared_pair else {
         return first;
     };
-    if !(err.is_radial_sector_failure() || matches!(err, Error::NotSolid)) {
+    if !(err.is_radial_sector_failure() || err.is_no_solid()) {
         return first;
     }
     let ta = super::history::tag(sa, 0)?;

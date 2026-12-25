@@ -215,8 +215,10 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
         .unwrap()
         .is_valid());
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
 
     let mut made = boxed(&mut k);
@@ -257,6 +259,47 @@ fn a_result_failing_the_validity_check_is_refused_where_the_input_passes_it() {
     );
 }
 
+/// tangency-labs/solidcraft#40400: a closed result the validity check refuses says where: here
+/// one face of a box has a domain its edges' trims lie outside of, and the point given is the
+/// middle of one of the box's edges, each of which runs from a corner to the next (0 or 10 in two
+/// coordinates, 5 in the third). The words name the point and do not call the box open.
+#[test]
+fn a_closed_result_the_check_refuses_says_where() {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p2::{create_missing_uv_trim_curves, is_manifold_solid};
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    let mut made = boxed(&mut k);
+    create_missing_uv_trim_curves(&k, &mut made).unwrap();
+    let f = made.face_list()[0];
+    made.face_mut(f).unwrap().uv_domain = Extent2d::from_bounds(100.0, 100.0, 110.0, 110.0);
+    assert!(is_manifold_solid(&made).unwrap(), "the box is closed");
+    let e = done(&mut k, &mut made, expect, Contract::Closed)
+        .unwrap()
+        .unwrap_err();
+    assert!(e.not_solid_test().is_some(), "{e:?}");
+    let at = e.not_solid_at().unwrap();
+    let near = |x: f64, want: f64| (x - want).abs() < 1e-9;
+    assert_eq!(at.iter().filter(|&&x| near(x, 5.0)).count(), 1, "{at:?}");
+    assert_eq!(
+        at.iter()
+            .filter(|&&x| near(x, 0.0) || near(x, 10.0))
+            .count(),
+        2,
+        "{at:?}"
+    );
+    let words = e.to_string();
+    let [x, y, z] = at;
+    assert!(
+        words.contains(&format!("through ({x:.3}, {y:.3}, {z:.3})")),
+        "{words}"
+    );
+    assert!(!words.contains("not a closed solid"), "{words}");
+}
+
 /// solidcore#3370: a Roll-over's result under `Contract::Closed` is held to its input's
 /// validity even where the input is not proved a solid facing out. A box with its material
 /// outside passes the validity check at level 2 and is a closed manifold, but its volume is
@@ -287,8 +330,11 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let v = made.vertex_list()[0];
     made.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
     assert_eq!(
-        finish(&mut k, made, proved).unwrap().err(),
-        Some(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        finish(&mut k, made, proved)
+            .unwrap()
+            .err()
+            .and_then(|e| e.not_solid_test()),
+        Some(SolidTest::PointersInvalid)
     );
 
     let made = boxed(&mut k);
@@ -325,8 +371,10 @@ fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
     assert_eq!(expect, own);
     let mut made = moved(&mut k);
     assert_eq!(
-        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
-        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+        done(&mut k, &mut made, expect, Contract::Closed)
+            .unwrap()
+            .map_err(|e| e.not_solid_test()),
+        Err(Some(SolidTest::PointersInvalid))
     );
     // once: the same body again is checked
     blend_expect(&mut k, &mut input, Contract::Closed).unwrap();

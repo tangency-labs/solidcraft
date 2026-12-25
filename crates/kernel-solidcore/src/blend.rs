@@ -4544,6 +4544,7 @@ mod tests {
             E::Argument,
             E::Empty,
             E::NotSolid,
+            E::ResultRefused(Ops::NotSolid),
             E::NoMatch { point: 0 },
             E::Ambiguous { point: 1 },
             E::NoRoom,

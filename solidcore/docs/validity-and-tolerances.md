@@ -121,7 +121,7 @@ along an edge or at a vertex, and the boolean returns `None` for an empty result
 `finish` runs level 0, so the tolerance tests of level 2 are not part of the result contract.
 A blend is the one exception: where the body it is given is a solid that passes the check at
 level 2, its result must pass it too, else it is `Error::NotSolidBecause` naming the failed check
-(`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
+and, where the check names an edge, a point on it (`Expect::with_valid`, `solidcore-ops/src/body.rs`). A blend that opens corners into holes
 returns a sheet and is not held to it.
 
 The tests that decide each property, by the test numbers the check reports:

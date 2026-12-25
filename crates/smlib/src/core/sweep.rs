@@ -417,11 +417,11 @@ fn corner_refused(why: solidcore_ops::sweep::CornerRefusal, at: Option<[f64; 3]>
 }
 
 /// solidcore-ops' refusal of a sweep as the capi's: a draft corner as [`corner_refused`] words
-/// it, a result that is not a solid as [`Error::NotSolid`], the rest as solidcore-ops' blends
+/// it, a result that is not a solid as [`Error::no_solid`] does, the rest as solidcore-ops' blends
 /// and stitches are worded ([`super::blend::refused`]).
 fn sweep_error(call: &'static str, e: solidcore_ops::Error, detail: Option<String>) -> Error {
-    if e.not_solid_test().is_some() {
-        return Error::NotSolid;
+    if let Some(no_solid) = Error::no_solid(&e) {
+        return no_solid;
     }
     match e {
         solidcore_ops::Error::DraftCornerRefused { why, at } => corner_refused(why, at, None),

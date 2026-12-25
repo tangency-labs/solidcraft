@@ -261,6 +261,36 @@ fn not_one_foot_travels_by_its_type() {
     assert_ne!(other, Error::NotOneFoot { found: 3 }, "a deliberate refusal is not the classification's");
 }
 
+/// #40400: a refused result is called "not a closed solid" where it is open, and not where a check
+/// refuses it for something else: an open square, and a closed box with every face turned over,
+/// which the check refuses. Both are still no solid to a caller that tries again after one. The
+/// words of the second carry none the app reads a decision from.
+#[test]
+fn a_refused_result_is_called_open_only_where_it_is() {
+    let refusal = |body: &Body| body.check_solid().unwrap_err();
+    let turned = run("turned box", |k| {
+        let mut b = solidcore::primitive::api_primitives::create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0)?;
+        for f in b.face_list().to_vec() {
+            solidcore::topology::face::p1::flip_face_orientation(&mut b, f)?;
+        }
+        assert!(solidcore::topology::brep::p2::is_manifold_solid(&b)?, "the box is closed");
+        Ok(b)
+    })
+    .unwrap();
+    let (open, turned) = (refusal(&rectangle(0.0, 0.0, 10.0, 10.0)), refusal(&Body::from_kernel(turned)));
+    for e in [super::call::error("smlib_chamfer", open, None), super::call::error("smlib_chamfer", turned, None)] {
+        assert!(e.is_no_solid(), "{e:?}");
+        let words = e.to_string();
+        assert_eq!(words == "SMLib's result is not a closed solid", e == Error::NotSolid, "{words}");
+        assert_eq!(words.contains("closed solid"), e == Error::NotSolid, "{words}");
+        // an edge among the picks, a size that fits, a kind of input not taken yet
+        for read in ["at the edge at (", "the largest ", "builds at", "not supported", "larger than", "only "] {
+            assert!(!words.contains(read), "{words}");
+        }
+    }
+    assert!(!Error::Empty.is_no_solid());
+}
+
 /// Two 10 mm cubes touching along one edge, joined: a closed body whose two solids meet along
 /// that edge (four edgeuses round it), 2000 mm³.
 #[test]

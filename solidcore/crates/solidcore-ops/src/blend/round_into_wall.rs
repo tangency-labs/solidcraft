@@ -1150,7 +1150,7 @@ fn build(
     let made = with_body("blend_into_walls", &out, |k, b| {
         #[cfg(test)]
         if let Some(test) = FAIL_CHECK.with(std::cell::Cell::get) {
-            return Ok(Err(Error::NotSolidBecause(test)));
+            return Ok(Err(Error::NotSolidBecause(test, None)));
         }
         if let Err(e) = done(k, b, expect, options.contract)? {
             return Ok(Err(e));
@@ -1462,7 +1462,7 @@ mod tests {
         FAIL_CHECK.with(|f| f.set(None));
         assert_eq!(
             made.err(),
-            Some(Error::NotSolidBecause(crate::SolidTest::Invalid))
+            Some(Error::NotSolidBecause(crate::SolidTest::Invalid, None))
         );
         assert_eq!(b.volume(1e-10).unwrap(), before);
         // the check as it is passes the step, which takes what `tests/blend.rs`
