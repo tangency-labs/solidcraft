@@ -7394,8 +7394,9 @@ impl OffsetGeometryCreation {
             // The adjacent faces' extended surfaces that cut the curve nowhere,
             // together with any span across a collapsed face to that neighbour.
             let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
-            // (not upstream, #40370) where the curve touches an adjacent face's extended surface
-            let mut touches: Vec<Point3> = Vec::new();
+            // (not upstream, #40370) the stretches of the curve within the tolerance of an
+            // adjacent face's extended surface
+            let mut stretches: Vec<(O, Extent2d, f64, [(f64, Point2); 2])> = Vec::new();
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
@@ -7440,7 +7441,6 @@ impl OffsetGeometryCreation {
                 // Note that the adjacent surface intersection overrides tangent intersections
                 // Test the solutions to see if they are not nearly tangent.
                 face_solutions.push((solutions.len(), solutions.len()));
-                let mut stretches: Vec<[(f64, Point2); 2]> = Vec::new();
                 for sol in sols2.as_slice() {
                     // Not upstream (WR-495): a curve that lies on the surface all the way
                     // (the exact circle on a neighbour's offset plane, its one coincident
@@ -7453,12 +7453,13 @@ impl OffsetGeometryCreation {
                     {
                         continue;
                     }
-                    // Not upstream (#40370): the stretch may hold a touch
+                    // Not upstream (#40370): the stretch may hold a touch (below)
                     if sol.solution_type == SolutionType::RangeOfValues {
                         let at = |end: &SolutionEnd| -> Result<(f64, Point2)> {
                             Ok((end.param(0)?, Point2::new(end.param(1)?, end.param(2)?)))
                         };
-                        stretches.push([at(&sol.start)?, at(&sol.end)?]);
+                        let ends = [at(&sol.start)?, at(&sol.end)?];
+                        stretches.push((ext_surface, ext_domain, tol_3d, ends));
                     }
                     // (neither status is checked upstream: a failed evaluation leaves its
                     // output at SmPoint3d's SM_UNDEF_DOUBLE default; passed on here, WR-658)
@@ -7522,16 +7523,6 @@ impl OffsetGeometryCreation {
                         }
                     }
                 }
-                for ends in stretches {
-                    touches.extend(touch_between(
-                        k,
-                        curve_of(brep, curve_3d)?,
-                        ends,
-                        surface_of(brep, ext_surface)?,
-                        &ext_domain,
-                        tol_3d,
-                    )?);
-                }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
                         uncut.push((ext_surface, ext_domain, collapsed_span));
@@ -7541,22 +7532,42 @@ impl OffsetGeometryCreation {
                 }
             } // end iter every sOffAdjEU
 
-            // Not upstream (#40370): where the curve touches a neighbour's extended surface where
-            // the edge's two faces carry the vertex, that is the end, and the drop finds it. A
-            // cut or a meeting of the three surfaces near it is one of the two places where a dip
-            // within the tolerance crosses the surface, or where another neighbour's extension
-            // stops
-            if !touches.is_empty()
-                && Self::carried_onto(
-                    k,
-                    brep,
-                    executive,
-                    [Some(base_edgeuse), other_base_edgeuse],
-                    brep.vertex_point(base_vertex)?,
-                    &touches,
-                    brep.brep_tolerance(base_edge)?,
-                )?
+            // Not upstream (#40370): where nothing cuts the curve but the ends of such stretches,
+            // and the curve touches a neighbour's extended surface where the edge's two faces
+            // carry the vertex, that touch is the end. The end of a stretch, or a meeting of the
+            // three surfaces near it, is one of the two places where a dip within the tolerance
+            // crosses the surface, or where another neighbour's extension stops
+            let mut touch = None;
+            if !stretches.is_empty()
+                && solutions
+                    .as_slice()
+                    .iter()
+                    .all(|sol| sol.solution_type == SolutionType::RangeOfValues)
             {
+                let mut touches = Vec::new();
+                for (surface, domain, tol, ends) in stretches {
+                    touches.extend(touch_between(
+                        k,
+                        curve_of(brep, curve_3d)?,
+                        ends,
+                        surface_of(brep, surface)?,
+                        &domain,
+                        tol,
+                    )?);
+                }
+                if !touches.is_empty() {
+                    touch = Self::carried_onto(
+                        k,
+                        brep,
+                        executive,
+                        [Some(base_edgeuse), other_base_edgeuse],
+                        brep.vertex_point(base_vertex)?,
+                        &touches,
+                        brep.brep_tolerance(base_edge)?,
+                    )?;
+                }
+            }
+            if touch.is_some() {
                 solutions = SolutionArray::new();
                 face_solutions.clear();
                 crossing_surfaces.clear();
@@ -7630,7 +7641,10 @@ impl OffsetGeometryCreation {
                 }
                 dropped_vertices.push(base_vertex);
                 let tol_3d = brep.brep_tolerance(base_edge)?;
-                let point = brep.vertex_point(base_vertex)?;
+                let point = match touch {
+                    Some(touch) => touch,
+                    None => brep.vertex_point(base_vertex)?,
+                };
                 solutions = Self::point_solve(
                     k,
                     brep,
@@ -8536,12 +8550,12 @@ impl OffsetGeometryCreation {
         Ok(true)
     }
 
-    /// Not upstream (#40370): whether the offsets of `edgeuses`' two faces carry the old vertex
-    /// `point` to one of `places`, within `tol`: each moves it to its foot on that offset, and
-    /// both moves together lead to the new corner where the faces stand square to each other.
-    /// Where they do not, or the edge runs at a slant to the neighbour, the corner lies
-    /// elsewhere, and `false` leaves the end to the cuts. `false` too where the edge has no
-    /// offset on both its faces.
+    /// Not upstream (#40370): the one of `places` the offsets of `edgeuses`' two faces carry the
+    /// old vertex `point` to, within `tol`: each moves it to its foot on that offset, and both
+    /// moves together lead to the new corner where the faces stand square to each other. Where
+    /// they do not, or the edge runs at a slant to the neighbour, the corner lies elsewhere, and
+    /// `None` leaves the end to the cuts. `None` too where the edge has no offset on both its
+    /// faces.
     ///
     /// # Errors
     ///
@@ -8554,28 +8568,31 @@ impl OffsetGeometryCreation {
         point: Point3,
         places: &[Point3],
         tol: f64,
-    ) -> Result<bool> {
+    ) -> Result<Option<Point3>> {
         let mut corner = point;
         for eu in edgeuses {
             let Some(off_eu) = eu.and_then(|eu| executive.offset_edgeuse(eu)) else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(face) = brep.edgeuse_face(off_eu)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let Some(surface) = brep.face_surface(face)? else {
-                return Ok(false);
+                return Ok(None);
             };
             let (ext, domain) = executive.get_create_extended_surface(k, brep, surface)?;
             let ext = surface_of(brep, ext)?;
             let dropped =
                 ext.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
             if !dropped.success {
-                return Ok(false);
+                return Ok(None);
             }
             corner += ext.evaluate_point(k, dropped.result_uv)? - point;
         }
-        Ok(places.iter().any(|&place| distance(corner, place) <= tol))
+        Ok(places
+            .iter()
+            .copied()
+            .find(|&place| distance(corner, place) <= tol))
     }
 
     /// Not upstream (#3495): the end of an offset edge's curve `curve_3d` at a vertex where
