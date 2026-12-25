@@ -25613,7 +25613,12 @@ fn feature_tools_with_constructor(
             if let Some(sk) = sketch {
                 let stored = require_sketch(doc, st, sk.0, "sketch")?;
                 let ss = constructor_profile_in_frame(doc, stored, f)?;
-                let regions = select_profiles(&ss, profiles)?;
+                let selected = select_profiles(&ss, profiles)?;
+                let regions = if matches!(profiles, ProfileSel::Curves { loops, .. } if loops.len() == 1) && selected.len() > 1 {
+                    solidcraft_sketch::merge_regions(&selected)
+                } else {
+                    selected
+                };
                 if regions.iter().any(|r| !r.holes.is_empty()) {
                     return Err(DocError::Invalid("a coil from a sketch takes a profile without holes".into()));
                 }
@@ -27520,79 +27525,32 @@ fn stay_surfaces(st: &mut ModelState, src: &Feature, op: Operation, before: usiz
     }
 }
 
-/// A copied fillet or chamfer whose edge has no counterpart where the Mirror or Pattern puts it
-/// (no edge at the moved pick, or only a smooth join there): the refusal names the feature, says
-/// the point is its copy's position, and says why that can be (#33764, #37045): the corner is
-/// already blended, or the feature that makes the edge is not copied with it. Other errors are
-/// returned as they are.
-fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
-    let DocError::Kernel(solidcraft_kernel::KernelError::Invalid(m)) = &e else { return e };
-    let point = m.strip_prefix("no edge near the pick").map(str::trim).or_else(|| {
-        let at = m.strip_prefix("the edge ")?;
-        at.split_once(" is smooth: ").map(|(at, _)| at)
-    });
-    let Some(point) = point else { return e };
-    let verb = match f.kind {
-        FeatureKind::Mirror { .. } => "mirrored",
-        _ => "patterned",
-    };
-    let (blend, done) = if matches!(src.kind, FeatureKind::Chamfer { .. }) { ("chamfer", "chamfered") } else { ("round", "rounded") };
-    // Still the kernel's refusal, with its retry and cache handling: only the words change.
-    DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
-        "{} has no edge {point} to {blend}, the {verb} position of its edge. The corner there may already be {done}; otherwise select the feature that makes that edge with it, so it is {verb} too",
-        src.name
-    )))
-}
-
-/// The edges of a fillet or chamfer copied without the geometry it blends, as they were before it
-/// ran: what each copy looks for where its edges land (#37045).
-struct CopiedEdges {
-    /// How each edge runs at its middle; `None` where that can't be told.
-    along: Vec<Option<kernel::EdgeBeside>>,
-}
-
-impl CopiedEdges {
-    /// The edges at `found`, their middles, on the bodies of `before`.
-    fn new(before: Option<&ModelState>, preferred: Option<&str>, found: &[Vec3]) -> CopiedEdges {
-        let along = |p: &Vec3| {
-            let st = before?;
-            let b = &st.bodies.get(body_on_edge_preferring(st, preferred, *p)?)?.body;
-            let edge = *kernel::blend_edges(b, &[*p]).ok()?.first()?;
-            kernel::edge_beside(b, edge, *p).ok().flatten()
-        };
-        CopiedEdges { along: found.iter().map(along).collect() }
-    }
-
-    /// The edges of `body` that are the copies of these ones, each given by its number, the
-    /// placement that carries it there and its middle's image; and the point to blend each at.
-    fn on(&self, body: &Body, images: &[(usize, Mat, Vec3)]) -> kernel::Result<Vec<Option<(usize, Vec3)>>> {
-        let sought = |&(i, m, at): &(usize, Mat, Vec3)| kernel::EdgeSought {
-            at,
-            along: self.along.get(i).copied().flatten().map(|a| kernel::EdgeBeside { direction: crate::apply_vector(&m, a.direction), ..a }),
-        };
-        kernel::blend_edges_along(body, &images.iter().map(sought).collect::<Vec<_>>())
-    }
-
-    /// [`CopiedEdges::on`] for one copy on `mb`: the points to blend it at. A copy with no edge at
-    /// one of its images is refused: the kernel's own pick takes the nearest edge within a
-    /// twentieth of the body's size, which where the image is already blended is another edge.
-    fn require(&self, mb: &ModelBody, images: &[(usize, Mat, Vec3)], src: &Feature, f: &Feature) -> Result<Vec<Vec3>> {
-        if mb.body.is_mesh() {
-            return Ok(images.iter().map(|(_, _, p)| *p).collect());
-        }
-        let edges = self.on(&mb.body, images).map_err(|e| copied_edge_missing(e.into(), src, f))?;
-        let at = |((_, _, p), edge): (&(usize, Mat, Vec3), Option<(usize, Vec3)>)| {
-            edge.map(|(_, at)| at).ok_or_else(|| {
-                let none = format!("no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
-                copied_edge_missing(DocError::Kernel(kernel::KernelError::Invalid(none)), src, f)
-            })
-        };
-        images.iter().zip(edges).map(at).collect()
-    }
-}
-
 /// Move a copy using the same record checks as any other transform, with advice for the pattern
 /// whose copy fails the coordinate ceiling.
+/// A copied fillet or chamfer whose edge has no counterpart where the Mirror or Pattern puts it
+/// (the kernel finds no edge near the moved pick): the refusal names the feature, says the point
+/// is its copy's position, and says what to add (#33764). The edge it rounds was made by a
+/// feature that is not copied with it, so the copy has nothing to round. Other errors are
+/// returned as they are.
+fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
+    match e {
+        DocError::Kernel(solidcraft_kernel::KernelError::Invalid(m)) if m.starts_with("no edge near the pick") => {
+            let (copy, verb) = match f.kind {
+                FeatureKind::Mirror { .. } => ("mirrored", "mirrored"),
+                _ => ("patterned", "patterned"),
+            };
+            let point = m.strip_prefix("no edge near the pick").unwrap_or_default().trim();
+            let blend = if matches!(src.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "round" };
+            // Still the kernel's refusal, with its retry and cache handling: only the words change.
+            DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
+                "{} has no edge {point} to {blend}, the {copy} position of its edge: select the feature that makes that edge with it, so it is {verb} too",
+                src.name
+            )))
+        }
+        other => other,
+    }
+}
+
 fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Result<Body> {
     kernel::transform_matrix(body, matrix).map_err(|e| match (e, kind) {
         (kernel::KernelError::CoordinateCeiling, FeatureKind::Pattern { pattern, .. }) => {
@@ -32702,7 +32660,6 @@ fn fillet_copies_together(
     found: &[Vec3],
     mats: &[PatternPlacement],
     preferred_body: Option<&str>,
-    copied: Option<&CopiedEdges>,
     blend: impl Fn(&ModelBody, &[Vec3]) -> Result<Option<Traced>>,
 ) -> Result<bool> {
     let kept: Vec<&PatternPlacement> = mats.iter().filter(|p| p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single)))).collect();
@@ -32718,10 +32675,9 @@ fn fillet_copies_together(
     // Each copy's edges, all on one body (the same for every copy).
     let mut target: Option<usize> = None;
     let mut copies: Vec<Vec<Vec3>> = Vec::with_capacity(kept.len());
-    let mut images: Vec<(usize, Mat, Vec3)> = Vec::new();
     for placement in &kept {
         let mut moved = Vec::with_capacity(found.len());
-        for (i, p) in found.iter().enumerate() {
+        for p in found {
             let (m, on) = match preferred_body {
                 Some(name) => {
                     let hit = picks.copy(st, &placement.transform, *p, |b, q| (b.name == name).then(|| edge_through(b, q)).flatten())?;
@@ -32735,22 +32691,11 @@ fn fillet_copies_together(
                 return Ok(false);
             }
             moved.push(q);
-            images.push((i, m, q));
         }
         copies.push(moved);
     }
     let Some(ti) = target else { return Ok(false) };
     let Some(before) = st.bodies.get(ti).cloned() else { return Ok(false) };
-    if let Some(copied) = copied {
-        // A copy with no edge at its image is refused one by one ([`CopiedEdges::require`]), and
-        // one whose edge another copy takes too finds it gone.
-        let edges = copied.on(&before.body, &images).ok().and_then(|edges| edges.into_iter().collect::<Option<Vec<_>>>());
-        let Some(edges) = edges else { return Ok(false) };
-        if edges.iter().map(|(e, _)| *e).collect::<std::collections::BTreeSet<_>>().len() != edges.len() {
-            return Ok(false);
-        }
-        copies = edges.chunks(found.len()).map(|copy| copy.iter().map(|(_, at)| *at).collect()).collect();
-    }
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
     // Copies whose edges share no face or vertex cannot meet. Copies on one shared face (rims of
     // holes on a plate's top) are blended together too, and their result is kept only where
@@ -34107,8 +34052,6 @@ fn replay_planned(
         }
         names
     };
-    // Copies of blends alone: no copy makes the edges they blend ([`CopiedEdges`]).
-    let blends_only = plan.iter().all(|(src, _, _)| matches!(src.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }));
     for (index, (src, mats, placement_count)) in plan.iter().enumerate() {
         if track_identity {
             record(&mut previous, &mut produced, st);
@@ -34141,9 +34084,6 @@ fn replay_planned(
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
-            // Only the edges found are exact points on them; a pick may lie off its edge.
-            let copied = (blends_only && st.blend_edges.contains_key(&src.id))
-                .then(|| CopiedEdges::new(inputs.before(sources, src).ok(), body.as_deref(), &found));
             let picks = PickFrames::new(doc, st, own, src);
             let per_instance = instance_body_targets(doc, st, f.id, src.id, body, mats, true);
             // Copies that cannot meet: blended together, not one by one (#27889), in a pattern made
@@ -34159,7 +34099,7 @@ fn replay_planned(
                     // At the radii the original was fitted to, each copy's edge with its radius.
                     (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -34168,7 +34108,7 @@ fn replay_planned(
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
                         })
@@ -34178,7 +34118,7 @@ fn replay_planned(
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
-                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), copied.as_ref(), |mb, pts| {
+                        fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })
@@ -34240,14 +34180,6 @@ fn replay_planned(
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);
                     let Some(mb) = st.bodies.get(ti).cloned() else { continue };
-                    let moved = match &copied {
-                        Some(copied) => {
-                            let images: Vec<(usize, Mat, Vec3)> =
-                                idx.iter().zip(&moved).filter_map(|(&i, p)| Some((i, each.get(i)?.0, *p))).collect();
-                            copied.require(&mb, &images, src, f)?
-                        }
-                        None => moved,
-                    };
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
@@ -37578,7 +37510,12 @@ fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>
 /// A build without `mesh-convert` (the kernel stub build) has no Standard method; Reconstruct
 /// stays.
 #[cfg(not(feature = "mesh-convert"))]
-fn reconstruct_mesh(_: &[Vec3], _: &[[u32; 3]], _: f64) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
+fn reconstruct_mesh(
+    _: &[Vec3],
+    _: &[[u32; 3]],
+    _: f64,
+    _: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
+) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
     Err(DocError::Invalid("Convert Mesh's Standard method is not available in this build; the Reconstruct method is".into()))
 }
 
@@ -37587,8 +37524,9 @@ fn reconstruct_mesh(
     positions: &[Vec3],
     triangles: &[[u32; 3]],
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, bool)> {
-    let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance)
+    let result = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_mesh(positions, triangles, tolerance, overlaps)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
     Ok((converted_body(result.body)?, result.kind, result.overlapping))
 }
@@ -37604,8 +37542,9 @@ fn reconstruct_repaired_mesh(
     repaired: MeshRef<'_>,
     given: MeshRef<'_>,
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, ConvertedMesh, bool)> {
-    let (result, converted) = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_repaired_mesh(repaired, given, tolerance)
+    let (result, converted) = solidcraft_feature_mesh_fit::ops::mesh::reconstruct_repaired_mesh(repaired, given, tolerance, overlaps)
         .map_err(|error| DocError::Invalid(error.to_string()))?;
     Ok((converted_body(result.body)?, result.kind, converted, result.overlapping))
 }
@@ -37616,8 +37555,9 @@ fn reconstruct_repaired_mesh(
     repaired: MeshRef<'_>,
     _: MeshRef<'_>,
     tolerance: f64,
+    overlaps: solidcraft_feature_mesh_fit::ops::mesh::Overlaps,
 ) -> Result<(Body, solidcraft_feature_mesh_fit::ops::mesh::ReconstructionKind, ConvertedMesh, bool)> {
-    reconstruct_mesh(repaired.0, repaired.1, tolerance).map(|(body, kind, overlapping)| (body, kind, ConvertedMesh::Repaired, overlapping))
+    reconstruct_mesh(repaired.0, repaired.1, tolerance, overlaps).map(|(body, kind, overlapping)| (body, kind, ConvertedMesh::Repaired, overlapping))
 }
 
 /// The body of the record Convert Mesh built: checked as the kernel checks a record it built,
@@ -37655,6 +37595,9 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
 
 /// What Convert Mesh says when parts of its mesh may still run through each other in the body.
 pub const PARTS_MAY_OVERLAP: &str = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
+
+/// What Convert Mesh says of a design from before it united such parts, which keeps its body.
+pub const PARTS_KEPT_APART: &str = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
 
 /// What Convert Mesh says when Repair mesh first was on and the solid is made of the mesh without it (#40802).
 const CONVERTED_WITHOUT_REPAIR: &str = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
@@ -38046,7 +37989,7 @@ pub(crate) fn with_missing_glyph_notes(doc: &Document, mut warning: Option<Strin
             continue;
         }
         let LinkSource::Text { font, style, exprs, .. } = &l.source else { continue };
-        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing(&l.source) else { continue };
+        let Ok(out) = ss.sketch.saved_text_source_geometry_with_missing_for(&l.id, &l.source) else { continue };
         if out.note.is_some() && style.path.is_none() && exprs.is_empty() && !ss.sketch.link_curves(&l.id).is_empty() {
             continue;
         }
@@ -40618,7 +40561,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::MeshConvert { body, tolerance, method, repair } => {
+        FeatureKind::MeshConvert { body, tolerance, method, repair, parts_apart } => {
             let tolerance = val(vals, tolerance, Kind::Length)?;
             let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
@@ -40660,8 +40603,10 @@ fn eval_feature_kind(
             };
             let converted = match method {
                 crate::MeshConvertMethod::Standard => {
+                    use solidcraft_feature_mesh_fit::ops::mesh::Overlaps;
+                    let overlaps = if *parts_apart { Overlaps::Keep } else { Overlaps::Unite };
                     let (converted, kind, (positions, triangles), overlapping) = if *repair {
-                        let (converted, kind, made_of, overlapping) = reconstruct_repaired_mesh((positions, triangles), given, tolerance)?;
+                        let (converted, kind, made_of, overlapping) = reconstruct_repaired_mesh((positions, triangles), given, tolerance, overlaps)?;
                         // The solid's faces are named after the mesh it is made of.
                         let source = match made_of {
                             ConvertedMesh::Repaired => (positions, triangles),
@@ -40672,13 +40617,14 @@ fn eval_feature_kind(
                         };
                         (converted, kind, source, overlapping)
                     } else {
-                        let (converted, kind, overlapping) = reconstruct_mesh(positions, triangles, tolerance).map_err(open_hint)?;
+                        let (converted, kind, overlapping) = reconstruct_mesh(positions, triangles, tolerance, overlaps).map_err(open_hint)?;
                         (converted, kind, given, overlapping)
                     };
                     if overlapping {
+                        let overlap = if *parts_apart { PARTS_KEPT_APART } else { PARTS_MAY_OVERLAP };
                         *warning = Some(match warning.take() {
-                            Some(other) => format!("{other} {PARTS_MAY_OVERLAP}"),
-                            None => PARTS_MAY_OVERLAP.into(),
+                            Some(other) => format!("{other} {overlap}"),
+                            None => overlap.into(),
                         });
                     }
                     let converted = converted.with_color(source.body.color());

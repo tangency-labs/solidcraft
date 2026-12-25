@@ -544,6 +544,46 @@ fn a_box_the_repair_would_notch_converts_whole_with_and_without_repair() {
     }
 }
 
+/// The twelve facets of the box from `lo` to `hi`, turned outward.
+fn box_facets(lo: [f64; 3], hi: [f64; 3]) -> Vec<[[f64; 3]; 3]> {
+    let at = |x: usize, y: usize, z: usize| [[lo[0], hi[0]][x], [lo[1], hi[1]][y], [lo[2], hi[2]][z]];
+    let [a, b, c, d] = [at(0, 0, 0), at(1, 0, 0), at(1, 1, 0), at(0, 1, 0)];
+    let [e, f, g, h] = [at(0, 0, 1), at(1, 0, 1), at(1, 1, 1), at(0, 1, 1)];
+    let sides = [[a, d, c, b], [e, f, g, h], [a, b, f, e], [b, c, g, f], [c, d, h, g], [d, a, e, h]];
+    sides.iter().flat_map(|[p, q, r, s]| [[*p, *q, *r], [*p, *r, *s]]).collect()
+}
+
+/// The box the repair notches with an 8 x 8 mm post through it, 5 mm out of both sides: 6000 mm3
+/// and 1280 mm3, which share 640 mm3. The step says that the repair was not used, and with it what
+/// became of the overlap: united, 6640 mm3, there is nothing more to say; a design from before
+/// parts were united keeps 7280 mm3 and says so; and 256 loose cubes of 1 mm3 are more parts than
+/// are united, so 7536 mm3 may be too high.
+#[test]
+fn a_conversion_without_the_repair_also_says_what_became_of_overlapping_parts() {
+    let without = "The repaired mesh still had open edges, so the mesh was converted as it is, without the repair.";
+    let kept = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
+    let left = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
+    for (older, cubes, volume, said) in
+        [(false, 0, 6640., without.to_string()), (true, 0, 7280., format!("{without} {kept}")), (false, 256, 7536., format!("{without} {left}"))]
+    {
+        let mut facets = BOX_THE_REPAIR_NOTCHES.to_vec();
+        facets.extend(box_facets([3., 4., -5.], [11., 12., 15.]));
+        for i in 0..cubes {
+            let [x, y] = [f64::from(i % 16) * 3., 40. + f64::from(i / 16) * 3.];
+            facets.extend(box_facets([x, y, 0.], [x + 1., y + 1., 1.]));
+        }
+        let mut doc = (*mesh_of_facets(&facets).doc).clone();
+        let convert = json!({"type": "mesh_convert", "body": "Mesh", "tolerance": "0.05 mm", "repair": true, "parts_apart": older});
+        doc.add_feature(serde_json::from_value(convert).unwrap(), None).unwrap();
+        let s = Session::new(doc);
+        let result = s.model.results.last().unwrap();
+        assert!(result.error.is_none(), "older {older}, {cubes} cubes: {:?}", result.error);
+        assert_eq!(result.warning.as_deref(), Some(said.as_str()), "older {older}, {cubes} cubes");
+        let got = solidcraft_kernel::measure(&s.model.state().body("Mesh").unwrap().body).unwrap().volume;
+        assert!((got - volume).abs() < 1e-6, "older {older}, {cubes} cubes: {got} of {volume}");
+    }
+}
+
 /// The repaired mesh is still the one converted where it converts: a 30 x 20 x 10 mm box, 6000 mm3
 /// on six planes, whose edge `y = 0, z = 10` the top splits at x = 10 and the front at x = 20, with
 /// two facets of no area between them and a facet of its bottom given twice. As given it is
