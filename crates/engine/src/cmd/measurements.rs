@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::measurements::{KeptMeasurement, MAX_MEASUREMENT_NAME_CHARS, MAX_MEASUREMENTS, MeasuredItem};
 use solidcraft_doc::{Mat, ModelBody, ModelState};
+use solidcraft_geom::Vec3Geom;
 use solidcraft_io::markups::{Anchor, MAX_COORD};
 use solidcraft_kernel::api::record::Vec3;
 

@@ -1,5 +1,6 @@
 //! Review markups (`markup.*`): marking faces, following them through rebuilds, the history
 //! marker and configurations, threads and closing, pictures, writers that meet, and hostile input.
+//! And kept measurements (`measurement.*`, #39287), which find their faces and edges the same way.
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
@@ -579,4 +580,400 @@ fn a_markup_on_a_body_converted_to_sheet_metal_stays_on_it() {
     let maker = listed(&mut s)[0]["anchor"]["maker"].as_u64().unwrap();
     let st = s.world_state().unwrap();
     assert_eq!(crate::marked_body(&s.doc, &st, "Plate", maker, None, None, None).map(|b| b.name.as_str()), Some("Plate"));
+}
+
+/// A plate 60 × 40 × 10 with a ⌀10 hole at [20, 20], a ⌀9.8 pin in the hole and a stop 0.3 mm
+/// from the plate's side: the design of #39287.
+fn plate_pin_and_stop() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate", "name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 10, "base": [20, 20, 0], "operation": "cut", "targets": ["Plate"], "name": "Hole"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 9.8, "height": 20, "base": [20, 20, -5], "operation": "new_body", "body_name": "Pin", "name": "Pin"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [60.3, 0, 0], "length": 10, "width": 40, "height": 10, "operation": "new_body", "body_name": "Stop", "name": "Stop"}),
+    );
+    s
+}
+
+/// The issue's three measurements of [`plate_pin_and_stop`].
+fn keep_the_three(s: &mut Session) {
+    let face = |body: &str, at: [f64; 3]| json!({"type": "face", "body": body, "at": at});
+    let kept = [
+        ("Pin gap", "distance", json!([face("Pin", [24.9, 20.0, 5.0]), face("Plate", [25.0, 20.0, 5.0])])),
+        ("Stop gap", "distance", json!([face("Plate", [60.0, 20.0, 5.0]), face("Stop", [60.3, 20.0, 5.0])])),
+        ("Pin diameter", "diameter", json!([face("Pin", [24.9, 20.0, 5.0])])),
+    ];
+    for (name, value, items) in kept {
+        run(s, "measurement.add", json!({"name": name, "value": value, "items": items}));
+    }
+}
+
+fn kept(s: &mut Session) -> Vec<Value> {
+    run(s, "measurement.list", json!({}))["measurements"].as_array().cloned().unwrap()
+}
+
+/// The number of each kept measurement, in the order they were kept (`None`: it has none), and its
+/// state. One with no number says why, and has none under any key.
+fn numbers(s: &mut Session) -> Vec<(Option<f64>, String)> {
+    kept(s)
+        .iter()
+        .map(|m| {
+            let n = ["mm", "deg", "mm2", "mm3"].iter().find_map(|k| m.get(*k)).map(|v| v.as_f64().unwrap());
+            let state = m["state"].as_str().unwrap().to_string();
+            assert_eq!(n.is_some(), state == "ok", "{m}");
+            assert_eq!(m.get("why").is_some(), state != "ok", "{m}");
+            assert!(state == "ok" || ["exact", "from", "to"].iter().all(|k| m.get(*k).is_none()), "{m}");
+            (n, state)
+        })
+        .collect()
+}
+
+#[track_caller]
+fn assert_numbers(s: &mut Session, want: &[f64]) {
+    let got = numbers(s);
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for ((n, _), w) in got.iter().zip(want) {
+        assert!(n.is_some_and(|n| (n - w).abs() < 1e-6), "{got:?}, not {want:?}");
+    }
+}
+
+/// The table of #39287: ⌀10 less ⌀9.8 leaves a gap of 0.1 mm all round, ⌀9.6 one of 0.2 mm, and
+/// the stop, which the pin does not touch, keeps its 0.3 mm.
+#[test]
+fn kept_measurements_follow_an_edit_and_are_saved_with_the_design_but_not_their_numbers() {
+    let mut s = plate_pin_and_stop();
+    assert!(!String::from_utf8_lossy(&solidcraft_io::write_design(&s.doc).unwrap()).contains("measurements"), "none kept, nothing written");
+    keep_the_three(&mut s);
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    let rows = kept(&mut s);
+    assert!(rows.iter().all(|m| m["exact"] == true), "{rows:?}");
+    assert!((rows[0]["to"][0].as_f64().unwrap() - rows[0]["from"][0].as_f64().unwrap()).abs() <= 0.1 + 1e-9, "{}", rows[0]);
+    assert_eq!(rows[0]["items"][0]["body"], "Pin", "{}", rows[0]);
+
+    // Reading the list changes nothing: no undo step, the same design.
+    let (undo, doc) = (s.undo.len(), s.doc.clone());
+    kept(&mut s);
+    assert_eq!(s.undo.len(), undo);
+    assert!(std::sync::Arc::ptr_eq(&doc, &s.doc));
+
+    run(&mut s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": "4.8"}}));
+    assert_numbers(&mut s, &[0.2, 0.3, 9.6]);
+
+    // Saved, closed and opened: the same measurements and the same numbers, measured again. The
+    // file holds what is measured and no number.
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let doc = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(doc.measurements, s.doc.measurements);
+    let saved = serde_json::to_value(&doc.measurements).unwrap();
+    assert!(saved[0].as_object().unwrap().keys().all(|k| ["id", "name", "value", "items"].contains(&k.as_str())), "{saved}");
+    let mut opened = Session::new(doc);
+    assert_numbers(&mut opened, &[0.2, 0.3, 9.6]);
+    assert_eq!(kept(&mut opened), kept(&mut s));
+
+    // Undoing takes back the edit, then the last measurement.
+    run(&mut s, "edit.undo", json!({}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_numbers(&mut s, &[0.1, 0.3]);
+    run(&mut s, "edit.redo", json!({}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+}
+
+#[test]
+fn a_kept_measurement_waits_for_a_suppressed_body_and_is_lost_with_a_deleted_one() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    let states = |s: &mut Session| numbers(s).into_iter().map(|(_, state)| state).collect::<Vec<_>>();
+    let why = |s: &mut Session, i: usize| kept(s)[i]["why"].as_str().unwrap().to_string();
+
+    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": true}));
+    assert_eq!(states(&mut s), ["not_now", "ok", "not_now"]);
+    assert_eq!(why(&mut s, 0), "the body `Pin` this face was on is made by `Pin`, which is suppressed");
+    run(&mut s, "timeline.suppress", json!({"features": ["Pin"], "suppressed": false}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+
+    // The hole's face alone: the plate is still there.
+    run(&mut s, "timeline.suppress", json!({"features": ["Hole"], "suppressed": true}));
+    assert_eq!(states(&mut s), ["not_now", "ok", "ok"]);
+    assert_eq!(why(&mut s, 0), "the face of `Plate` is made by `Hole`, which is suppressed");
+    let items = kept(&mut s)[0]["items"].clone();
+    assert_eq!((&items[0]["state"], &items[1]["state"]), (&json!("ok"), &json!("not_now")), "{items}");
+    run(&mut s, "timeline.suppress", json!({"features": ["Hole"], "suppressed": false}));
+
+    run(&mut s, "timeline.rollback", json!({"position": 2}));
+    assert_eq!(states(&mut s), ["not_now", "not_now", "not_now"]);
+    assert!(why(&mut s, 1).contains("history marker"), "{}", why(&mut s, 1));
+    run(&mut s, "timeline.rollback", json!({"position": "end"}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+
+    run(&mut s, "timeline.delete", json!({"features": ["Hole"]}));
+    assert_eq!(states(&mut s), ["lost", "ok", "ok"]);
+    assert_eq!(why(&mut s, 0), "the face of `Plate` no longer exists");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "timeline.delete", json!({"features": ["Pin"]}));
+    assert_eq!(states(&mut s), ["lost", "ok", "lost"]);
+    assert_eq!(why(&mut s, 2), "the body `Pin` this face was on no longer exists");
+
+    // A body another feature makes does not take the name's measurements over.
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"diameter": 9.6, "height": 20, "base": [20, 20, -5], "operation": "new_body", "body_name": "Pin", "name": "Other pin"}),
+    );
+    assert_eq!(states(&mut s), ["lost", "ok", "lost"]);
+
+    // Picked again, under its own name and id. Renaming one that is lost works too.
+    let ids: Vec<u64> = kept(&mut s).iter().map(|m| m["id"].as_u64().unwrap()).collect();
+    let pin = json!({"type": "face", "body": "Pin", "at": [24.8, 20.0, 5.0]});
+    let r = run(&mut s, "measurement.edit", json!({"measurement": ids[2], "items": [pin]}));
+    assert_eq!((&r["id"], &r["name"], &r["state"]), (&json!(ids[2]), &json!("Pin diameter"), &json!("ok")), "{r}");
+    assert!((r["mm"].as_f64().unwrap() - 9.6).abs() < 1e-6, "{r}");
+    let r = run(&mut s, "measurement.edit", json!({"measurement": ids[0], "name": "Old pin gap"}));
+    assert_eq!((&r["name"], &r["state"]), (&json!("Old pin gap"), &json!("lost")), "{r}");
+    assert_eq!(run(&mut s, "measurement.delete", json!({"measurement": ids[0]})), json!({"deleted": ids[0]}));
+    assert_eq!(states(&mut s), ["ok", "ok"]);
+    let gone = refusal(&mut s, "measurement.delete", json!({"measurement": ids[0]}));
+    assert!(gone.contains("no measurement"), "{gone}");
+}
+
+/// A body renamed keeps its measurements. One whose body a lower pattern count removed is lost, and
+/// stays lost when another body of that pattern is given the name.
+#[test]
+fn a_kept_measurement_follows_its_body_and_never_another_one_given_its_name() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    run(&mut s, "body.rename", json!({"body": "Pin", "name": "Dowel"}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+    assert_eq!(kept(&mut s)[2]["items"][0]["body"], "Dowel");
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block", "name": "Block"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
+    );
+    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    let copies: Vec<&String> = names.iter().filter(|n| *n != "Block").collect();
+    assert_eq!(copies.len(), 2, "{names:?}");
+    let top = json!({"type": "face", "body": copies[1], "at": [45.0, 5.0, 10.0]});
+    run(&mut s, "measurement.add", json!({"value": "area", "items": [top]}));
+    assert_numbers(&mut s, &[100.0]);
+    run(&mut s, "timeline.edit", json!({"feature": "Row", "set": {"pattern.count1": "2"}}));
+    assert_eq!(numbers(&mut s)[0].1, "lost", "{:?}", kept(&mut s));
+    run(&mut s, "body.rename", json!({"body": copies[0], "name": copies[1]}));
+    assert_eq!(numbers(&mut s)[0].1, "lost", "{:?}", kept(&mut s));
+}
+
+/// Two placements of one component are two things: each measurement stays with the placement it
+/// was picked in, follows it where it moves, and is lost with it.
+#[test]
+fn a_kept_measurement_stays_with_its_placement_of_a_component() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Base", "name": "Base"}));
+    let made = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let (component, first) = (made["component"].clone(), made["occurrence"].as_u64().unwrap());
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [20, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body", "body_name": "Cube", "name": "Cube"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [30, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let world = s.world_state().unwrap();
+    let at = |x: f64| world.bodies.iter().find(|b| (b.body.exact_bounds().unwrap().min.x - x).abs() < 1e-6).unwrap().name.clone();
+    let (near, far) = (at(20.0), at(50.0));
+    let side = |body: &str, x: f64| json!({"type": "face", "body": body, "at": [x, 5.0, 5.0]});
+    for (body, x) in [(&near, 20.0), (&far, 50.0)] {
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": [side("Base", 10.0), side(body, x)]}));
+    }
+    assert_numbers(&mut s, &[10.0, 40.0]);
+    assert_eq!(kept(&mut s)[1]["items"][1]["occurrence"], json!([second]));
+
+    // A move not captured yet counts as well: the value is of what is shown.
+    run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [7, 0, 0], "capture": false}));
+    assert_numbers(&mut s, &[10.0, 47.0]);
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "occurrence.move", json!({"occurrence": first, "translate": [2, 0, 0], "capture": true}));
+    assert_numbers(&mut s, &[12.0, 47.0]);
+    // The part made longer in its own component: both placements' sides move with it.
+    let far_side = side(&near, 32.0);
+    run(&mut s, "measurement.add", json!({"name": "Part length", "value": "distance", "items": [side(&near, 22.0), far_side]}));
+    run(&mut s, "timeline.edit", json!({"feature": "Cube", "set": {"size.x": "12"}}));
+    assert_numbers(&mut s, &[12.0, 47.0, 12.0]);
+
+    run(&mut s, "selection.delete", json!({"occurrences": [second]}));
+    let rows = kept(&mut s);
+    assert_eq!((&rows[0]["state"], &rows[1]["state"]), (&json!("ok"), &json!("lost")), "{rows:?}");
+    assert!(rows[1]["why"].as_str().unwrap().contains("was removed from the assembly"), "{}", rows[1]);
+    run(&mut s, "edit.undo", json!({}));
+    assert_numbers(&mut s, &[12.0, 47.0, 12.0]);
+
+    // Put into another component, the placement has another path and keeps its measurements.
+    let outer = run(&mut s, "component.create", json!({"name": "Assembly", "grounded": false}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.reparent", json!({"occurrence": second, "parent": outer["component"]}));
+    assert_numbers(&mut s, &[12.0, 47.0, 12.0]);
+    assert_eq!(kept(&mut s)[1]["items"][1]["occurrence"], json!([outer["occurrence"], second]));
+}
+
+/// Bodies made into components keep the measurements kept before.
+#[test]
+fn a_kept_measurement_survives_its_bodies_becoming_components() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Plate", "Pin"]}));
+    assert_numbers(&mut s, &[0.1, 0.3, 9.8]);
+}
+
+/// Every value `inspect.measure` gives of faces, edges and bodies, against the shape's own figures.
+#[test]
+fn each_value_of_a_kept_measurement_is_measured_and_says_whether_it_is_exact() {
+    let mut s = plate_pin_and_stop();
+    let face = |body: &str, at: [f64; 3]| json!({"type": "face", "body": body, "at": at});
+    let (pin, hole) = (face("Pin", [24.9, 20.0, 5.0]), face("Plate", [25.0, 20.0, 5.0]));
+    let (top, side) = (face("Plate", [50.0, 30.0, 10.0]), face("Plate", [60.0, 20.0, 5.0]));
+    let whole = |body: &str| json!({"type": "body", "body": body});
+    let rim = json!({"type": "edge", "body": "Plate", "at": [25.0, 20.0, 10.0]});
+    let long = json!({"type": "edge", "body": "Plate", "at": [30.0, 0.0, 10.0]});
+    let pi = std::f64::consts::PI;
+    for (value, items, unit, want, exact) in [
+        ("distance", json!([pin, side]), "mm", 60.0 - 24.9, true),
+        ("distance", json!([rim, long]), "mm", 15.0, true),
+        ("distance", json!([whole("Plate"), whole("Stop")]), "mm", 0.3, true),
+        // `inspect.measure` reads a face against a whole body off the display mesh.
+        ("distance", json!([side, whole("Stop")]), "mm", 0.3, false),
+        ("center_distance", json!([pin, side]), "mm", 40.0, true),
+        ("center_distance", json!([pin, hole]), "mm", 0.0, true),
+        ("angle", json!([top, side]), "deg", 90.0, true),
+        ("diameter", json!([rim]), "mm", 10.0, true),
+        ("radius", json!([pin]), "mm", 4.9, true),
+        ("length", json!([rim]), "mm", 10.0 * pi, true),
+        ("length", json!([long]), "mm", 60.0, true),
+        ("area", json!([top]), "mm2", 2400.0 - 25.0 * pi, true),
+        ("volume", json!([whole("Plate")]), "mm3", (2400.0 - 25.0 * pi) * 10.0, true),
+    ] {
+        let r = run(&mut s, "measurement.add", json!({"value": value, "items": items}));
+        assert!(r[unit].as_f64().is_some_and(|n| (n - want).abs() <= want.max(1.0) * 1e-6), "{r}, not {want}");
+        assert_eq!(r["exact"], json!(exact), "{r}");
+    }
+    let names: Vec<Value> = kept(&mut s).iter().take(5).map(|m| m["name"].clone()).collect();
+    assert_eq!(names, ["Distance 1", "Distance 2", "Distance 3", "Distance 4", "Centre distance 1"]);
+
+    // The farthest distance is read off points of the display mesh.
+    let r = run(&mut s, "measurement.add", json!({"value": "max_distance", "items": [side, face("Stop", [70.3, 20.0, 5.0])]}));
+    assert_eq!(r["exact"], false, "{r}");
+
+    for (value, items, says) in [
+        ("diameter", json!([top]), "one round face"),
+        ("distance", json!([top]), "two different items"),
+        ("distance", json!([top, top]), "two different items"),
+        ("length", json!([rim, long]), "one edge"),
+        ("area", json!([rim]), "one face"),
+        ("volume", json!([top]), "one closed body"),
+        ("distance", json!([face("Plate", [30.0, 20.0, 5.0]), side]), "at that point"),
+        ("distance", json!([{"type": "face", "body": "Plate"}, side]), "`index`"),
+        ("distance", json!([{"type": "face", "body": "Plate", "index": 99}, side]), "with that index"),
+        ("distance", json!([face("Nothing", [0.0, 0.0, 0.0]), side]), "no body `Nothing`"),
+        ("distance", json!([]), "one or two"),
+        ("distance", json!([top, side, pin]), "one or two"),
+    ] {
+        let (doc, undo) = (s.doc.clone(), s.undo.len());
+        let e = refusal(&mut s, "measurement.add", json!({"value": value, "items": items}));
+        assert!(e.contains(says), "{value} {items}: {e}");
+        assert!(std::sync::Arc::ptr_eq(&doc, &s.doc) && s.undo.len() == undo, "a refused call changes nothing");
+    }
+}
+
+/// A saved measurement this version can't read, or one edited by hand, is kept as it is, says so
+/// and never stops the list.
+#[test]
+fn a_kept_measurement_from_a_newer_or_a_broken_file_is_listed_without_a_number() {
+    let mut s = plate_pin_and_stop();
+    keep_the_three(&mut s);
+    let mut saved = serde_json::to_value(&*s.doc).unwrap();
+    let good = saved["measurements"][0].clone();
+    let mut broken = Vec::new();
+    for (i, (key, value)) in [
+        ("/value", json!("mean_curvature")),
+        ("/items/0/type", json!("vertex")),
+        ("/items/0/at", json!([1e300, 0, 0])),
+        ("/items/0/at", json!(null)),
+        ("/items/0/name", json!("")),
+        ("/items/0/body", json!("")),
+        ("/items/0/path", json!([7, 7, 7])),
+        ("/items", json!([])),
+        ("/items", json!([good["items"][0], good["items"][1], good["items"][0], good["items"][1]])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut m = good.clone();
+        *m.pointer_mut(key).unwrap_or(&mut Value::Null) = value.clone();
+        if key == "/items/0/path" {
+            m["items"][0]["path"] = value;
+        }
+        m["id"] = json!(1000 + i);
+        broken.push(m);
+    }
+    let count = broken.len();
+    saved["measurements"] = Value::from(broken);
+    let doc: solidcraft_doc::Document = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&doc).unwrap()["measurements"][0]["value"], "mean_curvature");
+    let mut s = Session::new(doc);
+    let rows = kept(&mut s);
+    assert_eq!(rows.len(), count);
+    // The wrong path leads to no placement: the body is at the root, once, and in another
+    // component than none, so only that one is still measured or lost, never wrong.
+    for m in &rows {
+        assert!(m["state"] != "ok" || (m["mm"].as_f64().unwrap() - 0.1).abs() < 1e-6, "{m}");
+    }
+    assert!(rows[0]["why"].as_str().unwrap().contains("mean_curvature"), "{}", rows[0]);
+    // A new one never takes an id in use.
+    let r = run(&mut s, "measurement.add", json!({"value": "volume", "items": [{"type": "body", "body": "Pin"}]}));
+    assert!(r["id"].as_u64().unwrap() > 1000 + count as u64 - 1, "{r}");
+}
+
+/// 1,000 measurements a design. The cost of 50 is only paid when the list is read: the times are
+/// printed (`--nocapture`), the counts asserted.
+#[test]
+fn fifty_kept_measurements_are_measured_only_when_the_list_is_read() {
+    let mut s = plate_pin_and_stop();
+    let edit = |s: &mut Session, r: &str| {
+        let t = std::time::Instant::now();
+        run(s, "timeline.edit", json!({"feature": "Pin", "set": {"radius": r}}));
+        t.elapsed()
+    };
+    let without: Vec<_> = ["4.8", "4.7", "4.9"].iter().map(|r| edit(&mut s, r)).collect();
+    let pin = json!({"type": "face", "body": "Pin", "at": [24.9, 20.0, 5.0]});
+    let hole = json!({"type": "face", "body": "Plate", "at": [25.0, 20.0, 5.0]});
+    for _ in 0..50 {
+        run(&mut s, "measurement.add", json!({"value": "distance", "items": [pin, hole]}));
+    }
+    let with: Vec<_> = ["4.8", "4.7", "4.9"].iter().map(|r| edit(&mut s, r)).collect();
+    let t = std::time::Instant::now();
+    assert_numbers(&mut s, &[0.1; 50]);
+    println!("edit without {without:?}, with 50 kept {with:?}; reading the list of 50 {:?}", t.elapsed());
+
+    let one = s.doc.measurements[0].clone();
+    s.doc_mut().measurements = vec![one; 1000];
+    let e = refusal(&mut s, "measurement.add", json!({"value": "distance", "items": [pin, hole]}));
+    assert!(e.contains("at most 1000"), "{e}");
+}
+
+/// A component inside another one is found by its path (its parent is a component, not a placement).
+#[test]
+fn a_markup_on_a_component_inside_another_is_anchored() {
+    let (mut s, _dir) = session("nested");
+    let outer = run(&mut s, "component.create", json!({"name": "Assembly"}));
+    let inner = run(&mut s, "component.create", json!({"name": "Part"}));
+    let path = json!([outer["occurrence"], inner["occurrence"]]);
+    run(&mut s, "markup.add", json!({"occurrence": path, "text": "Which part?"}));
+    assert_eq!(listed(&mut s)[0]["found"]["state"], "anchored");
 }

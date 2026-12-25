@@ -1222,7 +1222,8 @@ fn spacing(cmd: &str, items: &[Item]) -> Result<Spacing> {
 /// `inspect.measure` with `items`: one or two selections, or three or more round ones for
 /// their spacing.
 pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
-    let (out, _) = measured_items(s, &s.world_state()?, items)?;
+    let st = s.world_state()?;
+    let (out, _) = measured_items(s, &st, items)?;
     serde_json::to_value(MeasureResult { measured: Measured::Items(Box::new(out)), param_warnings: Vec::new() })
         .map_err(|e| bad("inspect.measure", e.to_string()))
 }
