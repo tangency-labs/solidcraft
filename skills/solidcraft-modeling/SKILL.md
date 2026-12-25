@@ -54,7 +54,7 @@ With only the MCP tools, a part with many steps, computed positions or loops goe
 - **Sketch ids** start at 1 for each kind in each sketch (`l1`, `c1`, `a1`, `p1`).
   - Count what the earlier steps of that sketch created. For example, `rectangle.center` makes `l1`-`l6` and `p1`-`p5`.
   - If either coordinate names a parameter, the point can take the next `p` id. For example, draw `sketch.arc.three_point` from `p1` to `p2` with parameter `W` set to `40 mm`. With `through:["W/2","35"]`, the arc uses `p3` for the through point and the next `sketch.point` creates `p4`. With `through:[20,35]`, the next `sketch.point` creates `p3`.
-  - Use known ids in the same batch. If unsure, end the batch at the step that creates the points and read `created.points` before using them.
+  - Use known ids in the same batch. If unsure, end the batch at the step that creates the points and read `created.points` before using them. In a compact reply (`call_command`, or a batch with `verbose: false`), `created.points` can become `created.point_count`; read the ids from `sketch.inspect` instead.
 - **Positions that must follow a parameter** come from:
   - sketch dimensions to `"origin"` with expression values (`"w/2 - wall - 6"`)
   - expression fields such as `solid.cylinder base:["w/2-6","d/2-6","wall"]`
