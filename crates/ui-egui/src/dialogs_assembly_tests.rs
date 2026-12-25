@@ -7580,28 +7580,22 @@ fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_b
 }
 
 #[test]
-fn planar_face_joint_preference_defaults_off_and_persists() {
-    let old: crate::prefs::Prefs = serde_json::from_value(json!({})).unwrap();
-    assert!(!old.planar_face_joints);
-    assert!(!old.animate_joint_placement);
-    let mut h = crate::scenario::Harness::new();
-    h.app.home.open = false;
-    h.call("ui.prefs", json!({"open": "Design"}));
-    crate::prefs::reveal_preference(&mut h, "prefs:planar_face_joints");
-    h.step(&json!({"click": {"handle": "prefs:planar_face_joints"}})).unwrap();
-    crate::prefs::reveal_preference(&mut h, "prefs:animate_joint_placement");
-    h.step(&json!({"click": {"handle": "prefs:animate_joint_placement"}})).unwrap();
-    h.call("ui.prefs", json!({"button": "apply"}));
-    let mut restored = SolveApp::new(Session::default(), Default::default());
-    restored.load_prefs(&h.app.prefs());
-    assert!(restored.preferences.planar_face_joints);
-    assert!(restored.preferences.animate_joint_placement);
-    h.call("ui.prefs", json!({"button": "defaults"}));
-    assert!(!h.app.preferences.planar_face_joints);
-    assert!(!h.app.preferences.animate_joint_placement);
+fn planar_face_joint_dialog_controls_default_off() {
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let mut d = app.dialog.take().unwrap();
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+    assert!(!f.match_faces);
+    assert!(!f.animate_placement);
+    f.match_faces = true;
+    f.animate_placement = true;
+    app.start("joint.create");
+    let Kind::Assembly(Asm::Joint(f)) = &app.dialog.as_ref().unwrap().kind else { panic!("expected Joint") };
+    assert!(!f.match_faces);
+    assert!(!f.animate_placement);
 }
 
-/// The Joint preference changes only a pair of planar face picks. The first component moves,
+/// The Joint dialog option changes only a pair of planar face picks. The first component moves,
 /// the second stays, and a positive offset is measured on the moving face's original side.
 #[test]
 fn planar_face_joint_keeps_parallel_orientation_and_leaves_three_freedoms() {
@@ -7613,14 +7607,15 @@ fn planar_face_joint_keeps_parallel_orientation_and_leaves_three_freedoms() {
         let before_a = world(&app, a);
         let before_b = world(&app, b);
         let fixed_face = Vec3::new(10.0, 10.0, 10.0);
-        app.preferences.planar_face_joints = true;
         app.start("joint.create");
         let mut d = app.dialog.take().unwrap();
         for point in [moving_face, fixed_face] {
             d.pick(&app.session, face_sel(&app.session, point).unwrap());
         }
         let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
-        f.offset[2] = "1 mm".into();
+        f.match_faces = true;
+        app.run("parameters.add", json!({"name":"gap", "expression":"1 mm"})).unwrap();
+        f.offset[2] = if moving_face.z < fixed_face.z { "=gap" } else { "1 mm" }.into();
         let commands = apply_commands(&app, &d).unwrap();
         let p = &commands[0].1;
         assert_eq!(p["match_planar_faces"], true);
@@ -7652,6 +7647,10 @@ fn planar_face_joint_keeps_parallel_orientation_and_leaves_three_freedoms() {
         app.run("joint.drive", json!({"joint": joint, "values": [5, -7, 35]})).unwrap();
         assert!((gap(&app) - expected).abs() < 1e-6);
         assert_eq!(world(&app, a), before_a);
+        if expected < 0.0 {
+            app.run("parameters.change", json!({"name":"gap", "expression":"2 mm"})).unwrap();
+            assert!((gap(&app) + 2.0).abs() < 1e-6);
+        }
     }
 }
 
@@ -7666,13 +7665,13 @@ fn planar_face_joint_tilts_only_the_first_component_and_can_flip() {
         let world = |app: &SolveApp, id| solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, id);
         let before_a = world(&app, a);
         let before_b = world(&app, b);
-        app.preferences.planar_face_joints = true;
         app.start("joint.create");
         let mut d = app.dialog.take().unwrap();
         for point in [Vec3::new(30.0, 10.0, 5.0), Vec3::new(10.0, 10.0, 10.0)] {
             d.pick(&app.session, face_sel(&app.session, point).unwrap());
         }
         let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+        f.match_faces = true;
         f.flip = flip;
         let commands = apply_commands(&app, &d).unwrap();
         for (cmd, p) in commands {
@@ -7694,12 +7693,13 @@ fn planar_face_joint_tilts_only_the_first_component_and_can_flip() {
 #[test]
 fn planar_face_joint_refuses_to_move_the_second_pick() {
     let mut app = two_boxes();
-    app.preferences.planar_face_joints = true;
     app.start("joint.create");
     let mut d = app.dialog.take().unwrap();
     for point in [Vec3::new(10.0, 10.0, 10.0), Vec3::new(30.0, 10.0, 5.0)] {
         d.pick(&app.session, face_sel(&app.session, point).unwrap());
     }
+    let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+    f.match_faces = true;
     let commands = apply_commands(&app, &d).unwrap();
     let before = app.session.doc.clone();
     assert!(app.run(&commands[0].0, commands[0].1.clone()).is_err());
@@ -7726,7 +7726,6 @@ fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() 
             if grounded {
                 app.run("occurrence.ground", json!({"occurrence":a, "grounded":true})).unwrap();
             }
-            app.preferences.planar_face_joints = true;
             let world = |app: &SolveApp, id| solidcraft_engine::doc::joints::occurrence_world(&app.session.doc, id);
             let fixed = world(&app, a);
             let check_ground = |app: &SolveApp| {
@@ -7750,6 +7749,7 @@ fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() 
                 d.pick(&app.session, pb);
                 d.pick(&app.session, pa);
                 let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+                f.match_faces = true;
                 // The opted-in mode supersedes the regular Rigid or Revolute default.
                 f.kind = if reverse { 1 } else { 0 };
                 f.flip = reverse;
@@ -7787,9 +7787,30 @@ fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() 
                         );
                         assert_eq!(side.snap.face_names().len(), 1, "only the round wall is referenced");
                     }
+                    let named_wall = match &j.a.snap {
+                        Snap::Axis { axis, .. } => match axis.as_ref() {
+                            AxisRef::Target(AxisTarget::Geo { geo: GeoRef::Face { name: Some(name), .. } }) => name.clone(),
+                            _ => panic!("expected a named wall"),
+                        },
+                        _ => panic!("expected an axis"),
+                    };
+                    let id = j.id;
+                    let distance = j.values[1];
+                    // A supplied direction is incompatible with unconstrained face matching.
+                    // Check both a wall picked by position and one named by the command.
+                    let original = app.session.doc.clone();
+                    for named in [false, true] {
+                        let mut p = pick_pair(&mut app, false, true, false)[0].1.clone();
+                        if named {
+                            p["a"]["circle"] = json!(named_wall);
+                            p["a"]["body"] = json!("Body1");
+                        }
+                        p["a"]["x"] = json!([1, 0, 0]);
+                        let err = app.run("joint.create", p).unwrap_err();
+                        assert!(err.to_string().contains("face matching uses only a normal offset"), "{err}");
+                        assert_eq!(app.session.doc, original);
+                    }
                     if round_first {
-                        let id = j.id;
-                        let distance = j.values[1];
                         let before = world(&app, b);
                         let drive = app.run("joint.drive", json!({"joint":id, "values":[15, distance + 3.0]})).unwrap();
                         assert_eq!(drive["moved"], true, "{drive}");
@@ -7836,15 +7857,16 @@ fn planar_face_joint_round_matches_keep_rotation_through_repeated_constraints() 
 fn planar_face_joint_placement_animation_is_optional_and_settles() {
     for enabled in [false, true] {
         let mut h = crate::scenario::Harness::new();
-        h.app = Box::new(two_boxes());
+        *h.app = two_boxes();
         h.app.home.open = false;
-        h.app.preferences.planar_face_joints = true;
-        h.app.preferences.animate_joint_placement = enabled;
         h.app.start("joint.create");
         let mut d = h.app.dialog.take().unwrap();
         for point in [Vec3::new(40.0, 10.0, 0.0), Vec3::new(10.0, 10.0, 10.0)] {
             d.pick(&h.app.session, face_sel(&h.app.session, point).unwrap());
         }
+        let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { panic!("expected Joint") };
+        f.match_faces = true;
+        f.animate_placement = enabled;
         let commands = apply_commands(&h.app, &d).unwrap();
         let expected = h.app.session.preview_visible_world(&commands).unwrap();
         let original = h.app.session.doc.clone();
@@ -7854,6 +7876,9 @@ fn planar_face_joint_placement_animation_is_optional_and_settles() {
         for _ in 0..200 {
             h.frames(1);
             let (easing, _) = h.app.preview.align_ease();
+            if easing && !eased {
+                assert!(h.ctx.has_requested_repaint(), "the first eased frame must schedule another frame");
+            }
             eased |= easing;
             if !easing && h.app.preview.interaction.is_some() && !h.app.preview.busy {
                 break;

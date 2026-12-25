@@ -103,10 +103,6 @@ macro_rules! design_preferences {
             /// before.
             joint_drag_trackball: bool = true, PAGE_DESIGN => check_id("prefs.joint_drag_trackball");
             joint_moving_first: bool = false, PAGE_DESIGN => check_id_help("settings.joint_moving_first", "settings.joint_moving_first_help");
-            /// Match two planar faces or two round references as the parts lie.
-            planar_face_joints: bool = false, PAGE_DESIGN => check_id_help("settings.planar_face_joints", "settings.planar_face_joints_help");
-            /// Ease newly created joints to their previewed placement.
-            animate_joint_placement: bool = false, PAGE_DESIGN => check_id_help("settings.animate_joint_placement", "settings.animate_joint_placement_help");
             /// Decimals shown for lengths and angles.
             length_decimals: u8 = 2, PAGE_DESIGN;
             /// The decimals masses are shown with, a minimum (`display_units::mass_number`), at most

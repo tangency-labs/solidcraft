@@ -970,7 +970,7 @@ pub fn face_is_round(doc: &Document, st: &ModelState, component: u64, pick: Vec3
 
 /// The supporting axis of a round wall, without the name or location of either rim.
 /// The saved pick only chooses a point along the line, not a restriction on axial travel.
-pub fn round_face_axis(doc: &Document, st: &ModelState, component: u64, pick: Vec3, name: &str) -> Result<Snap> {
+pub fn round_face_axis(doc: &Document, st: &ModelState, component: u64, pick: Vec3, name: &str, x: Option<super::XRef>) -> Result<Snap> {
     let nf = named_face(doc, st, component, pick, name)?;
     if !matches!(
         solidcraft_kernel::face_surface(&nf.body.body, nf.face),
@@ -986,7 +986,7 @@ pub fn round_face_axis(doc: &Document, st: &ModelState, component: u64, pick: Ve
         .is_some_and(|body| body.name == nf.body.name);
     let body = (!unique).then(|| nf.body.name.as_str().into());
     let geo = crate::construct::GeoRef::Face { at, name: Some(name.to_owned()), body };
-    Ok(Snap::Axis { axis: Box::new(super::AxisRef::geo(geo)), pick: Some(pick), x: None })
+    Ok(Snap::Axis { axis: Box::new(super::AxisRef::geo(geo)), pick: Some(pick), x })
 }
 
 /// The axis two between-faces walls `a` and `b` of `component` share when they are the flat ends

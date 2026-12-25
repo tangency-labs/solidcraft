@@ -2044,10 +2044,14 @@ fn origin_on_part(s: &Session, v: &Value, cmd: &str, circle_mode: CircleOriginMo
                         .find_map(|snap| if let Snap::CircleCenter { face, .. } = snap { face } else { None })
                 });
                 let snap = if let Some(wall) = wall {
-                    joints::round_face_axis(&s.doc, &st, component, pick, &wall).map_err(|e| bad(cmd, e.to_string()))?
+                    joints::round_face_axis(&s.doc, &st, component, pick, &wall, x).map_err(|e| bad(cmd, e.to_string()))?
                 } else {
-                    joints::round_edge_axis_at(&s.doc, &st, component, pick, axis)
-                        .ok_or_else(|| bad(cmd, "pick a cylindrical wall or a circular edge"))?
+                    let mut snap = joints::round_edge_axis_at(&s.doc, &st, component, pick, axis)
+                        .ok_or_else(|| bad(cmd, "pick a cylindrical wall or a circular edge"))?;
+                    if let Snap::Axis { x: alignment, .. } = &mut snap {
+                        *alignment = x;
+                    }
+                    snap
                 };
                 return settle(s, JointOrigin::new(occurrence, snap), v, cmd);
             }
@@ -2372,7 +2376,7 @@ fn origin_by_name(s: &Session, v: &Value, what: &str, name: &str, cmd: &str, cir
     let face = Some(name.to_string());
     let round = what == "circle" || joints::face_is_round(&s.doc, &st, component, pick, name);
     let snap = if circle_mode == CircleOriginMode::Axis && round {
-        joints::round_face_axis(&s.doc, &st, component, pick, name).map_err(|e| bad(cmd, e.to_string()))?
+        joints::round_face_axis(&s.doc, &st, component, pick, name, x).map_err(|e| bad(cmd, e.to_string()))?
     } else if round {
         Snap::CircleCenter { pick, face, end: None, x }
     } else {
@@ -2878,23 +2882,23 @@ fn match_face_origins(s: &Session, j: &mut Joint, p: &Value, kind: JointKind, cm
     if ["offset_x", "offset_y", "angle"].iter().any(|key| filled(p, key).is_some())
         || persistent_alignment(&j.a).is_some()
         || persistent_alignment(&j.b).is_some()
+        || (!planar && ["a", "b"].iter().any(|side| p[*side].get("x").is_some_and(|x| !x.is_null())))
     {
         return Err(bad(cmd, "face matching uses only a normal offset and the two face references"));
     }
     let st = s.model.state();
     let a = s.doc.origin_world(&st, &j.a).map_err(|e| bad(cmd, e.to_string()))?;
     let b = s.doc.origin_world(&st, &j.b).map_err(|e| bad(cmd, e.to_string()))?;
-    let normal = solidcraft_doc::apply_vector(&a, Vec3::Z);
-    let other = solidcraft_doc::apply_vector(&b, Vec3::Z);
+    // Express B in A's resolved frame: its Z direction and position along A's normal
+    // determine the closest facing and which side receives a positive gap.
+    let inverse = solidcraft_doc::mat_inverse(&a).ok_or_else(|| bad(cmd, "joint origin transform"))?;
+    let relative = solidcraft_doc::mat_mul(&inverse, &b);
     // Two axis origins mate aligned, whereas two face origins mate opposed.
-    j.flip ^= if planar { normal.dot(other) > 0.0 } else { normal.dot(other) < 0.0 };
+    j.flip ^= if planar { relative[2][2] > 0.0 } else { relative[2][2] < 0.0 };
     j.angle = 0.0;
-    if planar {
-        let gap = (solidcraft_doc::apply_point(&b, Vec3::ZERO) - solidcraft_doc::apply_point(&a, Vec3::ZERO)).dot(normal);
-        if gap < -1e-9 {
-            j.offset = -j.offset;
-            j.exprs.offset = j.exprs.offset.take().map(|expr| format!("-({expr})"));
-        }
+    if planar && relative[3][2] < -1e-9 {
+        j.offset = -j.offset;
+        j.exprs.offset = j.exprs.offset.take().map(|expr| format!("-({})", solidcraft_doc::expr::without_formula_marker(&expr)));
     }
     Ok((j.a.clone(), a))
 }

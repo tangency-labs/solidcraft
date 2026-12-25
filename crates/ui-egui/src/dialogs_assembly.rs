@@ -357,9 +357,11 @@ pub struct JointForm {
     lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
-    /// Whether the creation dialog uses the planar face preference.
-    planar_face_joints: bool,
-    /// The type the dialog had before two planar faces were picked.
+    /// Whether to match planar or round faces in this joint.
+    match_faces: bool,
+    /// Whether to animate placement in this joint's preview.
+    pub(crate) animate_placement: bool,
+    /// The type the dialog had before two matching faces were picked.
     before_face_match: Option<usize>,
     /// As-built: each component picked whole (its Browser row, or the component selected when
     /// the dialog opened). Its bodies are one side, not parts to separate; a record goes once any
@@ -432,7 +434,8 @@ impl JointForm {
             lost_sides: Default::default(),
             lost_sides_key: None,
             primary_order: [0, 1],
-            planar_face_joints: false,
+            match_faces: false,
+            animate_placement: false,
             before_face_match: None,
             whole_components: Vec::new(),
         }
@@ -510,7 +513,7 @@ impl JointForm {
     }
 
     fn matched_face_kind(&self, app: &SolveApp, inputs: &[SelInput]) -> Option<JointKind> {
-        if !self.planar_face_joints
+        if !self.match_faces
             || self.editing.is_some()
             || self.as_built
             || self.between_faces != [false; 2]
@@ -622,7 +625,6 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "component.create" => (Asm::NewComponent { name: String::new(), activate: true }, vec![SelInput::new("Bodies (optional)", BODIES, true)]),
         "joint.create" => {
             let mut form = JointForm::new(false, &app.session.doc);
-            form.planar_face_joints = app.preferences.planar_face_joints;
             let moving_first = app.preferences.joint_moving_first;
             if moving_first {
                 form.primary_order = [1, 0];
@@ -2267,6 +2269,13 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
                 let target = format!("dialog:joint_error_{i}");
                 host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
+            }
+            if f.editing.is_none() && !f.as_built {
+                host.show([
+                    Field::toggle("match_faces", "joint.match_faces", &mut f.match_faces).with_help(tr!(app, "joint.match_faces_help")),
+                    Field::toggle("animate_placement", "joint.animate_placement", &mut f.animate_placement)
+                        .with_help(tr!(app, "joint.animate_placement_help")),
+                ]);
             }
             let face_match = f.matched_face_kind(app, inputs);
             if let Some(kind) = face_match {

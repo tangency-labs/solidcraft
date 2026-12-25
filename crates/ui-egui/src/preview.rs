@@ -1288,8 +1288,8 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     }
     app.preview.ease_placement = app.dialog.as_ref().is_some_and(|d| {
         matches!(d.kind, crate::dialogs::Kind::Align { .. })
-            || (app.preferences.animate_joint_placement
-                && matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) if f.editing.is_none() && !f.as_built))
+            || matches!(&d.kind, crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))
+                if f.animate_placement && f.editing.is_none() && !f.as_built)
     });
     step_align(app, ctx);
     #[cfg(target_arch = "wasm32")]
@@ -1427,6 +1427,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.note_inputs(key, now);
     pv.poll(key, stream_key);
+    if pv.align_ease.is_some() {
+        ctx.request_repaint();
+    }
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
     if joined.is_some() && pv.running_tool && pv.running.as_ref().is_some_and(|(k, _)| *k != key) && pv.detached.len() < DETACHED {
@@ -1461,6 +1464,9 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         if let Some(job) = job {
             app.preview.apply(key, job);
             app.preview.busy = false;
+            if app.preview.align_ease.is_some() {
+                ctx.request_repaint();
+            }
             return;
         }
         let mut scratch = if opens_drawing { Session::default() } else { app.session.scratch() };
