@@ -1389,7 +1389,8 @@ fn an_operation_a_choice_came_into_is_done_again_with_it_made_otherwise() {
                 };
                 let lenses = if by.lenses().are_left_out() { "" } else { "l" };
                 if late {
-                    by.late_steps().settle(1, 0);
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
                 }
                 if lens && !by.lenses().are_left_out() {
                     by.lenses().note();
@@ -1433,7 +1434,8 @@ fn a_choice_holds_for_every_reading_of_the_contacts() {
             settling_contacts(
                 || {
                     let by = CONTACTS.with(|c| c.borrow().clone());
-                    by.late_steps().settle(1, 0);
+                    let taken = u8::from(!by.late_steps().are_left_out());
+                    assert_eq!(by.late_steps().settle(1, 0), taken);
                     tries.push(by.late_steps().are_left_out());
                     tries.len()
                 },
