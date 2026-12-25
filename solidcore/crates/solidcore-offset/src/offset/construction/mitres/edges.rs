@@ -797,14 +797,90 @@ pub fn closest_param_on_curve(
         SolutionRequested::Single,
         &GlobalPointSolveOptions::<NoObject>::default(),
     )?;
-    let sol = sols.get(0).ok_or_else(|| {
-        failed(OffsetFailure::Defect {
+    if let Some(sol) = sols.get(0) {
+        let t = sol.start.param(0)?;
+        let p = curve.evaluate_point(k, t)?;
+        return Ok((t, p, p.distance(target)));
+    }
+    // Fallback when `global_point_solve` yields no candidate (e.g. tiny or periodic spline
+    // intervals): bracket via uniform sampling over `interval` and refine by golden-section
+    // search using exact `curve.evaluate_point`.
+    let t_min = interval.min();
+    let t_max = interval.max();
+    if !(t_min.is_finite() && t_max.is_finite()) {
+        return Err(failed(OffsetFailure::Defect {
             why: "Curve::global_point_solve returned no closest-point solution",
-        })
-    })?;
-    let t = sol.start.param(0)?;
-    let p = curve.evaluate_point(k, t)?;
-    Ok((t, p, p.distance(target)))
+        }));
+    }
+    let samples: usize = 32;
+    let span = t_max - t_min;
+    if span <= EFF_ZERO {
+        let p = curve.evaluate_point(k, t_min)?;
+        return Ok((t_min, p, p.distance(target)));
+    }
+    let mut best_i: usize = 0;
+    let mut best_t = t_min;
+    let mut best_p = curve.evaluate_point(k, t_min)?;
+    let mut best_d = best_p.distance(target);
+    for i in 1..=samples {
+        let t = t_min + span * (i as f64 / samples as f64);
+        let p = curve.evaluate_point(k, t)?;
+        let d = p.distance(target);
+        if d < best_d {
+            best_i = i;
+            best_t = t;
+            best_p = p;
+            best_d = d;
+        }
+    }
+    let step = span / samples as f64;
+    let mut a = if best_i == 0 {
+        t_min
+    } else {
+        (best_t - step).max(t_min)
+    };
+    let mut b = if best_i == samples {
+        t_max
+    } else {
+        (best_t + step).min(t_max)
+    };
+    let phi = 0.618_033_988_749_894_9_f64;
+    let mut c = b - phi * (b - a);
+    let mut d_param = a + phi * (b - a);
+    let mut pc = curve.evaluate_point(k, c)?;
+    let mut pd = curve.evaluate_point(k, d_param)?;
+    let mut fc = pc.distance(target);
+    let mut fd = pd.distance(target);
+    for _ in 0..32usize {
+        if (b - a) <= EFF_ZERO * span.max(1.0) {
+            break;
+        }
+        if fc < fd {
+            b = d_param;
+            d_param = c;
+            pd = pc;
+            fd = fc;
+            c = b - phi * (b - a);
+            pc = curve.evaluate_point(k, c)?;
+            fc = pc.distance(target);
+        } else {
+            a = c;
+            c = d_param;
+            pc = pd;
+            fc = fd;
+            d_param = a + phi * (b - a);
+            pd = curve.evaluate_point(k, d_param)?;
+            fd = pd.distance(target);
+        }
+    }
+    for (t_cand, p_cand, d_cand) in [(c, pc, fc), (d_param, pd, fd)] {
+        if d_cand < best_d {
+            best_t = t_cand;
+            best_p = p_cand;
+            best_d = d_cand;
+        }
+    }
+    Ok((best_t, best_p, best_d))
 }
 
 fn bspline_end_tangent(bsp: &BSplineCurve, at_end: bool) -> Option<Vec3> {
@@ -1313,6 +1389,11 @@ pub fn sharp_mitre_curves(
             let ivl = curve.natural_interval();
             return Ok(vec![(curve, ivl)]);
         }
+    }
+
+    if let Some(circle) = cone_plane_perpendicular_circle(k, sheet_a, sheet_b, tol)? {
+        let ivl = circle.natural_interval();
+        return Ok(vec![(circle, ivl)]);
     }
 
     let exact_a = exact_offset_for_ssi(k, &sheet_a.extended_surface)?;

@@ -907,6 +907,36 @@ fn contract_spine_faces(
             }
         }
 
+        // In a 4-edge fillet strip (e.g. a toroidal or spline round in a chain of rounds) where
+        // one cross-section arc is already known (shared with another spine face or perpendicular
+        // to the spine axis) and the other end meets a tangent surviving face, the unique edge
+        // vertex-disjoint from the known cross-section arc is the opposite cross-section arc.
+        if surviving_rails.len() == 3 && cross_section_pairs.len() == 1 {
+            if let Some(&(c0, c1)) = cross_section_pairs.first() {
+                let mut adjacent = Vec::new();
+                let mut opposite = Vec::new();
+                for &rail in &surviving_rails {
+                    let (_, _, _, vs, ve) = rail;
+                    if vs == c0 || vs == c1 || ve == c0 || ve == c1 {
+                        adjacent.push(rail);
+                    } else {
+                        opposite.push(rail);
+                    }
+                }
+                if adjacent.len() == 2 && opposite.len() == 1 {
+                    for (eu, rad, _, vs, ve) in opposite {
+                        cross_section_pairs.push((vs, ve));
+                        collapsed_eus.insert((side, eu));
+                        collapsed_eus.insert((side, rad));
+                        if let Some(m) = eu1::mate(brep, rad)? {
+                            collapsed_eus.insert((side, m));
+                        }
+                    }
+                    surviving_rails = adjacent;
+                }
+            }
+        }
+
         let is_antiparallel_plane_spine = if surviving_rails.len() == 2 {
             if let (Some(&(_, _, face_a, _, _)), Some(&(_, _, face_b, _, _))) =
                 (surviving_rails.first(), surviving_rails.get(1))
@@ -944,7 +974,7 @@ fn contract_spine_faces(
                 across_step_partner.insert((side, rad_b), rad_a);
             }
         } else {
-            for (vs, ve) in cross_section_pairs {
+            for &(vs, ve) in &cross_section_pairs {
                 uf_union(&mut ufs, side, vs, ve);
             }
             if surviving_rails.len() == 2 {
@@ -2492,7 +2522,7 @@ pub(crate) fn assemble_raw_offset_surface(
     // of failing with `missing vertex-graph splice path in offset sheet loop`.
     let v_count = out_vertices.len();
     let mut coalesced_shift: Vec<f64> = vec![0.0; v_count];
-    if v_count > 1 {
+    if !plan.is_thicken && v_count > 1 {
         let mut parent: Vec<usize> = (0..v_count).collect();
         let uf_find_v = |parent: &[usize], mut x: usize| -> usize {
             let mut steps = 0usize;
@@ -2742,7 +2772,8 @@ pub(crate) fn assemble_raw_offset_surface(
         };
         let mut edge_tol = se.edge_tol.max(shift_s).max(shift_e).max(v_excess);
         let sel_tol = tol.max(edge_tol);
-        if se.v_start_key != se.v_end_key
+        if !plan.is_thicken
+            && se.v_start_key != se.v_end_key
             && (v_start == v_end || p_start.distance(p_end) <= sel_tol)
         {
             collapsed_edges.insert(se.mitre_id);

@@ -597,7 +597,7 @@ fn planar_loop_is_zero_area(
         area_vec += (a - origin).cross(b - origin);
     }
     let area = 0.5 * area_vec.dot(n).abs();
-    let area_tol = (raw.tolerance * perim * 0.5).max(raw.tolerance * raw.tolerance);
+    let area_tol = (0.05 * raw.tolerance * perim).max(raw.tolerance * raw.tolerance);
     Ok(area <= area_tol)
 }
 
@@ -642,7 +642,10 @@ fn emit_sheet_into_brep(
         .collect();
 
     let planar = sheet.surface.is_planar(k, raw.tolerance.max(1e-7))?;
-    if planar.is_planar && !kept_loops.is_empty() {
+    if planar.is_planar
+        && !kept_loops.is_empty()
+        && !matches!(sheet.role, SheetRole::StepWall { .. })
+    {
         let had_loops = true;
         let mut non_zero = Vec::new();
         for lp in kept_loops {
@@ -3880,7 +3883,21 @@ fn finalize_arrangement_from_complex(
     })?;
 
     let tol = complex.tolerance().max(raw.tolerance);
-    let coin_tol = (tol * 2.0).max(1e-6);
+    let min_nonzero_disp = raw
+        .sheets
+        .iter()
+        .filter_map(|s| match s.role {
+            SheetRole::OffsetFace { displacement, .. } if displacement.abs() > 0.0 => {
+                Some(displacement.abs())
+            }
+            _ => None,
+        })
+        .fold(f64::INFINITY, f64::min);
+    let coin_tol = if min_nonzero_disp.is_finite() {
+        (tol * 2.0).min(min_nonzero_disp * 0.4).max(1e-7)
+    } else {
+        (tol * 2.0).max(1e-6)
+    };
     #[allow(clippy::manual_clamp)] // `f64::clamp` is banned as a panic site
     let cos_angle_tol = det::cos(options.angle_tol_rad.min(0.1).max(1e-4));
 
@@ -3988,6 +4005,11 @@ fn finalize_arrangement_from_complex(
         pieces,
         tolerance: tol,
     };
+    if b_ref.is_none() && arr.cells.len() <= 1 {
+        return Err(failed(OffsetFailure::Defect {
+            why: "arrangement of closed offset surface produced no bounded cell",
+        }));
+    }
     arr.verify_winding_consistency()?;
     Ok(arr)
 }

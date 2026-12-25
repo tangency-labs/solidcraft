@@ -1124,7 +1124,12 @@ fn extend_analytic_surface_with_tol(
     tol: f64,
 ) -> Result<Surface> {
     if let SurfaceKind::Cone(cone) = base.kind() {
-        if cone.rev().anal_uv_domain.u_interval().length() < 360.0 - 1e-6 {
+        if cone.rev().anal_uv_domain.u_interval().length() < 360.0 - 1e-6
+            || (reach_dist.is_finite()
+                && reach_dist > 0.0
+                && !cone.is_cylinder()
+                && (cone.bot_radius() <= tol * 2.0 || cone.top_radius() <= tol * 2.0))
+        {
             return extend_cone_full_turn(k, base, cone, reach_dist.max(0.0), tol);
         }
     }
@@ -1191,6 +1196,23 @@ fn extend_analytic_surface_with_tol(
 /// Returns typed [`OffsetFailure`] errors when a requested displacement is non-finite, a face
 /// lacks topology/surface geometry, a general surface folds or cannot be certified, or every
 /// face collapses to a spine.
+/// Returns `extended` (keeping its error) unless `unmoved_twin` is set and the error is not
+/// cancellation/unported, in which case `base()` is returned with `(kind, operation)`.
+fn kept_if_unmoved<T>(
+    base: impl FnOnce() -> T,
+    extended: Result<T>,
+    unmoved_twin: bool,
+) -> Result<(T, Option<(ErrorKind, &'static str)>)> {
+    match extended {
+        Ok(extended) => Ok((extended, None)),
+        Err(e) if unmoved_twin && !e.is_unported_or_cancelled() => {
+            Ok((base(), Some((e.kind(), e.operation()))))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Builds all Stage S1 offset sheets for `brep` under `spec`.
 pub fn build_offset_sheets(
     k: &Kernel,
     brep: &mut Brep,
@@ -1247,6 +1269,7 @@ pub fn build_offset_sheets(
 
             // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
             let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
+            let unmoved_twin = plan.is_thicken && d == 0.0;
             let (raw_reach, reach_dist) = if d == 0.0 {
                 let own = unmoved_face_reach(
                     k,
@@ -1523,8 +1546,14 @@ pub fn build_offset_sheets(
                             } else {
                                 reach_dist
                             };
-                            let extended =
-                                extend_analytic_surface_with_tol(k, &base, ext_reach, tol)?;
+                            let (extended, ext_failed) = kept_if_unmoved(
+                                || base.clone(),
+                                extend_analytic_surface_with_tol(k, &base, ext_reach, tol),
+                                unmoved_twin,
+                            )?;
+                            if let Some(ext_failed) = ext_failed {
+                                plan.unextended.insert((face, side), ext_failed);
+                            }
                             (base, extended, class, 0.0)
                         } else {
                             let revolved_exact = match surface.kind() {
@@ -1615,7 +1644,30 @@ pub fn build_offset_sheets(
                                 // proved `OffsetDefinition` rather than stripping its certificate.
                                 // When `raw_reach <= tol` (e.g. a tangent-only fillet whose neighbours
                                 // require zero sharp-mitre extrapolation), skip unnecessary extension.
-                                let (extended, final_tol) = if raw_reach > tol {
+                                let (extended, final_tol) = if unmoved_twin && reach_dist > 0.0 {
+                                    let extended =
+                                        match reach::extended_by_margin(k, &def_base, reach_dist) {
+                                            Ok(ext_base) => certify_general_offset(
+                                                k, brep, face, &ext_base, total_d, tol, false,
+                                            )
+                                            .map(|(ext_off, ext_bound)| {
+                                                (ext_off, base_bound.max(ext_bound))
+                                            }),
+                                            Err(SolidError::ExtendRefused { .. }) => {
+                                                Ok((base.clone(), base_bound))
+                                            }
+                                            Err(e) => Err(e),
+                                        };
+                                    let (extended, ext_failed) = kept_if_unmoved(
+                                        || (base.clone(), base_bound),
+                                        extended,
+                                        unmoved_twin,
+                                    )?;
+                                    if let Some(ext_failed) = ext_failed {
+                                        plan.unextended.insert((face, side), ext_failed);
+                                    }
+                                    extended
+                                } else if raw_reach > tol {
                                     let mut built: Option<(Surface, f64)> = None;
                                     for margin in [reach_dist, raw_reach] {
                                         k.check_cancelled(OP)?;
