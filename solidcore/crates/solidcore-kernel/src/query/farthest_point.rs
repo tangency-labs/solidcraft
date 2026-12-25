@@ -27,6 +27,18 @@
 //! The edges are searched first, so that 3. can go by their greatest value. The face of a plane
 //! needs no search: the distance to a point has no greatest value inside a flat face.
 //!
+//! Every bound is one of the pieces as they are computed. Where those are off the surface by the
+//! rounding of their coordinates, the distance found is off by as much once, however many pieces
+//! were dropped; widening the bounds by it would find nothing nearer the truth.
+//!
+//! A blend's pieces are those of its net, which lies within a bound `e` of the blend's definition,
+//! the surface it is evaluated on (up to 4e-6 at a B-rep tolerance of 1e-5). Each such face is
+//! searched on its own, last, for a place of its net no nearer than the greatest distance found
+//! less `e`, and from the net's farthest place Newton's steps climb to the definition's
+//! ([`climb`]). The distance found can so be short by `2 e` at most, and only where the
+//! definition's farthest place is not the one its net's leads to. (For a blend built with "Certify
+//! geometry" off, `e` is the estimate the build took, not a proved bound.)
+//!
 //! Deviations: none (no upstream counterpart). No recursion: the pieces wait on a heap, at most
 //! [`MAX_CELLS`] are taken from it and none is halved more than [`MAX_DEPTH`] times.
 
@@ -35,15 +47,17 @@ use std::collections::BinaryHeap;
 
 use crate::blend::blend_corner::on_face::bezier_spans;
 use crate::curve::curve::CurveKind;
+use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::zone_tol3d;
 use crate::intersect::point_class::PointClassType;
 use crate::kernel::Kernel;
-use crate::math::{Point2, Point3};
+use crate::math::{Point2, Point3, Vec2, Vec3};
 use crate::offset::construction::bernstein::{Bernstein2, Binomials};
 use crate::query::brep::LazyBrep;
 use crate::query::face::p3::classify_uv;
 use crate::surface::distance_bound::BezierPatches;
-use crate::surface::surface::SurfaceKind;
+use crate::surface::surface::{Surface, SurfaceKind};
+use crate::surface::surface_cache::p3::definition_bound;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::{Brep, EdgeId, FaceId};
 use crate::{Result, SolidError};
@@ -343,6 +357,8 @@ struct Search {
     made: usize,
     taken: usize,
     best: Best,
+    /// The greatest value on the vertices and edges.
+    edges: f64,
 }
 
 impl Search {
@@ -380,10 +396,10 @@ impl Search {
                 continue;
             }
             // the edges and the trims are at most `zone` apart
-            let past_edges =
-                cell.lower.max(0.0).sqrt() > self.best.value.max(0.0).sqrt() + cell.zone;
+            let edges = self.edges.max(self.best.value).max(0.0).sqrt();
+            let past_edges = cell.lower.max(0.0).sqrt() > edges + cell.zone;
             if !cell.inside && (level || past_edges) {
-                if !holds(k, lb, &cell, cell.at([0.5, 0.5]))? {
+                if !holds(k, lb, cell.of, cell.at([0.5, 0.5]), cell.zone)? {
                     continue;
                 }
                 cell.inside = true;
@@ -402,12 +418,13 @@ impl Search {
     }
 }
 
-/// Whether the face `cell` is a piece of holds the point at `uv` (an edge holds its own).
-fn holds(k: &Kernel, lb: &mut LazyBrep<'_>, cell: &Cell, uv: Point2) -> Result<bool> {
-    let Of::Face(f) = cell.of else {
+/// Whether the face `of` holds the point at `uv`, its trims up to `zone` off its edges (an edge
+/// holds its own).
+fn holds(k: &Kernel, lb: &mut LazyBrep<'_>, of: Of, uv: Point2, zone: f64) -> Result<bool> {
+    let Of::Face(f) = of else {
         return Ok(true);
     };
-    match classify_uv(k, lb, f, uv, cell.zone)? {
+    match classify_uv(k, lb, f, uv, zone)? {
         Some(class) => Ok(class != PointClassType::Unknown),
         None => Err(SolidError::Unsupported {
             operation: OP,
@@ -504,6 +521,7 @@ fn push_face(
     let domain = face.uv_domain;
     let (pieces, slack) = BezierPatches::of(k, surface)?.pieces_about(Some(&domain), p)?;
     let zone = zone_tol3d(k, face.tolerance) + slack;
+    // (the bounds take the coefficients as they are, `piece.err` is not for them: module docs)
     for piece in pieces {
         let patch = Cell::new(
             Of::Face(f),
@@ -540,7 +558,9 @@ fn push_face(
             let border = Cell::new(Of::Face(f), &h, uv, size_of(p), zone, &search.bi)?;
             for at in [[0.0, 0.0], [1.0, 1.0]] {
                 let value = border.value(at[0], at[1]);
-                if value > search.best.value + border.tol && holds(k, lb, &border, border.at(at))? {
+                if value > search.best.value + border.tol
+                    && holds(k, lb, border.of, border.at(at), zone)?
+                {
                     search.raise(value, Place::On(border.of, border.at(at)));
                 }
             }
@@ -551,9 +571,98 @@ fn push_face(
     Ok(())
 }
 
+/// Search the blend face `f`, whose net lies within `slack` of its definition (module docs), and
+/// raise the greatest value found to the definition's at the place the net's farthest leads to.
+fn search_blend(
+    k: &Kernel,
+    lb: &mut LazyBrep<'_>,
+    f: FaceId,
+    slack: f64,
+    p: Point3,
+    search: &mut Search,
+) -> Result<()> {
+    let floor = (search.best.value.max(0.0).sqrt() - slack).max(0.0);
+    let own = Best {
+        value: floor * floor,
+        place: Place::None,
+    };
+    let known = std::mem::replace(&mut search.best, own);
+    push_face(k, lb, f, p, search)?;
+    search.run(k, lb)?;
+    let found = std::mem::replace(&mut search.best, known);
+    let Place::On(of, at) = found.place else {
+        return Ok(());
+    };
+    let face = lb.get().face(f)?;
+    let zone = zone_tol3d(k, face.tolerance) + slack;
+    let Some(surface) = face.surface.as_ref() else {
+        return Ok(());
+    };
+    let start = (surface.evaluate_point(k, at)? - p).length_squared();
+    let (top, value) = climb(k, surface, &face.uv_domain, p, (at, start))?;
+    search.raise(start, Place::On(of, at));
+    if value > search.best.value && holds(k, lb, of, top, zone)? {
+        search.raise(value, Place::On(of, top));
+    }
+    Ok(())
+}
+
+/// The most steps [`climb`] takes, and the most times it halves one.
+const CLIMB_STEPS: usize = 16;
+
+/// From the place `from` on `surface`, with its squared distance from `p`, up to where the
+/// distance is greatest nearby, inside `domain`: Newton's steps on the squared distance of the
+/// surface as it is evaluated, a blend's definition, each halved until it gains. Where the
+/// distance is level one way (a ridge), the other way alone.
+fn climb(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    p: Point3,
+    from: (Point2, f64),
+) -> Result<(Point2, f64)> {
+    let (lo, hi) = (domain.min(), domain.max());
+    let (mut at, mut value) = from;
+    for _ in 0..CLIMB_STEPS {
+        k.check_cancelled(OP)?;
+        let [s, su, sv, suv, suu, svv] = surface.evaluate_2nd_derivatives(k, at, true, true)?;
+        let d = s - Vec3::new(p.x, p.y, p.z);
+        let (f, g) = (su.dot(d), sv.dot(d));
+        let a = su.dot(su) + suu.dot(d);
+        let b = su.dot(sv) + suv.dot(d);
+        let c = sv.dot(sv) + svv.dot(d);
+        let det = a * c - b * b;
+        let step = if a < 0.0 && det > SINGULAR * a * c {
+            Vec2::new((b * g - c * f) / det, (b * f - a * g) / det)
+        } else {
+            let one = |slope: f64, bend: f64| if bend < 0.0 { -slope / bend } else { 0.0 };
+            Vec2::new(one(f, a), one(g, c))
+        };
+        let mut part = 1.0;
+        let mut gained = false;
+        for _ in 0..CLIMB_STEPS {
+            let to = Point2::new(
+                (at.x + part * step.x).max(lo.x).min(hi.x),
+                (at.y + part * step.y).max(lo.y).min(hi.y),
+            );
+            let far = (surface.evaluate_point(k, to)? - p).length_squared();
+            if far > value {
+                (at, value, gained) = (to, far, true);
+                break;
+            }
+            part *= 0.5;
+        }
+        if !gained {
+            break;
+        }
+    }
+    Ok((at, value))
+}
+
 /// The point of `brep` farthest from `p`: the farthest of its vertices, its edges over their
 /// intervals and its faces as they are trimmed, to a relative 1e-13 of the squared distance and
-/// the rounding of the coordinates (module docs). Of places equally far, one of them.
+/// the rounding of the coordinates; on a blend, to twice the bound of its net at worst (module
+/// docs). Of places equally far, one of them.
 ///
 /// Classifying a place against a face's trims may add the face's UV trim curves to the B-rep, as
 /// any point classification does.
@@ -577,6 +686,7 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
             value: -1.0,
             place: Place::None,
         },
+        edges: -1.0,
     };
     for v in bp1::vertices(brep, None)? {
         let at = brep.vertex(v)?.point;
@@ -588,10 +698,19 @@ pub fn farthest_point(k: &Kernel, brep: &mut Brep, p: Point3) -> Result<Farthest
     let faces = bp1::faces(brep, None)?;
     let mut lb = LazyBrep::from(brep);
     search.run(k, &mut lb)?;
+    search.edges = search.best.value;
+    let mut blends = Vec::new();
     for f in faces {
-        push_face(k, &mut lb, f, p, &mut search)?;
+        let slack = lb.get().face(f)?.surface.as_ref().map(definition_bound);
+        match slack {
+            Some(slack) if slack > 0.0 => blends.push((f, slack)),
+            _ => push_face(k, &mut lb, f, p, &mut search)?,
+        }
     }
     search.run(k, &mut lb)?;
+    for (f, slack) in blends {
+        search_blend(k, &mut lb, f, slack, p, &mut search)?;
+    }
     let b = lb.get();
     let point = match search.best.place {
         Place::At(at) => at,
@@ -662,6 +781,36 @@ mod tests {
             let peak = Point3::new(0.0, 0.0, height);
             assert!(found.point.distance(peak) <= 1e-6, "{found:?}");
         }
+    }
+
+    /// A net whose Bezier pieces need knots put in, 200000 out: the paraboloid
+    /// z = 30 - (x^2 + y^2) / 20 over -8…8 both ways, of degree 2 with single knots at -3.1, 0.7
+    /// and 5.3. From 50 under its top the squared distance is 2500 - 4 r^2 + r^4 / 400, so the top
+    /// is the farthest (r^2 at most 128), and the knots' rounding hides it from no piece.
+    #[test]
+    fn knots_put_into_a_net_far_out_hide_no_farthest_point() {
+        let mut k = Kernel::default();
+        let knots = vec![-8.0, -8.0, -8.0, -3.1, 0.7, 5.3, 8.0, 8.0, 8.0];
+        // the control points' places and squares: the blossoms of t and t^2
+        let ends = knots.iter().skip(1).zip(knots.iter().skip(2)).take(6);
+        let along: Vec<(f64, f64)> = ends.map(|(a, b)| (0.5 * (a + b), a * b)).collect();
+        let o = [100_000.0, -200_000.0, 50_000.0];
+        let rows = along
+            .iter()
+            .map(|(x, xx)| {
+                let row = along.iter().map(|(y, yy)| {
+                    let z = 30.0 - (xx + yy) / 20.0;
+                    CPoint::new(o[0] + x, o[1] + y, o[2] + z, NOW)
+                });
+                row.collect()
+            })
+            .collect();
+        let net = Net::new(rows, 2, 2, knots.clone(), knots).unwrap();
+        let surface = Surface::from(BSplineSurface::from_gw_nurb(&net));
+        let (mut sheet, _) = sheet_on(&mut k, surface, 1e-6).unwrap();
+        let from = Point3::new(o[0], o[1], o[2] - 20.0);
+        let found = farthest_point(&k, &mut sheet, from).unwrap();
+        assert!((found.distance - 50.0).abs() <= 1e-9, "{found:?}");
     }
 
     /// A point that is not finite is refused, and so is a B-rep that holds nothing.

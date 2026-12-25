@@ -3211,6 +3211,51 @@ fn farthest_from_point_of_a_spline_body_is_the_closed_form() {
     );
 }
 
+/// #34560: the farthest place on a round is that of the rolling ball, not of the net the round is
+/// drawn with, which may be 4e-6 off. A cylinder of radius 8 about z cut by a ball of radius 12
+/// about (3, 0, 0), both rims rounded at 1. The rolling ball's centre c is 7 from the axis and 11
+/// from (3, 0, 0), so |c|^2 = 112 + 6 c.x. From p = (x, y, 0) its squared distance is
+/// 112 + 6 c.x - 2 p.c + |p|^2, greatest where c lies away from (x - 3, y): with h the length of
+/// that, 112 + |p|^2 + 14 h. The round reaches 1 further, straight on, as p, the ball's centre and
+/// the ball's far side are in one line that leaves between the round's two rails.
+#[test]
+fn farthest_from_point_of_a_round_is_the_rolling_balls() {
+    use solidcore_ops::blend::{blend, Blend, Corners};
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let rounded = || {
+        let rod = make_cylinder([0.0, 0.0, -20.0], 8.0, 40.0).unwrap();
+        let ball = make_sphere([3.0, 0.0, 0.0], 12.0).unwrap();
+        let b = boolean(rod, ball, BooleanOp::Intersect).unwrap().unwrap();
+        // every edge but the seams, which the blend names as smooth
+        let mut rims: Vec<usize> = (0..b.counts().unwrap()[1]).collect();
+        loop {
+            let sizes = vec![1.0; rims.len()];
+            match blend(&b, Blend::Round, &rims, &sizes, &[], Corners::Filled) {
+                Err(Error::EdgeNotBlendable { edge, .. }) => rims.retain(|&e| e != edge),
+                done => {
+                    done.unwrap();
+                    break;
+                }
+            }
+        }
+        assert!(!rims.is_empty());
+        b
+    };
+    let far = |x: f64, y: f64, h: f64| ([x, y, 0.0], 1.0 + root(112.0 + x * x + y * y + 14.0 * h));
+    farthest_as(
+        "rounded rod",
+        &rounded,
+        &[
+            far(-9.0, 5.0, 13.0),
+            far(6.0, 4.0, 5.0),
+            far(11.0, -15.0, 17.0),
+            far(3.3, 0.4, 0.5),
+        ],
+    );
+}
+
 /// #34560: a place cut away from a face is not on the body, however far it is. A ball of radius
 /// 10 cut flat at z = -6, its new rim of radius 8 there: from (0, 0, 20) the rim, 26 below and 8
 /// out, not the ball's far end at 30. A ball drilled along z with radius 6: the hole's far rim, 8
