@@ -23,7 +23,7 @@
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
 # tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
 # and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
-# sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
+# sccache, in the jobs that use it, is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
 # only the crates whose files differ from it (scripts/ci/warm_target.py), and their dependents.
@@ -76,7 +76,7 @@
 # The release gate (release-gate.yml) calls this workflow (workflow_call) as a Run workflow with
 # cross-compilation on.
 # Every Linux job runs on Blacksmith's Ubuntu 24.04 runners (blacksmith-<N>vcpu-ubuntu-2404), sized
-# per job: 32 vCPU for the tests, 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
+# per job: 32 vCPU for the tests (16 on a pull request), 16 for the GPU path tests, the archive build (nightly) and the merge queue's, 8 for Clippy (about 2 cores busy, but 20 GB of memory), compiles, the kernel's loopback tests, doc and reference tests, 4 for the light checks, 2 for Select checks and ci.
 # The Windows shader job runs on Blacksmith's Windows Server 2025 runners (blacksmith-16vcpu-windows-2025);
 # the Windows app is built there too, and only its startup smoke runs on windows-latest, which has a desktop session that presents frames.
 # Pull requests, forks included, the merge queue, pushes to main and the nightly run all use them:
@@ -210,6 +210,9 @@ jobs:
       # alone), in Reference tests.
       python: ${{ steps.paths.outputs.python }}
       typescript: ${{ steps.paths.outputs.typescript }}
+      # A pull request that touches STEP code or STEP test files: Native Linux tests also runs the
+      # STEP export byte test, which other pull requests leave to the merge queue.
+      step_export: ${{ steps.paths.outputs.step_export }}
       doctests: ${{ steps.paths.outputs.doctests }}
       # Cargo.lock or a Cargo.toml changed (pull requests and merge groups): Dependency advisories.
       deps: ${{ steps.paths.outputs.deps }}
@@ -366,6 +369,13 @@ jobs:
           # command schemas its bindings are generated from.
           typescript_paths() {
             if grep -qzE '^(typescript/|xtask/src/(typescript|python)\.rs$|scripts/ci/typescript-client\.sh$|crates/engine/src/schema/)' "$1"; then typescript=true; fi
+          }
+          # Whether the NUL-separated paths in $1 reach the STEP export byte test (step_export): the
+          # STEP reader and writer in solidcore/ and in the kernel crates, the STEP files and saved
+          # bodies it reads, and the test with its table. Only pull requests ask: the merge queue
+          # always runs the test.
+          step_export_paths() {
+            if grep -qzE '^(solidcore/crates/solidcore-step/|solidcore/crates/solidcore-record/src/step|solidcore/crates/solidcore-kernel/src/(curve|geom|surface)/step_|solidcore/crates/solidcore-ops/src/step_|crates/kernel-solidcore/src/step|crates/kernel-solidcore/tests/(step_export_bytes\.rs$|fixtures/step-export-inputs/)|tests/step-(regressions|conformance)/|tests/kernel-cases/import/)' "$1"; then step_export=true; fi
           }
           # Whether the NUL-separated paths in $1 (the diff $2..$3) change what the build jobs' caches
           # are keyed on, and which (cache_key): rust-cache hashes the toolchain file and the lockfile,
@@ -579,6 +589,7 @@ jobs:
             solidcore_paths "$RUNNER_TEMP/ci-paths"
             python_paths "$RUNNER_TEMP/ci-paths"
             typescript_paths "$RUNNER_TEMP/ci-paths"
+            step_export_paths "$RUNNER_TEMP/ci-paths"
             # Pull requests build and test the touched packages and their dependents; nothing
             # selected means no code changed.
             select_packages "$RUNNER_TEMP/ci-paths"
@@ -758,17 +769,27 @@ jobs:
             schedule) gpu=true ;;
             workflow_dispatch) if [ "$RELEASE_GATE" != true ]; then gpu=true; fi ;;
           esac
-          # The kernel's loopback tests: when the native checks test a kernel crate.
+          # The kernel's loopback tests: when the native checks test a kernel crate. Not on a pull
+          # request: its batch runs them before it lands (12-14 to 12-23 December 2026: the only failure
+          # in 5 of 2,274 pull request runs).
           loopback=false
-          if [ "$native" = true ]; then
+          if [ "$native" = true ] && [ "$EVENT_NAME" != pull_request ]; then
             case "$full $packages " in
               true\ *|*" solidcraft-kernel "*|*" solidcraft-kernel-solidcore "*) loopback=true ;;
             esac
           fi
-          # SolidCore checks: all of them where SolidCore is tested; an approved pull request's pushes
-          # run the lint alone.
+          # SolidCore checks: all of them wherever the batch, main or a hand-started run tests SolidCore.
+          # A pull request's full run leaves the wasm compile, cargo-deny and the publish dry run (like
+          # the doctests and the build on its own, below) to its batch; its pushes run the lint alone.
+          # Except cargo-deny when it changes SolidCore's dependencies or their rules: the workspace's
+          # check never sees those, and a licence or a source is for the review, not the batch.
           solidcore_checks=
-          if [ "$solidcore" = true ]; then
+          if [ "$solidcore" = true ] && [ "$EVENT_NAME" = pull_request ]; then
+            solidcore_checks='["fmt and clippy", "kernel rig"]'
+            if grep -qzE '^solidcore/(Cargo\.lock|deny\.toml|(.*/)?Cargo\.toml)$' "$RUNNER_TEMP/ci-paths"; then
+              solidcore_checks='["fmt and clippy", "kernel rig", "deny"]'
+            fi
+          elif [ "$solidcore" = true ]; then
             solidcore_checks='["fmt and clippy", "kernel rig", "wasm", "deny", "publish dry run"]'
           elif [ "$solidcore_lint" = true ]; then
             solidcore_checks='["fmt and clippy"]'
@@ -784,6 +805,7 @@ jobs:
             echo "oracle=$oracle"
             echo "python=$python"
             echo "typescript=$typescript"
+            echo "step_export=${step_export:-false}"
             echo "doctests=$doctests"
             echo "deps=$deps"
             echo "wasm=$wasm"
@@ -1238,7 +1260,10 @@ jobs:
     # and download (3 GB on a full run), and the job starts beside the repository checks, not
     # after them. nextest hands tests to its threads as they free up, the slowest first (priority
     # in .config/nextest.toml), so they start at once and no core idles at the end.
-    runs-on: ${{ vars.CI_RUNNER || 'blacksmith-32vcpu-ubuntu-2404' }}
+    # A pull request's full run gets 16 vCPU: the build keeps 10 to 12 cores busy on either size, so the
+    # tests of an engine change took 28.5 minutes instead of 25.1, for 43 % fewer vCPU minutes (24 December
+    # 2026). A batch holds up every pull request in it, so batches stay on 32, as do main and the nightly.
+    runs-on: ${{ vars.CI_RUNNER || (github.event_name == 'pull_request' && 'blacksmith-16vcpu-ubuntu-2404' || 'blacksmith-32vcpu-ubuntu-2404') }}
     # A merge-queue batch runs the full suite here: about 45 minutes, p95 about 54 (Dec 2026). The
     # limit is p95 x 1.5 rounded up, so a slow but healthy run is never cut off at the end and rerun.
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 90 }}
@@ -1258,9 +1283,6 @@ jobs:
       RUST_MIN_STACK: "8388608"
       ACTION_MATRIX_JOBS: "12"
       CARGO_INCREMENTAL: "0"
-      RUSTC_WRAPPER: sccache
-      SCCACHE_DIR: /home/runner/.cache/sccache
-      SCCACHE_CACHE_SIZE: 20G
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         # Two commits: `cargo xtask app-geometry` (and its workspace test) judges what HEAD adds to
@@ -1284,18 +1306,17 @@ jobs:
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
       - name: Size parallel compiles to the job's memory
         run: scripts/ci/build-jobs.sh
-      - uses: dtolnay/rust-toolchain@1.99.1
-      # sccache lives on a Blacksmith sticky disk (an ext4 volume cloned from the last snapshot,
-      # no 10 GB limit and no download). Only main commits it; pull requests, the merge queue and
-      # forks mount a clone and never write back, so nothing they build can reach main's cache.
-      - name: Mount the compiler cache
-        uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
-        if: vars.CI_RUNNER == ''
+      # The peak goes into a notice at the end: over 55 of a 16 vCPU runner's 62 GB is too close.
+      - name: Watch the memory
+        if: github.event_name == 'pull_request'
         continue-on-error: true
-        with:
-          key: ${{ github.repository }}-sccache-tests
-          path: /home/runner/.cache/sccache
-          commit: ${{ github.ref == 'refs/heads/main' && 'on-change' || 'false' }}
+        run: |
+          p=0
+          while sleep 5; do
+            u=$(awk '/MemTotal/{t=$2} /MemAvailable/{a=$2} END{printf "%d", (t-a)/1048576}' /proc/meminfo)
+            if [ "$u" -gt "$p" ]; then p=$u; echo "$p" > "$RUNNER_TEMP/peak-memory"; fi
+          done > /dev/null 2>&1 &
+      - uses: dtolnay/rust-toolchain@1.99.1
       # target/ from main's last build (see WARM_TARGET); only main commits it.
       - name: Mount the build directory
         uses: useblacksmith/stickydisk@3f6be1451e3cad893b778bc93495c80452a5da26 # v1.7.2
@@ -1315,16 +1336,6 @@ jobs:
           key: native-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
-      - name: Set up compiler cache
-        id: sccache
-        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba # v0.0.11
-        with:
-          version: v0.16.0
-        # A failed download of sccache (GitHub release outages answer 504) must not fail the build.
-        continue-on-error: true
-      - name: Build without the compiler cache if it could not be set up
-        if: steps.sccache.outcome == 'failure'
-        run: echo "RUSTC_WRAPPER=" >> "$GITHUB_ENV"
       - uses: taiki-e/install-action@1168f6810a3cb30a3514bf5756a3b7f0422c6df8 # v2.87.28
         with:
           tool: cargo-nextest
@@ -1337,6 +1348,7 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           FULL: ${{ needs.changes.outputs.full }}
           PACKAGES: ${{ needs.changes.outputs.packages }}
+          STEP_EXPORT: ${{ needs.changes.outputs.step_export }}
           WARM_DISK: ${{ steps.target.outputs.warm }}
         run: |
           # Pull requests skip the heavy and the nightly tests (the `ci` profile's default-filter in
@@ -1379,6 +1391,12 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
             read -ra pkgs <<< "$PACKAGES"
             flags=$(python3 -I scripts/ci/affected.py --test-targets "${pkgs[@]}"); read -ra kinds <<< "$flags"
+          fi
+          # A pull request that touches STEP code or STEP test files also runs the STEP export byte
+          # test (1 to 2.5 minutes), one of the heavy tests `default()` leaves out: a changed digest then
+          # fails there and not in the batch it rides in.
+          if [ "$EVENT_NAME" = pull_request ] && [ "$STEP_EXPORT" = true ]; then
+            base="($base) | (package(=solidcraft-kernel-solidcore) & binary(=step_export_bytes))"
           fi
           # The GPU path tracer's tests, and the UI test that builds its pipeline, run only in their own
           # job (GPU path tests), nightly and by hand. This is that job's filter.
@@ -1455,9 +1473,6 @@ jobs:
           cli="${CARGO_TARGET_DIR:-target}/ci/solidcraft-cli"
           [ -x "$cli" ] || cargo build -p solidcraft-cli --profile ci --locked
           scripts/ci/typescript-client.sh "$cli"
-      - name: Compiler cache statistics
-        if: always()
-        run: if command -v sccache >/dev/null; then sccache --show-stats; else echo "sccache was not set up; built without it"; fi
       # What early_tests.py starts from in the next runs. Without it they only start later.
       - name: Save the list of test binaries
         if: success() && github.ref == 'refs/heads/main'
@@ -1473,6 +1488,12 @@ jobs:
           name: junit
           path: target/nextest/ci/junit.xml
           retention-days: 7
+      - name: Report the memory peak
+        if: always() && github.event_name == 'pull_request'
+        continue-on-error: true
+        run: |
+          full=${{ needs.changes.outputs.full }}
+          echo "::notice title=Memory::peak $(cat "$RUNNER_TEMP/peak-memory" 2>/dev/null || echo unknown) of $(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo) GB on $(nproc) vCPU, whole workspace: ${full:-false}"
 
   gpu-path-tests:
     name: GPU path tests (${{ matrix.shard }}/4)
@@ -2271,7 +2292,11 @@ jobs:
           # solidcore/** changed on an approved pull request, in a merge group or on main.
           if [ "$SOLIDCORE_RUN" = true ]; then
             test "$SOLIDCORE_TESTS" = success
-            test "$SOLIDCORE_STANDALONE" = success
+            if [ "$EVENT_NAME" = pull_request ]; then
+              test "$SOLIDCORE_STANDALONE" = skipped
+            else
+              test "$SOLIDCORE_STANDALONE" = success
+            fi
           fi
           # The kernel rig: its own summary passes when the plan selected no area.
           if [ "$RIG_RUN" = true ]; then
@@ -2356,7 +2381,8 @@ jobs:
   solidcore-standalone:
     name: SolidCore builds on its own
     needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    # Not on a pull request: its batch runs this before it lands.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-8vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
     env:
@@ -2662,7 +2688,8 @@ jobs:
   solidcore-tests-extras:
     name: SolidCore tests (doctests and solids report)
     needs: [changes, checks, clippy]
-    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.solidcore == 'true') }}
+    # Not on a pull request: its batch runs this before it lands.
+    if: ${{ !cancelled() && needs.changes.result == 'success' && github.event_name != 'pull_request' && needs.changes.outputs.solidcore == 'true' }}
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
     timeout-minutes: ${{ vars.CI_RUNNER && 180 || 60 }}
     defaults:
@@ -2732,7 +2759,11 @@ jobs:
           EXTRAS: ${{ needs.solidcore-tests-extras.result }}
         run: |
           echo "build=$BUILD shards=$SHARDS extras=$EXTRAS"
-          test "$BUILD" = success && test "$SHARDS" = success && test "$EXTRAS" = success
+          # One check a line: a failed `a && b` that is not the last line does not stop the step.
+          test "$BUILD" = success
+          test "$SHARDS" = success
+          # A pull request leaves the doctests and the solids report to its batch.
+          if [ "$GITHUB_EVENT_NAME" = pull_request ]; then test "$EXTRAS" = skipped; else test "$EXTRAS" = success; fi
       # Every SolidCore job passed on a fixed commit (a merge group, a batch, main): keep the result
       # under its key, for a later run with exactly the same solidcore/ tree and CI (Select checks).
       - name: Keep the passing result

@@ -46,6 +46,16 @@ pub fn set_font_file_check(check: fn(&Path) -> std::result::Result<(), String>) 
     let _ = FILE_CHECK.set(check);
 }
 
+/// Reads a font file (at most the byte cap it is given) where the disk is not where files are:
+/// the browser keeps them in memory, in a layer above this crate (#35442). Unset, font files are
+/// read from disk. The first reader set stays.
+static FILE_READER: OnceLock<fn(&Path, u64) -> std::result::Result<Vec<u8>, String>> = OnceLock::new();
+
+/// Set how font files are read instead of from disk.
+pub fn set_font_file_reader(read: fn(&Path, u64) -> std::result::Result<Vec<u8>, String>) {
+    let _ = FILE_READER.set(read);
+}
+
 /// The bytes of a font file and the face to use in it (collections hold several faces).
 #[derive(Clone)]
 pub struct FontData {
@@ -1071,6 +1081,14 @@ fn check_font_file(path: &Path) -> std::result::Result<(), String> {
 /// A font file's bytes (bounded in size).
 fn read_file(path: &Path) -> std::result::Result<Vec<u8>, String> {
     check_font_file(path)?;
+    if let Some(read) = FILE_READER.get() {
+        return read(path, MAX_FONT_BYTES);
+    }
+    read_from_disk(path)
+}
+
+/// A font file's bytes from disk (bounded in size).
+fn read_from_disk(path: &Path) -> std::result::Result<Vec<u8>, String> {
     let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
     if !meta.is_file() {
         return Err("not a file".into());
@@ -1243,6 +1261,26 @@ mod tests {
         assert!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_NAME))).is_some());
         assert_eq!(font_file_path(&format!("/{}.ttf", "a".repeat(MAX_FONT_PATH))), None);
         assert_eq!(font_file_path(&"a".repeat(MAX_FONT_NAME + 1)), None);
+    }
+
+    /// #35442: in the browser a font file is in memory, not on disk; the reader the layer above
+    /// sets reads it. Every other path still reads from disk, as the other tests expect.
+    #[test]
+    fn a_font_file_is_read_with_the_reader_set_for_it() {
+        const KEPT: &str = "/upload/KeptInMemory.ttf";
+        set_font_file_reader(|path, max| {
+            if path != Path::new(KEPT) {
+                return read_from_disk(path);
+            }
+            assert_eq!(max, MAX_FONT_BYTES, "the reader is given the font size cap");
+            Ok(DEFAULT_FONT.to_vec())
+        });
+        assert!(!Path::new(KEPT).exists());
+        let data = font_data(Some(KEPT)).unwrap();
+        assert_eq!(data.path(), Some(Path::new(KEPT)));
+        assert_eq!(data.bytes(), DEFAULT_FONT);
+        let missing = font_data(Some("/upload/NotKept.ttf")).err().unwrap();
+        assert!(missing.to_string().contains("font file `/upload/NotKept.ttf`"), "{missing}");
     }
 
     #[test]
