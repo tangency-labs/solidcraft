@@ -1530,6 +1530,10 @@ impl FoldSide {
     }
 }
 
+/// Unstitch's refusal of both `faces` and `edges`: which comes first is not said (a face picked may
+/// lie in a set of faces an edge cuts off).
+pub const UNSTITCH_FACES_OR_EDGES: &str = "Unstitch takes faces to take out or edges to open, not both";
+
 /// Feature definitions.
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
@@ -4204,10 +4208,15 @@ pub enum FeatureKind {
     },
     /// A body taken apart: each face at `faces` (every face when empty) its own surface body,
     /// the faces left one surface body under the body's name. A solid comes apart into surfaces.
+    /// With `edges` (and no `faces`), the body is opened along the edges at those points instead:
+    /// each an open edge of every face it bounded, the faces one body unless the cuts separate
+    /// them (each set cut off a surface body of its own). Designs saved before have none.
     Unstitch {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         faces: Vec<Position>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edges: Vec<Position>,
     },
     /// A surface body with the faces at `faces` (every face when empty) turned over.
     ReverseNormal {
@@ -4324,6 +4333,11 @@ pub enum FeatureKind {
         /// span, so their stored face names resolve.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole_curves: bool,
+        /// `stays_surface` is followed along a body's edges (`path_body`) too (#36288). Sweeps
+        /// saved before it say `stays_surface` there and made a solid of a result that closes
+        /// all the same: without this they still do, so what is built on them keeps its result.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        edge_path_stays: bool,
     },
     /// A surface body lofted through sections in order, each one open or closed chain of
     /// sketch curves: walls only, no caps.
@@ -4881,6 +4895,13 @@ pub enum FeatureKind {
         /// after the source-local move. Empty in older designs, which copy local geometry.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         copy_frames: Vec<crate::Mat>,
+        /// Set when the turn is about the bodies' own centre: `origin` less the centre of their
+        /// exact bounding box as the move was made, zero for a turn made at the centre. The turn
+        /// then goes about that centre, where the earlier steps leave the bodies, plus this.
+        /// `origin` is where it was when made. Older moves have none and turn about `origin`
+        /// (`format/pending/move-follows-bodies.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        follows_bodies: Option<[f64; 3]>,
     },
     /// A non-parametric base feature: bodies imported from a STEP file, or from a file read
     /// through cadmpeg as B-rep records. The STEP text or the records are kept in the design
@@ -7438,6 +7459,9 @@ pub struct Feature {
     /// design opens; one that could not be stays here and is read the old way.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub old_cap_names: Vec<String>,
+    /// New recognitions refuse unaccounted material; older saved steps rebuild with a warning.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub require_sheet_faces: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7760,8 +7784,12 @@ impl Feature {
     /// places, and its copies the next source's names once it is back. `None` when the pattern
     /// left none out (or `made` does not split evenly into the sources it copied).
     pub fn pattern_pins(&self, made: &[String], left_out: &[usize], layout: Option<&crate::PatternBodyLayout>) -> Option<(Vec<String>, Vec<usize>)> {
-        let FeatureKind::Pattern { bodies, join, .. } = &self.kind else { return None };
-        let sources = bodies.len();
+        // A feature mirror has a layout only when it left a buried rib copy out.
+        let (sources, join) = match &self.kind {
+            FeatureKind::Pattern { bodies, join, .. } => (bodies.len(), *join),
+            FeatureKind::Mirror { .. } => (0, false),
+            _ => return None,
+        };
         if let Some(layout) = self.fits_layout(made.len(), layout) {
             // Feature patterns that make separate bodies have one ordered sequence of output slots.
             let sources = sources.max(1);
@@ -7781,7 +7809,7 @@ impl Feature {
                 .collect();
             // Fewer names than places were stored for a Join's pieces one after another, so none of
             // them is a skipped copy's (#36370).
-            if *join && !self.pattern_names_by_place && self.body_names.len() < copies {
+            if join && !self.pattern_names_by_place && self.body_names.len() < copies {
                 names.iter_mut().for_each(String::clear);
             }
             for (name, &slot) in made.iter().zip(&layout.made_slots) {
@@ -10741,6 +10769,7 @@ impl Document {
             plain_face_names: false,
             piece_face_names: false,
             old_cap_names: Vec::new(),
+            require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,
