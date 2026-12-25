@@ -6691,6 +6691,11 @@ impl Session {
         let r = match r {
             Ok(r) => Ok(r),
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
+            // A handler that returns serde's own text ("missing field `x`") gets the contract's
+            // words for the same mistake, which name the parameter and the value.
+            Err(EngineError::BadParams { cmd, msg }) if schema::is_raw_serde(&msg) => {
+                Err(EngineError::BadParams { cmd, msg: schema::reword_raw_serde(spec.contract, params, msg) })
+            }
             Err(e) => Err(e),
         };
         // What a link keeps for its linked design's own is that design's to change. A command
