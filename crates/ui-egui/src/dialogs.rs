@@ -19175,6 +19175,7 @@ mod window_name_tests {
     /// command search give it (#39154); headings may be stored in capitals.
     #[test]
     fn a_described_dialog_is_headed_by_its_commands_name() {
+        crate::i18n::install();
         let english = Locale::for_language("en");
         let mut checked = 0;
         for command in solidcraft_engine_app::command_specs() {

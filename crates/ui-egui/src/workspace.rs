@@ -2008,7 +2008,11 @@ mod tests {
             .filter(|(id, label)| !shortens(label, solidcraft_engine_app::find_command(id).unwrap().label))
             .map(|(id, _)| *id)
             .collect();
-        assert_eq!(found, own_words);
+        assert_eq!(
+            found, own_words,
+            "left: the buttons whose label is not their command's name shortened (same words, same order); right: the known ones. \
+             Change the new label in RIBBON_LABELS, or take a corrected one off `own_words`"
+        );
     }
 
     #[test]
