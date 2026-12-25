@@ -126,19 +126,37 @@ impl LazyMove {
         LazyMove { source, source_bounds, source_smlib, motion, matrix, made: std::sync::OnceLock::new() }
     }
 
+    fn compute_moved(&self) -> Option<Brep> {
+        // The record was checked to move exactly before it was placed this way; should that
+        // fail after all, it is mapped, and as a last resort kept where it is (logged).
+        crate::placement::moved(&self.source, &self.motion).or_else(|| crate::placement::mapped(&self.source, &self.matrix))
+    }
+
     fn record(&self) -> &std::sync::Arc<Brep> {
-        self.made.get_or_init(|| {
-            // The record was checked to move exactly before it was placed this way; should that
-            // fail after all, it is mapped, and as a last resort kept where it is (logged).
-            let moved = crate::placement::moved(&self.source, &self.motion).or_else(|| crate::placement::mapped(&self.source, &self.matrix));
-            match moved {
-                Some(r) => std::sync::Arc::new(r),
-                None => {
-                    log::error!("a lazily placed record could not be moved; it is drawn where its part is");
-                    self.source.clone()
-                }
+        self.made.get_or_init(|| match self.compute_moved() {
+            Some(r) => std::sync::Arc::new(r),
+            None => {
+                log::error!("a lazily placed record could not be moved; it is drawn where its part is");
+                self.source.clone()
             }
         })
+    }
+
+    /// The moved record without populating [`Self::made`]: borrows the cached record if it was
+    /// already materialized, or computes a temporary moved [`Brep`] for one-shot callers (such as
+    /// native serialization) so saving or caching does not permanently retain a copy per placed
+    /// instance.
+    pub(crate) fn record_uncached(&self) -> std::borrow::Cow<'_, Brep> {
+        if let Some(made) = self.made.get() {
+            return std::borrow::Cow::Borrowed(made.as_ref());
+        }
+        match self.compute_moved() {
+            Some(r) => std::borrow::Cow::Owned(r),
+            None => {
+                log::error!("a lazily placed record could not be moved; it is drawn where its part is");
+                std::borrow::Cow::Borrowed(self.source.as_ref())
+            }
+        }
     }
 
     /// The record it moves (the part's), for what a rigid motion leaves as it is: its topology,
@@ -169,6 +187,16 @@ impl RecordCell {
             RecordCell::Ready(r) => r,
             RecordCell::Moved(m) => m.record(),
             RecordCell::Held(h) => h.record(std::panic::Location::caller()),
+        }
+    }
+
+    /// The record without permanently materializing a pending [`RecordCell::Moved`] cache.
+    #[track_caller]
+    pub(crate) fn record_uncached(&self) -> std::borrow::Cow<'_, Brep> {
+        match self {
+            RecordCell::Ready(r) => std::borrow::Cow::Borrowed(r.as_ref()),
+            RecordCell::Moved(m) => m.record_uncached(),
+            RecordCell::Held(h) => std::borrow::Cow::Borrowed(h.record(std::panic::Location::caller()).as_ref()),
         }
     }
 
@@ -1288,6 +1316,14 @@ impl Body {
     #[track_caller]
     pub fn record(&self) -> &Brep {
         self.record.arc()
+    }
+
+    /// The body's record ([`Body::record`]) without permanently materializing a pending
+    /// [`LazyMove`] cache: borrows when already ready or materialized, and computes a temporary
+    /// moved [`Brep`] otherwise.
+    #[track_caller]
+    pub(crate) fn record_uncached(&self) -> std::borrow::Cow<'_, Brep> {
+        self.record.record_uncached()
     }
 
     /// The body's record ([`Body::record`]), read the same way and counted where it was asked,
