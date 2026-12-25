@@ -164,18 +164,25 @@ fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cu
     if !cuttable {
         return Ok(None);
     }
+    // (an outline that crosses itself at a tight spot has a sliver of its own there: that is a body too)
     let places = places(loops);
-    let parts = parts(loops);
-    let drawn = bodies_everywhere(loops, height, &places)? == Some(parts);
-    if drawn && cuts_a_block(loops, height)? && bodies_everywhere(loops, height, &all_ways())? == Some(parts) {
+    let everywhere: Vec<Plane> = places.iter().cloned().chain(all_ways()).collect();
+    if bodies_everywhere(loops, height, &everywhere)?.is_some() && cuts_a_block(loops, height)? {
         return Ok(None);
     }
+    best_corner(loops, noise, height, &places)
+}
+
+/// The corners that suit the glyph best, for one the kernel doesn't take as drawn; `None` when it still
+/// does more as drawn.
+fn best_corner(loops: &[Vec<Seg2>], noise: f64, height: f64, places: &[Plane]) -> Result<Option<Cut>> {
+    let parts = parts(loops);
     let (mut uncut, mut upright) = (None, None);
     // (a longer cut often comes out the same: asked once)
     let mut asked: Vec<Vec<Vec<Seg2>>> = Vec::new();
     for how in Cut::all(noise) {
         let Some(cut) = cut(loops, noise, how).filter(|cut| !asked.contains(cut)) else { continue };
-        if bodies_everywhere(&cut, height, &places)? == Some(parts) {
+        if bodies_everywhere(&cut, height, places)? == Some(parts) {
             if cuts_a_block(&cut, height)? {
                 return Ok(Some(how));
             }
@@ -190,7 +197,7 @@ fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Cu
     let Some((how, cut)) = uncut.or(upright) else { return Ok(None) };
     let passed = |loops: &[Vec<Seg2>]| -> Result<usize> {
         let mut passed = usize::from(cuts_a_block(loops, height)?);
-        for place in &places {
+        for place in places {
             passed += usize::from(bodies(loops, height, place)? == Some(parts));
         }
         Ok(passed)
@@ -380,7 +387,8 @@ mod tests {
 
     /// #39440: a leaf of eight curves, 19.05 mm high as laid out, whose last side hooks back over the first
     /// at its right tip. The shortest corner leaves the two crossing: the letter extrudes, and a block
-    /// can't be cut with it. The corner taken here must cut one.
+    /// can't be cut with it. A corner taken for it must cut one. As drawn it extrudes and cuts a block, so it
+    /// needs none and keeps its curves.
     #[test]
     fn the_corner_of_a_letter_whose_sides_cross_at_the_tip_cuts_a_block() {
         let v = |(x, y): (f64, f64)| Vec2::new(x, y);
@@ -422,8 +430,9 @@ mod tests {
             bodies(&cut, height, &Plane::XY).unwrap() == Some(1) && !cuts_a_block(&cut, height).unwrap()
         };
         assert!(Cut::all(height / 500.0).filter(|how| cut(&letter, height / 500.0, *how).is_some()).any(crossing));
-        let how = corner_for(&letter, height / 500.0, height).unwrap().expect("a corner");
+        let how = best_corner(&letter, height / 500.0, height, &places(&letter)).unwrap().expect("a corner");
         assert!(cuts_a_block(&cut(&letter, height / 500.0, how).unwrap(), height).unwrap());
+        assert_eq!(corner_for(&letter, height / 500.0, height).unwrap(), None);
     }
 
     /// #39440: a letter of one curve, three straight sides and a square hole, 19.05 mm high as laid out.
