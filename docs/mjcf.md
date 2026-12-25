@@ -45,6 +45,9 @@ meshes are written first and the `.xml` last.
   [collision shapes](urdf.md#collision-shapes) of its own. Then the mesh is only drawn
   (`contype="0" conaffinity="0"`), and each shape is a geom that collides (`group="3"`): a `box`,
   `cylinder` or `sphere`, or the mesh of the bodies that collide as theirs.
+- **Flat sheets:** MuJoCo refuses a mesh without volume, so a component that is only a flat
+  surface gets `inertia="shell"` on its `<mesh>`. That needs MuJoCo 3.3.0 or later; every other
+  mesh is written without it.
 - **Colour:** the first body's colour, as the geom's `rgba`.
 - **Frames** ([Frames](urdf.md#frames)) are `site`s of their part's body.
 

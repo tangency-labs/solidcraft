@@ -123,8 +123,21 @@ pub fn mjcf_with(doc: &Document, st: &ModelState, stem: &str, options: &MjcfOpti
     }
     w.xml += "<?xml version=\"1.0\"?>\n<!-- Exported by SolidCraft; units: m, kg, rad -->\n";
     w.xml += &format!("<mujoco model=\"{}\">\n  <compiler angle=\"radian\" autolimits=\"true\"/>\n  <asset>\n", attr(&sanitise(stem, false)));
-    for (file, _) in &walked.meshes {
-        w.xml += &format!("    <mesh name=\"{}\" file=\"{}\"/>\n", attr(mesh_name(file)), attr(file));
+    let colliding: BTreeSet<&str> = walked
+        .model
+        .links
+        .iter()
+        .flat_map(|l| &l.collision)
+        .filter_map(|g| match g {
+            CollisionGeom::Mesh { file, .. } => Some(file.as_str()),
+            _ => None,
+        })
+        .collect();
+    for (file, stl) in &walked.meshes {
+        // MuJoCo works a volume out for every mesh, drawn or colliding, and refuses the model when
+        // one has none (#39876). Written only there: MuJoCo before 3.3.0 does not know the value.
+        let shell = if !colliding.contains(file.as_str()) && encloses_nothing(stl) { " inertia=\"shell\"" } else { "" };
+        w.xml += &format!("    <mesh name=\"{}\" file=\"{}\"{shell}/>\n", attr(mesh_name(file)), attr(file));
     }
     w.xml += "  </asset>\n  <worldbody>\n";
     if let Some(base) = walked.model.links.first() {
@@ -173,6 +186,38 @@ fn body_names(model: &UrdfModel) -> Vec<String> {
 
 fn mesh_name(file: &str) -> &str {
     file.strip_suffix(".stl").unwrap_or(file)
+}
+
+/// Whether MuJoCo finds no volume in a binary STL (m), as in a flat sheet: it adds up the pyramids
+/// from the mesh's centre of area to each triangle, whichever way the triangle faces, and refuses
+/// a sum under 1e-15 m³. A tilted sheet's sum is the rounding of its 32-bit coordinates, which
+/// falls on either side of that, so a sum no larger than the rounding counts as none too.
+fn encloses_nothing(stl: &[u8]) -> bool {
+    const LEAST_VOLUME_M3: f64 = 1e-14;
+    let number = |b: &[u8; 4]| f64::from(f32::from_le_bytes(*b));
+    // A facet: its normal, three corners (32-bit numbers) and two bytes.
+    let corners = stl.get(84..).unwrap_or_default().as_chunks::<50>().0.iter().filter_map(|facet| {
+        let [_, a, b, c] = *facet.as_chunks::<12>().0 else { return None };
+        Some([a, b, c].map(|p| {
+            let [x, y, z] = *p.as_chunks::<4>().0 else { return Vec3::ZERO };
+            Vec3::new(number(&x), number(&y), number(&z))
+        }))
+    });
+    let (mut faces, mut area, mut centre, mut reach) = (Vec::new(), 0.0, Vec3::ZERO, 0.0f64);
+    for [a, b, c] in corners {
+        let normal = (b - a).cross(c - a) * 0.5;
+        let size = normal.len();
+        area += size;
+        centre = centre + (a + b + c) * (size / 3.0);
+        reach = [a, b, c].iter().fold(reach, |r, p| r.max(p.len()));
+        faces.push((a, normal));
+    }
+    if area <= 0.0 {
+        return true;
+    }
+    let centre = centre * (1.0 / area);
+    let volume: f64 = faces.iter().map(|(a, normal)| (*a - centre).dot(*normal).abs() / 3.0).sum();
+    volume <= LEAST_VOLUME_M3.max(reach * area * f64::from(f32::EPSILON))
 }
 
 /// A link that is a step inside one joint's chain, not a placement.
