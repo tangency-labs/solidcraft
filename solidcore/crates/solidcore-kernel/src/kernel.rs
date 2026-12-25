@@ -179,6 +179,8 @@ pub struct ContactReadings {
     /// Whether an edge is split only at a vertex strictly within the tolerance of it
     /// ([`Self::strict`]).
     strict: bool,
+    /// Whether an intersection loop left open stays open ([`Self::keeping_open_loops`]).
+    keeps_open_loops: bool,
     crossings: AddedCrossings,
 }
 
@@ -397,6 +399,50 @@ impl ContactReadings {
     #[must_use]
     pub fn split_at_tolerance(&self) -> bool {
         self.given.load(Ordering::Relaxed) & Self::SPLIT_AT_TOLERANCE != 0
+    }
+}
+
+/// Whether a face copied from one body into the other is checked for the wrong side where an
+/// intersection loop is open but nothing beside it disagrees (not upstream,
+/// tangency-labs/solidcraft#37598), and whether that check put one elsewhere.
+impl ContactReadings {
+    const LOOP_TAKEN_CLOSED: u8 = 1 << 4;
+    const FACE_PUT_ELSEWHERE: u8 = 1 << 5;
+
+    /// These readings with an open intersection loop left open, so that no copied face is checked
+    /// for the wrong side beside one. They note into the same record.
+    #[must_use]
+    pub fn keeping_open_loops(&self) -> Self {
+        Self {
+            keeps_open_loops: true,
+            ..self.clone()
+        }
+    }
+
+    /// Whether an open intersection loop stays open ([`Self::keeping_open_loops`]).
+    #[must_use]
+    pub const fn keeps_open_loops(&self) -> bool {
+        self.keeps_open_loops
+    }
+
+    /// Notes that an open intersection loop was taken as closed.
+    pub(crate) fn note_loop_taken_closed(&self) {
+        self.given
+            .fetch_or(Self::LOOP_TAKEN_CLOSED, Ordering::Relaxed);
+    }
+
+    /// Notes that a copied face was found on the wrong side and put in another region.
+    pub(crate) fn note_face_put_elsewhere(&self) {
+        self.given
+            .fetch_or(Self::FACE_PUT_ELSEWHERE, Ordering::Relaxed);
+    }
+
+    /// Whether an open intersection loop was taken as closed and a copied face put in another
+    /// region, so an operation that failed may succeed with [`Self::keeping_open_loops`].
+    #[must_use]
+    pub fn put_a_face_elsewhere_at_an_open_loop(&self) -> bool {
+        let both = Self::LOOP_TAKEN_CLOSED | Self::FACE_PUT_ELSEWHERE;
+        self.given.load(Ordering::Relaxed) & both == both
     }
 }
 

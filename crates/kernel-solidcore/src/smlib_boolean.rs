@@ -164,10 +164,11 @@ mod smlib {
     pub(crate) fn boolean(a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
         let guarded = op == BoolOp::Union && [a, b].into_iter().any(has_ball_face);
         let lost = |r: &Result<Option<Body>>| guarded && r.as_ref().is_ok_and(|made| made.as_ref().is_some_and(|m| lost_a_piece(m, &[a, b])));
+        let stood = |r: &Result<Option<Body>>| stands(r.as_ref().map(Option::as_ref)) && !lost(r);
         let contacts = || {
             solidcore_ops::session::settling_splits_held(
-                || boolean_as_read(a, b, op),
-                |r| stands(r.as_ref().map(Option::as_ref)) && !lost(r),
+                || solidcore_ops::session::settling_open_loops(|| boolean_as_read(a, b, op), stood),
+                stood,
                 |r| whole(r.as_ref().ok().and_then(Option::as_ref), a),
                 |r, dips| refuted(a, b, op, r.as_ref().ok()?.as_ref(), dips).map(Err),
             )

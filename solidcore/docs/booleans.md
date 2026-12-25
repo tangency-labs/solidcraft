@@ -123,7 +123,10 @@ internal point of the face before switching to a shared region on the kept side 
 void-space partition faces in void. That check is skipped while an intersection loop is open,
 unless the classification settled and no common edge that reads clearly speaks against a face's
 class: a box side a hair inside a bore's wall touches it in a line that ends inside the side, which
-counts as an open loop but parts nothing (#37598). A union and an intersection leave that failure to
+counts as an open loop but parts nothing (#37598). A face put elsewhere beside such a loop can leave
+the faces copied after it without a region they fit in, so where the result is then refused the
+operation runs once more with the loop left open, and that result is taken if it stands
+(`session::settling_open_loops`, `solidcore-ops`; `ContactReadings::keeping_open_loops`). A union and an intersection leave that failure to
 the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
 proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
 prefers such a region: with none, the face keeps the region read at one edge. The one-by-one

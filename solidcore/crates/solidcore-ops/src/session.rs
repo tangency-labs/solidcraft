@@ -566,6 +566,26 @@ pub fn settling_splits_held<T>(
     first
 }
 
+/// `attempt`, an operation with one boolean, which may fail because a face copied from one body
+/// into the other was put in another region beside an intersection loop left open
+/// ([`ContactReadings::keeping_open_loops`], tangency-labs/solidcraft#40067): the face is on its
+/// right side there, but the faces copied after it can then fit in no region. Where that was done
+/// and the answer does not stand (`stands`), the operation is done once more with such loops left
+/// open. That answer is returned where it stands, and the first otherwise, with its failure's
+/// words and code for [`take_failure_detail`] and [`take_failure_code`].
+///
+/// `stands` is asked only where a face was put elsewhere so. It is to be `true` for stopped work,
+/// which is then passed on and not tried again.
+pub fn settling_open_loops<T>(mut attempt: impl FnMut() -> T, stands: impl Fn(&T) -> bool) -> T {
+    let first = attempt();
+    let readings = CONTACTS.with(|c| c.borrow().clone());
+    if readings.keeps_open_loops() || !readings.put_a_face_elsewhere_at_an_open_loop() {
+        return first;
+    }
+    let open = readings.keeping_open_loops();
+    settling_by(first, || reading_contacts(open, &mut attempt), stands)
+}
+
 /// The names of the fixes the kernel runs with now.
 #[must_use]
 pub fn fixes() -> Vec<&'static str> {
