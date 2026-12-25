@@ -159,14 +159,15 @@ fn a_turned_tool_with_unproved_trims_is_joined() {
 
 /// A box across the plane through the axis, turned by 92°. Its far side bulges over
 /// `r₂² acos(x₁ / r₂) − x₁ d`, `r₂² = x₁² + d²`, d the nearer of its two sides: the volume is
-/// `h (l w + that + θ (x₁² + y₁² − x₀²) / 2)`.
+/// `h (l w + that + θ (x₁² + y₁² − x₀²) / 2)`. With "Certify geometry" off, as in the app: with it on,
+/// the sweep is refused.
 #[test]
 fn a_box_turned_across_its_axis_plane_keeps_its_faces_in_order() {
     let block = (
         "solid.box",
         json!({"corner": [19.627, -1.1774, -1.3683], "length": 2.8002, "width": 2.7366, "height": 2.7366, "operation": "new_body", "body_name": "T"}),
     );
-    let got = swept(block, "-92.2109 deg", json!([0, 0, 1e6]));
+    let got = crate::kernel::rigor::following_designs(|| swept(block, "-92.2109 deg", json!([0, 0, 1e6])));
     assert!(rel(got, 285.7789385) < 1e-6, "{got}");
 }
 
