@@ -82,9 +82,9 @@ use crate::blend::fillet_geom::p1::{
     FilletEdgeType, FilletErrorType, FilletGeomId, FilletSurfaceStorage,
 };
 use crate::blend::fillet_overflow::{
-    continued_cone_covering, creases, creases_with_surface, edge_curve, edge_on_continued_wall,
-    edge_on_surface, extend, in_material, make_extension_face, plane_of, shallow_bore_creases,
-    ContinuedWall, ExtendOutcome, Extension, Rail,
+    continued_cone_covering, creases, creases_with_surface, distance_to_surface, edge_curve,
+    edge_on_continued_wall, edge_on_surface, extend, in_material, make_extension_face, plane_of,
+    shallow_bore_creases, ContinuedWall, ExtendOutcome, Extension, Rail,
 };
 use crate::blend::fillet_solver::p1::test_manifold_tangent_rollover;
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -649,6 +649,38 @@ fn straight_ends(k: &Kernel, curve: &Curve) -> Result<Option<(Point3, Point3, f6
     Ok(deviation.map(|d| (a, b, d)))
 }
 
+/// Whether the sheet's edge `e` only starts on `f` and lies on another of `faces`: one end
+/// within `tol` of `f`'s surface, a point of it farther off, and every point tried within `tol`
+/// of the other face's. So short an edge is on `f` to the looser tolerance the sheet's edges are
+/// told by, whatever its direction: a round that runs past a chamfer's far edge by a hair cuts
+/// such an edge off the wall beside. Drawn on `f` as well, it would leave a loose edge there.
+fn leaves_for_another_face(
+    k: &Kernel,
+    sheet: &Brep,
+    e: EdgeId,
+    target: &Brep,
+    f: FaceId,
+    faces: &[FaceId],
+    tol: f64,
+) -> Result<bool> {
+    let curve = edge_curve(k, sheet, e)?;
+    let ivl = edge::interval(sheet, e)?;
+    let mut starts_on = false;
+    for at in [ivl.min(), ivl.max()] {
+        let p = curve.evaluate_point(k, at)?;
+        starts_on |= distance_to_surface(k, target, f, p)? <= tol;
+    }
+    if !starts_on || edge_on_surface(k, sheet, e, target, f, tol)? {
+        return Ok(false);
+    }
+    for &g in faces {
+        if g != f && edge_on_surface(k, sheet, e, target, g, tol)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// What a move of an edge onto its crease leaves to the trim: geometry that no longer
 /// meets where it did, which the faces the trim deletes must take away (else the trim
 /// is refused, never accommodated by a larger tolerance).
@@ -672,7 +704,9 @@ struct MovedEdges {
 /// take away. Nothing moves (the imprint then draws the section to the edge, as before)
 /// when: the edge is not straight, or the crease's piece is not enclosed within `tol` of
 /// its line (a bound over the whole piece, [`distance_to_line_bound`]); either end has no
-/// meet within `on_tol`; or a move would leave an edge already moved off its new vertex.
+/// meet within `on_tol`; or a move would leave off its new vertex an edge already moved, or one
+/// the trim keeps (it bounds neither of `e`'s faces: beside a second chamfer that ends on `e`,
+/// that chamfer's far edge).
 #[allow(clippy::too_many_arguments)]
 fn move_edge_onto_crease(
     k: &Kernel,
@@ -740,6 +774,7 @@ fn move_edge_onto_crease(
     if !matches!(distance_to_line_bound(&piece, ea, eb), Some(d) if d + straightness <= tol) {
         return Ok(false);
     }
+    let moved_faces = edge::faces(b, e, None)?;
     // what each moved vertex does to the edges through it, decided before anything moves
     let mut trims: Vec<(EdgeId, Curve, Point3, Point3)> = Vec::new();
     for &(v, _, q) in &ends {
@@ -755,6 +790,14 @@ fn move_edge_onto_crease(
             if !through {
                 if record.moved.contains(&e2) {
                     // an edge already on its crease would be left off its own vertex
+                    return Ok(false);
+                }
+                // the trim takes off the strip of `f` past the crease and the face beyond
+                // `e`: an edge at the vertex that bounds neither stays, off its new point
+                let beside_moved = edge::faces(b, e2, None)?
+                    .iter()
+                    .any(|g| moved_faces.contains(g));
+                if !beside_moved {
                     return Ok(false);
                 }
                 // left for the trim to take off (checked once it has)
@@ -3968,7 +4011,17 @@ impl FilletSession<'_> {
         for &f in &target_faces {
             let mut on = Vec::new();
             for &e in &lamina_edges {
-                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)? {
+                if edge_on_surface(k, &sheet, e, self.objects.target, f, on_tol)?
+                    && !leaves_for_another_face(
+                        k,
+                        &sheet,
+                        e,
+                        self.objects.target,
+                        f,
+                        &target_faces,
+                        tol,
+                    )?
+                {
                     on.push(edge_curve(k, &sheet, e)?);
                 }
             }
