@@ -30,8 +30,7 @@
 //!
 //! **Where it declines** (the shell is then refused, as `eliminated_strip::rails` says): other
 //! ends, such as a blind pocket's; a prism that is not made; a cavity that is no solid once the
-//! prism is taken out; a prism that takes nothing away, the event then being no lost piece of the
-//! hole's wall; or a cavity that still reaches into the grown hole. The last happens where
+//! prism is taken out; or one that still reaches into the grown hole. The last happens where
 //! another wall the hole runs into closes to nothing in the same inset, and it is read off the
 //! cavity itself: no end, quarter or middle of its edges may lie inside the grown hole between
 //! the prism's ends.
@@ -51,7 +50,6 @@ use crate::error::{EntityRef, Result};
 use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::kernel::Kernel;
-use crate::mass::integrator::properties::brep_volume_default;
 use crate::math::{Point3, Vec3};
 use crate::primitive::api_primitives::{create_box, create_cylinder_on};
 use crate::topology::brep::p2::is_manifold_solid;
@@ -352,16 +350,6 @@ fn carried(a: &Attribute) -> Attribute {
     }
 }
 
-/// The least share of the cavity's volume a piece of a hole's wall takes out of it. A cut that
-/// takes less only divides the cavity's faces and edges.
-const LEAST_TAKEN: f64 = 1e-8;
-
-/// The volume `b` holds.
-fn volume(k: &Kernel, b: &Brep) -> Result<f64> {
-    let mut own = b.clone_standing_for_self_keeping_definitions()?;
-    Ok(brep_volume_default(k, &mut own, 0.1 * LEAST_TAKEN)?.abs())
-}
-
 /// The private cavity of `source` (`open` kept) with `pieces` taken out of it, not yet
 /// registered with a caller ([`isolated::adopt`]); `None` where it is not made, `source` then
 /// as it came.
@@ -395,11 +383,7 @@ pub(super) fn cavity(
         for piece in pieces {
             k.check_cancelled(OP)?;
             cavity.refresh_cached_topology();
-            let before = volume(k, &cavity)?;
             cavity = privately(k, |k| boolean_difference(k, cavity, piece.prism))?;
-            if volume(k, &cavity)? >= before * (1.0 - LEAST_TAKEN) {
-                return Ok(None);
-            }
             holes.push(piece.grown);
         }
         cavity.refresh_cached_topology();
