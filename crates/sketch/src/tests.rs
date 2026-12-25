@@ -6901,7 +6901,7 @@ fn letters_with_a_short_side_drawn_twice_are_one_area_each() {
 #[test]
 fn every_letter_drawn_twice_a_tenth_of_a_micron_apart_is_an_area() {
     let mut wrong = Vec::new();
-    for text in ["q", "Z3f", "Sz", "z", "V", "L", "%", "SolidCraft", "1qOzI", "I4", "F", "IM", "adegop", "NKWX", "&@R$"] {
+    for text in ["q", "Z3f", "Sz", "z", "V", "L", "%", "SolidCraft", "1qOzI", "I4", "F", "IM", "adegop", "NKWX", "A4", "HTE", "&@R$"] {
         for (height, angle) in [(20.0, 0.0), (20.0, 30.0), (5.0, 0.0), (60.0, 30.0)] {
             let areas = |places: &[Vec2]| {
                 let mut sk = Sketch::new();

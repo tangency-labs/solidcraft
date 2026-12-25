@@ -2048,16 +2048,15 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
     let free_form = |ci: &&usize| {
         sk.curves.get(**ci).is_some_and(|c| !matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Circle { .. }))
     };
-    // Lines and arcs drawn twice next to nothing apart can still lose an area: their corners are
-    // then too near each other to be told apart. Only where the search met a loose end or missed a
-    // region.
-    let straight = curves.iter().filter(free_form).nth(1).is_none();
-    if straight && all.whole && !all.loose {
-        return all;
-    }
     let area = |i: &Island| i.loops.iter().map(|l| l.area).sum::<f64>();
     // The most that a strip between two drawings of the same outline can hold.
     let strip = |i: &Island| i.loops.iter().flat_map(|l| &l.lp.segs).map(Seg2::length).sum::<f64>() * APART;
+    // Lines and arcs drawn twice next to nothing apart can lose their whole area: their corners are
+    // then too near each other to be told apart. Only where the search found crumbs at most.
+    let straight = curves.iter().filter(free_form).nth(1).is_none();
+    if straight && ((all.whole && !all.loose) || area(&all) > strip(&all)) {
+        return all;
+    }
     let by_pieces = if all.whole || straight { None } else { Some(island_loops(sk, curves, max_edges, Turns::ByPieces)) };
     let better = by_pieces.filter(|b| !b.incomplete && area(b) > area(&all) + strip(b));
     let all = better.unwrap_or(all);
@@ -2066,7 +2065,7 @@ fn island_drawn_once(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island 
         let one = island_loops(sk, &drawings.once(leave_out)?, max_edges, Turns::ByPieces);
         let strip = strip(&one);
         let found_again = area(&one) > area(&all) + strip;
-        let without_crumbs = !straight && leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
+        let without_crumbs = leave_out == LeaveOut::Crossing && one.loops.len() < all.loops.len() && area(&one) >= area(&all) - strip;
         (!one.incomplete && (found_again || without_crumbs)).then_some(one)
     });
     let Some(mut one) = found else { return all };
