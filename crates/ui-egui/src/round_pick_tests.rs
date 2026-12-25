@@ -549,3 +549,92 @@ fn an_edited_plane_about_a_sketch_line_keeps_its_side_and_its_pivot() {
     redefine(&mut h, &d);
     check(&h, 136.0, Vec3::ZERO, "edited with the origin as the pivot");
 }
+
+/// #39314: a field takes a pick or leaves it whichever way the pick comes: under the pointer (the
+/// hover and the click), selected before the dialog opened, or in a box. The picks the ways still
+/// treat differently stand in `DIFFER`, with who takes them. The list only gets shorter.
+#[test]
+fn every_way_into_a_field_takes_the_same_picks() {
+    use crate::dialogs::Dialog;
+    use crate::dialogs::field_takes::{Way, takes};
+    use crate::selection::SelInput;
+    const DIFFER: [&str; 6] = [
+        // A box takes the first edge it finds, with or without an axis. It collects no faces for a
+        // field that takes edges or flat faces, so the two with a face do not come up in the view.
+        "axis, flat face: box",
+        "axis, elliptic edge: box",
+        "plane, round face: box",
+        // Under the pointer the edge stands for its centre.
+        "point, circular edge: pointer",
+        // Under the pointer the point is taken only where it lies on the face there.
+        "place on a face, sketch point: selected and box",
+        "place on a face, sketch point on another copy: pointer",
+    ];
+    let mut h = shaft();
+    let sketch = h.app.run("sketch.create", json!({"plane": "XY", "name": "Oval"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [12, 7], "id": "mark"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center": [0, 80], "major": [10, 80], "minor_radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"sketch": "Oval", "distance": 10, "operation": "new", "body_name": "Post"})).unwrap();
+    h.frames(2);
+    let (wall, rim, cap) = picks(&h);
+    let oval = {
+        let st = h.app.session.world_state().unwrap();
+        let edges = &st.body("Post").unwrap().mesh().edges;
+        let index = edges.iter().position(|e| e.len() > 2 && e.iter().all(|p| p.z > 9.0)).unwrap();
+        Sel::Edge { body: "Post".into(), index, point: crate::viewport::polyline_mid(&edges[index]) }
+    };
+    let origin = Sel::Vertex { body: String::new(), point: Vec3::ZERO };
+    let named_origin = Sel::ConstructionPoint { name: "O".into(), feature: None };
+    let copy = Sel::PlacedSketchPoint { sketch, id: "mark".into(), path: vec![1] };
+    let samples: [(&str, Hit, Sel); 11] = [
+        ("flat face", hit(&cap), cap),
+        ("round face", hit(&wall), wall),
+        ("circular edge", hit(&rim), rim),
+        ("elliptic edge", hit(&oval), oval),
+        ("plane", Hit::Plane { name: "XY".into(), point: Vec3::ZERO, feature: None }, Sel::Plane { name: "XY".into(), feature: None }),
+        ("axis", Hit::Axis { name: "Z".into(), feature: None }, Sel::Axis { name: "Z".into(), feature: None }),
+        (
+            "corner",
+            Hit::Vertex { body: "Post".into(), point: Vec3::new(10.0, 80.0, 0.0) },
+            Sel::Vertex { body: "Post".into(), point: Vec3::new(10.0, 80.0, 0.0) },
+        ),
+        ("origin", Hit::Vertex { body: String::new(), point: Vec3::ZERO }, origin),
+        ("origin by name", Hit::ConstructionPoint { name: "O".into(), feature: None }, named_origin),
+        (
+            "sketch point",
+            Hit::SketchPoint { sketch, id: "mark".into(), at: cad_values::Vec2::new(12.0, 7.0) },
+            Sel::SketchPoint { id: format!("{sketch}:mark") },
+        ),
+        ("sketch point on another copy", Hit::PlacedSketchPoint { sketch, id: "mark".into(), path: vec![1], at: Vec3::new(12.0, 7.0, 0.0) }, copy),
+    ];
+    let fields = [
+        ("axis", SelInput::axis("Axis")),
+        ("direction", SelInput::direction("Direction")),
+        ("plane", SelInput::plane("Plane")),
+        ("point", SelInput::point("Point")),
+        ("place on a face", SelInput::face_place("Face")),
+        ("round face", SelInput::round_face("Face")),
+        ("joint origin", SelInput::joint_origin("Snap")),
+    ];
+    let s = &h.app.session;
+    let mut differ = Vec::new();
+    for (field, input) in fields {
+        let d = Dialog::new(Kind::Mirror, vec![input]);
+        for (name, hit, sel) in &samples {
+            let mut by = vec![];
+            if d.candidate(s, hit).is_some() {
+                by.push("pointer");
+            }
+            for (way, word) in [(Way::Selected, "selected"), (Way::Boxed, "box")] {
+                if takes(s, &d.kind, &d.inputs[0], sel, way) {
+                    by.push(word);
+                }
+            }
+            if !by.is_empty() && by.len() < 3 {
+                differ.push(format!("{field}, {name}: {}", by.join(" and ")));
+            }
+        }
+    }
+    assert_eq!(differ, DIFFER, "picks that some ways take and others leave");
+}
