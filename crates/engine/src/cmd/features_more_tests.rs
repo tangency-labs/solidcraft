@@ -4576,6 +4576,31 @@ fn a_coil_value_that_is_no_expression_is_refused_naming_it() {
     run(&mut s, "solid.coil", p);
 }
 
+/// A coil's axis given as a saved edge reference finds the edge by its name, wherever the point
+/// beside the name is. A point past what a design file holds (1e9 either way) was taken, saved
+/// into the coil, and the design then did not open again: "damaged design: the number 10000000000
+/// is out of range". It is refused naming the point, and the design is unchanged.
+#[test]
+fn a_saved_edge_reference_with_a_point_beyond_the_file_is_refused_not_saved() {
+    let mut s = Session::default();
+    let base = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Base", "body_name": "Block"}));
+    let name = format!("F{}:-x|F{}:-y", base["feature"], base["feature"]);
+    let coil = |at: Value| {
+        json!({"axis": {"type": "placed_edge", "body": "Block", "path": [], "at": at, "name": name},
+            "diameter": 20, "pitch": 6, "revolutions": 2, "section_size": 2, "body_name": "Spring", "name": "Wind"})
+    };
+    let saved = s.doc.to_json();
+    for (at, said) in
+        [(json!([1e10, 0, 5]), "`at[0]` is 1e10"), (json!([0, -1e300, 5]), "`at[1]` is -1e300"), (json!([0, 0, 10000000000_u64]), "`at[2]` is 1e10")]
+    {
+        let e = s.execute("solid.coil", &coil(at.clone())).unwrap_err().to_string();
+        assert!(e.contains("`axis`") && e.contains(said) && e.contains("1e9"), "{at}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{at}: the refused coil changed the design");
+    }
+    run(&mut s, "solid.coil", coil(json!([0, 0, 5])));
+    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "a coil on a saved edge opens again");
+}
+
 /// A coil of pitch 0 (every turn on the first), or of fewer turns than the screw sweep takes, is
 /// refused saying which, not as the sweep's "invalid argument".
 #[test]
