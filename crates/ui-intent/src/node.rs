@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -67,6 +69,67 @@ pub struct Node {
 }
 
 impl Node {
+    /// Project a snapshot before serialization so older hosts never need to
+    /// decode an unknown canvas kind. Keep the fallback's own IDs and hints.
+    #[must_use]
+    pub fn for_manipulation_version(&self, version: Option<u16>) -> Cow<'_, Self> {
+        let supported = version == Some(crate::manipulation::VERSION);
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if node.needs_manipulation_fallback(supported) {
+                let mut projected = self.clone();
+                projected.project_manipulations(supported);
+                return Cow::Owned(projected);
+            }
+            pending.extend(node.children());
+        }
+        Cow::Borrowed(self)
+    }
+
+    fn needs_manipulation_fallback(&self, supported: bool) -> bool {
+        let NodeKind::Canvas { kind: CanvasKind::ManipulationSet, data, .. } = &self.kind else { return false };
+        !supported || data.get("version").and_then(serde_json::Value::as_u64) != Some(u64::from(crate::manipulation::VERSION))
+    }
+
+    fn project_manipulations(&mut self, supported: bool) {
+        let mut pending = vec![self];
+        while let Some(node) = pending.pop() {
+            if node.needs_manipulation_fallback(supported)
+                && let NodeKind::Canvas { fallback, .. } = std::mem::replace(&mut node.kind, NodeKind::Separator)
+            {
+                // Preserve both the module root and targets of Attention, split
+                // defaults and external references. The depth stays unchanged.
+                node.kind = NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![*fallback] };
+            }
+            match &mut node.kind {
+                NodeKind::Canvas { fallback, .. } => pending.push(fallback.as_mut()),
+                NodeKind::Group { children, .. }
+                | NodeKind::FocusScope { children }
+                | NodeKind::Modal { children, .. }
+                | NodeKind::Menu { children, .. }
+                | NodeKind::ActionSet { children, .. } => pending.extend(children),
+                NodeKind::Feed { entries } => pending.extend(entries),
+                NodeKind::Notice { actions, .. } => pending.extend(actions),
+                NodeKind::Collection(collection) => {
+                    pending.extend(&mut collection.selection_actions);
+                    for row in &mut collection.window.rows {
+                        pending.extend(&mut row.badges);
+                        pending.extend(&mut row.actions);
+                    }
+                }
+                NodeKind::Text { .. }
+                | NodeKind::Readout { .. }
+                | NodeKind::Action(_)
+                | NodeKind::Separator
+                | NodeKind::Value(_)
+                | NodeKind::StatusItem { .. }
+                | NodeKind::Progress { .. }
+                | NodeKind::Attention { .. }
+                | NodeKind::Deferred { .. } => {}
+            }
+        }
+    }
+
     /// Includes actions, badges and canvas fallbacks alongside ordinary children.
     pub(crate) fn children(&self) -> impl DoubleEndedIterator<Item = &Node> {
         let mut rows = &[][..];
