@@ -1276,6 +1276,7 @@ fn mesh_session() -> Session {
         color: None,
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
+        placement: None,
     };
     doc.add_feature(solidcraft_doc::FeatureKind::MeshImport { file: "triangle.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
     crate::session_new(doc)

@@ -2929,6 +2929,7 @@ fn mesh_data(name: String, positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, color
         corner_normals: Default::default(),
         fan_diagonals: Default::default(),
         color,
+        placement: None,
     }
 }
 
@@ -2990,6 +2991,7 @@ fn model_body_meshes(name: &str, body: &solidcraft_kernel::Body, color: Option<[
             corner_normals: Default::default(),
             fan_diagonals: Default::default(),
             color: *color,
+            placement: None,
         });
     }
     Ok(out)
