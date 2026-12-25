@@ -162,9 +162,11 @@ fn pen_page_lists_only_the_buttons_the_pen_has() {
     crate::prefs::open_at(&mut h.app, crate::prefs::PAGE_PEN);
     h.frames(5);
     assert!(crate::scenario::rect_of("dialog:row:Barrel button").is_none());
+    assert!(crate::scenario::rect_of("dialog:row:Tip held still, then moved").is_none());
     h.app.pointers.begin_frame(stream(vec![pen(Phase::Move, AT, 2)]), &[]);
     h.frames(5);
     assert!(crate::scenario::rect_of("dialog:row:Barrel button").is_some());
+    assert!(crate::scenario::rect_of("dialog:row:Tip held still, then moved").is_some(), "every pen has the hold");
     assert!(crate::scenario::rect_of("dialog:row:Eraser (end or button)").is_none());
     h.app.preferences.pen_buttons.insert(PenButton::Eraser, PenJob::Nothing);
     h.frames(5);
@@ -411,4 +413,38 @@ fn a_shared_descriptor_does_not_remove_the_observed_buttons_automatic_right_clic
         let up = run(&mut h, vec![pen(Phase::Up, AT, 0)], vec![button(PointerButton::Middle, false)]);
         assert_eq!(presses(&up, PointerButton::Secondary), [false]);
     }
+}
+
+/// The Hold: nothing until Select Other hands it over, then the job presses where the tip was
+/// held and lets go when the tip lifts. With no job, Select Other keeps it.
+#[test]
+fn hold_presses_where_the_tip_was_held_and_lets_go_on_the_lift() {
+    let mut h = Harness::new();
+    two_side_buttons(&mut h);
+    assert!(!hold_moved(&mut h.app, AT), "no job: Select Other's box keeps the hold");
+    let mut h = with_job(PenButton::Hold, PenJob::RightClick);
+    two_side_buttons(&mut h);
+    let to = AT + egui::vec2(40.0, 0.0);
+    assert!(presses(&run(&mut h, vec![pen(Phase::Down, AT, 1)], vec![]), PointerButton::Secondary).is_empty(), "a tip press alone is no hold");
+    assert!(hold_moved(&mut h.app, AT));
+    let moved = run(&mut h, vec![pen(Phase::Move, to, 1)], vec![]);
+    assert_eq!(presses(&moved, PointerButton::Secondary), [true]);
+    assert!(moved.contains(&Event::PointerMoved(AT)), "pressed where the tip was held");
+    assert_eq!(presses(&run(&mut h, vec![pen(Phase::Up, to, 0)], vec![]), PointerButton::Secondary), [false], "let go by the lift at the latest");
+}
+
+/// With no pen wheel to take the Hold's Right-click, it is let go the next frame where it was
+/// pressed, before the frame's own moves, so egui sees a click (the menu, a tool's finish).
+#[test]
+fn hold_right_click_without_a_wheel_is_a_click() {
+    let mut h = with_job(PenButton::Hold, PenJob::RightClick);
+    two_side_buttons(&mut h);
+    let to = AT + egui::vec2(40.0, 0.0);
+    run(&mut h, vec![pen(Phase::Down, AT, 1)], vec![]);
+    assert!(hold_moved(&mut h.app, AT));
+    assert_eq!(presses(&run(&mut h, vec![pen(Phase::Move, to, 1)], vec![]), PointerButton::Secondary), [true]);
+    let next = run(&mut h, vec![pen(Phase::Move, to, 1)], vec![Event::PointerMoved(to)]);
+    assert_eq!(next.first(), Some(&Event::PointerMoved(AT)), "let go where it was pressed, before the move");
+    assert_eq!(presses(&next, PointerButton::Secondary), [false]);
+    assert!(presses(&run(&mut h, vec![pen(Phase::Up, to, 0)], vec![]), PointerButton::Secondary).is_empty(), "no second release on the lift");
 }

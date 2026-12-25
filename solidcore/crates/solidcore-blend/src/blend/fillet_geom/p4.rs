@@ -169,6 +169,7 @@ const OP_UV: &str = "blend::fillet_geom::p4::create_uv_curve";
 const OP_NX2: &str = "blend::fillet_geom::p4::FilletBrep::calc_nx2_vert_fillet_x_fillet";
 const OP_INT2: &str = "blend::fillet_geom::p4::FilletBrep::calc_fillet_int_2_fillets";
 const OP_EXT: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_extended_edgeuse";
+const OP_RAIL_END: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
 const OP_FACE: &str = "blend::fillet_geom::p4::FilletBrep::make_face_brep";
 const OP_RAIL_IDX: &str = "blend::fillet_geom::p4::FilletBrep::rail_index_of_vertex";
 const OP_INSERT: &str = "blend::fillet_geom::p4::FilletBrep::insert_intersection_topology";
@@ -2179,40 +2180,14 @@ impl FilletBrep {
         context: &(impl super::p5::FilletEdgeContext + ?Sized),
         target: &Brep,
     ) -> Result<()> {
-        const OP: &str = "blend::fillet_geom::p4::FilletBrep::calc_rail_int_end_surface";
+        const OP: &str = OP_RAIL_END;
         let corner_id = self
             .fillet_vertex(v)?
             .fillet_corner()
             .ok_or_else(|| without_corner(OP, v))?;
         let corner = corners.corner(corner_id)?;
 
-        // the end rib and this vertex's rail
-        let mut rib = None;
-        let mut rail = None;
-        for e in vertex::edges(self.brep(), v, None)? {
-            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
-            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
-                rib = Some(e);
-            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
-                rail = Some(e);
-            }
-        }
-        let rib =
-            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
-        let rail =
-            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
-        let rib_eu = primary_edgeuse(self.brep(), rib)?
-            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
-        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
-            set_up(
-                OP,
-                FilletSetUp::EdgeUseGeom,
-                Some(EntityRef::Edgeuse(rib_eu)),
-            )
-        })?;
-        let rail_curve = edge::curve(self.brep(), rail)?.cloned();
-        let (true, Some(rail_curve)) = (self.geom(fillet_geom)?.has_fillet_surface(), rail_curve)
-        else {
+        let Some((rib, fillet_geom, rail_curve)) = self.rail_to_end_rib(v)? else {
             // not traced yet: the corner's second pass finds it
             return Ok(());
         };
@@ -2263,6 +2238,49 @@ impl FilletBrep {
         set_vertex_point(self.brep_mut(), v, best)?;
         self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
         Ok(())
+    }
+
+    /// The end rib at the rail end `v` of an End, the rib's fillet geometry and the traced rail
+    /// that ends at `v`; `None` before the blend is traced (no fillet surface or rail curve
+    /// yet).
+    ///
+    /// # Errors
+    ///
+    /// `SM_ERR_NULL_POINTER` without end rib, rail, primary edge use or fillet geometry.
+    pub(crate) fn rail_to_end_rib(
+        &self,
+        v: VertexId,
+    ) -> Result<Option<(EdgeId, FilletGeomId, Curve)>> {
+        const OP: &str = OP_RAIL_END;
+        let mut rib = None;
+        let mut rail = None;
+        for e in vertex::edges(self.brep(), v, None)? {
+            let edge_type = self.fillet_edge(e)?.fillet_edge_type();
+            if edge_type == FilletEdgeType::FilletXSideFace && rib.is_none() {
+                rib = Some(e);
+            } else if edge_type == FilletEdgeType::Rail && rail.is_none() {
+                rail = Some(e);
+            }
+        }
+        let rib =
+            rib.ok_or_else(|| set_up(OP, FilletSetUp::VertexEndRib, Some(EntityRef::Vertex(v))))?;
+        let rail =
+            rail.ok_or_else(|| set_up(OP, FilletSetUp::VertexRail, Some(EntityRef::Vertex(v))))?;
+        let rib_eu = primary_edgeuse(self.brep(), rib)?
+            .ok_or_else(|| set_up(OP, FilletSetUp::PrimaryEdgeUse, Some(EntityRef::Edge(rib))))?;
+        let fillet_geom = self.fillet_edgeuse(rib_eu)?.fillet_geom().ok_or_else(|| {
+            set_up(
+                OP,
+                FilletSetUp::EdgeUseGeom,
+                Some(EntityRef::Edgeuse(rib_eu)),
+            )
+        })?;
+        if !self.geom(fillet_geom)?.has_fillet_surface() {
+            return Ok(None);
+        }
+        Ok(edge::curve(self.brep(), rail)?
+            .cloned()
+            .map(|curve| (rib, fillet_geom, curve)))
     }
 
     // ---- SmFilletGeom ----------------------------------------------------------------
@@ -2358,6 +2376,39 @@ impl FilletBrep {
         )
     }
 
+    /// The rails and their UV curves already end at the processed vertices.
+    /// A rail can snap to a knot independently of its mate. Bound the surface
+    /// by both finished intervals without trimming one rail to the other's end.
+    pub(super) fn trim_crossed_surface(&mut self, k: &Kernel, g: FilletGeomId) -> Result<()> {
+        let span = |side| -> Result<Extent1d> {
+            let rail = self
+                .geom(g)?
+                .rail(side)
+                .ok_or_else(|| no_rail(OP_FACE, g, side))?;
+            let curve = self
+                .brep()
+                .edge(rail)?
+                .curve
+                .as_ref()
+                .ok_or_else(|| edge_without_curve(OP_FACE, rail))?;
+            Ok(curve.natural_interval())
+        };
+        let (left, right) = (span(0)?, span(1)?);
+        let surface = self
+            .geom_mut(g)?
+            .fillet_surface_mut(None)?
+            .ok_or_else(|| SolidError::blend_solver(OP_FACE, no_surface(g)))?;
+        let mut domain = surface.natural_uv_domain_with_nurb(k)?;
+        // Both rails must still share a span on this surface.
+        let u = domain.u_interval();
+        let left = u.intersect(&left)?;
+        let right = u.intersect(&right)?;
+        left.intersect(&right)?;
+        let u = left.union(&right);
+        domain.set_u_interval(&u);
+        surface.trim_with_domain(k, &mut domain)
+    }
+
     #[allow(clippy::too_many_lines)] // one upstream routine
     fn make_face_brep_resolved<'s>(
         &mut self,
@@ -2369,6 +2420,14 @@ impl FilletBrep {
         surface_backend: FaceSurfaceBackend,
     ) -> Result<()> {
         // check state - must have a FilletSurface
+        // A trace between crossed seams can continue around the other side
+        // of the supports. Cap at the trimmed rail ends, never at
+        // the far end of that continuation.
+        if let Some(id) = self.geom(g)?.fillet_solver() {
+            if resolve(id, OP_FACE)?.crossed_seams.is_some() {
+                self.trim_crossed_surface(k, g)?;
+            }
+        }
         let uv_domain = self
             .geom(g)?
             .fillet_surface(None)?

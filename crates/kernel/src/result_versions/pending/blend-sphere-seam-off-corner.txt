@@ -1,1 +1,0 @@
-blend: a round whose corner lies on a sphere's seam (a box set into a sphere with a corner on its seam's meridian) is built with the sphere turned about its axis so its seam leaves the corner, as the corners off the seam, where it was built lopsided (T-7759)

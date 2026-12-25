@@ -1104,6 +1104,97 @@ fn plane_tangent_to_the_cut_face_of_a_split() {
     assert!(parallel(t.normal(), Vec3::X) && near(t.origin, Vec3::new(10.0, 30.0, 9.0)), "{t:?}");
 }
 
+/// A box 30 x `W` x 10, `W` = 40, split at x = 10: both halves have side faces `F1:-y` and
+/// `F1:+y`. The halves' names: the one from x = 0 to 10, then the one from 10 to 30.
+fn split_with_a_width() -> (Session, [String; 2]) {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "W", "expression": "40"}));
+    run(&mut s, "solid.box", json!({"length": 30, "width": "W", "height": 10, "operation": "new"}));
+    run(&mut s, "solid.split_body", json!({"body": "Body1", "plane": {"origin": [10, 0, 0], "normal": [1, 0, 0]}}));
+    let state = s.model.state();
+    let of = |volume: f64| state.bodies.iter().find(|b| (b.measure().unwrap().volume - volume).abs() < 1e-6).unwrap().name.clone();
+    let halves = [of(4000.0), of(8000.0)];
+    drop(state);
+    (s, halves)
+}
+
+/// #33219: a midplane between the side faces of one half of a split body was lost when a parameter
+/// moved a face, because both halves' faces have the same name. The plane is at half the width for
+/// either half, also when the pick gives no body, or gives the half that is not at the point.
+#[test]
+fn a_midplane_on_a_split_body_follows_its_width() {
+    let (mut s, [near_half, far_half]) = split_with_a_width();
+    let picks = [
+        (5, Some(&near_half), &near_half),
+        (20, Some(&far_half), &far_half),
+        (5, None, &near_half),
+        (20, None, &far_half),
+        (5, Some(&far_half), &near_half),
+    ];
+    for (i, (x, given, _)) in picks.iter().enumerate() {
+        let pick = |y: i32| match given {
+            Some(body) => json!({"body": body, "face": [x, y, 5]}),
+            None => json!({"face": [x, y, 5]}),
+        };
+        run(&mut s, "construct.plane.midplane", json!({"a": pick(0), "b": pick(40), "name": format!("M{i}")}));
+    }
+    // Each pick is saved with the half it lies on.
+    for (i, (_, _, held)) in picks.iter().enumerate() {
+        let name = format!("M{i}");
+        let feature = s.doc.features.iter().find(|f| f.name == name).unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Midplane { a, b, .. } } = &feature.kind else {
+            panic!("{name}: a midplane")
+        };
+        for side in [a, b] {
+            assert!(
+                matches!(&**side, solidcraft_doc::construct::GeoRef::Face { body: Some(on), name: Some(_), .. } if *on == **held),
+                "{name}: {side:?}"
+            );
+        }
+    }
+    for width in [50.0, 30.0, 40.0] {
+        run(&mut s, "parameters.change", json!({"name": "W", "expression": width.to_string()}));
+        for i in 0..picks.len() {
+            let m = plane(&s, &format!("M{i}"));
+            assert!(parallel(m.normal(), Vec3::Y) && on_plane(&m, Vec3::new(3.0, width / 2.0, 7.0)), "width {width}, M{i}: {m:?}");
+        }
+    }
+}
+
+/// #33219: a design saved before the half was kept has only the face's name and the point. Both
+/// halves' side faces lie on one plane and face the same way, so the plane read from them follows
+/// the width. The cut faces face each other: a plane read from one is still refused, not guessed.
+#[test]
+fn a_plane_saved_without_its_half_follows_the_width() {
+    let (mut s, [near_half, _]) = split_with_a_width();
+    let side = |y: i32| json!({"body": near_half, "face": [5, y, 5]});
+    run(&mut s, "construct.plane.midplane", json!({"a": side(0), "b": side(40), "name": "M"}));
+    run(&mut s, "construct.plane.tangent", json!({"face": side(40), "name": "T"}));
+    let cut = json!({"body": near_half, "face": [10, 20, 5]});
+    run(&mut s, "construct.plane.midplane", json!({"a": cut, "b": {"body": near_half, "face": [0, 20, 5]}, "name": "Cut"}));
+    let mut doc: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    fn forget_bodies(v: &mut Value) -> usize {
+        match v {
+            Value::Object(o) => {
+                let held = o.get("type") == Some(&json!("face")) && o.remove("body").is_some();
+                usize::from(held) + o.values_mut().map(forget_bodies).sum::<usize>()
+            }
+            Value::Array(a) => a.iter_mut().map(forget_bodies).sum(),
+            _ => 0,
+        }
+    }
+    assert_eq!(forget_bodies(&mut doc), 4, "both sides of M, T and the cut face");
+    let mut old = crate::session();
+    old.doc = solidcraft_doc::Document::from_json(&doc.to_string()).unwrap().into();
+    old.refresh();
+    run(&mut old, "parameters.change", json!({"name": "W", "expression": "50"}));
+    let m = plane(&old, "M");
+    assert!(parallel(m.normal(), Vec3::Y) && on_plane(&m, Vec3::new(3.0, 25.0, 7.0)), "{m:?}");
+    let t = plane(&old, "T");
+    assert!(parallel(t.normal(), Vec3::Y) && on_plane(&t, Vec3::new(3.0, 50.0, 7.0)), "{t:?}");
+    assert!(construction_planes(&old).iter().all(|p| p.1 != "Cut"), "a cut face is not guessed");
+}
+
 /// #26900: an `at` the command cannot read is refused, not dropped. `at` takes a point in
 /// space today, and reading it with `and_then(vec3)` made anything else — a `{"construct_point":
 /// "P"}` reference, a name, two numbers — mean "no `at`", so the plane was built at the face's
@@ -3272,6 +3363,37 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
     let reply = run(&mut scripted, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(reply["warnings"].to_string().contains("came out differently"), "{reply}");
     assert!((plane(&scripted, "Shelf").origin.z - 20.32).abs() < 1e-9);
+}
+
+/// #34710: `scale-about-cap-face-before-34710.sc`, saved with its model by a build of main from
+/// before the change (da0f968e064). `Stock` is read from STEP (no make-family result before the
+/// Scale): a cylinder of radius 10 from z = 0 to 5 with a through bore of radius 2 at x = 3,
+/// scaled by 10 about a pick on its top cap. That build took the cap's centre from its mesh; the
+/// cap's area centroid is x = -(4 pi * 3) / (96 pi) = -0.125, z = 5, so the scaled body runs from
+/// x = -0.125 + 10 * (-10 + 0.125) = -98.875 to 101.125 and from z = -45 to 5. Only the salt in the
+/// Scale's fingerprint has it evaluated again: the design is shown as saved at first, the rebuild
+/// beside the window says `Stock` came out differently, and Undo shows it rebuilt there.
+#[test]
+fn a_scale_about_a_flat_face_saved_with_its_mesh_centre_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scale-about-cap-face-before-34710.sc");
+    let bounds = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({"bodies": ["Stock"]}));
+        let at = |end: &str, i: usize| m["bodies"][0]["bbox"][end][i].as_f64().unwrap_or(f64::NAN);
+        [at("min", 0), at("max", 0), at("min", 2), at("max", 2)]
+    };
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    let saved = bounds(&mut opened);
+    assert!((saved[0] + 98.875).abs() > 1e-3, "shown as saved at first, scaled about the mesh's centre: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Stock came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((bounds(&mut opened)[0] - saved[0]).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = bounds(&mut opened);
+    for (got, want) in rebuilt.into_iter().zip([-98.875, 101.125, -45.0, 5.0]) {
+        assert!((got - want).abs() < 1e-6, "rebuilt about the cap's area centroid: {rebuilt:?}");
+    }
 }
 
 /// A pick 0.01 mm below the rim is on the seam, whose endpoints are z=0 and z=20.

@@ -9,7 +9,7 @@ differ, the app has not caught up yet; ask on #24180 before building the other w
 - Nothing named "weld" goes in the kernel (`solidcore/`); it holds generic
   primitives only. Weld geometry goes through `solidcore-ops`.
 - Weld records, settings and defaults live in `crates/doc` (`weld*.rs`). Bead
-  geometry is built in `crates/features-weld`. Apps compute no geometry
+  geometry is built in `crates/feature-weld`. Apps compute no geometry
   (`cargo xtask app-geometry`).
 - One entry point builds every type: saved record → that type's builder →
   bodies + notices, or a refusal naming the size that fits (#26919, #15130).

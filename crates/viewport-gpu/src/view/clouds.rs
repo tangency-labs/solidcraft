@@ -220,10 +220,13 @@ impl CloudDraws {
     pub(super) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipes: &CloudPipes, clouds: &[GpuCloud]) {
         self.clouds.retain(|id, _| clouds.iter().any(|c| c.id == *id));
         if self.bead.is_none() && !clouds.is_empty() {
+            static WARNED: std::sync::Once = std::sync::Once::new();
             let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
             // Not the scene's `buffer_write`: a refusal there would refuse every cloud after it too.
             // Without a bead only the segments are left out, and the next frame asks again.
-            self.bead = crate::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX).ok();
+            self.bead = crate::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX)
+                .inspect_err(|e| WARNED.call_once(|| log::warn!("point cloud line segments are not drawn: {e}")))
+                .ok();
         }
         for c in clouds {
             if self.clouds.get(&c.id).is_none_or(|u| u.version != c.version) {
@@ -252,11 +255,14 @@ impl CloudDraws {
             pass.set_bind_group(1, &u.bind, &[]);
             for (pipe, (kind, vertices)) in pipes.pipes.iter().zip(DRAWS) {
                 let Some(Some(batch)) = u.kinds.get(kind) else { continue };
+                let bead = self.bead.as_ref();
+                if kind == 1 && bead.is_none() {
+                    continue;
+                }
                 pass.set_pipeline(pipe);
                 for (buffer, count) in &batch.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
-                    if kind == 1 {
-                        let Some(bead) = &self.bead else { continue };
+                    if let (1, Some(bead)) = (kind, bead) {
                         pass.set_index_buffer(bead.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..vertices, 0, 0..*count);
                     } else {
