@@ -1277,9 +1277,14 @@ pub fn measured_axis(doc: &Document, st: &ModelState, g: &GeoRef) -> Result<(Vec
         GeoRef::Edge { at, name: None } => at,
         GeoRef::Edge { at, name: Some(name) } => return measured_named_edge(st, *at, name),
         GeoRef::Face { at, name: None, .. } => return measured_face_axis(st, *at),
-        GeoRef::Face { at, name: Some(name), body: None } if crate::name_lookup::several_bodies_have_face(st, name) => {
-            let (body, face) = crate::name_lookup::named_face_at(st, name, *at).ok_or_else(|| DocError::reselect(name))?;
-            return oriented_axis(line_of_face(body, face)?);
+        GeoRef::Face { at, name: Some(name), body } => {
+            if let Some((body, face)) = crate::name_lookup::named_face_at(st, body.as_ref().map(|b| b.0.as_str()), name, *at) {
+                return oriented_axis(line_of_face(body, face)?);
+            }
+            if body.is_none() && crate::name_lookup::several_bodies_have_face(st, name) {
+                return Err(DocError::reselect(name));
+            }
+            return model_axis_in(Some(doc), st, g, 0);
         }
         _ => return model_axis_in(Some(doc), st, g, 0),
     };

@@ -144,7 +144,8 @@ move it. Of a part placed several times, the pick is on the placement it touches
 them touch, `"body"` beside the pick, with the body's name as the view shows it (`Block
 (Block:2)`), says which. A sketch line or construction geometry
 of the part measured is the one of the placement measured; of any other part it is where the
-view draws it. A pick that finds no edge, face or vertex, or an edge with no axis, is
+view draws it. A 3D sketch line that an older design keeps in world coordinates stays there for
+every placement. A pick that finds no edge, face or vertex, or an edge with no axis, is
 refused with the reason and gives no value. While `total.inertia_g_mm2` is null, so are the values
 in `total.inertia_about`: `inertia_g_mm2` about a point, `moment_g_mm2` and
 `radius_of_gyration_mm` about an axis. The point or the axis is still there.
