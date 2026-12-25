@@ -12,8 +12,11 @@ use std::path::{Path, PathBuf};
 /// to 64 MiB) beside its manifest. A command plugin's component stays within 16 MiB (checked
 /// once the manifest says which it is).
 pub const MAX_ZIP_BYTES: usize = 80 << 20;
-pub const LIMITS: safe_zip::Limits =
-    safe_zip::Limits { max_entries: 256, max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64, max_total_bytes: MAX_ZIP_BYTES as u64 };
+pub const LIMITS: safe_zip::Limits = safe_zip::Limits {
+    max_entries: super::MAX_FILES,
+    max_entry_bytes: craft_plugin::MAX_IMPORTER_COMPONENT_BYTES as u64,
+    max_total_bytes: MAX_ZIP_BYTES as u64,
+};
 
 /// The `.zip` at `path`, at most [`MAX_ZIP_BYTES`]. The error is the sentence to show: for a
 /// larger file it first says whether the file is a plugin package at all, from the `.zip`'s list
