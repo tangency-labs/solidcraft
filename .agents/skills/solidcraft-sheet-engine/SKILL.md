@@ -26,6 +26,8 @@ Don't take main's sheet metal code as the pattern, whatever its names and commen
 This code is being replaced (#6748; the plan is #34174). Bug fixes are welcome, each with a test of the finished part. Don't copy it, and don't build new features or refactors on it.
 
 ## What a change must show
+A bug fix to main's engine shows 4 and adds no route. Everything else shows all four.
+
 1. **Delete the flat's code. Does the folded solid still build, the same?** If not, the change is flat first.
 2. **One route for every shape.** A plate, a closed tube, a cone, a ball and a free-form panel go through the same lines.
 3. **Where a closed surface starts is nothing about the part.** Turn the tool round a tube: the same metal is left at every angle.
@@ -44,4 +46,4 @@ Reading a finished flat is fine: a DXF, nesting, a bend table. Making a shape th
 ## Numbers
 - A bend's metal is `θ · (R + T/2) · T · length`; its flat is `θ · (R + K · T)` long. Volume equals flat area × thickness only at K 0.5. Don't change one to match the other.
 - A bend unfolds at the rule's K unless it has its own, a roll at K 0.5.
-- The rule sets every bend's radius. Only a radius typed for that bend beats it.
+- The rule sets every bend's radius. Only a radius typed for that bend beats it. A hem's is half its gap.

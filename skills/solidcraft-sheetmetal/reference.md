@@ -260,10 +260,11 @@ With bend angle θ (radians), inner radius R, thickness T and K-factor k:
   `(R + T) · tan(θ/2)` for `height_from` `outer`, `R · tan(θ/2)` for `inner`, and `R + T` for
   `tangent` past 90°.
 - flat size: the panel the bend stands on less its setback, plus the allowance, plus the leg.
-- volume: worked out in 3D, not from the flat. Each flat panel's area times T, plus
-  `θ · (R + T/2) · T · length` for each bend or roll. The flat area times T is the same only at k 0.5. Under
-  the default rule (T 2.5, R 2.5, k 0.44) a 90° bend 100 mm long holds 1472.62 mm³, and its flat
-  times T is 1413.72 mm³.
+- volume: worked out in 3D, not from the flat: T times the area of the surface halfway through the
+  metal, less cut-outs. A bend's or roll's is `θ · (R + T/2) · length`. The flat area times T is the
+  same only at k 0.5, which every roll and cone unfolds at, whatever the rule's k. Under the default
+  rule (T 2.5, R 2.5, k 0.44) a 90° bend 100 mm long holds 1472.62 mm³, and its flat times T is
+  1413.72 mm³.
 
 For the AL2 rule above (T 2, k 0.5, R 1) at 90°: allowance π = 3.141592653589793, setback 3, so a
 20 mm flange has a 17 mm leg. At 45°: allowance π/2, setback 3·tan(22.5°) =

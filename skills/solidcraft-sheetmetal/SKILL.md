@@ -25,7 +25,7 @@ A sheet metal part is panels in 3D, all of one thickness, joined at edges that b
 
 ## Verify
 - `sheet.flat_pattern` and `sheet.export_bend_table {"format":"json"}` give the flat size, outline, each bend's centre line, length and allowance: check where a segment landed.
-- `measure` must match the volume in 3D: flat panels' area × T, plus `θ·(R + T/2)·T·length` per bend or roll (flat area × T only at K 0.5). A bend that leaves the volume unchanged has not built, unless it turns the other way.
+- `measure` must match the volume in 3D: T × the area of the surface halfway through the metal, less cut-outs (a bend or roll: `θ·(R + T/2)·length`), not T × the flat's. A bend that leaves the volume unchanged has not built, unless it turns the other way.
 - `inspect.interference`/`inspect.clearance` against mating bodies; `screenshot {"source":"model","view":"iso"}`.
 
 ## The AI workflow (FR-17 to FR-20)
