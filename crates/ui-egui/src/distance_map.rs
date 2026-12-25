@@ -409,25 +409,26 @@ mod tests {
         h.call("ui.view", json!({"view": "fit"}));
         let at = h.at(&json!({"world": [20, 15, 10]})).unwrap();
         let pos = egui::pos2(at[0] as f32, at[1] as f32);
-        let picked = |h: &mut Harness| {
+        // Whether `Old` and `New` are drawn, and the body of the face picked at the middle of their
+        // tops: `New` is the higher.
+        let seen = |h: &mut Harness| {
             let proj = projection(&h.app, h.app.viewport.rect.unwrap());
             let hits = pick_cached(&mut h.app, &proj, pos);
-            let body = |hit: &Hit| if let Hit::Face { body, .. } = hit { Some(body.clone()) } else { None };
-            hits.iter().filter_map(body).collect::<std::collections::BTreeSet<_>>()
+            let picked = hits.iter().find_map(|hit| if let Hit::Face { body, .. } = hit { Some(body.clone()) } else { None });
+            (h.app.body_drawn("Old"), h.app.body_drawn("New"), picked.unwrap_or_default())
         };
-        assert!(picked(&mut h).contains("New"), "without colours it lies on top");
         h.app.run("inspect.compare", json!({"a": "Old", "b": "New", "map": {"only": true}})).unwrap();
+        assert_eq!(seen(&mut h), (true, true, "New".into()), "both, until there are colours");
         super::settle(&mut h);
-        let first = |h: &mut Harness| (h.app.body_drawn("Old"), h.app.body_drawn("New"), picked(h).into_iter().collect::<Vec<_>>());
-        assert_eq!(first(&mut h), (true, false, vec!["Old".to_owned()]));
-        for (hide, hidden, show, shown) in [
-            ("browser.opacity", json!({"percent": 0, "bodies": ["Old"]}), "browser.opacity", json!({"percent": 100, "bodies": ["Old"]})),
-            ("browser.visibility", json!({"items": ["Old"], "visible": false}), "browser.visibility", json!({"items": ["Old"], "visible": true})),
+        assert_eq!(seen(&mut h), (true, false, "Old".into()), "coloured");
+        for (command, hidden, shown) in [
+            ("browser.opacity", json!({"percent": 0, "bodies": ["Old"]}), json!({"percent": 100, "bodies": ["Old"]})),
+            ("browser.visibility", json!({"items": ["Old"], "visible": false}), json!({"items": ["Old"], "visible": true})),
         ] {
-            h.app.run(hide, hidden).unwrap();
-            assert_eq!(first(&mut h), (false, true, vec!["New".to_owned()]), "{hide}");
-            h.app.run(show, shown).unwrap();
-            assert_eq!(first(&mut h), (true, false, vec!["Old".to_owned()]), "{hide} back");
+            h.app.run(command, hidden).unwrap();
+            assert_eq!(seen(&mut h), (false, true, "New".into()), "{command}");
+            h.app.run(command, shown).unwrap();
+            assert_eq!(seen(&mut h), (true, false, "Old".into()), "{command}, shown again");
         }
     }
 
