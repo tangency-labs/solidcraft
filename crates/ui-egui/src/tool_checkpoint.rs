@@ -6,9 +6,7 @@ use solidcraft_engine::Session;
 
 /// Take one of the design as it is now. `None` where the command is refused.
 pub(crate) fn take(session: &mut Session) -> Option<u64> {
-    let id = session.execute("edit.checkpoint", &json!({"internal": true})).ok()?["checkpoint"].as_u64()?;
-    session.hold_checkpoint(id);
-    Some(id)
+    session.execute("edit.checkpoint", &json!({"internal": true, "held": true})).ok()?["checkpoint"].as_u64()
 }
 
 /// Take 16 ordinary checkpoints, all there is place for.

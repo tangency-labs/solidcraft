@@ -74,13 +74,6 @@ pub fn offer_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     d.new_sketch |= create;
 }
 
-/// The flow's own checkpoint, held while it lasts ([`crate::tool_checkpoint`]).
-fn own_checkpoint(app: &mut SolveApp) -> u64 {
-    let id = app.session.internal_checkpoint();
-    app.session.hold_checkpoint(id);
-    id
-}
-
 /// Put `d` aside and open a sketch: on `plane` when one was clicked, otherwise through Create
 /// Sketch's own plane pick. A dialog that offers no New Sketch stays as it is.
 pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
@@ -98,7 +91,7 @@ pub fn begin(app: &mut SolveApp, d: Dialog, plane: Option<Sel>) {
             input,
             start_doc: parked_doc.clone(),
             start_undo: crate::undo_merge::UndoMark::of(&app.session.undo),
-            checkpoint: own_checkpoint(app),
+            checkpoint: app.session.held_checkpoint(),
             parked_doc,
             told: false,
         },
@@ -185,7 +178,7 @@ fn resume(app: &mut SolveApp) {
     let made = sketches(&inline.parked_doc);
     if sketches(&inline.start_doc).is_none() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": inline.checkpoint}));
-        inline.checkpoint = own_checkpoint(app);
+        inline.checkpoint = app.session.held_checkpoint();
     }
     if let Some(sketch) = made {
         let profiles = app.session.world_state().ok().and_then(|st| st.sketch(sketch).map(|ss| ss.profiles.len())).unwrap_or(0);

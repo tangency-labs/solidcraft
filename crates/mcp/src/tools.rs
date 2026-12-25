@@ -1436,10 +1436,6 @@ impl Backend for DocumentScopedBackend<'_> {
         self.inner.take_internal_checkpoint()
     }
 
-    fn hold_checkpoint(&mut self, id: u64) {
-        self.inner.hold_checkpoint(id);
-    }
-
     fn save_camera(&mut self) -> Option<Value> {
         self.inner.save_camera()
     }
@@ -3357,29 +3353,31 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
     b.call("document.inspect", json!({})).ok().and_then(|d| d["undo"].as_u64())
 }
 
-/// Take the checkpoint a tool itself goes back to: an internal one, so it takes no place of the 16
-/// checkpoints the caller can keep and pushes none of them out (#40374). `edit.checkpoint`'s reply.
-/// `steps`: those that run before it goes back; none of them pushes it out either.
+/// Take the checkpoint a tool itself goes back to: a held one, so it takes no place of the 16
+/// checkpoints the caller can keep, pushes out none of any kind, and is pushed out by none of those
+/// taken while the tool runs (#40374). `edit.checkpoint`'s reply. `steps`: those that run before it
+/// goes back, where they are known.
 fn own_checkpoint(b: &mut dyn Backend, steps: &[Value]) -> Result<Value, String> {
-    // In an app it can't be held apart from the steps' own internal ones: with enough of them to
-    // push it out, an ordinary one, as such a batch always took. 15 are enough: a run of edits the
-    // app evaluates together takes one more while it runs.
+    let mut taken = exec(b, "edit.checkpoint", json!({"internal": true, "held": true}));
+    // An older app that checks parameters strictly refuses a key it does not know and took none: it
+    // is asked for an internal one, then for an ordinary one.
+    for params in [json!({"internal": true}), json!({})] {
+        if taken.as_ref().is_err_and(|e| e.contains("`held`") || e.contains("`internal`")) {
+            taken = exec(b, "edit.checkpoint", params);
+        }
+    }
+    let taken = taken?;
+    // An older app keeps it among the internal ones, 16 of them: with enough steps that take one to
+    // push it out, or the one Conjure took before it, an ordinary one, as such a batch always took.
     let internal = |step: &&Value| {
         let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).and_then(solidcraft_engine::find_command).map(|spec| spec.id);
         id == Some("edit.checkpoint") && step["params"]["internal"] == json!(true)
     };
-    if !b.in_process() && steps.iter().filter(internal).count() >= 15 {
+    if taken["held"] != json!(true) && steps.iter().filter(internal).count() >= 15 {
+        forget_checkpoint(b, taken["checkpoint"].as_u64());
         return exec(b, "edit.checkpoint", json!({}));
     }
-    let taken = match exec(b, "edit.checkpoint", json!({"internal": true})) {
-        // An older app that checks parameters strictly does not know the key and took none.
-        Err(e) if e.contains("`internal`") => exec(b, "edit.checkpoint", json!({})),
-        taken => taken,
-    };
-    if let Some(id) = taken.as_ref().ok().and_then(|v| v["checkpoint"].as_u64()) {
-        b.hold_checkpoint(id);
-    }
-    taken
+    Ok(taken)
 }
 
 /// How a failed batch goes back to where it started.

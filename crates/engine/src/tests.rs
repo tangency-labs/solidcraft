@@ -7501,10 +7501,13 @@ fn a_batch_evaluated_ahead_keeps_every_checkpoint_it_goes_back_to() {
 fn a_held_checkpoint_is_pushed_out_by_no_other() {
     let mut s = Session::default();
     let kept: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.checkpoint()).collect();
-    let held = s.internal_checkpoint();
-    s.hold_checkpoint(held);
+    // Nor does taking it push out the oldest internal one.
+    let internal: Vec<u64> = (0..MAX_CHECKPOINTS).map(|_| s.internal_checkpoint()).collect();
+    let r = run(&mut s, "edit.checkpoint", json!({"internal": true, "held": true}));
+    assert_eq!(r["held"], true, "{r}");
+    let held = r["checkpoint"].as_u64().unwrap();
     let has = |s: &Session, id: u64| s.checkpoints.iter().any(|c| c.id == id);
-    assert!(kept.iter().all(|id| has(&s, *id)));
+    assert!(kept.iter().chain(&internal).all(|id| has(&s, *id)));
     for _ in 0..2 * MAX_CHECKPOINTS {
         s.internal_checkpoint();
         s.checkpoint();
@@ -7513,8 +7516,7 @@ fn a_held_checkpoint_is_pushed_out_by_no_other() {
     assert_eq!(s.checkpoints.len(), 2 * MAX_CHECKPOINTS + 1);
     for i in 1..=MAX_CHECKPOINTS {
         assert!(has(&s, held), "{i}");
-        let id = s.internal_checkpoint();
-        s.hold_checkpoint(id);
+        s.held_checkpoint();
     }
     assert!(!has(&s, held));
     assert_eq!(s.checkpoints.iter().filter(|c| c.held).count(), MAX_CHECKPOINTS);

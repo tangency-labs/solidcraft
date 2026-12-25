@@ -938,11 +938,6 @@ impl Backend for Auto {
             (None, None) => None,
         }
     }
-    fn hold_checkpoint(&mut self, id: u64) {
-        if let (None, Some(h)) = (&self.remote, &mut self.headless) {
-            h.hold_checkpoint(id);
-        }
-    }
     fn save_camera(&mut self) -> Option<Value> {
         match (&mut self.remote, &mut self.headless) {
             (Some(r), _) => r.save_camera(),

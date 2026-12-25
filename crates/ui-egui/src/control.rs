@@ -566,12 +566,10 @@ fn batch_steps(app: &mut SolveApp, q: &params::Batch, defer: bool) -> Outcome {
     let clock = timing::Clock::start();
     // The time of the readings answered ahead on a copy, before the run here (in `total_ms`).
     let mut ahead_ms = 0.0;
-    // An internal one: it takes no place of the checkpoints kept for a person or an agent.
-    let checkpoint = if rollback { app.run("edit.checkpoint", json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    // Nor do internal ones its steps take push it out.
-    if let Some(id) = checkpoint {
-        app.session.hold_checkpoint(id);
-    }
+    // A held one: it takes no place of the checkpoints kept for a person, an agent or a tool, and none
+    // that its steps take pushes it out.
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { app.run("edit.checkpoint", own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let mut failing_before = solidcraft_engine::batch_failing::Before::read(&app.session);
     let mut results = Vec::with_capacity(steps.len());
     // Whether the step before left the design for the next edit to evaluate.
@@ -3203,12 +3201,9 @@ pub(crate) fn batch_on(
     let mut rows = Vec::new();
     let clock = timing::Clock::start();
     let mut ahead_ms = 0.0;
-    // Internal, as the window's (`batch_steps`).
-    let checkpoint =
-        if rollback { session.execute("edit.checkpoint", &json!({"internal": true})).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
-    if let Some(id) = checkpoint {
-        session.hold_checkpoint(id);
-    }
+    // Held, as the window's (`batch_steps`).
+    let own = json!({"internal": true, "held": true});
+    let checkpoint = if rollback { session.execute("edit.checkpoint", &own).ok().and_then(|v| v["checkpoint"].as_u64()) } else { None };
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;

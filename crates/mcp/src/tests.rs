@@ -2372,16 +2372,22 @@ fn a_tool_s_own_checkpoint_takes_no_place_of_the_callers() {
     }
 }
 
-/// #40374: in an app a dry run's own checkpoint can't be held apart from internal ones its steps
-/// take: with 15 of those, and one more for a run of edits, they would push it out, so it takes an
-/// ordinary one.
+/// #40374: an app takes a dry run's own checkpoint held, which no step pushes out. One from before that
+/// passes over the key and keeps it among the internal ones: with 15 steps that take one, which with
+/// Conjure's would be too many, it is asked for an ordinary one, as before.
 #[test]
 fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
     solidcraft_engine_app::install();
-    for (count, own) in [(14, json!({"internal": true})), (15, json!({}))] {
+    let held = json!({"command": "edit.checkpoint", "params": {"internal": true, "held": true}});
+    let ordinary = json!({"command": "edit.checkpoint", "params": {}});
+    let dropped = json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7, "forget": true}});
+    for (knows_held, count, first) in
+        [(true, 40, vec![held.clone()]), (false, 14, vec![held.clone()]), (false, 15, vec![held.clone(), dropped, ordinary])]
+    {
         let mut app = Answers {
             calls: Vec::new(),
-            answer: Box::new(|method, p| match (method, p["command"].as_str()) {
+            answer: Box::new(move |method, p| match (method, p["command"].as_str()) {
+                ("engine.execute", Some("edit.checkpoint")) if knows_held => Ok(json!({"checkpoint": 7, "held": true})),
                 ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
                 ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{}], "undone": 0})),
                 _ => Ok(json!({})),
@@ -2389,29 +2395,90 @@ fn a_dry_run_in_an_app_is_not_pushed_out_by_its_steps_internal_checkpoints() {
         };
         let steps: Vec<Value> = (0..count).map(|_| json!({"command": "edit.checkpoint", "params": {"internal": true}})).collect();
         crate::tools::call_tool(&mut app, "batch", &json!({"dry_run": true, "commands": steps}));
-        assert_eq!(app.calls[0].1, json!({"command": "edit.checkpoint", "params": own}), "{count} steps");
+        let checkpoints: Vec<Value> = app.calls.iter().take(first.len()).map(|(_, p)| p.clone()).collect();
+        assert_eq!(checkpoints, first, "{count} steps, knows held: {knows_held}");
+        let own = app.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").count();
+        assert_eq!(own, first.iter().filter(|p| p["command"] == "edit.checkpoint").count(), "{count} steps, knows held: {knows_held}");
     }
 }
 
-/// #40374: an app from before internal checkpoints that checks parameters strictly refuses the key:
-/// it is asked for an ordinary checkpoint, as before.
+/// #40374: an app that checks parameters strictly refuses the keys it does not know: one without held
+/// checkpoints is asked for an internal one, one without those either for an ordinary one, as before.
 #[test]
 fn an_app_without_internal_checkpoints_is_asked_for_an_ordinary_one() {
     solidcraft_engine_app::install();
-    let mut old = Answers {
-        calls: Vec::new(),
-        answer: Box::new(|method, p| match (method, p["command"].as_str()) {
-            ("engine.execute", Some("edit.checkpoint")) if p["params"].get("internal").is_some() => {
-                Err("invalid parameters for `edit.checkpoint`: unknown key `internal`".into())
-            }
-            ("engine.execute", Some("edit.checkpoint")) => Ok(json!({"checkpoint": 7})),
-            ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})),
-            _ => Ok(json!({})),
-        }),
-    };
-    let r = crate::tools::call_tool(&mut old, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
-    assert_ne!(r["isError"], true, "{r}");
-    assert_eq!(old.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7}}));
+    for (unknown, asked) in [(vec!["held"], json!({"internal": true})), (vec!["held", "internal"], json!({}))] {
+        let mut old = Answers {
+            calls: Vec::new(),
+            answer: Box::new(move |method, p| match (method, p["command"].as_str()) {
+                ("engine.execute", Some("edit.checkpoint")) => match unknown.iter().find(|key| p["params"].get(**key).is_some()) {
+                    Some(key) => Err(format!("invalid parameters for `edit.checkpoint`: unknown key `{key}`")),
+                    None => Ok(json!({"checkpoint": 7})),
+                },
+                ("engine.batch", _) => Ok(json!({"completed": 1, "results": [{"feature": 1}], "undone": 0})),
+                _ => Ok(json!({})),
+            }),
+        };
+        let r = crate::tools::call_tool(&mut old, "batch", &json!({"dry_run": true, "commands": [{"command": "solid.box"}]}));
+        assert_ne!(r["isError"], true, "{r}");
+        let taken: Vec<&Value> = old.calls.iter().filter(|(_, p)| p["command"] == "edit.checkpoint").map(|(_, p)| &p["params"]).collect();
+        assert_eq!(taken.last().copied(), Some(&asked));
+        assert_eq!(old.calls.last().unwrap().1, json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": 7}}));
+    }
+}
+
+/// #40374: a batch sent to an app step by step, in Conjure mode: the checkpoints its steps take push
+/// out neither the batch's own nor the one Conjure goes back to when the result is invalid, and
+/// neither of those pushes out the caller's 16 internal ones.
+#[test]
+fn conjure_goes_back_from_a_batch_that_takes_internal_checkpoints_in_an_app() {
+    use crate::Backend;
+    use std::sync::Mutex;
+    solidcraft_engine_app::install();
+    let app = Mutex::new(Headless::new(app_session()));
+    let (addr, _seen) = scripted_app(move |request| {
+        let (method, params) = (request["method"].as_str().unwrap_or(""), request["params"].clone());
+        let mut h = app.lock().unwrap();
+        let res = match method {
+            "document.revision" => h.call("engine.execute", json!({"command": "document.revision", "params": {}})),
+            _ => h.call(method, params),
+        };
+        match res {
+            Ok(result) => json!({"ok": true, "result": result}),
+            Err(error) => json!({"ok": false, "error": error}),
+        }
+    });
+    let remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut s =
+        Server::new(Box::new(remote)).with_options(crate::Options { core_tools: true, conjure: true, conjure_text_only: true, ..Default::default() });
+    let _ = call(&mut s, 1, "tools/list", json!({}));
+    let _ = tool(&mut s, "call_command", json!({"id": "parameters.add", "params": {"name": "hdepth", "expression": "8 mm"}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": 40, "width": 30, "height": 10}}));
+    let _ = tool(&mut s, "call_command", json!({"id": "solid.hole", "params": {"position": [20, 15, 10], "diameter": 6, "depth": "hdepth"}}));
+    let whole = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+
+    let internal = json!({"command": "edit.checkpoint", "params": {"internal": true}});
+    let kept: Vec<Value> = (0..16).map(|_| tool(&mut s, "execute", internal.clone())["checkpoint"].clone()).collect();
+    // A batch that leaves the design valid, taking none itself.
+    let _ = tool(
+        &mut s,
+        "batch",
+        json!({"delta": true, "commands": [{"command": "parameters.change", "params": {"name": "hdepth", "expression": "7 mm"}}]}),
+    );
+    for id in &kept {
+        let r = raw_tool(&mut s, "execute", json!({"command": "edit.restore_checkpoint", "params": {"checkpoint": id, "keep": true}}));
+        assert_ne!(r["result"]["isError"], true, "internal checkpoint {id}: {r}");
+    }
+
+    // 15 internal checkpoints, then a depth of 0, which breaks the hole.
+    let mut steps = vec![internal; 15];
+    steps.push(json!({"command": "parameters.change", "params": {"name": "hdepth", "expression": "0 mm"}}));
+    let r = raw_tool(&mut s, "batch", json!({"delta": true, "commands": steps}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let body: Value = serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(body["rolled_back"], true, "{body}");
+    let after = tool(&mut s, "measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    assert!((after - whole).abs() < 1e-3, "{after} for {whole}");
 }
 
 /// #5853: a misspelled command, however late in the batch, refuses the batch before its first

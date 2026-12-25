@@ -178,11 +178,14 @@ pub trait Backend {
     fn disconnect(&mut self) {}
     /// Take a temporary internal checkpoint without evicting user-created milestone checkpoints.
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        self.call("engine.execute", json!({"command": "edit.checkpoint", "params": {"internal": true}})).ok().and_then(|v| v["checkpoint"].as_u64())
+        let mut take = |params: Value| self.call("engine.execute", json!({"command": "edit.checkpoint", "params": params}));
+        let taken = match take(json!({"internal": true, "held": true})) {
+            // An older app that checks parameters strictly does not know the key and took none.
+            Err(e) if e.contains("`held`") => take(json!({"internal": true})),
+            taken => taken,
+        };
+        taken.ok().and_then(|v| v["checkpoint"].as_u64())
     }
-    /// Keep checkpoint `id`, which a tool goes back to, from being pushed out by those taken while it
-    /// runs. Only a session in this process can: an app holds the start of the batches it runs.
-    fn hold_checkpoint(&mut self, _id: u64) {}
     /// Snapshot the current camera/view before a temporary render so automatic feedback or
     /// `capture_views` does not alter the user's viewport camera.
     fn save_camera(&mut self) -> Option<Value> {
@@ -514,10 +517,7 @@ impl Backend for Headless {
         Some(DesignState { document_id, revision, structure: Some(DesignStructure { bodies, sketches, features }) })
     }
     fn take_internal_checkpoint(&mut self) -> Option<u64> {
-        Some(self.session.internal_checkpoint())
-    }
-    fn hold_checkpoint(&mut self, id: u64) {
-        self.session.hold_checkpoint(id);
+        Some(self.session.held_checkpoint())
     }
     fn save_camera(&mut self) -> Option<Value> {
         Some(json!({
