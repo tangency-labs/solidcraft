@@ -2036,6 +2036,35 @@ fn an_annotation_is_dimmed_behind_a_cut_face_seen_from_inside_the_part_cut_away(
     }
 }
 
+/// #39544: a body wholly behind the eye has no cut face in front of it, however many walls the ray goes
+/// through in it. The comb has 40 fins from y = -220 to -102, the eye stands at y = -80.
+#[test]
+fn a_comb_behind_the_eye_has_no_cut_face_in_front_of_it() {
+    let mut h = no_timeline();
+    let mut outline = vec![[80.0, -220.0]];
+    for fin in 0..40 {
+        let y = -220.0 + 3.0 * f64::from(fin);
+        outline.extend([[0.0, y], [0.0, y + 1.0], [60.0, y + 1.0], [60.0, y + 3.0]]);
+    }
+    outline.push([80.0, -100.0]);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": outline, "closed": true, "infer": false})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 40, "body_name": "Comb"})).unwrap();
+    h.app.run("inspect.section", json!({"plane": {"origin": [0, -40, 0], "normal": [0, -1, 0]}})).unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.ui.perspective = true;
+    h.app.preferences.perspective_fov = std::f64::consts::FRAC_PI_4;
+    let ahead = Vec3::new(40.0, -20.0, 20.0);
+    h.app.cam.target = ahead;
+    h.app.cam.distance = 60.0;
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let cut = crate::view_pick::section_cap_point(&h.app, &proj, proj.to_screen(ahead).unwrap());
+    assert!(cut.is_none(), "{cut:?}");
+}
+
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
 /// So it is on each placement of the part.
