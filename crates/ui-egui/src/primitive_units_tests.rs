@@ -1499,6 +1499,48 @@ fn a_round_edge_clicked_in_the_box_sphere_torus_or_wedge_dialog_is_its_centre() 
 }
 
 #[test]
+fn an_edge_selected_first_places_the_box_sphere_torus_and_wedge_as_a_click_on_it_does() {
+    // #40243: the edge filled the Point field, and the primitive stayed at the origin. The end of a
+    // rod along X has its centre at (40, 0, 20). A straight edge places it at its middle, as a click
+    // on the edge does: (70, 0, 6) on the block. The first pick is the one the field shows, also
+    // with a face picked after it.
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    h.app.preferences.auto_operation = false;
+    h.app.run("solid.cylinder", json!({"base": [0, 0, 20], "axis": [1, 0, 0], "radius": 10, "height": 40, "body_name": "Rod"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 6, "corner": [60, 0, 0], "body_name": "Block", "operation": "new"})).unwrap();
+    h.frames(2);
+    let edge = |h: &Harness, on: [f64; 3]| crate::dialogs::edge_sel(&h.app.session, Vec3::from(on)).unwrap();
+    let (rim, straight) = (edge(&h, [40.0, 0.0, 30.0]), edge(&h, [70.0, 0.0, 6.0]));
+    let face = Sel::Face { body: "Block".into(), index: 0, point: Vec3::new(70.0, 5.0, 6.0) };
+    for (cmd, key) in [("solid.sphere", "center"), ("solid.torus", "center"), ("solid.box", "corner"), ("solid.wedge", "corner")] {
+        for (picked, place) in [
+            (vec![rim.clone()], ["40 mm", "0 mm", "20 mm"]),
+            (vec![rim.clone(), face.clone()], ["40 mm", "0 mm", "20 mm"]),
+            (vec![straight.clone()], ["70 mm", "0 mm", "6 mm"]),
+        ] {
+            h.app.session.selection = picked;
+            h.app.start(cmd);
+            h.frames(3);
+            assert_shown(&h, &[("X", place[0].into()), ("Y", place[1].into()), ("Z", place[2].into())]);
+            assert_eq!(sent(&h)[key], json!(place), "{cmd}");
+            h.app.dialog = None;
+            h.frames(1);
+        }
+    }
+    // Made there: a ball of 20 mm about the end's centre.
+    h.app.session.selection = vec![rim];
+    h.app.start("solid.sphere");
+    h.frames(3);
+    ok(&mut h);
+    let made = bounds(&mut h.app.session);
+    let (low, high) = made.last().unwrap();
+    assert_within(*low, [30.0, -10.0, 10.0], 1e-2);
+    assert_within(*high, [50.0, 10.0, 30.0], 1e-2);
+}
+
+#[test]
 fn a_sketch_point_places_the_box_sphere_and_torus() {
     // #9403: a point of a sketch, clicked in the window or selected before it opens, is where the
     // primitive goes, where the sketch puts it in the world (here 20 mm up, on an offset plane).

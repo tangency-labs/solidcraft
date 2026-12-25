@@ -2397,17 +2397,28 @@ impl Dialog {
         Self::take_component_bodies(app, &mut d);
         crate::sketch_modify_ui::take_drawn_points(app, &mut d, &preselection);
         // A primitive goes where a face or vertex is picked, standing on a planar face. The Box,
-        // Sphere and Torus also go to a sketch point (#9403).
+        // Sphere and Torus also go to a sketch point (#9403). An edge places them as a click on it
+        // in the window does, a round one at its centre (#40243).
         if let Kind::Primitive { cmd, at, .. } = &mut d.kind {
-            let sketch_points = !crate::primitive_placement::inputs(cmd).is_empty();
-            *at = s.selection.iter().find_map(|sel| match sel {
-                Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
-                Sel::Vertex { point, .. } => Some((*point, None)),
-                Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
-                    crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
+            let sketch_points = crate::primitive_placement::takes_point(cmd);
+            let point = d.inputs.first_mut().filter(|_| sketch_points).and_then(|input| input.items.first_mut());
+            if let Some(point @ Sel::Edge { .. }) = point {
+                if let Sel::Edge { body, index, .. } = &*point
+                    && let Some((centre, ..)) = edge_circle(s, body, *index)
+                {
+                    *point = Sel::Vertex { body: body.clone(), point: centre };
                 }
-                _ => None,
-            });
+                crate::primitive_placement::picked(s, cmd, at, &mut d.extra, Some(point));
+            } else {
+                *at = s.selection.iter().find_map(|sel| match sel {
+                    Sel::Face { body, index, point } => Some((*point, planar_face(s, body, *index).map(|(_, n)| n))),
+                    Sel::Vertex { point, .. } => Some((*point, None)),
+                    Sel::ExternalSketchPoint { .. } | Sel::SketchPoint { .. } | Sel::PlacedSketchPoint { .. } if sketch_points => {
+                        crate::primitive_placement::world_point(s, sel).map(|p| (p, None))
+                    }
+                    _ => None,
+                });
+            }
             if *cmd == "solid.coil" && d.inputs.first().and_then(|input| input.items.first()).is_some_and(|sel| matches!(sel, Sel::Plane { .. })) {
                 *at = None;
             }
