@@ -4728,15 +4728,14 @@ impl OffsetExecutive {
                 None => Vec::new(),
             };
             let place = round.iter().position(|&u| u == edgeuse);
-            let beside = |step: usize| -> Option<EdgeuseId> {
-                place.and_then(|i| round.get((i + step) % round.len()).copied())
-            };
-            let first = side(
-                surface.evaluate_point(kernel, start)?,
-                beside(round.len().saturating_sub(1)),
-                -1.0,
-            )? / per_uv;
-            let last = side(surface.evaluate_point(kernel, end)?, beside(1), 1.0)? / per_uv;
+            // the edge uses before and after it, round the loop
+            let before = place.and_then(|i| match i.checked_sub(1) {
+                Some(i) => round.get(i).copied(),
+                None => round.last().copied(),
+            });
+            let after = place.and_then(|i| round.get(i + 1).or(round.first()).copied());
+            let first = side(surface.evaluate_point(kernel, start)?, before, -1.0)? / per_uv;
+            let last = side(surface.evaluate_point(kernel, end)?, after, 1.0)? / per_uv;
             // the direction of travel is (-nv, nu)
             let ends = (
                 Point2::new(far_start.x - nv * first, far_start.y + nu * first),
