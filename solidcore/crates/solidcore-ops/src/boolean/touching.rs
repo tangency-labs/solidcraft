@@ -297,6 +297,7 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
     if left.len() < 2 {
         return Ok(Some(left.pop()));
     }
+    let apart = volumes(&left)?.iter().sum::<f64>();
     let done = run("touching_solids", |k| {
         let breps: Vec<Brep> = left.iter().map(|b| b.take_held().0).collect();
         let solids: usize = breps.iter().map(solids_in).sum();
@@ -307,23 +308,51 @@ fn steps(a: &Body, b: &Body, op: BooleanOp, contract: Contract) -> Result<Option
         }
         finished(k, r, Expect::SOLID, contract)
     })?;
-    result(done, Ok(None)).map(Some)
+    let Some(made) = result(done, Ok(None))? else {
+        return Ok(Some(None));
+    };
+    // (a solid's shell filed as a hollow of its neighbour takes its volume off)
+    Ok(same_volume(made.volume(MEASURED)?, apart).then_some(Some(made)))
+}
+
+/// How finely the volumes of [`same_volume`] are measured, relative to each.
+const MEASURED: f64 = 1e-7;
+
+/// Whether two volumes of one result, worked out in two ways, are the same.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a check of measured volumes, no geometry made"
+)]
+fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-5 * a.abs().max(b.abs())
+}
+
+fn volumes(bodies: &[Body]) -> Result<Vec<f64>> {
+    bodies.iter().map(|b| b.volume(MEASURED)).collect()
 }
 
 /// The union of the single solids `ours` with the single solids `theirs`: two are joined where
 /// the union of the one and the other is one solid, and with them all that are joined to
 /// either. Solids that only touch solids of their own body stay apart from them. `None` where a
-/// union gives nothing.
+/// union gives nothing, or the joined solids don't hold what the solids do: all of them, less what
+/// each of the one has in common with each of the other, which the union of the two gives.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "a check of measured volumes, no geometry made"
+)]
 fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Option<Vec<Body>>> {
     let first = ours.len();
     let solids: Vec<Body> = ours.into_iter().chain(theirs).collect();
     let union = |a: Body, b: &Body| boolean_as_one(a, b.copy()?, BooleanOp::Union, contract);
     let mut joins: Vec<(usize, usize)> = Vec::new();
-    for (i, a) in solids.iter().enumerate().take(first) {
-        for (j, b) in solids.iter().enumerate().skip(first) {
+    let alone = volumes(&solids)?;
+    let mut held: f64 = alone.iter().sum();
+    for ((i, a), of_a) in solids.iter().enumerate().zip(&alone).take(first) {
+        for ((j, b), of_b) in solids.iter().enumerate().zip(&alone).skip(first) {
             let Some(both) = union(a.copy()?, b)? else {
                 return Ok(None);
             };
+            held -= of_a + of_b - both.volume(MEASURED)?;
             if both.solid_count()? == 1 {
                 joins.push((i, j));
             }
@@ -352,5 +381,6 @@ fn united(ours: Vec<Body>, theirs: Vec<Body>, contract: Contract) -> Result<Opti
         taken.extend(here);
         done.push(joined);
     }
-    Ok(Some(done))
+    let joined = volumes(&done)?.iter().sum::<f64>();
+    Ok(same_volume(joined, held).then_some(done))
 }
