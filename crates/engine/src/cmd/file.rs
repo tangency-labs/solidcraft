@@ -2883,10 +2883,14 @@ impl OpenedEvaluation {
         if self.model.is_some() || opened.model.recomputed == 0 || solidcraft_doc::progress::cancelled() {
             return None;
         }
-        // Which piece of a body a cut first split here kept its name is stored from this
-        // evaluation alone: a kept model does not say it.
+        // Which piece of a body a cut first split here kept its name, and which one has it after a
+        // join that stores no record yet, is stored from this evaluation alone: a kept model does
+        // not say it.
         let decides_piece = |r: &solidcraft_doc::FeatureResult| {
-            r.state.name_kept_by(r.id).is_some() && opened.doc.feature(r.id).is_some_and(|f| f.name_kept_by.as_ref().is_some_and(Vec::is_empty))
+            r.state.name_kept_by(r.id).is_some()
+                && opened.doc.feature(r.id).is_some_and(|f| {
+                    f.name_kept_by.as_ref().is_some_and(Vec::is_empty) || super::piece_names::first_record(&opened.doc, f, &r.state).is_some()
+                })
         };
         if opened.model.results.iter().any(decides_piece) {
             return None;
@@ -10667,8 +10671,8 @@ Shape { geometry Box { size 2 2 2 } }",
     /// A design saved before its joined patterns were marked (#36370), or before its bodies' names
     /// were stored (#6403), gets both as it opens. Its file has neither, and the next open still
     /// takes the model kept for it, whichever way either opens it, with the same names (#38967).
-    /// Only where a cut decides as the design opens which piece keeps the name is it rebuilt each
-    /// time: a kept model does not say that.
+    /// Only where the open stores which piece of a body a cut or a join split keeps the name is it
+    /// rebuilt each time: a kept model does not say that.
     #[test]
     fn a_design_named_as_it_opens_opens_from_the_kept_model_the_next_time() {
         let dir = tempfile::tempdir().unwrap();
@@ -10697,6 +10701,12 @@ Shape { geometry Box { size 2 2 2 } }",
         let cut = undecided.features.last_mut().unwrap();
         assert!(cut.name_kept_by.as_ref().is_some_and(|kept_by| !kept_by.is_empty()), "{:?}", cut.name_kept_by);
         cut.name_kept_by = Some(Vec::new());
+        // A join that splits a body and has no record, in a design whose joins are settled.
+        let tab = json!({"corner": [100, 110, 0], "length": 10, "width": 10, "height": 10, "operation": "join", "targets": ["Bar"], "name": "Tab"});
+        s.execute("solid.box", &tab).unwrap();
+        let mut unrecorded = (*s.doc).clone();
+        unrecorded.features.last_mut().unwrap().name_kept_by = None;
+        assert!(!unrecorded.pieces_named_before);
 
         let open: fn(&str) -> Session = |path| {
             let mut opened = Session::default();
@@ -10717,9 +10727,13 @@ Shape { geometry Box { size 2 2 2 } }",
             s.execute("timeline.edit", &json!({"feature": "Bar", "set": {"length": 120}})).unwrap();
             s.model.recomputed - before
         };
-        for (design, doc, taken) in
-            [("unmarked", &unmarked, true), ("rolled back", &rolled_back, true), ("unnamed", &unnamed, true), ("undecided", &undecided, false)]
-        {
+        for (design, doc, taken) in [
+            ("unmarked", &unmarked, true),
+            ("rolled back", &rolled_back, true),
+            ("unnamed", &unnamed, true),
+            ("undecided", &undecided, false),
+            ("unrecorded", &unrecorded, false),
+        ] {
             let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, None).unwrap();
             for (i, (first_way, first_open)) in ways.iter().enumerate() {
                 let path = dir.path().join(format!("{design} {i}.sc"));
@@ -10729,6 +10743,8 @@ Shape { geometry Box { size 2 2 2 } }",
                 assert!(first.model.recomputed > 0 && !first.is_dirty(), "{design}, {first_way}");
                 assert!(first.doc.find_feature("Row").unwrap().pattern_names_by_place, "{design}, {first_way}");
                 assert_ne!(first.doc.features, doc.features, "{design}, {first_way}: opening it stores something");
+                let recorded = |f: &solidcraft_doc::Feature| f.name_kept_by.as_ref().is_some_and(|kept_by| !kept_by.is_empty());
+                assert!(first.doc.find_feature("Tab").is_none_or(recorded), "{design}, {first_way}: which piece is Bar");
                 let mut last = None;
                 for (way, open) in ways {
                     let again = open(path);
