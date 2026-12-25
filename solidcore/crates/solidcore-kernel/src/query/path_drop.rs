@@ -41,6 +41,8 @@ const PART: f64 = 1.0 / 16.0;
 /// Where the feet are still apart when the curve has moved no more than this, in tolerances, they
 /// jump: the curve goes through a place with more than one foot (an axis, a ball's middle).
 const JUMP: f64 = 0.01;
+/// The parts each piece is looked at in between, to see that it keeps to the surface.
+const LOOKS: u32 = 32;
 /// The most feet looked at in one such run.
 const MOST_IN_RUN: usize = 2048;
 
@@ -182,6 +184,7 @@ impl Onto {
             }
             last = Some(foot);
         }
+        out.lost |= out.on && !self.all_on_surface(k, b, &out.pieces)?;
         // (off as well: the last foot looked at)
         if !out.lost || out.off {
             return Ok(out);
@@ -202,14 +205,18 @@ impl Onto {
             Extent1d::from_min_max(middle, interval.max()),
         ];
         // (once, over all of the curve: its halves have no jump that it has not)
+        let mut jumps = false;
         if halved == 0 {
             if let Some(between) = self.between_jumps(k, b, c, &interval, spans)? {
-                parts = between;
+                (parts, jumps) = (between, true);
             }
         }
         let mut halves = Dropped::default();
         for half in parts {
-            halves.add(self.drop(k, b, c, half, spans.div_ceil(2).max(8), halved + 1)?);
+            let made = self.drop(k, b, c, half, spans.div_ceil(2).max(8), halved + 1)?;
+            // (the feet stand still on one side of a jump: a point there, that no curve gives)
+            halves.lost |= jumps && made.on && !self.any_moves(k, &made.pieces)?;
+            halves.add(made);
             if halves.lost {
                 break;
             }
@@ -348,9 +355,69 @@ impl Onto {
         Ok(Some(Foot { t, from, at, of }))
     }
 
-    /// The parts of `interval` between the places where the feet of `c` jump, each up to where
-    /// the curve is [`JUMP`] from the place; `None` where they jump nowhere. A part no longer than
-    /// that (a foot found right at the place, which can be any of its feet) is left out.
+    /// Whether one of `pieces` is more than a point.
+    fn any_moves(&self, k: &Kernel, pieces: &[Curve]) -> Result<bool> {
+        for piece in pieces {
+            let over = piece.natural_interval();
+            let start = piece.evaluate_point(k, over.min())?;
+            for t in [over.mid(), over.max()] {
+                if (piece.evaluate_point(k, t)? - start).length() > self.tolerance {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether every one of `pieces` lies on the surface. One fitted across a jump of the feet runs
+    /// straight through the body.
+    fn all_on_surface(&self, k: &Kernel, b: &Brep, pieces: &[Curve]) -> Result<bool> {
+        let domain = b.face(self.face)?.uv_domain;
+        let options = DropPointOptions::default();
+        for piece in pieces {
+            let over = piece.natural_interval();
+            for i in 1..LOOKS {
+                let at = piece.evaluate_point(k, over.evaluate(f64::from(i) / f64::from(LOOKS)))?;
+                let foot = self
+                    .surface
+                    .drop_point::<NoObject>(k, at, &domain, &options)?;
+                if !foot.success {
+                    continue;
+                }
+                let on = self.surface.evaluate_point(k, foot.result_uv)?;
+                if (at - on).length() > NEAR * self.tolerance {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// The place [`NEAR`] tolerances along `c` from its place `t`, on the way to `end`, or `end`
+    /// where that is nearer. `step` is a small step in the parameter.
+    fn clear_of(&self, k: &Kernel, c: &Curve, t: f64, step: f64, end: f64) -> Result<f64> {
+        let far = NEAR * self.tolerance;
+        let from = c.evaluate_point(k, t)?;
+        let mut step = if end < t { -step.abs() } else { step.abs() };
+        while step.abs() < (end - t).abs() {
+            let moved = (c.evaluate_point(k, t + step)? - from).length();
+            if moved >= far {
+                // (as good as straight over so short a way)
+                return Ok(t + step * (far / moved));
+            }
+            step *= 2.0;
+            if step == 0.0 {
+                break;
+            }
+        }
+        Ok(end)
+    }
+
+    /// The parts of `interval` between the places where the feet of `c` jump, each up to
+    /// [`NEAR`] tolerances from the place; `None` where they jump nowhere. Nearer to it the feet
+    /// on either side are as near to the curve as each other within the tolerance, and the drop
+    /// takes the one or the other. A part no longer than that (a foot found right at the place,
+    /// which can be any of its feet) is left out.
     fn between_jumps(
         &self,
         k: &Kernel,
@@ -367,8 +434,11 @@ impl Onto {
             let foot = self.foot(k, b, c, t, &[])?;
             if let (Some(before), Some(after)) = (last, &foot) {
                 if let Some((from, to)) = self.jump(k, b, c, before, after.clone())? {
-                    parts.push((start, from));
-                    (start, jumped) = (to, true);
+                    let step = to - from;
+                    let until = self.clear_of(k, c, from, step, start)?;
+                    parts.push((start, until));
+                    let past = self.clear_of(k, c, to, step, interval.max())?;
+                    (start, jumped) = (past, true);
                 }
             }
             last = foot;
@@ -385,7 +455,7 @@ impl Onto {
                 c.evaluate_point(k, part.mid())?,
                 c.evaluate_point(k, to)?,
             );
-            if (m - a).length().max((z - a).length()) > 4.0 * JUMP * self.tolerance {
+            if (m - a).length().max((z - a).length()) > NEAR * self.tolerance {
                 long.push(part);
             }
         }

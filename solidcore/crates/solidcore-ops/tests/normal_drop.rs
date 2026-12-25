@@ -385,7 +385,8 @@ fn at(c: &Curve, t: f64) -> [f64; 3] {
 }
 
 /// The length of the curves on their intervals, by chords; each point is asserted to be on the
-/// upright wall of radius `r` round the z axis, and is given to `look`.
+/// upright wall of radius `r` round the z axis, within the ten tolerances (of 5e-5) the drop takes a
+/// point as on a curve for, and is given to `look`.
 fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64; 3])) -> f64 {
     let mut sum = 0.0;
     for (c, [a, b]) in made {
@@ -393,7 +394,7 @@ fn length_on_wall(made: &[(Curve, [f64; 2])], r: f64, mut look: impl FnMut([f64;
         for i in 0..=2000 {
             let q = at(c, a + (b - a) * f64::from(i) / 2000.0);
             assert!(
-                (det::hypot(q[0], q[1]) - r).abs() < 1e-4,
+                (det::hypot(q[0], q[1]) - r).abs() < 5e-4,
                 "off the wall: {q:?}"
             );
             if let Some(l) = last {
@@ -439,7 +440,8 @@ fn a_line_through_a_cylinders_axis_drops_onto_both_sides_of_its_wall() {
                 "{from} to {to} along {x:?}: {q:?} is on the wrong side"
             );
         });
-        assert!((length - 15.0).abs() < 1e-3, "{from} to {to}: {length}");
+        // (each part stops 5e-4 short of the axis)
+        assert!((length - 15.0).abs() < 2e-3, "{from} to {to}: {length}");
     }
 }
 
@@ -472,4 +474,21 @@ fn a_line_just_beside_a_cylinders_axis_drops_round_its_wall() {
         );
     }
     assert!(built >= 2, "only {built} of 4 built");
+}
+
+/// A line square to the wall, right through the axis, has a point on each side for feet: there is
+/// no curve to give, and it is refused rather than drawn across.
+#[test]
+fn a_line_square_to_a_cylinder_through_its_axis_is_refused() {
+    let can = make_cylinder([0.0; 3], 10.0, 50.0).unwrap();
+    let (_, order) = can.to_record().unwrap();
+    let wall = face(&can, &order, None);
+    for y in [0.0, 6.0] {
+        let line = Curve::Line {
+            start: [15.0, y, 25.0],
+            end: [-9.0, -0.6 * y, 25.0],
+        };
+        let made = drop_path(&can, &order, wall, &[line], 5e-5);
+        assert!(!matches!(made, Ok(DroppedPath::Whole(_))), "{y}: {made:?}");
+    }
 }
