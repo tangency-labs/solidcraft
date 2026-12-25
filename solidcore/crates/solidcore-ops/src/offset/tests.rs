@@ -16035,6 +16035,99 @@ fn turned_cylinder(base: [f64; 3], r: f64, h: f64) -> Body {
     c
 }
 
+/// A 20 x 40 x 20 block joined with a post of radius 4 from `z0` to `z1` whose axis is at
+/// (4 - `out`, `y`): it stands `out` proud of the side x = 0. The block is an extrusion and the
+/// body goes through its record, as in SolidCraft.
+fn block_with_post_at_its_side(out: f64, y: f64, z0: f64, z1: f64) -> (Body, Order) {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let corners = [[0.0, 0.0], [20.0, 0.0], [20.0, 40.0], [0.0, 40.0]];
+    let sides: Vec<Curve> = (0..4)
+        .map(|i| {
+            let ([ax, ay], [bx, by]) = (corners[i], corners[(i + 1) % 4]);
+            Curve::Line {
+                start: [ax, ay, 0.0],
+                end: [bx, by, 0.0],
+            }
+        })
+        .collect();
+    let up = [0.0, 0.0, 1.0];
+    let block = extrude(&sides, up, 20.0, 0.0, DraftCorner::default(), true).unwrap();
+    let post = turned_cylinder([4.0 - out, y, z0], 4.0, z1 - z0);
+    let joined = crate::boolean::union_copies(&block, &post)
+        .unwrap()
+        .unwrap();
+    let (record, _) = joined.to_record().unwrap();
+    Body::from_record(&record, true).unwrap()
+}
+
+/// solidcraft#40370: a block with a post that stands a few 1e-6 proud of its side, less than the
+/// Boolean's tolerance, shelled 0.5 inward. Where the two sides meet, an edge of the wall runs
+/// along the offset of a face it only touches: the post's, whose offset dips 1e-6 through the
+/// block's over a hundredth of a millimetre, or the corner of the top the post cuts off, on one
+/// plane with the rest of it. The edge has to end at the touch, not where that stretch ends.
+///
+/// The volumes are the flush post's, which these differ from by less than 1e-6: the block less
+/// its inset, and the post's wall over the block (and under it).
+#[test]
+fn a_post_barely_proud_of_a_blocks_side_shells() {
+    all_fixes();
+    let (outer, inner) = (PI * 16.0, PI * 12.25);
+    let open = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.5;
+    let closed = 20.0 * 40.0 * 20.0 - 19.0 * 39.0 * 19.0;
+    // the wall of a post 2 high whose end is closed and whose foot is open to the block's hollow,
+    // and of one that stands on the open face, its end closed 1.5 above it
+    let (on_hollow, on_open) = (2.0 * (outer - inner), 2.0 * outer - 1.5 * inner);
+    let (bottom, top) = ([10.0, 30.0, 0.0], [10.0, 30.0, 20.0]);
+    let cases = [
+        (
+            "corner, bottom open",
+            4.0,
+            0.0,
+            Some(bottom),
+            open + on_hollow,
+            17,
+        ),
+        ("corner, closed", 4.0, 0.0, None, closed + on_hollow, 18),
+        (
+            "side, bottom open",
+            15.0,
+            0.0,
+            Some(bottom),
+            open + on_hollow,
+            15,
+        ),
+        (
+            "side, through",
+            15.0,
+            -2.0,
+            Some(top),
+            open + on_hollow + on_open,
+            20,
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (what, y, z0, pick, want, faces) in cases {
+        for out in [0.0, 2e-6, 8e-6] {
+            let (b, o) = block_with_post_at_its_side(out, y, z0, 22.0);
+            let picked: Vec<usize> = pick.iter().map(|&p| through(&b, &o, p)).collect();
+            if let Err(e) = shell(&b, &o, &picked, -0.5) {
+                wrong.push(format!("{what}, {out:e} proud: {e}"));
+                continue;
+            }
+            b.check_solid().unwrap();
+            assert!(b.is_manifold_solid().unwrap(), "{what}, {out:e} proud");
+            let measured = volume(&b);
+            if rel(measured, want) > 1e-9 || b.counts().unwrap()[0] != faces {
+                wrong.push(format!(
+                    "{what}, {out:e} proud: {measured} not {want}, {:?}",
+                    b.counts().unwrap()
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// solidcraft#31742: the 60 x 40 x 25 block with its upright edges rounded off by a ball about
 /// its centre, shelled inward open at its top. The ball's face at each upright edge is narrow
 /// half way up, and past a small wall the insets of the two sides meet there before the ball's
