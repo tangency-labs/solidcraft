@@ -212,9 +212,19 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             }
             return enter;
         }
-        Control::Search { id, label, current, filter, options, custom, pending, chosen } => {
+        Control::Search { id, label, current, filter, options, custom, pending, font_preview, chosen } => {
             let options: Vec<_> = options.into_iter().map(|(value, label, handle)| ui_kit::SearchOption { value, label, handle }).collect();
-            *chosen = ui_kit::row(ui, label, |ui| ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending));
+            *chosen = ui_kit::row(ui, label, |ui| match font_preview {
+                Some(kind) => {
+                    let builtin = match kind {
+                        solidcraft_ui_intent::form::FontPreview::Sketch => crate::font_preview::BuiltinFont::Sketch,
+                        solidcraft_ui_intent::form::FontPreview::Weld => crate::font_preview::BuiltinFont::Weld,
+                    };
+                    let mut preview = crate::font_preview::FontDropdownPreview::new(ui.ctx(), builtin);
+                    ui_kit::searchable_dropdown_with_painter(ui, id, current, filter, &options, custom, pending, &mut preview)
+                }
+                None => ui_kit::searchable_dropdown(ui, id, current, filter, &options, custom, pending),
+            });
         }
         Control::Emphasis { label, bold, italic, bold_enabled, names: [bold_name, italic_name, no_bold] } => {
             let names = ui_kit::EmphasisLabels { bold: bold_name, italic: italic_name, no_bold };
