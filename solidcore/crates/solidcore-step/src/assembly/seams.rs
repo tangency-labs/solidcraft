@@ -4017,13 +4017,15 @@ impl Assembly<'_> {
 
     /// `seats` and, from them on along the walls of `run`, every other vertex at the angle of the one before it.
     fn seated_along(&self, run: &[(usize, [u32; 2])], mut seats: BTreeMap<u32, Vec3>) -> R<Option<BTreeMap<u32, Vec3>>> {
-        let mut left: Vec<(usize, [u32; 2])> = run.to_vec();
-        while let Some(k) = left.iter().position(|(_, ends)| ends.iter().any(|v| seats.contains_key(v))) {
-            let (fi, [a, b]) = left.remove(k);
-            let (from, to) = if seats.contains_key(&a) { (a, b) } else { (b, a) };
-            if seats.contains_key(&to) {
-                continue;
-            }
+        // a wall with one end seated and one not
+        let next = |seats: &BTreeMap<u32, Vec3>| {
+            run.iter().find_map(|(fi, [a, b])| match (seats.contains_key(a), seats.contains_key(b)) {
+                (true, false) => Some((*fi, *a, *b)),
+                (false, true) => Some((*fi, *b, *a)),
+                _ => None,
+            })
+        };
+        while let Some((fi, from, to)) = next(&seats) {
             let eval = self.surface_of(fi)?;
             let Some([u, _]) = seats.get(&from).and_then(|p| eval.project(*p, None, f64::INFINITY)) else { return Ok(None) };
             let Some(on) = self.at_angle(to, u, 0, &eval)? else { return Ok(None) };
