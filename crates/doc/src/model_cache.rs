@@ -613,9 +613,9 @@ impl Writer {
             r["depth"] = json!(depth);
         }
         // Only a body with a side made from several lines has these, so other records read as before.
-        let sketches = crate::merged_side_names::sketches_under(b);
-        if !sketches.is_empty() {
-            r["sketches_under"] = json!(sketches);
+        let lines = crate::merged_side_names::all_lines_under(b);
+        if !lines.is_empty() {
+            r["lines_under"] = json!(lines);
         }
         if let Some(source) = &b.source_name {
             r["source_name"] = json!(source);
@@ -1299,7 +1299,7 @@ impl SavedModel {
                 names.get(index(r.get("names"), names.len())?).cloned().ok_or_else(|| bad("saved model: names"))?,
                 depth,
             )
-            .over_sketches(r.get("sketches_under").map(|s| decode(s).map_err(|_| bad("saved model: names"))).transpose()?.unwrap_or_default());
+            .over_lines(r.get("lines_under").map(|s| decode(s).map_err(|_| bad("saved model: names"))).transpose()?.unwrap_or_default());
             b.source_name = r.get("source_name").map(|s| text(Some(s))).transpose()?;
             if let Some(m) = r.get("source_transform") {
                 let m: crate::Mat = decode(m).map_err(|_| bad("saved model: transform"))?;

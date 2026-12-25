@@ -375,7 +375,7 @@ fn capture_impl(
         return Ok(Ok(PlaneRef::Custom { plane }));
     }
     let at = apply_point(&author_inverse, point);
-    let name = doc.picked_face_name(&state, body, index, local_click)?;
+    let name = body.picked_face_name(index, local_click);
     let anchor = match doc.capture_face_anchor_at((&state, local_click), body, index, &plane, &path, s.active_component, &author_path) {
         Ok(anchor) => Some(Box::new(anchor)),
         Err(solidcraft_doc::DocError::Invalid(message))

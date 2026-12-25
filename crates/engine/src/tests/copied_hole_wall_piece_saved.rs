@@ -210,21 +210,20 @@ fn a_new_pick_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
 }
 
 /// #35622: a 90 x 68 x 6 plate with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, from
-/// the left or from the right. A pick on the joint is on the line at the side's middle, the left one. So is a pick on a
-/// copy of the plate, and one on the plate made twice as large from its left corner, where x = 30 is over the right line
-/// of the sketch but on the left piece: the sketch is not under these. Once the right corner moves up by 3, which parts
+/// the left or from the right. A pick on the joint is on the line at the side's middle, the left one. So is one on the
+/// plate made twice as large from its left corner, where x = 30 is over the right line of the sketch but on the left
+/// piece: a resized side is not named by its lines. Once the right corner moves up by 3, which parts
 /// the side: `6 * (90 * 68 - 35 * 3 / 2)` = 36405, and Offset Face by 1 on the left piece adds `6 * (55 - 35 / 6)`, as
 /// the sloped side meets the moved one at x = 10 - 35 / 3; on the plate of twice the size `12 * (110 - 35 / 6)`.
 #[test]
-fn a_pick_on_the_joint_or_on_a_copied_or_scaled_merged_side_is_on_its_middle_line_drawn_either_way() {
+fn a_pick_on_the_joint_or_on_a_scaled_merged_side_is_on_its_middle_line_drawn_either_way() {
     let (joint, plate) = (-44.000000038, 36405.0);
-    let copied = json!({"bodies": ["Body1"], "translate": [100, 0, 0], "copy": true});
     let scaled = json!({"bodies": ["Body1"], "factor": 2, "origin": [-45, -44, 0]});
-    let steps = [(10, None, 1.0, 0.0), (80, Some(("solid.move", copied)), 1.0, plate), (30, Some(("solid.scale", scaled)), 2.0, 0.0)];
+    let steps = [(10, None, 1.0), (30, Some(("solid.scale", scaled)), 2.0)];
     let from_left = [[-45.0, -44.0], [10.0, joint], [45.0, -44.0], [45.0, 24.0], [10.0, 24.0], [-45.0, 24.0]];
     let from_right = [[-45.0, 24.0], [10.0, 24.0], [45.0, 24.0], [45.0, -44.0], [10.0, joint], [-45.0, -44.0]];
     for (outline, line, corner) in [(from_left, "F2:side:l1", "l2.end"), (from_right, "F2:side:l5", "l3.end")] {
-        for (x, step, size, rest) in &steps {
+        for (x, step, size) in &steps {
             let mut s = Session::default();
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
             run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
@@ -237,10 +236,8 @@ fn a_pick_on_the_joint_or_on_a_copied_or_scaled_merged_side_is_on_its_middle_lin
             let names = &s.doc.features.last().unwrap().face_names;
             assert!(names.len() == 1 && names[0].starts_with(line), "at {x}: {names:?} against {line}");
             run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": [45, -41]}));
-            let (_, warnings) = volume_and_warnings(&mut s);
-            let bodies = run(&mut s, "inspect.measure", json!({}))["bodies"].clone();
-            let volume: f64 = bodies.as_array().unwrap().iter().map(|body| body["volume_mm3"].as_f64().unwrap()).sum();
-            let want = plate * size * size * size + 6.0 * size * (55.0 * size - 35.0 / 6.0) + rest;
+            let (volume, warnings) = volume_and_warnings(&mut s);
+            let want = plate * size * size * size + 6.0 * size * (55.0 * size - 35.0 / 6.0);
             assert!((volume - want).abs() < 2e-3 && warnings.is_empty(), "{line}, at {x}: {volume} against {want}, {warnings:?}");
         }
     }
@@ -352,6 +349,138 @@ fn a_pick_on_a_merged_side_of_an_opened_joined_drafted_turned_or_mirrored_plate_
             run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
             let (volume, warnings) = volume_and_warnings(&mut s);
             assert!(rel(volume, want) < 1e-7 && warnings.is_empty(), "{kind}, opened {opened}: {volume} against {want}, {warnings:?}");
+        }
+    }
+}
+
+/// The plate of 90 x 68 x 6 with its long side drawn as two lines that meet at x = 10, 3.8e-8 mm off straight, and
+/// its right corner at `y`; then `steps`.
+fn plate_with_a_merged_side(y: f64, steps: &[(&str, Value)]) -> Session {
+    let joint = -44.000000038;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    let outline = json!([[45, y], [10, joint], [-45, -44], [-45, 24], [10, 24], [45, 24]]);
+    run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": "all", "distance": 6, "operation": "new"}));
+    for (command, params) in steps {
+        run(&mut s, command, params.clone());
+    }
+    s
+}
+
+/// The volume, area and centre of each body, in order.
+fn measured(s: &mut Session) -> Vec<[f64; 5]> {
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let bodies = run(s, "inspect.measure", json!({}))["bodies"].clone();
+    let number = |v: &Value| v.as_f64().unwrap_or(0.0);
+    let of = |b: &Value| {
+        let at = &b["center_of_mass"];
+        [number(&b["volume_mm3"]), number(&b["area_mm2"]), number(&at[0]), number(&at[1]), number(&at[2])]
+    };
+    bodies.as_array().unwrap().iter().map(of).collect()
+}
+
+/// #35622: that plate moved, copied, turned, mirrored or patterned, and that side then picked right and left of the
+/// joint, for an Offset Face and for a round. Once a corner moves up by 3, which parts the side, all is as in a plate
+/// drawn so from the start: the pick stays on its piece, also when the design was saved and opened before the change.
+#[test]
+fn a_pick_on_a_merged_side_of_a_moved_copied_mirrored_or_patterned_plate_stays_on_its_piece() {
+    let body = json!(["Body1"]);
+    let mirror = json!({"bodies": body, "plane": {"origin": [0, 120, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}});
+    let circle = json!({"bodies": body, "axis": {"origin": [150, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "180 deg"});
+    type Place = fn([f64; 3]) -> [f64; 3];
+    let cases: [(&str, Value, Place); 5] = [
+        ("solid.move", json!({"bodies": body, "translate": [7, 90, 3]}), |[x, y, z]| [x + 7.0, y + 90.0, z + 3.0]),
+        ("solid.move", json!({"bodies": body, "translate": [0, 90, 0], "copy": true}), |[x, y, z]| [x, y + 90.0, z]),
+        ("solid.mirror", mirror, |[x, y, z]| [x, 240.0 - y, z]),
+        ("solid.pattern.rectangular", json!({"bodies": body, "dir1": [0, 1, 0], "count1": 3, "spacing1": 90}), |[x, y, z]| [x, y + 180.0, z]),
+        ("solid.pattern.circular", circle, |[x, y, z]| [300.0 - x, -y, z]),
+    ];
+    for (command, params, place) in cases {
+        for x in [40.0, -20.0] {
+            let picked = |y: f64| {
+                let on = if x > 10.0 { -44.0 + (y + 44.0) * (x - 10.0) / 35.0 } else { -44.0 };
+                let offset = ("solid.offset_face", json!({"faces": [place([x, on, 3.0])], "distance": 1}));
+                let round = ("solid.fillet", json!({"edges": [place([x, on, 6.0])], "radius": 1, "tangent_chain": false}));
+                [offset, round].map(|pick| plate_with_a_merged_side(y, &[(command, params.clone()), pick]))
+            };
+            for (mut s, mut drawn_so) in picked(-44.0).into_iter().zip(picked(-41.0)) {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("plate.sc");
+                run(&mut s, "file.save", json!({"path": path}));
+                let mut opened = Session::default();
+                run(&mut opened, "doc.open", json!({"path": path}));
+                let want = measured(&mut drawn_so);
+                for s in [&mut s, &mut opened] {
+                    run(s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
+                    let got = measured(s);
+                    let same = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3);
+                    assert!(same, "{command} {params}, picked at {x}: {got:?} against {want:?}");
+                }
+            }
+        }
+    }
+}
+
+/// #35622: that side of the plate picked right of the joint for something other than a change to the body: a plane midway
+/// to the far side, the plate's outline projected into a sketch, a joint, and the length of its edge in a drawing. Once the
+/// corner moves up by 3, each is where it is in a plate drawn so from the start: on the sloped piece,
+/// `sqrt(35 * 35 + 3 * 3)` = 35.128 long. Each was put on the other piece, 55 long, without a word.
+#[test]
+fn a_plane_a_projection_a_joint_and_a_dimension_on_a_merged_side_stay_on_the_piece_picked() {
+    let built = |y: f64, kind: &str| {
+        let on = |z: f64| json!([40.0, -44.0 + (y + 44.0) * 30.0 / 35.0, z]);
+        let round = |plane: &str| {
+            [
+                ("sketch.create", json!({"plane": plane, "name": "T"})),
+                ("sketch.circle.center", json!({"center": [0, 0], "radius": 1})),
+                ("solid.extrude", json!({"sketch": "T", "profiles": "all", "distance": 2, "operation": "new"})),
+            ]
+        };
+        let project =
+            |plane: &str, pick: Value| [("sketch.create", json!({"plane": plane, "name": "T"})), ("sketch.project", json!({"refs": [pick]}))];
+        let steps = match kind {
+            "plane" => {
+                let between = json!({"a": {"face": on(3.0)}, "b": {"face": [40, 24, 3]}, "name": "Middle"});
+                [vec![("construct.plane.midplane", between)], round("Middle").to_vec()].concat()
+            }
+            "projected face" => {
+                let extrude = json!({"sketch": "T", "profiles": "all", "distance": 2, "operation": "new"});
+                [project("XZ", json!({"face": on(3.0)})).to_vec(), vec![("solid.extrude", extrude)]].concat()
+            }
+            "projected edge" => {
+                let extrude = json!({"sketch": "T", "curves": ["l1"], "distance": 5});
+                [project("XY", json!({"edge": on(0.0)})).to_vec(), vec![("sketch.finish", json!({})), ("surface.extrude", extrude)]].concat()
+            }
+            "joint" => vec![
+                ("component.create", json!({"name": "G", "activate": true, "grounded": false})),
+                ("solid.box", json!({"length": 4, "width": 5, "height": 6, "corner": [0, -190, 0], "operation": "new"})),
+                ("component.activate", json!({"component": "root"})),
+                ("joint.create", json!({"type": "rigid", "a": {"face": on(3.0)}, "b": {"face": [2, -187.5, 6]}, "name": "J"})),
+            ],
+            _ => vec![
+                ("drawing.create", json!({})),
+                ("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1"})),
+                ("drawing.dimension.add", json!({"view": "Top", "kind": {"length": {"edge": on(6.0)}}})),
+            ],
+        };
+        plate_with_a_merged_side(y, &steps)
+    };
+    for kind in ["plane", "projected face", "projected edge", "joint", "dimension"] {
+        let (mut s, mut drawn_so) = (built(-44.0, kind), built(-41.0, kind));
+        run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": "l1.start", "to": [45, -41]}));
+        let (got, want) = (measured(&mut s), measured(&mut drawn_so));
+        let same = got.len() == want.len() && got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-3);
+        assert!(same, "{kind}: {got:?} against {want:?}");
+        if kind == "dimension" {
+            for s in [&mut s, &mut drawn_so] {
+                run(s, "drawing.update", json!({}));
+                let dimension = run(s, "drawing.status", json!({}))["dimensions"][0].clone();
+                let text = run(s, "drawing.scene", json!({"sheet": "Sheet 1"})).to_string();
+                assert!(dimension["status"] == "ok" && text.contains("\"35.13\""), "{dimension}: {text}");
+            }
         }
     }
 }

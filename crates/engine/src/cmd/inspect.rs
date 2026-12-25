@@ -1570,11 +1570,7 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     let mut st_names: Vec<(String, cad_values::Vec3, Option<String>)> = Vec::with_capacity(faces.len());
     for (b, pt) in &faces {
         let face = st.body(b).and_then(|mb| solidcraft_doc::appearance::face_index_at(mb, *pt).map(|i| (mb, i)));
-        let name = match face {
-            Some((mb, i)) => s.doc.picked_face_name(&st, mb, i, *pt)?,
-            None => None,
-        };
-        st_names.push((b.clone(), *pt, name));
+        st_names.push((b.clone(), *pt, face.and_then(|(mb, i)| mb.picked_face_name(i, *pt))));
     }
     // Faces that already show the look, by an entry of their own at that spot: left as they are,
     // so a repeat changes nothing. Any other assignment goes to the end, where it wins over an

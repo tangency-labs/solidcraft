@@ -3024,17 +3024,17 @@ fn at_vertices(body: &crate::ModelBody, plane: &Plane, e: usize, g: &mut [LinkGe
 /// The persistent name of the edge an `Edge` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose edges have no names.
 pub fn resolved_edge_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Edge { body, .. }, Some(index)) = (&r.source, r.edge_index) else { return None };
-    let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::edge_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let (LinkSource::Edge { body, at }, Some(index)) = (&r.source, r.edge_index) else { return None };
+    st.body(body).filter(|body| !body.body.is_mesh())?.picked_edge_name(index, *at)
 }
 
 /// The persistent name of the vertex a `Vertex` reference resolved to, for its link to keep and
 /// be found by from then on. None on a mesh body, whose vertices have no names.
 pub fn resolved_vertex_name(st: &ModelState, r: &Resolved) -> Option<String> {
-    let (LinkSource::Vertex { body, .. }, Some(index)) = (&r.source, r.vertex_index) else { return None };
+    let (LinkSource::Vertex { body, at }, Some(index)) = (&r.source, r.vertex_index) else { return None };
     let body = st.body(body).filter(|body| !body.body.is_mesh())?;
-    crate::naming::vertex_name_index(body).names.get(index).filter(|name| !name.is_empty()).cloned()
+    let names = crate::naming::vertex_name_index(body);
+    names.names.get(index).filter(|name| !name.is_empty()).map(|name| crate::merged_side_names::named_by_line_at(body, name, *at))
 }
 
 fn lost(reference: &str) -> DocError {
@@ -4667,7 +4667,7 @@ pub fn pick_planar_face(st: &ModelState, body: Option<&str>, at: Vec3) -> std::r
     if !found.iter().all(|(_, _, p, _)| solidcraft_kernel::planar::same_plane(p, plane)) {
         return Err("that point lies where faces on different planes meet: pick a point inside one planar face".into());
     }
-    let face = crate::naming::face_names(b).get(*index).cloned().ok_or_else(|| "that face has no name to keep it by".to_string())?;
+    let face = b.picked_face_name(*index, at).ok_or_else(|| "that face has no name to keep it by".to_string())?;
     Ok((name.clone(), face, *plane))
 }
 

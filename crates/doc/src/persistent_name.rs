@@ -196,6 +196,11 @@ pub fn same_face(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
+    // Reading a name takes a while, and a side made from many sketch lines has as many names. Names
+    // with no name inside have only one form.
+    if [a, b].iter().all(|name| !holds_a_name(name) && !name.contains('#')) {
+        return false;
+    }
     match (FaceName::parse(a), FaceName::parse(b)) {
         (Ok(x), Ok(y)) => x == y,
         _ => false,

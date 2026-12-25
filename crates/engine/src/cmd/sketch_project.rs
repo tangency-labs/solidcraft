@@ -1204,9 +1204,7 @@ fn resolve_new_placed_fit(
     // A mesh body's face is found again by its point, not a name (#13464), as on the ordinary path.
     let named = |body: &str| raw.body(body).filter(|body| !body.body.is_mesh());
     let face_name = match (&r.source, r.face_index) {
-        (LinkSource::Face { body, .. }, Some(index)) => {
-            named(body).and_then(|body| solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned())
-        }
+        (LinkSource::Face { body, at }, Some(index)) => named(body).and_then(|body| body.picked_face_name(index, *at)),
         (LinkSource::Face { body, at }, None) => named(body).and_then(|body| solidcraft_doc::naming::face_name_at_body(body, *at)),
         _ => None,
     };
@@ -1385,11 +1383,7 @@ fn add_link_unless_present(
     // the point instead (#13464), as an edge of a mesh body keeps no name.
     let name = if let LinkSource::Face { body, at } = &r.source {
         st.body(body).filter(|body| !body.body.is_mesh()).and_then(|body| {
-            if let Some(index) = r.face_index {
-                solidcraft_doc::naming::face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
-            } else {
-                solidcraft_doc::naming::face_name_at_body(body, *at)
-            }
+            if let Some(index) = r.face_index { body.picked_face_name(index, *at) } else { solidcraft_doc::naming::face_name_at_body(body, *at) }
         })
     } else {
         None
@@ -2273,10 +2267,7 @@ pub(super) fn project_internal_faces(s: &mut Session, id: u64, body: &str, faces
         let link = sk.add_link_with_wires(LinkKind::Project, resolved.source, &resolved.geom, &resolved.wires)?;
         sk.set_link_curve_edges(&link, &resolved.geom, &resolved.edge_names);
         if let Some(entry) = sk.links.iter_mut().find(|entry| entry.id == link) {
-            entry.face_name = match raw.body(body) {
-                Some(source) => doc.picked_face_name(&raw, source, index, clicked)?,
-                None => None,
-            };
+            entry.face_name = raw.body(body).and_then(|source| source.picked_face_name(index, clicked));
         }
         links.push(link);
     }

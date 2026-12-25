@@ -135,6 +135,9 @@ pub(crate) fn retired_thicken_skins(b: &ModelBody) -> Option<Names> {
     crate::history_names::retired_skin_names(b, origin, b.names.lineage.as_deref()?)
 }
 
+/// Faces of a body with the sketch lines they were made from, and the motion from where those are drawn.
+pub(crate) type LinesUnder = (Vec<usize>, crate::Mat, Arc<crate::lineage::DrawnLines>);
+
 /// The lazily computed names of a body, shared by its clones.
 #[derive(Clone, Debug, Default)]
 pub struct NameCell {
@@ -151,14 +154,16 @@ pub struct NameCell {
     vertex_names: Arc<OnceLock<(solidcraft_kernel::Body, Arc<VertexNameIndex>)>>,
     /// The body this one is a moved copy of (its names are that body's).
     copy_of: Option<Arc<ModelBody>>,
+    /// The motion from that body, where it is known.
+    copy_moved: Option<crate::Mat>,
     /// How deep the chain of features that named it is, for names taken from a saved model
     /// (which has no origin): see [`NameCell::depth`].
     saved_depth: Option<usize>,
     /// Whether the names came from a saved model, with nothing to work them out from again.
     saved: bool,
-    /// Of names kept without their origin: the extrusions whose sketch still lies under the body,
-    /// each with that sketch ([`crate::merged_side_names::sketches_under`]).
-    sketches_under: Vec<(u64, u64)>,
+    /// Of names kept without their origin: the lines of the sides made from several
+    /// ([`crate::merged_side_names::all_lines_under`]).
+    lines_under: Vec<LinesUnder>,
 }
 
 impl NameCell {
@@ -175,9 +180,10 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             saved: false,
-            sketches_under: Vec::new(),
+            lines_under: Vec::new(),
         }
     }
     /// Names already known, taken as they are.
@@ -193,6 +199,20 @@ impl NameCell {
         cell.copy_of = Some(Arc::new(body.clone()));
         cell
     }
+    /// These names of a copy, which its source moved by `m` is.
+    pub(crate) fn moved_by(mut self, m: &crate::Mat) -> Self {
+        self.copy_moved = Some(*m);
+        self
+    }
+    /// These names of a copy, moved from its source as the copy named by `before` was.
+    pub(crate) fn moved_as(mut self, before: &NameCell) -> Self {
+        self.copy_moved = before.copy_moved;
+        self
+    }
+    /// The body this one is a moved copy of, with the motion from it.
+    pub(crate) fn moved_source(&self) -> Option<(&ModelBody, &crate::Mat)> {
+        Some((self.copy_of.as_deref()?, self.copy_moved.as_ref()?))
+    }
     /// Names a saved model kept (worked out when it was saved), at `depth` in the chain of
     /// features that named them.
     pub(crate) fn saved(names: Arc<Names>, depth: Option<usize>) -> Self {
@@ -201,13 +221,13 @@ impl NameCell {
         cell.saved = true;
         cell
     }
-    /// The extrusions kept with the names, each with its sketch that still lies under the body.
-    pub(crate) fn sketches_under(&self) -> &[(u64, u64)] {
-        &self.sketches_under
+    /// The sketch lines kept with the names.
+    pub(crate) fn lines_under(&self) -> &[LinesUnder] {
+        &self.lines_under
     }
-    /// The same names, with the extrusions a saved model kept with them.
-    pub(crate) fn over_sketches(mut self, sketches: Vec<(u64, u64)>) -> Self {
-        self.sketches_under = sketches;
+    /// The same names, with the sketch lines a saved model kept with them.
+    pub(crate) fn over_lines(mut self, lines: Vec<LinesUnder>) -> Self {
+        self.lines_under = lines;
         self
     }
     /// How deep the chain of features that named the body is (`None`: not made by a feature).
@@ -244,11 +264,12 @@ impl NameCell {
             let faces = names.faces.iter().map(|n| n.strip_prefix(&stem).map_or_else(|| n.clone(), |k| format!("{new}:face:{k}"))).collect();
             let mut cell = Self::saved(Arc::new(crate::history_names::Names::new(faces, names.info.clone())), self.saved_depth);
             cell.lineage = self.lineage.clone();
-            cell.sketches_under.clone_from(&self.sketches_under);
+            cell.lines_under.clone_from(&self.lines_under);
             return cell;
         }
         let mut cell = Self::traced(self.origin.clone(), self.lineage.clone());
         cell.copy_of = self.copy_of.clone();
+        cell.copy_moved = self.copy_moved;
         cell.saved_depth = self.saved_depth;
         cell
     }
@@ -263,9 +284,10 @@ impl NameCell {
             edge_names: Arc::new(OnceLock::new()),
             vertex_names: Arc::new(OnceLock::new()),
             copy_of: None,
+            copy_moved: None,
             saved_depth: None,
             saved: false,
-            sketches_under: Vec::new(),
+            lines_under: Vec::new(),
         }
     }
 }
@@ -1003,9 +1025,10 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
         edge_names: b.names.edge_names.clone(),
         vertex_names: b.names.vertex_names.clone(),
         copy_of: None,
+        copy_moved: None,
         saved_depth: b.names.depth(),
         saved: true,
-        sketches_under: crate::merged_side_names::sketches_under(b),
+        lines_under: crate::merged_side_names::all_lines_under(b),
     })
 }
 
@@ -1658,8 +1681,14 @@ pub fn find_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<Vec3, String> 
     locate_edge(b, name, near).map(|hit| hit.point)
 }
 
-/// Names of the edges nearest each point on a body (for storing references).
+/// Names of the edges nearest each point on a body (for storing references): of an edge of a side
+/// made from several sketch lines, by the one under the point ([`crate::merged_side_names::named_by_line_at`]).
 pub fn edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
+    own_edge_names_at(b, pts).iter().zip(pts).map(|(name, p)| crate::merged_side_names::named_by_line_at(b, name, *p)).collect()
+}
+
+/// [`edge_names_at`], with each edge's own name wherever it is picked.
+pub(crate) fn own_edge_names_at(b: &ModelBody, pts: &[Vec3]) -> Vec<String> {
     let edges = edge_name_index(b);
     let lines = b.edge_lines();
     pts.iter().map(|p| lines.nearest(*p).and_then(|i| edges.names.get(i).cloned()).unwrap_or_default()).collect()
@@ -1743,7 +1772,8 @@ pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none
 /// does). Resolve against the exact trimmed faces: a display chord can put a point near a round
-/// rim nearer the adjacent wall and save that wall's name instead.
+/// rim nearer the adjacent wall and save that wall's name instead. A side made from several sketch
+/// lines is named by the one under the point ([`ModelBody::picked_face_name`]).
 pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
     pts.iter()
         .map(|p| {
@@ -1754,15 +1784,14 @@ pub fn face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
             for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
                 // A point on a body's face, found by exact geometry, names that face (#20260).
                 if let Some(f) = b.body.face_at_point(*p).ok().flatten() {
-                    best = Some((0.0, face_names(b).get(f).cloned().unwrap_or_default()));
+                    best = Some((0.0, b.picked_face_name(f, *p).unwrap_or_default()));
                     break;
                 }
                 let tol = (b.body.size() * 1e-3).max(1e-3);
                 if let Some((d, f)) = b.body.face_and_dist_at(*p, tol)
                     && best.as_ref().is_none_or(|(bd, _)| d < *bd - ON)
                 {
-                    let name = face_names(b).get(f).cloned().unwrap_or_default();
-                    best = Some((d, name));
+                    best = Some((d, b.picked_face_name(f, *p).unwrap_or_default()));
                     if d <= ON {
                         break;
                     }
@@ -1803,7 +1832,8 @@ pub fn cylinder_face_names_at(st: &ModelState, pts: &[Vec3]) -> Vec<String> {
         .collect()
 }
 
-/// Capture a face name from the recorded projection body only.
+/// Capture a face name from the recorded projection body only: of a side made from several sketch
+/// lines, by the one under `point` ([`ModelBody::picked_face_name`]).
 pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
     if body.body.is_mesh() || !point.is_finite() {
         return None;
@@ -1812,8 +1842,7 @@ pub fn face_name_at_body(body: &ModelBody, point: Vec3) -> Option<String> {
         return None;
     }
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
-    let index = body.body.face_at(point, tolerance)?;
-    face_names(body).get(index).filter(|name| !name.is_empty()).cloned()
+    body.picked_face_name(body.body.face_at(point, tolerance)?, point)
 }
 
 /// [`face_name_at_body`], only when that name follows exact history ([`face_name_exact`]): a name

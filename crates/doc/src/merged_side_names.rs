@@ -6,14 +6,18 @@
 //! with the name the side has now. Extrusions only, thin ones not: a revolve's, sweep's or loft's
 //! side is not flat in general, and its sketch line alone does not say where it lies.
 
+use std::sync::Arc;
+
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::history::FaceOrigin;
 
 use crate::config::{ConfigFaceTarget, FaceCertificate};
-use crate::lineage::Operand;
+use crate::lineage::{DrawnLines, Lineage, Operand};
 use crate::name_lookup::{on_tolerance, split_top_level_bars};
+use crate::naming::{LinesUnder, NamingOrigin};
 use crate::persistent_name::{Base, EdgeName, FaceName, Qualifier, Role, Rounds, Suffix};
-use crate::{DocError, Document, Feature, FeatureKind, ModelBody, ModelState, Result};
+use crate::{DocError, Document, Feature, FeatureKind, Mat, ModelBody, ModelState, Result};
 
 /// What `run` gives for `f`; where that is a lost reference to a side that is named after another
 /// of its lines in `st`, what it gives with the side's name in its place. A name once replaced is
@@ -187,8 +191,7 @@ pub(crate) fn target_by_line_at(doc: &Document, st: &ModelState, b: &ModelBody, 
     let target = target_on_a_line(doc, st, b, index)?;
     let names = crate::naming::names(b);
     let Some(name) = names.faces.get(index).filter(|name| name.contains(":side:")) else { return Ok(target) };
-    let own = crate::eval::state_in_frame(doc, st, doc.model_body_component(b))?;
-    let Some(now) = line_at(&own, b, name, p).filter(|now| now != name) else { return Ok(target) };
+    let Some(now) = line_at(b, name, p).filter(|now| now != name) else { return Ok(target) };
     let origin_feature = crate::persistent_name::made_by(&now).unwrap_or(target.origin_feature);
     let by = |name: &str| ConfigFaceTarget { name: name.into(), origin_feature, certificate: Some(FaceCertificate::Lineage), ..target.clone() };
     // The whole side by the line, else the piece of it picked.
@@ -241,31 +244,29 @@ fn meet_off_straight(doc: &Document, st: &ModelState, feature: u64, curves: &std
     Some(sides.any(|side| exact.find_all_along(side).is_empty()))
 }
 
-impl Document {
-    /// The name of face `index` of `body`, a body of `state`, picked at `p` in the body's own
-    /// coordinates: [`named_by_line_at`].
-    pub fn picked_face_name(&self, state: &ModelState, body: &ModelBody, index: usize, p: Vec3) -> Result<Option<String>> {
-        let names = crate::naming::names(body);
-        let Some(name) = names.faces.get(index).cloned() else { return Ok(None) };
-        // Only a side made from several lines has other names, one for each of them.
-        if !name.contains(":side:") || names.info.get(index).is_none_or(|info| info.synonyms.is_empty()) {
-            return Ok(Some(name));
-        }
-        let own = crate::eval::state_in_frame(self, state, self.model_body_component(body))?;
-        Ok(Some(named_by_line_at(&own, body, &name, p)))
+impl ModelBody {
+    /// The name of face `index` picked at `p`, in the body's own coordinates: on a side made from
+    /// several sketch lines, by the one under `p` ([`named_by_line_at`]). `None` when it has none.
+    pub fn picked_face_name(&self, index: usize, p: Vec3) -> Option<String> {
+        crate::naming::names(self).faces.get(index).filter(|name| !name.is_empty()).map(|name| named_by_line_at(self, name, p))
+    }
+
+    /// The name of edge `index` picked at `p`, as [`picked_face_name`](Self::picked_face_name) names a face.
+    pub fn picked_edge_name(&self, index: usize, p: Vec3) -> Option<String> {
+        crate::naming::edge_name_index(self).names.get(index).filter(|name| !name.is_empty()).map(|name| named_by_line_at(self, name, p))
     }
 }
 
-/// `name`, a face or an edge of `b`, a body of `st`, picked at `p`, with a side made from several
-/// sketch lines named by the one of them `p` lies on. Where a change to the sketch later parts the
-/// side, the name is that of the piece picked: of the line nearest to `p`. On the joint of two lines
-/// it is the one nearer to the line that gives the side its name.
-pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> String {
+/// `name`, a face or an edge of `b`, picked at `p`, with a side made from several sketch lines named
+/// by the one of them `p` lies on. Where a change to the sketch later parts the side, the name is
+/// that of the piece picked: of the line nearest to `p`. On the joint of two lines it is the one
+/// nearer to the line that gives the side its name.
+pub(crate) fn named_by_line_at(b: &ModelBody, name: &str, p: Vec3) -> String {
     if !name.contains(":side:") || name.contains('~') {
         return name.into();
     }
     let parts = split_top_level_bars(name);
-    let under: Vec<Option<String>> = parts.iter().map(|part| line_at(st, b, part, p)).collect();
+    let under: Vec<Option<String>> = parts.iter().map(|part| line_at(b, part, p)).collect();
     if under.iter().all(Option::is_none) {
         return name.into();
     }
@@ -275,16 +276,13 @@ pub(crate) fn named_by_line_at(st: &ModelState, b: &ModelBody, name: &str, p: Ve
 }
 
 /// Whether a feature of `kind` leaves a side of the body it changes where it was, apart from what
-/// it cuts from it, joins to it, rounds, drafts or moves out of its plane. Every other kind counts as one
-/// that moves or resizes the whole body (Move, Align, Scale, a transfer to another component).
+/// it cuts from it, joins to it, rounds, drafts or moves out of its plane, or keeps the motion of
+/// what it moved ([`crate::lineage::Placed`]). Every other kind counts as one that moves or resizes the whole body.
 fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
-    // A tool put against the target by constraints is moved there.
-    if let FeatureKind::Combine { placement, .. } = kind {
-        return placement.is_empty();
-    }
     matches!(
         kind,
         FeatureKind::Extrude { .. }
+            | FeatureKind::Combine { .. }
             | FeatureKind::Revolve { .. }
             | FeatureKind::Sweep { .. }
             | FeatureKind::Loft { .. }
@@ -316,91 +314,119 @@ fn leaves_sides_in_place(kind: &FeatureKind) -> bool {
     )
 }
 
-/// The sketch of extrusion `feature` where it still lies under the sides of `b` made from it:
-/// `None` when a body they came from was moved, resized or copied since, and for a thin extrusion.
-fn sketch_under(b: &ModelBody, feature: u64) -> Option<u64> {
-    let mut found = None;
-    let (mut open, mut seen) = (vec![b], std::collections::HashSet::new());
-    while let Some(body) = open.pop() {
-        if !seen.insert(std::ptr::from_ref(body)) {
-            continue;
-        }
-        if let Some((_, sketch)) = body.names.sketches_under().iter().find(|(made, _)| *made == feature) {
-            found = Some(*sketch);
-            continue;
-        }
-        let origin = body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?;
-        if origin.feature.id == feature {
-            let FeatureKind::Extrude { sketch, thin: None, .. } = &origin.feature.kind else { return None };
-            found = Some(sketch.0);
-            continue;
-        }
-        if !leaves_sides_in_place(&origin.feature.kind) {
+/// The sketch lines the side of an extrusion that face `face` of `b` is, or is a piece or copy of, was
+/// made from, with the motion from where they are drawn. `None` for any other face, where a body on
+/// the way was resized, and where the face was made from sides that lie apart.
+fn lines_under(b: &ModelBody, face: usize) -> Option<(Arc<DrawnLines>, Mat)> {
+    enum At<'a> {
+        Body(&'a ModelBody),
+        Stage(&'a Lineage, &'a NamingOrigin),
+    }
+    let mut found: Option<(Arc<DrawnLines>, Mat)> = None;
+    let (mut open, mut seen) = (vec![(At::Body(b), face, crate::IDENTITY)], std::collections::HashSet::new());
+    while let Some((at, face, m)) = open.pop() {
+        let mut lines = Vec::new();
+        let (lineage, origin): (&Lineage, &NamingOrigin) = match at {
+            At::Stage(lineage, origin) => (lineage, origin),
+            At::Body(body) => {
+                if !seen.insert((std::ptr::from_ref(body), face, m.map(|column| column.map(f64::to_bits)))) {
+                    continue;
+                }
+                if let Some((source, moved)) = body.names.moved_source() {
+                    open.push((At::Body(source), face, crate::mat_mul(&m, moved)));
+                    continue;
+                }
+                if let Some((_, moved, drawn)) = body.names.lines_under().iter().find(|(faces, ..)| faces.contains(&face)) {
+                    found = one_of(found, (drawn.clone(), crate::mat_mul(&m, moved)))?;
+                    continue;
+                }
+                (&**body.names.lineage()?, &**body.names.origin.as_ref().filter(|_| body.names.copy_source().is_none())?)
+            }
+        };
+        let kind = &origin.feature.kind;
+        let moves = matches!(kind, FeatureKind::Move { .. } | FeatureKind::Align { .. });
+        if !moves && !leaves_sides_in_place(kind) {
             return None;
         }
-        let known = open.len();
-        let mut steps = vec![&**body.names.lineage()?];
-        while let Some(step) = steps.pop() {
-            for operand in &step.operands {
-                let from = match &**operand {
-                    Operand::Body(name) => origin.before.body(name),
-                    Operand::Stage(stage) => {
-                        steps.push(&stage.lineage);
-                        None
-                    }
-                    Operand::Historical(_) => return None,
-                    _ => None,
-                };
-                open.extend(from.filter(|from| crate::naming::names(from).answers_to(feature)));
+        for from in &lineage.history.faces.get(face)?.origins {
+            let FaceOrigin::Face { operand: k, face } = *from else { return None };
+            let (operand, placed) = (&**lineage.operands.get(k)?, lineage.placed.get(k));
+            let m = match placed.and_then(|placed| placed.moved.as_ref()) {
+                Some(moved) => crate::mat_mul(&m, moved),
+                // It lies where it was, unless the feature is known to have moved it.
+                None if !moves && !matches!(operand, Operand::Copy { .. } | Operand::CopiedTool { .. }) => m,
+                None => return None,
+            };
+            match operand {
+                Operand::Body(name) | Operand::Copy { body: name, .. } => open.push((At::Body(origin.before.body(name)?), face, m)),
+                Operand::Stage(stage) => open.push((At::Stage(&stage.lineage, origin), face, m)),
+                Operand::Made(_) | Operand::CopiedTool { .. } => lines.push((placed?.drawn.clone()?, m)),
+                _ => return None,
             }
         }
-        if open.len() == known {
-            return None;
+        for lines in lines {
+            found = one_of(found, lines)?;
         }
     }
     found
 }
 
-/// The extrusions with a side on `b` made from several sketch lines whose sketch still lies under
-/// it, each with that sketch: what names kept without the body's history (in the evaluation
-/// cache, in a saved design) need for [`named_by_line_at`].
-pub(crate) fn sketches_under(b: &ModelBody) -> Vec<(u64, u64)> {
-    let names = crate::naming::names(b);
-    let merged = names.faces.iter().zip(&names.info).filter(|(name, info)| !info.synonyms.is_empty() && name.contains(":side:"));
-    let made: std::collections::BTreeSet<u64> = merged.filter_map(|(name, _)| crate::persistent_name::made_by(name)).collect();
-    made.into_iter().filter_map(|feature| sketch_under(b, feature).map(|sketch| (feature, sketch))).collect()
+/// `found`, or `next` where nothing was found yet: `None` when they are not the same.
+#[allow(clippy::option_option)]
+fn one_of<T: PartialEq>(found: Option<T>, next: T) -> Option<Option<T>> {
+    found.as_ref().is_none_or(|found| *found == next).then_some(Some(next))
 }
 
-/// The name of side `name` of `b`, a body of `st`, after its line under `p`. `None` when its
-/// sketch is not under it any more ([`sketch_under`]).
-fn line_at(st: &ModelState, b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
-    let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, .. } }, suffixes, .. } = FaceName::parse(name).ok()? else {
+/// The sketch lines of the sides of `b` made from several ([`lines_under`]): what names kept without
+/// the body's history (in the evaluation cache, in a saved design) need for [`named_by_line_at`].
+pub(crate) fn all_lines_under(b: &ModelBody) -> Vec<LinesUnder> {
+    let names = crate::naming::names(b);
+    let mut all: Vec<LinesUnder> = Vec::new();
+    for (face, (name, info)) in names.faces.iter().zip(&names.info).enumerate() {
+        if info.synonyms.is_empty() || !name.contains(":side:") {
+            continue;
+        }
+        let Some((drawn, moved)) = lines_under(b, face) else { continue };
+        match all.iter_mut().find(|(_, m, lines)| *m == moved && *lines == drawn) {
+            Some((faces, ..)) => faces.push(face),
+            None => all.push((vec![face], moved, drawn)),
+        }
+    }
+    all
+}
+
+/// The name of side `name` of `b` after its line under `p`. `None` when its lines are not known
+/// ([`lines_under`]).
+fn line_at(b: &ModelBody, name: &str, p: Vec3) -> Option<String> {
+    let FaceName { base: Base::Made { feature, role: Role::Side { profile: None, curve } }, suffixes } = FaceName::parse(name).ok()? else {
         return None;
     };
     // A piece of a side split since keeps the faces that tell it apart. One told apart by a number has no other name.
-    let stem = crate::naming::strip_piece(name);
-    let piece = name.strip_prefix(stem).filter(|_| matches!(suffixes.as_slice(), [] | [Suffix::Piece(Qualifier { tie: None, .. })]))?;
+    if !suffixes.iter().all(|s| matches!(s, Suffix::Copy { .. } | Suffix::Piece(Qualifier { tie: None, .. }))) {
+        return None;
+    }
+    let called = |curve: &str, suffixes: Vec<Suffix>| {
+        FaceName { base: Base::Made { feature, role: Role::Side { profile: None, curve: curve.into() } }, suffixes }.to_string()
+    };
+    let whole = |curve: &str| called(curve, suffixes.iter().filter(|s| matches!(s, Suffix::Copy { .. })).cloned().collect());
     let names = crate::naming::names(b);
     let face = names.faces.iter().position(|n| n == name).filter(|f| names.verified(*f))?;
     // A side made one with another feature's or a copy's can be theirs under `p`, with nothing to tell.
     let synonyms = names.info.get(face).filter(|i| i.aliases.is_empty()).map(|i| &i.synonyms).filter(|s| !s.is_empty())?;
-    let ss = st.sketch(sketch_under(b, feature.0)?).filter(|ss| !ss.guessed_side_names)?;
-    let prefix = format!("F{}:side:", feature.0);
-    let at = ss.plane.to_local(p);
-    let line = |n: &str| {
-        let curve = n.strip_prefix(&prefix).and_then(|id| ss.sketch.curves.iter().position(|c| c.id == id));
-        let segs = curve.map(|k| ss.sketch.segs(k));
-        if let Some([Seg2::Line { a, b }]) = segs.as_deref() { Some((*a, *b)) } else { None }
-    };
+    let (drawn, moved) = lines_under(b, face)?;
+    let at = drawn.plane.to_local(crate::apply_point(&crate::mat_inverse(&moved)?, p));
     // How far along the side `at` is past the line's ends: a side drafted or moved out of its plane since is off its lines.
     let before = |a: Vec2, b: Vec2| -cad_geom::circle_points::along(a, b, at - a).unwrap_or(0.);
-    let past = |(a, b): (Vec2, Vec2)| before(a, b).max(before(b, a)).max(0.);
-    let own = line(stem);
-    let apart = |(a, b): (Vec2, Vec2)| own.map_or(0., |own| Seg2::Line { a: own.0, b: own.1 }.distance_to((a + b) * 0.5));
-    let lines = std::iter::once(stem).chain(synonyms.iter().map(String::as_str));
-    let lines: Vec<(f64, f64, &str)> = lines.filter_map(|n| line(n).map(|l| (past(l), apart(l), n))).collect();
+    let past = |[a, b]: [Vec2; 2]| before(a, b).max(before(b, a)).max(0.);
+    let own = drawn.lines.iter().find(|(id, _)| *id == curve).map(|(_, line)| *line);
+    let apart = |[a, b]: [Vec2; 2]| own.map_or(0., |[c, d]| Seg2::Line { a: c, b: d }.distance_to((a + b) * 0.5));
+    let of_side = drawn.lines.iter().filter(|(id, _)| *id == curve || synonyms.contains(&whole(id)));
+    let lines: Vec<(f64, f64, &str)> = of_side.map(|(id, line)| (past(*line), apart(*line), id.as_str())).collect();
     let near = lines.iter().map(|(off, ..)| *off).fold(f64::INFINITY, f64::min) + on_tolerance(b);
     let (_, _, line) = lines.into_iter().filter(|(off, ..)| *off <= near).min_by(|(_, a, _), (_, b, _)| a.total_cmp(b))?;
-    let now = format!("{line}{piece}");
-    (now == name || synonyms.contains(&now)).then_some(now)
+    if line == curve {
+        return Some(name.into());
+    }
+    let now = called(line, suffixes.clone());
+    synonyms.contains(&now).then_some(now)
 }
