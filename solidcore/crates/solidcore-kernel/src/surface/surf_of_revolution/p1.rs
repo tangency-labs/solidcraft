@@ -120,10 +120,13 @@
 //!   `None`. With parallel iso planes `smgu_IntersectTwoPlanes` writes no line, so the
 //!   common-axis test keeps comparing the last line found, as upstream.
 
+use std::borrow::Cow;
+
 use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::{Curve, CurveKind, CurvePropertyType};
 use crate::curve::ellipse::p2::{same_point_angles, set_up_polar_conversion_to_scale};
 use crate::curve::ellipse::{Ellipse, EllipseOptions, PolarConversion};
+use crate::curve::from_parameters::circle_form;
 use crate::error::surface::{AnalyticCheck, SurfaceFailure};
 use crate::error::{ignore_status, ignored, Failure, Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -311,6 +314,37 @@ pub(crate) fn gen_with_out_of_bounds(c: &Curve, enabled: bool) -> Option<Curve> 
 /// domain, of [`SurfOfRevolution`] or of a derived class (`SmTorus`).
 pub(crate) type SweepIsoFn<'a> =
     &'a dyn Fn(&SurfOfRevolution, &Kernel, SurfParamType, f64) -> Result<Curve>;
+
+// ---- iso circles -----------------------------------------------------------------------
+
+/// Not upstream (tangency-labs/solidcraft#39665): the form of the iso circle of `radius` about
+/// `centre` in the plane of `axes`: the net's iso curve `iso`, or, where that is off the circle
+/// by more than the circle's own rounding, the same curve with its control points moved onto it
+/// ([`circle_form`]). They move no further than the distance a net may lie off the analytic
+/// surface it is taken for (`EFF_ZERO` 100 times at the size of the net's corners, as
+/// `Cone::is_nurb_surface_cylinder` holds it).
+///
+/// # Errors
+///
+/// Those of evaluating the net's corners and of [`circle_form`].
+pub(crate) fn iso_circle_form<'a>(
+    net: &BSplineSurface,
+    iso: &'a BSplineCurve,
+    centre: Point3,
+    axes: [Vec3; 2],
+    radius: f64,
+) -> Result<Cow<'a, BSplineCurve>> {
+    let within = || -> Result<f64> {
+        let domain = net.natural_uv_domain();
+        let size = net.evaluate_point(domain.min())?.max_dimension()
+            + net.evaluate_point(domain.max())?.max_dimension();
+        Ok(100.0 * EFF_ZERO * (1.0 + size))
+    };
+    Ok(match circle_form(iso, centre, axes, radius, within)? {
+        Some(form) => Cow::Owned(form),
+        None => Cow::Borrowed(iso),
+    })
+}
 
 // ---- results ---------------------------------------------------------------------------
 
@@ -1461,6 +1495,13 @@ impl SurfOfRevolution {
         }
 
         // create the circle using the isoCurve parameterization
+        let form = iso_circle_form(
+            &self.base,
+            &iso.curve,
+            circle_center,
+            [self.position.x_axis(), self.position.y_axis()],
+            radius,
+        )?;
         let circle = Ellipse::new_circle(
             k,
             circle_center,
@@ -1470,7 +1511,7 @@ impl SurfOfRevolution {
             radius,
             &EllipseOptions {
                 dim: 3,
-                nurb: Some(&iso.curve),
+                nurb: Some(&form),
                 inside_out: false,
             },
         )?;

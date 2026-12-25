@@ -134,6 +134,7 @@ use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::plane::p2::PlaneOwner;
 use crate::surface::plane::Plane;
+use crate::surface::surf_of_revolution::p1::iso_circle_form;
 use crate::surface::surf_of_revolution::{
     iso_circles_both_ways, test_for_iso_circles, RevolutionIsoCurve, Revolved, SurfOfRevolution,
 };
@@ -2219,6 +2220,13 @@ fn iso_curve(
     };
 
     // create the circle using the isoCurve parameterization
+    let form = iso_circle_form(
+        &rev.base,
+        &iso.curve,
+        circle_center,
+        [x_axis, y_axis],
+        radius,
+    )?;
     let circle = Ellipse::new_circle(
         k,
         circle_center,
@@ -2228,7 +2236,7 @@ fn iso_curve(
         radius,
         &EllipseOptions {
             dim: 3,
-            nurb: Some(&iso.curve),
+            nurb: Some(&form),
             inside_out,
         },
     )?;
