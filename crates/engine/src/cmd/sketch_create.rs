@@ -653,8 +653,8 @@ pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: 
 }
 
 /// Place a text source as a unit: its baseline start goes where `place` takes it, its angle
-/// turns by `rotation` and its height scales by `factor`. Generated outlines remain linked and
-/// editable.
+/// turns by `rotation` and its height and letter spacing scale by `factor`. Generated outlines
+/// remain linked and editable.
 pub(super) fn transform_text(
     sk: &mut Sketch,
     cmd: &str,
@@ -689,6 +689,11 @@ pub(super) fn transform_text(
     }
     if (factor - 1.0).abs() > 1e-12 {
         exprs.height = None;
+        // Letter spacing is a length, so it scales with the letters (line spacing is a factor of them).
+        if style.letter_spacing != 0.0 {
+            style.letter_spacing *= factor;
+            exprs.letter_spacing = None;
+        }
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let source = LinkSource::Text { text, at, height, angle, font, color, style, exprs };
@@ -1408,9 +1413,16 @@ fn spline_reset_handles(s: &mut Session, p: &Value) -> Result<Value> {
 fn spline_reverse(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.reverse";
     let id = str_(p, "curve").ok_or_else(|| bad(cmd, "`curve` must be a spline id"))?.to_string();
-    let ((), info) = edit(s, p, cmd, false, |sk, _| {
+    // A drawing's sheet sketch has no offset curves, and its edit may not change the design.
+    let design_sketch = if s.sheet_sketching() { None } else { Some(super::sketch_store::target(s, p, cmd)?) };
+    let ((), info) = edit(s, p, cmd, false, |sk, doc| {
         let c = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
-        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))
+        sk.reverse_spline(c).map_err(|e| bad(cmd, e.to_string()))?;
+        // An offset curve on a face keeps to a side along this spline: it stays where it is.
+        if let Some(sketch) = design_sketch {
+            solidcraft_doc::project::turn_offset_sides(doc, sketch, &id);
+        }
+        Ok(())
     })?;
     let reply = SplineReverseResult { curve: id, sketch: info, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))

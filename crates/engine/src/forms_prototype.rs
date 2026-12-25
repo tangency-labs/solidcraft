@@ -121,6 +121,8 @@ pub struct Form {
     pub placement: crate::doc::forms::Placement,
     local_vertices: Arc<[Vec3]>,
     pub(crate) tool_original: Option<std::sync::Arc<Form>>,
+    /// The Weld or Unweld previewed on this Form turned symmetry off. Apply replies it and clears it.
+    pub symmetry_off: bool,
     pub cage: Cage,
     pub logical: Cage,
     pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
@@ -456,6 +458,7 @@ impl Form {
             placement,
             local_vertices,
             tool_original: None,
+            symmetry_off: false,
             cage,
             logical,
             hierarchy,

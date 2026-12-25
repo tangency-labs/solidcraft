@@ -83,8 +83,8 @@ pub(crate) use imp::{
     at_path_start, body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources,
     face_section, loft, loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point,
     loft_sections_to_point_with_rails, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve,
-    project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep,
-    sweep_controlled, torus,
+    project_onto_face, project_past_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections,
+    sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -412,6 +412,24 @@ mod imp {
             .project_curves(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
             .map_err(|e| curves_error("curve projection", e))?;
         record_curves(out, "curve projection")
+    }
+
+    /// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+    /// face's surface extended (smlib_project_curves_past_face): per piece, the face's curves,
+    /// their continuation (`None` where there is none) and whether it stops short of the curve's
+    /// end at the extension's limit, as record curves on their intervals.
+    pub(crate) fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[Seg2], direction: Vec3) -> Result<Vec<crate::PastFace>> {
+        let c = segs.iter().map(|s| curve(plane, s)).collect::<Result<Vec<_>>>()?;
+        let out = body
+            .smlib()?
+            .project_curves_past_face(p(face_at), pick_reach(body), &c, p(direction), curve_tolerance(body))
+            .map_err(|e| curves_error("curve projection", e))?;
+        out.into_iter()
+            .map(|(on_face, whole, cut)| {
+                let whole = whole.map(|w| record_curves(vec![w], "curve projection")).transpose()?.and_then(|mut w| w.pop());
+                Ok(crate::PastFace { on_face: record_curves(on_face, "curve projection")?, whole, cut })
+            })
+            .collect()
     }
 
     /// The face of `body` at `face_at` cut by the plane through `plane_point` square to `normal`,
@@ -1204,10 +1222,15 @@ mod imp {
                 Some(fold) => body.noting_fold(fold),
                 None => body,
             }),
-            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_))) if !translate => Err(match folding_refusal(&plane, pieces, path) {
-                Some(fold) => crate::validation::folded(&fold, &e.to_string()),
-                None => e,
-            }),
+            // A fast run keeps its error: [`folded`]'s kind would leave out the certified run.
+            Err(e @ (KernelError::Wrapper { .. } | KernelError::Failed(_)))
+                if !translate && crate::rigor::rigor() == crate::rigor::Rigor::Certified =>
+            {
+                Err(match folding_refusal(&plane, pieces, path) {
+                    Some(fold) => crate::validation::folded(&fold, &e.to_string()),
+                    None => e,
+                })
+            }
             other => other,
         }
     }

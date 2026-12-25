@@ -1096,6 +1096,39 @@ pub(crate) fn project_curves(
     Ok(from_ops(made))
 }
 
+/// `smlib_project_curves_past_face`: [`project_curves`] with each piece on the face continued
+/// past the face's edges on its surface extended ([`solidcore_ops::sweep::project_curves_past_face`]):
+/// per piece, the face's curves, the continuation (`None` where there is none) and whether it was
+/// cut short of the source's end. None on the face is [`Error::Empty`].
+pub(crate) fn project_curves_past_face(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<(Vec<(Profile, [f64; 2])>, Option<(Profile, [f64; 2])>, bool)>> {
+    if !face_point.iter().chain(&direction).all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if !longer_than_1e_12(direction) || curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_project_curves_past_face";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made = super::call::ops_as(CALL, &[("brep", body)], sweep_error, || {
+        solidcore_ops::sweep::project_curves_past_face(body, &order, face, &given, direction, tolerance)
+    })?;
+    Ok(made
+        .into_iter()
+        .map(|p| {
+            let whole = p.whole.map(|w| from_ops(vec![w])).and_then(|mut w| w.pop());
+            (from_ops(p.on_face), whole, p.cut)
+        })
+        .collect())
+}
+
 /// `smlib_face_section`: the section of the face nearest `face_point` by the plane through
 /// `plane_point` square to `plane_normal` ([`solidcore_ops::sweep::face_section`]), as NURBS
 /// with their intervals; none is [`Error::Empty`].

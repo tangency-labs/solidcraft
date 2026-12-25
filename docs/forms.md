@@ -51,7 +51,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Whole unpartitioned Surfaces, merged faces and singular or conflicting
    charts may have no Selection orientation. The axes stay fixed until the
    drag ends.
-   Shift-drag a face or free boundary edge to extrude.
+   Shift-drag a face or free boundary edge to extrude. On the gizmo, Shift
+   chooses that until the pointer leaves where it pressed; after that the drag
+   stays the move or scale it began as, also while a snap still holds it in place.
    On a refined Form, the cap keeps its face identity and the new walls can
    be refined. A mirrored face moves with its partner. If they share a seam,
    the drag follows the mirror plane to keep the seam joined.
@@ -60,6 +62,11 @@ and segments, or **CAD diagnostics** to run a CAD check.
    wall, soft selection works while its influence stays clear of the wall's two
    outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
+   **Snap scale** scales in whole steps of its increment (0.1 by default) from 1,
+   along each scaled axis or uniformly with the centre handle; an axis that is not
+   scaled stays at 1, and a factor that would step to zero or below takes the
+   smallest positive step. Its increment is frozen until release too. Both are off
+   by default.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
    evaluated cap or rim displacement as Shift-drag. Each accepted action creates
@@ -548,12 +555,15 @@ picked along, in the same Undo step, or say why they cannot:
   that is not tested. A weld that would put a point where another point of the
   Form lies is refused, since partners are found by position; so is, around an
   axis, one that would leave several welded points in one place on it.
-- **Weld** of another Form keeps the symmetry when the joined cage still has
-  it, as when the other Form continues both sides alike, and is refused
-  otherwise. **Unweld** along a seam keeps it when the seam leaves two separate
-  Forms that each have it, as a ring around a fuselage does that crosses the
-  mirror plane; a cut along the mirror plane, and one that leaves both parts in
-  one Form, are refused. Turn symmetry off first for those.
+
+With symmetry on, **Weld** of another Form keeps it when the joined cage still
+has it, as when the other Form continues both sides alike. **Unweld** keeps it
+when the seam leaves two separate Forms that each have it, as a ring around a
+fuselage does that crosses the mirror plane. Any other Weld or Unweld turns
+symmetry off: a cut along the mirror plane, or one that leaves both parts in one
+Form, where the seam points lie in the same places twice. The tool says so
+before and after Apply, the command replies `symmetry_off: true`, and one Undo
+brings the symmetry back.
 
 A saved circular symmetry has to be the cage's own: every point's partner one
 sector further around, with the faces and creases to match. A design in which

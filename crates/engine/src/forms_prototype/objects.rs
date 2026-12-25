@@ -154,15 +154,10 @@ impl Form {
             if let Some(pipe) = &mut definition.pipe {
                 pipe.follow_path = false;
             }
-            // Symmetry never goes off on its own: each part keeps it, or the cut is refused. The two
-            // parts in one Form have their seam points in the same places, which no partner search
-            // by position can tell apart.
-            let unsymmetric = "with symmetry on, Unweld takes a seam that leaves two separate Forms, each with that symmetry; turn symmetry off first \
-                               for any other cut";
             if !separate {
-                if self.symmetry.is_some() {
-                    return Err(error(unsymmetric));
-                }
+                // The two parts in one Form have their seam points in the same places, which no
+                // partner search by position can tell apart.
+                definition.symmetry = None;
                 // Both parts are compact, so their union keeps a's numbers and puts b's after them.
                 let offset = a.points.len();
                 let in_b = in_b.into_iter().map(|(old, new)| (old, new + offset)).collect();
@@ -174,8 +169,8 @@ impl Form {
                 return Ok(None);
             }
             let [first, second] = self.split_frozen([(&a, None, &in_a), (&b, None, &in_b)])?;
-            let symmetry = [self.symmetry_found_in(&a), self.symmetry_found_in(&b)];
-            let [Some(in_first), Some(in_second)] = symmetry else { return Err(error(unsymmetric)) };
+            // Both parts keep the symmetry, or it is off in both: one message is then true of all.
+            let (in_first, in_second) = self.symmetry_found_in(&a).zip(self.symmetry_found_in(&b)).unzip();
             let other = crate::doc::forms::Definition { cage: b, frozen: second, symmetry: in_second, ..definition.clone() };
             definition.cage = a;
             definition.frozen = first;
@@ -206,22 +201,18 @@ impl Form {
         if let Some(pipe) = &mut definition.pipe {
             pipe.follow_path = false;
         }
-        // As in Unweld: the joined cage keeps the symmetry, or the Weld is refused.
-        definition.symmetry = self.symmetry_found_in(&cage).ok_or_else(|| {
-            error("with symmetry on, Weld takes another Form that continues this Form's symmetry; turn symmetry off first for any other")
-        })?;
+        definition.symmetry = self.symmetry_found_in(&cage);
         definition.cage = cage;
         self.adopt_definition(definition, true, true)
     }
     /// The Form's symmetry in a cage that Weld or Unweld made of it: the partners found again by
-    /// position, as after every base topology tool. The outer `None` is a cage that does not have
-    /// the symmetry; a Form without symmetry keeps none.
-    fn symmetry_found_in(&self, cage: &Cage) -> Option<Option<solidcraft_feature_forms::symmetry::Symmetry>> {
-        let Some(symmetry) = &self.symmetry else { return Some(None) };
-        let found = symmetry.rederive(cage).ok()?;
+    /// position, as after every base topology tool. `None` turns symmetry off, which the command's
+    /// reply says: the cage does not have it, or it was off already.
+    fn symmetry_found_in(&self, cage: &Cage) -> Option<solidcraft_feature_forms::symmetry::Symmetry> {
+        let found = self.symmetry.as_ref()?.rederive(cage).ok()?;
         // The points have their partners; the faces and creases have to match as well. Nothing
         // later checks that for a mirror, whose saved record is read by its partners alone.
         found.validate_reflection(cage).ok()?;
-        Some(Some(found))
+        Some(found)
     }
 }
