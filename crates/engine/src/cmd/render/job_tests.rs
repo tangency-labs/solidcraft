@@ -1290,7 +1290,8 @@ fn captured_hdr_input_lights_geometry_after_source_removal_and_preserves_history
 #[cfg(all(feature = "raytrace-cpu", not(target_arch = "wasm32")))]
 #[test]
 fn a_finer_scene_keeps_to_the_default_work_budget_without_raytrace_options() {
-    let (mut s, _host) = session();
+    let mut s = Session::default();
+    s.set_render_job_host(Some(CpuHost::for_platform().unwrap())).unwrap(); // ray tracing needs its workers
     s.execute("solid.sphere", &json!({"radius":10})).unwrap();
     let scene = crate::product_scene::extract(&s).unwrap();
     let captured = scene.meshes.iter().map(|m| m.mesh.triangle_count() as u64).sum::<u64>();
