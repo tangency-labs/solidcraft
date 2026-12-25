@@ -404,7 +404,7 @@ impl FaceClearance {
         };
         // whether this face is the one the inset lies over, to the room the gap leaves: 6
         let own_base = match lines {
-            Some(lines) if *above > 0.0 => apart_at_most(from, to, binomials)?
+            Some(lines) if *above > 0.0 => apart_at_most(k, from, to, binomials)?
                 .filter(|off| round_down(above - off) > gap)
                 .map(|_| lines),
             _ => None,
@@ -591,9 +591,18 @@ struct Creases {
     lines: [Vec<(f64, f64)>; 2],
 }
 
+/// How far two parameters near `t` may lie apart by rounding alone: a few of their own last places.
+/// With a millionth of a millionth of `t`, two knots at 1e12 passed for one, and the crease between
+/// them was not seen (#39522 review).
+///
+/// Pinned by `a_crease_is_seen_wherever_its_parameters_start`.
+fn parameter_room(t: f64) -> f64 {
+    4.0 * f64::EPSILON * t.abs()
+}
+
 impl Creases {
     fn of(pieces: &[Piece]) -> Self {
-        let near = |a: f64, b: f64| (a - b).abs() <= 1e-12 * (1.0 + a.abs());
+        let near = |a: f64, b: f64| (a - b).abs() <= parameter_room(a.abs().max(b.abs()));
         let lines = [true, false].map(|along_u| {
             let of = |p: &Piece| {
                 let [u0, u1, v0, v1] = p.uv;
@@ -632,7 +641,7 @@ impl Creases {
         let [u0, u1, v0, v1] = p.uv;
         let [across_u, across_v] = &self.lines;
         [(across_u, u0, u1), (across_v, v0, v1)].map(|(lines, from, to)| {
-            let room = 1e-12 * (1.0 + from.abs());
+            let room = parameter_room(from.abs().max(to.abs()));
             let meets = lines
                 .iter()
                 .filter(|(t, _)| (from - room..=to + room).contains(t));
@@ -1353,6 +1362,105 @@ mod tests {
         }
     }
 
+    /// The pieces of the net of the degree `degree` along `u`, 1 along `v`, with these rows of points.
+    fn pieces_of(rows: &[[[f64; 3]; 2]], degree: usize, u: Vec<f64>) -> Vec<Piece> {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        let row = |row: &[[f64; 3]; 2]| row.map(|[x, y, z]| CPoint::new(x, y, z, NOW)).to_vec();
+        let net = rows.iter().map(row).collect();
+        let v = vec![0.0, 0.0, 1.0, 1.0];
+        let net = crate::nurbs::srf_basic::Surface::new(net, degree, 1, u, v).unwrap();
+        let net = Surface::from(BSplineSurface::from_nurb(net, false));
+        let patches = BezierPatches::of(&Kernel::default(), &net).unwrap();
+        patches.pieces_about(None, Point3::ZERO).unwrap().0
+    }
+
+    /// #39522 (review): flat points do not say that a surface bends little. `x = 4 t^3 + 1e-15 t`,
+    /// `z = 1e-12 t` for `t` from -0.5 to 0.5, 1000 wide: flat to 1e-12, but at `t = 0` it stops all
+    /// but moving along `x` and turns by nearly a right angle, on a radius far below the inset's 0.1.
+    /// Neither it nor its halves have an inset told to be regular; it was, by its height alone. A
+    /// triangle, a flat net with one side drawn to a point, still has one.
+    #[test]
+    fn a_flat_piece_that_all_but_stops_is_not_told_to_have_a_regular_inset() {
+        let binomials = Binomials::new();
+        let regular = |part: &Rc<Part>| {
+            let each = part.leaves.iter();
+            let told = each.map(|l| l.has_regular_inset((0.1, 1.0), &binomials).unwrap());
+            told.collect::<Vec<_>>()
+        };
+        let at = |t3: f64, t: f64| {
+            let (x, z) = (4.0 * t3 + 1e-15 * t, 1e-12 * t);
+            [[x, 0.0, z], [x, 1000.0, z]]
+        };
+        let sixth = 1.0 / 6.0;
+        let rows = [
+            at(-0.125, -0.5),
+            at(0.125, -sixth),
+            at(-0.125, sixth),
+            at(0.125, 0.5),
+        ];
+        let knots = [vec![0.0; 4], vec![1.0; 4]].concat();
+        let all = Part::of(&pieces_of(&rows, 3, knots), 0.0).unwrap().unwrap();
+        assert_eq!(regular(&all), [false], "the whole");
+        for half in all.halves(true).unwrap().unwrap() {
+            assert_eq!(regular(&half), [false], "a half");
+        }
+        let triangle = [[[0.0; 3]; 2], [[10.0, -5.0, 0.0], [10.0, 5.0, 0.0]]];
+        let pieces = pieces_of(&triangle, 1, vec![0.0, 0.0, 1.0, 1.0]);
+        let flat = Part::of(&pieces, 0.0).unwrap().unwrap();
+        assert_eq!(regular(&flat), [true], "a triangle");
+    }
+
+    /// The two sides of the gutter `y = |x|`, 10 long, their parameters from `from` on, each `span`.
+    fn two_sides(from: f64, span: f64) -> Vec<Piece> {
+        let at = |x: f64| [[x, x.abs(), 0.0], [x, x.abs(), 10.0]];
+        let rows = [at(-10.0), at(0.0), at(10.0)];
+        let mut pieces = pieces_of(&rows, 1, vec![0.0, 0.0, 1.0, 2.0, 2.0]);
+        assert_eq!(pieces.len(), 2);
+        for p in &mut pieces {
+            let [u0, u1, ..] = &mut p.uv;
+            [*u0, *u1] = [*u0, *u1].map(|u| from + span * u);
+        }
+        pieces
+    }
+
+    /// #39522 (review): the crease of a gutter is seen wherever its parameters start. From 1e12 on its
+    /// knots passed for one another, and neither side was told of the crease.
+    #[test]
+    fn a_crease_is_seen_wherever_its_parameters_start() {
+        for from in [0.0, 1e12] {
+            let pieces = two_sides(from, 1.0);
+            let creases = Creases::of(&pieces);
+            for p in &pieces {
+                let [along_u, along_v] = creases.within(p);
+                assert!(
+                    along_u > 1.0 && along_v <= 0.0,
+                    "from {from}: {along_u} {along_v}"
+                );
+            }
+        }
+    }
+
+    /// #39522 (review): a group of two pieces is cut at the line between them, however short their
+    /// knot spans are. With spans of 5e-13 the line was passed over, and each half held both pieces
+    /// again. A piece between two neighbouring doubles has no halves.
+    #[test]
+    fn a_group_is_cut_at_its_lines_however_short_its_spans() {
+        for span in [1.0, 5e-13] {
+            let all = Part::of(&two_sides(0.0, span), 0.0).unwrap().unwrap();
+            let halves = all.halves(true).unwrap().unwrap();
+            assert_eq!(halves.map(|h| h.leaves.len()), [1, 1], "spans of {span}");
+        }
+        let mut one = two_sides(0.0, 1.0);
+        one.truncate(1);
+        for p in &mut one {
+            let [u0, u1, ..] = &mut p.uv;
+            [*u0, *u1] = [1.0, 1.0 + f64::EPSILON];
+        }
+        let one = Part::of(&one, 0.0).unwrap().unwrap();
+        assert!(one.halves(true).unwrap().is_none());
+    }
+
     /// #39522: a face with a crease is not told clear of its own inset by how little it bends beside
     /// the crease. Both sides of the gutter `y = |x|` are flat, and it is one surface with a double
     /// knot at the bottom. The inset by 3 of the one side runs on past the bottom, where it cuts
@@ -1424,8 +1532,8 @@ mod tests {
     fn a_net_cut_down_along_u_is_the_same_surface_over_its_narrowest_strip() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::math::{CPoint, NOW};
+        let k = Kernel::default();
         let of = |lifted: f64, to_u: f64| {
-            let k = Kernel::default();
             let row = |i: i32| {
                 let at = |j: i32| {
                     let (x, y) = (182.0 - 10.0 * f64::from(i), 20.0 * f64::from(j));
@@ -1443,7 +1551,7 @@ mod tests {
             let (pieces, _) = patches.pieces_about(Some(&within), Point3::ZERO).unwrap();
             Part::of(&pieces, patches.weight_err()).unwrap().unwrap()
         };
-        let apart = |a: &Rc<Part>, b: &Part| apart_at_most(a, b, &Binomials::new()).unwrap();
+        let apart = |a: &Rc<Part>, b: &Part| apart_at_most(&k, a, b, &Binomials::new()).unwrap();
         let (whole, cut) = (of(0.0, 1.0), of(0.0, 0.7));
         let off = apart(&whole, &cut);
         assert!(off.is_some_and(|off| off < 1e-8), "{off:?}");

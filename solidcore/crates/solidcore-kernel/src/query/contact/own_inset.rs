@@ -33,6 +33,7 @@
 
 use super::parts::{cos_of_sum, Cone, Leaf, Part};
 use crate::geom::certified::gamma;
+use crate::kernel::Kernel;
 use crate::math::Vec3;
 use crate::offset::construction::bernstein::{
     deriv_u3_bounded, deriv_v3_bounded, dot_bounded, mul3_bounded, Binomials, Bounded, Bounded3,
@@ -320,8 +321,12 @@ pub(super) fn keeps_off(
 /// anything. The inset's derivative along a direction of the base is the base's own, changed by the
 /// matrix `S_i . S_j - (x - S) . S_ij` with `x` the inset's point over `S`: where that is positive
 /// definite the inset runs on as the base does. It is the matrix of the module docs at the one point
-/// `S`, so [`Bends::is_convex`] over the piece itself tells it. A plane's inset is a plane: that is told
-/// by its points, as its net may be drawn to a point, where the matrix is 0.
+/// `S`, so [`Bends::is_convex`] over the piece itself tells it.
+///
+/// A plane's inset is a plane. That is told by its points only where a side of its net is drawn to a
+/// point, as the matrix is 0 there. Flat points alone say little of how a surface bends: one that
+/// hardly moves along `u` at a place can turn there within a millionth of a millionth of a millimetre
+/// (#39522 review, `a_flat_piece_that_all_but_stops_is_not_told_to_have_a_regular_inset`).
 ///
 /// Pinned by `a_face_that_bends_more_than_its_wall_is_not_told_clear_of_its_inset`: without it a cusp
 /// 5.76 from its face passes for one farther than 5.93.
@@ -335,7 +340,10 @@ pub(super) fn is_regular(
     let across = long.min(wide);
     // (a small piece of any surface is nearly flat: it must be so for its size too, 16 times flatter
     // than one that bends with the radius `above`)
-    if leaf.hull.is_flat(a.up()) && 128.0 * above * (most - least) <= across * across {
+    if leaf.is_drawn_to_a_point()
+        && leaf.hull.is_flat(a.up())
+        && 128.0 * above * (most - least) <= across * across
+    {
         return Ok(true);
     }
     let Some(cone) = a.cone(binomials)?.filter(|c| c.cos > 0.5) else {
@@ -412,6 +420,7 @@ fn apart(a: &Leaf, b: &Leaf, binomials: &Binomials) -> Result<f64> {
 /// How far the parts of the surfaces `all` and `face` over the same parameters lie apart at most;
 /// `None` where they are not one surface, or share no parameters.
 pub(super) fn apart_at_most(
+    k: &Kernel,
     all: &Rc<Part>,
     face: &Part,
     binomials: &Binomials,
@@ -420,6 +429,7 @@ pub(super) fn apart_at_most(
     for leaf in &face.leaves {
         let mut work = vec![Rc::clone(all)];
         while let Some(part) = work.pop() {
+            k.check_cancelled("query::contact::apart_at_most")?;
             if !meets(part.uv, leaf.piece.uv) {
                 continue;
             }

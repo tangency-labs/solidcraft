@@ -179,6 +179,33 @@ impl Leaf {
         [x, y, z, w]
     }
 
+    /// Whether one side of its net is drawn to a point, as far as doubles tell.
+    pub(super) fn is_drawn_to_a_point(&self) -> bool {
+        let [_, _, _, w] = &self.piece.h;
+        let across = w.degrees().1 + 1;
+        let room = 4.0 * (self.hull.error + gamma(4) * self.hull.largest);
+        // from the point `from`, every `by`-th of the next ones
+        let is_point = |from: usize, by: usize, count: usize| {
+            let mut side = (0..count).map_while(|k| self.hull.points.get(from + k * by));
+            side.next().is_some_and(|first| {
+                side.all(|p| p.iter().zip(first).all(|(a, b)| (a - b).abs() <= room))
+            })
+        };
+        let rows = w.degrees().0 + 1;
+        is_point(0, 1, across)
+            || is_point((rows - 1) * across, 1, across)
+            || is_point(0, across, rows)
+            || is_point(across - 1, across, rows)
+    }
+
+    /// Whether the middle of it along `u` or along `v` lies between its ends: where they are two
+    /// neighbouring doubles, a half would be the whole again.
+    fn has_middle(&self, along_u: bool) -> bool {
+        let [from, to] = self.rect_along(along_u);
+        let middle = 0.5 * (from + to);
+        from < middle && middle < to
+    }
+
     fn rect_along(&self, along_u: bool) -> [f64; 2] {
         let [u0, u1, v0, v1] = self.piece.uv;
         if along_u {
@@ -361,7 +388,11 @@ impl Part {
 
     /// Its two halves along `u` or along `v`: on both sides of a line between its pieces, the one
     /// nearest to its middle, or of each of its pieces where there is none. `None` where that leaves
-    /// nothing on one side.
+    /// nothing on one side, or a piece has no middle.
+    ///
+    /// Two lines are told apart by the rounding of their own parameters, however short the knot spans
+    /// between them are: a line passed over left a group whose halves were the group again (#39522
+    /// review, `a_group_is_cut_at_its_lines_however_short_its_spans`).
     pub(super) fn halves(&self, along_u: bool) -> Result<Option<[Rc<Self>; 2]>> {
         let [by_v, by_u] = &self.halves;
         let known = if along_u { by_u } else { by_v };
@@ -371,7 +402,7 @@ impl Part {
         let [u0, u1, v0, v1] = self.uv;
         let (from, to) = if along_u { (u0, u1) } else { (v0, v1) };
         let middle = 0.5 * (from + to);
-        let room = 1e-11 * (1.0 + from.abs().max(to.abs()));
+        let room = 4.0 * f64::EPSILON * from.abs().max(to.abs());
         let starts = self.leaves.iter().map(|l| {
             let [start, _] = l.rect_along(along_u);
             start
@@ -404,6 +435,9 @@ impl Part {
                 side.push(Rc::clone(leaf));
             }
         } else {
+            if !self.leaves.iter().all(|l| l.has_middle(along_u)) {
+                return Ok(None);
+            }
             for leaf in &self.leaves {
                 let [first, second] = leaf.halves(along_u)?;
                 low.push(first);

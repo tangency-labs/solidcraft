@@ -1144,8 +1144,10 @@ impl Context {
         self.user_notify_callback.as_deref_mut()
     }
 
-    /// Sets the application's notify callback (`SetUserNotifyCallback`).
+    /// Sets the application's notify callback (`SetUserNotifyCallback`). Calls still held here for
+    /// an edit that has ended elsewhere are told to the one it replaces first (#39522 review).
     pub fn set_user_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
+        self.settle_ended();
         self.user_notify_callback = callback;
     }
 
@@ -1162,8 +1164,10 @@ impl Context {
     }
 
     /// Sets the system notify callback (`SetSysNotifyCallback`; upstream only warns
-    /// in debug builds when one is already set).
+    /// in debug builds when one is already set). As [`Context::set_user_notify_callback`] for
+    /// calls still held here.
     pub fn set_sys_notify_callback(&mut self, callback: Option<Box<dyn NotifyCallback>>) {
+        self.settle_ended();
         self.sys_notify_callback = callback;
     }
 
@@ -1199,9 +1203,23 @@ impl Context {
     /// taken in that edit brought it, and nothing here learns of the end. Asked before the next call
     /// is held, so that one of later work does not wait for, or go with, an edit that is over
     /// (#39522 review). Pinned by `a_queue_whose_trial_ended_elsewhere_is_settled_at_the_next_call`.
+    ///
+    /// So are the calls set aside here for observers that a lease replaced, whatever queue is held
+    /// now. Pinned by `an_observer_replaced_in_a_trial_is_told_its_calls_at_the_next_call`.
     fn settle_ended(&mut self) {
-        let ended = |at: &WaitsFor| !matches!(HeldEdit::standing(&at.edit), Standing::Open(_));
-        if !self.pending_edit.as_ref().is_some_and(ended) {
+        let is_over = |edit: &Arc<HeldEdit>| !matches!(HeldEdit::standing(edit), Standing::Open(_));
+        if !self
+            .pending_edit
+            .as_ref()
+            .is_some_and(|at| is_over(&at.edit))
+        {
+            if self
+                .late_notifications
+                .iter()
+                .any(|held| is_over(&held.edit))
+            {
+                self.settle_late();
+            }
             return;
         }
         if let Some(WaitsFor { edit, since }) = self.pending_edit.take() {
@@ -2823,6 +2841,60 @@ mod tests {
                 want,
                 "trial kept {kept}, the next call in an edit {in_an_edit}"
             );
+        }
+    }
+
+    /// (solidcraft#39522 review) A callback set in a context that keeps the lease of a trial which has
+    /// ended is told nothing of that trial: its calls name objects only the callback before it knows,
+    /// and go to that one, or nowhere where the trial was refused.
+    #[test]
+    fn a_callback_set_after_a_trial_ended_elsewhere_is_not_told_its_calls() {
+        for kept in [true, false] {
+            let [old, new] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let (mut from, mut to) = (Kernel::default(), Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(old.clone()))));
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            let lease = from.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            from.context.close_candidate(trial, kept);
+            to.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(new.clone()))));
+            relay_event(&mut to.context, 2);
+            let want = if kept { vec![ObjectKey(1)] } else { Vec::new() };
+            assert_eq!(*old.lock().unwrap(), want, "trial kept {kept}");
+            assert_eq!(*new.lock().unwrap(), [ObjectKey(2)], "trial kept {kept}");
+        }
+    }
+
+    /// (solidcraft#39522 review) A stand-in gets the lease of an open trial, then another lease in its
+    /// place, and lends that one out before the trial is kept. The first observer's call is told at the
+    /// stand-in's next call: with no edit of its own there, nothing asked for it before.
+    #[test]
+    fn an_observer_replaced_in_a_trial_is_told_its_calls_at_the_next_call() {
+        for kept in [true, false] {
+            let [first, second] = [(); 2].map(|()| Arc::new(Mutex::new(Vec::new())));
+            let [mut from, mut other, mut to] = [(); 3].map(|()| Kernel::default());
+            from.context
+                .set_user_notify_callback(Some(Box::new(RelayLog(first.clone()))));
+            other
+                .context
+                .set_user_notify_callback(Some(Box::new(RelayLog(second.clone()))));
+            let trial = from.context.open_candidate();
+            relay_event(&mut from.context, 1);
+            let lease = from.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            let lease = other.context.take_notify_lease().unwrap();
+            to.context.restore_notify_lease(lease).unwrap();
+            let lent = to.context.take_notify_lease().unwrap();
+            from.context.close_candidate(trial, kept);
+            assert!(first.lock().unwrap().is_empty(), "nothing has asked yet");
+            relay_event(&mut to.context, 2);
+            let want = if kept { vec![ObjectKey(1)] } else { Vec::new() };
+            assert_eq!(*first.lock().unwrap(), want, "trial kept {kept}");
+            assert!(second.lock().unwrap().is_empty(), "it had no call");
+            drop(lent);
         }
     }
 

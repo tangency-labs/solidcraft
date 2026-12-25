@@ -3329,7 +3329,10 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
 /// tolerance `tol` plus both pieces' deviations: each lies within its deviation of the surfaces'
 /// intersection, so two traces of one curve end no farther apart than that. They are one curve
 /// where that is proved over their whole length ([`repeats`]). Of the two, the one with the smaller
-/// deviation stays (the earlier one on a tie). Only pieces whose ends meet are compared along their
+/// deviation stays (the earlier one on a tie). But one that stands for a dropped piece already stays
+/// whatever its deviation: it was compared with that piece, and the other was not, which may lie
+/// farther from it than two traces of one curve do. Of two that both stand for others neither is
+/// dropped (#39522 review, `a_piece_that_stands_for_another_stays`). Only pieces whose ends meet are compared along their
 /// length, so the cost is a few end distances per pair of pieces.
 ///
 /// # Errors
@@ -3346,9 +3349,15 @@ fn drop_repeated_pieces(
 ) -> Result<()> {
     const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
     let mut later = 1;
+    // whether a piece was dropped for each of them
+    let mut stands = vec![false; ssi.curves_3d.len()];
+    let stands_for = |stands: &[bool], i: usize| stands.get(i).copied().unwrap_or(false);
     while later < ssi.curves_3d.len() {
         let mut repeated = None;
         for earlier in 0..later {
+            if stands_for(&stands, earlier) && stands_for(&stands, later) {
+                continue;
+            }
             // each comparison may solve along a piece: a long list stays cancellable
             k.check_cancelled(OP)?;
             if repeats(k, ssi, surfaces, [later, earlier], tol)? {
@@ -3365,12 +3374,23 @@ fn drop_repeated_pieces(
         // `later` names the next piece not yet compared; with the earlier one dropped, the
         // kept piece is now at `later - 1`, and is compared again with every piece before it
         // (those between the two included). Each drop shortens the list, so this ends.
-        let drop = if deviation(later) < deviation(earlier) {
+        let keeps_later = if stands_for(&stands, earlier) || stands_for(&stands, later) {
+            stands_for(&stands, later)
+        } else {
+            deviation(later) < deviation(earlier)
+        };
+        for i in [earlier, later] {
+            if let Some(known) = stands.get_mut(i) {
+                *known = true;
+            }
+        }
+        let drop = if keeps_later {
             later = later.saturating_sub(1);
             earlier
         } else {
             later
         };
+        drop_index(&mut stands, drop);
         drop_index(&mut ssi.surface1_uv_curves, drop);
         drop_index(&mut ssi.surface2_uv_curves, drop);
         drop_index(&mut ssi.curves_3d, drop);
@@ -15073,6 +15093,37 @@ mod tests {
         assert_eq!(ssi.surface2_uv_curves.len(), 1);
         assert_eq!(ssi.curve_types.len(), 1);
         assert_eq!(ssi.deviations.len(), 1);
+    }
+
+    /// #39522 review: three traces side by side at `y` = 0, 0.0075 and 0.015, each a better fit than
+    /// the one before. Neighbours are nearer than the tolerance of 0.01 and the outer two are not. The
+    /// middle one is kept, 0.0075 from each: it was dropped for the third, which was never compared
+    /// with the first and lies 0.015 from it.
+    #[test]
+    fn a_piece_that_stands_for_another_stays() {
+        let k = Kernel::default();
+        let flat = over_ten_by_six_tenths(1, 1, |_, _| 0.0);
+        let steep = over_ten_by_six_tenths(1, 1, |_, j| 0.6 * j as f64 - 0.3);
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let mut ssi = SurfaceIntersection::default();
+        for (y, deviation) in [(0.0, 0.003), (0.0075, 0.002), (0.015, 0.001)] {
+            let line = |dim: u64, ends: [CPoint; 2]| {
+                Curve::from(BSplineCurve::from_data(dim, 1, 3, 1, &ends, &knots).unwrap())
+            };
+            let at = [0.0, 10.0].map(|x| CPoint::new(x, y, 0.0, NOW));
+            ssi.curves_3d.push(line(3, at));
+            let feet = [0.0, 1.0].map(|u| CPoint::new(u, (y + 0.3) / 0.6, NOZ, NOW));
+            for list in [&mut ssi.surface1_uv_curves, &mut ssi.surface2_uv_curves] {
+                list.push(Some(line(2, feet)));
+            }
+            ssi.curve_types.push(TsectCurveType::default());
+            ssi.deviations.push(deviation);
+        }
+        drop_repeated_pieces(&k, &mut ssi, [&flat, &steep], 0.01).unwrap();
+        assert_eq!(ssi.curves_3d.len(), 1);
+        let middle = ssi.curves_3d[0].evaluate_point(&k, 0.5).unwrap();
+        assert!((middle.y - 0.0075).abs() < 1e-12, "{middle:?}");
+        assert_eq!(ssi.deviations, [0.002]);
     }
 
     /// Two curves of an intersection as close as those traces stay two where the surfaces part
