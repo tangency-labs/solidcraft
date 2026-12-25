@@ -16488,6 +16488,8 @@ pub(crate) fn body_cover_key(app: &SolveApp, proj: &Proj) -> u64 {
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
     app.session.visibility.hidden_folders.hash(&mut h);
+    // A body at 0% hides nothing.
+    display_opacity_key(app).hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     for c in section_planes(app) {
         [c.origin.x, c.origin.y, c.origin.z, c.normal.x, c.normal.y, c.normal.z].map(f64::to_bits).hash(&mut h);

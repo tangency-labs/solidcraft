@@ -672,6 +672,28 @@ fn origin_hidden_by_body_culls_bodies_behind_origin_and_keeps_front_occluders() 
     assert!(origin_hidden_by_body(&app, &proj, None), "body in front of the origin hides it");
 }
 
+/// A body at 0% opacity isn't drawn, so the origin's dot shows through it in a view at rest (#39544).
+#[test]
+fn the_origin_dot_follows_the_opacity_of_the_body_over_it() {
+    let ctx = crate::fonts::test_context();
+    let mut s = solidcraft_engine_app::session();
+    // The eye at (0, -80, 0) looks along +Y through the cover at the origin.
+    let cover = json!({"length": 10, "width": 10, "height": 10, "corner": [-5, -30, -5], "operation": "new", "body_name": "Cover"});
+    s.execute("solid.box", &cover).unwrap();
+    let mut app = SolveApp::new(s, crate::Services::default());
+    app.cam.target = Vec3::ZERO;
+    app.cam.yaw = 0.0;
+    app.cam.pitch = 0.0;
+    app.cam.distance = 80.0;
+    let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)));
+    let hidden = |app: &SolveApp| origin_hidden_for_frame(app, &proj, &ctx, false);
+    assert!(hidden(&app), "behind the cover");
+    for (percent, expected) in [(0, false), (100, true)] {
+        app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        assert_eq!(hidden(&app), expected, "the cover at {percent}%");
+    }
+}
+
 #[test]
 fn horizontal_orbit_with_grid_reuses_sketch_scene_and_rebuilds_on_grid_or_ground_change() {
     let ctx = crate::fonts::test_context();

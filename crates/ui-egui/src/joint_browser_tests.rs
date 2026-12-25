@@ -1789,6 +1789,31 @@ fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
     assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
 }
 
+/// #39544: a body at 0% opacity isn't drawn and hides nothing: an annotation behind it is drawn in full from
+/// then on, and dimmed again once the body is back, with the view at rest all the while.
+#[test]
+fn an_annotation_is_dimmed_only_while_the_body_in_front_of_it_is_drawn() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate.
+    let cover = json!({"length": 80, "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let at = [40.0, 0.0, 20.0];
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": at}, "at": [40, 60]})).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let signs = |h: &Harness| [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, at.into()));
+    assert_eq!(signs(&h), [None, Some("triangle")], "behind the cover");
+    for (percent, expected) in [(0, [Some("triangle"), None]), (100, [None, Some("triangle")])] {
+        h.app.run("browser.opacity", json!({"percent": percent, "bodies": ["Cover"]})).unwrap();
+        h.frames(2);
+        assert_eq!(signs(&h), expected, "the cover at {percent}%");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+}
+
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
 #[test]
