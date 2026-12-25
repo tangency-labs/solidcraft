@@ -530,6 +530,12 @@ fn a_ledge_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_opened() {
 /// The part of #39580: a wall that leans over the floor by 135 degrees and is 3.892 long, with a
 /// hole of radius 0.964 square to it, and a chamfer of 8.354 on the wall's foot, longer than the wall.
 fn low_wall_chamfered(chamfered: bool) -> Session {
+    let chamfer = json!({"edges": [[2, 0, 0]], "distance": 8.354_408_082_430_478});
+    low_wall(if chamfered { &["hole", "chamfer"] } else { &["hole"] }, &chamfer)
+}
+
+/// The low wall of [`low_wall_chamfered`] with the steps `steps` in turn, its hole or `chamfer`.
+fn low_wall(steps: &[&str], chamfer: &serde_json::Value) -> Session {
     let mut s = Session::default();
     let top = 2.752_345_528_833_103_6;
     run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "S"}));
@@ -539,13 +545,12 @@ fn low_wall_chamfered(chamfered: bool) -> Session {
     run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 30, "body_name": "B"}));
     let half = std::f64::consts::FRAC_1_SQRT_2;
     let base = [15.0, 3.834_301_201_226_921_3, -0.408_339_485_892_363_9];
-    run(
-        &mut s,
-        "solid.cylinder",
-        json!({"radius": 0.963_629_768_102_755_5, "height": 48, "base": base, "axis": [0, -half, half], "operation": "cut", "targets": ["B"]}),
-    );
-    if chamfered {
-        run(&mut s, "solid.chamfer", json!({"edges": [[2, 0, 0]], "distance": 8.354_408_082_430_478}));
+    let hole = json!({"radius": 0.963_629_768_102_755_5, "height": 48, "base": base, "axis": [0, -half, half], "operation": "cut", "targets": ["B"]});
+    for step in steps {
+        match *step {
+            "hole" => run(&mut s, "solid.cylinder", hole.clone()),
+            _ => run(&mut s, "solid.chamfer", chamfer.clone()),
+        };
     }
     s
 }
@@ -599,4 +604,20 @@ fn a_square_ended_chamfer_0_71_0_left_over_a_hole_in_a_low_wall_says_so_when_ope
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
     let added = volume(&mut s) - drilled;
     assert!((added - low_wall_chamfer_adds()).abs() < 1e-3, "{added} against {}", low_wall_chamfer_adds());
+}
+
+/// #39580 with two distances, and with a distance and an angle, either way round: the chamfer over
+/// the hole is the one made before the hole, which is cut through it after.
+#[test]
+fn a_hole_in_a_low_wall_does_not_change_an_unequal_chamfer_at_its_foot() {
+    for flip in [false, true] {
+        for chamfer in [
+            json!({"edges": [[2, 0, 0]], "distance": 8.354, "distance2": 6.5, "flip": flip}),
+            json!({"edges": [[2, 0, 0]], "distance": 7.0, "angle": "25 deg", "flip": flip}),
+        ] {
+            let after = volume(&mut low_wall(&["hole", "chamfer"], &chamfer));
+            let before = volume(&mut low_wall(&["chamfer", "hole"], &chamfer));
+            assert!((after - before).abs() < 1e-4, "{chamfer:?}: {after} against {before}");
+        }
+    }
 }

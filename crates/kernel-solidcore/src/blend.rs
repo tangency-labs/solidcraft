@@ -731,20 +731,48 @@ fn concave_rolling_round(body: &Body, pick: Vec3, radius: f64, blend: impl Fn(&B
     crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, radius, RollsOn::Round, blend)).0
 }
 
-/// [`concave_overflow_round`] of a chamfer of `distance` along both faces, which runs on past the end
-/// of a face shorter than it, as [`concave_rolling_round`] does (solidcraft#39580).
-fn concave_rolling_chamfer(body: &Body, pick: Vec3, distance: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
-    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, distance, RollsOn::Chamfer, blend)).0
+/// [`concave_overflow_round`] of the chamfer `sides`, which runs on past the end of a face shorter than
+/// it, as [`concave_rolling_round`] does (solidcraft#39580).
+fn concave_rolling_chamfer(body: &Body, pick: Vec3, reach: f64, sides: Sides, blend: impl Fn(&Body) -> Result<Body>) -> Result<Option<Body>> {
+    crate::validation::validating(crate::Validation::EachStep, || carried_on_round(body, pick, reach, RollsOn::Chamfer(sides), blend)).0
+}
+
+/// How far a chamfer goes along the two faces of its edge.
+#[derive(Clone, Copy, PartialEq)]
+enum Sides {
+    /// One distance along both.
+    Equal(f64),
+    /// A distance along the face whose outward unit normal is `first`, and the second side.
+    Unequal { first: Vec3, distance: f64, side: ChamferSide },
+}
+
+impl Sides {
+    /// `c`, found for a blend reaching `reach`, as the carried face of this chamfer; `None` where the
+    /// chamfer never meets the edge's second face.
+    fn on(self, c: &solidcore_ops::CarriedFace, reach: f64) -> Option<solidcore_ops::CarriedFace> {
+        let (first, distance, side) = match self {
+            Sides::Equal(d) => return Some(c.for_chamfer(reach, [d, d])),
+            Sides::Unequal { first, distance, side } => (first, distance, side),
+        };
+        let second = match side {
+            ChamferSide::Distance(d) => d,
+            ChamferSide::Angle(a) => c.chamfer_other_side(reach, distance, a)?,
+        };
+        let normal = Vec3::from(c.along).cross(Vec3::from(c.across));
+        // the edge is a sharp one: its other face's normal is well off this
+        let own = if normal.dot(first) > 1.0 - 1e-9 { [distance, second] } else { [second, distance] };
+        Some(c.for_chamfer(reach, own))
+    }
 }
 
 /// Which blend [`carried_on_round`] is asked for, where its contact line is known from its size: it is
 /// then built as it is without the holes in its faces, less the holes ([`solidcore_ops::blend_over_holes`]).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq)]
 enum RollsOn {
     /// A round of one radius.
     Round,
-    /// A chamfer of one distance along both faces.
-    Chamfer,
+    /// A chamfer.
+    Chamfer(Sides),
     /// Any other.
     Unknown,
 }
@@ -844,7 +872,7 @@ fn carried_on_round(body: &Body, pick: Vec3, reach: f64, rolls: RollsOn, blend: 
     // without the hole, less the hole (solidcraft#39498, #39580).
     let rolled = match rolls {
         RollsOn::Round => Some(found.clone()),
-        RollsOn::Chamfer => Some(found.iter().map(|c| c.for_chamfer(reach)).collect()),
+        RollsOn::Chamfer(sides) => found.iter().map(|c| sides.on(c, reach)).collect(),
         RollsOn::Unknown => None,
     };
     if let Some(rolled) = rolled {
@@ -2101,7 +2129,7 @@ fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Re
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
                 && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
-                    concave_rolling_chamfer(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))
+                    concave_rolling_chamfer(body, *pick, distance, Sides::Equal(distance), |carried| chamfer(carried, &[*pick], distance))
                 })?
             {
                 return Ok(Some(b));
@@ -2164,7 +2192,7 @@ fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side:
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(normal) = first_face_normal(body, *pick, first) else { return Ok(None) };
                     if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
-                        concave_overflow_round(body, *pick, reach, |carried| {
+                        concave_rolling_chamfer(body, *pick, reach, Sides::Unequal { first: normal, distance: d1, side }, |carried| {
                             crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, normal)
                         })
                     })? {

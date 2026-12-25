@@ -94,16 +94,44 @@ pub struct CarriedFace {
     pub other_turns: Option<[f64; 2]>,
 }
 
-/// The [`CarriedFace::contact`] of a chamfer that takes `distance` along both faces, from that of a
-/// round of radius `distance` between them: its contact line lies `distance` from the edge whatever
-/// the angle, and `LEDGE / t` of the distance short of it, `t` being the slope of its flat, it
-/// stands [`LEDGE`] of the distance over the face's plane.
+/// The tangent of half the angle between the normals of an edge's two faces, from the
+/// [`CarriedFace::contact`] of a round of `radius` between them.
 #[must_use]
-pub fn chamfer_contact(round: [f64; 2], distance: f64) -> [f64; 2] {
-    // the tangent of half the angle between the two normals: a round's contact at this radius, and
-    // the slope of the chamfer over either face
-    let slope = round[0] / distance;
-    [distance, distance - LEDGE * distance / slope]
+pub fn half_tan_of(round: [f64; 2], radius: f64) -> f64 {
+    round[0] / radius
+}
+
+/// The [`CarriedFace::contact`] of a chamfer that takes `own` along the carried face and `other` along
+/// the other one, `half_tan` the tangent of half the angle between the two faces' normals: its
+/// contact line lies `own` from the edge whatever the angle, and `LEDGE / t` of that distance short
+/// of it, `t` being the slope of its flat over the face, it stands [`LEDGE`] of the distance over
+/// the face's plane.
+#[must_use]
+pub fn chamfer_contact(half_tan: f64, [own, other]: [f64; 2]) -> [f64; 2] {
+    let square = half_tan * half_tan;
+    // the other contact, in the section, stands `other * sin` over the face's plane and
+    // `own + other * cos` from this one along it, `cos` and `sin` those of the normals' angle
+    let along = own * (1.0 + square) + other * (1.0 - square);
+    let up = 2.0 * half_tan * other;
+    // where the flat stands square to the face or leans back over it there is no such stretch
+    [own, own - LEDGE * own * (along / up).max(0.0)]
+}
+
+/// How far along the other face a chamfer reaches that takes `distance` along one face and stands
+/// at `angle` (in radians) to it; `half_tan` as for [`chamfer_contact`]. `None` where it never
+/// meets the other face.
+#[must_use]
+pub fn chamfer_other_side(half_tan: f64, distance: f64, angle: f64) -> Option<f64> {
+    let square = half_tan * half_tan;
+    let (sin, cos) = (
+        2.0 * half_tan / (1.0 + square),
+        (1.0 - square) / (1.0 + square),
+    );
+    let (s, c) = (crate::math::det::sin(angle), crate::math::det::cos(angle));
+    // the law of sines: the section's third angle is the normals' angle less this one
+    let third = sin * c - cos * s;
+    let side = distance * s / third;
+    (third > 0.0 && side.is_finite() && side > 0.0).then_some(side)
 }
 
 /// Whether `face`'s surface is a plane within `tol`, and then its unit normal (either way).
