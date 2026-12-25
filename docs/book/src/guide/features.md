@@ -618,7 +618,8 @@ or with a solid.
 4. Press OK.
 
 The largest piece keeps the body's name, and the others are named after it: `Body1 (1)` and so on. The
-name stays on that piece when a later change of size makes another piece larger.
+name stays on that piece when a later change of size makes another piece larger. When a solid cuts, the
+part inside the solid keeps the name instead, whatever its size.
 
 A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
 surface cuts as it is, without being extended, so it must reach all the way through the body.

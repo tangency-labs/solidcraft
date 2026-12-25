@@ -1922,7 +1922,8 @@ const SPLIT_PLACE: &str = "piece:";
 /// with what [`crate::Feature::name_kept_by`] records of it. The first time it is the largest. From
 /// then on it is the piece the record names, whatever an upstream edit does to the sizes. `None`
 /// leaves the pieces in the tool's order: for a split saved before then, where a piece is open or
-/// can't be measured, and where no piece matches the record.
+/// can't be measured, and where no piece matches the record. Not asked where a whole solid cuts: the
+/// part inside it keeps the name (#2588).
 ///
 /// The tool gives its two sides in a fixed order, so of two pieces the record is the place
 /// (`piece:1`): the halves of a ball have no other difference. Of more, some are pieces of one side

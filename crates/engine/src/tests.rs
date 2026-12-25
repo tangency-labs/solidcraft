@@ -8507,6 +8507,39 @@ fn a_leg_of_a_u_split_across_keeps_the_name_when_it_becomes_the_smallest() {
     check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 1000.0);
 }
 
+/// #2588, #39553: where a whole solid cuts, the part inside it keeps the name, whatever its size. A
+/// bar 6 x 6 through a 20 mm cube leaves 720 mm³ inside, and 5780 of 8000 mm³ made 17 x 17. With the
+/// bar's side x = 8 as the tool, extended, the larger piece has the name: 12 x 20 x 20 = 4800 mm³.
+#[test]
+fn the_part_inside_a_solid_that_splits_a_body_keeps_its_name() {
+    let cube_and_bar = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Cube"}));
+        let bar = json!({"length": 6, "width": 6, "height": 30, "corner": [2, 2, -5], "operation": "new", "body_name": "Bar", "name": "Bar"});
+        run(&mut s, "solid.box", bar);
+        s
+    };
+    let check = |s: &mut Session, kept: f64| {
+        let (cube, other) = (named_body_volume(s, "Cube"), named_body_volume(s, "Cube (1)"));
+        assert!((cube - kept).abs() < 1e-6 && (other - (8000.0 - kept)).abs() < 1e-6, "{cube} {other}, not {kept}");
+    };
+    let mut s = cube_and_bar();
+    let whole = json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}, "tool_sheet": "body", "name": "Split"});
+    run(&mut s, "solid.split_body", whole.clone());
+    check(&mut s, 720.0);
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"length": 17, "width": 17}}));
+    check(&mut s, 5780.0);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), 5780.0);
+    let mut s = cube_and_bar();
+    let mut named = whole;
+    named["keep_name_at"] = json!([15, 15, 10]);
+    run(&mut s, "solid.split_body", named);
+    check(&mut s, 7280.0);
+    let mut s = cube_and_bar();
+    run(&mut s, "solid.split_body", json!({"body": "Cube", "tool": {"body": "Bar", "point": [8, 5, 10]}}));
+    check(&mut s, 4800.0);
+}
+
 /// #39553: the pieces of a body in a placed component stay where they are shown when the piece on
 /// the plane's negative side, the larger, keeps the name.
 #[test]

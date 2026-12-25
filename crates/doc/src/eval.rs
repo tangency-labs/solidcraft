@@ -38949,6 +38949,9 @@ fn eval_feature_kind(
                     .ok_or_else(|| DocError::Invalid(format!("the component holding `{body}` has a singular placement")))?;
                 Ok(kernel::transform_matrix(&tb.body, crate::mat_mul(&inverse, &source))?)
             };
+            // A whole solid says which piece is meant, the part inside it: that one keeps the name
+            // (#2588), however large the rest is.
+            let by_solid = std::cell::Cell::new(false);
             // Each named body cuts the pieces it crosses, whole and as it is: a surface body as its
             // sheet, a solid by its boundary (#2588).
             let split_with_whole_bodies = |names: &[crate::BodyName], first_side: Option<usize>| -> Result<Vec<Traced>> {
@@ -38978,6 +38981,7 @@ fn eval_feature_kind(
                     let mut next = Vec::with_capacity(pieces.len() + 1);
                     let mut cut = false;
                     if !mb.is_surface() && !tool.body.is_surface() {
+                        by_solid.set(true);
                         // The part inside the solid, then the rest. The cut faces are the tool's,
                         // named after it as a combine's are.
                         let own = tool.traced();
@@ -39177,7 +39181,9 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid("the tool does not split the body".into()));
             }
             let mut parts = if split_sheets.is_some() { parts } else { split_side_lumps(&mb.body, parts) };
-            if put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())? != 0
+            let as_ordered = by_solid.get() && keep_name_at.is_none();
+            if !as_ordered
+                && put_name_keeping_piece_first(st, f, &mb, &mut parts, keep_name_at.as_ref())? != 0
                 && let Some((_, sheets, _)) = &mut split_sheets
             {
                 sheets.swap(0, 1);

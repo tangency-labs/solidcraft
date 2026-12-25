@@ -65,7 +65,8 @@ curve the profile segment lies on exactly; nothing is sampled.
   [Older designs](#older-designs)). A cut made since #29302 that first splits a single body gives
   the body's name to its largest piece, and keeps it on that piece afterwards (`name_kept_by`); a
   cut that first splits several bodies keeps the order of their faces. A Split Body made since #39553
-  gives the name to its largest piece in the same way, unless `keep_name_at` picks another.
+  gives the name to its largest piece in the same way, unless `keep_name_at` picks another or a whole
+  solid cuts, whose inside keeps the name.
 
 Names are worked out lazily, on first request, and shared by a body's clones.
 

@@ -622,7 +622,7 @@ fn split_body_cuts_with_a_whole_solid() {
         let p = json!({"body": "Cube", "tool": {"body": "Tool", "point": point}, "tool_sheet": "body"});
         let id = s.execute("solid.split_body", &p).unwrap_or_else(|e| panic!("{make:?}: {e}"))["feature"].as_u64().unwrap();
         assert!(near(&cube_parts(&s)), "{make:?}: {:?}, not {want:?}", cube_parts(&s));
-        // The part inside keeps the body's name, as the part behind a tool face does.
+        // The part inside keeps the body's name, though the rest is larger (#39553).
         let kept = solidcraft_kernel::measure(&s.model.state().body("Cube").unwrap().body).unwrap().volume;
         assert!((kept - inside).abs() < 1e-3, "{make:?}: {kept}");
         assert_eq!(whole(&s), tool, "{make:?}");
