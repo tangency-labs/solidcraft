@@ -33,8 +33,8 @@ pub(super) fn export_model(
 ) -> ExportModel {
     let whole = bodies.is_empty();
     let has_structure = whole && !doc.occurrences.is_empty();
-    let unplaced = doc.occurrences.iter().find(|o| !solidcraft_doc::is_placement(&o.transform)).map(|o| o.name.clone());
-    let assembly = has_structure && needs.products && unplaced.is_none();
+    let transforms = if has_structure { shown_transforms(doc) } else { Ok(HashMap::new()) };
+    let assembly = has_structure && needs.products && transforms.is_ok();
     let physics = needs.products && options.physics && CadmpegOptions::physics_fits(doc, bodies);
     let shown = if assembly {
         Ok(Vec::new())
@@ -49,7 +49,7 @@ pub(super) fn export_model(
             .collect()
         })
     };
-    let structure = has_structure.then(|| structure(doc, model, options, quality, needs, assembly, physics, unplaced));
+    let structure = has_structure.then(|| structure(doc, model, options, quality, needs, assembly, physics, transforms));
     ExportModel {
         name: doc.name.clone(),
         whole,
@@ -60,6 +60,35 @@ pub(super) fn export_model(
         decals: options.decals.clone(),
         optics: options.optics.clone(),
     }
+}
+
+/// The transform in its parent of each occurrence of a design that has poses, as the design shows
+/// it: a flexible occurrence of a linked subassembly has its own for the parts inside it. Empty
+/// when no occurrence has a pose, so each is where its own transform has it. The file places a
+/// component's contents once for all its placements, so the error, why they cannot be written so,
+/// is an occurrence that is not placed rigidly or that two copies show in different places.
+pub(super) fn shown_transforms(doc: &Document) -> Result<HashMap<u64, solidcraft_doc::Mat>, String> {
+    let not_rigid = |name: &str| format!("{name}: its placement is not a rigid one");
+    if let Some(o) = doc.occurrences.iter().find(|o| !solidcraft_doc::is_placement(&o.transform)) {
+        return Err(not_rigid(&o.name));
+    }
+    let mut shown: HashMap<u64, solidcraft_doc::Mat> = HashMap::new();
+    if doc.assembly.poses.is_empty() {
+        return Ok(shown);
+    }
+    let by_id: HashMap<u64, &solidcraft_doc::Occurrence> = doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    for (_, path, _) in doc.placements() {
+        let Some(o) = path.last().and_then(|id| by_id.get(id)) else { continue };
+        let local = doc.posed_local(&path, o);
+        if !solidcraft_doc::is_placement(&local) {
+            return Err(not_rigid(&o.name));
+        }
+        let first = shown.entry(o.id).or_insert(local);
+        if first.iter().flatten().zip(local.iter().flatten()).any(|(a, b)| (a - b).abs() > 1e-9) {
+            return Err(format!("{}: copies of the subassembly it is in show it in different places", o.name));
+        }
+    }
+    Ok(shown)
 }
 
 /// `b` as an export body: its look, and `geometry` (`b`'s own, or taken into its component's
@@ -100,8 +129,12 @@ fn structure(
     needs: ExportNeeds,
     assembly: bool,
     physics: bool,
-    unplaced: Option<String>,
+    transforms: Result<HashMap<u64, solidcraft_doc::Mat>, String>,
 ) -> Structure {
+    let (transforms, unplaced) = match transforms {
+        Ok(shown) => (shown, None),
+        Err(why) => (HashMap::new(), Some(why)),
+    };
     let hidden = &options.hidden;
     // The paths of each component's shown placements: a hidden placement hides what it places, so
     // a body's own state counts in the others only.
@@ -134,7 +167,7 @@ fn structure(
                 component: o.component,
                 parent: o.parent,
                 name: crate::step_occurrence_name(doc, o, !options.omit_instance_suffix),
-                transform: o.transform,
+                transform: transforms.get(&o.id).copied().unwrap_or(o.transform),
                 grounded: o.grounded,
             })
             .collect(),

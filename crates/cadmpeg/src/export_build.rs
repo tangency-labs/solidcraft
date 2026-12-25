@@ -207,10 +207,8 @@ fn place(b: &mut Builder<'_>, structured: Option<&crate::Structure>, root: &str)
     match structured {
         Some(s) => match &s.unplaced {
             None => b.assembly(s, root),
-            Some(o) => {
-                b.warnings.push(format!(
-                    "{o}: its placement is not a rigid one, so every body is written where the design shows it, without the components"
-                ));
+            Some(why) => {
+                b.warnings.push(format!("{why}, so every body is written where the design shows it, without the components"));
                 b.flat(root)
             }
         },

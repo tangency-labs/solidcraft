@@ -6261,23 +6261,11 @@ fn export_glb(s: &Session, cmd: &str, path: &str, bodies: &[String], quality: so
         }
     }
     let glass = super::render::glass_bodies(s, cmd, bodies)?;
-    // The occurrences as the world state placed them: a part moved but not yet committed is where
-    // the move left it, so its node and its mesh's frame agree with the world.
-    let moved;
-    let doc = if s.pending_moves.is_empty() {
-        &*s.doc
-    } else {
-        let mut d = (*s.doc).clone();
-        for o in &mut d.occurrences {
-            if let Some(m) = s.pending_moves.get(&o.id) {
-                o.transform = *m;
-            }
-        }
-        moved = d;
-        &moved
-    };
+    // The occurrences as the world state placed them: a part moved but not yet committed, or shown
+    // in a previewed motion's pose, is where that has it, so its node and its mesh's frame agree
+    // with the world.
     let bytes = solidcraft_io::export_glb(
-        doc,
+        &s.placed_document(),
         &s.model.state(),
         &world,
         bodies,
