@@ -1371,6 +1371,10 @@ impl NetForm {
     }
 }
 
+/// What [`GnSectionFsg::certify`] gives: the stations, the largest bound, the number of spans, the
+/// span certifications made and spans halved, and whether every span was proved with room.
+type CertifiedSpans = (Vec<GnStation>, f64, usize, [usize; 2], bool);
+
 impl GnSectionFsg {
     /// `SmGnSectionFSG(lOrder, dThumbweight)`.
     #[must_use]
@@ -2373,7 +2377,7 @@ impl GnSectionFsg {
         law: Option<&GnLaw<'_>>,
         net_law: bool,
         pieces: &mut usize,
-    ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2], bool)> {
+    ) -> Result<CertifiedSpans> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen

@@ -370,7 +370,9 @@ pub struct BlendDefinition {
 
 /// As derived, but `uncertified` is written only when set: a certified definition prints as it
 /// did before the mark (its text is what tests and digests of a surface read), and so is
-/// `shared`, which only supports of one height profile have.
+/// `shared`, which only supports of one height profile have. `proved_with_room` is never written:
+/// it says how the bound was proved, and tests and digests read this text.
+#[allow(clippy::missing_fields_in_debug)]
 impl std::fmt::Debug for BlendDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("BlendDefinition");
