@@ -624,12 +624,12 @@ fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
     assert!(handle(&mut h, ["b", "c"]).is_none(), "lines that run straight on make no corner to point into");
 
     // An arc and a line that meet at both ends: the arrow is at the corner the command rounds, which
-    // depends on the one picked first.
+    // depends on the one picked first. Away from the origin, whose own point would hold an end there.
     let mut h = crate::scenario::Harness::new();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
-    let arc = h.app.run("sketch.arc.three_point", json!({"start":[0,0],"through":[10,5],"end":[20,0]})).unwrap();
+    let arc = h.app.run("sketch.arc.three_point", json!({"start":[5,10],"through":[15,15],"end":[25,10]})).unwrap();
     let arc = arc["curves"][0].as_str().unwrap().to_string();
-    h.app.run("sketch.line", json!({"points":[[0,0],[20,0]],"ids":["chord"]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[5,10],[25,10]],"ids":["chord"]})).unwrap();
     h.step(&json!({"start":"sketch.fillet"})).unwrap();
     h.frames(2);
     let corners = [[arc.as_str(), "chord"], ["chord", arc.as_str()]].map(|ids| {
@@ -639,7 +639,7 @@ fn a_corners_arrow_points_into_it_and_drags_the_shared_size() {
         let sk = &world.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
         let (a, b) = sk.curves[sk.curve_index("chord").unwrap()].kind.ends().unwrap();
         let cut = |x: f64| [a, b].iter().all(|p| (sk.point(*p).unwrap().x - x).abs() > 1e-3);
-        assert!(cut(at.x) && at.y.abs() < 1e-6, "{ids:?}: {at:?}");
+        assert!(cut(at.x) && (at.y - 10.0).abs() < 1e-6, "{ids:?}: {at:?}");
         drop(world);
         h.app.session.execute("edit.undo", &json!({})).unwrap();
         at.x
