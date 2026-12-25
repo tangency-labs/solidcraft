@@ -76,6 +76,7 @@ pub mod opposite_rounds;
 pub mod path;
 pub mod placed_copy;
 pub mod placement3;
+pub mod placement_chain;
 pub mod planar;
 pub mod plane_geom;
 pub mod plate_layout;
