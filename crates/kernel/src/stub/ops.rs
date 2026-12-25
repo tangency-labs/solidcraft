@@ -16,6 +16,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Distance to the first solid along a ray.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn first_support_distance<'a>(_solids: impl IntoIterator<Item = &'a Body>, _origin: Vec3, _direction: Vec3) -> Result<Option<f64>> {
+    refused("distance to a support")
+}
+
 /// Whether a run supported just inside a curve leaves the part at its tip.
 ///
 /// # Errors

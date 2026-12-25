@@ -39,21 +39,53 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             }
             fields
         }
-        Kind::Rib { new_body, thickness, depth, draft, pull, flip, normal, extend, symmetric, .. } => {
+        Kind::Rib {
+            new_body,
+            draft,
+            pull,
+            thickness,
+            depth,
+            flip,
+            normal,
+            extend,
+            start_mode,
+            start_offset,
+            end_mode,
+            end_offset,
+            symmetric,
+            ..
+        } => {
+            const STOPS: [&str; 4] = ["ui.rib_path_automatic", "ui.rib_path_endpoint", "ui.distance", "ui.rib_path_support"];
             let mut options = vec![Field::toggle("flip", "Flip", flip), Field::toggle("symmetric", "ui.symmetric", symmetric)];
-            if !*normal {
+            if !*normal && (*start_mode == 0 || *end_mode == 0) {
                 options.push(Field::toggle("extend", "ui.rib_extend_ends", extend));
             }
-            let has_draft = !draft.trim().is_empty();
-            vec![
+            let mut fields = vec![
                 Field::binary("direction", "Direction", normal, ["In plane", "Normal"]),
                 Field::positive("thickness", "Thickness", thickness, ""),
                 Field::positive("depth", "Depth", depth, solidcraft_ui_text::tr_label("to the next face")),
-                Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]),
-                Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle),
-                Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft),
-                Field::section("feature_options", "Options", true, options),
-            ]
+            ];
+            let has_distance = *start_mode == 2 || *end_mode == 2;
+            for (key, label, mode, offset_key, offset, offset_label, gap_label) in [
+                ("start_mode", "ui.start", start_mode, "start_offset", start_offset, "ui.rib_start_offset", "ui.rib_start_gap"),
+                ("end_mode", "ui.end", end_mode, "end_offset", end_offset, "ui.rib_end_offset", "ui.rib_end_gap"),
+            ] {
+                let index = *mode;
+                fields.push(Field::choice(key, label, mode, &STOPS));
+                if matches!(index, 2 | 3) {
+                    let (label, hint) = if index == 3 { (gap_label, "0") } else { (offset_label, "") };
+                    fields.push(Field::expr(offset_key, label, offset, hint).with_quantity(Quantity::Length));
+                }
+            }
+            if has_distance {
+                fields.push(Field::hint("distance_sign", tr!("ui.rib_distance_sign")));
+            }
+            let has_draft = !draft.trim().is_empty();
+            fields.push(Field::binary("operation", "Operation", new_body, ["ui.join", "ui.new_body"]));
+            fields.push(Field::expr("draft", "ui.rib.draft_angle", draft, solidcraft_ui_text::tr_label("none")).with_quantity(Quantity::Angle));
+            fields.push(Field::text("pull", "ui.pull_direction", pull, tr!("ui.rib.auto_pull")).enabled(has_draft));
+            fields.push(Field::section("feature_options", "Options", true, options));
+            fields
         }
         Kind::Emboss { depth, deboss, offset_x, offset_y, angle } => vec![
             Field::expr("depth", "Depth", depth, ""),

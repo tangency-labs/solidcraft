@@ -2,9 +2,9 @@
 //! kernel's extrude, boolean, offset and transform operations).
 
 use super::*;
-use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
+use crate::{EmbossFace, RibEndMode};
 use cad_geom::det::DetMath;
 use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
@@ -467,7 +467,26 @@ fn walls_before_fitting(
     at: Option<&crate::Mat>,
     own: &[WallSide],
 ) -> Result<Vec<(Traced, Option<WallSide>)>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, draft, pull, flip, web, normal, extend, whole_curves, symmetric, .. } = &f.kind else {
+    let FeatureKind::Rib {
+        start_mode,
+        start_offset,
+        end_mode,
+        end_offset,
+        sketch,
+        curves,
+        thickness,
+        depth,
+        draft,
+        pull,
+        flip,
+        web,
+        normal,
+        extend,
+        whole_curves,
+        symmetric,
+        ..
+    } = &f.kind
+    else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -508,8 +527,21 @@ fn walls_before_fitting(
     } else {
         vec![ss.chain_order(curves).unwrap_or_else(|_| curves.clone())]
     };
+    let read = |mode: RibEndMode, offset: &Option<crate::Expr>| -> Result<_> {
+        let amount = match offset {
+            Some(e) => val(vals, e, Kind::Length)?,
+            None if mode == RibEndMode::Distance => return Err(DocError::Invalid("a rib end in distance mode needs an offset".into())),
+            None => 0.,
+        };
+        if !amount.is_finite() || mode == RibEndMode::Support && amount < 0. {
+            return Err(DocError::Invalid("the rib end clearance must be zero or positive".into()));
+        }
+        Ok((mode, amount))
+    };
+    let ends = [read(*start_mode, start_offset)?, read(*end_mode, end_offset)?];
     let mut tools = Vec::new();
     for (i, g) in groups.iter().enumerate() {
+        let path = rib_path(st, &ss, g, ends, *extend, *normal && draft.angle != 0.0)?;
         tools.push(if *normal {
             let draft = RibDraft { both_sides: normal_there, ..draft };
             // The side the rib's own wall took, seen from the copy's sketch plane: a mirrored
@@ -518,7 +550,7 @@ fn walls_before_fitting(
                 (Some(WallSide::Grows(side)), Some(n)) => Some(if cad_geom::facing::opposed(n, ss.plane.normal()) { -side } else { *side }),
                 _ => None,
             };
-            let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric, draft, kept)?;
+            let (wall, grew) = rib_tool_normal(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft, kept)?;
             (wall, grew.map(WallSide::Grows))
         } else {
             let narrows = match own.get(i) {
@@ -526,7 +558,7 @@ fn walls_before_fitting(
                 _ => None,
             };
             let draft = RibDraft { both_sides: narrows, ..draft };
-            let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric, draft)?;
+            let (wall, narrows) = rib_tool(st, &ss, g, t, depth, *flip, path, *whole_curves, *symmetric, draft)?;
             (wall, Some(WallSide::Narrows(narrows)))
         });
     }
@@ -616,7 +648,6 @@ fn sample_chain(ss: &SolvedSketch, ids: &[String], mut sources: Option<&mut Vec<
         }
     }
     let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
-    let steps = |s: &Seg2| if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
     let mut chain: Vec<Seg2> = Vec::new();
     for (k, (index, segs)) in curves.iter().enumerate() {
         let Some((start, end)) = ends(segs) else { continue };
@@ -631,14 +662,22 @@ fn sample_chain(ss: &SolvedSketch, ids: &[String], mut sources: Option<&mut Vec<
             return Err(DocError::Invalid("the rib curves are not connected end to end".into()));
         }
         if let Some(sources) = &mut sources {
-            sources.extend(std::iter::repeat_n((*index, back), run.iter().map(steps).sum()));
+            sources.extend(std::iter::repeat_n((*index, back), run.iter().map(chord_count).sum()));
         }
         chain.extend(run);
     }
-    let Some(first) = chain.first() else { return Err(DocError::Invalid("no curves".into())) };
+    chain_samples(chain.iter())
+}
+
+fn chord_count(s: &Seg2) -> usize {
+    if matches!(s, Seg2::Line { .. }) { 1 } else { 24 }
+}
+
+fn chain_samples<'a>(mut spans: impl Iterator<Item = &'a Seg2>) -> Result<Vec<Vec2>> {
+    let Some(first) = spans.next() else { return Err(DocError::Invalid("no curves".into())) };
     let mut pts = vec![first.start()];
-    for s in &chain {
-        let n = steps(s);
+    for s in std::iter::once(first).chain(spans) {
+        let n = chord_count(s);
         for k in 1..=n {
             pts.push(s.point_at(k as f64 / n as f64));
         }
@@ -692,6 +731,90 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
         }
     }
     Ok((segs, drawn))
+}
+
+/// A run in traversal order. Only the tool's pieces change, never the driving sketch.
+/// Both the depth probes and the exact outline use the same adjusted ends.
+struct RibPath {
+    sources: Vec<(usize, bool)>,
+    points: Vec<Vec2>,
+    adjusted: Option<Vec<(Seg2, usize)>>,
+    extend: [bool; 2],
+    fill: [bool; 2],
+}
+
+fn exact_rib_segments(ss: &SolvedSketch, ids: &[String], link: f64, mut reversed: Option<&mut Vec<bool>>) -> Option<Vec<(Seg2, usize)>> {
+    // Each curve's exact pieces, each run the way the chain goes, as `chain_points` reads it.
+    let mut near: Vec<(Seg2, usize)> = Vec::new();
+    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
+    for id in ids {
+        let ci = ss.sketch.curve_index(id)?;
+        let pieces = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+        if pieces.is_empty() {
+            return None;
+        }
+        curves.push(pieces);
+    }
+    let ends = |pieces: &[Seg2]| pieces.first().map(Seg2::start).zip(pieces.last().map(Seg2::end));
+    for (k, pieces) in curves.iter().enumerate() {
+        let (s, e) = ends(pieces)?;
+        let back = match near.last().map(|(seg, _)| seg.end()) {
+            Some(at) => e.dist(at) < s.dist(at),
+            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(ns, ne)| s.dist(ns) < 1e-6 || s.dist(ne) < 1e-6),
+        };
+        let run: Vec<Seg2> = if back { pieces.iter().rev().map(Seg2::reversed).collect() } else { pieces.clone() };
+        if let (Some(at), Some(first)) = (near.last().map(|(seg, _)| seg.end()), run.first())
+            && first.start().dist(at) > link
+        {
+            return None;
+        }
+        if let Some(reversed) = &mut reversed {
+            reversed.push(back);
+        }
+        near.extend(run.into_iter().map(|seg| (seg, k)));
+    }
+    Some(near)
+}
+
+fn rib_path(st: &ModelState, ss: &SolvedSketch, ids: &[String], ends: [(RibEndMode, f64); 2], extend: bool, track_sources: bool) -> Result<RibPath> {
+    let mut sources = Vec::new();
+    let extend = ends.map(|(mode, _)| extend && mode == RibEndMode::Auto);
+    // The wedge fill reaches past a tip to meet a nearby wall. Only Automatic
+    // and a support in contact allow it to move the chosen stop.
+    let fill = ends.map(|(mode, gap)| mode == RibEndMode::Auto || mode == RibEndMode::Support && gap == 0.);
+    if ends.iter().all(|(mode, _)| matches!(mode, RibEndMode::Auto | RibEndMode::Sketch)) {
+        let points = sample_chain(ss, ids, track_sources.then_some(&mut sources))?;
+        return Ok(RibPath { points, sources, adjusted: None, extend, fill });
+    }
+    let mut reversed = Vec::new();
+    let path = exact_rib_segments(ss, ids, 1e-5, track_sources.then_some(&mut reversed))
+        .ok_or_else(|| DocError::Invalid("the rib curves are not connected end to end".into()))?;
+    let trim = |(mode, offset), start| -> Result<f64> {
+        match mode {
+            RibEndMode::Auto | RibEndMode::Sketch => Ok(0.),
+            RibEndMode::Distance => Ok(offset),
+            RibEndMode::Support => {
+                let (at, along) = cad_geom::profile::path_end_ray(&ss.plane, &path, start)
+                    .ok_or_else(|| DocError::Invalid("a rib end needs an open path".into()))?;
+                let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+                let distance = kernel::first_support_distance(solids, at, along)?.ok_or_else(|| {
+                    let end = if start { "start" } else { "end" };
+                    DocError::Invalid(format!("no support along the tangent at the {end} of the rib path"))
+                })?;
+                Ok(offset - distance)
+            }
+        }
+    };
+    let [start, end] = ends;
+    let adjusted = cad_geom::profile::trim_open_path(&path, [trim(start, true)?, trim(end, false)?])
+        .ok_or_else(|| DocError::Invalid("the rib needs an open path longer than the two end trims".into()))?;
+    let points = chain_samples(adjusted.iter().map(|(seg, _)| seg))?;
+    if track_sources {
+        for (seg, index) in &adjusted {
+            sources.extend(std::iter::repeat_n((*index, reversed[*index]), chord_count(seg)));
+        }
+    }
+    Ok(RibPath { points, sources, adjusted: Some(adjusted), extend, fill })
 }
 
 /// Draft the sides of each wall before trimming it to the part and joining the other walls.
@@ -748,18 +871,19 @@ fn rib_tool(
     t: f64,
     depth: Option<f64>,
     flip: bool,
-    extend: bool,
+    path: RibPath,
     whole_curves: bool,
     symmetric: bool,
     draft: RibDraft,
 ) -> Result<(Traced, Vec2)> {
-    let mut pts = chain_points(ss, ids)?;
+    let RibPath { points: mut pts, adjusted, extend: automatic, fill: [fill_start, fill_end], .. } = path;
+    let extend = automatic.contains(&true);
     // The curves as drawn, from where `pts` starts, before its ends are run on.
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
     if extend {
-        extend_rib_ends(st, ss, &mut pts, t, reach);
+        extend_rib_ends(st, ss, &mut pts, t, reach, automatic);
     }
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
@@ -975,7 +1099,9 @@ fn rib_tool(
     let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
-        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+        let start = if fill_start { end_fill(q0, h0, dir0) } else { Vec::new() };
+        let end = if fill_end { end_fill(q1, h1, dir1) } else { Vec::new() };
+        (start, end)
     };
     if let Some(back) = back {
         // Both sides reach a body: one band about the curves, its ends square.
@@ -998,7 +1124,7 @@ fn rib_tool(
     along.dedup_by(|b, a| b.dist(*a) <= tol);
     let far: Vec<Vec2> = wall.iter().map(|(q, h)| *q + n * *h).collect();
     let fills = ends(&wall);
-    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, drawn, &pts, &wall, n, tol, &fills) {
+    if whole_curves && let Some(exact) = exact_rib_outline(ss, ids, adjusted.as_deref(), drawn, &pts, &wall, n, tol, &fills) {
         let (region, owners) = exact;
         // Spans of one free-form curve are one wall; lines and arcs join as Extrude's do.
         let one_curve = |s: &Seg2, t: &Seg2| {
@@ -1040,6 +1166,7 @@ fn rib_tool(
 fn exact_rib_outline(
     ss: &SolvedSketch,
     ids: &[String],
+    adjusted: Option<&[(Seg2, usize)]>,
     drawn: Option<(Vec2, Vec2)>,
     pts: &[Vec2],
     wall: &[(Vec2, f64)],
@@ -1050,33 +1177,11 @@ fn exact_rib_outline(
     let (start, end) = drawn?;
     let (tip0, tip1) = (*pts.first()?, *pts.last()?);
     let (&(_, h0), &(_, h1)) = (wall.first()?, wall.last()?);
-    // Each curve's exact pieces, each run the way the chain goes, as `chain_points` reads it.
-    let mut near: Vec<(Seg2, usize)> = Vec::new();
-    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
-    for id in ids {
-        let ci = ss.sketch.curve_index(id)?;
-        let pieces = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-        if pieces.is_empty() {
-            return None;
-        }
-        curves.push(pieces);
-    }
-    let ends = |pieces: &[Seg2]| pieces.first().map(Seg2::start).zip(pieces.last().map(Seg2::end));
     let link = 1e-5_f64.max(tol);
-    for (k, pieces) in curves.iter().enumerate() {
-        let (s, e) = ends(pieces)?;
-        let back = match near.last().map(|(seg, _)| seg.end()) {
-            Some(at) => e.dist(at) < s.dist(at),
-            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(ns, ne)| s.dist(ns) < 1e-6 || s.dist(ne) < 1e-6),
-        };
-        let run: Vec<Seg2> = if back { pieces.iter().rev().map(Seg2::reversed).collect() } else { pieces.clone() };
-        if let (Some(at), Some(first)) = (near.last().map(|(seg, _)| seg.end()), run.first())
-            && first.start().dist(at) > link
-        {
-            return None;
-        }
-        near.extend(run.into_iter().map(|seg| (seg, k)));
-    }
+    let mut near = match adjusted {
+        Some(path) => path.to_vec(),
+        None => exact_rib_segments(ss, ids, link, None)?,
+    };
     // One curve alone runs either way: the way `chain_points` ran it.
     if near.first().is_some_and(|(seg, _)| seg.start().dist(start) > link) {
         near = near.into_iter().rev().map(|(seg, k)| (seg.reversed(), k)).collect();
@@ -1138,7 +1243,7 @@ fn exact_rib_outline(
 /// the material too, so a curved face is reached across the whole thickness (#13019). Decided on
 /// the bodies' exact faces. An end already on or in the material, or facing none within `reach`,
 /// stays where it is.
-fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64) {
+fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, [start, end]: [bool; 2]) {
     let normal = ss.plane.normal();
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
     let solid = |q: Vec2, off: f64| {
@@ -1146,7 +1251,10 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
         st.bodies.iter().any(|b| matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside))
     };
     let step = (reach / 200.0).max(1e-3);
-    for at_start in [true, false] {
+    for (at_start, extend) in [(true, start), (false, end)] {
+        if !extend {
+            continue;
+        }
         let n = pts.len();
         let (end, inner) = if at_start { (0, 1) } else { (n.saturating_sub(1), n.saturating_sub(2)) };
         let (Some(p), Some(q)) = (pts.get(end).copied(), pts.get(inner).copied()) else { continue };
@@ -1196,13 +1304,13 @@ fn rib_tool_normal(
     t: f64,
     depth: Option<f64>,
     flip: bool,
+    path: RibPath,
     whole_curves: bool,
     symmetric: bool,
     draft: RibDraft,
     kept: Option<f64>,
 ) -> Result<(Traced, Option<f64>)> {
-    let mut sources = Vec::new();
-    let pts = sample_chain(ss, ids, (draft.angle != 0.0).then_some(&mut sources))?;
+    let RibPath { points: pts, sources, adjusted, .. } = path;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1305,7 +1413,7 @@ fn rib_tool_normal(
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
     let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
-    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
+    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half, adjusted.as_deref()) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
         let owner = |x: &Seg2| owners.iter().find(|(seg, _)| seg == x || seg.reversed() == *x).and_then(|(_, k)| *k);
@@ -1404,14 +1512,26 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
 /// wall. None when the curves do
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
-fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
-    let curves = ids
-        .iter()
-        .map(|id| {
-            let ci = ss.sketch.curve_index(id)?;
-            Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
-        })
-        .collect::<Option<Vec<_>>>()?;
+fn exact_rib_band(
+    ss: &SolvedSketch,
+    ids: &[String],
+    half: f64,
+    adjusted: Option<&[(Seg2, usize)]>,
+) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
+    let curves = if let Some(path) = adjusted {
+        let mut pieces = vec![Vec::new(); ids.len()];
+        for &(piece, curve) in path {
+            pieces.get_mut(curve)?.push(piece);
+        }
+        pieces
+    } else {
+        ids.iter()
+            .map(|id| {
+                let ci = ss.sketch.curve_index(id)?;
+                Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
+            })
+            .collect::<Option<Vec<_>>>()?
+    };
     let mut regions = solidcraft_sketch::thin_wall_regions(&curves, half, half).ok()?;
     if regions.len() != 1 {
         return None;

@@ -369,6 +369,7 @@ pub use body::SurfaceKind;
 pub use body::Unshaped;
 pub use body::colour_name;
 pub use body::display_tolerance;
+pub use body::first_support_distance;
 pub use body::leaves_support_edge;
 pub use body::open_stretches_among;
 pub use body::placed_mesh;
