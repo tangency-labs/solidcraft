@@ -361,7 +361,7 @@ fn a_sketch_with_no_section_says_why() {
         (json!({"profile": {"kind": "round_bar", "diameter": 10}}), "one of them"),
         (json!({"density": 0}), "density"),
     ] {
-        let e = refused(&[square.clone()], extra.clone());
+        let e = refused(std::slice::from_ref(&square), extra.clone());
         assert!(e.contains(why), "{extra}: {e}");
     }
     // A five-pointed star drawn in one stroke crosses itself but is one piece of material: the
