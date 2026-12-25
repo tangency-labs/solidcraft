@@ -123,6 +123,9 @@ fn may_cross_at_a_corner(profile: &[Curve]) -> Result<bool> {
         if turns {
             return Ok(true);
         }
+        if closes_smoothly(&points) {
+            continue;
+        }
         for at in [start, end] {
             let out = points.iter().map(|p| *p - at);
             let out = out.filter(|d| d.length() > 0.0).map(|d| d / d.length());
@@ -146,6 +149,18 @@ fn may_cross_at_a_corner(profile: &[Curve]) -> Result<bool> {
         }
     }
     Ok(false)
+}
+
+/// Whether the curve with these control points ends where it starts and runs on there in the same
+/// direction, as a circle written as one B-spline does: its seam is no corner of the outline.
+fn closes_smoothly(points: &[Point3]) -> bool {
+    let [start, after, .., before, end] = points else {
+        return false;
+    };
+    let (out, back) = (*after - *start, *before - *end);
+    (*end - *start).length() <= ONE_CORNER
+        && out.dot(back) < 0.0
+        && out.cross(back).length() <= 1e-9 * out.length() * back.length()
 }
 
 #[cfg(test)]
@@ -192,6 +207,10 @@ mod tests {
             [bow, left, right]
         };
         assert!(!may_cross_at_a_corner(&closed([1.0, 2.0])).unwrap());
+        // one closed curve: its seam at (0, 0) runs straight on, then turns by a right angle
+        let loop_of = |last| cubic([[0.0, 0.0], [3.0, 0.0], last, [0.0, 0.0]]);
+        assert!(!may_cross_at_a_corner(&[loop_of([-3.0, 0.0])]).unwrap());
+        assert!(may_cross_at_a_corner(&[loop_of([0.0, 3.0])]).unwrap());
         assert!(may_cross_at_a_corner(&closed([0.01, -0.05])).unwrap());
         // parted, but turning within a hair of the corner
         assert!(may_cross_at_a_corner(&closed([-0.001, 0.003])).unwrap());
