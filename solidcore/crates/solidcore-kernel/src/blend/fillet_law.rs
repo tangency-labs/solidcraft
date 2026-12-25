@@ -135,6 +135,16 @@ pub struct FilletLaw {
     pub short_proof: bool,
     /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
     pub proof_work: Option<ProofWork>,
+    /// Not upstream: the law was fitted ([`Self::along_arc_length`]) along an edge whose round is
+    /// not built as one face yet: it keeps the fork's limit for a corner, without
+    /// [`slope_rounding`], and rounding in its slope divides the round as it always did (#39682).
+    ///
+    /// - A spline edge whose curvature jumps at a knot inside it. The balls' centres change speed
+    ///   there, so the round's surface has a joint, and as one face its sections can stop short
+    ///   of that joint. This does not put a corner at the knot itself.
+    /// - A closed edge, a cylinder's rim: where the law's slopes differ at its vertex one face
+    ///   does not close on itself, and a shell of one that does is refused.
+    pub divides_at_rounding: bool,
 }
 
 impl FilletLaw {
@@ -152,6 +162,7 @@ impl FilletLaw {
             keeps_parameter: false,
             short_proof: false,
             proof_work: None,
+            divides_at_rounding: false,
         }
     }
 
@@ -248,7 +259,9 @@ impl FilletLaw {
     /// length is refused, where the fork returns no corners. And a jump no larger than rounding
     /// makes between two spans as short as those beside the knot ([`slope_rounding`]) is no
     /// corner, where the fork takes every jump over `1e-12` as one: a smooth law fitted in short
-    /// pieces ([`Self::along_arc_length`]) got a corner at one joint in ten.
+    /// pieces ([`Self::along_arc_length`]) got a corner at one joint in ten. A law along a
+    /// closed edge, or one whose curvature jumps, keeps the fork's limit
+    /// ([`Self::divides_at_rounding`]).
     ///
     /// # Errors
     ///
@@ -339,8 +352,12 @@ impl FilletLaw {
                 return Err(defect(OP_CORNERS, ONE_DERIVATIVE));
             };
             let (radius, d_left, d_right) = (radius.x, left.x, right.x);
-            let rounding = slope_rounding(degree, radius, d_left, law_t - before)
-                + slope_rounding(degree, radius, d_right, after - law_t);
+            let rounding = if self.divides_at_rounding {
+                0.0
+            } else {
+                slope_rounding(degree, radius, d_left, law_t - before)
+                    + slope_rounding(degree, radius, d_right, after - law_t)
+            };
             if (d_left - d_right).abs()
                 <= EFF_ZERO * (1.0 + d_left.abs() + d_right.abs()) + rounding
             {
