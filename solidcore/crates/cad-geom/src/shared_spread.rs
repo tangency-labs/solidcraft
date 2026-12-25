@@ -8,11 +8,14 @@
 //! values' own parts are then all positive and add up, which a list of correlations cannot offer.
 
 /// The spread a value has of its own when `shared` are the parts of its standard deviation `sigma`
-/// that come from shared causes, in any sign. 0 where they make up all of it but for rounding.
-/// `None` when they are more than it, or a number is negative (`sigma`) or not finite.
+/// that come from shared causes, in any sign. `rounding` is how far `sigma` may be from the exact one:
+/// one taken from two sizes carries their rounding, which is large beside a narrow spread. 0 where
+/// the shared parts make up all of it but for rounding. `None` when they are more than it, or a
+/// number is negative (`sigma`, `rounding`) or not finite.
 #[must_use]
-pub fn own_spread(sigma: f64, shared: &[f64]) -> Option<f64> {
-    if !(sigma.is_finite() && sigma >= 0.0 && shared.iter().all(|s| s.is_finite())) {
+pub fn own_spread(sigma: f64, rounding: f64, shared: &[f64]) -> Option<f64> {
+    let numbers = sigma.is_finite() && rounding.is_finite() && shared.iter().all(|s| s.is_finite());
+    if !numbers || sigma < 0.0 || rounding < 0.0 {
         return None;
     }
     if sigma == 0.0 {
@@ -21,8 +24,10 @@ pub fn own_spread(sigma: f64, shared: &[f64]) -> Option<f64> {
     // As parts of `sigma`, so no square overflows or vanishes.
     let taken: f64 = shared.iter().map(|s| (s / sigma) * (s / sigma)).sum();
     let left = 1.0 - taken;
-    // The rounding of the numbers given, and of a square and an addition for each.
-    let rounding = 8.0 * (shared.len() as f64 + 1.0) * f64::EPSILON;
+    // The rounding of the numbers given, and of a square and an addition for each. An error in
+    // `sigma` counts twice in its square. Beyond a millionth it is no longer rounding to forgive.
+    let rounding =
+        8.0 * (shared.len() as f64 + 1.0) * f64::EPSILON + (2.0 * (rounding / sigma)).min(1e-6);
     if left < -rounding {
         None
     } else if left <= rounding {
@@ -51,7 +56,7 @@ mod tests {
     /// `A - B` is then `sqrt(3e-4)` wide, `A + B` `sqrt(3e-4 + 0.02^2)`.
     #[test]
     fn a_shared_cause_cancels_in_a_difference_and_adds_up_in_a_sum() {
-        let own = [0.02, 0.01].map(|sigma| own_spread(sigma, &[0.01]).unwrap());
+        let own = [0.02, 0.01].map(|sigma| own_spread(sigma, 0.0, &[0.01]).unwrap());
         assert!((own[0] - 3e-4_f64.sqrt()).abs() < 1e-16);
         assert_eq!(own[1], 0.0);
         let sum = |sign: f64| {
@@ -65,18 +70,29 @@ mod tests {
     /// 0.012 and 0.016 make up 0.02 (3, 4, 5) and leave nothing; a millionth more is too much.
     #[test]
     fn shared_parts_are_taken_out_of_the_whole() {
-        assert_eq!(own_spread(0.02, &[0.012, -0.016]), Some(0.0));
-        assert_eq!(own_spread(0.02, &[0.012, 0.016_001]), None);
-        assert_eq!(own_spread(0.3 / 3.0, &[0.1]), Some(0.0));
-        assert_eq!(own_spread(0.02, &[]), Some(0.02));
-        assert_eq!(own_spread(0.0, &[0.0]), Some(0.0));
-        assert_eq!(own_spread(0.0, &[1e-300]), None);
-        assert!((own_spread(5e200, &[3e200]).unwrap() / 4e200 - 1.0).abs() < 1e-15);
-        assert_eq!(own_spread(1e-300, &[1e300]), None);
-        for bad in [f64::NAN, f64::INFINITY] {
-            assert_eq!(own_spread(bad, &[]), None);
-            assert_eq!(own_spread(1.0, &[bad]), None);
+        assert_eq!(own_spread(0.02, 0.0, &[0.012, -0.016]), Some(0.0));
+        assert_eq!(own_spread(0.02, 0.0, &[0.012, 0.016_001]), None);
+        assert_eq!(own_spread(0.3 / 3.0, 0.0, &[0.1]), Some(0.0));
+        assert_eq!(own_spread(0.02, 0.0, &[]), Some(0.02));
+        assert_eq!(own_spread(0.0, 0.0, &[0.0]), Some(0.0));
+        assert_eq!(own_spread(0.0, 0.0, &[1e-300]), None);
+        assert!((own_spread(5e200, 0.0, &[3e200]).unwrap() / 4e200 - 1.0).abs() < 1e-15);
+        assert_eq!(own_spread(1e-300, 0.0, &[1e300]), None);
+        // 0.01 from sizes of 9.97 and 10.03, off by 2e-16: all of it may be shared, on either side.
+        let sigma = 0.5 * ((10.03 - 10.0) - (9.97 - 10.0)) / 3.0;
+        for sigma in [sigma, 0.02 - sigma] {
+            assert_eq!(own_spread(sigma, 3e-15, &[0.01]), Some(0.0), "{sigma}");
         }
-        assert_eq!(own_spread(-1.0, &[]), None);
+        assert_eq!(own_spread(sigma, 0.0, &[0.01]), None);
+        // However large the rounding is said to be, a part in a thousand is none.
+        assert_eq!(own_spread(1.0, 1.0, &[1.001]), None);
+        assert!(own_spread(1.0, 1.0, &[0.999]).unwrap() > 0.04);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(own_spread(1.0, bad, &[]), None);
+            assert_eq!(own_spread(bad, 0.0, &[]), None);
+            assert_eq!(own_spread(1.0, 0.0, &[bad]), None);
+        }
+        assert_eq!(own_spread(-1.0, 0.0, &[]), None);
+        assert_eq!(own_spread(1.0, -1.0, &[]), None);
     }
 }

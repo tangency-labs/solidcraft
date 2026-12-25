@@ -525,7 +525,9 @@ pub struct StudyPlanning {
     pub allowance: f64,
     /// The prediction's mean with the allowance to each side.
     pub range: StudyRange,
-    /// Whether this range is wider than the worst case, which is then the better number to plan with.
+    /// Whether this range is wider than the worst case. That is then the better number to plan with as
+    /// long as the parts keep to their limits; the worst case does not bound the parts that
+    /// `outside_limits` counts.
     pub wider_than_worst_case: bool,
 }
 

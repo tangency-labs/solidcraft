@@ -19,7 +19,9 @@ pub struct Planning {
     /// The spread's mean, with the allowance to each side. The mean's own range, from drift and from
     /// variables known only by their limits, is not widened by the factor.
     pub range: Range,
-    /// The range is wider than the worst case, which is then the better number to plan with.
+    /// The range is wider than the worst case, which is then the better number to plan with as long
+    /// as the parts keep to their limits. [`Spread::outside_limits`](super::Spread::outside_limits)
+    /// says how many a process makes that do not, and those the worst case does not bound.
     pub wider_than_worst_case: bool,
 }
 

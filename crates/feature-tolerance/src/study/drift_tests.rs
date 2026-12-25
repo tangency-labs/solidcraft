@@ -159,3 +159,30 @@ fn parts_outside_their_limits_are_counted_at_the_worse_end() {
         assert!((below - share).abs() < 1e-9 && (above - share).abs() < 1e-9, "{drift:?}: {below}, {above}");
     }
 }
+
+/// All of the limits as drift puts the mean on either limit, and every part with it. The middle of
+/// -0.05 and 0.6 less half their width is -0.05 only but for rounding.
+#[test]
+fn a_part_on_its_limit_is_not_outside() {
+    for (nominal, lower, upper) in [(0.0, -0.05, 0.6), (0.0, -0.6, 0.05), (30.0, -0.05, 0.6)] {
+        let mut variable = Variable::new("Pin", nominal, Limits { lower, upper });
+        variable.drift = Drift::Share(1.0);
+        assert_eq!(variable.spread().unwrap().unwrap().outside_limits, Some((0.0, 0.0)), "{nominal} {lower} {upper}");
+    }
+}
+
+/// Twice the housing less 1.5 inserts: drifts of 0.1 and 0.2 add 0.2 and 0.3 to each side, the spreads of
+/// 0.1 and 0.4 / 3 become 0.2 each, and three times `0.2 sqrt 2` is 0.848528. The mean is 60 - 44.4.
+#[test]
+fn a_drift_counts_by_its_factor() {
+    let mut study = gap([Drift::Limit(0.1), Drift::Limit(0.2)]);
+    let terms = vec![Term { variable: 0, coefficient: 2.0 }, Term { variable: 1, coefficient: -1.5 }];
+    study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+    let spread = result(&study).spread.unwrap();
+    close(spread.drift, 0.5);
+    close(spread.sigma, 0.08_f64.sqrt());
+    close(spread.mean.min, 15.1);
+    close(spread.mean.max, 16.1);
+    close(spread.range.min, 15.1 - 0.72_f64.sqrt());
+    close(spread.range.max, 16.1 + 0.72_f64.sqrt());
+}

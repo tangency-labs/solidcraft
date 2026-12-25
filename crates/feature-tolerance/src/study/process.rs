@@ -110,6 +110,9 @@ pub struct Spread {
     pub drift: f64,
     /// The standard deviation around the mean, wherever that is.
     pub sigma: f64,
+    /// How far `sigma` may be from the exact one. Taken from limits it carries the rounding of the
+    /// sizes: 10.03 less 10 is not quite 0.03.
+    pub sigma_rounding: f64,
     /// The smallest and the largest size made, when there are any.
     pub ends: Option<Range>,
     /// The process was assumed from the limits.
@@ -176,21 +179,31 @@ impl Variable {
         }
         let outside_limits = if kind == ProcessKind::Normal {
             let made = |mean: f64| Normal::new(mean, sigma).map_err(|_| ProcessRefusal::Overflow);
-            // A part on its limit keeps it, also where adding up the size rounded.
-            let room = |limit: f64| 2.0 * f64::EPSILON * (limit.abs() + self.nominal.abs());
+            // A part on its limit keeps it, also where rounding moves the size: the mean and the
+            // drift are taken from both limits.
+            let room = 2.0 * f64::EPSILON * limits.min.abs() + 2.0 * f64::EPSILON * limits.max.abs() + 2.0 * f64::EPSILON * self.nominal.abs();
             // Each with the mean at its worse end.
-            Some((made(mean - split.mean)?.below(limits.min - room(limits.min)), made(mean + split.mean)?.above(limits.max + room(limits.max))))
+            Some((made(mean - split.mean)?.below(limits.min - room), made(mean + split.mean)?.above(limits.max + room)))
         } else {
             None
         };
         if !mean.is_finite() {
             return Err(ProcessRefusal::Overflow);
         }
+        let from_width = !matches!(self.process, Process::Normal { width: NormalWidth::StdDev(_), .. } | Process::Bounded { .. });
+        let sigma_rounding = if from_width && half > 0.0 {
+            // Each on its own, so that large sizes don't overflow.
+            let sizes: f64 = [self.nominal, self.limits.lower, self.limits.upper].iter().map(|v| f64::EPSILON * v.abs()).sum();
+            sigma * (sizes / half).min(1.0)
+        } else {
+            0.0
+        };
         Ok(Some(Spread {
             kind,
             mean,
             drift: split.mean,
             sigma,
+            sigma_rounding,
             ends,
             from_limits: matches!(self.process, Process::FromLimits { .. }),
             outside_limits,

@@ -102,11 +102,11 @@ impl<'a> Shared<'a> {
             for (item, acts) in effect.acts_on.iter().enumerate() {
                 let Some(variable) = study.variables.get(acts.variable) else { continue };
                 // The variables were checked, so there is a spread.
-                let sigma = variable.spread().ok().flatten().map_or(0.0, |s| s.sigma);
+                let (sigma, rounding) = variable.spread().ok().flatten().map_or((0.0, 0.0), |s| (s.sigma, s.sigma_rounding));
                 let parts = parts.entry(acts.variable).or_default();
                 parts.push(acts.factor * effect.std_dev);
-                let left =
-                    own_spread(sigma, parts).ok_or_else(|| refused(SharedEffectRefusal::TooLarge { item, variable: variable.name.clone() }))?;
+                let left = own_spread(sigma, rounding, parts)
+                    .ok_or_else(|| refused(SharedEffectRefusal::TooLarge { item, variable: variable.name.clone() }))?;
                 own.insert(acts.variable, left);
             }
         }

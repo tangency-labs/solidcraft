@@ -163,8 +163,10 @@ Known production has a spread of its own, which the limits do not divide; give `
 `planning_factor` (1 to 10) is a margin from experience, not a statement about parts. It adds a
 `planning` range to each measure with a prediction, that many times 3σ beyond the mean. For the gap, a
 factor of 1.5 turns 0.5 mm into an `allowance` of 0.75 mm, from -0.35 to 1.15 mm. That is wider than the
-worst case of -0.3 to 1.1 mm, so `wider_than_worst_case` is true and the worst case is the better
-number. No failure rate reads the factor, and it does not widen a drift.
+worst case of -0.3 to 1.1 mm, so `wider_than_worst_case` is true. The worst case is then the better
+number, as long as the parts keep to their limits. It does not bound the parts that `outside_limits`
+counts: with limits of ±0.01 mm and a standard deviation of 0.02 mm, 62 % are outside. No failure rate
+reads the factor, and it does not widen a drift.
 
 ## Simulating assemblies
 
