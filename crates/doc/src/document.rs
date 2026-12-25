@@ -1944,6 +1944,8 @@ pub enum FeatureKind {
     /// Alternating rectangular cuts in the intersection of two crossing rectangular blocks.
     FingerJoint {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         count: usize,
         #[walk(length = "Clearance")]
         clearance: Expr,
@@ -7169,7 +7171,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => !body_features.is_empty(),
             FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
             FeatureKind::Extrude { target_features, .. }
             | FeatureKind::Revolve { target_features, .. }
@@ -7215,7 +7218,8 @@ impl FeatureKind {
             | FeatureKind::Remove { body_features, .. }
             | FeatureKind::Align { body_features, .. }
             | FeatureKind::BoundingSolid { body_features, .. }
-            | FeatureKind::Stitch { body_features, .. } => body_features.clone(),
+            | FeatureKind::Stitch { body_features, .. }
+            | FeatureKind::FingerJoint { body_features, .. } => body_features.clone(),
             FeatureKind::Thicken { body_features, target_features, .. } => {
                 let mut ids = body_features.clone();
                 for id in target_features {

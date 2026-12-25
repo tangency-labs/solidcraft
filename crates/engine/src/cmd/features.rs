@@ -5080,8 +5080,9 @@ pub(crate) fn move_matrix_params(p: &Value) -> Result<Option<Value>> {
 
 fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "solid.finger_joint";
+    let body_features = feature_body_refs(s, p, "body_features", cmd)?;
     let bodies = match p.get("bodies") {
-        None | Some(Value::Null) => s
+        None | Some(Value::Null) if body_features.is_empty() => s
             .selection
             .iter()
             .filter_map(|selection| match selection {
@@ -5089,14 +5090,16 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => None,
             })
             .collect(),
+        None | Some(Value::Null) => Vec::new(),
         Some(_) => string_list(cmd, p, "bodies")?,
     };
-    if bodies.len() < 2 || bodies.len() > solidcraft_doc::MAX_FINGER_JOINT_BODIES {
-        return Err(bad(cmd, format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES)));
-    }
     let mut seen = std::collections::BTreeSet::new();
     if bodies.iter().any(|name| !seen.insert(name)) {
         return Err(bad(cmd, "`bodies` must not repeat a body"));
+    }
+    let resolved = if body_features.is_empty() { bodies.clone() } else { resolved_body_names(s, &bodies, &body_features) };
+    if resolved.len() < 2 || resolved.len() > solidcraft_doc::MAX_FINGER_JOINT_BODIES {
+        return Err(bad(cmd, format!("`bodies` must name 2 to {} different bodies", solidcraft_doc::MAX_FINGER_JOINT_BODIES)));
     }
     let count = match p.get("count") {
         None | Some(Value::Null) => 3,
@@ -5107,7 +5110,7 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(cmd, "`count` must be an integer from 1 to 64"))?,
     };
     let state = s.model.state();
-    for name in &bodies {
+    for name in &resolved {
         let body = state.body(name).ok_or_else(|| bad(cmd, format!("body `{name}` does not exist")))?;
         if s.doc.model_body_component(body) != s.active_component {
             return Err(bad(cmd, format!("body `{name}` does not belong to the active component")));
@@ -5133,7 +5136,11 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(value)) => *value,
         Some(_) => return Err(bad(cmd, "`inverted` must be true or false")),
     };
-    add_feature(s, p, FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), count, clearance, inverted, edge_offset })
+    add_feature(
+        s,
+        p,
+        FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), body_features, count, clearance, inverted, edge_offset },
+    )
 }
 
 /// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes

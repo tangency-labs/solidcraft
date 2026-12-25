@@ -1770,7 +1770,7 @@ impl Dialog {
             }
             "solid.finger_joint" => Dialog::new(
                 Kind::FingerJoint { count: "3".into(), clearance: length_default(s, "0"), inverted: false, edge_offset: length_default(s, "0") },
-                vec![SelInput::new("ui.finger_joint_bodies", BODIES, true)],
+                vec![SelInput::new("ui.finger_joint_bodies", selection::BODY_OR_FEATURE, true)],
             ),
             // The path is a sketch's curves or a body's edges, with Tangent Chain (#16084).
             "solid.pipe" => {
@@ -13527,13 +13527,21 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("solid.combine", p)
         }
         Kind::FingerJoint { count, clearance, inverted, edge_offset } => {
-            let bodies = sels(d, 0).body_names();
-            if bodies.len() < 2 || bodies.len() > solidcraft_engine::doc::MAX_FINGER_JOINT_BODIES {
-                return Err(tr!("ui.finger_joint_select_bodies").into());
-            }
+            let items = sels(d, 0);
+            let bodies = items.body_names();
+            let features = sel_feature_ids(items);
             let mut seen = std::collections::BTreeSet::new();
             if bodies.iter().any(|name| !seen.insert(name)) {
                 return Err(tr!("ui.finger_joint_select_different").into());
+            }
+            let total = if features.is_empty() {
+                bodies.len()
+            } else {
+                let st = app.session.model.state();
+                resolve_sel_body_names(&app.session.doc, &st, items).len()
+            };
+            if total < 2 || total > solidcraft_engine::doc::MAX_FINGER_JOINT_BODIES {
+                return Err(tr!("ui.finger_joint_select_bodies").into());
             }
             let count = count
                 .trim()
@@ -13545,10 +13553,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 return Err(tr!("ui.finger_joint_enter_clearance").into());
             }
             let edge_offset = if edge_offset.trim().is_empty() { Value::Null } else { json!(edge_offset) };
-            (
-                "solid.finger_joint",
-                json!({"bodies": bodies, "count": count, "clearance": clearance, "inverted": inverted, "edge_offset": edge_offset}),
-            )
+            let mut p = json!({"count": count, "clearance": clearance, "inverted": inverted, "edge_offset": edge_offset});
+            put_bodies_and_features(&mut p, items, "bodies", "body_features", None);
+            ("solid.finger_joint", p)
         }
         Kind::EditParam { name, expr } => ("parameters.change", json!({"name": name, "expression": expr})),
         Kind::Rename { feature, name } => ("timeline.rename", json!({"feature": feature, "name": name})),
@@ -16537,7 +16544,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::FingerJoint { bodies, count, clearance, inverted, edge_offset } => {
+        FeatureKind::FingerJoint { bodies, body_features, count, clearance, inverted, edge_offset } => {
             let mut d = Dialog::new(
                 Kind::FingerJoint {
                     count: count.to_string(),
@@ -16545,10 +16552,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inverted: *inverted,
                     edge_offset: edge_offset.as_ref().map_or_else(|| length_default(s, "0"), |value| crate::length_input::stored(&s.doc, value)),
                 },
-                vec![SelInput::new("ui.finger_joint_bodies", BODIES, true)],
+                vec![SelInput::new("ui.finger_joint_bodies", selection::BODY_OR_FEATURE, true)],
             );
             if let Some(input) = d.inputs.first_mut() {
-                input.items = bodies.iter().map(|body| Sel::Body { name: body.to_string() }).collect();
+                input.items = body_and_feature_sels(bodies, body_features);
             }
             d
         }
