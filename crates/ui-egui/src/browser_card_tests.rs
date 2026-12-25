@@ -3521,6 +3521,40 @@ fn the_browser_menu_folds_and_opens_the_whole_tree() {
     assert!(crate::browser::is_open(&h.app, "c0/bodies", false), "opened");
 }
 
+/// #35493: the ⋯ menu's Collapse All folds the Annotations folder, its plane and its Notes
+/// sub-folder, and the Named Selections and Exploded Views folders; Expand All opens them again.
+#[test]
+fn the_browser_menu_folds_annotations_named_selections_and_exploded_views() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("Left", 0), ("Right", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name})).unwrap();
+        h.app.run("component.activate", json!({"component":0})).unwrap();
+    }
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "On the plane", "plane": plane})).unwrap();
+    h.app.run("note.add", json!({"anchor": [0, 0, 0], "text": "Loose"})).unwrap();
+    h.app.run("named_selection.save", json!({"name": "Left side", "items": [{"type": "body", "name": "Left"}]})).unwrap();
+    h.app.run("explode.create", json!({"name": "Apart", "scale": 1})).unwrap();
+    h.settle();
+    let plane_key = format!("annotation_plane:{plane}");
+    let keys = ["c0/annotations", plane_key.as_str(), "c0/annotations/notes", "namedselections", "explodedviews"];
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "{key} starts open");
+    }
+    crate::browser::menu_action(&mut h.app, "collapse-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(!crate::browser::is_open(&h.app, key, true), "Collapse All folds {key}");
+    }
+    crate::browser::menu_action(&mut h.app, "expand-all").unwrap();
+    h.settle();
+    for key in keys {
+        assert!(crate::browser::is_open(&h.app, key, true), "Expand All opens {key}");
+    }
+}
+
 #[test]
 fn the_browser_menu_expand_visible_opens_visible_and_closes_hidden_and_metadata_rows() {
     let mut h = Harness::new();
