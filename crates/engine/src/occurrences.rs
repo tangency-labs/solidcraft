@@ -572,8 +572,8 @@ impl Session {
             }
         }
         // The saved display states forget them too, or applying one hides a later body given one
-        // of their names. The delete's undo step keeps what they held. Their looks stay, as the
-        // design's own looks do.
+        // of their names. The delete's undo step keeps what they held. Their looks go where the
+        // design's own do (`Document::forget_bodies`).
         let holds = |v: &crate::Visibility| v.hidden_bodies.iter().chain(v.opacity.bodies().keys()).any(|n| gone.contains(n));
         if self.doc.display_states.iter().chain(self.doc.config_display_states.values().flatten()).any(|d| holds(&d.snapshot.visibility)) {
             let doc = self.doc_mut();

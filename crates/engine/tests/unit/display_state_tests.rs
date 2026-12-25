@@ -696,6 +696,46 @@ fn a_state_does_not_hide_a_new_body_that_takes_a_deleted_name() {
     assert!(s.body_visible("A"), "the new A was not there when the state was saved");
 }
 
+/// Deleting the feature that made a body drops the look a saved state keeps for it, as it drops
+/// the design's own: a later body given the name is not painted by the state. Undo brings it back.
+#[test]
+fn a_state_does_not_paint_a_new_body_that_takes_a_deleted_name() {
+    let mut s = Session::default();
+    let boxed = |s: &mut Session, x: i32, name: &str| {
+        s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        s.doc.features.last().unwrap().id
+    };
+    boxed(&mut s, 0, "Keep");
+    let a = boxed(&mut s, 10, "A");
+    s.execute("config.row", &json!({"name": "Row"})).unwrap();
+    s.execute("config.activate", &json!({"row": "Row"})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Keep", "A"], "color": "#ff0000"})).unwrap();
+    s.execute("appearance.assign", &json!({"body": "A", "faces": [[11, 1, 2]], "color": "#00ff00"})).unwrap();
+    s.execute("display.save", &json!({"name": "Red"})).unwrap();
+    s.execute("display.save", &json!({"name": "Own", "scope": "configuration"})).unwrap();
+    let painted = |s: &Session| {
+        let states = s.doc.display_states.iter().chain(s.doc.config_display_states.values().flatten());
+        states
+            .map(|d| d.appearances.as_ref().unwrap())
+            .map(|l| (l.bodies.keys().cloned().collect::<Vec<_>>(), l.faces.iter().map(|f| f.body.clone()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>()
+    };
+    let both = (vec!["A".to_string(), "Keep".to_string()], vec!["A".to_string()]);
+    let kept = (vec!["Keep".to_string()], vec![]);
+    assert_eq!(painted(&s), vec![both.clone(); 2]);
+
+    s.execute("timeline.delete", &json!({"features": [a]})).unwrap();
+    assert_eq!(painted(&s), vec![kept.clone(); 2], "the states forget the deleted body's looks, and no other");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(painted(&s), vec![both; 2], "undo brings them back");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    boxed(&mut s, 20, "A");
+    s.execute("display.apply", &json!({"state": "Red"})).unwrap();
+    assert!(!s.doc.appearances.bodies.contains_key("A"), "the new A was not there when the state was saved");
+    assert!(s.doc.appearances.bodies.contains_key("Keep"));
+}
+
 /// A component placed twice: a state that hides a body in both placements follows a rename of
 /// the body in each placement, once, and does not hide another body that takes the old name.
 #[test]

@@ -10668,6 +10668,14 @@ fn display_states_follow_a_batch_rename_of_a_cycle() {
     doc.display_states.push(state(&["A", "Z"]));
     doc.rename_body_keys("A", "Z");
     assert_eq!(doc.display_states[0].snapshot.visibility.hidden_bodies, vec!["Z".to_string()]);
+
+    // Its stale looks go too: Z had none of its own when the state was saved.
+    let mut doc = Document::new("stale look");
+    doc.display_states.push(state(&[]));
+    doc.rename_body_keys("Z", "A");
+    let looks = doc.display_states[0].appearances.as_ref().unwrap();
+    assert_eq!(looks.bodies.keys().collect::<Vec<_>>(), ["B", "C"]);
+    assert_eq!(looks.faces.iter().map(|f| f.body.as_str()).collect::<Vec<_>>(), ["B"]);
 }
 
 /// When the exact solve behind the copied-edge check fails, the mirrored chamfer is still blended,

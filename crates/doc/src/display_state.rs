@@ -171,12 +171,16 @@ impl NamedDisplayState {
             // Take every renamed body's look out first, then put them back under the new names:
             // a look must not land on a name whose own look has not moved yet.
             let moved: Vec<(String, _)> = names.iter().filter_map(|(old, new)| looks.bodies.remove(old).map(|look| (new.clone(), look))).collect();
+            // A stale look on a new name goes, as a stale hide does.
+            looks.bodies.retain(|name, _| !destinations.contains(name));
             looks.bodies.extend(moved);
-            for face in &mut looks.faces {
-                if let Some(new) = names.get(&face.body) {
+            looks.faces.retain_mut(|face| match names.get(&face.body) {
+                Some(new) => {
                     face.body = new.clone();
+                    true
                 }
-            }
+                None => !destinations.contains(&face.body),
+            });
         }
     }
 }
