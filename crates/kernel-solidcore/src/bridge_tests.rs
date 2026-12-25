@@ -1165,6 +1165,95 @@ fn a_blend_that_cuts_across_the_ends_of_two_narrow_slots_is_left_apart_not_refus
 }
 
 #[test]
+fn a_blend_that_does_not_close_is_made_of_the_plain_fit_in_every_validation_mode() {
+    use crate::validation::{Validation, check_kept, detach_kept, validating_recorded};
+    // A slot 40 x 2 across one of 40 x 20, 5 above it. Sewn to them, the fit nearest the rims leaves
+    // three shells. The plain one makes one solid, of 10105.383892 mm³ in 0.70.0.
+    let ((low, rim_low), (high, rim_high)) = (slot(10.0, 10.0, true, 0.0, 10.0), slot(1.0, 19.0, false, 15.0, 15.0));
+    let blend = |stitch: bool| blend_between(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41, stitch).unwrap();
+    let (_, plain_gap) = plain_blend(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41).unwrap();
+    assert!(plain_gap > 0.1 && blend(false).1 < BLEND_FIT, "not sewn, the nearest fit is kept");
+    let one_solid = |(made, gap): &(Body, f64), when: &str| {
+        assert_eq!(*gap, plain_gap, "{when}: the gap of the fit that was sewn");
+        assert!(made.is_manifold_solid().unwrap(), "{when}: one closed solid");
+        let volume = crate::measure(made).unwrap().volume;
+        assert!((volume - 10105.383892).abs() < 1e-3, "{when}: {volume}");
+        detach_kept(made).run().unwrap_or_else(|e| panic!("{when}: {e}"));
+        check_kept(made).unwrap_or_else(|e| panic!("{when}: {e}"));
+    };
+    one_solid(&blend(true), "called directly");
+    for (mode, record) in [(Validation::EachFeature, false), (Validation::EachStep, false), (Validation::Off, false), (Validation::Off, true)] {
+        let when = format!("{mode:?}, recorded {record}");
+        let (made, recorded) = validating_recorded(mode, record, || blend(true));
+        assert_eq!(recorded.deferred, record || mode == Validation::EachFeature, "{when}: whether a check is left to the feature's end");
+        one_solid(&made, &when);
+    }
+}
+
+#[test]
+fn of_the_ways_to_sew_a_blend_the_first_that_comes_out_best_is_kept() {
+    // Those of 10 and more come out open, those of 20 and more closed; 30 and more are refused by
+    // the check.
+    let judge = |made: &u8, best: Option<Sewn>| -> Result<Option<Sewn>> {
+        let came = [Sewn::Unmeasured, Sewn::Open, Sewn::Closed].get(usize::from(*made / 10)).copied();
+        let came = came.ok_or_else(|| KernelError::Failed("SMLib stitch: refused".into()))?;
+        Ok(Some(came).filter(|came| best.is_none_or(|best| *came > best)))
+    };
+    let tried = std::cell::Cell::new(0);
+    let sewn = |made: u8| {
+        let tried = &tried;
+        move || -> Result<Option<u8>> {
+            tried.set(tried.get() + 1);
+            Ok(Some(made))
+        }
+    };
+    let failed = || -> Result<Option<u8>> { Err(KernelError::Failed("bridge: sample".into())) };
+    let same = || -> Result<Option<u8>> { Ok(None) };
+    let kept = |tries: &[&dyn Fn() -> Result<Option<u8>>], enough: Sewn| {
+        tried.set(0);
+        (best_sewn(tries, enough, judge).unwrap(), tried.get())
+    };
+    assert_eq!(kept(&[&sewn(21), &sewn(22), &sewn(23)], Sewn::Closed), (Some(21), 1), "closed: nothing else is tried");
+    assert_eq!(kept(&[&sewn(11), &sewn(12), &sewn(23)], Sewn::Closed), (Some(23), 3), "the one that closes");
+    assert_eq!(kept(&[&sewn(11), &sewn(12), &sewn(13)], Sewn::Closed), (Some(11), 3), "none closes: the first");
+    assert_eq!(kept(&[&sewn(1), &sewn(12), &sewn(3)], Sewn::Closed), (Some(12), 3), "the one that can be measured");
+    assert_eq!(kept(&[&sewn(11), &sewn(22), &sewn(23)], Sewn::Open), (Some(11), 1), "open is enough");
+    assert_eq!(kept(&[&sewn(31), &same, &sewn(13)], Sewn::Open), (Some(13), 2), "the first is refused by the check");
+    assert_eq!(kept(&[&failed, &sewn(12), &failed], Sewn::Closed), (Some(12), 1), "the others don't build");
+    assert_eq!(kept(&[&sewn(31), &failed, &same], Sewn::Closed), (None, 1), "none passes");
+}
+
+#[test]
+fn a_cancelled_sewing_of_a_blend_ends_with_the_stitch_under_way() {
+    let ((low, rim_low), (high, rim_high)) = (slot(1.0, 39.0, true, 0.0, 10.0), slot(1.5, 38.5, true, 15.0, 15.0));
+    let fit = || plain_blend(&low, &rim_low, &high, &rim_high, [Continuity::G0; 2], [0.0; 2], None, None, 41);
+    // Cancelled as the evaluation cancels (the kernel's stop) and as solidcore's own calls are.
+    for own in [false, true] {
+        let (stop, token) = (solidcraft_smlib::stop::Stop::new(), solidcore_ops::cancel::CancelToken::new());
+        let (stitches, plain) = (std::cell::Cell::new(0), std::cell::Cell::new(false));
+        let sew = || {
+            let plain = || {
+                plain.set(true);
+                fit()
+            };
+            sew_blend((&low, &rim_low), (&high, &rim_high), fit().unwrap(), plain, |bodies, tol| {
+                stitches.set(stitches.get() + 1);
+                let sewn = crate::stitch(bodies, tol);
+                if own {
+                    token.cancel()
+                } else {
+                    stop.stop()
+                }
+                sewn
+            })
+        };
+        let ended = if own { solidcore_ops::cancel::within(&token, sew) } else { stop.within(sew) };
+        assert!(ended.is_err(), "own {own}: cancelled");
+        assert_eq!((stitches.get(), plain.get()), (1, false), "own {own}: nothing else is sewn or fitted");
+    }
+}
+
+#[test]
 fn a_blend_keeps_the_first_fit_that_passes_its_check() {
     // Fits of 10 and more fail SMLib's check, those of 20 and more fold or stray from the chains.
     let judge = |made: &u8| -> Result<Fit> { Ok([Fit::Passes, Fit::OnItsChains, Fit::Poor].into_iter().nth(usize::from(*made / 10)).unwrap()) };

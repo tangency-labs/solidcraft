@@ -30,6 +30,7 @@ use crate::body::Body;
 use crate::continuity_order::Construction;
 pub use crate::continuity_order::Continuity;
 use crate::surfaces::Chain;
+use crate::validation::Candidate;
 use crate::{KernelError, Result};
 
 pub use solidcraft_kernel_api::op_values::Frame;
@@ -1249,6 +1250,11 @@ const PEAK_READ: f64 = 0.7;
 /// The thirds taken off the stretch round a sample to find its peak: to 1/25 of the stretch.
 const PEAK_THIRDS: usize = 8;
 
+/// Whether the work is cancelled: by the evaluation's token, or by one over solidcore's calls alone.
+fn cancelled() -> bool {
+    crate::watch::stopped() || solidcore_ops::cancel::is_cancelled()
+}
+
 /// How far the bridge boundary lies from `line`, the chain it was built on, at a fraction along it.
 /// The first boundary runs at `v0`, the second (`at_end`) at `v1`.
 fn boundary_off<'a>(made: &Body, line: &'a ChainLine, at_end: bool) -> Result<impl Fn(f64) -> Result<f64> + use<'a>> {
@@ -1295,23 +1301,64 @@ fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool, params: &[f64]) -> 
     Ok(worst)
 }
 
+/// How a blend sewn to its bodies came out, worst first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Sewn {
+    /// Open, and SMLib cannot measure it.
+    Unmeasured,
+    Open,
+    Closed,
+}
+
+/// The first of the best that `tries` make, by `judge`: how one came out, where it passes and
+/// comes out better than the best before it. A try as good as `enough` is the last. One that is
+/// refused is passed over; a cancelled one ends this. `None` where none passes.
+fn best_sewn<T>(
+    tries: &[&dyn Fn() -> Result<Option<T>>],
+    enough: Sewn,
+    judge: impl Fn(&T, Option<Sewn>) -> Result<Option<Sewn>>,
+) -> Result<Option<T>> {
+    let mut best: Option<(Sewn, T)> = None;
+    for attempt in tries {
+        let better = attempt().and_then(|made| {
+            let Some(made) = made else { return Ok(None) };
+            Ok(judge(&made, best.as_ref().map(|(came, _)| *came))?.map(|came| (came, made)))
+        });
+        if cancelled() {
+            return Err(better.err().unwrap_or_else(|| crate::watch::cancelled_error("blend")));
+        }
+        if let Ok(Some((came, made))) = better {
+            best = Some((came, made));
+            if came >= enough {
+                break;
+            }
+        }
+    }
+    Ok(best.map(|(_, made)| made))
+}
+
 /// `blend`, at most `gap` off the edges `picks_a` of `a` and `picks_b` of `b` it was built between,
-/// sewn to both by `stitch` (bodies and a tolerance): within the gap and a twentieth. SMLib's check
-/// refuses some blends 0.01 mm and more off their edges sewn that way. Those are sewn within the
-/// largest of 257 even readings of the gap instead, up to a quarter short of its peak, where Stitch
-/// sews less of their edges or leaves them apart.
+/// sewn to both by `stitch` (bodies and a tolerance), with the gap of the fit that was kept. Three
+/// ways are tried, each within a twentieth over: the blend within its gap; the blend within the
+/// largest of 257 even readings of the gap, up to a quarter short of its peak, where Stitch sews
+/// less of its edges or leaves them apart; and the plain fit `plain` gives ([`plain_blend`], with
+/// its gap) within its even reading. Kept is the first that closes, else the first that can be
+/// measured, else the first, of those the check at a feature's end passes: that check, in whatever
+/// mode the caller runs ([`crate::validation::Candidate`]). Where it passes none, the plain fit is
+/// sewn as [`crate::stitch`] alone would, its check the caller's.
 ///
 /// # Errors
-/// The kernel's refusal, where it refuses both.
+/// The kernel's refusal of the last; the cancellation of a cancelled run.
 pub fn sew_blend(
     (a, picks_a): (&Body, &[Vec3]),
     (b, picks_b): (&Body, &[Vec3]),
-    blend: &Body,
-    gap: f64,
+    (blend, gap): (Body, f64),
+    plain: impl Fn() -> Result<(Body, f64)>,
     stitch: impl Fn(&[&Body], f64) -> Result<Body>,
-) -> Result<Body> {
-    let sew = |gap: f64| stitch(&[a, b, blend], gap * 1.05 + 1e-9);
-    let even_reading = || -> Result<f64> {
+) -> Result<(Body, f64)> {
+    let sew = |blend: &Body, within: f64| stitch(&[a, b, blend], within * 1.05 + 1e-9);
+    let sewn = |blend: &Body, within: f64, gap: f64| -> Result<Option<(Candidate, f64)>> { Ok(Some((Candidate::of(|| sew(blend, within))?, gap))) };
+    let even_reading = |blend: &Body| -> Result<f64> {
         let mut read = 0.0_f64;
         for (body, picks, at_end) in [(a, picks_a, false), (b, picks_b, true)] {
             let line = ChainLine::of(body, &chain(body, picks)?)?;
@@ -1322,13 +1369,42 @@ pub fn sew_blend(
         }
         Ok(read)
     };
-    match sew(gap) {
-        Err(refusal) if !solidcore_ops::cancel::is_cancelled() => match even_reading() {
-            Ok(read) if read < gap => sew(read),
-            _ => Err(refusal),
-        },
-        sewn => sewn,
+    let plain_fit = std::cell::OnceCell::new();
+    let plain = || {
+        let built = plain_fit.get_or_init(|| plain().and_then(|(made, gap)| Ok((even_reading(&made)?, made, gap))));
+        built.as_ref().map_err(Clone::clone)
+    };
+    let within_peak = || sewn(&blend, gap, gap);
+    let within_even = || {
+        let read = even_reading(&blend)?;
+        if read < gap { sewn(&blend, read, gap) } else { Ok(None) }
+    };
+    let as_plain = || {
+        let (read, made, gap) = plain()?;
+        if made.record() == blend.record() { Ok(None) } else { sewn(made, *read, *gap) }
+    };
+    // A blend between open chains has free sides, which only free edges of the bodies can close.
+    let (surf, [[u0, u1], [v0, _]]) = the_face(&blend)?;
+    let round = surf.point([u0, v0]) == surf.point([u1, v0]);
+    let enough = if round || a.is_surface() || b.is_surface() { Sewn::Closed } else { Sewn::Open };
+    let judge = |(sewn, _): &(Candidate, f64), best: Option<Sewn>| -> Result<Option<Sewn>> {
+        let closed = !sewn.body.is_surface();
+        if !closed && best >= Some(Sewn::Open) {
+            return Ok(None);
+        }
+        sewn.passes()?;
+        let came = match closed {
+            true => Sewn::Closed,
+            false if crate::measure_mass(&sewn.body).is_ok() => Sewn::Open,
+            false => Sewn::Unmeasured,
+        };
+        Ok(Some(came).filter(|came| best.is_none_or(|best| *came > best)))
+    };
+    if let Some((sewn, gap)) = best_sewn(&[&within_peak, &within_even, &as_plain], enough, judge)? {
+        return Ok((sewn.kept(), gap));
     }
+    let (read, made, gap) = plain()?;
+    Ok((sew(made, *read)?, *gap))
 }
 
 /// The least part of a side's leave direction its face's tangent plane must hold (the sine of
@@ -1490,13 +1566,14 @@ const PAIRING_SAMPLES: usize = 2049;
 /// (a point on each chain) when given, otherwise the pairing that keeps the blend from twisting; a
 /// closed chain does not blend to an open one. `align` sets the direction each side leaves in
 /// instead (points in world space, projected into the face); `crown` how full each side is;
-/// `stitch` sews the blend to its two bodies where their
-/// boundaries meet ([`sew_blend`]). The reply's `gap`, if any, is the largest distance found from the blend
-/// boundaries to the input chains ([`boundary_gap`]). A blend whose boundary strays more than
-/// [`BLEND_FIT`] from its chains at `samples` even stations is rebuilt on more along the same
-/// pairing, up to [`MAX_REFINED_STATIONS`]: between chains paired square they bunch where the
-/// chains or their faces turn and thin out gradually either side (`station_fractions`), with one
-/// on every joint between a chain's edges, where the face may change how it bends (`with_breaks`).
+/// `stitch` sews the blend to its two bodies where their boundaries meet, or the plainest of those
+/// fits ([`plain_blend`]) where only that one closes or passes ([`sew_blend`]). The reply's `gap`,
+/// if any, is the largest distance found from the blend boundaries to the input chains
+/// ([`boundary_gap`]). A blend whose boundary strays more than [`BLEND_FIT`] from its chains at
+/// `samples` even stations is rebuilt on more along the same pairing, up to
+/// [`MAX_REFINED_STATIONS`]: between chains paired square they bunch where the chains or their
+/// faces turn and thin out gradually either side (`station_fractions`), with one on every joint
+/// between a chain's edges, where the face may change how it bends (`with_breaks`).
 #[allow(clippy::too_many_arguments)]
 pub fn blend_between(
     a: &Body,
@@ -1510,6 +1587,45 @@ pub fn blend_between(
     samples: usize,
     stitch: bool,
 ) -> Result<(Body, f64)> {
+    let fitted = fitted_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples, false)?;
+    if !stitch {
+        return Ok(fitted);
+    }
+    let plain = || plain_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples);
+    sew_blend((a, picks_a), (b, picks_b), fitted, plain, crate::surfaces::stitch)
+}
+
+/// The plainest fit of [`blend_between`]'s blend, and its gap: at `samples` even stations, from the
+/// faces holding the most of each leave direction, not refitted.
+#[allow(clippy::too_many_arguments)]
+pub fn plain_blend(
+    a: &Body,
+    picks_a: &[Vec3],
+    b: &Body,
+    picks_b: &[Vec3],
+    orders: [Continuity; 2],
+    crown: [f64; 2],
+    align: Option<[Vec3; 2]>,
+    seam: Option<[Vec3; 2]>,
+    samples: usize,
+) -> Result<(Body, f64)> {
+    fitted_blend(a, picks_a, b, picks_b, orders, crown, align, seam, samples, true)
+}
+
+/// The blend [`blend_between`] keeps, not sewn, or with `plain` [`plain_blend`]'s.
+#[allow(clippy::too_many_arguments)]
+fn fitted_blend(
+    a: &Body,
+    picks_a: &[Vec3],
+    b: &Body,
+    picks_b: &[Vec3],
+    orders: [Continuity; 2],
+    crown: [f64; 2],
+    align: Option<[Vec3; 2]>,
+    seam: Option<[Vec3; 2]>,
+    samples: usize,
+    plain: bool,
+) -> Result<(Body, f64)> {
     a.require_brep("blend")?;
     b.require_brep("blend")?;
     crate::checks::blend_between(samples, align, seam)?;
@@ -1520,17 +1636,12 @@ pub fn blend_between(
     if line_a.closed != line_b.closed {
         return Err(KernelError::Invalid("a closed chain blends only to a closed chain, and an open one only to an open one".into()));
     }
-    let (mid_a, mid_b) = (line_a.middle()?, line_b.middle()?);
-    let (leave_a, leave_b) = match align {
-        Some([p, q]) => (
-            (p - mid_a).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-            (q - mid_b).normalized().ok_or_else(|| KernelError::Invalid("`align` must not sit on the boundary".into()))?,
-        ),
-        None => (
-            (mid_b - mid_a).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-            (mid_a - mid_b).normalized().ok_or_else(|| KernelError::Invalid("the two boundaries coincide: there is nothing to blend".into()))?,
-        ),
+    let nowhere = match align {
+        Some(_) => "`align` must not sit on the boundary",
+        None => "the two boundaries coincide: there is nothing to blend",
     };
+    let [leave_a, leave_b] =
+        rim_pairing::leaves_from([line_a.middle()?, line_b.middle()?], align).ok_or_else(|| KernelError::Invalid(nowhere.into()))?;
     let sides_a = support_faces(record_a, &chain_a, leave_a, a.size(), FaceChoice::PastEdge)?;
     let sides_b = support_faces(record_b, &chain_b, leave_b, b.size(), FaceChoice::PastEdge)?;
     let (start_a, backwards_a) = seam.map_or((0.0, false), |[p, _]| line_a.start_at_seam(p));
@@ -1538,7 +1649,7 @@ pub fn blend_between(
     // Found once, at `samples` stations: found again at each count, a closed chain's start moves.
     let (start_b, backwards_b) = pair_with(&line_a.stations(samples, start_a, backwards_a)?, &line_b, seam.map(|[_, q]| q))?;
     // Two open chains blended square to their edges pair square across; `align` leans the pairs.
-    let pairing = if line_a.closed || align.is_some() {
+    let pairing = if plain || line_a.closed || align.is_some() {
         None
     } else {
         let points = |line: &ChainLine, backwards: bool| -> Result<Vec<Vec3>> {
@@ -1625,13 +1736,9 @@ pub fn blend_between(
     };
     let (square, spread) = (|| fit(true), || fit(false));
     let fits: Vec<&dyn Fn() -> Result<(Body, f64)>> = if pairing.is_some() { vec![&square, &spread, &holding] } else { vec![&spread, &holding] };
-    let (made, gap) = first_passing(&fits, judge)?;
+    let (made, gap) = if plain { holding()? } else { first_passing(&fits, judge)? };
     // The blend's face is new to the operation over `[a, b]`.
-    let blend = crate::surfaces::all_new(made, &[a, b])?;
-    if !stitch {
-        return Ok((blend, gap));
-    }
-    Ok((sew_blend((a, picks_a), (b, picks_b), &blend, gap, crate::surfaces::stitch)?, gap))
+    Ok((crate::surfaces::all_new(made, &[a, b])?, gap))
 }
 
 /// A fit whose boundary strays more than [`BLEND_FIT`] from its chains (`first`, built on
@@ -1643,7 +1750,7 @@ fn refine<T>(first: (T, f64), samples: usize, placed: bool, build: impl Fn(usize
     let built = |count: usize| -> Result<Option<(T, f64)>> {
         match build(count) {
             Ok(made) => Ok(Some(made)),
-            Err(e) if solidcore_ops::cancel::is_cancelled() => Err(e),
+            Err(e) if cancelled() => Err(e),
             Err(_) => Ok(None),
         }
     };
@@ -1689,7 +1796,7 @@ fn first_passing<T>(fits: &[&dyn Fn() -> Result<T>], judge: impl Fn(&T) -> Resul
                 }
                 Fit::Poor => last = Some(made),
             },
-            Err(e) if solidcore_ops::cancel::is_cancelled() => return Err(e),
+            Err(e) if cancelled() => return Err(e),
             Err(e) => {
                 refusal.get_or_insert(e);
             }

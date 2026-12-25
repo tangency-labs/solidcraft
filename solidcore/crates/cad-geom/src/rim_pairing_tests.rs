@@ -7,7 +7,7 @@ use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
 use cad_values::Vec3;
 
 use crate::det::DetMath as _;
-use crate::rim_pairing::{section_leave, side_towards, square_pairing, turning};
+use crate::rim_pairing::{leaves_from, section_leave, side_towards, square_pairing, turning};
 use crate::vec_geom::Vec3Geom as _;
 
 /// `count` fractions evenly from 0 to 1.
@@ -264,6 +264,25 @@ fn a_direction_turns_to_the_side_another_points_to() {
     assert_eq!(side_towards(w, Vec3::new(1.0, 2.0, 0.0)), w);
     assert_eq!(side_towards(w, Vec3::new(1.0, -0.5, 3.0)), w * -1.0);
     assert_eq!(side_towards(w, Vec3::new(1.0, 0.0, 0.0)), w, "square to it");
+}
+
+#[test]
+fn a_blend_leaves_each_rim_towards_the_other_or_the_point_it_is_aligned_to() {
+    let (a, b) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(1.0, 3.0, 4.0));
+    let there = Vec3::new(0.0, 0.6, 0.8);
+    let near = |got: Option<[Vec3; 2]>, want: [Vec3; 2]| {
+        got.unwrap()
+            .iter()
+            .zip(want)
+            .all(|(g, w)| g.dist(w) < 1e-12)
+    };
+    assert!(near(leaves_from([a, b], None), [there, there * -1.0]));
+    let align = [Vec3::new(1.0, 0.0, 5.0), Vec3::new(9.0, 3.0, 4.0)];
+    let (up, along) = (Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0));
+    assert!(near(leaves_from([a, b], Some(align)), [up, along]));
+    assert_eq!(leaves_from([a, a], None), None, "the middles are one");
+    let on_b = leaves_from([a, b], Some([align[0], b]));
+    assert_eq!(on_b, None, "aligned to its own middle");
 }
 
 #[test]

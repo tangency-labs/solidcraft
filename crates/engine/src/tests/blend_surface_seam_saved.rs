@@ -86,6 +86,96 @@ fn a_blend_between_two_blocks_outlines_keeps_building() {
     assert!((1536.0..6144.0).contains(&got), "the blend holds {got}");
 }
 
+/// A block `length` x `width` and 10 high round the z axis from `z` up, its upright edges rounded by
+/// `r`, with a point on each edge of its rim at `rim`.
+fn rounded_block(s: &mut Session, name: &str, [length, width, r]: [f64; 3], z: f64, rim: f64) -> Value {
+    let (x, y) = (length / 2.0, width / 2.0);
+    let corners = [(x, y), (x, -y), (-x, y), (-x, -y)];
+    run(s, "solid.box", json!({"corner": [-x, -y, z], "length": length, "width": width, "height": 10, "operation": "new", "body_name": name}));
+    run(s, "solid.fillet", json!({"edges": corners.map(|(x, y)| [x, y, z + 5.0]), "radius": r}));
+    let mid = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let mut picks = vec![[0.0, -y, rim], [x, 0.0, rim], [0.0, y, rim], [-x, 0.0, rim]];
+    picks.extend(corners.map(|(x, y)| [x - mid * x.signum(), y - mid * y.signum(), rim]));
+    json!({"body": name, "edges": picks})
+}
+
+/// A prism 10 high from `z` up over the outline the sketch commands in `outline` draw.
+fn prism_over(s: &mut Session, name: &str, z: f64, outline: &[(&str, Value)]) {
+    let sketch = format!("{name} outline");
+    let plane = json!({"origin": [0, 0, z], "normal": [0, 0, 1], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]});
+    run(s, "sketch.create", json!({"plane": plane, "name": sketch}));
+    for (command, params) in outline {
+        run(s, command, params.clone());
+    }
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"sketch": sketch, "distance": 10, "operation": "new", "body_name": name}));
+}
+
+/// The one body a Blend Surface stitched from `from` to `to` leaves, and whether it is closed: the
+/// check at the end of the feature refuses the fit nearest their edges once it is sewn to them, and
+/// the feature keeps another.
+fn stitched_blend(s: &mut Session, from: Value, to: Value, continuity: [&str; 2]) -> bool {
+    run(s, "surface.blend", json!({"from": from, "to": to, "continuity": continuity, "stitch": true, "body_name": "Joined"}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+    let bodies = &s.model.state().bodies;
+    assert_eq!(bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Joined"], "one body");
+    bodies[0].is_closed()
+}
+
+/// Between two blocks with rounded corners, 16.44 apart: 0.70.0 makes one closed solid of 19587.235
+/// mm³, kept within 0.01.
+#[test]
+fn a_blend_whose_nearest_fit_is_refused_sewn_still_joins_two_rounded_blocks() {
+    let mut s = Session::default();
+    let from = rounded_block(&mut s, "Low", [33.12, 13.232, 3.765], 0.0, 10.0);
+    let to = rounded_block(&mut s, "High", [39.85, 17.382, 4.98], 26.44, 26.44);
+    assert!(stitched_blend(&mut s, from, to, ["g2", "g0"]), "one closed solid");
+    let got = volume(&mut s);
+    assert!((got - 19587.235).abs() < 0.01, "the solid holds {got}");
+}
+
+/// Between slots 80 x 2 and 80 x 3, 5 apart, no fit lies on the rims: the body stays open, as in
+/// 0.70.0, and is not refused. It holds the two slots, `10 (78 · 2 + pi)` and
+/// `10 (77 · 3 + 2.25 pi)` mm³.
+#[test]
+fn a_blend_between_two_long_slots_that_cannot_close_is_left_open_not_refused() {
+    let mut s = Session::default();
+    for (name, width, z) in [("Low", 2.0, 0.0), ("High", 3.0, 15.0)] {
+        let end = 40.0 - width / 2.0;
+        prism_over(&mut s, name, z, &[("sketch.slot.center_to_center", json!({"p0": [-end, 0], "p1": [end, 0], "width": width}))]);
+    }
+    let rim = |name: &str, width: f64, z: f64| json!({"body": name, "edges": [[0, -width / 2.0, z], [40, 0, z], [0, width / 2.0, z], [-40, 0, z]]});
+    assert!(!stitched_blend(&mut s, rim("Low", 2.0, 10.0), rim("High", 3.0, 15.0), ["g0", "g0"]), "an open body");
+    let got = volumes_of(&s, "Joined")[0];
+    assert!((got - 10.0 * (387.0 + 3.25 * PI)).abs() < 0.01, "the slots hold {got}");
+}
+
+/// From a block's straight edge to one that jogs by 8 at x 40, its corners rounded by 0.2 of the jog,
+/// 16 away and 5 up: 0.70.0 sews the blend to both blocks.
+#[test]
+fn a_blend_from_a_straight_edge_to_a_jogged_one_is_sewn_to_both() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, -30, 0], "length": 100, "width": 30, "height": 10, "body_name": "Low"}));
+    let (near, far) = (1.6 * (1.0 - std::f64::consts::FRAC_1_SQRT_2), 1.6 * std::f64::consts::FRAC_1_SQRT_2);
+    let line = |points: Value| ("sketch.line", json!({"points": points}));
+    let arc = |start: Value, through: Value, end: Value| ("sketch.arc.three_point", json!({"start": start, "through": through, "end": end}));
+    prism_over(
+        &mut s,
+        "High",
+        5.0,
+        &[
+            line(json!([[0, 16], [38.4, 16]])),
+            arc(json!([38.4, 16]), json!([38.4 + far, 16.0 + near]), json!([40, 17.6])),
+            line(json!([[40, 17.6], [40, 22.4]])),
+            arc(json!([40, 22.4]), json!([40.0 + near, 22.4 + far]), json!([41.6, 24])),
+            line(json!([[41.6, 24], [100, 24], [100, 56], [0, 56], [0, 16]])),
+        ],
+    );
+    let to =
+        json!({"body": "High", "edges": [[20, 16, 15], [38.4 + far, 16.0 + near, 15], [40, 20, 15], [40.0 + near, 22.4 + far, 15], [70, 24, 15]]});
+    assert!(!stitched_blend(&mut s, json!({"body": "Low", "edges": [[50, 0, 10]]}), to, ["g1", "g1"]), "its sides stay open");
+}
+
 /// #38505: `coaxial-rims-blend-refused-0.69.0.sc`, saved by SolidCraft 0.69.0 (`solidcraft-cli run
 /// --allow-errors --save`), holds two upright cylinders on the z axis, Low of radius 4 from z = 0 and
 /// High of radius 18 and height 10 from z = 15, and a stitched G0 Blend Surface (Joint) from Low's top
