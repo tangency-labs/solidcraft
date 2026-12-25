@@ -3150,6 +3150,18 @@ fn overflow_first(
     Ok(Ok(fresh))
 }
 
+/// What a step beside a blend already made gave; none where it failed, so that the blend stands.
+///
+/// # Errors
+/// A cancellation, or the fuel run out.
+fn or_nothing<T>(step: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
+    match step {
+        Ok(value) => Ok(Some(value)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// Where [`own_blend_missing`] reads each line across a face, as fractions of the line: close to its
 /// ends too, as the larger blend may leave no more of the smaller one's than a corner at its end.
 const OWN_BLEND_SAMPLES: [f64; 7] = [0.5, 0.005, 0.995, 0.05, 0.95, 0.25, 0.75];
@@ -9153,7 +9165,7 @@ fn blend_on_body_inner(
                 // (of a curvature round neither: the intersection takes half a minute to fail on
                 // its freeform faces)
                 let input = if first_picks.contains(&true) && kind != Blend::Curvature {
-                    Some(brep_copy(k, b)?)
+                    or_nothing(brep_copy(k, b))?
                 } else {
                     None
                 };
@@ -9165,6 +9177,7 @@ fn blend_on_body_inner(
                 if let (Ok(()), Some(mut input)) = (&made, input) {
                     let order = input.edge_list().to_vec();
                     let at = |e: &EdgeId| input_order.iter().position(|x| x == e);
+                    // (what cannot be told of them leaves the blend that is made as it is)
                     let mut left = Vec::new();
                     for (i, _) in first_picks.iter().enumerate().filter(|(_, &gone)| gone) {
                         let (Some(e), Some(&size), Some(&place)) =
@@ -9192,7 +9205,9 @@ fn blend_on_body_inner(
                     for e in &picked {
                         convex = convex
                             && match at(e).and_then(|i| order.get(i)) {
-                                Some(&e) => !is_concave_edge(k, &mut input, e)?,
+                                Some(&e) => {
+                                    or_nothing(is_concave_edge(k, &mut input, e))? == Some(false)
+                                }
                                 None => false,
                             };
                     }
