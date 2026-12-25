@@ -1,0 +1,1 @@
+make: a Surface Sweep's sharp path corner trims only the walls at that corner, keeping those that pass its mitre plane further along (#37105)

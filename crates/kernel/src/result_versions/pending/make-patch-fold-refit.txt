@@ -1,0 +1,1 @@
+make: a patch refused only because it folds is fitted again with a heavier fairing, so a repair or recharting that met that refusal can differ (#38015)

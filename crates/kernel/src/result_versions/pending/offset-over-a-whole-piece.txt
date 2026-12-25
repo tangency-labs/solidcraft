@@ -1,0 +1,1 @@
+offset: Offset Face and Transform Face: a separate piece or a hollow that a face moves over whole becomes part of the block or goes, where the piece became a hollow and the hollow a piece (#37378)

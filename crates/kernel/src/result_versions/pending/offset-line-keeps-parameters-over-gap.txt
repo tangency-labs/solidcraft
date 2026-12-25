@@ -1,0 +1,1 @@
+offset: a face made again whose boundary line is moved to close a gap keeps that line's parameters, and a shell cuts the trim of an edge on a rolling-ball round instead of dropping a new one, so Offset Face and Shell build beside such a round (#37088)

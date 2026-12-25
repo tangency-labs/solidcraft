@@ -1,0 +1,1 @@
+| `crates/engine/src/tests/fixtures/surface-chamfer-tilted-part-0.70.0.sc` | SolidCraft | made for the test, not from anyone's model: two flat sheets in a part turned a quarter turn and a two-distance chamfer between them, saved with SolidCraft 0.70.0 | MIT OR Apache-2.0 |

@@ -635,7 +635,7 @@ fn timeline_steps(
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
-        (doc.visibility.is_empty(), "hidden items and display opacity"),
+        (doc.visibility.is_empty() && doc.hidden_sketch_copies.is_empty(), "hidden items and display opacity"),
         (doc.drawings.is_empty(), "drawings"),
         (doc.notes.is_empty(), "notes (note.add)"),
         (doc.annotations.is_empty(), "model annotations"),
