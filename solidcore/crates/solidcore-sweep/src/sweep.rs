@@ -17,6 +17,7 @@ pub mod extrude;
 pub mod loft_end_frames;
 pub mod loft_rails;
 pub mod loft_sections;
+pub mod past_face;
 pub mod point_dome;
 pub use solidcore_kernel::sweep::rotational_sweep_geometry;
 pub mod screw;

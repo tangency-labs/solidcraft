@@ -81,7 +81,8 @@ impl OpenSteps {
         // for geometry the signature does not cover.
         let signed = file.signed;
         // The app's open: another build's model is taken as it is, as a window's `doc.open` takes it.
-        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true);
+        let mut kept = OpenedEvaluation::find(path, file.content.as_deref(), saved.is_some() || signed || !super::reuse_kept(p)?, true)
+            .map(|kept| kept.unless_doubled(&doc));
         let kept_stale = kept.as_ref().is_some_and(|k| k.model.is_some() && !k.current);
         let saved = saved.or_else(|| kept.as_mut().and_then(|k| k.model.take()));
         let reused = kept.is_some() && saved.is_some();
@@ -243,7 +244,7 @@ impl OpenSteps {
         // `doc.open` does it. One taken as saved is looked at when its rebuild ends.
         let mut opened = opened;
         let rebuild = (self.taken.is_some() || self.kept_stale) && !evaluated;
-        if !rebuild && opened.doc.pieces_named_before {
+        if !rebuild && opened.doc.has_names_to_settle() {
             let saved = self.stale.as_ref().or(self.taken.as_ref()).or(self.names.as_ref());
             self.linked.extend(super::super::piece_names::settle(&mut opened, saved));
         }
@@ -251,8 +252,8 @@ impl OpenSteps {
         // design was evaluated here, and is compared with it as an open that rebuilt first is.
         // Never one saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
         let compare = self.stale.as_ref().or(self.taken.as_ref().filter(|m| evaluated && !m.is_unchecked()));
-        let reply = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
-        if let Some(keep) = keep {
+        let (reply, as_saved) = opened_design(s, opened, &self.path, self.read_only, self.disk, self.checked, self.linked, compare)?;
+        if let Some(keep) = keep.filter(|_| as_saved) {
             keep.write(s);
         }
         if rebuild {

@@ -734,3 +734,103 @@ fn the_options_and_advanced_sections_start_folded_and_stay_as_left() {
     assert!(!labelled(&h, "X") && labelled(&h, "From Snap"), "reopened: Advanced open, Options folded again");
     assert!(!labelled(&plate_and_peg(), "X"), "fresh preferences: both folded");
 }
+
+#[test]
+fn align_frame_match_seats_a_keyed_tab_using_each_parts_long_edge() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"})).unwrap();
+    h.app.run("solid.box", json!({"length":6,"width":12,"height":2,"corner":[17,-4,0],"body_name":"Pad"})).unwrap();
+    h.app.cam.distance = 45.;
+    h.settle();
+    h.app.start("solid.align");
+    h.frames(2);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Body { name: "Tab".into() }];
+    pick_face(&mut h, 1, Vec3::new(4., 1., 2.));
+    pick_face(&mut h, 2, Vec3::new(19., 3., 2.));
+    let toggle = |h: &mut Harness| {
+        h.step(&json!({"click":{"handle":"dialog:align:match"}})).unwrap();
+        h.frames(2);
+    };
+    toggle(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs.len(), 5);
+    toggle(&mut h);
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs.len(), 3);
+    let ordinary = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    assert!(ordinary.get("match_axes").is_none());
+    toggle(&mut h);
+    pick_edge(&mut h, 3, Vec3::new(4., 0., 2.));
+    pick_edge(&mut h, 4, Vec3::new(23., 3., 2.));
+    h.frames(2);
+    let (p, [lo, hi]) = apply_and_bound(&mut h, "Tab");
+    assert_eq!(p["match_axes"], json!([true, true, true, true, true, true]));
+    for key in ["from_frame", "to_frame"] {
+        assert_eq!(p[key]["x"]["reference"]["type"], "edge", "{p}");
+    }
+    assert!(lo.dist(Vec3::new(18., -3., 2.)) < 1e-6 && hi.dist(Vec3::new(22., 7., 4.)) < 1e-6, "{lo:?} {hi:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    let before = crate::open_meshing::session_world(&h.app.session).body("Tab").unwrap().mesh().bounds();
+    assert!(before.min.dist(Vec3::ZERO) < 1e-6);
+}
+
+#[test]
+fn align_frame_match_uses_a_named_frame_and_holds_the_preview_on_conflict() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":10,"width":4,"height":2,"body_name":"Tab"})).unwrap();
+    h.app.run("joint.origin", json!({"name":"Seat","occurrence":0,"frame":{"origin":[30,10,5],"x":[0,1,0],"z":[0,0,1]}})).unwrap();
+    h.settle();
+    h.app.start("solid.align");
+    h.frames(2);
+    h.step(&json!({"click":{"handle":"dialog:align:match"}})).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Body { name: "Tab".into() }];
+    d.active = 1;
+    assert!(super::frames::picking(d));
+    d.pick(&h.app.session, Sel::Vertex { body: String::new(), point: Vec3::ZERO });
+    d.pick(&h.app.session, Sel::JointOrigin { name: "Seat".into() });
+    set_flip(&mut h, true);
+    h.settle();
+    let initial = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(initial[0].1["to_frame"], "Seat");
+    // Settling doesn't wait for the preview's worker, which a busy machine starts late (#39931).
+    let began = std::time::Instant::now();
+    while (h.app.preview.busy || !h.app.preview.active) && h.app.preview.error.is_none() && began.elapsed().as_secs() < 120 {
+        h.frames(2);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.preview.active, "{:?}", h.app.preview.error);
+    h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([false, false, false, false, false, false]));
+    h.frames(3);
+    assert!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    assert!(h.app.preview.active);
+    h.app.dialog.as_mut().unwrap().extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+    h.settle();
+    assert_eq!(apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), initial);
+}
+
+#[test]
+fn align_frame_match_rejects_the_browser_target_when_the_source_face_moves_it() {
+    let mut h = Harness::new();
+    let c = h.app.run("component.create", json!({"name":"Beam"})).unwrap();
+    h.app.run("solid.box", json!({"length":10,"width":10,"height":60,"body_name":"Beam"})).unwrap();
+    h.app.run("component.activate", json!({"component":"root"})).unwrap();
+    let first = h.app.session.doc.occurrences[0].id;
+    let second = h.app.run("occurrence.copy", json!({"component":c["component"],"translate":[40,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.start("solid.align");
+    h.frames(2);
+    let from = crate::dialogs::face_sel(&h.app.session, Vec3::new(45., 5., 0.)).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = Kind::Align { flip: false, components: true, axes: [true; 3], angle: String::new() };
+    d.extra.insert("match_axes".into(), json!([true, true, true, true, true, true]));
+    d.inputs[1].items = vec![from];
+    let origin = |id| Sel::ConstructionPoint { name: solidcraft_engine::origins::key(&[id], "O"), feature: None };
+    for target in [Sel::Occurrence { path: vec![second] }, origin(second)] {
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![target];
+        assert!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).is_err());
+    }
+    for target in [Sel::Occurrence { path: vec![first] }, origin(first)] {
+        h.app.dialog.as_mut().unwrap().inputs[2].items = vec![target];
+        assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+    }
+    h.app.dialog.as_mut().unwrap().inputs[1].items = vec![origin(second)];
+    assert_eq!(crate::dialogs::align_components(&h.app, h.app.dialog.as_ref().unwrap()).unwrap(), vec![vec![second]]);
+}
