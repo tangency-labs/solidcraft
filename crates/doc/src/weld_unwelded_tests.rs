@@ -324,6 +324,23 @@ fn a_bracket_with_one_foot_welded_leaves_the_other_foot_unsealed() {
 }
 
 #[test]
+fn a_weld_seals_its_line_when_another_part_comes_first() {
+    // a loose box made before the plate and the wall: the welded pair is the second and third
+    // parts, and the wall's face in the joint names the pair's second part, not the first
+    let model = evaluated(vec![
+        boxed(4, [60.0, -20.0, 0.0], [40.0, 40.0, 10.0]),
+        boxed(1, [-40.0, -20.0, 0.0], [80.0, 40.0, 8.0]),
+        boxed(2, [-8.0, -20.0, 8.0], [16.0, 40.0, 32.0]),
+    ]);
+    let st = model.state();
+    let welds = [record(on_joint(&st, "fillet", &[("z", 5.0)], None))];
+    let report = unwelded(&parts(&st), &welds, DEFAULT_REACH_MM, &BTreeSet::new(), None, &BTreeSet::new(), true).unwrap();
+    // the line the fillet runs along, the far corner and the wall's front and back are closed;
+    // the loose box touches nothing, so no joint of its own is read to list
+    assert!(report.unsealed.is_empty(), "{:?}", report.unsealed);
+}
+
+#[test]
 fn a_part_the_finder_reads_no_joints_on_is_unchecked() {
     // a tube standing on a plate: its faces are curved, the finder reads no joint between them
     let tube =

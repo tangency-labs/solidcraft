@@ -323,7 +323,9 @@ pub fn unwelded(
                 if (bi, bj) != (ai, aj) || bp.joint.arc.is_some() {
                     continue;
                 }
-                if opposite_line(ap.joint.path, bp.joint.path) && standing_between(ap, bp, (*ai, *aj), parts) {
+                if let Some(dist) = opposite_line(ap.joint.path, bp.joint.path)
+                    && standing_between(ap, bp, dist, (*ai, *aj), parts)
+                {
                     closed[b] = true;
                 }
             }
@@ -354,24 +356,13 @@ pub fn unwelded(
             if !followed.iter().any(|w| w.status == "built" && !w.tack && w.touched.contains(i) && w.touched.contains(j)) {
                 continue;
             }
-            let welded = followed.iter().any(|w| {
-                w.status == "built"
-                    && !w.tack
-                    && w.settings.spans.is_none()
-                    && ["fillet", "butt", "edge"].contains(&w.settings.weld_type.as_str())
-                    && w.touched.contains(i)
-                    && w.touched.contains(j)
-                    && runs_along(&w.settings, *i, *j, picked, parts)
+            let line = joint_line(&picked.joint);
+            report.unsealed.push(UnsealedStretch {
+                parts: [parts[*i].name.clone(), parts[*j].name.clone()],
+                ends: line.ends,
+                length_mm: line.length_mm,
+                gap: line.gap,
             });
-            if !welded {
-                let line = joint_line(&picked.joint);
-                report.unsealed.push(UnsealedStretch {
-                    parts: [parts[*i].name.clone(), parts[*j].name.clone()],
-                    ends: line.ends,
-                    length_mm: line.length_mm,
-                    gap: line.gap,
-                });
-            }
         }
     }
 
@@ -446,10 +437,11 @@ fn runs_along(settings: &WeldSettings, i: usize, j: usize, picked: &PickedJoint,
     let edge = picks
         .clone()
         .any(|pick| pick.edge.is_some() && joint.edge.1 == pick.index.unwrap_or(usize::MAX) && on_part(if joint.edge.0 == 0 { i } else { j }, pick));
-    let both_faces = joint
-        .faces
-        .iter()
-        .all(|face| picks.clone().any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(face.part, pick)));
+    let both_faces = joint.faces.iter().all(|face| {
+        picks
+            .clone()
+            .any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
+    });
     if !edge && !both_faces {
         return false;
     }
@@ -488,33 +480,45 @@ fn joins_ends(a: [[f64; 3]; 2], b: [[f64; 3]; 2], c: [[f64; 3]; 2]) -> bool {
 }
 
 /// Whether the line `b` is the line opposite the closed line `a`: parallel to it, no longer
-/// than it, and nearer to it than `a` is long.
-fn opposite_line(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> bool {
+/// than it, both its ends falling between `a`'s two ends, and nearer to it than `a` is long.
+/// The distance between the two lines, for the nudge into the standing part.
+fn opposite_line(a: [[f64; 3]; 2], b: [[f64; 3]; 2]) -> Option<f64> {
     let ad = [a[1][0] - a[0][0], a[1][1] - a[0][1], a[1][2] - a[0][2]];
     let bd = [b[1][0] - b[0][0], b[1][1] - b[0][1], b[1][2] - b[0][2]];
     let cross = [ad[1] * bd[2] - ad[2] * bd[1], ad[2] * bd[0] - ad[0] * bd[2], ad[0] * bd[1] - ad[1] * bd[0]];
     if sq3(cross) > 1e-6 * sq3(ad) * sq3(bd) {
-        return false;
+        return None;
     }
     if line_len(b) > line_len(a) + 1e-6 {
-        return false;
+        return None;
+    }
+    let len = sq3(ad).sqrt();
+    let dir = [ad[0] / len, ad[1] / len, ad[2] / len];
+    // both of `b`'s ends, projected onto the line through `a`, fall between `a`'s two ends
+    for end in b {
+        let s = (end[0] - a[0][0]) * dir[0] + (end[1] - a[0][1]) * dir[1] + (end[2] - a[0][2]) * dir[2];
+        if s < -1e-6 || s > len + 1e-6 {
+            return None;
+        }
     }
     // the distance between the parallel lines, from `b`'s start to the line through `a`
     let w = [b[0][0] - a[0][0], b[0][1] - a[0][1], b[0][2] - a[0][2]];
     let cross_w = [w[1] * ad[2] - w[2] * ad[1], w[2] * ad[0] - w[0] * ad[2], w[0] * ad[1] - w[1] * ad[0]];
-    sq3(cross_w).sqrt() / sq3(ad).sqrt() + 1e-6 < line_len(a)
+    let dist = sq3(cross_w).sqrt() / len;
+    if dist + 1e-6 < len { Some(dist) } else { None }
 }
 
 /// Whether a part of the pair stands between the closed line `a` and the line opposite it `b`:
-/// the point between the two, nudged into the corner's air, is inside the part's material — the
-/// standing part of a wall, not the air across a hollow or between two feet.
-fn standing_between(a: &PickedJoint, b: &PickedJoint, pair: (usize, usize), parts: &[&ModelBody]) -> bool {
+/// the point between the two, nudged into the corner's air by a quarter of the distance between
+/// the lines, at most 0.5 mm, is inside the part's material — the standing part of a wall, not
+/// the air across a hollow or between two feet.
+fn standing_between(a: &PickedJoint, b: &PickedJoint, dist: f64, pair: (usize, usize), parts: &[&ModelBody]) -> bool {
     let [s, e] = a.joint.path;
     let [s2, e2] = b.joint.path;
     let mid = [(s[0] + e[0] + s2[0] + e2[0]) / 4.0, (s[1] + e[1] + s2[1] + e2[1]) / 4.0, (s[2] + e[2] + s2[2] + e2[2]) / 4.0];
     let air = a.joint.air;
-    let unit = 0.5 / sq3(air).sqrt();
-    let p = [mid[0] + air[0] * unit, mid[1] + air[1] * unit, mid[2] + air[2] * unit];
+    let nudge = (0.25 * dist).min(0.5) / sq3(air).sqrt();
+    let p = [mid[0] + air[0] * nudge, mid[1] + air[1] * nudge, mid[2] + air[2] * nudge];
     [pair.0, pair.1].iter().any(|&i| parts[i].body.contains(cad_values::Vec3::from(p)))
 }
 
