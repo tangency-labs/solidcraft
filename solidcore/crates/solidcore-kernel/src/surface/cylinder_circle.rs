@@ -200,6 +200,8 @@ pub fn sharp_section_side(
     angle_deg: f64,
     common: Option<Cylinder>,
 ) -> crate::Result<Option<SectionSide>> {
+    use std::f64::consts::PI;
+
     if !(tol.is_finite()
         && tol > 0.0
         && (0.0..90.0).contains(&angle_deg)
@@ -210,8 +212,6 @@ pub fn sharp_section_side(
     let Some(n) = unit(normal.to_array().map(Ivl::from)) else {
         return Ok(None);
     };
-    use std::f64::consts::PI;
-
     let radians = Ivl::from(angle_deg) * Ivl::checked(PI, PI) / Ivl::from(180.0);
     let limit = sin_cos_certified(radians).0.hi;
     let (AnalyticSupport::Plane { placement, .. } | AnalyticSupport::Cylinder { placement, .. }) =
