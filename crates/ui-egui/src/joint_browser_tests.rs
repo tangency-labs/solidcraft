@@ -1570,6 +1570,15 @@ fn look(h: &mut Harness, view: &str) {
     h.frames(2);
 }
 
+/// The flat face of `body` with normal `normal`, picked at `at`.
+fn flat_face(h: &Harness, body: &str, normal: [f64; 3], at: [f64; 3]) -> Sel {
+    use solidcraft_engine::geom::prelude::*;
+    let world = crate::open_meshing::shown_world(&h.app);
+    let on = world.body(body).unwrap();
+    let faces = |i: &usize| crate::viewport::cover_plane(on, *i).is_some_and(|p| p.normal().dist(normal.into()) < 1e-9);
+    Sel::Face { body: body.into(), index: (0..6).find(faces).unwrap(), point: at.into() }
+}
+
 /// What a leader in `ink` ends with at `at` on the model: a dot there, an arrowhead with its tip there, or a
 /// datum's triangle with the middle of its base there.
 fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str> {
@@ -1591,7 +1600,6 @@ fn leader_sign(h: &Harness, ink: egui::Color32, at: Vec3) -> Option<&'static str
 /// an edge; on one seen as a face, with a dot. The tool's preview ends as the placed one does.
 #[test]
 fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
-    use solidcraft_engine::geom::prelude::*;
     let (mut h, plane) = plate_with_a_front_plane();
     let mut frame = |face: [f64; 3], at: [f64; 2]| {
         let frame = json!({"plane": plane, "controls": {"face": face}, "at": at, "characteristic": "flatness", "tolerance_mm": 0.05});
@@ -1613,13 +1621,44 @@ fn a_frame_on_a_face_seen_edge_on_ends_with_an_arrowhead() {
     h.frames(3);
     assert_eq!(signs(&h, accent), [None, Some("arrowhead")], "the preview of the placed one");
     for (at, normal, expected) in [(top, [0.0, 0.0, 1.0], [None, Some("arrowhead")]), (front, [0.0, -1.0, 0.0], [Some("dot"), None])] {
-        let world = crate::open_meshing::shown_world(&h.app);
-        let plate = world.body("Plate").unwrap();
-        let faces = |i: &usize| crate::viewport::cover_plane(plate, *i).is_some_and(|p| p.normal().dist(normal.into()) < 1e-9);
-        let face = Sel::Face { body: "Plate".into(), index: (0..6).find(faces).unwrap(), point: at.into() };
+        let face = flat_face(&h, "Plate", normal, at);
         h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
         h.frames(3);
         assert_eq!(signs(&h, accent), expected, "the preview with the face at {at:?} picked");
+    }
+}
+
+/// In perspective a point is seen along its own line from the eye (#39544). With the eye at (0, -100, 10)
+/// and the view towards the origin, a plate's top face at z = 10 is level with the eye: a line, though the
+/// view's direction is atan(10 / 100) = 5.7° off it. The parallel view in that direction sees it as a face.
+#[test]
+fn a_face_level_with_the_eye_is_seen_edge_on_in_perspective_only() {
+    use solidcraft_engine::geom::prelude::*;
+    let (mut h, plane) = plate_with_a_front_plane();
+    let top = [10.0, 20.0, 10.0];
+    let frame = json!({"plane": plane, "controls": {"face": top}, "at": [24, 19], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let frame = h.app.run("annotation.frame.add", frame).unwrap()["id"].as_u64().unwrap();
+    look(&mut h, "front");
+    h.app.ui.auto_ortho_faces = false;
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.pitch = cad_geom::det::atan2(10.0, 100.0);
+    h.app.cam.distance = 10100f64.sqrt();
+    let (ink, accent) = (solidcraft_theme::Tokens::get().text, solidcraft_theme::Tokens::get().accent);
+    for (perspective, expected) in [(true, "arrowhead"), (false, "dot")] {
+        h.app.ui.perspective = perspective;
+        h.frames(3);
+        assert_eq!(leader_sign(&h, ink, top.into()), Some(expected), "perspective {perspective}");
+        // The tool's preview: of the placed one, then with the face picked again.
+        crate::model_gdt::edit(&mut h.app, frame);
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "its preview, perspective {perspective}");
+        let face = flat_face(&h, "Plate", [0.0, 0.0, 1.0], top);
+        h.app.dialog.as_mut().unwrap().inputs[0].items = vec![face];
+        h.frames(3);
+        assert_eq!(leader_sign(&h, accent, top.into()), Some(expected), "the preview with the face picked, perspective {perspective}");
+        assert_eq!(h.app.view_fov() > 0.0, perspective);
+        assert!(h.app.cam.eye().dist(Vec3::new(0.0, -100.0, 10.0)) < 1e-9, "the eye stays level with the face");
+        h.app.dialog = None;
     }
 }
 

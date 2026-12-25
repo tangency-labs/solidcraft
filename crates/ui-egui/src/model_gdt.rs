@@ -828,9 +828,10 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
     let scale = model_annotations::view_pixels_per_mm(app, proj);
     let rect = model_annotations::box_rect(kind, at, layout.size_mm, scale);
     let picked = selection::items(&d.inputs, 0).first();
+    let picked_at = picked.and_then(|sel| leader_end(k, sel));
     // A placed one being edited keeps its own end until Feature picks again.
     let end = match picked {
-        Some(sel) => leader_end(k, sel).and_then(|e| proj.to_screen(e)),
+        Some(_) => picked_at.and_then(|e| proj.to_screen(e)),
         None => k.editing.and_then(|id| model_annotations::end_of(app, id, proj, painter.clip_rect(), rect)),
     };
     let on_face = match picked {
@@ -838,7 +839,7 @@ pub(crate) fn show(app: &SolveApp, painter: &egui::Painter, proj: &Proj, pointer
             // Only a flat face is seen edge-on as a whole.
             let world = crate::open_meshing::shown_world(app);
             let flat = world.body(body).and_then(|b| crate::viewport::cover_plane(b, *index));
-            !model_annotations::seen_edge_on(proj, flat.map(|plane| plane.normal()))
+            !model_annotations::seen_edge_on(proj, picked_at, flat.map(|plane| plane.normal()))
         }
         Some(_) => false,
         None => k.editing.is_some_and(|id| model_annotations::on_face_of(app, id, proj)),

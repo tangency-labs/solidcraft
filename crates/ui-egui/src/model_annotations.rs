@@ -117,7 +117,7 @@ impl Placed {
 
     /// Whether its leader ends on a face the view doesn't see as a line.
     fn on_seen_face(&self, proj: &Proj) -> bool {
-        self.on_face && !seen_edge_on(proj, self.normal)
+        self.on_face && !seen_edge_on(proj, self.end, self.normal)
     }
 }
 
@@ -479,21 +479,23 @@ pub(crate) fn hit(app: &SolveApp, proj: &Proj, at: Pos2) -> Option<(u64, Kind)> 
 /// from 25° off edge-on, fading to nothing within 10° of edge-on, where what lies in the plane can't
 /// be read. A plane seen square on, from either side, shows fully.
 pub(crate) fn edge_on_fade(proj: &Proj, plane: &cad_values::Plane) -> f32 {
-    let Some(off) = off_edge_on(proj, plane.normal()) else { return 1.0 };
+    let Some(off) = off_edge_on(proj.cam.back(), plane.normal()) else { return 1.0 };
     ((off - FADE_GONE_DEG) / (FADE_FULL_DEG - FADE_GONE_DEG)).clamp(0.0, 1.0) as f32
 }
 
-/// The angle the view is off seeing a face with normal `normal` edge-on, in degrees: 0 edge-on, 90
-/// square on, from either side.
-fn off_edge_on(proj: &Proj, normal: Vec3) -> Option<f64> {
-    let cos = solidcraft_kernel::direction_cosine(proj.cam.back().into(), normal.into())?;
+/// The angle a look along `sight` is off seeing a face with normal `normal` edge-on, in degrees: 0
+/// edge-on, 90 square on, from either side.
+fn off_edge_on(sight: Vec3, normal: Vec3) -> Option<f64> {
+    let cos = solidcraft_kernel::direction_cosine(sight.into(), normal.into())?;
     Some(cos.abs().min(1.0).det_asin().to_degrees())
 }
 
-/// Whether the view sees a face with normal `normal` where a leader ends on it as a line: a frame's
-/// leader ends there with an arrowhead, as on an edge (RFC 0025, §5.3).
-pub(crate) fn seen_edge_on(proj: &Proj, normal: Option<Vec3>) -> bool {
-    normal.and_then(|n| off_edge_on(proj, n)).is_some_and(|off| off < EDGE_ON_DEG)
+/// Whether the view sees a face as a line at `at`, where a leader ends on it and its normal is
+/// `normal`: a frame's leader ends there with an arrowhead, as on an edge (RFC 0025, §5.3). In
+/// perspective that point is seen along its own line from the eye, not along the view's direction.
+pub(crate) fn seen_edge_on(proj: &Proj, at: Option<Vec3>, normal: Option<Vec3>) -> bool {
+    let off = at.zip(normal).and_then(|(at, normal)| off_edge_on(crate::smart_extrude::view_ray(&proj.cam, at), normal));
+    off.is_some_and(|off| off < EDGE_ON_DEG)
 }
 
 /// How much of an annotation shows whose leader ends behind the model: as much as of a highlighted
