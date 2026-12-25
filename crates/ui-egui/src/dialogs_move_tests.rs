@@ -5028,3 +5028,115 @@ fn clearing_a_following_turns_pivot_follows_the_centre() {
     let b = st.bodies.iter().find(|b| b.name != "Body1").expect("the copy").mesh().bounds();
     assert!((b.min.x - 180.0).abs() < 1e-6 && (b.max.x - 220.0).abs() < 1e-6, "{b:?}");
 }
+
+/// The issue's bodies: a 10 x 4 x 2 mm Slider at the origin and a 10 x 8 x 4 mm Stop with its
+/// corner at (40, 0, 0), each in a component of that name. Move/Copy is open on Translate with
+/// the slider picked. The gap along +X is 40 - 10 = 30 mm.
+fn slider_and_stop() -> (crate::scenario::Harness, u64, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let mut made = Vec::new();
+    for (name, size, x) in [("Slider", [10, 4, 2], 0), ("Stop", [10, 8, 4], 40)] {
+        made.push(h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap());
+        let block = json!({"length": size[0], "width": size[1], "height": size[2], "corner": [x, 0, 0], "body_name": format!("{name} body")});
+        h.app.run("solid.box", block).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    h.app.start("solid.move");
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    d.inputs = inputs(TRANSLATE);
+    d.inputs[0].items = vec![occurrence(&[made[0]])];
+    h.frames(2);
+    (h, made[0], made[1])
+}
+
+fn stop_at_contact(h: &mut crate::scenario::Harness, clearance: &str) {
+    let d = h.app.dialog.as_mut().unwrap();
+    d.extra.insert("stop_at_contact".into(), json!(true));
+    d.extra.insert("stop_clearance".into(), json!(clearance));
+}
+
+/// Issue 37737: 100 mm along +X ends at the 30 mm gap, at 30 - 2 = 28 mm with 2 mm clearance, and
+/// a longest travel of 20 mm is free. The search ends at most its 0.001 mm tolerance short.
+#[test]
+fn translate_stops_a_component_at_first_contact_or_at_the_clearance() {
+    for (x, clearance, far, stopped) in [("100 mm", "0 mm", 30.0, true), ("100 mm", "2 mm", 28.0, true), ("20 mm", "0 mm", 20.0, false)] {
+        let (mut h, slider, _) = slider_and_stop();
+        type_x(&mut h, x);
+        stop_at_contact(&mut h, clearance);
+        h.settle();
+        assert_eq!(command_ids(&h), ["occurrence.move"], "the command captures it");
+        let reached = |mm: f64| mm <= far + 1e-9 && mm >= far - 0.001 - 1e-9;
+
+        let shown = made(&h.app, h.app.dialog.as_ref().unwrap()).expect("a previewed stop");
+        assert!(reached(shown[3][0]), "{x}, {clearance}: previewed at {}", shown[3][0]);
+        let lit: Vec<Sel> = if stopped { vec![body("Slider body"), body("Stop body")] } else { Vec::new() };
+        assert_eq!(contact::highlighted(&h.app), lit, "{x}, {clearance}");
+        assert!(placement_x(&h, slider).abs() < 1e-9, "nothing moves until OK");
+
+        press_ok(&mut h);
+        assert!(h.app.dialog.is_none());
+        assert!(reached(placement_x(&h, slider)), "{x}, {clearance}: moved to {}", placement_x(&h, slider));
+        assert!(h.app.session.pending_moves.is_empty(), "captured");
+        let status = h.app.status.clone().expect("a status line").0;
+        assert_eq!(status.contains("Stop"), stopped, "it names what stopped it: {status}");
+        assert_eq!(status == solidcraft_ui_text::format("move.stop_free", &[("requested", "20.00 mm")]), !stopped, "{status}");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(placement_x(&h, slider).abs() < 1e-9, "one Undo takes it back");
+        assert!(h.app.session.pending_moves.is_empty());
+    }
+}
+
+/// Off when Move/Copy opens, also after a move that stopped at contact: the whole distance is
+/// moved. Cancel leaves the component where it stood.
+#[test]
+fn stop_at_contact_is_off_on_opening_and_cancel_moves_nothing() {
+    let (mut h, slider, _) = slider_and_stop();
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    h.settle();
+    crate::dialogs::cancel(&mut h.app);
+    h.settle();
+    assert!(h.app.dialog.is_none() && h.app.session.pending_moves.is_empty());
+    assert!(placement_x(&h, slider).abs() < 1e-9);
+
+    h.app.start("solid.move");
+    pick(&mut h, occurrence(&[slider]));
+    let d = h.app.dialog.as_mut().unwrap();
+    d.kind = kind(TRANSLATE, &h.app.session.doc);
+    type_x(&mut h, "100 mm");
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+    press_ok(&mut h);
+    assert!((placement_x(&h, slider) - 100.0).abs() < 1e-9, "{}", placement_x(&h, slider));
+}
+
+/// Bodies, several components and joined components can't stop at contact, and the form says why.
+/// Ticked for one component before, the option then does nothing.
+#[test]
+fn stop_at_contact_needs_one_free_component() {
+    let (mut h, slider, stop) = slider_and_stop();
+    type_x(&mut h, "100 mm");
+    stop_at_contact(&mut h, "0 mm");
+    let why = |h: &crate::scenario::Harness| contact::unavailable(&h.app, h.app.dialog.as_ref().unwrap());
+    assert_eq!(why(&h), None);
+    for (items, want) in
+        [(vec![body("Slider body")], "move.stop_needs_component"), (vec![occurrence(&[slider]), occurrence(&[stop])], "move.stop_one_component")]
+    {
+        h.app.dialog.as_mut().unwrap().inputs[0].items = items;
+        h.frames(2);
+        assert_eq!(why(&h), Some(want));
+        assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+        let cmds = commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert!(cmds.iter().all(|(_, p)| p.get("until_contact").is_none()), "{cmds:?}");
+        assert!(h.widget(solidcraft_ui_text::tr_by_id(want)).is_some(), "the form says {want}");
+    }
+    let dialog = h.app.dialog.take();
+    h.app.run("joint.rigid_group", json!({"occurrences": [slider, stop]})).unwrap();
+    h.app.dialog = dialog;
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![occurrence(&[slider])];
+    h.frames(2);
+    assert_eq!(why(&h), Some("move.stop_joined"));
+    assert!(!contact::active(&h.app, h.app.dialog.as_ref().unwrap()));
+}
