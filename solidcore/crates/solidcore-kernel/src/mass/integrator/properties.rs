@@ -2445,6 +2445,13 @@ fn unit_normal(su: Vec3, sv: Vec3) -> Vec3 {
 /// trims may be the truer of the two.
 const CLOSED_AREA_TOLERANCE: f64 = 10.0 * crate::geom::tol::ZONE_TOL_3D;
 
+/// Whether `p`, an end of a trim or of an edge, is at the corner of `vertex` for a face's area to be
+/// closed there ([`gap_closure`]): no farther from it than an edge's tolerance may be. A loose
+/// vertex, as in an imported part, would add a corner of its own size.
+fn at_corner(p: Vec3, vertex: Vec3) -> bool {
+    (p - vertex).length() <= CLOSED_AREA_TOLERANCE
+}
+
 /// How far off its face's surface an edge may lie at a point for the face's area to be closed onto
 /// it ([`gap_closure`]): a thousandth of a new edge's tolerance. An exact edge (a circle on a
 /// sphere, an ellipse on a cylinder) is on the surface to rounding, and its trim is the one that is
@@ -2762,8 +2769,8 @@ struct Closes {
 /// its first moments ([`area_column`]; no other area moment), and whether they stand: the area is
 /// left out, and `false` returned, where a strip is wider than its edge's tolerance at one of the
 /// grid's points, as the edge is then not the trim's, or the edge lies more than
-/// [`EDGE_OFF_SURFACE`] off the surface there. The strips along straight trims add no area
-/// ([`closes_area`]). They never split a strip's pieces, so the volume group is the same to the bit
+/// [`EDGE_OFF_SURFACE`] off the surface there, or a corner's ends are not [`at_corner`]. The strips
+/// along straight trims add no area ([`closes_area`]). They never split a strip's pieces, so the volume group is the same to the bit
 /// with them and without. Without `closes.volume` the volume group is not worked out, nor any strip
 /// along a straight trim.
 ///
@@ -2998,6 +3005,11 @@ fn gap_closure(
                 // no edge curve: the strip is the cone from the trim to the vertex
                 let v = side.vertex;
                 side.trim_ends = if side.same { [p0, p1] } else { [p1, p0] };
+                if closes.area {
+                    // (a cone wider than a corner is no strip along the surface)
+                    let middle = at(k, side.trim.evaluate_point(k, 0.5 * (c0 + c1))?)?.0;
+                    within &= [p0, middle, p1].iter().all(|p| at_corner(*p, v));
+                }
                 let mut strip = [0.0; STRIP_VALUES];
                 let breaks = trim_curve_breaks(k, &side.trim, &surface, &v_lines)?;
                 let pieces: Vec<(f64, f64)> = breaks
@@ -3145,7 +3157,9 @@ fn gap_closure(
             let [_, e_end] = side.edge_ends;
             let [q_start, _] = next.trim_ends;
             let [e_start, _] = next.edge_ends;
-            let polygon = [q_end, e_end, next.vertex, e_start, q_start].map(|p| p - origin);
+            let polygon = [q_end, e_end, next.vertex, e_start, q_start];
+            within &= polygon.iter().all(|p| at_corner(*p, next.vertex));
+            let polygon = polygon.map(|p| p - origin);
             if closes.volume {
                 polygon_closure(&polygon, &mut sum);
             }
@@ -5780,8 +5794,8 @@ mod tests {
 
     /// #40552: where the edge is not to be trusted more than the trim, the area is the one over the
     /// trims, to the bit: an edge looser than ten times a new one's tolerance, as in an imported
-    /// part; one farther from its trim than its tolerance; and one off the surface, here by 1e-5 at
-    /// the most, as where it is fitted itself.
+    /// part; one farther from its trim than its tolerance; one off the surface, here by 1e-5 at
+    /// the most, as where it is fitted itself; and one whose vertex is loose.
     #[test]
     fn a_loose_edge_leaves_the_area_over_the_trims() {
         let mut k = Kernel::default();
@@ -5833,6 +5847,21 @@ mod tests {
                 let edge = b.edge_mut(e).unwrap();
                 (edge.curve, edge.tolerance) = (curve, tolerance);
             }
+        }
+        assert_eq!(bits(&mut b).0, closed, "as it was");
+        // and a vertex that far from its edges' ends
+        let ends: Vec<(VertexId, Point3)> = cut
+            .iter()
+            .flat_map(|&e| b.edge(e).unwrap().vertices)
+            .map(|v| (v, b.vertex(v).unwrap().point))
+            .collect();
+        for &(v, p) in &ends {
+            b.vertex_mut(v).unwrap().point = p + Vec3::new(0.0, 2e-4, 0.0);
+        }
+        let (measured, trims) = bits(&mut b);
+        assert_eq!(measured, trims, "a loose vertex");
+        for &(v, p) in &ends {
+            b.vertex_mut(v).unwrap().point = p;
         }
         assert_eq!(bits(&mut b).0, closed, "as it was");
     }
