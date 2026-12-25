@@ -477,11 +477,21 @@ fn a_picked_middle_outlasts_the_points_woken_after_it() {
     let others =
         (0..300).map(|i| (front.clone(), SnapPoint { at: Vec3::new(1000.0 + f64::from(i), 0.0, 0.0), kind: SnapKind::End, body: "Box".into() }));
     h.app.viewport.snapped.extend(others);
-    let Sel::Edge { body, index, point } = edge(&h, Vec3::new(10.0, 30.0, 0.0)) else { panic!("an edge") };
-    h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
-    crate::snap_wake::update(&mut h.app, &[], false, None);
-    assert_eq!(h.app.viewport.snapped.len(), 256, "the oldest others are forgotten");
+    let hover = |h: &mut Harness, at: Vec3| {
+        let Sel::Edge { body, index, point } = edge(h, at) else { panic!("an edge") };
+        h.app.viewport.hover = Some(Hit::Edge { body, index, mid: point, point });
+        crate::snap_wake::update(&mut h.app, &[], false, None);
+    };
+    hover(&mut h, Vec3::new(10.0, 30.0, 0.0));
+    assert_eq!(h.app.viewport.snapped.len(), 257, "the pick and 256 others: the oldest are forgotten");
     assert_eq!(sent(&h), picked);
+    // A field holding more picks than that still remembers the middle woken next.
+    let picks = h.app.viewport.snapped.iter().map(|(_, p)| Sel::Vertex { body: "Box".into(), point: p.at }).collect();
+    h.app.dialog.as_mut().unwrap().inputs[pivot].items = picks;
+    hover(&mut h, Vec3::new(10.0, 30.0, 20.0));
+    let next = h.app.viewport.woken.points.iter().find(|p| p.kind == SnapKind::Middle).unwrap().at;
+    assert!(next.dist(Vec3::new(20.0, 30.0, 20.0)) < 1e-9, "{next:?}");
+    assert!(crate::snap_wake::snapped(&h.app, next).is_some() && crate::snap_wake::snapped(&h.app, middle).is_some());
 }
 
 /// #39319: a Pivot picked in the middle of an edge stays the middle. The plane follows it, an
