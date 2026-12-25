@@ -38,9 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(
 /// The row called `name`, or the only one there is when the request names none.
 fn find_row<'a>(field: &str, list: &str, name: Option<&str>, mut names: impl ExactSizeIterator<Item = &'a str>) -> Result<usize> {
     match name.map(str::trim) {
-        Some(name) => {
-            names.position(|n| n == name).ok_or_else(|| bad(CMD, format!("`solve.{field}`: {list} has no `{}`", shown(name))))
-        }
+        Some(name) => names.position(|n| n == name).ok_or_else(|| bad(CMD, format!("`solve.{field}`: {list} has no `{}`", shown(name)))),
         None if names.len() > 1 => Err(bad(CMD, format!("`solve.{field}`: name one of {list}, there are {}", names.len()))),
         None => Ok(0),
     }
@@ -77,10 +75,9 @@ fn answer(solution: Solution) -> (Option<f64>, SolveAnswer) {
             let symmetric = [lower.map(f64::abs), upper].into_iter().flatten().reduce(f64::min);
             (None, SolveAnswer::Tolerance { symmetric, plus: upper, minus: lower, fits_when_moved: None })
         }
-        Solution::Tolerance(Allowance::Outside { below, above, fits_when_moved }) => (
-            Some(below.max(above)),
-            SolveAnswer::Tolerance { symmetric: None, plus: None, minus: None, fits_when_moved: Some(fits_when_moved) },
-        ),
+        Solution::Tolerance(Allowance::Outside { below, above, fits_when_moved }) => {
+            (Some(below.max(above)), SolveAnswer::Tolerance { symmetric: None, plus: None, minus: None, fits_when_moved: Some(fits_when_moved) })
+        }
     }
 }
 
