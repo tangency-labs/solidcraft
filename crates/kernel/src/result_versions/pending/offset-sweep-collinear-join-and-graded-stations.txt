@@ -1,0 +1,1 @@
+offset: keep joined straight curve segments collinear across small endpoint offsets (#36175)
