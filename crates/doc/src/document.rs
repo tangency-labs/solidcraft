@@ -7478,6 +7478,11 @@ pub struct Feature {
     /// own name means the one piece it found before, not every piece the face has now.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub piece_face_names: bool,
+    /// The places in [`Self::face_names`] whose pick lay a little off its face when it was made, so
+    /// the name is of the face nearest it (Offset Surface and Edit Face, #37147). When such a name
+    /// finds no face, the feature takes the face nearest the pick again, and says so.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub loose_face_picks: Vec<usize>,
     /// The names this feature still has from before format 52 of the caps of two-sided extrudes, which
     /// those builds named otherwise ([`crate::old_cap_names`]). Given their name of today when the
     /// design opens; one that could not be stays here and is read the old way.
@@ -10798,6 +10803,7 @@ impl Document {
             face_names: Vec::new(),
             plain_face_names: false,
             piece_face_names: false,
+            loose_face_picks: Vec::new(),
             old_cap_names: Vec::new(),
             require_sheet_faces: matches!(kind, FeatureKind::SheetRecognize { .. }),
             participants: Vec::new(),

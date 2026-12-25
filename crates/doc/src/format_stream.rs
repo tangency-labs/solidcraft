@@ -3923,6 +3923,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        loose_face_picks: Vec<usize>,
+        #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
         require_sheet_faces: bool,
@@ -3967,6 +3969,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                loose_face_picks: w.loose_face_picks,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
@@ -4019,6 +4022,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         plain_face_names: bool,
         #[serde(default)]
         piece_face_names: bool,
+        #[serde(default)]
+        loose_face_picks: Vec<usize>,
         #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
@@ -4074,6 +4079,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                loose_face_picks: w.loose_face_picks,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
@@ -4134,6 +4140,8 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         piece_face_names: bool,
         #[serde(default)]
+        loose_face_picks: Vec<usize>,
+        #[serde(default)]
         old_cap_names: Vec<String>,
         #[serde(default)]
         require_sheet_faces: bool,
@@ -4178,6 +4186,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 face_names: w.face_names,
                 plain_face_names: w.plain_face_names,
                 piece_face_names: w.piece_face_names,
+                loose_face_picks: w.loose_face_picks,
                 old_cap_names: w.old_cap_names,
                 require_sheet_faces: w.require_sheet_faces,
                 participants: w.participants,
