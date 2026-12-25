@@ -564,7 +564,9 @@ fn prepare_limited(
 }
 
 fn tessellate(item: &Placed<'_>, tolerance: &solidcraft_kernel::MeshTolerance) -> solidcraft_kernel::Result<Mesh> {
-    let mesh = item.body.body.mesh(tolerance)?;
+    let mut mesh = item.body.body.mesh(tolerance)?;
+    // As its display mesh says too: an imported mesh's shells can face either way, whatever its volume.
+    mesh.display_only_edges = item.body.body.is_mesh();
     if mesh.triangle_count() == 0 {
         return Err(KernelError::Invalid(format!("{} has no surface to mesh", item.body.name)));
     }
@@ -828,6 +830,23 @@ mod tests {
         kept.trim(0);
         assert_eq!(kept.bytes(), 0);
         assert!(!previous.unwrap().triangles.is_empty());
+    }
+
+    /// A mesh body's mesh says what it is, so hidden lines test every triangle of it (#39491): one of its
+    /// shells can be inside out, as only the whole mesh's volume is turned outward. A solid's does not.
+    #[test]
+    fn a_mesh_bodys_mesh_is_marked_and_a_solids_is_not() {
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 8, "height": 5, "operation": "new"})).unwrap();
+        let world = s.world_state().unwrap();
+        let mut items = placed(&s, &world, |_| true, "test").unwrap();
+        let tolerance = solidcraft_kernel::MeshTolerance { chord: 0.02, angle: None };
+        let solid = tessellate(&items[0], &tolerance).unwrap();
+        assert!(!solid.display_only_edges);
+        let mut body = items[0].body.clone();
+        body.body = solidcraft_kernel::mesh_body(&solid.positions, &solid.triangles).unwrap();
+        items[0].body = &body;
+        assert!(tessellate(&items[0], &tolerance).unwrap().display_only_edges);
     }
 
     /// The meshes made for one scene serve the next: a body the design holds unchanged is not

@@ -173,7 +173,8 @@ impl Shared {
                 e.end = incident.len();
             }
         }
-        // An imported mesh can hold a shell turned inside out among good ones: all of it stays tested.
+        // An imported mesh can hold a shell turned inside out among good ones: all of it stays tested
+        // (`meshes::tessellate` marks it).
         let solid = closed && one_way == 0 && volume6 > 0. && !mesh.display_only_edges;
         Ok(Self { mesh: mesh.clone(), tree, edges, incident, solid })
     }
@@ -486,6 +487,8 @@ struct Query<'a, 'b> {
     instances: &'a Bvh,
     view: &'a View,
     depth_eps: f64,
+    /// The scene's merge tolerance, in the view's right and up.
+    eps: f64,
     a: Vec3,
     b: Vec3,
     bounds: Aabb3,
@@ -551,7 +554,9 @@ impl Query<'_, '_> {
                 }
                 self.budget.spend()?;
                 let points = triangle(self.view, shared, placed, *id)?;
-                if let Some((lo, hi)) = occluded(self.a, self.b, points, self.depth_eps) {
+                // Nothing behind a solid's near side makes up for a line lost between two of its triangles.
+                let beside = if shared.solid { self.eps } else { 0. };
+                if let Some((lo, hi)) = occluded(self.a, self.b, points, self.depth_eps, beside) {
                     self.covered.add(lo, hi)?;
                     if self.covered.contains(0., 1.) {
                         break;
@@ -768,6 +773,7 @@ pub(crate) fn drawing_from(
                 instances: &instances,
                 view,
                 depth_eps,
+                eps,
                 a,
                 b,
                 bounds: bounds([a, b]),
@@ -837,6 +843,7 @@ pub(crate) fn drawing_from(
                     instances: &instances,
                     view,
                     depth_eps,
+                    eps,
                     a,
                     b,
                     bounds: bounds([a, b]),
@@ -1113,6 +1120,31 @@ mod tests {
         let mut inside_out = box_mesh();
         inside_out.triangles.iter_mut().for_each(|t| t.reverse());
         assert!(!made(inside_out));
+    }
+
+    /// Cubes in a row along the line of sight of an isometric view (#39491): the edges of the one behind
+    /// run along the sides the front one's triangles share, and rounding puts such a line outside both.
+    /// All of it stays hidden, though the front cube's far side, which used to cover it, is not tested.
+    #[test]
+    fn a_line_along_a_side_two_triangles_share_stays_hidden() {
+        use std::f64::consts::FRAC_PI_4;
+        for yaw in [FRAC_PI_4, -FRAC_PI_4, 3. * FRAC_PI_4, -3. * FRAC_PI_4] {
+            let cam = Camera { target: Vec3::ZERO, yaw, pitch: 0.615_479_708_670_387_3, fov: 0., distance: 500., ..Default::default() };
+            let toward = cam.basis().2;
+            // Of a cube `side` across from `corner`: where its corner nearest the viewer lies.
+            let nearest = |side: f64| Vec3::new(if toward.x > 0. { side } else { 0. }, if toward.y > 0. { side } else { 0. }, side);
+            for step in 0..40 {
+                let back = 30. + 1.7 * f64::from(step);
+                let away = Vec3::new(back * toward.x.signum(), back * toward.y.signum(), back);
+                let behind = nearest(20.) - away - nearest(4.);
+                let placed = [(Vec3::ZERO, Vec3::new(20., 20., 20.)), (behind, Vec3::new(4., 4., 4.))];
+                let lines = drawing(&boxes(&box_mesh(), &placed), &[], &View::from_camera(&cam)).unwrap().lines;
+                let of_the_one_behind = |l: &&Line| l.owner.is_some_and(|o| o.placement == 1);
+                assert!(lines.iter().any(|l| l.hidden), "yaw {yaw}, {back} behind");
+                let shown = lines.iter().filter(of_the_one_behind).filter(|l| !l.hidden).collect::<Vec<_>>();
+                assert!(shown.is_empty(), "yaw {yaw}, {back} behind: {shown:?}");
+            }
+        }
     }
 
     /// A caller that keeps one body's lines gets them as they come with every body's, the stretches it

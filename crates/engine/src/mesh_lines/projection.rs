@@ -191,7 +191,7 @@ impl Tree {
         } else {
             for t in &self.triangles {
                 if overlap(&t.bounds, bx)
-                    && let Some(span) = occluded(a, b, t.p, eps)
+                    && let Some(span) = occluded(a, b, t.p, eps, 0.)
                 {
                     out.push(span);
                 }
@@ -216,7 +216,10 @@ pub(crate) fn clip(lo: &mut f64, hi: &mut f64, f0: f64, f1: f64) -> bool {
     }
     *hi > *lo
 }
-pub(super) fn occluded(a: Vec3, b: Vec3, t: [Vec3; 3], eps: f64) -> Option<(f64, f64)> {
+/// The part of the line from `a` to `b` that triangle `t` hides, more than `eps` behind it. A line that
+/// runs along a side of it, both ends within `beside` of the side's own line, counts as inside that
+/// side: rounding can put a line along the side two triangles share outside both.
+pub(super) fn occluded(a: Vec3, b: Vec3, t: [Vec3; 3], eps: f64, beside: f64) -> Option<(f64, f64)> {
     let [p, q, r] = t;
     let area = cross(xy(q - p), xy(r - p));
     if area.abs() < 1e-20 {
@@ -225,7 +228,11 @@ pub(super) fn occluded(a: Vec3, b: Vec3, t: [Vec3; 3], eps: f64) -> Option<(f64,
     let (mut lo, mut hi) = (0.0, 1.0);
     for (u, v) in [(p, q), (q, r), (r, p)] {
         let side = |w: Vec3| cross(xy(v - u), xy(w - u)) * area.signum();
-        if !clip(&mut lo, &mut hi, side(a), side(b)) {
+        let (from, to) = (side(a), side(b));
+        if from.abs().max(to.abs()) <= beside * xy(v - u).len() {
+            continue;
+        }
+        if !clip(&mut lo, &mut hi, from, to) {
             return None;
         }
     }
@@ -496,10 +503,10 @@ mod tests {
     #[test]
     fn a_line_is_split_at_triangle_boundaries_and_depth_crossings() {
         let t = [Vec3::new(0., 0., 1.), Vec3::new(2., 0., 1.), Vec3::new(0., 2., 1.)];
-        let (lo, hi) = occluded(Vec3::new(-1., 0.5, 0.), Vec3::new(3., 0.5, 0.), t, 0.).unwrap();
+        let (lo, hi) = occluded(Vec3::new(-1., 0.5, 0.), Vec3::new(3., 0.5, 0.), t, 0., 0.).unwrap();
         assert!((lo - 0.25).abs() < 1e-9 && (hi - 0.625).abs() < 1e-9);
-        assert!(occluded(Vec3::new(0., 0.5, 2.), Vec3::new(1., 0.5, 2.), t, 0.).is_none());
-        let (lo, hi) = occluded(Vec3::new(0., 0.5, 0.), Vec3::new(1., 0.5, 2.), t, 0.).unwrap();
+        assert!(occluded(Vec3::new(0., 0.5, 2.), Vec3::new(1., 0.5, 2.), t, 0., 0.).is_none());
+        let (lo, hi) = occluded(Vec3::new(0., 0.5, 0.), Vec3::new(1., 0.5, 2.), t, 0., 0.).unwrap();
         assert!(lo.abs() < 1e-9 && (hi - 0.5).abs() < 1e-9);
     }
 }
