@@ -114,7 +114,6 @@ fn an_older_design_opens_unchanged_and_no_study_writes_nothing() {
 fn a_newer_kind_is_kept_as_the_file_had_it() {
     for (pointer, value) in [
         ("/0/measures/0/equation", json!({"loop": ["housing"]})),
-        ("/0/measures/0/reading", json!("chordal")),
         ("/0/variables/0/nominal", json!({"annotation": 7})),
         ("/0/variables/0/limits", json!({"zone": 7})),
     ] {

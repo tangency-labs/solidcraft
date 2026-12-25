@@ -51,7 +51,8 @@ fn linked_design() -> (Session, Value) {
 /// The box's length, dimensioned in a new drawing on a front view with the settings `view`: a nominal
 /// size.
 fn dimensioned(s: &mut Session, view: Value) -> Value {
-    let drawing = exec(s, "drawing.create", json!({}))["drawing"].clone();
+    exec(s, "drawing.create", json!({}));
+    let drawing = json!(solidcraft_doc::ids::encode(s.drawing("test").unwrap().id));
     let mut base = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]});
     base.as_object_mut().unwrap().extend(view.as_object().unwrap().clone());
     let view = exec(s, "drawing.view.base", base);
@@ -489,7 +490,8 @@ fn a_case_reads_a_drawing_dimension_in_its_pose() {
     let at = json!({"occurrence": 0, "point": [0, 20, 0], "z": [1, 0, 0]});
     exec(&mut s, "joint.as_built", json!({"type": "revolute", "name": "Hinge", "a": 0, "b": "Leaf", "at": at}));
     let leaf = s.doc.occurrences.iter().find(|o| o.name.starts_with("Leaf")).unwrap().id;
-    let drawing = exec(&mut s, "drawing.create", json!({}))["drawing"].clone();
+    exec(&mut s, "drawing.create", json!({}));
+    let drawing = json!(solidcraft_doc::ids::encode(s.drawing("test").unwrap().id));
     let mut dimension = |pose: Value| {
         let view = json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [150, 150], "pose": pose});
         let view = exec(&mut s, "drawing.view.base", view);

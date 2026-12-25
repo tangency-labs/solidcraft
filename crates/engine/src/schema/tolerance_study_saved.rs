@@ -2,7 +2,8 @@
 //! `tolerance.study.create`, `edit`, `list`, `inspect` and `remove`. Their rows are
 //! `tolerance.study.evaluate`'s ([`super::tolerance_study`]).
 
-use schemars::JsonSchema;
+use schemars::generate::SchemaSettings;
+use schemars::{JsonSchema, Schema, SchemaGenerator};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use solidcraft_doc::ids::ObjectId;
@@ -298,11 +299,20 @@ pub struct StudyCaseShown {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<Value>,
     /// The variables with other values, as `create` takes them.
-    #[schemars(with = "Vec<StudyCaseChangeInput>")]
+    #[schemars(schema_with = "as_given::<Vec<StudyCaseChangeInput>>")]
     pub changes: Value,
     /// What is lost, and what to do.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+}
+
+/// The schema of a part of a reply that is in the form a command takes: what `T` may leave out, the
+/// reply leaves out too. The schema of a reply would ask for every field.
+fn as_given<T: JsonSchema>(_: &mut SchemaGenerator) -> Schema {
+    let inline = SchemaSettings::draft2020_12().with(|settings| settings.inline_subschemas = true);
+    let mut schema = inline.into_generator().into_root_schema_for::<T>();
+    schema.remove("$schema");
+    schema
 }
 
 /// `tolerance.study.inspect`'s reply.
@@ -312,7 +322,7 @@ pub struct ToleranceStudyInspected {
     #[schemars(with = "u64")]
     pub study: ObjectId,
     /// The study as `tolerance.study.create` takes it.
-    #[schemars(with = "StudyDefinition")]
+    #[schemars(schema_with = "as_given::<StudyDefinition>")]
     pub definition: Value,
     /// How each variable stands, in the definition's order; with the case's values if one is asked for.
     pub variables: Vec<StudyRowState>,
