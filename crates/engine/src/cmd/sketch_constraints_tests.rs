@@ -4966,3 +4966,43 @@ fn dimensions_left_unjudged_at_the_limit_of_solves_are_not_kept() {
     assert_eq!(kept(0), (vec![0, 1], dof - 2));
     assert_eq!(kept(super::MAX_TRIALS - 1), (vec![], dof));
 }
+
+/// Wherever the limit of solves is met, the freedom counted is what a fresh solve of the sketch
+/// with the kept dimensions finds.
+#[test]
+fn the_freedom_left_is_right_wherever_the_limit_of_solves_is_met() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [30, 4], [26, 25], [-3, 19]], "closed": true, "infer": false}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [50, 0], "p1": [80, 20]}));
+    let sk = sketch(&s);
+    let group: Vec<(usize, ConstraintKind)> = sk
+        .curves
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match c.kind {
+            CurveKind::Line { a, b } => {
+                let (p, q) = (sk.point(a)?, sk.point(b)?);
+                Some([
+                    (2 * i, ConstraintKind::Distance { p: a, q: b, value: p.dist(q) }),
+                    (2 * i + 1, ConstraintKind::Length { l: i, value: p.dist(q) }),
+                ])
+            }
+            _ => None,
+        })
+        .flatten()
+        .collect();
+    let dof = solidcraft_sketch::solve(&mut sk.clone()).dof;
+    let judge = |trials: usize| {
+        let mut dims = super::MeasuredDims { sk: sk.clone(), dof, trials, kept: Vec::new() };
+        dims.keep(&group, None);
+        let (_, fresh) = super::solved_with(&sk, dims.kept.iter().map(|(_, k)| k)).unwrap();
+        assert_eq!(dims.dof, fresh, "{} solves", super::MAX_TRIALS - trials);
+        (dims.kept.len(), dims.trials - trials)
+    };
+    let (all, needed) = judge(0);
+    assert!(all == 6 && needed > 2, "{all} {needed}");
+    for solves in 0..=needed {
+        let (kept, _) = judge(super::MAX_TRIALS - solves);
+        assert!(kept <= all, "{solves}: {kept}");
+    }
+}
