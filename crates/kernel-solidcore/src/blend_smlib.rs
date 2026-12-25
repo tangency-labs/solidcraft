@@ -436,9 +436,14 @@ mod imp {
     /// What `own` builds after a later round failed with `e` on a copy whose carried rounds are
     /// blended again with it, where the copy's own rounds alone make another blend (`differ`), or a
     /// refusal. Stopped work (cancelled, or out of fuel) is passed on, never tried again. Where
-    /// both fail, the refusal is `own`'s, the round the copy is left with, unless `e` names a
-    /// larger size that fits (under every one of `sizes`): that size builds on the copy too, with
-    /// the carried rounds.
+    /// both fail, the refusal is `own`'s, the round the copy is left with, but for two cases:
+    /// - `e` names a larger size that fits, under every one of `sizes`. That is a size of the blend
+    ///   with the carried rounds: the kernel's estimate where the radii differ, and where they are
+    ///   equal one it built with the carried rounds at that size too. It says where to look, not
+    ///   that the copy's round builds there.
+    /// - `own` is refused as input ([`KernelError::Invalid`]) and `e` is a failure of the operation,
+    ///   or too large without a size: the callers' search for the largest size that fits, and their
+    ///   other ways to build the round, go on from `e` and would stop at `own`'s.
     pub(super) fn or_own_rounds<T>(e: KernelError, sizes: &[f64], differ: impl FnOnce() -> bool, own: impl FnOnce() -> Result<T>) -> Result<T> {
         let stopped = |e: &KernelError| matches!(e, KernelError::Stopped(_)) || crate::blend::cancelled();
         if stopped(&e) || !differ() {
@@ -446,9 +451,17 @@ mod imp {
         }
         let code = crate::failure::code_for(&e);
         let named = e.largest_fit().filter(|fit| sizes.iter().all(|size| fit < size));
+        let goes_on = match &e {
+            KernelError::Failed(_) | KernelError::Wrapper { .. } => true,
+            KernelError::TooLarge(_) => e.largest_fit().is_none(),
+            _ => false,
+        };
+        let stands = |last: &KernelError| {
+            named.is_some_and(|fit| last.largest_fit().is_none_or(|other| fit > other)) || (goes_on && matches!(last, KernelError::Invalid(_)))
+        };
         match solidcore_ops::attempts::run("app.fillet.own_rounds", own) {
-            Err(last) if !stopped(&last) && named.is_some_and(|fit| last.largest_fit().is_none_or(|other| fit > other)) => {
-                // As in `crate::blend::or_refused`: without the proofs the size is not the last word.
+            Err(last) if !stopped(&last) && stands(&last) => {
+                // As in `crate::blend::or_refused`: without the proofs `e` is not the last word.
                 if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                     crate::rigor::worded_by_rigor();
                 }
@@ -1211,7 +1224,8 @@ mod tests {
     /// #34474 review: after a blend with the rounds a move carried to a copy failed, the copy's own
     /// rounds are tried, but not after a stop or a spent budget, nor where they would only make the
     /// same blend again. Where both fail, the refusal is the one that names the larger size that
-    /// fits, else the copy's own; a size that is not under the one asked for names nothing.
+    /// fits, else the copy's own; a size that is not under the one asked for names nothing. The
+    /// copy's own refusal as input does not replace a failure the callers go on from.
     #[test]
     fn a_failed_blend_with_carried_rounds_is_tried_with_the_copys_own_unless_stopped() {
         use super::imp::or_own_rounds;
@@ -1234,6 +1248,8 @@ mod tests {
             (large(1.5), large(2.5), large(2.5)),
             (open(), large(1.5), large(1.5)),
             (corner(), open(), open()),
+            (open(), corner(), open()),
+            (KernelError::TooLarge("too large".into()), corner(), KernelError::TooLarge("too large".into())),
             (large(5.0), open(), open()),
             (large(2.5), out_of_fuel.clone(), out_of_fuel),
         ] {

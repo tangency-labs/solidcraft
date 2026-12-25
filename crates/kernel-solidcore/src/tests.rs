@@ -6961,6 +6961,37 @@ fn a_mirrored_copy_whose_carried_rounds_do_not_blend_again_takes_the_round_with_
     }
 }
 
+/// #34474 review: a third round that meets a mitre a mirror carried and a mitre made on the copy. A
+/// 30 x 30 x 20 box, two top edges rounded 2 mm, is mirrored; the copy's two bottom edges below them
+/// are rounded 2 mm, with the arc at the far end of a top round, an edge the box before the top
+/// rounds does not have. So the upright edge between them, 2 mm without its tangent chain, cannot be
+/// blended with every round on record, and is blended again with the copy's own, as on a copy without
+/// carried rounds (0.72.0 takes 15.5261025 mm³). By hand, `K r²` of each section of the sharp 16 mm,
+/// `K = 1 − π/4`; at the bottom the corner is a ball's, `K · 2r³/3`; at the top the round runs on up
+/// into the mitre. There, at depth `2 − t` under the top, the section is a square of side `√(4 − t²)`
+/// from the round's axis, and what lies outside the round's circle in it is
+/// `4 − t² − t√(4 − t²) − π + 4 asin(t/2)` up to `t = √2`, none past it: `8√2 − 32/3` in all.
+/// Together `K (64 + 16/3) + 8√2 − 32/3` = 15.526102503 mm³. A round made plainly runs on into both
+/// mitres: `64 K + 2 (8√2 − 32/3)` = 15.028601207 mm³.
+#[test]
+fn a_round_between_a_carried_mitre_and_one_made_on_the_copy_blends_with_the_copys_own() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(30.0, 30.0, 20.0)).unwrap();
+    let rounded = fillet(&block, &[Vec3::new(15.0, 0.0, 20.0), Vec3::new(30.0, 15.0, 20.0)], 2.0).unwrap();
+    let mirror = [[-1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [-120.0, 0.0, 0.0, 1.0]];
+    let copy = transform_matrix(&rounded, mirror).unwrap();
+    // The arc's middle, 2 − √2 in from the box's sharp edge both ways.
+    let inset = 2.0 - 2f64.sqrt();
+    let arc = Vec3::new(-120.0, inset, 20.0 - inset);
+    let own = fillet(&copy, &[Vec3::new(-135.0, 0.0, 0.0), Vec3::new(-150.0, 15.0, 0.0), arc], 2.0).unwrap();
+    let out = fillet(&own, &[Vec3::new(-150.0, 0.0, 10.0)], 2.0).unwrap();
+    assert!(out.validity().is_empty(), "{:?}", out.validity());
+    let taken = measure(&own).unwrap().volume - measure(&out).unwrap().volume;
+    let (k, into_mitre) = (1.0 - PI / 4.0, 8.0 * 2f64.sqrt() - 32.0 / 3.0);
+    let want = k * (64.0 + 16.0 / 3.0) + into_mitre;
+    let plain = 64.0 * k + 2.0 * into_mitre;
+    assert!((taken - want).abs() < 1e-6, "{taken} vs {want} (made plainly: {plain})");
+}
+
 /// #34473 review: a saved moved copy's record of its rounds (`Body::with_rounds_moved_from`) is
 /// refused when its history does not take each face and edge of the body moved to one of its own,
 /// as a move's does. Such a history can pass `check_counts` (two faces from the same face of the

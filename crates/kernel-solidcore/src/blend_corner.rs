@@ -398,8 +398,10 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
 /// record before #34473, so such a seam on it was rounded as an edge of its own, and saved
 /// designs that do that must keep building. Where only the carried rounds make a pick such a
-/// seam, the pick is taken as before: with the rounds made on the body alone. `on_record` says
-/// whether the carried rounds are looked at at all.
+/// seam, the pick is taken as before: with the rounds made on the body alone. So is a round that
+/// all the rounds on record give no blend for (one of them, made on the copy, rounded an edge the
+/// body before the carried rounds does not have): its corner with the copy's own rounds is blended
+/// again as before. `on_record` says whether the carried rounds are looked at at all.
 pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn, on_record: OnRecord) -> Result<Found> {
     // The rounds on record, latest first: each one's body before it and the body over that.
     let levels = round_levels(body);
@@ -408,22 +410,21 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
         OnRecord::All => levels.as_slice(),
         OnRecord::Own => made,
     };
-    match later_over(looked_at, made.len(), body, picked, sizes, turn)? {
-        Some(later) => Ok(later),
-        None => {
-            // A seam picked alone.
-            if made.len() < looked_at.len()
-                && let Some(later) = later_over(made, made.len(), body, picked, sizes, turn)?
-            {
-                return Ok(later);
-            }
-            Err(KernelError::Invalid(
-                "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
-                 into that corner, at its radius, and the corner is rounded again with it"
-                    .into(),
-            ))
-        }
+    let found = later_over(looked_at, made.len(), body, picked, sizes, turn)?;
+    if !matches!(found, Some(Some(_)))
+        && made.len() < looked_at.len()
+        && let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)?
+    {
+        return Ok(own);
     }
+    // `None`: a seam picked alone.
+    found.ok_or_else(|| {
+        KernelError::Invalid(
+            "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
+             into that corner, at its radius, and the corner is rounded again with it"
+                .into(),
+        )
+    })
 }
 
 /// How many of the rounds on record, latest first, were made on the body itself: down to the first
@@ -440,20 +441,16 @@ fn own_levels(body: &Body) -> usize {
 
 /// Whether [`later_corners`] finds another blend for these picks with the body's own rounds alone
 /// ([`OnRecord::Own`]) than with the carried ones too: what is left to try where the latter fails.
-/// `false` for a body no move carried rounds to, where the carried rounds change nothing, and
-/// where the body's own rounds refuse the picks.
+/// `false` for a body no move carried rounds to, where no carried round is blended again (the
+/// blend is then already the own rounds' one), and where the body's own rounds refuse the picks.
 pub(crate) fn own_rounds_differ(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<bool> {
     let levels = round_levels(body);
     let made = levels.get(..own_levels(body)).unwrap_or(&levels);
     if made.len() == levels.len() {
         return Ok(false);
     }
-    let Some(all) = later_over(&levels, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
-    let Some(own) = later_over(made, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
-    Ok(match all {
-        Some((later, _)) => later.carried,
-        None => own.is_some(),
-    })
+    let Some(Some((later, _))) = later_over(&levels, made.len(), body, picked, sizes, turn)? else { return Ok(false) };
+    Ok(later.carried && later_over(made, made.len(), body, picked, sizes, turn)?.is_some())
 }
 
 /// What [`later_corners`] finds: the blend to make and the new edges, if a later round is one.
