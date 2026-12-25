@@ -53,9 +53,9 @@ def _claim(path: Path) -> Iterator[None]:
             fd = os.open(lock, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             raise SolidCraftError(_ALREADY_RUNNING) from None
-        except PermissionError as exc:
+        except OSError as exc:
             raise SolidCraftError(f"could not claim SolidCraft session lock {lock}: {exc}") from exc
-    except PermissionError as exc:
+    except OSError as exc:
         # On Windows, an O_TEMPORARY lock still pending deletion can also deny this open.
         raise SolidCraftError(f"could not claim SolidCraft session lock {lock}: {exc}") from exc
     try:
@@ -69,6 +69,8 @@ def _claim(path: Path) -> Iterator[None]:
                     raise SolidCraftError(_ALREADY_RUNNING)
             except (BlockingIOError, FileNotFoundError):
                 raise SolidCraftError(_ALREADY_RUNNING) from None
+            except OSError as exc:
+                raise SolidCraftError(f"could not claim SolidCraft session lock {lock}: {exc}") from exc
         try:
             # Also protect sessions started by clients predating the lock.
             existing = connect_daemon(path)
@@ -199,10 +201,11 @@ class Remote:
     """A connection to a running session daemon."""
 
     def __init__(self, path: Path | None = None, *, timeout: float | None = None) -> None:
+        path = path or session_file()
         port, self._token = _endpoint(path)
         try:
             self._sock = socket.create_connection(("127.0.0.1", port), timeout=timeout)
-        except ConnectionRefusedError as exc:
+        except OSError as exc:
             raise _DaemonUnavailable("the SolidCraft session daemon is not listening") from exc
         try:
             self._file = self._sock.makefile("rwb")
@@ -214,6 +217,12 @@ class Remote:
             self.ended = about.get("ended", False)
             self.server_version: str = about.get("server_version", "")
             self.instructions: str = about.get("instructions", "")
+        except (OSError, ValueError, SolidCraftError) as exc:
+            self.close()
+            raise SolidCraftError(
+                f"could not get information from the SolidCraft session daemon at {path}: {exc}. "
+                "End that session, or delete the session file if no SolidCraft session is running."
+            ) from exc
         except BaseException:
             self.close()
             raise
@@ -259,10 +268,6 @@ def connect_daemon(path: Path | None = None) -> Remote | None:
         return Remote(path, timeout=1)
     except _DaemonUnavailable:
         return None
-    except (OSError, ValueError) as exc:
-        # A session that cannot answer is not permission to replace its design or silently
-        # create another one.
-        raise SolidCraftError("could not get information from the SolidCraft session daemon") from exc
 
 
 def daemon_running(path: Path | None = None) -> bool:

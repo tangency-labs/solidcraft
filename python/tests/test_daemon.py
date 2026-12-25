@@ -134,7 +134,7 @@ def test_a_failed_daemon_handshake_closes_the_stream_and_socket(endpoint):
 def test_a_failed_socket_wrap_closes_the_socket(endpoint):
     path, sock = endpoint
     sock.makefile.side_effect = OSError("no stream")
-    with pytest.raises(OSError, match="no stream"):
+    with pytest.raises(_daemon.SolidCraftError, match="no stream"):
         _daemon.Remote(path)
     sock.close.assert_called_once()
 
@@ -256,13 +256,14 @@ def test_concurrent_serve_is_refused_before_publication(tmp_path, daemon):
     assert not list(tmp_path.iterdir())
 
 
-def test_serve_reports_lock_permission_error(tmp_path, daemon, monkeypatch, capsys):
+@pytest.mark.parametrize("lock_error", [PermissionError, OSError])
+def test_serve_reports_lock_open_error(tmp_path, daemon, monkeypatch, capsys, lock_error):
     from solidcraft import __main__
 
     path = tmp_path / "session.json"
     monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
     with monkeypatch.context() as patch:
-        patch.setattr(_daemon.os, "open", Mock(side_effect=PermissionError("access denied")))
+        patch.setattr(_daemon.os, "open", Mock(side_effect=lock_error("access denied")))
         assert __main__.main(["serve"]) == 1
     error = capsys.readouterr().err
     assert "could not claim SolidCraft session lock" in error
@@ -271,7 +272,21 @@ def test_serve_reports_lock_permission_error(tmp_path, daemon, monkeypatch, caps
     _daemon.Client.assert_not_called()
 
 
-def test_serve_checks_existing_daemon_and_can_replace_a_stale_endpoint(endpoint, daemon):
+@pytest.mark.skipif(_daemon.os.name == "nt", reason="flock is used on POSIX")
+def test_serve_reports_flock_error(tmp_path, daemon, monkeypatch, capsys):
+    import fcntl
+    from solidcraft import __main__
+
+    path = tmp_path / "session.json"
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    monkeypatch.setattr(fcntl, "flock", Mock(side_effect=OSError("lock unavailable")))
+    assert __main__.main(["serve"]) == 1
+    assert "lock unavailable" in capsys.readouterr().err
+    _daemon.Client.assert_not_called()
+
+
+@pytest.mark.parametrize("connect_error", [ConnectionRefusedError, TimeoutError, OSError])
+def test_serve_checks_existing_daemon_and_can_replace_a_stale_endpoint(endpoint, daemon, connect_error):
     path, sock = endpoint
     original = path.read_bytes()
     stream = sock.makefile.return_value
@@ -280,26 +295,48 @@ def test_serve_checks_existing_daemon_and_can_replace_a_stale_endpoint(endpoint,
         _daemon.serve([], path)
     assert path.read_bytes() == original
     _daemon.Client.assert_not_called()
-    _daemon.socket.create_connection.side_effect = ConnectionRefusedError()
+    _daemon.socket.create_connection.side_effect = connect_error()
     _daemon.serve([], path)
     _daemon.Client.assert_called_once()
     assert not path.exists()
 
 
-def test_unresponsive_daemon_is_not_replaced_or_mistaken_for_no_session(endpoint, daemon, monkeypatch, capsys):
+@pytest.mark.parametrize("connect_error", [ConnectionRefusedError, TimeoutError, OSError])
+def test_failed_connect_falls_back_to_headless(endpoint, monkeypatch, connect_error):
+    import solidcraft
+    from solidcraft import _session
+
+    path, _ = endpoint
+    monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
+    _daemon.socket.create_connection.side_effect = connect_error()
+    headless = Mock()
+    monkeypatch.setattr(_session, "headless", headless)
+    assert solidcraft.session() is headless.return_value
+    headless.assert_called_once()
+
+
+@pytest.mark.parametrize("reply", [TimeoutError(), b"", b"not JSON\n", b'{"error":"bad token"}\n', b'{"result":"wrong"}\n'])
+def test_unresponsive_daemon_is_not_replaced_or_mistaken_for_no_session(endpoint, daemon, monkeypatch, capsys, reply):
     import solidcraft
     from solidcraft import __main__
 
     path, sock = endpoint
     monkeypatch.setenv("SOLIDCRAFT_SESSION", str(path))
     original = path.read_bytes()
-    sock.makefile.return_value.readline.side_effect = TimeoutError()
+    if isinstance(reply, BaseException):
+        sock.makefile.return_value.readline.side_effect = reply
+    else:
+        sock.makefile.return_value.readline.return_value = reply
     with pytest.raises(_daemon.SolidCraftError, match="could not get information"):
         _daemon.serve([], path)
     with pytest.raises(_daemon.SolidCraftError, match="could not get information"):
         solidcraft.session()
     assert __main__.main(["status"]) == 1
-    assert "could not get information" in capsys.readouterr().err
+    assert __main__.main(["stop"]) == 1
+    error = capsys.readouterr().err
+    assert "could not get information" in error
+    assert str(path) in error
+    assert "delete the session file if no SolidCraft session is running" in error
     assert path.read_bytes() == original
     _daemon.Client.assert_not_called()
 
