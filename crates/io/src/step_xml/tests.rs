@@ -270,8 +270,77 @@ fn alternatives_and_positions_of_one_use_are_not_placed() {
     let class = r#"<Classification uid="alt"><Class><ClassString>alternative</ClassString></Class><Role>alternative</Role></Classification>"#;
     let read = read_ok(&file(&[MM, class, &top, &a, &b, &stored("a.stp")].concat()));
     assert_eq!(read.structure.parts[0].children.iter().map(|u| u.name.as_deref()).collect::<Vec<_>>(), [Some("a.1")]);
+    assert_eq!(read.structure.tops, [0]);
     assert_eq!(read.skipped.get("alternative NextAssemblyOccurrenceUsage"), Some(&1));
     assert_eq!(read.warnings, ["1 position given for one use of a subassembly only: the parts are where the subassembly has them"]);
+}
+
+/// A part belongs in the assembly that uses it, also where that use is left out: at the top it would
+/// come in at the origin. Beside a part that is placed, only that one is read; without one, nothing.
+#[test]
+fn a_part_whose_only_use_is_left_out_is_not_at_the_top() {
+    let (used, occurs) = (usage("b.1", &matrix(NO_TURN, "0 0 0")), occurrence("b.1"));
+    let class = r#"<Classification uid="alt"><Class><ClassString>alternative</ClassString></Class></Classification>"#;
+    let alternative = used.replace("<Related", r#"<ClassifiedAs><Classification uidRef="alt"/></ClassifiedAs><Related"#);
+    for (why, used, occurs) in [
+        ("an alternative", alternative, occurs.clone()),
+        ("twice the size", used.replace("<Translation", "<Scale>2.0</Scale><Translation"), occurs.clone()),
+        ("no position to read", usage("b.1", &matrix("1 0 0", "0 0 0")), occurs.clone()),
+        ("a use of another kind", used.replace("NextAssembly", "PromissoryAssembly"), occurs.clone()),
+        ("a place in one use of a subassembly", used.clone(), occurs.replace("SingleOccurrence", "SpecifiedOccurrence")),
+        ("a quantity", used.clone(), occurs.replace("SingleOccurrence", "QuantifiedOccurrence")),
+    ] {
+        let a = part("a", &(shape("a.stp") + &occurrence("a.1")));
+        let b = part("b", &(shape("b.stp") + &occurs));
+        let top = part("top", &(usage("a.1", &matrix(NO_TURN, "0 0 0")) + &used));
+        let s = read_ok(&file(&[MM, class, &top, &a, &b, &stored("a.stp"), &stored("b.stp")].concat())).structure;
+        assert_eq!((s.parts.iter().map(Part::label).collect::<Vec<_>>(), s.tops.as_slice()), (vec!["top", "a"], &[0][..]), "{why}");
+        assert_eq!(s.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["a.stp"], "{why}");
+        let alone = file(&[MM, class, &part("top", &used), &b, &stored("b.stp")].concat());
+        assert_eq!(read(alone.as_bytes()), Err(Error::Nothing), "{why}");
+    }
+}
+
+/// The class of a role has an identifier too, and that one can have a role: its own class, a circle
+/// of three, or one after the other through the whole file. The role of "AB" is the first
+/// identifier of its class each time, the one for exchange, which goes before one without a role.
+#[test]
+fn roles_that_lead_in_a_circle_come_to_an_end() {
+    let class = |i: usize, next: usize| {
+        let name = if i == 0 { "exchange identification information" } else { "something else" };
+        format!(r#"<Class uid="c{i}"><Id><Identifier uid="ci{i}" id="{name}" idRoleRef="c{next}"/></Id></Class>"#)
+    };
+    let several = part("a", &shape("a.stp")).replace(
+        r#"<Identifier uid="pid-a" id="a-01" idContextRef="o1"/>"#,
+        r#"<Identifier uid="i1" id="internal"/><Identifier uid="i2" id="AB" idRoleRef="c0"/>"#,
+    );
+    let chain = (0..50_000).map(|i| class(i, i + 1)).collect::<String>();
+    for classes in [class(0, 0), class(0, 1) + &class(1, 2) + &class(2, 0), chain] {
+        let read = read_ok(&file(&[classes.as_str(), &several, &stored("a.stp")].concat()));
+        assert_eq!(read.structure.parts[0].number.as_deref(), Some("AB"));
+    }
+}
+
+/// Wherever the reader runs out of steps, the file is refused: none is read with names or paths of
+/// files missing.
+#[test]
+fn a_search_that_is_broken_off_is_never_a_smaller_assembly() {
+    let xml = bracket();
+    let (whole, tree) = (read_ok(&xml), Tree::read(&xml).unwrap());
+    let needed = (0..100_000).find(|steps| {
+        tree.leave_steps(*steps);
+        match Reading::new(&tree).run() {
+            Ok(read) => {
+                assert_eq!(read, whole, "{steps} steps");
+                true
+            }
+            Err(e) => {
+                assert_eq!(e, Error::TooManyElements, "{steps} steps");
+                false
+            }
+        }
+    });
+    assert!(needed.is_some_and(|steps| steps > 0), "{needed:?}");
 }
 
 #[test]
@@ -376,6 +445,12 @@ fn other_schemas_are_named_and_refused() {
     for namespace in [ED3.replace("http:", "https:"), ED3.replace("/ed-3", "/-ed-3"), format!("{ED3}/")] {
         read_ok(&file_in(&namespace, &[part("a", &shape("a.stp")), stored("a.stp")].concat()));
     }
+    // Where the schema is said to be counts only for a root element in no namespace.
+    let xml = file(&[part("a", &shape("a.stp")), stored("a.stp")].concat());
+    let declared = format!(r#"xmlns:n0="{ED3}""#);
+    let foreign = xml.replace(&declared, r#"xmlns:n0="urn:example:other""#);
+    assert_eq!(read(foreign.as_bytes()), Err(Error::UnknownSchema("urn:example:other".into())));
+    read_ok(&xml.replace(&declared, "").replace("n0:Uos", "Uos"));
 }
 
 #[test]

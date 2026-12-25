@@ -69,7 +69,7 @@ pub enum Error {
     TooManyPlacements,
     #[error("the STEP XML file gives positions in `{0}`, a unit of length SolidCraft does not know")]
     UnknownUnit(String),
-    #[error("the STEP XML file names no assembly and no part with a geometry file")]
+    #[error("the STEP XML file names no assembly and no part with a geometry file that can be placed")]
     Nothing,
 }
 
@@ -88,7 +88,7 @@ pub struct Structure {
     pub header: Header,
     pub parts: Vec<Part>,
     pub files: Vec<File>,
-    /// The parts, by index, that are placed in no other: the file's top assemblies and loose parts.
+    /// The parts, by index, that are used in no other: the file's top assemblies and loose parts.
     pub tops: Vec<usize>,
 }
 
@@ -353,7 +353,14 @@ impl<'a> Reading<'a> {
         }
     }
 
-    fn run(mut self) -> Result<Read> {
+    fn run(self) -> Result<Read> {
+        let tree = self.tree;
+        let read = self.assembly();
+        // Any search the tree broke off has given up part of the file, up to the last name and path.
+        if tree.is_exhausted() { Err(Error::TooManyElements) } else { read }
+    }
+
+    fn assembly(mut self) -> Result<Read> {
         let tree = self.tree;
         let objects: Vec<usize> = tree.each(0, "DataContainer").flat_map(|c| tree.children(c)).collect();
         for context in objects.iter().filter(|o| tree.name(**o) == "ExchangeContext") {
@@ -367,16 +374,12 @@ impl<'a> Reading<'a> {
             }
         }
         let views = self.views(&objects);
-        let usages = self.usages(&views)?;
+        let (usages, used) = self.usages(&views)?;
         let placed = nesting(&usages, |view| self.label(views.get(view)))?;
         let shapes = self.shapes(&views)?;
-        let tops = self.tops(&views, &usages, &shapes);
+        let tops = self.tops(&views, &usages, &used, &shapes);
         if tops.iter().filter_map(|t| placed.get(*t)).fold(0usize, |sum, n| sum.saturating_add(*n)) > MAX_PLACEMENTS {
             return Err(Error::TooManyPlacements);
-        }
-        // Any search the tree broke off has given up part of the file.
-        if tree.is_exhausted() {
-            return Err(Error::TooManyElements);
         }
         if tops.is_empty() {
             return Err(Error::Nothing);
@@ -429,14 +432,27 @@ impl<'a> Reading<'a> {
         if let Some(own) = stated(tree.id(holder)) {
             return Some(own);
         }
-        let set = tree.child(holder, "IdentifierSet").unwrap_or(holder);
-        let role = |i: usize| match tree.role(i).and_then(|r| self.by_uid.get(r)).and_then(|class| self.id(*class)) {
+        let role = |i: usize| match self.role(i) {
             Some(role) if role.eq_ignore_ascii_case("exchange identification information") => 0,
             Some(role) if role.eq_ignore_ascii_case("identification information") => 1,
             _ => 2,
         };
-        let given = tree.each(set, "Identifier").filter(|i| stated(tree.id(*i)).is_some());
+        let given = self.identifiers(holder).filter(|i| stated(tree.id(*i)).is_some());
         given.min_by_key(|i| role(*i)).and_then(|i| stated(tree.id(i))).or_else(|| stated(tree.text(tree.child(holder, "IdentifierString")?)))
+    }
+
+    fn identifiers(&self, holder: usize) -> impl Iterator<Item = usize> + '_ {
+        self.tree.each(self.tree.child(holder, "IdentifierSet").unwrap_or(holder), "Identifier")
+    }
+
+    /// The role of an `Identifier`: the first identifier of the class it refers to. That one can
+    /// have a role of its own, which is not asked for: a file can lead from role to role in a circle.
+    fn role(&self, identifier: usize) -> Option<String> {
+        let tree = self.tree;
+        let class = self.by_uid.get(tree.role(identifier)?)?;
+        let id = tree.child(*class, "Id")?;
+        let given = stated(tree.id(id)).or_else(|| self.identifiers(id).find_map(|i| stated(tree.id(i))));
+        given.or_else(|| stated(tree.text(tree.child(id, "IdentifierString")?)))
     }
 
     /// The text of a `Name` (4.6.7): the plain one, or the first of those given by language.
@@ -516,26 +532,29 @@ impl<'a> Reading<'a> {
         views
     }
 
-    /// The parts placed in each view, by the index of their view.
-    fn usages(&mut self, views: &[View]) -> Result<Vec<Vec<Usage>>> {
+    /// The parts placed in each view, by the index of their view; and every view that is used in
+    /// an assembly, also where that use is left out.
+    fn usages(&mut self, views: &[View]) -> Result<(Vec<Vec<Usage>>, HashSet<usize>)> {
         let tree = self.tree;
         let view_of: HashMap<usize, usize> = views.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
         let (mut lost, mut special, mut unplaced, mut refused) = (0, 0, 0, Named::default());
         let mut out = Vec::with_capacity(views.len());
-        let mut used = HashSet::new();
+        let (mut placed, mut used) = (HashSet::new(), HashSet::new());
         for view in views {
             let mut children = Vec::new();
             for usage in tree.each(view.node, "ViewOccurrenceRelationship") {
+                let occurrence = tree.child(usage, "Related").and_then(|r| self.referred(r)).filter(|o| tree.name(*o) == "Occurrence");
+                let child = occurrence.and_then(|o| tree.around(o, "PartView")).and_then(|v| view_of.get(&v).copied());
+                used.extend(child);
                 if self.kind(usage) != "NextAssemblyOccurrenceUsage" {
                     self.skip(self.kind(usage));
                     continue;
                 }
-                let occurrence = tree.child(usage, "Related").and_then(|r| self.referred(r)).filter(|o| tree.name(*o) == "Occurrence");
                 let Some(occurrence) = occurrence else {
                     lost += 1;
                     continue;
                 };
-                used.insert(occurrence);
+                placed.insert(occurrence);
                 // Another part that may take the place of one that is placed too (7.5.3).
                 if self.classified(usage, "alternative") {
                     self.skip("alternative NextAssemblyOccurrenceUsage");
@@ -554,7 +573,7 @@ impl<'a> Reading<'a> {
                         continue;
                     }
                 }
-                let Some(child) = tree.around(occurrence, "PartView").and_then(|v| view_of.get(&v).copied()) else {
+                let Some(child) = child else {
                     lost += 1;
                     continue;
                 };
@@ -575,7 +594,7 @@ impl<'a> Reading<'a> {
             }
             out.push(children);
         }
-        let free = tree.all().filter(|n| tree.name(*n) == "Occurrence" && !used.contains(n) && self.kind(*n) != "SpecifiedOccurrence").count();
+        let free = tree.all().filter(|n| tree.name(*n) == "Occurrence" && !placed.contains(n) && self.kind(*n) != "SpecifiedOccurrence").count();
         if refused.count > 0 {
             let parts = counted(refused.count, "part was", "parts were");
             self.warnings.push(format!("{parts} left out because the position can't be read or is not a rigid one: {refused}"));
@@ -596,7 +615,7 @@ impl<'a> Reading<'a> {
             let occurrences = counted(free, "occurrence is placed", "occurrences are placed");
             self.warnings.push(format!("{occurrences} in no assembly: left out"));
         }
-        Ok(out)
+        Ok((out, used))
     }
 
     /// Where a `Placement` puts `child` in the assembly `view`; `None` when it can't be read, or is
@@ -768,11 +787,11 @@ impl<'a> Reading<'a> {
         files
     }
 
-    /// The views that stand at the top, by index: one for each part placed nowhere, the newest version
-    /// with something in it, and of its views the one of mechanical design (5.1.6).
-    fn tops(&mut self, views: &[View], usages: &[Vec<Usage>], shapes: &[Shape]) -> Vec<usize> {
+    /// The views that stand at the top, by index: one for each part used nowhere, the newest version
+    /// with something in it, and of its views the one of mechanical design (5.1.6). A part whose use
+    /// was left out is not one of them: it belongs in an assembly, not at the file's origin.
+    fn tops(&mut self, views: &[View], usages: &[Vec<Usage>], used: &HashSet<usize>, shapes: &[Shape]) -> Vec<usize> {
         let tree = self.tree;
-        let used: HashSet<usize> = usages.iter().flatten().map(|u| u.part).collect();
         let has_content = |i: usize| usages.get(i).is_some_and(|u| !u.is_empty()) || shapes.get(i).is_some_and(|s| !s.is_empty());
         let mechanical = |v: &View| {
             let context = tree.child(v.node, "InitialContext").and_then(|c| self.referred(c));

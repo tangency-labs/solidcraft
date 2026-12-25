@@ -398,6 +398,12 @@ impl Tree {
         !self.is_exhausted()
     }
 
+    /// Leave only `steps` of [`MAX_STEPS`] from here on.
+    #[cfg(test)]
+    pub fn leave_steps(&self, steps: u64) {
+        self.steps.set(MAX_STEPS.saturating_sub(steps));
+    }
+
     /// Whether [`MAX_STEPS`] was reached: searches since then found nothing, whatever is there.
     pub fn is_exhausted(&self) -> bool {
         self.steps.get() > MAX_STEPS

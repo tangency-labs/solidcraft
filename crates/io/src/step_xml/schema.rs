@@ -80,9 +80,11 @@ pub(super) fn of_root(root: &BytesStart, at: u64) -> Result<Schema> {
     if local != "Uos" {
         return Err(Error::NotStepXml(short(local)));
     }
-    match own.as_deref().and_then(Schema::of_namespace).or_else(|| location.as_deref().and_then(Schema::of_namespace)) {
+    // The root element is in the namespace it declares, whatever is said of where schemas are.
+    let named = own.filter(|ns| !ns.is_empty()).or(location);
+    match named.as_deref().and_then(Schema::of_namespace) {
         Some(Schema::Edition3) => Ok(Schema::Edition3),
         Some(other) => Err(Error::Edition(other)),
-        None => Err(Error::UnknownSchema(short(own.or(location).as_deref().unwrap_or("none")))),
+        None => Err(Error::UnknownSchema(short(named.as_deref().unwrap_or("none")))),
     }
 }
