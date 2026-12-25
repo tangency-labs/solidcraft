@@ -41,10 +41,9 @@
 # One full run per pull request, after its review. What starts what on a pull request:
 # - no `approved-for-ci` label (not cleared yet): Select checks, the format and repository checks and a
 #   quick compile;
-# - with it, every push: the format and repository checks and Clippy (SolidCore's too when solidcore/
-#   changes), nothing else;
-# - `full-ci`, added once the review of the head is done: everything a pull request tests, once, for that
-#   very head. The event of adding it starts the run, so a label left on from an older head does nothing
+# - with it, every push: the format and repository checks, nothing else;
+# - `full-ci`, added once the review of the head is done: everything a pull request tests, Clippy first, once, for
+#   that very head. The event of adding it starts the run, so a label left on from an older head does nothing
 #   after a push; remove it and add it again for the new head. A failed run is repeated with "Re-run failed
 #   jobs", which keeps the event. It counts only when bherbruck or jyviko adds it: from anyone else it
 #   starts no more than approved-for-ci does, and full-ci-label.yml takes it off again.
@@ -649,9 +648,10 @@ jobs:
               typescript=false
             elif [ "$full_run" != true ]; then
               # Approved, not reviewed at this head yet: the format and repository checks only. Clippy is the
-              # first step of the full run, whose tests wait for it.
+              # first step of the full run, whose tests wait for it. The merge tooling reads the notice.
               echo "Repository checks only: the full run starts when full-ci is added to the reviewed head."
-              echo "Clippy and the full tests run once, after review." >> "$GITHUB_STEP_SUMMARY"
+              echo "Clippy runs with the full tests: once, after review." | tee -a "$GITHUB_STEP_SUMMARY"
+              echo "::notice title=Checks::Clippy runs with the full tests: once, after review."
               native=false
               solidcore=false
               python=false
