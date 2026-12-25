@@ -5316,6 +5316,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved converted sheets predating panels keyed by the names of the faces they were, not
         // the faces' places in the body (#7990), rebuild once with the features after them.
         "sheet-converted-keys-by-name".hash(&mut h);
+        // Saved converted sheets whose flange on several edges numbered its wings, not named them
+        // by the edges they were bent up from (#38345), rebuild once with the features after them.
+        "sheet-converted-wings-by-edge-38345".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -18361,7 +18364,8 @@ pub fn through_all_distance(st: &ModelState, plane: &Plane, start: f64, targets:
 pub(crate) fn body_at(st: &ModelState, body: &Option<crate::BodyName>, points: &[Vec3]) -> Result<usize> {
     if let Some(n) = body {
         let named = st.bodies.iter().position(|b| &b.name == n);
-        let on = |b: &ModelBody| points.iter().all(|p| matches!(b.body.face_at_point(*p), Ok(Some(_))));
+        // Every point asked in one pass: a pass copies the body and boxes each of its faces.
+        let on = |b: &ModelBody| b.body.points_within_faces(points, b.body.tolerance()).is_ok_and(|on| on.iter().all(|on| *on));
         // A saved face pick may now belong to a piece separated from its named body.
         // The named body keeps a pick that lies on its own faces (pieces touching along a face);
         // otherwise follow only exact hits on that body's descendants, never unrelated bodies.
@@ -19838,6 +19842,14 @@ pub(crate) fn blend_edges_on(
                 // the edge it is, clear of its ends.
                 if named.filter(|_| unmoved).and_then(|n| at_pick(n, None)).is_some() {
                     out.push((i, p));
+                    continue;
+                }
+                // #38673: a face saved by a number no face has now. The pick lies on an edge that
+                // fits the rest of the reference, but a pattern respaced since can have put another
+                // copy's edge there, and nothing saved tells: the feature says so.
+                if named.filter(|_| unmoved).and_then(|n| crate::name_lookup::renumbered_feature_edge(mb, &mb.mesh(), n, p, dir)).is_some() {
+                    out.push((i, p));
+                    notes.push(crate::name_lookup::edge_found_by_geometry(stored));
                     continue;
                 }
                 if let Some(name) = named {
@@ -22525,13 +22537,17 @@ fn hole_reach(
     // the wall's thickness) is a through hole. Exact classification in the bodies there: material
     // just above the bottom, air just past it; a point within a body's tolerance of its boundary
     // is neither, and the hole is then not taken to exit there; nor is it where the kernel
-    // cannot tell.
+    // cannot tell. Those two points are `eps` away, which on a large part is far more than a
+    // floor a design can leave, so the floor is asked for too: none may be left between the
+    // bottom and the face it comes out of ([`floor_under`]). A floor 0.00002 thick under a block
+    // 25 deep, or 0.01 thick under one 25000 deep, was drilled through (#38450).
     let at = |h: f64| *position + dir * (-h);
     let eps = size * 1e-6;
     let classes = |h: f64| hole_point_classes(st, at(h), mesh_scope).collect::<std::result::Result<Vec<_>, _>>();
     let exits = depth.is_some()
         && classes(bottom + eps).is_ok_and(|c| c.contains(&kernel::PointClass::Inside))
-        && classes(bottom - eps).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside));
+        && classes(bottom - eps).is_ok_and(|c| c.iter().all(|c| *c == kernel::PointClass::Outside))
+        && !floor_under(st, at(bottom), dir, |b| !b.body.is_mesh() || in_hole_scope(mesh_scope, b));
     // Its bore runs on past the exit face as it does above the entry, never to the material
     // beyond: a floor ending on that face, which is rarely square to the axis to the last 1e-5 rad,
     // crossed it and the cut left half of it across the exit (#17873).
@@ -22664,10 +22680,11 @@ fn countersink_cuts(rc: f64, r: f64, rb: f64) -> Option<bool> {
 /// it is then cut as deep as it says. `reach` is the hole's own.
 fn recess_past_exit(st: &ModelState, position: &Vec3, dir: Vec3, recess: f64, rc: f64, reach: f64, cut: &[String]) -> Option<f64> {
     let size = hole_axis_size(st, position, dir);
-    // Nearly every recess ends inside the material, which one point past its floor tells.
-    let past = *position + dir * (recess + size * 1e-6);
-    let mut cuts = st.bodies.iter().filter(|b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name)) && may_hold(b, past));
-    if cuts.any(|b| matches!(b.body.classify_point(past), Ok(kernel::PointClass::Inside))) {
+    // Nearly every recess ends inside the material, which its floor tells ([`floor_under`]): a
+    // layer left under it stays. A point a millionth of the part past the floor was asked, which
+    // on a large part lies past the exit face under a layer 0.00002 thick, and the comparison
+    // below, at a billionth of the part, then took the floor to lie on that face (#38449).
+    if floor_under(st, *position + dir * recess, dir, |b| !b.body.is_mesh() && (cut.is_empty() || cut.contains(&b.name))) {
         return None;
     }
     let FarExit::At(exit) = hole_last_exit(st, position, dir, reach, cut) else { return None };
@@ -22682,6 +22699,21 @@ fn recess_past_exit(st: &ModelState, position: &Vec3, dir: Vec3, recess: f64, rc
     }
     let (run, near) = hole_run_on(st, &exit_plane, rc, (size * 0.01).max(0.1), cut);
     near.is_empty().then_some(exit + run)
+}
+
+/// Whether material is left under `bottom`, the floor of a hole or of its recess drilled along
+/// `dir`, in the bodies `asked` picks: a layer between it and the face the hole would come out
+/// of. A point within a body's tolerance of a face is on it, so a layer as thick as the
+/// tolerance (0.00002 under a 2e-5 body) puts the floor itself on the face; the point is taken
+/// half a tolerance back up the hole, where only a layer thinner than half the tolerance, or
+/// none, leaves it on the face or in the air (#38450, #38449). Exact: the bodies classify it.
+fn floor_under(st: &ModelState, bottom: Vec3, dir: Vec3, asked: impl Fn(&ModelBody) -> bool) -> bool {
+    st.bodies.iter().filter(|b| asked(b) && may_hold(b, bottom)).any(|b| {
+        let up = bottom - dir * (b.body.tolerance() / 2.0);
+        #[cfg(test)]
+        cost_tests::count(|c| c.hole_points += 1);
+        matches!(b.body.classify_point(up), Ok(kernel::PointClass::Inside))
+    })
 }
 
 /// How far a planar or curved face the hole enters by at `position` rises above `plane` (the
@@ -32654,6 +32686,67 @@ impl<'a> ReplayInputs<'a> {
     }
 }
 
+/// No motion: [`crate::kernel::Body::is_moved_from`] by it reads two records as the same.
+const UNMOVED: [[f64; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// `before`, the model Combine `src` found, with the lineage of the tools that the step before the
+/// Combine made or changed. A state just evaluated has it. One read from a saved design, or kept by
+/// the cache, holds every body as it was before a step ([`crate::lineage::Made::Before`]), so the
+/// faces a copy's tool cut would lose the names they had when the design was built (#38275). That
+/// step runs again on a scratch copy of its own input, for the lineage alone: every body stays as it
+/// was saved. A tool an earlier step made has none in a state just evaluated either, so then nothing
+/// runs again. Any other source is left as it is.
+fn with_tool_lineage<'s>(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    src: &Feature,
+    before: &'s ModelState,
+    inputs: &ReplayInputs<'_>,
+    sources: Option<&SourceStates>,
+) -> std::borrow::Cow<'s, ModelState> {
+    use crate::lineage::Made;
+    let unchanged = std::borrow::Cow::Borrowed(before);
+    let FeatureKind::Combine { tools, tool_features, .. } = &src.kind else { return unchanged };
+    // A tool that cannot be resolved is reported where the tools are taken.
+    let Ok(tools) = resolve_body_inputs(doc, before, src, tools, tool_features, &mut None) else { return unchanged };
+    let results = inputs.history.results;
+    let earlier = results.iter().position(|r| r.id == src.id).and_then(|i| results.get(..i));
+    let Some(step) = earlier.and_then(|r| r.iter().rev().find(|r| !r.skipped && r.error.is_none())).and_then(|r| doc.feature(r.id)) else {
+        return unchanged;
+    };
+    let Ok(input) = inputs.before(sources, step) else { return unchanged };
+    let made_by_step = |b: &ModelBody| {
+        matches!(b.made, Made::Before) && tools.iter().any(|t| t.0 == b.name) && input.body(&b.name).is_none_or(|was| !was.body.same_shape(&b.body))
+    };
+    if !before.bodies.iter().any(made_by_step) {
+        return unchanged;
+    }
+    let mut scratch = input.clone();
+    for b in &mut scratch.bodies {
+        b.made = Made::Before;
+    }
+    // The copier's own notes wait while the step runs.
+    let notes = JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut()));
+    let ran = eval_feature(doc, vals, step, &mut scratch, &mut None, &mut None, &mut None, false, None, None, None, inputs.history, sources);
+    JOINED_TARGETS.with(|n| *n.borrow_mut() = notes);
+    if ran.is_err() {
+        return unchanged;
+    }
+    let mut state = before.clone();
+    for b in state.bodies.iter_mut().filter(|b| made_by_step(b)) {
+        // A lineage names faces by their place in the body, so only the same body takes it: the same
+        // faces and edges in the same order, each where it was. A step that reports none leaves the
+        // tool as it is.
+        if let Some(again) = scratch.body(&b.name)
+            && matches!(again.made, Made::Traced(_))
+            && again.body.is_moved_from(&b.body, &UNMOVED)
+        {
+            b.made = again.made.clone();
+        }
+    }
+    std::borrow::Cow::Owned(state)
+}
+
 /// Apply transformed copies of feature tools.
 #[allow(clippy::too_many_arguments)]
 fn replay(
@@ -33419,7 +33512,8 @@ fn replay_planned(
                 // built: a body whose edges it runs through may have changed since.
                 // The model as it was before the source ran.
                 let before = inputs.before(sources, src)?;
-                feature_tools_with_constructor(doc, vals, src, before, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
+                let seen = with_tool_lineage(doc, vals, src, before, inputs, sources);
+                feature_tools_with_constructor(doc, vals, src, &seen, &mut None, ModelBody::traced, &mut Vec::new(), &mut None, !separate)?
             } else {
                 source_tools(doc, vals, st, inputs, src, sources, separate)?
             };
@@ -44167,6 +44261,23 @@ mod named_face_lookup_tests {
                 assert_eq!(st.bodies[i].name, want, "pick at {at:?}, pin first: {pin_first}");
             }
         }
+    }
+
+    /// Picks that name a body stay on it while they all lie on its own faces, follow a piece
+    /// separated from it when they all lie on that piece, and stay on the named body when only
+    /// some do, when one is not finite, or when the other body is no piece of it.
+    #[test]
+    fn many_picks_follow_a_separated_piece_only_when_all_lie_on_it() {
+        let mut st = parts(3);
+        st.bodies[1].split_from = Some("Part0".to_string());
+        let named = Some(crate::BodyName("Part0".into()));
+        let on = |x: f64| [Vec3::new(x, 5.0, 10.0), Vec3::new(x + 1.0, 5.0, 0.0), Vec3::new(x, 0.0, 5.0)];
+        assert_eq!(body_at(&st, &named, &on(5.0)).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &on(25.0)).unwrap(), 1);
+        assert_eq!(body_at(&st, &named, &on(45.0)).unwrap(), 0);
+        let [a, b, _] = on(25.0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(25.0, 5.0, 5.0)]).unwrap(), 0);
+        assert_eq!(body_at(&st, &named, &[a, b, Vec3::new(f64::NAN, 5.0, 5.0)]).unwrap(), 0);
     }
 
     /// A pattern reads its source's pick on the model after the source ran, when a rounded edge
