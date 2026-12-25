@@ -1750,8 +1750,26 @@ fn a_moved_and_turned_part_keeps_its_moment_about_its_own_edge() {
     assert!((along[1].as_f64().unwrap() - 1.0).abs() < 1e-12, "{along}");
 }
 
-/// #10998: a part placed twice has every edge twice. A pick is the edge of the placement it lies
-/// on; where an edge of each passes through the point, `body` says which one was picked.
+/// #10998: two pins half a millimetre apart. A point on one's round face gives that one's axis,
+/// whichever comes first in the design, and a point in the gap gives none.
+#[test]
+fn a_round_face_beside_another_gives_its_own_axis() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 10.5)] {
+        run(&mut s, "solid.cylinder", json!({"base": [x, 0, 0], "radius": 5, "height": 20, "operation": "new", "body_name": name}));
+    }
+    for (at, x) in [(5.0, 0.0), (5.5, 10.5)] {
+        let r = run(&mut s, "component.properties", json!({"component": "root", "about": {"axis": {"face": [at, 0, 10]}}}));
+        let origin = &r["total"]["inertia_about"]["axis"]["origin"];
+        assert!((origin[0].as_f64().unwrap() - x).abs() < 1e-9, "face at x = {at}: {origin}");
+    }
+    let error = s.execute("component.properties", &json!({"component": "root", "about": {"axis": {"face": [5.25, 0, 10]}}})).unwrap_err().to_string();
+    assert!(error.contains("`about`: no face at [5.25, 0, 10]"), "{error}");
+}
+
+/// #10998: a part placed twice has every edge and vertex twice. A pick is the one of the placement
+/// it lies on, for a vertex saved by its edges' names too. Where an edge of each passes through the
+/// point, `body` says which one was picked.
 #[test]
 fn an_edge_picked_on_the_second_placement_is_that_placements() {
     let mut s = Session::default();
@@ -1770,6 +1788,18 @@ fn an_edge_picked_on_the_second_placement_is_that_placements() {
     near(got["moment_g_mm2"].as_f64().unwrap(), own);
     assert!((got["axis"]["origin"][0].as_f64().unwrap() - 100.0).abs() < 1e-9, "{got}");
     near(about(&mut s, json!(first), edge)["moment_g_mm2"].as_f64().unwrap(), 1462.0 + 10.32 * (80.0 * 80.0 + 25.0));
+    // The corner at the origin and the same one of the second, saved by the same edge names.
+    let mut corner = solidcraft_doc::construct::GeoRef::Vertex { at: Vec3::ZERO, edges: None };
+    corner.name_picks(&s.world_state().unwrap());
+    for x in [0.0, 100.0] {
+        if let solidcraft_doc::construct::GeoRef::Vertex { at, edges } = &mut corner {
+            assert!(edges.is_some());
+            *at = Vec3::new(x, 0.0, 0.0);
+        }
+        let point = serde_json::to_value(&corner).unwrap();
+        let r = run(&mut s, "occurrence.properties", json!({"occurrence": first, "about": {"point": point}}));
+        assert_eq!(r["total"]["inertia_about"]["point"], json!([x, 0.0, 0.0]), "{corner:?}");
+    }
 
     // Turned and put under the first, so its edge along Y crosses the first one's edge along X.
     run(&mut s, "occurrence.move", json!({"occurrence": second, "translate": [-100, 0, 0]}));
