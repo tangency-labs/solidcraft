@@ -58,6 +58,7 @@ impl EquationKind for Linear {
                 .map(|share| Influence {
                     variable: share.input,
                     sensitivity: share.coefficient,
+                    sensitivity_rounding: share.rounding,
                     min_at: if share.coefficient < 0.0 { Limit::Upper } else { Limit::Lower },
                     to_min: share.to_min,
                     to_max: share.to_max,

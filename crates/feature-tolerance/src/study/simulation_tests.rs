@@ -267,6 +267,30 @@ fn a_variable_that_cancels_is_not_drawn() {
     assert_eq!(run(&study), Err(SimulationRefusal::NoProcess { index: 0, name: "Housing".into() }));
 }
 
+/// `0.1 x + 0.2 x - 0.3 x + y` draws the parts of `y` too: on paper nothing is left of `x`.
+#[test]
+fn a_variable_that_cancels_on_paper_is_not_drawn() {
+    let with = |process, factors: &[f64]| {
+        let mut study = gap(Requirement { min: Some(29.4), max: Some(29.8) });
+        study.variables[0].process = process;
+        let own = factors.iter().map(|&coefficient| Term { variable: 0, coefficient });
+        let terms = own.chain([Term { variable: 1, coefficient: 1.0 }]).collect();
+        study.closing_dimensions[0].equation = Equation::Linear(Linear { terms, constant: 0.0 });
+        simulate(&study, &Plan { trials: 2_000, ..Plan::new(7) }, NEVER)
+    };
+    let alone = with(Process::LimitsOnly, &[]).unwrap();
+    for factors in [&[0.1, 0.2, -0.3][..], &[1.0, 0.1, -1.0, -0.1]] {
+        for process in [Process::LimitsOnly, Process::default()] {
+            let r = with(process, factors).unwrap();
+            assert_eq!(r.assembly, alone.assembly, "{factors:?} {process:?}");
+            let sigma = |r: &Simulation| r.closing_dimensions[0].values.unwrap().sigma;
+            assert!((sigma(&r) - sigma(&alone)).abs() < 1e-12, "{factors:?} {process:?}");
+        }
+    }
+    let left = with(Process::LimitsOnly, &[1.0, -0.999_999]);
+    assert_eq!(left, Err(SimulationRefusal::NoProcess { index: 0, name: "Housing".into() }));
+}
+
 fn cause(sigma: f64, acts_on: &[(usize, f64)]) -> SharedEffect {
     let acts_on = acts_on.iter().map(|&(variable, factor)| ActsOn { variable, factor }).collect();
     SharedEffect { name: format!("Cause {sigma}"), std_dev: sigma, acts_on }

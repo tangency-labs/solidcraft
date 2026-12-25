@@ -48,7 +48,8 @@ A coating is a variable of its own. Two coated faces give it a factor of -2.
 
 A measure is a resulting gap, overlap or offset, the closing dimension of the chain. Its equation is
 `constant` plus the sum of the `linear` rows. A positive factor opens the gap, a negative one closes it.
-A variable in several rows is one size, so its factors add up before its limits apply: x - x is exactly 0.
+A variable in several rows is one size, so its factors add up before its limits apply: x - x is exactly 0, and so
+is 0.1 x + 0.2 x - 0.3 x.
 `reading` may label a measure as `diametral` or `radial`. It changes no number; a factor of 1/2 belongs in
 the equation.
 
