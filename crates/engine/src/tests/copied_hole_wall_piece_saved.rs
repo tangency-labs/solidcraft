@@ -286,29 +286,53 @@ fn a_pick_on_a_side_merged_from_three_or_four_lines_stays_on_its_piece_once_the_
     }
 }
 
-/// #35622: a loft from such a plate's outline, whose bottom is two lines that meet at x = 10, and whose top has a corner
-/// there. A place on it that the app offers for a connector is said to be on a line only where that line is: the bottom's
-/// right end is not the end of the line at its middle.
+/// #35622: the same plate with that side drawn as two lines that meet at x = 10, picked at x = 40 as drawn and after
+/// the design was saved and opened. Once a corner moves up by 3, the Offset Face is on the piece it is on in a plate drawn
+/// so from the start: extruded straight (`36405 + 6 * (35 h - 35 h * h / 6)`, `h = sqrt(1 + 9 / 1225)`), or drafted by 5
+/// degrees, which leans the side off its lines; and turned by 90 degrees, where the side is not named by its lines.
 #[test]
-fn a_loft_connector_is_not_placed_past_the_end_of_a_merged_sides_line() {
-    let corners = [[-45.0, -44.0], [10.0, -44.000000038], [45.0, -44.0], [45.0, 24.0], [10.0, 25.0], [-45.0, 24.0]];
-    let mut s = Session::default();
-    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
-    run(&mut s, "sketch.line", json!({"points": corners, "closed": true}));
-    run(&mut s, "sketch.line", json!({"points": [corners[1], corners[4]]}));
-    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "T"}));
-    run(&mut s, "sketch.line", json!({"points": [[-20, -20], [20, -20], [20, 20], [-20, 20]], "closed": true}));
-    let params = json!({"sections": [{"sketch": "S", "profiles": "all"}, {"sketch": "T"}], "operation": "new"});
-    let handles = s.loft_handles("solid.loft", &params).unwrap();
-    let outline = &handles.sections[0].outline;
-    assert_eq!(outline.len(), 6, "{outline:?}");
-    for point in outline {
-        let own = point.curve.iter().map(|curve| (curve, point.fraction));
-        for (curve, fraction) in own.chain(point.before.iter().map(|label| (&label.curve, label.fraction))) {
-            let line: usize = curve[1..].parse().unwrap();
-            let (from, to) = (corners[line - 1], corners[line % 6]);
-            let off = (0..2).map(|k| (from[k] + (to[k] - from[k]) * fraction - point.at[k]).abs()).fold(0.0, f64::max);
-            assert!(off < 1e-6, "{curve} at {fraction} is {off} mm off {:?}", point.at);
+fn a_pick_in_an_opened_design_and_on_a_drafted_or_turned_side_stays_on_its_piece_once_the_side_parts() {
+    let joint = -44.000000038;
+    let built = |ends: [f64; 2], angle: f64, turned: bool, opened: bool| {
+        let mut s = Session::default();
+        let outline = json!([[45, ends[0]], [10, joint], [-45, ends[1]], [-45, 24], [10, 24], [45, 24]]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": outline, "closed": true}));
+        run(&mut s, "sketch.line", json!({"points": [[10, joint], [10, 24]]}));
+        if turned {
+            run(&mut s, "solid.revolve", json!({"profiles": "all", "axis": {"origin": [0, 100, 0], "dir": [1, 0, 0]}, "angle": angle}));
+        } else {
+            run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6, "taper": angle}));
+        }
+        if opened {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("plate.sc");
+            run(&mut s, "file.save", json!({"path": path}));
+            s = Session::default();
+            run(&mut s, "doc.open", json!({"path": path}));
+        }
+        let slope = (joint - ends[0]) / 35.0;
+        let y = ends[0] + 5.0 * slope;
+        let half = (100.0 - y) * 0.5_f64.sqrt();
+        let lean = if angle > 0.0 { 3.0 * 0.08748866352592401 * (1.0 + slope * slope).sqrt() } else { 0.0 };
+        let at = if turned { [40.0, 100.0 - half, half] } else { [40.0, y - lean, 3.0] };
+        run(&mut s, "solid.offset_face", json!({"faces": [at], "distance": 1}));
+        s
+    };
+    let h = (1.0 + 9.0 / 1225.0_f64).sqrt();
+    let straight = 36405.0 + 6.0 * (35.0 * h - 35.0 * h * h / 6.0);
+    for (angle, turned, corner, ends) in
+        [(0.0, false, "l1.start", [-41.0, -44.0]), (5.0, false, "l1.start", [-41.0, -44.0]), (90.0, true, "l2.end", [-44.0, -41.0])]
+    {
+        let (want, _) = volume_and_warnings(&mut built(ends, angle, turned, false));
+        assert!(angle > 0.0 || (want - straight).abs() < 2e-3, "{want} against {straight}");
+        for opened in [false, true] {
+            let mut s = built([-44.0, -44.0], angle, turned, opened);
+            let to = if turned { [-45, -41] } else { [45, -41] };
+            run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
+            let (volume, warnings) = volume_and_warnings(&mut s);
+            let told = format!("{angle} degrees, turned {turned}, opened {opened}: {volume} against {want}, {warnings:?}");
+            assert!(rel(volume, want) < 1e-7 && warnings.is_empty(), "{told}");
         }
     }
 }
