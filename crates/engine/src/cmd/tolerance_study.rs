@@ -21,8 +21,8 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::tolerance_study::{
     StudyBoundedShape, StudyCause, StudyClosingInput, StudyClosingReport, StudyContribution, StudyEquationInput, StudyFailures, StudyOutsideLimits,
-    StudyProcessInput, StudyProcessKind, StudyProcessReport, StudyProcessShape, StudyProcessSource, StudyRequirement, StudyRequirementLimit,
-    StudySpreadReport, StudyVariableInput, StudyVariableLimit, StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
+    StudyProcessInput, StudyProcessReport, StudyProcessShape, StudyProcessSource, StudyRequirement, StudyRequirementLimit, StudySpreadReport,
+    StudyVariableInput, StudyVariableLimit, StudyVarianceShare, StudyViolation, ToleranceStudyParams, ToleranceStudyReply,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
