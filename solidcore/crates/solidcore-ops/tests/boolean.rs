@@ -7757,6 +7757,190 @@ fn a_torus_a_hair_past_a_coaxial_wall_keeps_the_band_its_seam_splits() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// `body` with its curved walls split by the plane z = `at`.
+fn walls_split_at(body: &Body, at: f64) -> Body {
+    let (record, order) = body.to_record().unwrap();
+    let walls: Vec<usize> = (0..record.faces.len())
+        .filter(|&f| !matches!(record.faces[f].surface, Surface::Plane { .. }))
+        .collect();
+    let tool = solidcore_ops::split::Tool {
+        surface: Surface::Plane {
+            origin: [0.0, 0.0, at],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-1e5, 1e5], [-1e5, 1e5]],
+    };
+    let split = solidcore_ops::split::split_faces(body, &order, &walls, &[tool]);
+    split.unwrap().unwrap().0
+}
+
+/// tangency-labs/solidcraft#34750: a ball of radius R centred on the axis of a cylinder of radius
+/// r = R − g crosses its wall in two circles w = √(R² − r²) either side of the middle, and g is
+/// the most the two surfaces part between them. A circle that splits the wall there, at the
+/// middle or off it, stands within g of the ball. Up to the intersection tolerance it was taken
+/// for a circle on the ball, and the ball's part outside the wall was lost, or the cut refused.
+/// So was a circle the ball is split at, which comes as two half circles.
+///
+/// The part outside the wall is a sphere drilled through, 4/3 π w³ (a ring w tall either side,
+/// whatever R is), read to 1e-5 of itself; the rest is the ball's 4/3 π R³ and the wall's π r² h.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's operands and closed form, not ops geometry
+fn a_wall_split_beside_its_thin_band_past_a_coaxial_ball_keeps_the_band() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    for (ball_radius, g, off_middle, ball_too, turned) in [
+        (12.0, 1.05e-5, 0.0, false, false),
+        (12.0, 1.5e-5, 0.3, false, true),
+        (120.0, 1.99e-5, 0.0, false, true),
+        (1200.0, 1.2e-5, 0.0, false, false),
+        (1200.0, 2.1e-5, 0.0, true, true),
+        (12_000.0, 2e-5, 0.3, true, false),
+        (12_000.0, 1.5e-5, 0.0, false, true),
+        (12_000.0, 5e-5, 0.3, false, false),
+    ] {
+        let r: f64 = ball_radius - g;
+        let g = ball_radius - r;
+        let w = (g * (ball_radius + r)).sqrt();
+        let height = 4.0 * ball_radius;
+        let ball = 4.0 / 3.0 * PI * ball_radius.powi(3);
+        let wall = PI * r * r * height;
+        let outside = 4.0 / 3.0 * PI * w.powi(3);
+        let operands = || {
+            let round = make_sphere([0.0; 3], ball_radius).unwrap();
+            let rod = solidcore_ops::make_cylinder([0.0, 0.0, -0.5 * height], r, height).unwrap();
+            let rod = walls_split_at(&rod, off_middle * w);
+            let round = if ball_too {
+                walls_split_at(&round, 0.3 * w)
+            } else {
+                round
+            };
+            if turned {
+                round.transform(&turn).unwrap();
+                rod.transform(&turn).unwrap();
+            }
+            (round, rod)
+        };
+        for (what, op, rod_first, want) in [
+            ("inside", BooleanOp::Intersect, false, ball - outside),
+            ("outside", BooleanOp::Subtract, false, outside),
+            (
+                "rod less ball",
+                BooleanOp::Subtract,
+                true,
+                wall - ball + outside,
+            ),
+            ("union", BooleanOp::Union, false, wall + outside),
+        ] {
+            let name = format!("{ball_radius} g {g:e} split {off_middle} turned {turned} {what}");
+            let (round, rod) = operands();
+            let (first, second) = if rod_first {
+                (rod, round)
+            } else {
+                (round, rod)
+            };
+            let got = match boolean(first, second, op) {
+                Ok(Some(got)) => got,
+                other => {
+                    wrong.push(format!("{name}: {:?}", other.err()));
+                    continue;
+                }
+            };
+            let report = got.check(CheckLevel::All).unwrap();
+            let bound = if what == "outside" { 1e-5 } else { 1e-10 } * want;
+            let off = volume(&got) - want;
+            let solids = if rod_first { 2 } else { 1 };
+            if !report.is_valid() || got.solid_count().unwrap() != solids || off.abs() > bound {
+                let count = got.solid_count().unwrap();
+                wrong.push(format!(
+                    "{name}: {off:e} off {want}, {count} solids, {}",
+                    report.text
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// tangency-labs/solidcraft#34750: a rod standing g clear of a plate's hole all round, its wall
+/// split by a circle inside the hole. Past the coincidence tolerance (1e-5) the two never meet,
+/// as they never did with the wall in one piece: nothing is in both, a cut takes nothing and a
+/// union is two solids. Up to 2e-5 the circle was drawn on the hole's wall, and the cut was
+/// refused or the part in both came out as a whole rod.
+#[test]
+fn a_rod_with_a_split_wall_stands_clear_in_its_hole() {
+    all_fixes();
+    let turn = solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let mut wrong = Vec::new();
+    for (k, g, long, split, turned) in [
+        (1.0, 1.05e-5, 1.5, 0.2, false),
+        (1.0, 1.5e-5, 1.0, 0.0, true),
+        (10.0, 1.5e-5, 0.5, 0.1, true),
+        (100.0, 2e-5, 0.5, 0.0, false),
+        (1000.0, 2e-5, 1.0, -0.3, true),
+        (1.0, 3e-5, 1.0, 0.2, false),
+    ] {
+        let (r, thick): (f64, f64) = (10.0 * k, 20.0 * k);
+        let height = long * thick;
+        let hole = r + g;
+        let rod_volume = PI * r * r * height;
+        let plate_volume = PI * (16.0 * k - hole) * (16.0 * k + hole) * thick;
+        let operands = || {
+            let about_middle = |radius: f64, height: f64| {
+                solidcore_ops::make_cylinder([0.0, 0.0, -0.5 * height], radius, height).unwrap()
+            };
+            let drill = about_middle(hole, 3.0 * thick);
+            let plate = boolean(about_middle(16.0 * k, thick), drill, BooleanOp::Subtract);
+            let plate = plate.unwrap().unwrap();
+            let rod = walls_split_at(&about_middle(r, height), split * height);
+            if turned {
+                plate.transform(&turn).unwrap();
+                rod.transform(&turn).unwrap();
+            }
+            (rod, plate)
+        };
+        for (what, op, plate_first, solids, want) in [
+            ("both", BooleanOp::Intersect, false, 0, 0.0),
+            ("rod less plate", BooleanOp::Subtract, false, 1, rod_volume),
+            ("plate less rod", BooleanOp::Subtract, true, 1, plate_volume),
+            (
+                "union",
+                BooleanOp::Union,
+                false,
+                2,
+                rod_volume + plate_volume,
+            ),
+        ] {
+            let name = format!("k {k} g {g:e} long {long} turned {turned} {what}");
+            let (rod, plate) = operands();
+            let (first, second) = if plate_first {
+                (plate, rod)
+            } else {
+                (rod, plate)
+            };
+            let (count, off) = match boolean(first, second, op) {
+                Ok(None) => (0, -want),
+                Ok(Some(got)) => {
+                    let report = got.check(CheckLevel::All).unwrap();
+                    if !report.is_valid() {
+                        wrong.push(format!("{name}: {}", report.text));
+                    }
+                    (got.solid_count().unwrap(), volume(&got) - want)
+                }
+                Err(e) => {
+                    wrong.push(format!("{name}: {e:?}"));
+                    continue;
+                }
+            };
+            if count != solids || off.abs() > 1e-10 * want {
+                wrong.push(format!("{name}: {count} solids, {off:e} off {want}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The record index of the face of `r` all of whose vertices have coordinate `axis` at `at`.
 fn flat_record_face(r: &Record, axis: usize, at: f64) -> usize {
     (0..r.faces.len())

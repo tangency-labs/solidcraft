@@ -862,6 +862,28 @@ fn meridian(
     Ok(meridian.map(|m| (origin, axis, m)))
 }
 
+/// How far the circle of `radius` about `centre`, in the plane square to the unit `axis`, lies
+/// from face `f`'s surface, where that is a cone, a cylinder, a sphere or a torus about the same
+/// axis: one distance all round, read from the two definitions. `None` for any other surface.
+///
+/// # Errors
+///
+/// Those of reading the face.
+pub(super) fn coaxial_circle_gap(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    (centre, axis, radius): (Point3, Vec3, f64),
+) -> Result<Option<f64>> {
+    let surface = b.face(f)?.surface.as_ref().map(Surface::kind);
+    if matches!(surface, Some(SurfaceKind::Plane(_))) {
+        return Ok(None);
+    }
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let wall = meridian(b, f, Some((centre, axis)), reach)?;
+    Ok(wall.map(|(_, _, meridian)| meridian.distance(radius, 0.0)))
+}
+
 /// Where face `f` of `source` and a face of `opposite` are the two bands between the circles
 /// two coaxial surfaces of revolution cross in (the module's proof): the point whose class `f`
 /// takes, a hundred intersection tolerances off its middle, away from the other band; `None`

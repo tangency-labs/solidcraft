@@ -1241,9 +1241,14 @@ What the port does today:
   of its own short arc. The face takes the class of the point off its own middle. The same torus
   inside a cylinder of radius 37999.99998 was refused: the proof passed over its two half bands,
   the radial sector read them as coincident with the cylinder's wall, and the seam was imprinted
-  on the wall. Not yet: a cone's or a cylinder's band split by a circle; a seam within the
-  intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is taken as
-  lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a ball.
+  on the wall. A circle or arc of one body with one surface on both its sides (a torus's seam, or
+  the circle a wall was split at) that lies past the coincidence reach from a coaxial wall, yet
+  within the sum of the two zones, was taken for a circle on that wall before the bands were
+  read: a ball of radius 12 less a cylinder of radius 11.999985 whose wall is split at the ball's
+  middle lost the ring, and a rod with a split wall 1.5e-5 clear of its hole was refused. The
+  zones are lowered for that gap first (`distinct_smooth_circles`), as they are for two rims in
+  one plane. The same holds for a torus's own seam beside a ball, whose cut out of the ball ran out
+  of steps at 1.05e-5.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
