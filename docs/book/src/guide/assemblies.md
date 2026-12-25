@@ -456,11 +456,12 @@ The drive says so: `joint.drive` answers `moved: false` with a `reason` and the 
 part ("Pedestal:1 is not connected to anything grounded"), the Drive Joints dialog shows the same
 row, `motion.play` lists such joints under `unmoved`, and `joint.list` names every such chain under
 `floating`. Ground a part of the chain, or join it to a grounded part (a rigid as-built joint keeps
-it where it is), and it moves.
+it where it is), and it moves. A joint on a part that isn't placed now, because the active
+configuration suppresses the part, is listed with `inactive: true` and is in no such chain.
 
 An imported assembly holds each of its parts with a rigid joint, so `joint.list` on it can run to
-hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid and
-suppressed joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
+hundreds of rows. Filters keep only the rows asked for: `moving_only` leaves out rigid,
+suppressed and inactive joints, `exclude_rigid` every rigid joint, `exclude_rigid_groups` only the rigid joints
 that hold a component's contents together (the ones Unlock Contents removes), `kinds` keeps the
 listed joint types, and `occurrences` keeps the joints with an end at those parts or at a part
 inside them. `dof_free_only` lists only the parts that can still move under `dof`, and
