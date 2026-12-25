@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, thread_axis_pick};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -54,7 +54,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("axis_through_cylinder")
         .contract(&AXIS_THROUGH_CYLINDER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (a cylinder, cone or torus face, or a circular edge); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+        .params("face: ref (a cylinder, cone or torus face, a circular edge, or any face or helical edge of a modelled thread); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.normal_to_face", "Axis Perpendicular To Face or Plane", crate::checked!("construct.axis.normal_to_face", axis_normal)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_normal_to_face")
@@ -393,6 +393,10 @@ fn geo_in(s: &Session, v: Option<&Value>, cmd: &str, what: &str, st: &solidcraft
         && let [_, _, ..] = g.face_bodies(st).as_slice()
     {
         return Err(bad(cmd, format!("faces of several bodies meet at `{what}` ({}): name one with `body`", g.face_bodies(st).join(", "))));
+    }
+    // An axis on a modelled thread is kept as a reference that finds the thread again (#39062).
+    if cmd == "construct.axis.through_cylinder" {
+        g = thread_axis_pick(st, g);
     }
     // A construction's picks are read where the design places the bodies (`frames::pending_pick_frame`).
     if cmd.starts_with("construct.")
