@@ -74,7 +74,7 @@ fn dip(
             return None;
         }
         let sign = lo.1.signum();
-        let near = *first.get_or_insert((lo.1 * sign).min(hi.1 * sign));
+        let near = *first.get_or_insert_with(|| (lo.1 * sign).min(hi.1 * sign));
         let lowest = sign * (a.1 + (t - a.0) * (ab + bend * (t - b.0)));
         if lowest > 0.9 * near || (t - last).abs() < 1e-9 {
             return None;
