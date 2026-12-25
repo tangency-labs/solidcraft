@@ -420,6 +420,16 @@ pub(crate) struct RayKept {
     smooth: std::sync::Mutex<std::collections::BTreeMap<(bool, usize), bool>>,
 }
 
+impl RayKept {
+    /// What the same record keeps when its unchecked faces are named anew
+    /// ([`Body::with_unchecked_faces`]): all but the smooth edges, since the kernel refuses a
+    /// face whose bound it cannot prove unless the face is named, and an edge of it is then
+    /// decided another way.
+    pub(crate) fn with_other_unchecked(&self) -> RayKept {
+        RayKept { tolerance: self.tolerance.clone(), bounds: self.bounds.clone(), edges: self.edges.clone(), smooth: std::sync::Mutex::default() }
+    }
+}
+
 /// Which kernel forms (`smlib`, `ops`) a [`Body`] held at a point in time, returned by
 /// [`Body::kernel_forms_snapshot`] and consumed by [`Body::release_kernel_forms_since`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

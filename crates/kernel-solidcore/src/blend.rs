@@ -5492,7 +5492,8 @@ mod tests {
     /// A cube's upright edge rounded 5: the round meets the two walls tangentially along the lines
     /// 5 in from the edge, and the opposite upright edge is square. Each edge is decided once for
     /// the body and its clones, however often it is picked (the midsurface analysis asked each
-    /// three times, #38603). A moved copy, and work that does not certify, decide for themselves.
+    /// three times, #38603). A moved copy, one whose unchecked faces are named anew, and work that
+    /// does not certify decide for themselves.
     #[test]
     fn a_smooth_edge_is_decided_once_for_a_body_and_its_clones() {
         let block = crate::build::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
@@ -5511,6 +5512,8 @@ mod tests {
         assert_eq!(asks(&rounded, &[Vec3::new(20.0, 0.0, 10.0), at[1]]), (1, vec![false, true]));
         let fast = crate::rigor::with_rigor(crate::rigor::Rigor::Fast, || asks(&rounded, &at));
         assert_eq!(fast, (3, vec![true, true, false]));
+        let named = rounded.clone().with_unchecked_faces(vec![0]);
+        assert_eq!(asks(&named, &at), (3, vec![true, true, false]));
         let by = Vec3::new(100.0, 0.0, 0.0);
         let moved = crate::transform(&rounded, by, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
         assert_eq!(asks(&moved, &at.map(|p| p + by)), (3, vec![true, true, false]));
