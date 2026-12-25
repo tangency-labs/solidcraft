@@ -21,6 +21,11 @@ pub struct EndPick {
     #[serde(default)]
     #[schemars(range(min = 1, max = 1_000_000))]
     pub number: Option<u32>,
+    /// How far the end's plates are turned in their plane about the profile's centre, in degrees,
+    /// anticlockwise seen from outside the member (default 0; 180 flips them). The member doesn't move.
+    #[serde(default)]
+    #[schemars(range(min = -3600.0, max = 3600.0))]
+    pub turn: Option<f64>,
 }
 
 /// A plate's chamfers (default 0: none).
@@ -185,6 +190,8 @@ pub struct InspectEnd {
     pub number: u32,
     pub body: Option<String>,
     pub face_body: Option<String>,
+    /// How far its plates are turned, in degrees (0: not).
+    pub turn: f64,
 }
 
 /// One line of the type's checks; `level`: ok, info, warn or err.

@@ -307,6 +307,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                     missing: 0,
                     lit: None,
                     turn: None,
+                    flip: false,
                     // (a long chain of edges leaves the rest of the panel in sight, W107)
                     rows: Some(4),
                 }),

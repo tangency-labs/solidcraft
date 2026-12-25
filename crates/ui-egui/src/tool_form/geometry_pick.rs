@@ -93,10 +93,10 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &m
                     PickTone::Error => t.form_error,
                 };
                 let background = ui.painter().add(egui::Shape::Noop);
-                // A row with a turn of its own (a Frame Member's path line) shows it, and how to turn it.
+                // A row with a turn of its own (a Frame Member's path line, an Endplate Connector's end) shows it, and how to turn it.
                 let row = match list.turn.and_then(|turn| turn(index)) {
                     Some(degrees) => {
-                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees);
+                        let (row, turned) = kit::list_row_turned(ui, &key, &(list.label)(index), ink, degrees, list.flip);
                         if let Some(degrees) = turned {
                             out.turned = Some((index, degrees));
                         }

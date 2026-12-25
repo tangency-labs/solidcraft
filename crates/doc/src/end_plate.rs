@@ -34,6 +34,10 @@ pub struct End {
     pub plane: PlaneRef,
     pub member: crate::end_cap::Member,
     pub number: u32,
+    /// How far this end's plates are turned in their plane about the profile's centre, in degrees,
+    /// anticlockwise seen from outside the member. The member stays where it is.
+    #[serde(default, skip_serializing_if = "crate::document::is_zero")]
+    pub turn: f64,
 }
 
 /// A plate's chamfers, mm; 0 = none. What a person reads as Top is each plate's z = 0 face: on the
@@ -502,7 +506,7 @@ pub fn misfit(want: &Variant, got: &Variant) -> Option<String> {
 }
 
 /// Where one end's plate goes. `plane`: the origin (the profile's centre on the end face) and the
-/// profile's x and y on the face; the plate stands on the face's outward side, which is
+/// profile's x and y on the face, turned by the end's own `turn`; the plate stands on the face's outward side, which is
 /// `plane.normal() * hand`. `hand` is +1 at one end of a member and −1 at the other.
 #[derive(Clone, Debug)]
 pub struct EndFrame {
@@ -646,6 +650,7 @@ pub fn end_frame(
         .chain(&region.holes)
         .map(|lp| lp.polyline(0.05).iter().map(|q| [(q.x - pu) * kx, (q.y - pv) * ky]).collect())
         .collect();
+    let (plane, section) = turned(plane, hand, section, end.turn)?;
     let to_member = crate::mat_inverse(&to_author).ok_or_else(degenerate)?;
     Ok(EndFrame {
         plane,
@@ -657,6 +662,24 @@ pub fn end_frame(
         out,
         section,
     })
+}
+
+/// The plate frame `plane` of a `hand` end turned `degrees` anticlockwise seen from outside the
+/// member, and the `section`, which stays where it is, in the turned plate's mm.
+fn turned(plane: Plane, hand: i8, section: Vec<Vec<[f64; 2]>>, degrees: f64) -> Result<(Plane, Vec<Vec<[f64; 2]>>)> {
+    if !degrees.is_finite() {
+        return Err(DocError::Invalid("the plate's turn must be a number of degrees".into()));
+    }
+    let degrees = degrees.rem_euclid(360.0);
+    if degrees == 0.0 {
+        return Ok((plane, section));
+    }
+    let to = plane.turned(degrees.to_radians() * f64::from(hand));
+    let moved = |q: [f64; 2]| {
+        let p = to.to_local(plane.to_world(Vec2::new(q[0], q[1])));
+        [p.x, p.y]
+    };
+    Ok((to, section.into_iter().map(|lp| lp.into_iter().map(moved).collect()).collect()))
 }
 
 impl EndFrame {
@@ -980,6 +1003,35 @@ pub fn checks(end: &PlateNums, face: Option<&PlateNums>, holes: &[HoleAt], bolt:
     out
 }
 
+/// What is wrong with the end plate `name` turned `turn` degrees on its end, whose `section` is as the turned plate
+/// has it, as a warning naming it: the holes that land on the member's steel and a section the plate doesn't cover. None:
+/// nothing.
+pub fn turned_check(name: &str, turn: f64, p: &PlateNums, holes: &[HoleAt], section: &[Vec<[f64; 2]>]) -> Option<Check> {
+    let cut: Vec<String> = (1..)
+        .zip(holes.iter().take(MAX_HOLES))
+        .filter(|(_, h)| {
+            let (a, b) = slot_ends(h, p.slot.max(0.0));
+            cuts_steel(section, a, b, p.hole / 2.0)
+        })
+        .map(|(i, _): (usize, _)| i.to_string())
+        .collect();
+    let steel = match cut.as_slice() {
+        [] => None,
+        [one] => Some(format!("hole {one} cuts into the profile's steel")),
+        many => Some(format!("holes {} cut into the profile's steel", many.join(", "))),
+    };
+    let cover = (!covers(p, section)).then(|| "the plate doesn't cover the whole section".to_string());
+    let found: Vec<String> = steel.into_iter().chain(cover).collect();
+    let text = format!("{name}, turned {}°: {}", frame::short(turn), found.join("; "));
+    (!found.is_empty()).then_some(Check { level: CheckLevel::Warn, text })
+}
+
+/// Whether the plate's outline reaches round the whole of `section` (none: nothing to cover).
+fn covers(p: &PlateNums, section: &[Vec<[f64; 2]>]) -> bool {
+    let bb: solidcraft_geom::Aabb2 = section.first().into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
+    bb.is_empty() || (p.x0 <= bb.min.x + 0.01 && p.x1 >= bb.max.x - 0.01 && p.y0 <= bb.min.y + 0.01 && p.y1 >= bb.max.y - 0.01)
+}
+
 /// One plate's checks; the steel and cover checks only with a `section`.
 fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[f64; 2]>]>) -> Vec<Check> {
     use CheckLevel::*;
@@ -1050,8 +1102,7 @@ fn plate_checks(p: &PlateNums, holes: &[HoleAt], d: f64, section: Option<&[Vec<[
         let n = holes.len();
         out.push(line(Ok, &format!("{n} hole{}: edge distances and spacing look fine", if n == 1 { "" } else { "s" })));
     }
-    let bb: solidcraft_geom::Aabb2 = section.and_then(|s| s.first()).into_iter().flatten().map(|q| Vec2::new(q[0], q[1])).collect();
-    if !bb.is_empty() && !(p.x0 <= bb.min.x + 0.01 && p.x1 >= bb.max.x - 0.01 && p.y0 <= bb.min.y + 0.01 && p.y1 >= bb.max.y - 0.01) {
+    if section.is_some_and(|s| !covers(p, s)) {
         out.push(line(Info, "The plate doesn't cover the whole section"));
     }
     out
@@ -1538,7 +1589,7 @@ pub(crate) mod tests {
                     let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
                     let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
                     let member = crate::end_cap::member(&doc, &st, &plane).unwrap();
-                    Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1 }))
+                    Some(end_frame(&doc, &vals, 0, &st, &End { plane, member, number: 1, turn: 0.0 }))
                 })
                 .unwrap()
         };
@@ -1618,7 +1669,7 @@ pub(crate) mod tests {
         let anchor = doc.capture_face_anchor(b, i, &picked, &[], 0, &[]).unwrap();
         let plane = PlaneRef::Face { plane: picked, at: picked.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
         let member = crate::end_cap::member(doc, st, &plane).unwrap();
-        End { plane, member, number }
+        End { plane, member, number, turn: 0.0 }
     }
 
     pub(crate) fn rect(x0: f64, x1: f64, y0: f64, y1: f64, t: f64) -> Plate {
@@ -1688,6 +1739,92 @@ pub(crate) mod tests {
         // Each plate stands where the member's end was.
         assert!(a.min.x.abs() < 1e-6 && (a.max.x - 10.0).abs() < 1e-6, "{a:?}");
         assert!((b.min.x - 590.0).abs() < 1e-6 && (b.max.x - 600.0).abs() < 1e-6, "{b:?}");
+    }
+
+    /// Turning an end's plate moves the plate and its holes about the profile's centre, the same way
+    /// round seen from outside at either end, and leaves the member and the other plate alone.
+    #[test]
+    fn a_turned_end_turns_its_plate_and_holes_anticlockwise_from_outside() {
+        let (doc0, st0) = tube_doc();
+        // 20 above the profile's centre and 100 below, 30 and 50 to its sides; one hole low down.
+        let build = |turns: [f64; 2], direction: crate::end_cap::Direction| {
+            let mut doc = doc0.clone();
+            let mut ends = vec![end_at(&doc, &st0, "T", Vec3::X, 0.0, 1), end_at(&doc, &st0, "T", Vec3::X, 600.0, 2)];
+            for (end, turn) in ends.iter_mut().zip(turns) {
+                end.turn = turn;
+            }
+            let holes = vec![Hole { x: e("0"), y: e("-80"), vertical: false }];
+            let kind = connector(&doc, &st0, ends, rect(-30.0, 50.0, -100.0, 20.0, 10.0), holes, None, direction);
+            let fid = doc.add_feature(kind, None).unwrap();
+            let (warning, st) = run(&doc, fid);
+            assert_eq!(warning, None);
+            st
+        };
+        let inward = crate::end_cap::Direction::Inward;
+        let was = build([0.0, 0.0], inward);
+        for (name, out) in [("EP-1.1", -1.0), ("EP-1.2", 1.0)] {
+            let i = usize::from(name == "EP-1.2");
+            let b = bounds(&was, name);
+            for turn in [90.0, 180.0, 270.0, -90.0] {
+                let mut turns = [0.0, 0.0];
+                turns[i] = turn;
+                let st = build(turns, inward);
+                let t = bounds(&st, name);
+                // About the end's outward normal, ±X: a quarter turn takes (y, z) to (-z, y) about +X.
+                let quarter = |(y, z): (f64, f64)| (-z * out, y * out);
+                let steps = (turn / 90.0_f64).rem_euclid(4.0) as usize;
+                let (mut p, mut q) = ((b.min.y, b.min.z), (b.max.y, b.max.z));
+                for _ in 0..steps {
+                    (p, q) = (quarter(p), quarter(q));
+                }
+                let want = [p.0.min(q.0), p.0.max(q.0), p.1.min(q.1), p.1.max(q.1)];
+                let got = [t.min.y, t.max.y, t.min.z, t.max.z];
+                assert!(want.iter().zip(got).all(|(a, b)| (a - b).abs() < 1e-6), "{name} by {turn}: {got:?}, not {want:?}");
+                assert!((t.min.x - b.min.x).abs() < 1e-6 && (t.max.x - b.max.x).abs() < 1e-6, "{t:?}");
+                // Its hole went with it, and the member and the other plate stay as they were.
+                assert!((volume(&st.body(name).unwrap().body) - volume(&was.body(name).unwrap().body)).abs() < 1e-3);
+                let other = if i == 0 { "EP-1.2" } else { "EP-1.1" };
+                for same in [other, "T"] {
+                    let (a, b) = (bounds(&st, same), bounds(&was, same));
+                    assert!(a.min.dist(b.min) < 1e-6 && a.max.dist(b.max) < 1e-6, "{same}: {a:?} {b:?}");
+                }
+            }
+        }
+    }
+
+    /// The section is where the member is, so a turned plate sees it turned the other way: the
+    /// member is still cut back whole on a mitred end, and a flipped mitre keeps its variant.
+    #[test]
+    fn a_turned_plate_sees_the_section_turned_and_keeps_the_type() {
+        let (doc, st) = tube_doc();
+        let vals = doc.evaluation_values();
+        let mut end = end_at(&doc, &st, "T", Vec3::X, 600.0, 1);
+        let was = end_frame(&doc, &vals, 0, &st, &end).unwrap();
+        end.turn = 30.0;
+        let fr = end_frame(&doc, &vals, 0, &st, &end).unwrap();
+        assert_eq!(misfit(&was.variant, &fr.variant), None);
+        for (a, b) in was.section.iter().flatten().zip(fr.section.iter().flatten()) {
+            let (a, b) = (was.plane.to_world(Vec2::new(a[0], a[1])), fr.plane.to_world(Vec2::new(b[0], b[1])));
+            assert!(a.dist(b) < 1e-9, "{a:?} {b:?}");
+        }
+        assert!((was.plane.x.dot(fr.plane.x) - 30f64.to_radians().det_cos()).abs() < 1e-12);
+        end.turn = f64::NAN;
+        assert!(end_frame(&doc, &vals, 0, &st, &end).is_err());
+    }
+
+    #[test]
+    fn a_turned_plate_names_its_holes_on_steel_and_the_section_it_misses() {
+        // An I-beam 100 deep and 50 wide on a plate as deep and as wide, holes beside the web.
+        let s = ibeam_section();
+        let quarter: Vec<Vec<[f64; 2]>> = s.iter().map(|lp| lp.iter().map(|q| [-q[1], q[0]]).collect()).collect();
+        let p = PlateNums { x0: -30.0, x1: 30.0, y0: -60.0, y1: 60.0, hole: 10.0, ..nums(0.0) };
+        let holes = [at(-15.0, 0.0, false), at(15.0, 0.0, false)];
+        assert_eq!(turned_check("EP-1.2", 90.0, &p, &holes, &s), None);
+        assert_eq!(
+            turned_check("EP-1.2", 90.0, &p, &holes, &quarter).map(|c| c.text).as_deref(),
+            Some("EP-1.2, turned 90°: holes 1, 2 cut into the profile's steel; the plate doesn't cover the whole section")
+        );
+        assert_eq!(turned_check("EP-1.2", 90.0, &p, &[], &s), None);
     }
 
     #[test]
@@ -2149,6 +2286,7 @@ pub(crate) mod tests {
             plane: PlaneRef::Face { plane: top, at: Vec3::new(5.0, 5.0, 10.0), name: None, anchor: None, centred: false },
             member: crate::end_cap::Member { feature: crate::FeatureId(3), line: "l1".into() },
             number: 1,
+            turn: 0.0,
         };
         let kind = FeatureKind::FrameEndPlate {
             mark: "EP-1".into(),

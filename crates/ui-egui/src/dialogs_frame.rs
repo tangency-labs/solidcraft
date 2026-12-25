@@ -1171,8 +1171,11 @@ pub(crate) fn folds_own_rows(kind: &Kind, input: usize) -> Option<bool> {
 
 /// The own turn (degrees) the Path list's row for `item` shows: each straight line of a Frame Member that is not one
 /// continuous member has one (0 until turned). None for any other row: an arc's, as `frame.member` turns only straight
-/// members.
+/// members. Each of an Endplate Connector's Member Ends has one too.
 pub(crate) fn row_turn(s: &Session, kind: &Kind, input: usize, item: &Sel) -> Option<f64> {
+    if let Kind::EndPlate(k) = kind {
+        return if input == 0 { crate::dialogs_end_plate::end_turn(k, item) } else { None };
+    }
     let curve = match item {
         Sel::SketchCurve { id, sketch } => Some((id, *sketch)),
         Sel::ExternalSketchCurve { id, sketch } => Some((id, Some(*sketch))),
@@ -1187,8 +1190,15 @@ pub(crate) fn row_turn(s: &Session, kind: &Kind, input: usize, item: &Sel) -> Op
     straight.then(|| m.turns.get(id).copied().unwrap_or(0.0))
 }
 
-/// Set the own turn of the line `item` of the Path list to `degrees` (0, or a whole turn: none).
+/// Set the own turn of the line `item` of the Path list (or an Endplate Connector's end) to `degrees` (0, or a whole
+/// turn: none).
 pub(crate) fn set_row_turn(kind: &mut Kind, input: usize, item: &Sel, degrees: f64) {
+    if let Kind::EndPlate(k) = kind {
+        if input == 0 && degrees.is_finite() {
+            crate::dialogs_end_plate::set_end_turn(k, item, degrees);
+        }
+        return;
+    }
     let (Kind::Frame(m), Sel::SketchCurve { id, .. } | Sel::ExternalSketchCurve { id, .. }) = (kind, item) else { return };
     if input != 0 || !degrees.is_finite() {
         return;
