@@ -996,8 +996,10 @@ pub fn face_definition(k: &Kernel, surface: &Surface) -> Result<Option<FaceDefin
                 // a blend on a face is certified within its bound (docs/definitions-and-certificates.md
                 // §7 inv. 1), and its record rebuilds bit for bit (inv. 9): the proof a reader of this
                 // record would run again on this kernel is kept as finished
-                // (one built with "Certify geometry" off is not: its reader proves it)
-                if let Some(key) = procedural_key(k, &rec).filter(|_| !pb.is_uncertified()) {
+                // (one built with "Certify geometry" off is not, nor one built over a crossed knot
+                // line, which the reader's proof may refuse: the reader proves it)
+                let proved = !pb.is_uncertified() && !pb.def.reader_proves;
+                if let Some(key) = procedural_key(k, &rec).filter(|_| proved) {
                     remember_proof(k, key, pb.def.bound);
                 }
                 Ok(Some(FaceDefinition::Procedural(Box::new(rec.definition))))
@@ -2358,6 +2360,21 @@ pub fn foot_blend_rebuild(k: &Kernel, rec: &FootBlendRecord) -> Result<Surface> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The construction's proof stands for the reader's ([`face_definition`]), but not over a
+    /// span a knot line crosses: the reader proves that record itself.
+    #[test]
+    fn a_blend_over_a_crossed_knot_line_leaves_its_proof_to_the_reader() {
+        for crossed in [false, true] {
+            let (mut k, mut pb) = crate::surface::extend::test_support::round_blend(2, true);
+            k.memoize_curve_caches = true;
+            pb.def.reader_proves = crossed;
+            let record = to_record(&k, &pb).unwrap();
+            face_definition(&k, &Surface::from(pb.clone())).unwrap();
+            recertify_remembered(&k, &pb, &record).unwrap();
+            assert_eq!(k.work_counters.blends_recertified(), u64::from(crossed));
+        }
+    }
 
     /// A one-degree cone reads back as the axis, radius and semi-angle it was built with.
     /// A placement the patch does not lie on contributes no surface.

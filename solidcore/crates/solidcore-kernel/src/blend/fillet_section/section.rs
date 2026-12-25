@@ -695,6 +695,10 @@ pub(crate) fn inner_knots(nf: &Nurbs, c: usize) -> Vec<f64> {
     inner
 }
 
+/// What [`GnSectionFsg::certify`] gives: the stations, the largest bound, the number of spans,
+/// the certifications made and spans halved, and whether a foot crosses a knot line inside a span.
+type Certified = (Vec<GnStation>, f64, usize, [usize; 2], bool);
+
 /// Rounds of the plain secant placing a station where a foot crosses a knot line.
 const SECANT_ROUNDS: usize = 60;
 
@@ -760,18 +764,9 @@ impl CrossingBracket {
     }
 }
 
-/// Why a crossing station that did not reach its knot line is refused.
-const UNPLACED_CROSSING: &str = "the search placing a station where a foot crosses a knot line \
-                                 did not reach the line";
-
-/// How far from the knot `dk` a foot's parameter still counts as on it.
-fn knot_margin(dk: f64) -> f64 {
-    1.0e-9 * (1.0 + dk.abs())
-}
-
 /// Whether a foot's parameter crosses the knot `dk` between two stations, `xa` to `xb`.
 pub(crate) fn crosses_knot(xa: f64, xb: f64, dk: f64) -> bool {
-    let margin = knot_margin(dk);
+    let margin = 1.0e-9 * (1.0 + dk.abs());
     (xa < dk - margin && xb > dk + margin) || (xa > dk + margin && xb < dk - margin)
 }
 
@@ -2156,7 +2151,7 @@ impl GnSectionFsg {
             &mut pieces,
         );
         self.pieces = pieces;
-        let (mut stations, bound, spans, [certifications, halvings]) = certified?;
+        let (mut stations, bound, spans, [certifications, halvings], crossed) = certified?;
         self.certified_bound = bound;
         self.certified_spans = spans;
         self.certifications = certifications;
@@ -2414,14 +2409,16 @@ impl GnSectionFsg {
         if k.uncertified() && chamfer.and_then(ChamferDefinition::station_size).is_none() {
             blend.mark_uncertified();
         }
+        blend.def.reader_proves = crossed;
         Ok(Some((Surface::from(blend), new_center)))
     }
 
     /// The certificate block of `Build`: a station wherever a foot crosses a knot line of
     /// its face, then each span's bound (`sm_GnCertifySpan`) at most a tenth of the
     /// tolerance, a span over it halved (a station solved at its middle) until none is.
-    /// Returns the stations, the largest bound, the number of spans, and the span
-    /// certifications made and spans halved. A round of halvings that would pass the budget
+    /// Returns the stations, the largest bound, the number of spans, the span certifications
+    /// made and spans halved, and whether a foot still crosses a knot line inside a span. A
+    /// round of halvings that would pass the budget
     /// ([`GN_HALVINGS_PER_SPAN`] per first span plus `self.halving_budget`,
     /// [`GN_HALVING_BUDGET`]), or a certificate past
     /// [`GN_MAX_STATIONS`], is refused: [`BlendFailure::NotCertified`].
@@ -2440,7 +2437,7 @@ impl GnSectionFsg {
         law: Option<&GnLaw<'_>>,
         net_law: bool,
         pieces: &mut usize,
-    ) -> Result<(Vec<GnStation>, f64, usize, [usize; 2])> {
+    ) -> Result<Certified> {
         // "Certify geometry" off: each span is decided by its sampled error, not proved
         // "Certify geometry" off does not skip the proof of a chamfer held at every station
         // (T-7073): sampled, its section can stand off its feet's setbacks unseen
@@ -2528,8 +2525,7 @@ impl GnSectionFsg {
                             // or a net G1 across it, [`knot_line_turns`]): the pieces'
                             // feet are one, and the crossing is placed as before
                             let mut bracket = CrossingBracket::new([a.s, b.s], [xa - dk, xb - dk]);
-                            // (nothing is proved over a sampled span, so nothing is refused:
-                            // it keeps the station the secant reached)
+                            // (sampled spans keep the station the secant alone reaches)
                             let rounds = if uncertified {
                                 SECANT_ROUNDS
                             } else {
@@ -2553,7 +2549,7 @@ impl GnSectionFsg {
                                     };
                                 }
                                 let tol_ds = solve_tol(ds)?;
-                                let st = solve_top(
+                                let solved = solve_top(
                                     k,
                                     faces,
                                     center,
@@ -2567,7 +2563,17 @@ impl GnSectionFsg {
                                     Some(ai_before),
                                     false,
                                     law,
-                                )?;
+                                );
+                                let st = match solved {
+                                    Ok(st) => st,
+                                    Err(
+                                        e @ (SolidError::Cancelled { .. }
+                                        | SolidError::OutOfFuel { .. }),
+                                    ) => return Err(e),
+                                    // (past the secant's rounds the station it reached stands)
+                                    Err(_) if bracket.round >= SECANT_ROUNDS => break,
+                                    Err(e) => return Err(e),
+                                };
                                 let x = param(&st, q, 0, 0) - dk;
                                 at = Some(st);
                                 if x.abs() <= 1.0e-12 * (1.0 + dk.abs()) {
@@ -2598,17 +2604,6 @@ impl GnSectionFsg {
                                     false,
                                     law,
                                 )?;
-                                // a station beside the line leaves the crossing inside a span,
-                                // which the reader refuses ([`crosses_knot`]'s margin)
-                                let off = (param(&st, q, 0, 0) - dk).abs();
-                                if !uncertified && (off.is_nan() || off > knot_margin(dk)) {
-                                    return Err(SolidError::blend(
-                                        OP_CERTIFY,
-                                        BlendFailure::Defect {
-                                            why: UNPLACED_CROSSING,
-                                        },
-                                    ));
-                                }
                                 st.before = ai_before;
                                 next.push(st);
                             }
@@ -2698,7 +2693,8 @@ impl GnSectionFsg {
                             return Err(SolidError::blend(
                                 OP_CERTIFY,
                                 BlendFailure::Defect {
-                                    why: UNPLACED_CROSSING,
+                                    why: "the search placing a station where a foot crosses a \
+                                          knot line did not reach the line",
                                 },
                             ));
                         }
@@ -3111,7 +3107,14 @@ impl GnSectionFsg {
         }
         // (the fork's SM_ERR_MESSAGE report of the spans and the bound is not logged)
         let spans = bounds.len();
-        Ok((stations, bound, spans, [certifications, halvings]))
+        // the crossings the reader's proof would refuse: a station the search left beside its
+        // line. Where the blend runs on past its leader the law's own rounding can keep every
+        // station off the line, on a part of the blend no reader reads, so this refuses nothing
+        let crossed = stations
+            .iter()
+            .zip(stations.iter().skip(1))
+            .any(|(a, b)| super::recertify::crosses_a_knot_line(face_n, a, b));
+        Ok((stations, bound, spans, [certifications, halvings], crossed))
     }
 
     /// `ContactOrderAt`: the order of contact k of this section with face `rail` (0 or 1)

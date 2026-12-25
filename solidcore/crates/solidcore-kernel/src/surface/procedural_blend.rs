@@ -357,15 +357,20 @@ pub struct BlendDefinition {
     /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
     /// §4.7).
     pub(crate) uncertified: bool,
+    /// Not the fork's: built with a knot line of a support crossed inside a span, which the
+    /// proof a reader runs refuses where it reads that span
+    /// ([`crate::blend::fillet_section::recertify`]). The construction's proof does not stand
+    /// for the reader's then: the reader proves the record itself.
+    pub(crate) reader_proves: bool,
     /// Not the fork's: the height profile both supports share, read from them where the
     /// definition is made and carried with its motions: its stations close on it
     /// ([`crate::blend::fillet_section::shared_profile`]).
     pub(crate) shared: Option<SharedProfile>,
 }
 
-/// As derived, but `uncertified` is written only when set: a certified definition prints as it
-/// did before the mark (its text is what tests and digests of a surface read), and so is
-/// `shared`, which only supports of one height profile have.
+/// As derived, but `uncertified` and `reader_proves` are written only when set: a certified
+/// definition prints as it did before the marks (its text is what tests and digests of a surface
+/// read), and so is `shared`, which only supports of one height profile have.
 impl std::fmt::Debug for BlendDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("BlendDefinition");
@@ -385,6 +390,9 @@ impl std::fmt::Debug for BlendDefinition {
             .field("identity", &self.identity);
         if self.uncertified {
             d.field("uncertified", &self.uncertified);
+        }
+        if self.reader_proves {
+            d.field("reader_proves", &self.reader_proves);
         }
         if self.shared.is_some() {
             d.field("shared", &self.shared);
@@ -451,6 +459,7 @@ impl ProceduralBlend {
             swapped,
             identity: _,
             uncertified,
+            reader_proves,
             // (the supports and the seeds give it)
             shared: _,
         } = def;
@@ -488,6 +497,9 @@ impl ProceduralBlend {
         // (a certified definition's content is as it was before the mark)
         if *uncertified {
             d.tag(0xB1E5);
+        }
+        if *reader_proves {
+            d.tag(0xB1E6);
         }
         Some(())
     }
@@ -888,6 +900,7 @@ impl ProceduralBlend {
             swapped: false,
             identity: new_identity(),
             uncertified: false,
+            reader_proves: false,
             shared,
         };
         Ok(Self {
@@ -2590,6 +2603,7 @@ impl BlendDefinition {
             swapped: self.swapped,
             identity: Arc::clone(&self.identity),
             uncertified: self.uncertified,
+            reader_proves: self.reader_proves,
             shared: self.shared,
         }
     }
