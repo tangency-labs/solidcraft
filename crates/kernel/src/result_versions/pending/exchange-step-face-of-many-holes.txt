@@ -1,0 +1,1 @@
+exchange: a STEP face with more than 10,000 holes is read, where it was left out and its body came in open (#8873)
