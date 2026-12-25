@@ -510,7 +510,7 @@ fn near_contact_against_the_solids() {
     // A few placements of each pair near contact: every clear one shares no volume, every overlap
     // does.
     let mut n = Numbers(0x9e37_79b9_7f4a_7c15);
-    let mut bad = Vec::new();
+    let (mut bad, mut compared) = (Vec::new(), 0);
     for case in curved_cases().into_iter().chain(edge_cases()) {
         let (Some(a), Some(b)) = (curved(&case.a), curved(&case.b)) else { continue };
         for _ in 0..4 {
@@ -519,6 +519,7 @@ fn near_contact_against_the_solids() {
             let m = mul(&(case.place)(g), &jiggle);
             let got = a.contact(&IDENTITY, &b, &m, TOUCH);
             let Some(shared) = shares_volume(&case.a, &case.b, &m) else { continue };
+            compared += usize::from(got != CurvedContact::Undecided);
             match got {
                 CurvedContact::Clear { .. } if shared => bad.push(format!("{}: clear but shared, {got:?}", case.name)),
                 CurvedContact::Overlap { .. } if !shared => bad.push(format!("{}: overlap but none shared, {got:?}", case.name)),
@@ -526,6 +527,7 @@ fn near_contact_against_the_solids() {
             }
         }
     }
+    assert!(compared > 0, "no placement was compared with the solids");
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
 
@@ -1235,18 +1237,20 @@ fn ball_on_a_filleted_rim() {
         t.add(&format!("ball on the axis at {h}"), got, truth, s);
     }
     let mut bad = t.report("ball over a filleted rim");
-    let mut n = Numbers(0x51de_5eed);
+    let (mut n, mut compared) = (Numbers(0x51de_5eed), 0);
     for _ in 0..60 {
         let (a, r, h) = (n.next() * TAU, 0.6 + 0.5 * n.next(), 1.0 + 0.6 * n.next());
         let m = shift(Vec3::new(r * a.det_cos(), r * a.det_sin(), h));
         let got = plate.contact(&IDENTITY, &ball, &m, TOUCH);
         let Some(shared) = shares_volume(&body, &ball_body, &m) else { continue };
+        compared += usize::from(got != CurvedContact::Undecided);
         match got {
             CurvedContact::Clear { .. } if shared => bad.push(format!("{m:?}: clear but shared, {got:?}")),
             CurvedContact::Overlap { .. } if !shared => bad.push(format!("{m:?}: overlap but none shared, {got:?}")),
             _ => {}
         }
     }
+    assert!(compared > 0, "no placement was compared with the solids");
     bad.extend(wrong_signs(&body, &plate, 0x00f1_11e7));
     assert!(bad.is_empty(), "{}", bad.join("\n"));
 }
