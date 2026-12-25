@@ -3085,3 +3085,65 @@ fn a_flat_face_replaced_is_covered_once() {
         assert_eq!(made.fit.folded, 0, "{name}");
     }
 }
+
+/// An L whose grid of 2 spans no opening gets free of folds: the fill and the replaced face are made
+/// at more spans and cover it once, and the fill's cage given back, with 2 spans still asked, makes
+/// the same sheet.
+#[test]
+fn a_flat_fill_too_coarse_to_open_takes_more_spans() {
+    crate::test_corpus::rig_fixes();
+    let l = [
+        [12.0, 12.0],
+        [28.0, 12.0],
+        [28.0, 17.68],
+        [16.915, 17.68],
+        [16.915, 28.0],
+        [12.0, 28.0],
+    ];
+    let area = 16.0 * 5.68 + 4.915 * 10.32;
+    let block = make_box([0.0; 3], [40.0, 40.0, 20.0]).unwrap();
+    let body = boolean(
+        block,
+        prism(&polygon_at(&l, 20.0), 10.0),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let rec = body.to_record().unwrap().0;
+    let inside = |x: f64| (1.0..39.0).contains(&x);
+    let picked = edges_where(&rec, |p| {
+        (p[2] - 20.0).abs() < 1e-9 && inside(p[0]) && inside(p[1])
+    });
+    let loops = rim_loops(&rec, &picked).unwrap();
+    let opening = FillRim {
+        spans: 2,
+        order: 0,
+        ..rim(&body, &loops.rim)
+    };
+    let made = fill(&opening, true).unwrap();
+    assert!(made.filled.start.plan.spans > 2);
+    assert_covers(&made, body.tolerance().unwrap(), area);
+    let again = fill_on(&opening, true, Some(&made.filled.cage)).unwrap();
+    assert_covers(&again, body.tolerance().unwrap(), area);
+    let (start, _) = fill_start_on(&opening, &made.filled.cage).unwrap();
+    assert_eq!(start.points().len(), made.filled.cage.points().len());
+
+    let solid = prism(&polygon_at(&l, 20.0), 10.0);
+    let rec = solid.to_record().unwrap().0;
+    let on_top = |f: usize| {
+        face_vertices(&rec, f)
+            .iter()
+            .all(|&v| (rec.vertices[v as usize].point[2] - 20.0).abs() < 1e-9)
+    };
+    let replaced = replace(&ReplaceFace {
+        body: &solid,
+        face: (0..rec.faces.len()).find(|&f| on_top(f)).unwrap(),
+        order: Some(0),
+        orders: Vec::new(),
+        spans: 2,
+        degree: 3,
+    })
+    .unwrap();
+    assert!(replaced.fill.filled.start.plan.spans > 2);
+    assert_covers(&replaced.fill, solid.tolerance().unwrap(), area);
+}
