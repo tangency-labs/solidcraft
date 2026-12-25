@@ -41,7 +41,7 @@
 
 use crate::curve::curve::Curve;
 pub use crate::curve::straight_offset::Measure;
-use crate::curve::straight_offset::{straight_end, straight_faces, Faces};
+use crate::curve::straight_offset::{straight_end, straight_faces, Faces, Shot};
 use crate::error::SolidError;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -96,7 +96,7 @@ pub enum Overrun {
     /// over itself.
     Folds,
     /// A geodesic runs out of the surface's parameter box, or off the faces it is carried on
-    /// across; measured straight, also a point the distance away that lies off them.
+    /// across; measured straight, the point the distance away lies off them.
     Leaves,
 }
 
@@ -245,7 +245,17 @@ pub fn geodesic_offset_measured(
     tolerance: f64,
     measure: Measure,
 ) -> Result<GeodesicOffset> {
-    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let stops = measure == Measure::Straight;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        Some(curve),
+        stops,
+        distance,
+        side,
+        tolerance,
+    )?;
     let ivl = *interval;
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Err(invalid("an interval of the curve finite and increasing"));
@@ -330,7 +340,16 @@ pub fn geodesic_offset_between(
     side: Side,
     tolerance: f64,
 ) -> Result<f64> {
-    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        Some(curve),
+        false,
+        distance,
+        side,
+        tolerance,
+    )?;
     let params = station_params(interval, offset.stations);
     gap_at_quarters(k, &offset.curve, &params, |t| Ok(shoot.end_at(t)?.0))
 }
@@ -435,8 +454,7 @@ pub fn geodesic_end(
 }
 
 /// [`geodesic_end`] with the distance measured as `measure` says: the point of
-/// [`geodesic_offset_measured`]'s offset at `t`. Measured straight, the geodesic it lies along runs
-/// farther than `distance` and may leave the surface where one of that length does not.
+/// [`geodesic_offset_measured`]'s offset at `t`.
 ///
 /// # Errors
 /// As [`geodesic_offset_measured`]'s for one station.
@@ -455,10 +473,50 @@ pub fn geodesic_end_measured(
     if !t.is_finite() {
         return Err(invalid("a parameter of the curve finite"));
     }
-    let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
+    let stops = measure == Measure::Straight;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        Some(curve),
+        stops,
+        distance,
+        side,
+        tolerance,
+    )?;
     let one = [(surface, *domain)];
     let faces = straight_faces(k, &one, &ALONE, &anywhere, measure)?;
     shoot.measured_end(t, faces.as_ref())
+}
+
+/// The geodesic of [`geodesic_end`] of length `length`, or, where it runs out of the parameter box
+/// before that, up to there: one shot of the straight measure's search on this one surface.
+///
+/// # Errors
+/// As [`geodesic_offset`]'s for one station but a geodesic's leaving, save over a side of no
+/// length (a pole), past which the surface gives no way on.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn geodesic_shot(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    t: f64,
+    length: f64,
+    side: Side,
+    tolerance: f64,
+) -> Result<Shot> {
+    Shoot::new(
+        k,
+        surface,
+        domain,
+        Some(curve),
+        true,
+        length,
+        side,
+        tolerance,
+    )?
+    .shot(t, length)
 }
 
 /// The geodesic of length `length` that leaves `from` (its foot on `surface` over `domain`)
@@ -491,7 +549,16 @@ pub fn geodesic_from(
     length: f64,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
-    let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        None,
+        true,
+        length,
+        Side::Left,
+        tolerance,
+    )?;
     let start = shoot.launch(from, direction)?;
     let run = shoot.reach(&start, length)?;
     // a station short of the side by no more than the settling is on the geodesic to it
@@ -555,7 +622,16 @@ pub(crate) fn geodesic_leg(
     tolerance: f64,
     samples: usize,
 ) -> Result<GeodesicLeg> {
-    let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        None,
+        true,
+        length,
+        Side::Left,
+        tolerance,
+    )?;
     let start = shoot.launch(from, direction)?;
     let run = shoot.reach(&start, length)?;
     let end = shoot.settled(&start, run)?;
@@ -591,9 +667,11 @@ pub(crate) fn geodesic_leg(
     })
 }
 
-/// Where a geodesic from a point starts: its point, its unit direction and its state.
+/// Where a geodesic from a point starts: its point, the surface's unit normal there, its unit
+/// direction and its state.
 struct Launch {
     p: Point3,
+    n: Vec3,
     along: Vec3,
     state: [f64; 4],
 }
@@ -601,6 +679,8 @@ struct Launch {
 /// Where a geodesic from a point is after some length, settled.
 struct Settled {
     p: Point3,
+    /// The surface's unit normal there; none where it is singular.
+    n: Option<Vec3>,
     /// The direction it moves along there (`S_u a + S_v b`).
     way: Vec3,
     /// The length it ran where it stopped at a side of the box before that.
@@ -632,6 +712,7 @@ impl Shoot<'_> {
         let (a, b) = Shoot::parameter_direction(&d, along)?;
         Ok(Launch {
             p: d.p,
+            n,
             along,
             state: [uv.x, uv.y, a, b],
         })
@@ -643,6 +724,7 @@ impl Shoot<'_> {
         if s <= 0.0 {
             return Ok(Settled {
                 p: start.p,
+                n: Some(start.n),
                 way: start.along,
                 stopped: None,
                 steps: FIRST_STEPS,
@@ -664,6 +746,7 @@ impl Shoot<'_> {
             if next.0.distance(last.0) <= self.settle && same_stop {
                 return Ok(Settled {
                     p: next.0,
+                    n: e.su.cross(e.sv).unitize().ok(),
                     way: e.su * a + e.sv * b,
                     stopped: next.1,
                     steps,
@@ -734,7 +817,16 @@ pub fn geodesic_arc(
     radius: f64,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
-    let shoot = Shoot::new(k, surface, domain, None, radius, Side::Left, tolerance)?;
+    let shoot = Shoot::new(
+        k,
+        surface,
+        domain,
+        None,
+        true,
+        radius,
+        Side::Left,
+        tolerance,
+    )?;
     let foot = surface
         .drop_point::<NoObject>(k, center, domain, &DropPointOptions::default())
         .map_err(GeodesicError::Kernel)?;
@@ -769,6 +861,7 @@ pub fn geodesic_arc(
         let (du, dv) = Shoot::parameter_direction(&d, w)?;
         let start = Launch {
             p: d.p,
+            n,
             along: w,
             state: [uv.x, uv.y, du, dv],
         };
@@ -871,6 +964,8 @@ struct Shoot<'a> {
     knots: (Vec<f64>, Vec<f64>),
     /// The curve the geodesics leave (none for one geodesic from a point: [`geodesic_from`]).
     curve: Option<&'a Curve>,
+    /// Whether they stop where they leave the box ([`Shoot::stops_at_sides`]).
+    stops: bool,
     distance: f64,
     side: Side,
     /// How close two successive end points must lie for the integration to have settled.
@@ -889,12 +984,14 @@ struct Derivs {
 
 impl<'a> Shoot<'a> {
     /// The geodesics of `curve`'s offset by `distance` to `side` along `surface` over `domain`,
-    /// each settled to a tenth of `tolerance`.
+    /// each settled to a tenth of `tolerance`; `stops`: as [`Shoot::stops_at_sides`] says.
+    #[allow(clippy::too_many_arguments)]
     fn new(
         k: &'a Kernel,
         surface: &'a Surface,
         domain: &'a Extent2d,
         curve: Option<&'a Curve>,
+        stops: bool,
         distance: f64,
         side: Side,
         tolerance: f64,
@@ -932,7 +1029,7 @@ impl<'a> Shoot<'a> {
                 .knots_with_nurb(k, along, None)
                 .map(|(knots, _)| knots)
                 .unwrap_or_default();
-            if curve.is_none() && period == 0.0 {
+            if stops && period == 0.0 {
                 let side = if along == SurfParamType::U {
                     domain.u_interval()
                 } else {
@@ -956,6 +1053,7 @@ impl<'a> Shoot<'a> {
                 knots(SurfParamType::V, periods.1),
             ),
             curve,
+            stops,
             distance,
             side,
             settle: tolerance * 0.1,
@@ -977,16 +1075,17 @@ impl Shoot<'_> {
 
     /// Whether the geodesics stop where they leave the box, across a side that is not a
     /// periodic seam: one geodesic from a point does ([`geodesic_from`]: the part on the
-    /// surface); an offset's may not leave it ([`geodesic_offset`]: refused).
+    /// surface), and the shots the straight measure searches along do ([`Shoot::shot`]); an
+    /// offset along the surface may not leave it ([`geodesic_offset`]: refused).
     fn stops_at_sides(&self) -> bool {
-        self.curve.is_none()
+        self.stops
     }
 
     /// One step's poll of the caller's cancellation (the analytic evaluations a step makes
     /// take no kernel). A geodesic from a point spends the caller's fuel too, a poll a step; an
     /// offset's geodesics leave the fuel to the offset's callers, who account for it.
     fn poll(&self) -> Result<()> {
-        let polled = if self.stops_at_sides() {
+        let polled = if self.curve.is_none() {
             self.k.check_cancelled(OP)
         } else {
             self.k.check_real_cancelled(OP)
@@ -1037,12 +1136,12 @@ impl Shoot<'_> {
         ]
     }
 
-    /// The parameters a step from state `s` holds where they are: for a geodesic from a point
-    /// ([`Shoot::stops_at_sides`]) that [`Shoot::leaving`] did not stop, the parameter across
+    /// The parameters a step from state `s` holds where they are: for a geodesic that stops at the
+    /// box ([`Shoot::stops_at_sides`]) that [`Shoot::leaving`] did not stop, the parameter across
     /// each side it lies on moving out (slower than that rule stops it, so it runs along the
     /// side: its drift out over the length left is within the settling). Its stages stay on the
-    /// side rather than drift past the box's tolerance and be refused. An offset's geodesics
-    /// hold none (main's march).
+    /// side rather than drift past the box's tolerance and be refused. The geodesics of an offset
+    /// along the surface hold none (main's march).
     fn held(&self, s: [f64; 4]) -> [Option<f64>; 2] {
         if !self.stops_at_sides() {
             return [None, None];
@@ -1238,15 +1337,15 @@ impl Shoot<'_> {
                 break;
             }
             self.poll()?;
-            // on a side of the box, moving out: a geodesic from a point leaves the surface here
+            // on a side of the box, moving out: a geodesic that stops there leaves the surface here
             // (moving out slower, its step holds it on the side: [`Shoot::held`])
             if self.stops_at_sides() && self.leaving(s, left)? {
                 return self.stopped(s, ran);
             }
             let hh = h.min(left);
-            // a step one of whose stages runs out of the box: an offset's geodesic leaves the
-            // surface (refused); one from a point is cut where the state's own direction meets
-            // the box's side (a knot line), or a knot before it
+            // a step one of whose stages runs out of the box: the geodesic of an offset along the
+            // surface leaves it (refused); one that stops there is cut where the state's own
+            // direction meets the box's side (a knot line), or a knot before it
             let (next, out) = match step(s, hh)? {
                 Some(next) => (next, false),
                 None if !self.stops_at_sides() => return Err(leaves()),
@@ -1270,7 +1369,9 @@ impl Shoot<'_> {
                 // where the step meets the knot: Newton's rule on the parameter along the
                 // geodesic, its rate the state's own (du/ds, dv/ds)
                 let mut cut = (f * hh).min(left);
-                let mut part = step(s, cut)?.ok_or_else(leaves)?;
+                let Some(mut part) = step(s, cut)? else {
+                    return self.ran_out(s, ran);
+                };
                 for _ in 0..NEWTON_CUTS {
                     let (Some(x), Some(rate)) = (part.get(axis), part.get(axis + 2)) else {
                         break;
@@ -1280,7 +1381,10 @@ impl Shoot<'_> {
                         break;
                     }
                     cut = (cut + fix).max(0.0).min(left);
-                    part = step(s, cut)?.ok_or_else(leaves)?;
+                    let Some(next) = step(s, cut)? else {
+                        return self.ran_out(s, ran);
+                    };
+                    part = next;
                 }
                 s = part;
                 if let Some(x) = s.get_mut(axis) {
@@ -1289,7 +1393,7 @@ impl Shoot<'_> {
                 left -= cut;
                 ran += cut;
             } else if out {
-                return Err(leaves());
+                return self.ran_out(s, ran);
             } else {
                 s = next;
                 left -= hh;
@@ -1300,7 +1404,10 @@ impl Shoot<'_> {
             if self.stops_at_sides() && self.leaving(s, left)? {
                 return self.stopped(s, ran);
             }
-            s = step(s, left)?.ok_or_else(leaves)?;
+            let Some(next) = step(s, left)? else {
+                return self.ran_out(s, ran);
+            };
+            s = next;
         }
         let [u, v, a, b] = s;
         Ok((
@@ -1316,6 +1423,16 @@ impl Shoot<'_> {
         let [u, v, a, b] = s;
         let end = self.inside(Point2::new(u, v)).ok_or_else(leaves)?;
         Ok((end, (a, b), Some(ran)))
+    }
+
+    /// [`Shoot::integrate_over`]'s result where a step from state `s`, having run `ran`, runs out of
+    /// the box with no side ahead of `s` to cut it at (it lies on one and curves out across it):
+    /// refused as leaving, but for the straight measure's shots, which stop there.
+    fn ran_out(&self, s: [f64; 4], ran: f64) -> Result<(Point2, (f64, f64), Option<f64>)> {
+        if self.stops && self.curve.is_some() {
+            return self.stopped(s, ran);
+        }
+        Err(leaves())
     }
 
     /// The fraction of the way from state `s` to state `next` (by the parameters, linearly, at
@@ -1372,7 +1489,31 @@ impl Shoot<'_> {
     /// geodesic's direction `w`; carried along a geodesic it keeps that angle to the geodesic's
     /// direction, so at the end it is the same expression in the end's `w` and `n`.
     fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
-        self.end_at_length(t, self.distance)
+        let start = self.station(t)?.state;
+        let mut steps = FIRST_STEPS;
+        let mut last = self
+            .derivs(self.integrate(start, steps, self.distance)?.0, (0.0, 0.0))?
+            .p;
+        while steps < MAX_STEPS {
+            steps *= 2;
+            let (end, (a, b)) = self.integrate(start, steps, self.distance)?;
+            // read on the spans the geodesic arrives from
+            let d = self.derivs(end, (-a, -b))?;
+            let next = d.p;
+            if next.distance(last) <= self.settle {
+                let n =
+                    d.su.cross(d.sv)
+                        .unitize()
+                        .map_err(|_| invalid("a surface singular on the offset's way"))?;
+                let w = d.su * a + d.sv * b;
+                return Ok((next, self.carried(w, n)?));
+            }
+            last = next;
+        }
+        Err(GeodesicError::Kernel(SolidError::NotConverged {
+            operation: OP,
+            iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
+        }))
     }
 
     /// [`Shoot::end_at`] with the distance measured along the surface, or, given the `faces` the
@@ -1383,17 +1524,67 @@ impl Shoot<'_> {
         };
         let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
         let (p, carried, _) = straight_end(faces, curve, t, self.distance, self.settle, |s| {
-            self.end_at_length(t, s).map(|(p, c)| (p, c, 0))
+            self.shot(t, s)
         })?;
         Ok((p, carried))
     }
 
-    /// [`Shoot::end_at`] for a geodesic of length `length` (the straight measure's search runs
-    /// the geodesic out to where its chord is the distance, [`super::straight_offset`]).
-    fn end_at_length(&self, t: f64, length: f64) -> Result<(Point3, Vec3)> {
+    /// The geodesic of length `length` leaving the curve at `t` as [`Shoot::end_at`]'s does, or as
+    /// far as the box goes ([`Shot`]): the straight measure's search runs it out to where its
+    /// chord is the distance ([`super::straight_offset`]), and its leaving is no end of that
+    /// search.
+    fn shot(&self, t: f64, length: f64) -> Result<Shot> {
         if !(length.is_finite() && length > 0.0) {
             return Err(invalid("a distance finite and positive"));
         }
+        let start = self.station(t)?;
+        // one that stopped short of half the length was integrated in steps too long for the part
+        // it ran: run again twice as far as it got, as [`Shoot::reach`] does
+        let mut ask = length;
+        let mut end = self.settled(&start, ask)?;
+        for _ in 0..EXIT_HALVINGS {
+            match end.stopped {
+                Some(ran) if ran > self.settle && ran < 0.5 * ask => {
+                    ask = 2.0 * ran;
+                    end = self.settled(&start, ask)?;
+                }
+                _ => break,
+            }
+        }
+        // asked for less than the length, it stopped before that however far this run got
+        let off = end.stopped.is_some() || ask < length;
+        // no tangent plane at the end: past a pole nothing goes on
+        let singular = || {
+            if off {
+                leaves()
+            } else {
+                invalid("a surface singular on the offset's way")
+            }
+        };
+        let n = end.n.ok_or_else(singular)?;
+        let way = end.way.unitize().map_err(|_| singular())?;
+        Ok(Shot {
+            end: end.p,
+            carried: self.carried(end.way, n).map_err(|_| singular())?,
+            face: 0,
+            off: off.then_some(way),
+        })
+    }
+
+    /// The curve's direction carried along a geodesic to where it moves along `w`, about the
+    /// surface's normal `n` there ([`Shoot::end_at`]).
+    fn carried(&self, w: Vec3, n: Vec3) -> Result<Vec3> {
+        match self.side {
+            Side::Left => w.cross(n),
+            Side::Right => n.cross(w),
+        }
+        .unitize()
+        .map_err(|_| invalid("a surface singular on the offset's way"))
+    }
+
+    /// The start of the geodesic leaving the curve at its parameter `t` square to it, to the side
+    /// asked.
+    fn station(&self, t: f64) -> Result<Launch> {
         let k = self.k;
         let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
         let c = curve
@@ -1429,37 +1620,12 @@ impl Shoot<'_> {
             Side::Right => -across,
         };
         let (a, b) = Self::parameter_direction(&d, w)?;
-        let start = [uv.x, uv.y, a, b];
-        let mut steps = FIRST_STEPS;
-        let mut last = self
-            .derivs(self.integrate(start, steps, length)?.0, (0.0, 0.0))?
-            .p;
-        while steps < MAX_STEPS {
-            steps *= 2;
-            let (end, (a, b)) = self.integrate(start, steps, length)?;
-            // read on the spans the geodesic arrives from
-            let d = self.derivs(end, (-a, -b))?;
-            let next = d.p;
-            if next.distance(last) <= self.settle {
-                let n =
-                    d.su.cross(d.sv)
-                        .unitize()
-                        .map_err(|_| invalid("a surface singular on the offset's way"))?;
-                let w = d.su * a + d.sv * b;
-                let carried = match self.side {
-                    Side::Left => w.cross(n),
-                    Side::Right => n.cross(w),
-                }
-                .unitize()
-                .map_err(|_| invalid("a surface singular on the offset's way"))?;
-                return Ok((next, carried));
-            }
-            last = next;
-        }
-        Err(GeodesicError::Kernel(SolidError::NotConverged {
-            operation: OP,
-            iterations: u32::try_from(MAX_STEPS).unwrap_or(u32::MAX),
-        }))
+        Ok(Launch {
+            p: d.p,
+            n,
+            along: w,
+            state: [uv.x, uv.y, a, b],
+        })
     }
 }
 

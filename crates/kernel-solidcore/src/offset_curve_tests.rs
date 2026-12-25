@@ -1321,38 +1321,79 @@ fn a_straight_offset_slanting_over_a_smooth_edge_is_square_and_as_far_on_both_fa
     assert_eq!(round, 20);
 }
 
-/// Measured straight, the straightest path to a point `d` away is longer than `d`, so an offset can
-/// leave the face where the one along the face still stays: it is cut where its own points leave.
-/// The cylinder R10 about z from the angle 0 to 1.4, 40 high, trimmed below by the plane z = 1.5 y:
-/// its slanted side is E(t) = (10 cos t, 10 sin t, 15 sin t). Offset into the face, its points run
-/// toward the straight side at the angle 0. The one on that side, (10, 0, z), is square to E'(t) =
-/// (-10 sin t, 10 cos t, 15 cos t) where z = 15 sin t + 10 tan t / 1.5, and is then
-/// d² = 200 (1 - cos t) + (10 tan t / 1.5)² from E(t). With d that of t = 0.8, 10.3816, the offset is
-/// cut at z = 17.6246 on that side: the part of the side from t = 0.8 on has one. Every point of it is
-/// on the cylinder and d from the side, no nearer to another part of it. Along the face the same
-/// distance is a shorter way in space: unrolled, 10 t √(1 + 2.25 cos² t) = 1.5 d cos t, t = 0.76308,
-/// so that offset starts further down the side, at z = 17.4063.
+/// The same across the smooth edge on a sheet that starts at z = 11: the offset is cut where its own
+/// points come below it, not where the straightest paths to them do. The source point s along the
+/// line is (5 + 0.6 s, 0, 12 + 0.8 s); its point on the cylinder at the angle a and z = 11 is
+/// (20 + 10 sin a, 10 - 10 cos a, 11), 15 away and square to T where
+/// 0.6 (15 + 10 sin a - 0.6 s) - 0.8 (1 + 0.8 s) = 0, so s = 8.2 + 6 sin a, and
+/// (15 + 10 sin a - 0.6 s)² + (10 - 10 cos a)² + (1 + 0.8 s)² = 225: a = 0.303777, s = 9.99476, the
+/// point (22.99126, 0.45786, 11). The straightest path leaves the plane square to the line on the
+/// cylinder and ends at z = 10.978 there: it stays only from s = 10.0226 on, 0.028 farther.
+#[test]
+fn a_straight_offset_across_a_smooth_edge_is_cut_where_its_own_points_leave() {
+    let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![line, quarter]], 11.0, 60.0).unwrap();
+    let source = [(brep::Curve::Line { start: [5.0, 0.0, 12.0], end: [14.0, 0.0, 24.0] }, [0.0, 1.0])];
+    let toward = Vec3::new(19.0, 0.0, 12.0);
+    let from = OffsetFrom::Curves(&source);
+    let o = offset_on_face_measured(&body, face_at(&body, toward), from, 15.0, toward, TOL, false, OffsetMeasure::Straight).unwrap();
+    assert!(o.curves.len() == 1 && o.clipped && o.warnings.is_empty(), "{o:?}");
+    let want = Vec3::new(22.99126, 0.45786, 11.0);
+    let (a, b) = ends(&o.curves[0]);
+    assert!([a, b].iter().any(|p| p.dist(want) < 1e-3), "{a:?} {b:?}");
+    assert!(o.stopped_at.iter().any(|p| p.dist(want) < 1e-3), "{o:?}");
+}
+
+/// Measured straight, an offset is cut where its own points leave the face, wherever the straightest
+/// paths they are searched along do. The cylinder R10 about z from the angle 0 to 1.4, up to z = `top`,
+/// trimmed below by the plane z = 1.5 y: its slanted side is E(t) = (10 cos t, 10 sin t, 15 sin t),
+/// along E'(t) = (-10 sin t, 10 cos t, 15 cos t). A point at the angle t - δ and square to it is
+/// 10 sin δ / (1.5 cos t) above E(t), so d² = 200 (1 - cos δ) + (10 sin δ / (1.5 cos t))² from it.
+/// - Down the side the points run toward the straight side at the angle 0, δ = t. With d that of
+///   t = 0.8, 10.3816, the offset is cut at z = 17.6246 there: the part of the side from t = 0.8 on has
+///   one. The straightest path to it is longer than d and stays; that to a point farther down leaves.
+/// - Up the side the points pass `top`. At 20 that is E(0.96482)'s, δ = 0.71465, at the angle 0.25017;
+///   at 18.5 E(0.85975)'s, δ = 0.77325, at 0.08650. There the paths run above the points: from
+///   t = 0.94321 and 0.83353 on they leave over the top though the points are up to 0.3 and 0.4 below
+///   it. At 40 no point gets there and the offset ends at the side's own end, t = 1.4.
+///
+/// Every point of it is on the cylinder and d from the side, no nearer to another part of it.
+/// Along the face the same distance is a shorter way in space: unrolled, straight lines square to the
+/// side, d long, so with w = √(100 + 225 cos² t) the point is at the angle t - 1.5 d cos t / w and
+/// 10 d / w above E(t). At the angle 0 that is z = 17.4063, farther down the side; at 20 the angle
+/// 0.26475 and at 18.5 0.10486.
 #[test]
 fn a_straight_offset_is_cut_where_its_own_points_leave_the_face() {
-    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.4 };
-    let sheet = extrude_sheet(&Plane::XY, &[vec![arc]], -5.0, 40.0).unwrap();
     let at = |angle: f64, z: f64| Vec3::new(10.0 * angle.det_cos(), 10.0 * angle.det_sin(), z);
     let side = |t: f64| at(t, 15.0 * t.det_sin());
-    let on = at(0.7, 25.0);
+    let on = at(0.7, 14.0);
     let slant = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::new(0.0, -1.5, 1.0)).unwrap());
-    let body = trim(&sheet, &slant, on).unwrap();
-    assert_eq!(body.record().faces.len(), 1);
     let up = |t: f64| 10.0 * t.det_tan() / 1.5;
     let d = (200.0 * (1.0 - 0.8f64.det_cos()) + up(0.8) * up(0.8)).sqrt();
     let cut = side(0.8).z + up(0.8);
     assert!((d - 10.3816).abs() < 1e-4 && (cut - 17.6246).abs() < 1e-4, "{d} {cut}");
-    for (measure, z) in [(OffsetMeasure::Straight, cut), (OffsetMeasure::Surface, 17.4063)] {
+    let (straight, surface) = (OffsetMeasure::Straight, OffsetMeasure::Surface);
+    for (top, measure, z, passes) in [
+        (40.0, straight, cut, None),
+        (20.0, straight, cut, Some(0.25017)),
+        (18.5, straight, cut, Some(0.0865)),
+        (20.0, surface, 17.4063, Some(0.26475)),
+        (18.5, surface, 17.4063, Some(0.10486)),
+    ] {
+        let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.4 };
+        let sheet = extrude_sheet(&Plane::XY, &[vec![arc]], -5.0, top).unwrap();
+        let body = trim(&sheet, &slant, on).unwrap();
+        assert_eq!(body.record().faces.len(), 1);
         let from = OffsetFrom::Edge(side(1.0));
         let o = offset_on_face_measured(&body, 0, from, d, on, TOL, false, measure).unwrap();
-        assert!(o.curves.len() == 1 && o.clipped, "{measure:?} {o:?}");
+        assert!(o.curves.len() == 1 && o.clipped, "{top} {measure:?} {o:?}");
         let (a, b) = ends(&o.curves[0]);
-        assert!([a, b].iter().any(|p| p.dist(at(0.0, z)) < 1e-3), "{measure:?} {a:?} {b:?}");
-        assert!(o.stopped_at.iter().any(|p| p.dist(at(0.0, z)) < 1e-3), "{measure:?} {o:?}");
+        let cuts = std::iter::once(at(0.0, z)).chain(passes.map(|angle| at(angle, top)));
+        for want in cuts {
+            assert!([a, b].iter().any(|p| p.dist(want) < 1e-3), "{top} {measure:?} {want:?}: {a:?} {b:?}");
+            assert!(o.stopped_at.iter().any(|p| p.dist(want) < 1e-3), "{top} {measure:?} {want:?}: {o:?}");
+        }
         if measure == OffsetMeasure::Straight {
             for q in points(&o.curves[0], 16) {
                 assert!((q.x.det_hypot(q.y) - 10.0).abs() < 3e-4, "{q:?}");

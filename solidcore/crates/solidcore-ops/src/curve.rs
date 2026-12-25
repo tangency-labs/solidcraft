@@ -3522,10 +3522,10 @@ pub fn offset_source_parameter(curve: &Curve, range: [f64; 2], t: f64) -> Result
 
 /// The ends of [`offset_on_surface_measured_over`]'s offset over `range`, each found by its own
 /// geodesic, settled to a tenth of `tolerance`, with no curve fitted between them: whether the
-/// offset there stays on the surface, however short the range is. Measured straight, a geodesic
-/// runs farther than `distance`, so it may leave where one along the surface does not. (The offset
-/// of a very short range has its stations nearer each other than they are settled, and can read as
-/// folding over itself.)
+/// offset there stays on the surface, however short the range is. Measured straight, a point lies
+/// farther along the surface than `distance`, so it may be off it where the end of a geodesic that
+/// long is not. (The offset of a very short range has its stations nearer each other than they are
+/// settled, and can read as folding over itself.)
 ///
 /// # Errors
 /// As [`offset_on_surface_measured_over`]'s for one station.

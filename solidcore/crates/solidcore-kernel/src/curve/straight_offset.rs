@@ -18,13 +18,21 @@
 //!   growing before it reaches `d` (the face turns back nearer the curve than `d`) the station is
 //!   refused, not cut as a geodesic leaving the face is. A wavy face whose chord dips and then
 //!   grows past `d` farther on has a point there that is not looked for: refused too.
+//! - Where the geodesic runs off the faces before that, the faces are carried on past the side it
+//!   crosses by their tangent planes there, on which it goes on straight; the guess is the point of
+//!   that line whose chord is `d`. The geodesic is only the way to a guess, and where the surface
+//!   bends it and the plane square to the curve part: it can run off beside a point `Q` that is on
+//!   the face. So its leaving says nothing of the station, which the polish tells.
 //! - The polish: Newton's rule on the face's `(u, v)` for `|S - P|^2 = d^2` and `(S - P) . T = 0`,
 //!   its matrix `[2 (S - P) . S_u, 2 (S - P) . S_v; T . S_u, T . S_v]`, until a step moves the
-//!   point less than the settling (a tenth of the tolerance). A step out of the face's parameter
-//!   box (across a periodic seam it wraps) goes on to the face joined to it (the caller's
-//!   adjacency) whose surface and trims hold the stepped point. Where none does, the step is
-//!   held at the box's side once, as the point may lie short of it; the next step out leaves the
-//!   faces. A singular matrix (the tube grazing the face) is no point there. On a plane, a cylinder from a ruling
+//!   point less than the settling (a tenth of the tolerance). It runs on the same carried-on
+//!   surface: past a side of the parameter box (across a periodic seam it wraps) `S` is
+//!   `S + S_u du + S_v dv + S_uv du dv` from the box's nearest `(u, v)`, which meets the surface
+//!   with one tangent plane, so a guess or a step past the side is no end and Newton comes back from
+//!   it where the point lies short of it. Where a face joined there (the caller's adjacency) holds
+//!   the point nearer, within its trims, it goes on on that one. The station leaves the faces where
+//!   the point it settles on lies past the side by more than the settling. A singular matrix (the
+//!   tube grazing the face) is no point there. On a plane, a cylinder from a ruling
 //!   or a circle and a sphere from a great circle the geodesic lies in the plane square to the
 //!   curve, so the guess already holds both equations and the polish moves nothing.
 //!
@@ -76,8 +84,8 @@ fn no_reach() -> GeodesicError {
     )
 }
 
-/// The refusal of a polish that steps off the faces: the surface measure's own, so a caller cuts
-/// the offset there as it cuts a geodesic leaving.
+/// The refusal of a station whose point lies off the faces: the surface measure's own, so a caller
+/// cuts the offset there as it cuts a geodesic leaving.
 fn leaves() -> GeodesicError {
     GeodesicError::Overrun(Overrun::Leaves)
 }
@@ -90,10 +98,18 @@ fn unsettled(steps: usize) -> GeodesicError {
     })
 }
 
-/// The point and first partial derivatives of `surface` at `uv`, read as the geodesics read them
-/// (`Surface::evaluate` from the left, no tangent made up where one is zero): the drops' `(u, v)`
-/// and the Newton steps' then agree with the shot the guess came from.
-fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3, Vec3)> {
+/// A surface's point and derivatives at one `(u, v)`.
+struct Partials {
+    s: Point3,
+    su: Vec3,
+    sv: Vec3,
+    suv: Vec3,
+}
+
+/// The point and the derivatives `S_u`, `S_v` and `S_uv` of `surface` at `uv`, read as the geodesics
+/// read them (`Surface::evaluate` from the left, no tangent made up where one is zero): the drops'
+/// `(u, v)` and the Newton steps' then agree with the shot the guess came from.
+fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<Partials> {
     let d = surface
         .evaluate(
             k,
@@ -112,7 +128,38 @@ fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3, 
             .copied()
             .ok_or_else(|| invalid("a surface's derivatives"))
     };
-    Ok((at(0, 0)?, at(1, 0)?, at(0, 1)?))
+    Ok(Partials {
+        s: at(0, 0)?,
+        su: at(1, 0)?,
+        sv: at(0, 1)?,
+        suv: at(1, 1)?,
+    })
+}
+
+/// One shot of a station's geodesic: as long as asked, or as far as the faces go.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shot {
+    /// Its end, on the faces.
+    pub end: Point3,
+    /// The curve's direction carried to it.
+    pub carried: Vec3,
+    /// The face it ends on (into the caller's faces).
+    pub face: usize,
+    /// Where the faces ended before the length asked did: its unit direction there, off them.
+    pub off: Option<Vec3>,
+}
+
+/// A place on a face's surface, or on what carries it on past its parameter box (module notes).
+struct Place {
+    /// Its `(u, v)`, past the box too (wrapped across a periodic seam).
+    uv: Point2,
+    point: Point3,
+    su: Vec3,
+    sv: Vec3,
+    /// The surface's own point at the box's nearest `(u, v)`: `point` itself in the box.
+    side: Point3,
+    /// How far `point` is from it.
+    out: f64,
 }
 
 /// The faces a station's point may lie on: each a surface and its parameter box, which faces
@@ -184,55 +231,84 @@ pub(crate) fn straight_faces<'a>(
 }
 
 impl Faces<'_> {
-    /// `uv` in face `i`'s box, wrapped across a periodic seam; `None` outside it.
-    fn inside(&self, i: usize, uv: Point2) -> Option<Point2> {
-        let (&(_, domain), &(pu, pv)) = (self.surfaces.get(i)?, self.periods.get(i)?);
-        // into one period from the box's start first: the box check keeps a value a hair past
-        // the seam as it is, where the surface reads as the seam itself and Newton stalls
-        let wrap = |x: f64, lo: f64, period: f64| {
+    /// The place on face `i` at `uv`, on its surface or carried on past its box.
+    fn at(&self, i: usize, uv: Point2) -> Result<Place> {
+        let (Some(&(surface, domain)), Some(&(pu, pv))) =
+            (self.surfaces.get(i), self.periods.get(i))
+        else {
+            return Err(invalid("a face of the offset"));
+        };
+        // the parameter and the box's nearest to it. A periodic one is taken into one period from
+        // the box's start: a hair past the seam the surface reads as the seam itself and Newton
+        // would stall
+        let split = |x: f64, lo: f64, hi: f64, period: f64| {
             if period > 0.0 {
-                lo + (x - lo).rem_euclid(period)
+                let x = lo + (x - lo).rem_euclid(period);
+                (x, x)
             } else {
-                x
+                (x, x.max(lo).min(hi))
             }
         };
-        let uv = Point2::new(wrap(uv.x, domain.min.x, pu), wrap(uv.y, domain.min.y, pv));
-        let (inside, at) = domain.contains_periodic_point(uv, pu, pv, 0.0);
-        inside.then_some(at)
+        let (u, u0) = split(uv.x, domain.min.x, domain.max.x, pu);
+        let (v, v0) = split(uv.y, domain.min.y, domain.max.y, pv);
+        let d = partials(self.k, surface, Point2::new(u0, v0))?;
+        let (du, dv) = (u - u0, v - v0);
+        let past = d.su * du + d.sv * dv + d.suv * (du * dv);
+        Ok(Place {
+            uv: Point2::new(u, v),
+            point: d.s + past,
+            su: d.su + d.suv * dv,
+            sv: d.sv + d.suv * du,
+            side: d.s,
+            out: past.length(),
+        })
     }
 
-    /// `uv` moved to the nearest side of face `i`'s box where it is past one (along a periodic
-    /// parameter, wrapped across the seam).
-    fn held(&self, i: usize, uv: Point2) -> Option<Point2> {
-        let (&(_, d), &(pu, pv)) = (self.surfaces.get(i)?, self.periods.get(i)?);
-        let hold = |x: f64, lo: f64, hi: f64, period: f64| {
-            if period > 0.0 {
-                x
-            } else {
-                x.max(lo).min(hi)
-            }
-        };
-        let (u, v) = (
-            hold(uv.x, d.min.x, d.max.x, pu),
-            hold(uv.y, d.min.y, d.max.y, pv),
-        );
-        self.inside(i, Point2::new(u, v))
-    }
-
-    /// The foot on face `i` of `p` when its surface holds `p` within `near`, past its trims or not,
-    /// and the point there.
-    fn foot(&self, i: usize, p: Point3, near: f64) -> Result<Option<(Point2, Point3)>> {
+    /// The nearest point of face `i`'s surface to `p` in its box, past its trims or not: its
+    /// `(u, v)`, the point and how far it is; `None` where the drop finds none.
+    fn nearest(&self, i: usize, p: Point3) -> Result<Option<(Point2, Point3, f64)>> {
         let Some(&(surface, domain)) = self.surfaces.get(i) else {
             return Ok(None);
         };
         let f = surface
             .drop_point::<NoObject>(self.k, p, &domain, &DropPointOptions::default())
             .map_err(GeodesicError::Kernel)?;
-        if !f.success || f.gap > near {
+        if !f.success {
             return Ok(None);
         }
-        let (q, _, _) = partials(self.k, surface, f.result_uv)?;
-        Ok(Some((f.result_uv, q)))
+        let q = partials(self.k, surface, f.result_uv)?.s;
+        Ok(Some((f.result_uv, q, f.gap)))
+    }
+
+    /// The face that takes the polish on from face `i`, where it is `past` a side of it, and the
+    /// `(u, v)` there: one joined to it whose surface holds the side's point within `near`, as a
+    /// geodesic goes on from there, and holds the place itself nearer than `i`'s does, within
+    /// its trims. Nearer, for two faces on one surface with one box (a face split in two) are as
+    /// far from it as each other, and neither goes on.
+    fn onto(
+        &self,
+        i: usize,
+        past: &Place,
+        near: f64,
+        settle: f64,
+    ) -> Result<Option<(usize, Point2)>> {
+        let own = self
+            .nearest(i, past.point)?
+            .map_or(past.out, |(_, _, gap)| gap);
+        for &g in self.joined.get(i).into_iter().flatten() {
+            let Some((uv, q, gap)) = self.nearest(g, past.point)? else {
+                continue;
+            };
+            if gap < own - settle
+                && (self.on_face)(g, q)
+                && self
+                    .nearest(g, past.side)?
+                    .is_some_and(|(_, _, gap)| gap <= near)
+            {
+                return Ok(Some((g, uv)));
+            }
+        }
+        Ok(None)
     }
 }
 
@@ -240,12 +316,11 @@ impl Faces<'_> {
 /// notes), the curve's direction carried there and the face whose surface it lies on (into
 /// `faces`; its trims are not read, as the surface measure does not read its geodesic's end
 /// against them: the caller cuts). `shoot(s)` is the surface measure's geodesic
-/// of length `s` from the station, on the offset's side: its end, the curve's direction carried
-/// to it, and the face it ends on (into `faces`). `settle`: how near the chord and the polish
-/// settle (a tenth of the tolerance).
+/// of length `s` from the station, on the offset's side, or as far as the faces go
+/// ([`Shot`]). `settle`: how near the chord and the polish settle (a tenth of the tolerance).
 ///
 /// # Errors
-/// [`Overrun::Leaves`] for a polish off the faces; `InvalidInput` for a curve with no tangent at
+/// [`Overrun::Leaves`] for a point off the faces; `InvalidInput` for a curve with no tangent at
 /// `t` or no point the distance away (the chord stops growing, the tube grazes the face);
 /// `NotConverged` when the search or the polish does not settle; those of `shoot`, the evaluations
 /// and the drops.
@@ -255,7 +330,7 @@ pub(crate) fn straight_end(
     t: f64,
     distance: f64,
     settle: f64,
-    mut shoot: impl FnMut(f64) -> Result<(Point3, Vec3, usize)>,
+    mut shoot: impl FnMut(f64) -> Result<Shot>,
 ) -> Result<(Point3, Vec3, usize)> {
     let k = faces.k;
     let c = curve
@@ -267,28 +342,40 @@ pub(crate) fn straight_end(
     let tangent = d1
         .unitize()
         .map_err(|_| invalid("a curve with no tangent at a station"))?;
-    let guess = chord_root(p, distance, settle, &mut shoot)?;
-    let (q, face) = polish(faces, p, tangent, distance, settle, guess.0, guess.2)?;
+    let (shot, past) = chord_root(p, distance, settle, &mut shoot)?;
+    let (q, face) = polish(faces, p, tangent, distance, settle, &shot, past)?;
     // the polish keeps to the guess's side: the tube meets the face behind the curve too
-    if (q - p).dot(guess.0 - p) <= 0.0 {
+    if (q - p).dot(shot.end + past - p) <= 0.0 {
         return Err(no_reach());
     }
-    Ok((q, guess.1, face))
+    Ok((q, shot.carried, face))
 }
 
-/// Along `shoot`'s geodesic, the end of the first length whose chord from `p` is `distance`
-/// within `settle` (module notes): the end, the carried direction and the face.
+/// Along `shoot`'s geodesic, the shot of the first length whose chord from `p` is `distance`
+/// within `settle` (module notes) and how far past its end that is: zero, or, where the
+/// geodesic runs off the faces short of it, straight on from there.
 fn chord_root(
     p: Point3,
     distance: f64,
     settle: f64,
-    shoot: &mut impl FnMut(f64) -> Result<(Point3, Vec3, usize)>,
-) -> Result<(Point3, Vec3, usize)> {
+    shoot: &mut impl FnMut(f64) -> Result<Shot>,
+) -> Result<(Shot, Vec3)> {
     let d = distance;
+    // from the end of a shot that ran off along `way`, its chord no longer than `d`, on to the
+    // point of that line whose chord is `d`: `|r + x way| = d`, the root ahead
+    let straight_on = |at: &Shot, way: Vec3| {
+        let r = at.end - p;
+        let along = r.dot(way);
+        let short = (d * d - r.dot(r)).max(0.0);
+        way * ((along * along + short).sqrt() - along).max(0.0)
+    };
     let first = shoot(d)?;
-    let mut lo = (d, first.0.distance(p));
+    if let Some(way) = first.off {
+        return Ok((first, straight_on(&first, way)));
+    }
+    let mut lo = (d, first.end.distance(p));
     if (lo.1 - d).abs() <= settle {
-        return Ok(first);
+        return Ok((first, Vec3::ZERO));
     }
     // (length, chord) shot before `lo` while no length past the root is known
     let mut before: Option<(f64, f64)> = None;
@@ -312,11 +399,7 @@ fn chord_root(
         // a secant step past the safe one that runs off the faces or past where the chord falls
         // is taken back: the safe step instead
         let secant = if hi.is_none() && s > safe {
-            match shoot(s) {
-                Ok(a) => Some(a).filter(|a| a.0.distance(p) >= lo.1),
-                Err(e) if e.is_leaving() => None,
-                Err(e) => return Err(e),
-            }
+            Some(shoot(s)?).filter(|a| a.off.is_none() && a.end.distance(p) >= lo.1)
         } else {
             None
         };
@@ -325,9 +408,14 @@ fn chord_root(
             None if hi.is_none() && s > safe => (safe, shoot(safe)?),
             None => (s, shoot(s)?),
         };
-        let c = at.0.distance(p);
+        // no length up to this one has the chord yet, so where the faces end before it does, the
+        // chord is reached past them
+        if let Some(way) = at.off {
+            return Ok((at, straight_on(&at, way)));
+        }
+        let c = at.end.distance(p);
         if (c - d).abs() <= settle {
-            return Ok(at);
+            return Ok((at, Vec3::ZERO));
         }
         if c > d {
             hi = Some((s, c));
@@ -345,8 +433,8 @@ fn chord_root(
     Err(unsettled(MAX_SEARCH))
 }
 
-/// Newton's rule from `start`, a geodesic's end on face `face`, for the point of `faces` at
-/// `distance` from `p` in the plane through `p` square to `tangent` (module notes), and its face.
+/// Newton's rule from `past` the end of `shot` for the point of `faces` at `distance` from `p` in
+/// the plane through `p` square to `tangent` (module notes), and its face.
 /// It stays on the surface the geodesic ended on until it runs out of that face's box, as the
 /// geodesic does. Were it to move on wherever a joined face holds the point too, an offset would
 /// run on past an edge its geodesics do not cross, for as far as the next face, tangent there,
@@ -357,75 +445,82 @@ fn polish(
     tangent: Vec3,
     distance: f64,
     settle: f64,
-    start: Point3,
-    face: usize,
+    shot: &Shot,
+    past: Vec3,
 ) -> Result<(Point3, usize)> {
-    let k = faces.k;
     let near = 10.0 * settle;
-    let mut face = face;
-    let (mut uv, _) = faces.foot(face, start, near)?.ok_or_else(leaves)?;
-    // whether a step past the faces' outline has been held at the box's side
-    let mut held = false;
+    let mut face = shot.face;
+    let (uv, _, _) = faces
+        .nearest(face, shot.end)?
+        .filter(|&(_, _, gap)| gap <= near)
+        .ok_or_else(leaves)?;
+    let mut at = faces.at(face, uv)?;
+    if past != Vec3::ZERO {
+        // by the normal equations; a side with no tangent plane carries nothing on
+        let (e, f, g) = (at.su.dot(at.su), at.su.dot(at.sv), at.sv.dot(at.sv));
+        let det = e * g - f * f;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(det > 0.0) {
+            return Err(leaves());
+        }
+        let (wu, wv) = (past.dot(at.su), past.dot(at.sv));
+        let (du, dv) = ((g * wu - f * wv) / det, (e * wv - f * wu) / det);
+        at = faces.at(face, Point2::new(at.uv.x + du, at.uv.y + dv))?;
+    }
     for _ in 0..MAX_POLISH {
-        let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
-        let (s, su, sv) = partials(k, surface, uv)?;
-        let r = s - p;
+        // where it finds nothing past the side, the faces have no point either
+        let none = || {
+            if at.out > settle {
+                leaves()
+            } else {
+                no_reach()
+            }
+        };
+        let r = at.point - p;
         let f1 = r.dot(r) - distance * distance;
         let f2 = r.dot(tangent);
-        let (a, b) = (2.0 * r.dot(su), 2.0 * r.dot(sv));
-        let (c, e) = (tangent.dot(su), tangent.dot(sv));
+        let (a, b) = (2.0 * r.dot(at.su), 2.0 * r.dot(at.sv));
+        let (c, e) = (tangent.dot(at.su), tangent.dot(at.sv));
         let det = a * e - b * c;
         // the rows' sizes: a determinant this small against them is the tube grazing the face
         let scale = det::hypot(a, b) * det::hypot(c, e);
         if !(det.abs() > 1e-12 * scale && scale > 0.0) {
-            return Err(no_reach());
+            return Err(none());
         }
         let du = -(f1 * e - b * f2) / det;
         let dv = -(a * f2 - c * f1) / det;
-        let step = su * du + sv * dv;
         // a step no longer than half the distance: Newton's from a far guess can jump
-        let len = step.length();
+        let len = (at.su * du + at.sv * dv).length();
         let cut = if len > 0.5 * distance {
             0.5 * distance / len
         } else {
             1.0
         };
-        let (du, dv, step) = (du * cut, dv * cut, step * cut);
+        let (du, dv) = (du * cut, dv * cut);
         if !(du.is_finite() && dv.is_finite()) {
-            return Err(no_reach());
+            return Err(none());
         }
-        let next = Point2::new(uv.x + du, uv.y + dv);
-        if let Some(w) = faces.inside(face, next) {
-            uv = w;
-        } else {
-            // off the box: the joined face holding the stepped point goes on
-            let x = s + step;
-            let mut on = None;
-            for &g in faces.joined.get(face).into_iter().flatten() {
-                let foot = faces.foot(g, x, near.max(len * cut))?;
-                if let Some((w, _)) = foot.filter(|&(_, q)| (faces.on_face)(g, q)) {
-                    on = Some((g, w));
-                    break;
-                }
+        let next = faces.at(face, Point2::new(at.uv.x + du, at.uv.y + dv))?;
+        let settled = len * cut <= settle;
+        if next.out > settle {
+            if let Some((g, w)) = faces.onto(face, &next, near, settle)? {
+                (face, at) = (g, faces.at(g, w)?);
+                continue;
             }
-            match on {
-                Some((g, w)) => (face, uv) = (g, w),
-                // the step may run past a point short of the side: on from the side, once (and a
-                // settled step past it is the side's own point)
-                None if !held || len * cut <= settle => {
-                    held = true;
-                    uv = faces.held(face, next).ok_or_else(leaves)?;
-                }
-                None => return Err(leaves()),
+            if settled {
+                return Err(leaves());
             }
+        } else if settled {
+            // past the side by no more than the settling is the side's own point
+            return Ok((next.side, face));
         }
-        if len * cut <= settle {
-            let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
-            let (q, _, _) = partials(k, surface, uv)?;
-            return Ok((q, face));
-        }
+        at = next;
     }
-    Err(unsettled(MAX_POLISH))
+    Err(if at.out > settle {
+        leaves()
+    } else {
+        unsettled(MAX_POLISH)
+    })
 }
 
 #[cfg(test)]

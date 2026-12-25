@@ -3,11 +3,14 @@
 //! `2 asin(d / 2R)` from it), a line on a plane (the parallel line, as along the plane); a
 //! generator of a cone, whose geodesics leave the plane square to it, against the two equations
 //! the polish solves; a distance past what the face reaches, refused; the chord search on a
-//! made-up geodesic.
+//! made-up geodesic, and on one that runs off; a point on the face though the geodesic it is
+//! searched along leaves it.
 
 use super::*;
 use crate::curve::geodesic_across::geodesic_offset_across;
-use crate::curve::geodesic_offset::{geodesic_offset_measured, station_params, Side};
+use crate::curve::geodesic_offset::{
+    geodesic_end, geodesic_end_measured, geodesic_offset_measured, station_params, Side,
+};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::primitive::api_primitives::{create_cone, create_cylinder, create_plane, create_sphere};
@@ -191,11 +194,9 @@ fn a_generator_of_a_cone_offsets_onto_the_plane_square_to_it() {
             let r = 10.0 - 0.5 * q.z;
             assert!((det::hypot(q.x, q.y) - r).abs() <= 1e-6, "{t}: {q:?}");
             // the surface measure's point the same distance along: not square to the generator
-            let g = crate::curve::geodesic_offset::geodesic_end(
-                &k, &cone.0, &cone.1, &generator, t, 2.0, side, 1e-6,
-            )
-            .unwrap()
-            .0;
+            let g = geodesic_end(&k, &cone.0, &cone.1, &generator, t, 2.0, side, 1e-6)
+                .unwrap()
+                .0;
             moved = moved.max((g - p).dot(dir).abs());
         }
         assert!(
@@ -232,18 +233,20 @@ fn a_straight_distance_past_the_faces_reach_is_refused() {
 #[test]
 fn the_chord_search_finds_the_first_length_and_refuses_past_the_reach() {
     let p = Vec3::new(0.0, 0.0, 0.0);
-    let mut shoot = |s: f64| -> Result<(Point3, Vec3, usize)> {
+    let mut shoot = |s: f64| -> Result<Shot> {
         let phi = s / 10.0;
-        Ok((
-            Vec3::new(10.0 * det::sin(phi), 10.0 - 10.0 * det::cos(phi), 0.0),
-            Vec3::new(0.0, 0.0, 1.0),
-            0,
-        ))
+        Ok(Shot {
+            end: Vec3::new(10.0 * det::sin(phi), 10.0 - 10.0 * det::cos(phi), 0.0),
+            carried: Vec3::new(0.0, 0.0, 1.0),
+            face: 0,
+            off: None,
+        })
     };
-    let (q, _, _) = chord_root(p, 10.0, 1e-9, &mut shoot).unwrap();
+    let (q, past) = chord_root(p, 10.0, 1e-9, &mut shoot).unwrap();
+    assert!(q.off.is_none() && past == Vec3::ZERO, "{q:?} {past:?}");
     let s = 20.0 * det::asin(0.5);
     assert!(
-        q.distance(Vec3::new(
+        q.end.distance(Vec3::new(
             10.0 * det::sin(s / 10.0),
             10.0 - 10.0 * det::cos(s / 10.0),
             0.0
@@ -254,6 +257,108 @@ fn the_chord_search_finds_the_first_length_and_refuses_past_the_reach() {
         .unwrap_err()
         .to_string()
         .contains("turns back"));
+}
+
+/// The same made-up geodesic on faces that end after a length `most`: every longer shot stops there,
+/// going on along the circle's tangent (cos, sin) of `most` / 10.
+/// - Ending at 10.473, just past the chord 10's 10.472: the point is on the faces and found as
+///   before.
+/// - Ending at 10, short of it, at (10 sin 1, 10 - 10 cos 1) = (8.41471, 4.59698), 20 sin(1/2) =
+///   9.58851 from `p` at half a radian to the tangent (cos 1, sin 1): the guess is `x` on along it
+///   where x² + 2 (9.58851 cos(1/2)) x + 9.58851² = 100, x = 0.46604.
+#[test]
+fn the_chord_search_goes_straight_on_past_the_end_of_the_faces() {
+    let p = Vec3::new(0.0, 0.0, 0.0);
+    let round = |s: f64| {
+        let phi = s / 10.0;
+        Vec3::new(10.0 * det::sin(phi), 10.0 - 10.0 * det::cos(phi), 0.0)
+    };
+    let search = |most: f64| {
+        let mut shoot = |s: f64| -> Result<Shot> {
+            let phi = most / 10.0;
+            Ok(Shot {
+                end: round(s.min(most)),
+                carried: Vec3::new(0.0, 0.0, 1.0),
+                face: 0,
+                off: (s > most).then(|| Vec3::new(det::cos(phi), det::sin(phi), 0.0)),
+            })
+        };
+        chord_root(p, 10.0, 1e-9, &mut shoot).unwrap()
+    };
+    let (on, past) = search(10.473);
+    assert!(on.off.is_none() && past == Vec3::ZERO, "{on:?} {past:?}");
+    assert!(
+        on.end.distance(round(20.0 * det::asin(0.5))) <= 1e-6,
+        "{on:?}"
+    );
+    let (at, past) = search(10.0);
+    assert!(at.end.distance(round(10.0)) <= 1e-12, "{at:?}");
+    assert!((past.length() - 0.46604).abs() <= 1e-5, "{past:?}");
+    assert!(
+        ((at.end + past).distance(p) - 10.0).abs() <= 1e-9,
+        "{past:?}"
+    );
+}
+
+/// The point of a station is on the face though the geodesic it is searched along runs out over the
+/// box's side: the cylinder R10 up to z = 20 and the curve E(t) = (10 cos t, 10 sin t, 15 sin t) on
+/// it, offset d = 10.3816 to its upper side (up, and back round the axis).
+/// Unrolled, the geodesic from E(t) is the line along (-15 cos t, 10) / √(100 + 225 cos² t). Its
+/// first point d from E(t) in a straight line is above z = 20 from t = 0.94321 on (at 0.95 it is at
+/// z = 20.0903, 10.4699 along). The point itself, at the angle t - δ and 10 sin δ / (1.5 cos t)
+/// above E(t) with 200 (1 - cos δ) + (10 sin δ / (1.5 cos t))² = d², stays below z = 20 up to t =
+/// 0.96482: at 0.95 it is at the angle 0.226089, z = 19.792077, and at 0.96 at 0.242300, z =
+/// 19.932525. At 0.97 it is at z = 20.0723, off the face, and the station leaves.
+#[test]
+fn a_station_is_on_the_face_where_the_geodesic_to_it_leaves() {
+    let mut k = Kernel::default();
+    let b = create_cylinder(&mut k, Point3::ZERO, 10.0, 20.0).unwrap();
+    let at = |angle: f64, z: f64| Vec3::new(10.0 * det::cos(angle), 10.0 * det::sin(angle), z);
+    let (s, dom) = face_at(&k, &b, at(0.7, 14.0));
+    // the angle t itself is its parameter
+    let params: Vec<f64> = (0..=140).map(|i| f64::from(i) * 0.01).collect();
+    let points: Vec<Vec3> = params.iter().map(|&t| at(t, 15.0 * det::sin(t))).collect();
+    let curve = Curve::from(
+        BSplineCurve::create_interpolating_curve_with_params(
+            ParamMethod::ChordLength,
+            3,
+            3,
+            &points,
+            &[],
+            None,
+            false,
+            Some(&params),
+        )
+        .unwrap(),
+    );
+    let d = 10.381_554_938_345_671;
+    // the side that goes up, about the surface's own normal
+    let up = |side: Side| geodesic_end(&k, &s, &dom, &curve, 0.5, 1.0, side, 1e-6).unwrap();
+    let side = if up(Side::Left).0.z > up(Side::Right).0.z {
+        Side::Left
+    } else {
+        Side::Right
+    };
+    let straight =
+        |t: f64| geodesic_end_measured(&k, &s, &dom, &curve, t, d, side, 1e-6, Measure::Straight);
+    let along = geodesic_end(&k, &s, &dom, &curve, 0.95, 10.4699, side, 1e-6);
+    assert!(
+        along.as_ref().is_err_and(GeodesicError::is_leaving),
+        "{along:?}"
+    );
+    for (t, angle, z) in [(0.95, 0.226_089, 19.792_077), (0.96, 0.242_300, 19.932_525)] {
+        let (q, _) = straight(t).unwrap();
+        assert!(q.distance(at(angle, z)) <= 1e-5, "{t}: {q:?}");
+        assert!(
+            (q.distance(at(t, 15.0 * det::sin(t))) - d).abs() <= 1e-5,
+            "{t}: {q:?}"
+        );
+    }
+    let past = straight(0.97);
+    assert!(
+        past.as_ref().is_err_and(GeodesicError::is_leaving),
+        "{past:?}"
+    );
 }
 
 /// A plane split along y = x into two faces sharing its surface and parameter box (the trims tell
@@ -343,7 +448,13 @@ fn a_polish_step_past_the_side_is_no_point_off_the_face() {
         let none = [Vec::new()];
         let faces = Faces::new(&k, &one, &none, &anywhere).unwrap();
         let up = Vec3::new(0.0, 0.0, 1.0);
-        let r = polish(&faces, at(0.0), up, 10.0, 1e-6, at(0.8), 0);
+        let guess = Shot {
+            end: at(0.8),
+            carried: up,
+            face: 0,
+            off: None,
+        };
+        let r = polish(&faces, at(0.0), up, 10.0, 1e-6, &guess, Vec3::ZERO);
         if inside {
             let (q, face) = r.unwrap();
             let want = at(std::f64::consts::PI / 3.0);
