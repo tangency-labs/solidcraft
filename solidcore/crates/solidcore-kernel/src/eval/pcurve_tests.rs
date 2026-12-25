@@ -2831,28 +2831,13 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
             vec![[10., 0., 0., 1.], [20., 20., 4., 2.]],
         ],
     };
-    // Its side u = 1, of weights (1, 2), is the edge's segment from (10, 0, 0) to (10, 10, 2) at
-    // another pace: its point at `s` is a share `2 s / (1 + s)` of the way, its middle two thirds
-    // along. The edge gets that side's line at its own pace, proved as on a polynomial patch, and
-    // it lifts onto the edge within what is proved. Its side v = 0, of weights (1, 1), is a
-    // polynomial one, and is proved as the straight line.
-    let paced = boundary_iso(
+    // Its side with weights (1, 2) is a rational curve, no polynomial edge's; its side with
+    // weights (1, 1) is a polynomial one, and is proved.
+    none(
         &rational,
         &boundary_edge(2., [1., 0.], [1., 1.], 0.),
-        whole,
-        cap,
-        None,
-    )
-    .unwrap()
-    .expect("the rational side at another pace");
-    assert_eq!(paced.side, 3, "the side u = 1");
-    let lifted = lift_error(
-        &rational,
-        &boundary_edge(2., [1., 0.], [1., 1.], 0.),
-        whole,
-        &paced.pcurve,
+        "a rational boundary against a polynomial edge",
     );
-    assert!(lifted <= paced.gap, "lifts {lifted}, proved {}", paced.gap);
     assert!(boundary_iso(
         &rational,
         &boundary_edge(2., [0., 0.], [1., 0.], 0.),
@@ -2862,21 +2847,18 @@ fn what_is_not_a_whole_boundary_curve_of_a_polynomial_patch_has_no_proof() {
     )
     .unwrap()
     .is_some());
-    // A rational edge of weights (1, 1) along the side v = 0 is that side at its own pace, here
-    // the same one: proved, to rounding.
-    let rational_edge = Curve::RationalSpline {
-        knots: vec![0., 0., 1., 1.],
-        homogeneous: vec![[0., 0., 0., 1.], [10., 0., 0., 1.]],
-    };
-    let side = boundary_iso(&surface, &rational_edge, whole, cap, None)
-        .unwrap()
-        .expect("the side v = 0");
-    assert!(side.side == 0 && side.gap < 1e-9, "{side:?}");
-    // A polyline: no boundary of it.
-    let polyline = Curve::Polyline {
-        points: vec![[0., 0., 0.], [10., 0., 0.]],
-    };
-    none(&surface, &polyline, "not a B-spline");
+    // A rational edge on a polynomial patch, a polyline: no boundary of it.
+    for edge in [
+        Curve::RationalSpline {
+            knots: vec![0., 0., 1., 1.],
+            homogeneous: vec![[0., 0., 0., 1.], [10., 0., 0., 1.]],
+        },
+        Curve::Polyline {
+            points: vec![[0., 0., 0.], [10., 0., 0.]],
+        },
+    ] {
+        none(&surface, &edge, "not a polynomial B-spline");
+    }
     // Not a spline patch.
     let plane = Surface::Plane {
         origin: [0.; 3],
@@ -3792,11 +3774,13 @@ fn an_edge_at_its_own_pace_along_a_boundary_gets_a_reparametrised_line() {
 /// (5, 5, 57), weight √½, to (5, 10, 57), on [3, 4]. The row is that arc (every point of it is 5
 /// from the axis) at another pace: both start at the same speed and are on the arc's bisector in
 /// the middle, and in between the row is 0.0414 mm from the circle at equal parameter, so the
-/// straight line along it is no proof. The proof maps the circle's parameter onto the row's: the
-/// pcurve `(0, g(t))`, `g` rising from 4 to 5, lifts onto the circle's closed form (the quarter
-/// is at the angle `φ` from the bisector with `tan(φ / 2) = tan(π / 8) (2 s − 1)`, `s = t − 3`)
-/// within what it certifies, at every parameter looked at. The proof polls the caller's cancel
-/// token: a cancelled one stops it, asked before any answer is remembered for the question.
+/// straight line along it is no proof, and the pair (a quadratic and a quartic) has no closed form
+/// ([`boundary_iso`]). The paced line ([`boundary_paced`]) maps the circle's parameter onto the
+/// row's: the pcurve `(0, g(t))`, `g` rising from 4 to 5, lifts onto the circle's closed form (the
+/// quarter is at the angle `φ` from the bisector with `tan(φ / 2) = tan(π / 8) (2 s − 1)`,
+/// `s = t − 3`) within what it certifies, at every parameter looked at. The proof polls the
+/// caller's cancel token: a cancelled one stops it, asked before any answer is remembered for the
+/// question.
 #[test]
 fn a_circle_at_its_own_pace_along_a_rational_boundary_gets_a_reparametrised_line() {
     let rows: [([[f64; 3]; 8], [f64; 8]); 2] = [
@@ -3867,19 +3851,18 @@ fn a_circle_at_its_own_pace_along_a_rational_boundary_gets_a_reparametrised_line
             homogeneous([5., 10., 57.], 1.),
         ],
     };
+    assert_eq!(
+        boundary_iso(&surface, &circle, [3., 4.], BOUNDARY_GAP_CAP, None),
+        Ok(None),
+        "no closed form"
+    );
     let cancelled = CancelToken::new();
     cancelled.cancel();
     assert_eq!(
-        boundary_iso(
-            &surface,
-            &circle,
-            [3., 4.],
-            BOUNDARY_GAP_CAP,
-            Some(&cancelled)
-        ),
+        boundary_paced(&surface, &circle, [3., 4.], Some(&cancelled)),
         Err(Error::Cancelled)
     );
-    let found = boundary_iso(&surface, &circle, [3., 4.], BOUNDARY_GAP_CAP, None)
+    let found = boundary_paced(&surface, &circle, [3., 4.], None)
         .unwrap()
         .expect("the circle's map onto the row");
     assert_eq!(found.side, 2, "the row u = 0");
@@ -4558,8 +4541,7 @@ fn uses_of<'a>(edges: &'a [(Curve, [f64; 2])], ids: &[u32]) -> Vec<EdgeUse<'a>> 
 /// A face is read as the whole patch only where its uses are exactly the four natural sides, one
 /// each, each covered: in any order or direction it gives the four gaps (each what the per-edge
 /// question gives); three uses, a side used twice, an edge used twice, a side with no edge, an
-/// edge on no side, a box that is a part of the patch or a plane give none. A rational patch whose
-/// sides are the edges' segments at other paces gives its four gaps.
+/// edge on no side, a box that is a part of the patch, a rational patch or a plane give none.
 #[test]
 fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
     let surface = twisted(2.);
@@ -4647,10 +4629,7 @@ fn a_face_is_the_whole_patch_only_as_its_four_natural_sides() {
         ],
     };
     assert_eq!(covers(&plane, &uses, None), None);
-    // The rational net's sides are the four edges' segments, two of them at another pace (weights
-    // 1 and 2): the face is that whole patch, each edge proved within the cap.
-    let gaps = covers(&rational, &uses, None).expect("the rational patch's four sides");
-    assert!(gaps.iter().all(|g| *g <= BOUNDARY_GAP_CAP), "{gaps:?}");
+    assert_eq!(covers(&rational, &uses, None), None);
     // Numbers that are not numbers are errors, never a panic.
     for (margin, most) in [(f64::NAN, 1.0), (3.0, 0.0), (-3.0, 1.0)] {
         assert!(boundary_covers(&surface, &uses, None, margin, most, None).is_err());
