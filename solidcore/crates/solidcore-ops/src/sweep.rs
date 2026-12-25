@@ -70,6 +70,13 @@ use solidcore::sweep::skin_round_walls::{arc_round_wall, walls_as_cylinders, Rou
 /// What becomes of a loft whose wall runs through itself, and the words such a loft is refused
 /// with.
 pub use solidcore::sweep::skin_through_stack::{LoftWalls, WALLS_CROSS};
+
+/// Whether `e` refuses a loft because its walls run through each other ([`WALLS_CROSS`]).
+#[must_use]
+pub fn is_walls_cross(e: &Error) -> bool {
+    matches!(e, Error::Refused { reason, .. } if *reason == WALLS_CROSS)
+}
+
 use solidcore::topology::brep::p1::ParallelProjectionOptions;
 use solidcore::topology::brep::p3::new_brep;
 use solidcore::topology::brep::p4::stitch_faces;

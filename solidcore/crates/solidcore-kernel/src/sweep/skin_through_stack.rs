@@ -597,7 +597,9 @@ fn at_once(heights: &[f64]) -> impl Iterator<Item = &[f64]> {
 
 /// Whether two of the walls `surfaces` through the sections of one `stack` (a hollow loft's outer
 /// and inner ones) are shown to run through each other between the sections, by more than
-/// [`MARGIN`] of their size. `false` proves nothing, as [`stack_skin_is_wrong`]'s.
+/// [`MARGIN`] of their size: their contours at one height cross, or the one that is inside the
+/// other at one height is not at another (a round bore comes out of its round block all at once,
+/// and no contour of the one crosses one of the other). `false` proves nothing, as [`stack_skin_is_wrong`]'s.
 pub(crate) fn stack_skins_cross(
     k: &Kernel,
     surfaces: &[&BSplineSurface],
@@ -612,6 +614,35 @@ pub(crate) fn stack_skins_cross(
         }
     }
     Ok(true)
+}
+
+/// How one contour lies to another that it does not cross.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Nesting {
+    Within,
+    Around,
+    Beside,
+}
+
+/// How `a` lies to `b`; `None` where they are nowhere farther than `least` apart.
+fn nesting(a: &[Flat], b: &[Flat], least: f64) -> Option<Nesting> {
+    // (they do not cross: any point clear of the other tells)
+    let clear = |a: &[Flat], b: &[Flat]| {
+        a.iter()
+            .map(|p| place(b, *p))
+            .find(|(_, far)| *far > least)
+            .map(|(inside, _)| inside)
+    };
+    if clear(a, b)? {
+        return Some(Nesting::Within);
+    }
+    clear(b, a).map(|inside| {
+        if inside {
+            Nesting::Around
+        } else {
+            Nesting::Beside
+        }
+    })
 }
 
 /// [`stack_skins_cross`] on one grid.
@@ -643,6 +674,8 @@ fn cross_on(
         let (w, h) = extent(c);
         MARGIN * det::hypot(w, h)
     };
+    // How each two walls lie to each other at the first height that shows it.
+    let mut nested: Vec<((usize, usize), Nesting)> = Vec::new();
     for some in at_once(&middles) {
         // Each wall's contours at these heights.
         let mut each: Vec<Vec<Contours>> = Vec::new();
@@ -651,7 +684,7 @@ fn cross_on(
             each.push(contours_at_each(wall, some));
         }
         for (i, one) in each.iter().enumerate() {
-            for other in each.iter().skip(i + 1) {
+            for (j, other) in each.iter().enumerate().skip(i + 1) {
                 for (a, b) in one.iter().zip(other) {
                     let (Some(a), Some(b)) = (a, b) else {
                         continue;
@@ -661,6 +694,18 @@ fn cross_on(
                             .any(|(b, _)| run_through(a, b, least(a).max(least(b))))
                     }) {
                         return Ok(true);
+                    }
+                    // (a wall that folds back has several contours at a height, and is wrong itself)
+                    let ([(a, _)], [(b, _)]) = (a.as_slice(), b.as_slice()) else {
+                        continue;
+                    };
+                    let Some(now) = nesting(a, b, least(a).max(least(b))) else {
+                        continue;
+                    };
+                    match nested.iter().find(|(pair, _)| *pair == (i, j)) {
+                        Some((_, before)) if *before != now => return Ok(true),
+                        Some(_) => {}
+                        None => nested.push(((i, j), now)),
                     }
                 }
             }
@@ -1012,5 +1057,39 @@ mod tests {
     fn a_bore_that_runs_out_of_its_block_between_two_sections_crosses_it() {
         assert_eq!(cross(5.0), [false, false, false]);
         assert_eq!(cross(8.0), [false, false, true]);
+    }
+
+    /// A bore about its block's own middle comes out through all of its sides at once, so no
+    /// contour of the one crosses one of the other: the wall between them, thin at two sections
+    /// and thinning fast towards the first, thins on past nothing where the walls lean.
+    #[test]
+    fn a_bore_that_comes_out_of_its_block_on_every_side_crosses_it() {
+        let k = Kernel::new(&KernelOptions::default());
+        let stack = Stack {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            unit: Vec3::new(0.0, 0.0, 1.0),
+            last: 17.0,
+            heights: &[0.0, 2.3 / 17.0, 15.7 / 17.0, 1.0],
+        };
+        let sections = |half: [f64; 4]| -> Vec<BSplineCurve> {
+            [(0.0, 0.0), (37.5, 2.3), (5.5, 15.7), (35.0, 17.0)]
+                .iter()
+                .zip(half)
+                .map(|((x, z), half)| square(*x, half, *z))
+                .collect()
+        };
+        let layers = [
+            sections([6.8, 9.6, 11.3, 11.0]),
+            sections([4.0, 9.2, 10.85, 10.55]),
+        ];
+        for (ease, crossing) in [(1.0, true), (0.0, false)] {
+            let skins = skinned_surfaces_through_stack(&layers, &stack, ease, false).unwrap();
+            let walls: Vec<&BSplineSurface> = skins.iter().map(|(s, _)| s).collect();
+            assert_eq!(
+                stack_skins_cross(&k, &walls, &stack).unwrap(),
+                crossing,
+                "{ease}"
+            );
+        }
     }
 }

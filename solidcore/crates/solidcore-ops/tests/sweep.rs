@@ -4320,6 +4320,59 @@ fn a_loft_does_not_shrink_to_a_point_between_circles() {
     assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
 }
 
+/// A thin tube through four circles that move far sideways between close planes. The wall made
+/// again leaned at the sections, where the tube thins from 2.8 to 0.4 mm in the first step: between
+/// the second and third it thinned on to nothing and past it, and the bore lay 0.19 mm outside
+/// the block all round. Walls that meet the sections square keep the thickness between those of
+/// the sections. Between two of them a radius is then `r0 + (r1 - r0) (3 t^2 - 2 t^3)`, the
+/// height the cubic whose derivatives are the gap at the ends of the stack and 2.4 times it at an
+/// inner section (the root of the steepest step, 16 and 22 times as far sideways as up, is over
+/// that limit), and the volume `PI` times the integral of `R^2 - r^2` over the height. Every slice
+/// is a ring about one middle, which the sideways way does not change.
+#[test]
+fn a_thin_tube_s_bore_stays_inside_it_between_circles_far_apart() {
+    rig_fixes();
+    let at = [
+        [0.0, 0.0, 0.0],
+        [37.452, 3.353, 2.3418],
+        [5.494, 12.972, 15.6782],
+        [34.778, 19.073, 17.0248],
+    ];
+    let outer = [6.774, 9.6355, 11.3348, 10.9746];
+    let inner = [4.015425, 9.25008, 10.881408, 10.535616];
+    let sections: Vec<Vec<Curve>> = (0..4)
+        .map(|i| {
+            [outer[i], inner[i]]
+                .map(|r| circle(at[i], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r))
+                .to_vec()
+        })
+        .collect();
+    let b = loft(&sections, 3, true).unwrap();
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rises = [1.0, 2.4, 2.4, 1.0];
+    let mut truth = 0.0;
+    for i in 0..3 {
+        let gap = at[i + 1][2] - at[i][2];
+        let slab = |t: f64| {
+            let u = 1.0 - t;
+            let part = t * t * (3.0 - 2.0 * t);
+            let size = |r: [f64; 4]| r[i] + (r[i + 1] - r[i]) * part;
+            let rise =
+                6.0 * t * u + rises[i] * u * (1.0 - 3.0 * t) - rises[i + 1] * t * (2.0 - 3.0 * t);
+            PI * (size(outer).powi(2) - size(inner).powi(2)) * rise * gap
+        };
+        let steps = 1000;
+        for j in 0..steps {
+            let at = |j: f64| slab(j / f64::from(steps));
+            let j = f64::from(j);
+            truth += (at(j) + 4.0 * at(j + 0.5) + at(j + 1.0)) / (6.0 * f64::from(steps));
+        }
+    }
+    let v = b.volume(1e-9).unwrap();
+    assert!((v - truth).abs() < 1e-6 * truth, "{v} against {truth}");
+}
+
 /// A loft whose skin does neither keeps it: the cubic through the sections, spaced by the lengths
 /// of the straight steps between the circles' rims. The volume is `PI` times the integral of
 /// `r(t)^2 z'(t)` over that spline in `r` and `z`, solved apart from the kernel.
