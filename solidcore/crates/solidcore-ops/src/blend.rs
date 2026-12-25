@@ -4014,10 +4014,12 @@ fn blend_impl_tried(
             Ok(None)
         }
     };
-    let made = or_size_carried_past(|| match over() {
-        Ok(Some(made)) => Ok(made),
-        Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+    let (made, turns_refused) = noting_turns_refused(|| {
+        or_size_carried_past(|| match over() {
+            Ok(Some(made)) => Ok(made),
+            Err(e) => Err(e),
+            Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+        })
     });
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
@@ -4049,6 +4051,20 @@ fn blend_impl_tried(
             })
         }
         made => made,
+    };
+    // (tangency-labs/solidcore#3794) chamfers whose edges turn over are built in turns
+    // ([`turned_over_in_turns`]). Where a turn was refused for want of room, they were then
+    // built together, and that failed in the corner they meet in without a reason: what
+    // refused the turn is why they are not built
+    let made = match (made, turns_refused) {
+        (
+            Err(Error::BlendFailed {
+                class: solidcore::error::ErrorKind::CornerEdgesNotComputed,
+                ..
+            }),
+            Some(refused),
+        ) => Err(refused),
+        (made, _) => made,
     };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
@@ -4763,6 +4779,43 @@ fn or_size_carried_past(run: impl FnOnce() -> Result<Blended>) -> Result<Blended
         }
         (made, _) => made,
     }
+}
+
+thread_local! {
+    /// The refusal for want of room that ended the turns of this thread's blend
+    /// ([`turned_over_in_turns`]), with no size.
+    static TURNS_REFUSED: std::cell::Cell<Option<Error>> = const { std::cell::Cell::new(None) };
+}
+
+/// Notes in [`TURNS_REFUSED`] that a turn of [`turned_over_in_turns`] was `refused`, where it was
+/// for want of room and no turn's refusal is noted yet. The note names no size: a turn's fit is
+/// of its own edges on what the turns before it left at the size asked, not of the chamfers at
+/// one size together, and its limiting face is one a turn made.
+fn note_turns_refused(refused: Option<Error>) {
+    let noted = match refused {
+        Some(Error::TooLarge { kind, at, why, .. }) => Error::TooLarge {
+            size: 0.0,
+            kind,
+            at,
+            face: None,
+            why,
+            builds: false,
+            below: None,
+        },
+        Some(Error::NoRoom) => Error::NoRoom,
+        _ => return,
+    };
+    TURNS_REFUSED.with(|c| {
+        let first = c.take().unwrap_or(noted);
+        c.set(Some(first));
+    });
+}
+
+/// What `run` makes, and the refusal [`note_turns_refused`] noted while it ran.
+fn noting_turns_refused<T>(run: impl FnOnce() -> T) -> (T, Option<Error>) {
+    let was = TURNS_REFUSED.with(|c| c.replace(None));
+    let made = run();
+    (made, TURNS_REFUSED.with(|c| c.replace(was)))
 }
 
 thread_local! {
@@ -7311,7 +7364,9 @@ const TURN_OVER_FOLDED: f64 = 3.106_686_068_549_906_5;
 ///
 /// `None`, `body` untouched, where no asked edge turns over, an asked edge is not found again
 /// or a turn is refused (the chamfers are then built together, as before), or where the
-/// measures that decide it are refused (a pcurve the kernel cannot build).
+/// measures that decide it are refused (a pcurve the kernel cannot build). A turn's refusal for
+/// want of room is noted ([`note_turns_refused`]): it is the blend's, where building the
+/// chamfers together then fails in their corner.
 ///
 /// # Errors
 /// A turn's cancellation, and the session running out of fuel.
@@ -7353,7 +7408,8 @@ fn turned_over_in_turns(
         tag: PICKED_ID,
         alone: false,
     };
-    match in_turns(body, turned, &[0, 1]) {
+    let mut refused = None;
+    match in_turns_noting(body, turned, &[0, 1], &mut refused) {
         Ok(Some((out, made, _))) => {
             body.take_from(&out);
             Ok(Some(Blended {
@@ -7363,7 +7419,11 @@ fn turned_over_in_turns(
             }))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
-        Ok(None) | Err(_) => Ok(None),
+        Ok(None) => {
+            note_turns_refused(refused);
+            Ok(None)
+        }
+        Err(_) => Ok(None),
     }
 }
 
@@ -7577,6 +7637,19 @@ fn in_turns(
     turned: Turned<'_>,
     sequence: &[usize],
 ) -> Result<Option<(Body, Vec<usize>, u64)>> {
+    in_turns_noting(body, turned, sequence, &mut None)
+}
+
+/// [`in_turns`]; where a turn is refused, `refused` takes that refusal.
+///
+/// # Errors
+/// As [`in_turns`].
+fn in_turns_noting(
+    body: &Body,
+    turned: Turned<'_>,
+    sequence: &[usize],
+    refused: &mut Option<Error>,
+) -> Result<Option<(Body, Vec<usize>, u64)>> {
     let Turned {
         places,
         turn_of,
@@ -7789,7 +7862,10 @@ fn in_turns(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
                 return Err(e)
             }
-            Err(_) => return Ok(None),
+            Err(e) => {
+                *refused = Some(e);
+                return Ok(None);
+            }
         };
         if let Some(want) = bars {
             if !solidcore::blend::run_out::same_volume(out.volume(1e-12)?, want) {
