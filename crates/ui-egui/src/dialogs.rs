@@ -6703,6 +6703,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 missing: gone,
                 lit,
                 turn: Some(&turn_at),
+                rows: None,
             }),
             colour: None,
         };
@@ -6760,6 +6761,7 @@ impl PickSlot {
                 missing: 0,
                 lit: None,
                 turn: Some(&*self.list_turn),
+                rows: None,
             }),
             colour: None,
         }
@@ -8824,7 +8826,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
         let actions_width = ctx.data(|data| data.get_temp::<f32>(crate::ui_kit::Panel::actions_width_key(grow_key))).unwrap_or(0.0);
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
-        panel.width((card_width(&d) + label_grow).max(actions_width).min(max_width)).grow_label(grow_key)
+        let base_width = card_width(&d);
+        panel.width((base_width + label_grow).max(actions_width).min(max_width)).grow_label(grow_key, base_width)
     };
     let x = panel.bounded_anchor(ctx).x;
     let width = panel.width.min(drag_bounds.width().max(0.0));
@@ -15801,12 +15804,15 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 });
                 let shown = |p: Vec3| shown_on.as_deref().map_or(p, |b| stored_on(&frames, b, p));
                 let uniform = setbacks.iter().all(|c| c.distance == first.distance);
-                let at_corners =
-                    corners.len() == setbacks.len() && setbacks.iter().all(|c| corners.iter().any(|v| v.dist(shown(c.vertex.0)) < VERTEX_TOLERANCE));
+                // Each vertex where its corner is now, as the fillet's evaluation finds it.
+                let followed = solidcraft_engine::doc::followed_setbacks(&s.doc, &s.model.state_before(f.id), &f).unwrap_or_default();
+                let now: Vec<Vec3> =
+                    setbacks.iter().enumerate().map(|(i, c)| shown(followed.get(i).copied().flatten().unwrap_or(c.vertex.0))).collect();
+                let at_corners = corners.len() == setbacks.len() && now.iter().all(|p| corners.iter().any(|v| v.dist(*p) < VERTEX_TOLERANCE));
                 match &mut d.kind {
                     Kind::Fillet { setback, .. } if !corner.is_rolling() && uniform && at_corners => *setback = Some(first.distance.to_string()),
                     _ => {
-                        let saved = setbacks.iter().map(|c| json!({"vertex": pt3(shown(c.vertex.0)), "distance": c.distance.to_string()}));
+                        let saved = setbacks.iter().zip(&now).map(|(c, p)| json!({"vertex": pt3(*p), "distance": c.distance.to_string()}));
                         d.extra.insert("setbacks".into(), Value::Array(saved.collect()));
                     }
                 }
