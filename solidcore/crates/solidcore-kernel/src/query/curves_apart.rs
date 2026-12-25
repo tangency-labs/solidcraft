@@ -521,7 +521,10 @@ fn follow_the_largest<'a>(
     if let Some(next) = stations.get_mut(at) {
         next.at.step = (next.at.step - step).max(0.0);
     }
-    stations.insert(at, peak);
+    let later: Vec<Walked> = stations.iter().skip(at).copied().collect();
+    stations.truncate(at);
+    stations.push(peak);
+    stations.extend(later);
     Ok(())
 }
 
