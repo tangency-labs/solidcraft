@@ -1,23 +1,23 @@
-use super::super::{ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalSpread, Requirement, Shape, Term, evaluate};
+use super::super::{ClosingDimension, ClosingResult, EffectShare, Equation, Limits, Linear, NormalSpread, Requirement, Shape, Term, evaluate};
 use super::*;
 
-fn part(name: &str, sigma: f64) -> Variable {
+fn seat(name: &str, sigma: f64) -> Variable {
     let mut variable = Variable::new(name, 10.0, Limits::symmetric(0.1));
     variable.process = Process::Normal { mean: None, spread: NormalSpread::Sigma(sigma) };
     variable
 }
 
-fn effect(variables: &[usize], correlation: f64) -> SharedEffect {
-    SharedEffect { variables: variables.to_vec(), correlation }
+fn effect(name: &str, sigma: f64, acts_on: &[(usize, f64)]) -> SharedEffect {
+    SharedEffect { name: name.into(), sigma, acts_on: acts_on.iter().map(|&(variable, factor)| ActsOn { variable, factor }).collect() }
 }
 
-/// A of 0.02 mm and `sign` times B of `b`, with C of 0.01 mm in no equation.
-fn pair(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
+/// Seat A of 0.02 mm and `sign` times seat B of `b`, with C of 0.01 mm in no equation.
+fn seats(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
     let terms = vec![Term { variable: 0, coefficient: 1.0 }, Term { variable: 1, coefficient: sign }];
     Study {
-        variables: vec![part("A", 0.02), part("B", b), part("C", 0.01)],
+        variables: vec![seat("A", 0.02), seat("B", b), seat("C", 0.01)],
         closing_dimensions: vec![ClosingDimension {
-            name: "Gap".into(),
+            name: "Offset".into(),
             equation: Equation::Linear(Linear { terms }),
             requirement: Some(Requirement { min: Some(-0.05), max: None }),
         }],
@@ -26,84 +26,102 @@ fn pair(b: f64, sign: f64, shared_effects: Vec<SharedEffect>) -> Study {
     }
 }
 
-fn result(study: &Study) -> ClosingResult {
-    evaluate(study).unwrap().remove(0)
+fn clamping(sigma: f64) -> SharedEffect {
+    effect("Same clamping", sigma, &[(0, 1.0), (1, 1.0)])
 }
 
-fn sigma(study: &Study) -> f64 {
-    result(study).spread.unwrap().sigma
+fn result(study: &Study) -> ClosingResult {
+    evaluate(study).unwrap().remove(0)
 }
 
 fn close(got: f64, want: f64) {
     assert!((got - want).abs() < 1e-14, "{got}, not {want}");
 }
 
-/// `A - B` of 0.02 and 0.01 (#36592): `sqrt(4e-4 + 1e-4 - 2 r 2e-4)`, 0.022361 at 0 and 0.017321 at 0.5.
+/// The concept's table (#36588): seats of 0.02 and 0.01 with a shared 0.01, which is a correlation of
+/// `0.01^2 / (0.02 0.01)` = 0.5. A - B is `sqrt(3e-4)` = 0.017321, A + B `sqrt(7e-4)` = 0.026458, and
+/// both 0.022361 when independent.
 #[test]
-fn a_shared_effect_narrows_a_difference() {
-    close(sigma(&pair(0.01, -1.0, vec![])), 5e-4_f64.sqrt());
-    close(sigma(&pair(0.01, -1.0, vec![effect(&[0, 1], 0.0)])), 5e-4_f64.sqrt());
-    let half = pair(0.01, -1.0, vec![effect(&[1, 0], 0.5)]);
-    close(sigma(&half), 3e-4_f64.sqrt());
-    // 4e-4 - 1e-4 of 3e-4 is A's, 1e-4 - 1e-4 B's.
-    let shares = result(&half).spread.unwrap().shares;
-    assert_eq!(shares.iter().map(|s| s.variable).collect::<Vec<_>>(), [0, 1]);
-    close(shares[0].share, 1.0);
-    close(shares[1].share, 0.0);
+fn a_shared_effect_cancels_in_a_difference_and_adds_up_in_a_sum() {
+    for sign in [-1.0, 1.0] {
+        close(result(&seats(0.01, sign, vec![])).spread.unwrap().sigma, 5e-4_f64.sqrt());
+    }
+    let difference = result(&seats(0.01, -1.0, vec![clamping(0.01)])).spread.unwrap();
+    close(difference.sigma, 3e-4_f64.sqrt());
+    assert_eq!(difference.effect_shares, [EffectShare { effect: 0, share: 0.0 }]);
+    let sum = result(&seats(0.01, 1.0, vec![clamping(0.01)])).spread.unwrap();
+    close(sum.sigma, 7e-4_f64.sqrt());
+    // Of 7e-4, 3e-4 are A's own, none B's and `0.02^2` the clamping's.
+    close(sum.shares[0].share, 3.0 / 7.0);
+    close(sum.shares[1].share, 0.0);
+    close(sum.effect_shares[0].share, 4.0 / 7.0);
 }
 
-/// Equal spreads that always go together leave nothing in a difference and 0.04 in a sum.
+/// Equal spreads that share everything (a correlation of 1) leave nothing in a difference and 0.04 in
+/// a sum. An opposite factor turns the two around.
 #[test]
 fn equal_spreads_cancel_or_double() {
-    let always = |sign| pair(0.02, sign, vec![effect(&[0, 1], 1.0)]);
-    let difference = result(&always(-1.0)).spread.unwrap();
-    assert_eq!((difference.sigma, difference.failures.unwrap().outside), (0.0, 0.0));
-    close(sigma(&always(1.0)), 0.04);
+    let r = |sign, factor| result(&seats(0.02, sign, vec![effect("Setup", 0.02, &[(0, 1.0), (1, factor)])])).spread.unwrap();
+    for (sign, factor) in [(-1.0, 1.0), (1.0, -1.0)] {
+        let spread = r(sign, factor);
+        assert_eq!((spread.sigma, spread.range.max - spread.range.min), (0.0, 0.0));
+    }
+    close(r(1.0, 1.0).sigma, 0.04);
+    close(r(-1.0, -1.0).sigma, 0.04);
+}
+
+/// Whatever effects share, all shares are positive and make up the whole.
+#[test]
+fn all_shares_add_up_to_one() {
+    let effects = vec![
+        effect("Clamping", 0.004, &[(0, 1.0), (1, 1.5), (2, 1.0)]),
+        effect("Heat", 0.003, &[(1, -1.0), (0, 2.0)]),
+        effect("Elsewhere", 0.003, &[(2, 1.0)]),
+    ];
+    for sign in [-1.0, 1.0, 2.5] {
+        let spread = result(&seats(0.01, sign, effects.clone())).spread.unwrap();
+        assert_eq!(spread.effect_shares.iter().map(|s| s.effect).collect::<Vec<_>>(), [0, 1], "the third acts on neither seat");
+        let shares: Vec<f64> = spread.shares.iter().map(|s| s.share).chain(spread.effect_shares.iter().map(|s| s.share)).collect();
+        assert!(shares.iter().all(|s| (0.0..=1.0).contains(s)), "{shares:?}");
+        close(shares.iter().sum(), 1.0);
+    }
 }
 
 #[test]
 fn the_worst_case_reads_no_shared_effect() {
-    let alone = result(&pair(0.02, -1.0, vec![]));
-    for correlation in [-0.5, 0.3, 1.0] {
-        let r = result(&pair(0.02, -1.0, vec![effect(&[0, 1, 2], correlation)]));
-        assert_eq!((&r.closing, &r.violations), (&alone.closing, &alone.violations));
-        assert_ne!(r.spread, alone.spread);
-    }
+    let alone = result(&seats(0.02, -1.0, vec![]));
+    let shared = result(&seats(0.02, -1.0, vec![clamping(0.015)]));
+    assert_eq!((&shared.closing, &shared.violations), (&alone.closing, &alone.violations));
+    assert_ne!(shared.spread, alone.spread);
     assert_eq!(alone.violations.len(), 1, "0 to -0.2 passes -0.05");
-}
-
-/// An effect on a variable outside the equation leaves the closing dimension as it was.
-#[test]
-fn only_variables_of_the_equation_count() {
-    let alone = result(&pair(0.01, -1.0, vec![])).spread.unwrap();
-    let other = result(&pair(0.01, -1.0, vec![effect(&[1, 2], 0.9)])).spread.unwrap();
-    close(other.sigma, alone.sigma);
-    close(other.range.min, alone.range.min);
-    assert_eq!(other.shares.len(), 2);
 }
 
 #[test]
 fn a_refused_effect_names_its_row() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
+    let large = "is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`";
     for (effects, why) in [
-        (vec![effect(&[0], 0.5)], "shared_effects[0]: `variables` must name at least 2 variables"),
-        (vec![effect(&[0, 9], 0.5)], "shared_effects[0]: variables[1]: the study has no such variable"),
-        (vec![effect(&[0, 1, 0], 0.5)], "shared_effects[0]: variables[2]: `A` is named twice"),
-        (vec![effect(&[0, 1], 1.01)], "shared_effects[0]: `correlation` must be from -1 to 1"),
-        (vec![effect(&[0, 1], f64::NAN)], "shared_effects[0]: `correlation` must be from -1 to 1"),
-        (vec![effect(&[0, 1], 0.5), effect(&[1, 2, 0], 0.5)], "shared_effects[1]: shared_effects[0] already gives the correlation of `B` and `A`"),
-        (vec![effect(&[0, 1], 0.5); MAX_SHARED_EFFECTS + 1], "`shared_effects` accepts at most 1024 items"),
+        (vec![clamping(0.011)], format!("shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `B` {large}")),
+        // 0.008 and 0.007 make 0.01063 of B's 0.01, though each alone fits.
+        (
+            vec![clamping(0.008), effect("Heat", 0.007, &[(1, 1.0)])],
+            format!("shared_effects[1] (`Heat`): acts_on[0]: the shared part of `B` {large}"),
+        ),
+        (vec![clamping(0.01), clamping(0.0)], "shared_effects[1] (`Same clamping`): shared_effects[0] has the same name".into()),
+        (vec![effect(" ", 0.01, &[(0, 1.0)])], "shared_effects[0]: `name` must not be empty".into()),
+        (vec![clamping(-0.01)], "shared_effects[0] (`Same clamping`): `sigma` must be finite and >= 0".into()),
+        (vec![clamping(f64::NAN)], "shared_effects[0] (`Same clamping`): `sigma` must be finite and >= 0".into()),
+        (vec![effect("E", 0.01, &[])], "shared_effects[0] (`E`): `acts_on` must name at least 1 variable".into()),
+        (vec![effect("E", 0.01, &[(9, 1.0)])], "shared_effects[0] (`E`): acts_on[0]: the study has no such variable".into()),
+        (vec![effect("E", 0.01, &[(0, 1.0), (0, 1.0)])], "shared_effects[0] (`E`): acts_on[1]: `A` is named twice".into()),
+        (vec![effect("E", 0.01, &[(0, 0.0)])], "shared_effects[0] (`E`): acts_on[0]: `factor` must be finite and non-zero".into()),
+        (vec![clamping(0.0); 254], "`variables` and `shared_effects` accept at most 256 items together".into()),
     ] {
-        assert_eq!(said(&pair(0.01, -1.0, effects)), why);
+        assert_eq!(said(&seats(0.01, -1.0, effects)), why);
     }
-    // Three parts cannot all oppose each other.
-    let opposed = said(&pair(0.01, -1.0, vec![effect(&[0, 1, 2], -0.9)]));
-    assert!(opposed.starts_with("`shared_effects`: no parts can vary like this: the correlations of variables["), "{opposed}");
-    assert!(opposed.ends_with("contradict the others"), "{opposed}");
-
-    let mut study = pair(0.01, -1.0, vec![effect(&[0, 1], 0.5)]);
+    let mut study = seats(0.01, -1.0, vec![clamping(0.005)]);
     for process in [Process::LimitsOnly, Process::Bounded { shape: Shape::Uniform, min: None, max: None }] {
         study.variables[1].process = process;
-        assert_eq!(said(&study), "shared_effects[0]: variables[1]: `B` needs a `process` of kind `normal` to vary together with others");
+        assert_eq!(said(&study), "shared_effects[0] (`Same clamping`): acts_on[1]: `B` needs a `process` of kind `normal`");
     }
 }

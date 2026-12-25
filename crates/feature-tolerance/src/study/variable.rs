@@ -1,7 +1,7 @@
 //! A study's input dimension.
 
 use super::refusal::name_refusal;
-use super::{Limit, Limits, Process, VariableRefusal};
+use super::{Drift, Limit, Limits, Process, VariableRefusal};
 
 /// One dimension of a part, with its limits. Build it with [`Variable::new`], so that a later
 /// field with a neutral default breaks no caller.
@@ -14,16 +14,14 @@ pub struct Variable {
     pub limits: Limits,
     /// How its production spreads. [`Variable::new`] leaves it at [`Process::LimitsOnly`].
     pub process: Process,
-    /// The share of the limits' half width, 0 to 1, by which the mean of a normal process may drift
-    /// to each side. The rest is left to the spread around it, unless that was measured.
-    /// [`Variable::new`] leaves it at 0.
-    pub shift_share: f64,
+    /// How far a normal process's mean may move. [`Variable::new`] leaves it at [`Drift::None`].
+    pub drift: Drift,
 }
 
 impl Variable {
     #[must_use]
     pub fn new(name: impl Into<String>, nominal: f64, limits: Limits) -> Self {
-        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly, shift_share: 0.0 }
+        Self { name: name.into(), nominal, limits, process: Process::LimitsOnly, drift: Drift::None }
     }
 
     /// The dimension's size at one of its limits.

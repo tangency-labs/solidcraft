@@ -1,13 +1,10 @@
 //! Why a study is refused. Each message names the row, counted from 0 as in the request, and its
 //! name.
 
-use cad_geom::correlation::CorrelationRefused;
 use thiserror::Error;
 
 use super::equation::MAX_TERMS;
-use super::{
-    MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_SHARED_EFFECTS, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal,
-};
+use super::{MAX_CLOSING_DIMENSIONS, MAX_NAME, MAX_PLANNING_FACTOR, MAX_VARIABLES, ProcessRefusal, RequirementRefusal, SharedEffectRefusal};
 
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum StudyRefusal {
@@ -23,17 +20,12 @@ pub enum StudyRefusal {
     Variable { index: usize, name: String, why: VariableRefusal },
     #[error("{}: {why}", row("closing_dimensions", *.index, .name))]
     Closing { index: usize, name: String, why: ClosingRefusal },
-    #[error("`shared_effects` accepts at most {MAX_SHARED_EFFECTS} items")]
-    TooManySharedEffects,
-    #[error("shared_effects[{index}]: {why}")]
-    SharedEffect { index: usize, why: SharedEffectRefusal },
-    /// Each correlation is possible, but not all of them at once.
-    #[error("`shared_effects`: no parts can vary like this: the correlations of {} contradict the others", row("variables", *.index, .name))]
-    ImpossibleTogether { index: usize, name: String },
+    #[error("{}: {why}", row("shared_effects", *.index, .name))]
+    SharedEffect { index: usize, name: String, why: SharedEffectRefusal },
+    #[error("`variables` and `shared_effects` accept at most {MAX_VARIABLES} items together")]
+    TooManySources,
     #[error("`planning_factor` must be from 1 to {MAX_PLANNING_FACTOR}")]
     PlanningFactor,
-    #[error("`shared_effects`: {0}")]
-    SharedEffects(CorrelationRefused),
 }
 
 /// Why a name is refused.

@@ -205,8 +205,8 @@ fn a_measured_process_is_used_as_given() {
     assert!(refusal(&p).contains("sigm"));
 }
 
-/// A - B of 0.02 and 0.01 (#36592): 0.022361 mm when independent, 0.017321 mm at 0.5. The worst case
-/// and `satisfied` stay.
+/// Seats of 0.02 and 0.01 with a shared 0.01 (#36592): the difference is 0.017321 mm wide instead of
+/// 0.022361. The effect has a row of its own, and the worst case and `satisfied` stay.
 #[test]
 fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     let mut p = gap(0.06, 0.03, json!({"min": 0.35}));
@@ -214,75 +214,109 @@ fn a_shared_effect_changes_the_spread_and_not_the_worst_case() {
     p["variables"][1]["process"] = json!({"kind": "normal", "sigma": 0.01});
     let alone = run(&p);
     near(&alone["closing_dimensions"][0]["spread"]["sigma"], 5e-4_f64.sqrt());
-    p["shared_effects"] = json!([{"variables": ["Insert", " Housing "], "correlation": 0.5}]);
+    let clamping = |sigma: f64| json!([{"name": " Same clamping ", "sigma": sigma, "acts_on": [{"variable": "Housing"}, {"variable": " Insert ", "factor": 1}]}]);
+    p["shared_effects"] = clamping(0.01);
     let mut together = run(&p);
     let spread = &together["closing_dimensions"][0]["spread"];
     near(&spread["sigma"], 3e-4_f64.sqrt());
-    near(&spread["variance_shares"][0]["share"], 1.0);
-    near(&spread["variance_shares"][1]["share"], 0.0);
+    let shares = spread["variance_shares"].as_array().unwrap();
+    assert_eq!(shares.len(), 3);
+    assert_eq!(shares[2], json!({"shared_effect": "Same clamping", "share": 0.0}));
+    near(&shares[0]["share"], 1.0);
     together["closing_dimensions"][0]["spread"] = alone["closing_dimensions"][0]["spread"].clone();
     assert_eq!(together, alone);
 
+    // As a sum: 3e-4 of the housing's own and 4e-4 of the clamping make 7e-4.
+    p["closing_dimensions"][0]["equation"]["terms"][1]["coefficient"] = json!(1);
+    let sum = run(&p);
+    let spread = &sum["closing_dimensions"][0]["spread"];
+    near(&spread["sigma"], 7e-4_f64.sqrt());
+    near(&spread["variance_shares"][0]["share"], 3.0 / 7.0);
+    near(&spread["variance_shares"][2]["share"], 4.0 / 7.0);
+
+    let on = |acts_on: Value| json!([{"name": "Setup", "sigma": 0.001, "acts_on": acts_on}]);
     for (effects, why) in [
-        (json!([{"variables": ["Housing", "Insrt"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: the study has no variable `Insrt`"),
-        (json!([{"variables": ["Housing", "Housing"], "correlation": 0.5}]), "shared_effects[0]: variables[1]: `Housing` is named twice"),
-        (json!([{"variables": ["Housing", "Insert"], "correlation": 2}]), "shared_effects[0]: `correlation` must be from -1 to 1"),
-        (json!(vec![json!({"variables": [], "correlation": 0}); 1025]), "`shared_effects` accepts at most 1024 items"),
+        (
+            clamping(0.011),
+            "shared_effects[0] (`Same clamping`): acts_on[1]: the shared part of `Insert` is larger than its whole spread, which includes it: give the effect a smaller `sigma` or `factor`",
+        ),
+        (on(json!([{"variable": "Insrt"}])), "shared_effects[0] (`Setup`): acts_on[0]: the study has no variable `Insrt`"),
+        (on(json!([])), "shared_effects[0] (`Setup`): `acts_on` must name at least 1 variable"),
+        (on(json!(vec![json!({"variable": "Insert"}); 257])), "shared_effects[0] (`Setup`): `acts_on` accepts at most 256 items"),
+        (json!(vec![json!({"name": "a", "sigma": 0, "acts_on": []}); 257]), "`variables` and `shared_effects` accept at most 256 items together"),
     ] {
         p["shared_effects"] = effects;
         assert_eq!(refusal(&p), why);
     }
-    p["shared_effects"] = json!([{"variables": ["Housing", "Insert"], "corelation": 0.5}]);
-    assert!(refusal(&p).contains("corelation"));
+    p["shared_effects"] = json!([{"name": "Setup", "sigm": 0.5, "acts_on": []}]);
+    assert!(refusal(&p).contains("sigm"));
 }
 
-/// Half widths of 0.3 and 0.4 at three sigma (#36609): 0.5, 0.6 and 0.7 mm to each side of 0.4 for shift
-/// shares of 0, 0.5 and 1.
-#[test]
-fn a_shift_share_moves_the_range_towards_the_worst_case() {
-    for (share, half) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
-        let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
-        for i in 0..2 {
-            p["variables"][i]["process"] = json!({"kind": "normal", "shift_share": share});
-        }
-        let r = run(&p);
-        let d = &r["closing_dimensions"][0];
-        near(&d["spread"]["min"], 0.4 - half);
-        near(&d["spread"]["max"], 0.4 + half);
-        near(&d["min"], -0.3);
-        if share == 0.0 {
-            assert!(d["spread"].get("drift").is_none() && r["processes"][0].get("drift").is_none(), "{r:#}");
-        } else {
-            near(&d["spread"]["drift"], 0.7 * share);
-            near(&r["processes"][0]["drift"], 0.3 * share);
-        }
-        p["variables"][1]["process"]["shift_share"] = json!(1.5);
-        assert_eq!(refusal(&p), "variables[1] (`Insert`): `process`: `shift_share` must be from 0 to 1");
-    }
-    let mut p = gap(0.3, 0.4, json!({"min": 0}));
-    p["variables"][0]["process"] = json!({"kind": "bounded", "shift_share": 0.5});
-    assert!(refusal(&p).contains("shift_share"));
-}
-
-/// 0.5 mm widened by 1.5 is 0.75 mm. Nothing else in the reply changes.
-#[test]
-fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
+/// The gap of #36588 with both parts normal, and `more` in the insert's process.
+fn drifting(more: &[(&str, f64)]) -> Value {
     let mut p = gap(0.3, 0.4, json!({"min": 0, "max": 1}));
-    p["planning_factor"] = json!(1.5);
-    assert!(run(&p)["closing_dimensions"][0].get("planning").is_none(), "nothing says how the parts spread");
     for i in 0..2 {
         p["variables"][i]["process"] = json!({"kind": "normal"});
     }
+    for (key, value) in more {
+        p["variables"][1]["process"][*key] = json!(value);
+    }
+    p
+}
+
+/// A drift of ±0.1 mm on the insert widens -0.1 to 0.9 into -0.2 to 1.0 and raises the share below 0 from
+/// 0.8 % to at most 3.6 %. Shift shares of 0, 0.5 and 1 on both parts (#36609) reach 0.5, 0.6 and 0.7 mm.
+#[test]
+fn a_drift_widens_the_range_in_full() {
+    let still = run(&drifting(&[]));
+    assert!(still["closing_dimensions"][0]["spread"].get("drift").is_none() && still["processes"][1].get("drift").is_none(), "{still:#}");
+    let r = run(&drifting(&[("drift", 0.1)]));
+    let spread = &r["closing_dimensions"][0]["spread"];
+    near(&spread["min"], -0.2);
+    near(&spread["max"], 1.0);
+    near(&spread["drift"], 0.1);
+    near(&r["processes"][1]["drift"], 0.1);
+    assert_eq!(spread["failures"]["below_ppm"].as_f64().unwrap().round(), 35930.0);
+    near(&r["closing_dimensions"][0]["min"], -0.3);
+    for (share, half) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
+        let mut p = drifting(&[("shift_share", share)]);
+        p["variables"][0]["process"]["shift_share"] = json!(share);
+        let r = run(&p);
+        near(&r["closing_dimensions"][0]["spread"]["min"], 0.4 - half);
+        near(&r["closing_dimensions"][0]["spread"]["max"], 0.4 + half);
+    }
+    for (more, why) in [
+        (&[("shift_share", 1.5)][..], "`shift_share` must be from 0 to 1"),
+        (&[("drift", -0.1)], "`drift` must be finite and >= 0"),
+        (&[("drift", 0.1), ("shift_share", 0.5)], "give `drift` or `shift_share`, not both"),
+        (
+            &[("sigma", 0.1), ("shift_share", 0.5)],
+            "`shift_share` divides the limits between drift and spread and cannot go with a measured `sigma`: give `drift` in mm instead",
+        ),
+    ] {
+        assert_eq!(refusal(&drifting(more)), format!("variables[1] (`Insert`): `process`: {why}"));
+    }
+}
+
+/// 0.5 mm widened by 1.5 is 0.75 mm, wider than the worst case. Nothing else in the reply changes.
+#[test]
+fn a_planning_factor_adds_an_allowance_and_changes_no_failure_rate() {
+    let mut p = drifting(&[]);
+    let plain = run(&p);
+    p["planning_factor"] = json!(1.5);
     let mut planned = run(&p);
     let planning = planned["closing_dimensions"][0].as_object_mut().unwrap().remove("planning").unwrap();
     near(&planning["factor"], 1.5);
     near(&planning["allowance"], 0.75);
     near(&planning["min"], -0.35);
     near(&planning["max"], 1.15);
-    p.as_object_mut().unwrap().remove("planning_factor");
-    assert_eq!(planned, run(&p));
+    assert_eq!(planning["wider_than_worst_case"], true);
+    assert_eq!(planned, plain);
     for factor in [0.5, 11.0] {
         p["planning_factor"] = json!(factor);
         assert_eq!(refusal(&p), "`planning_factor` must be from 1 to 10");
     }
+    let mut unknown = gap(0.3, 0.4, json!({"min": 0}));
+    unknown["planning_factor"] = json!(1.5);
+    assert!(run(&unknown)["closing_dimensions"][0].get("planning").is_none(), "nothing says how the parts spread");
 }

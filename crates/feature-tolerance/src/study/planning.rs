@@ -5,7 +5,7 @@
 
 use cad_geom::process_drift::planning_allowance;
 
-use super::{ClosingRefusal, ClosingSpread, RANGE_SIGMAS, Range};
+use super::{Closing, ClosingRefusal, ClosingSpread, RANGE_SIGMAS, Range};
 
 /// Largest planning factor. The smallest is 1.
 pub const MAX_PLANNING_FACTOR: f64 = 10.0;
@@ -19,16 +19,21 @@ pub struct Planning {
     /// The spread's mean, with the allowance to each side. The mean's own range, from drift and from
     /// variables known only by their limits, is not widened by the factor.
     pub range: Range,
+    /// The range is wider than the worst case, which is then the better number to plan with.
+    pub wider_than_worst_case: bool,
 }
 
 impl Planning {
-    pub(super) fn of(spread: &ClosingSpread, factor: f64) -> Result<Self, ClosingRefusal> {
+    pub(super) fn of(closing: &Closing, spread: &ClosingSpread, factor: f64) -> Result<Self, ClosingRefusal> {
         let allowance = planning_allowance(spread.sigma, RANGE_SIGMAS, factor).ok_or(ClosingRefusal::Overflow)?;
         let range = Range { min: spread.mean.min - allowance, max: spread.mean.max + allowance };
-        if range.min.is_finite() && range.max.is_finite() { Ok(Self { factor, allowance, range }) } else { Err(ClosingRefusal::Overflow) }
+        let width = |range: Range| range.max - range.min;
+        // Both ends of both ranges are rounded.
+        let wider_than_worst_case = width(range) - width(closing.range) > 4.0 * closing.rounding;
+        if range.min.is_finite() && range.max.is_finite() {
+            Ok(Self { factor, allowance, range, wider_than_worst_case })
+        } else {
+            Err(ClosingRefusal::Overflow)
+        }
     }
 }
-
-#[cfg(test)]
-#[path = "drift_tests.rs"]
-mod tests;

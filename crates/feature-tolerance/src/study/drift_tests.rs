@@ -1,20 +1,23 @@
-//! Drifting means and the planning factor (#36609), on half widths of 0.3 and 0.4 mm at three sigma.
+//! Drift, shift shares and the planning factor (#36609), on half widths of 0.3 and 0.4 mm at three sigma.
 
 use super::super::{
-    ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalSpread, Process, Requirement, SharedEffect, Study, Term, Variable, evaluate,
+    ActsOn, ClosingDimension, ClosingResult, Equation, Limits, Linear, NormalSpread, Process, Requirement, SharedEffect, Study, Term, Variable,
+    evaluate,
 };
+use super::Drift;
 
-/// 30 ±0.3 less 29.6 ±0.4, whose means drift by `share`: 0.4, required from 0 to 1.
-fn gap(share: f64) -> Study {
-    let made = |name: &str, nominal: f64, tolerance: f64| {
+/// 30 ±0.3 less 29.6 ±0.4 with these drifts: 0.4, required from 0 to 1.
+fn gap(drifts: [Drift; 2]) -> Study {
+    let made = |name: &str, nominal: f64, tolerance: f64, drift: Drift| {
         let mut variable = Variable::new(name, nominal, Limits::symmetric(tolerance));
         variable.process = Process::Normal { mean: None, spread: NormalSpread::default() };
-        variable.shift_share = share;
+        variable.drift = drift;
         variable
     };
     let terms = vec![Term { variable: 0, coefficient: 1.0 }, Term { variable: 1, coefficient: -1.0 }];
+    let [housing, insert] = drifts;
     Study {
-        variables: vec![made("Housing", 30.0, 0.3), made("Insert", 29.6, 0.4)],
+        variables: vec![made("Housing", 30.0, 0.3, housing), made("Insert", 29.6, 0.4, insert)],
         closing_dimensions: vec![ClosingDimension {
             name: "Gap".into(),
             equation: Equation::Linear(Linear { terms }),
@@ -32,81 +35,108 @@ fn close(got: f64, want: f64) {
     assert!((got - want).abs() < 1e-12, "{got}, not {want}");
 }
 
-/// `share 0.7 + (1 - share) 0.5`: 0.5, 0.6 and 0.7. The worst case, 0.7, stays.
+/// The concept's example (#36588): ±0.1 on the insert widens -0.1 to 0.9 into -0.2 to 1.0. The mean is
+/// then at worst 0.3, 1.8 sigma from 0: 3.593 % instead of 0.820 %.
+#[test]
+fn a_drift_adds_up_in_full() {
+    let r = result(&gap([Drift::None, Drift::Limit(0.1)]));
+    let still = result(&gap([Drift::None; 2]));
+    let spread = r.spread.unwrap();
+    close(spread.range.min, -0.2);
+    close(spread.range.max, 1.0);
+    close(spread.drift, 0.1);
+    close(spread.sigma, 1.0 / 6.0);
+    assert!((spread.failures.unwrap().below - 0.035_930_319_113).abs() < 1e-9);
+    assert!((still.spread.unwrap().failures.unwrap().below - 0.008_197_535_925).abs() < 1e-9);
+    assert_eq!((r.closing, r.violations), (still.closing, still.violations));
+}
+
+/// `share 0.7 + (1 - share) 0.5`: 0.5, 0.6 and 0.7. The worst case, 0.7, stays. With all of the housing's
+/// 0.3 as drift and none of the insert's 0.4 it is 0.3 + 0.4.
 #[test]
 fn a_shift_share_leads_from_the_statistical_range_to_the_worst_case() {
-    let still = result(&gap(0.0));
-    for (share, half) in [(0.0, 0.5), (0.5, 0.6), (1.0, 0.7)] {
-        let r = result(&gap(share));
+    let still = result(&gap([Drift::None; 2]));
+    for (shares, half, drift) in [([0.0; 2], 0.5, 0.0), ([0.5; 2], 0.6, 0.35), ([1.0; 2], 0.7, 0.7), ([1.0, 0.0], 0.7, 0.3)] {
+        let r = result(&gap(shares.map(Drift::Share)));
         let spread = r.spread.unwrap();
         close(spread.range.min, 0.4 - half);
         close(spread.range.max, 0.4 + half);
-        close(spread.drift, 0.7 * share);
-        close(spread.sigma, (1.0 - share) / 6.0);
+        close(spread.drift, drift);
         assert_eq!((&r.closing, &r.violations), (&still.closing, &still.violations));
     }
 }
 
-/// At a share of 0.5 the mean is 0.05 to 0.75 with sigma 1/12: 0.6 sigma from 0 and three from 1.
+/// A shared effect is taken from the spread and never from the drift: it cancels, the drift stays.
 #[test]
-fn failure_rates_take_the_mean_at_its_worst() {
-    let rates = result(&gap(0.5)).spread.unwrap().failures.unwrap();
-    assert!((rates.below - 0.274_253_117_750).abs() < 1e-9 && (rates.above - 0.001_349_898_032).abs() < 1e-9, "{rates:?}");
+fn a_shared_effect_does_not_cancel_a_drift() {
+    let mut study = gap([Drift::Limit(0.1), Drift::Limit(0.2)]);
+    for variable in &mut study.variables {
+        variable.process = Process::Normal { mean: Some(variable.nominal), spread: NormalSpread::Sigma(0.02) };
+    }
+    let acts_on = [0, 1].map(|variable| ActsOn { variable, factor: 1.0 }).to_vec();
+    study.shared_effects = vec![SharedEffect { name: "Setup".into(), sigma: 0.02, acts_on }];
+    let spread = result(&study).spread.unwrap();
+    assert_eq!((spread.sigma, spread.effective_count), (0.0, None));
+    close(spread.range.min, 0.1);
+    close(spread.range.max, 0.7);
 }
 
-/// A measured sigma stays: only the mean drifts, about the measured mean. Shared effects act on the
-/// spread and not on the drift.
-#[test]
-fn a_measured_spread_is_not_reduced() {
-    let mut study = gap(0.5);
-    study.variables[0].process = Process::Normal { mean: Some(30.1), spread: NormalSpread::Sigma(0.02) };
-    study.variables[1].process = Process::Normal { mean: Some(29.6), spread: NormalSpread::Sigma(0.02) };
-    assert!(study.variables[0].spread().unwrap().unwrap().from_limits, "the drift comes from the limits");
-    let spread = result(&study).spread.unwrap();
-    close(spread.sigma, 8e-4_f64.sqrt());
-    close(spread.mean.min, 0.5 - 0.35);
-    close(spread.mean.max, 0.5 + 0.35);
-    study.shared_effects = vec![SharedEffect { variables: vec![0, 1], correlation: 1.0 }];
-    let spread = result(&study).spread.unwrap();
-    assert_eq!(spread.sigma, 0.0);
-    close(spread.range.max, 0.85);
-}
-
-/// 0.5 widened by 1.5 is 0.75. The spread with its failure rates is the same with and without.
+/// 0.5 widened by 1.5 is 0.75: -0.35 to 1.15, wider than the worst case of -0.3 to 1.1. The spread with its
+/// failure rates is the same with and without.
 #[test]
 fn a_planning_factor_enters_no_probability() {
-    let plain = result(&gap(0.0));
+    let plain = result(&gap([Drift::None; 2]));
     assert_eq!(plain.planning, None);
-    let mut study = gap(0.0);
-    study.planning_factor = Some(1.5);
-    let planned = result(&study);
-    let planning = planned.planning.unwrap();
+    let planned = |factor, drift| {
+        let mut study = gap([drift; 2]);
+        study.planning_factor = Some(factor);
+        result(&study)
+    };
+    let r = planned(1.5, Drift::None);
+    let planning = r.planning.unwrap();
     close(planning.allowance, 0.75);
     close(planning.range.min, -0.35);
     close(planning.range.max, 1.15);
-    assert_eq!(ClosingResult { planning: None, ..planned }, plain);
+    assert!(planning.wider_than_worst_case);
+    assert_eq!(ClosingResult { planning: None, ..r }, plain);
+    // 1.4 times 0.5 is the worst case's 0.7, not more.
+    assert!(!planned(1.4, Drift::None).planning.unwrap().wider_than_worst_case);
     // The factor widens the spread and not the drift: 0.35 + 1.5 * 0.25.
-    let mut drifting = gap(0.5);
-    drifting.planning_factor = Some(1.5);
-    close(result(&drifting).planning.unwrap().range.max, 0.4 + 0.35 + 0.375);
+    close(planned(1.5, Drift::Share(0.5)).planning.unwrap().range.max, 0.4 + 0.35 + 0.375);
     // Without a process nothing says how the dimension spreads.
-    for variable in &mut study.variables {
+    let mut unknown = gap([Drift::None; 2]);
+    unknown.planning_factor = Some(1.5);
+    for variable in &mut unknown.variables {
         variable.process = Process::LimitsOnly;
     }
-    assert_eq!(result(&study).planning, None);
+    assert_eq!(result(&unknown).planning, None);
+}
+
+/// 36 % and 64 %: `1 / (0.36^2 + 0.64^2)`.
+#[test]
+fn an_effective_count_shows_how_few_variables_matter() {
+    close(result(&gap([Drift::None; 2])).spread.unwrap().effective_count.unwrap(), 1.0 / 0.5392);
 }
 
 #[test]
 fn numbers_out_of_range_are_refused() {
     let said = |study: &Study| evaluate(study).unwrap_err().to_string();
-    for share in [-0.1, 1.1, f64::NAN] {
-        assert_eq!(said(&gap(share)), "variables[0] (`Housing`): `process`: `shift_share` must be from 0 to 1");
+    for (drift, why) in [
+        (Drift::Limit(-0.1), "`drift` must be finite and >= 0"),
+        (Drift::Limit(f64::INFINITY), "`drift` must be finite and >= 0"),
+        (Drift::Share(1.1), "`shift_share` must be from 0 to 1"),
+        (Drift::Share(f64::NAN), "`shift_share` must be from 0 to 1"),
+    ] {
+        assert_eq!(said(&gap([drift, Drift::None])), format!("variables[0] (`Housing`): `process`: {why}"));
     }
-    let mut study = gap(0.5);
+    let mut study = gap([Drift::None, Drift::Share(0.5)]);
+    study.variables[1].process = Process::Normal { mean: None, spread: NormalSpread::Sigma(0.1) };
+    let measured = "`shift_share` divides the limits between drift and spread and cannot go with a measured `sigma`: give `drift` in mm instead";
+    assert_eq!(said(&study), format!("variables[1] (`Insert`): `process`: {measured}"));
     study.variables[1].process = Process::LimitsOnly;
-    assert_eq!(said(&study), "variables[1] (`Insert`): `process`: `shift_share` needs a process of kind `normal`");
+    assert_eq!(said(&study), "variables[1] (`Insert`): `process`: a drifting mean needs a process of kind `normal`");
     for factor in [0.9, 10.1, f64::NAN, f64::INFINITY] {
-        let study = Study { planning_factor: Some(factor), ..gap(0.0) };
+        let study = Study { planning_factor: Some(factor), ..gap([Drift::None; 2]) };
         assert_eq!(said(&study), "`planning_factor` must be from 1 to 10");
     }
 }

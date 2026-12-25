@@ -1,0 +1,82 @@
+//! Values that vary partly by causes they share, such as two seats machined in one clamping.
+//!
+//! Each value is its mean plus what each shared cause adds plus something of its own, all
+//! independent of each other: `x_i = m_i + sum_k(f_ik s_k z_k) + r_i z_i`. A value's spread is known
+//! as a whole, so the shared parts are taken out of it: `r_i^2 = sigma_i^2 - sum_k((f_ik s_k)^2)`.
+//! In a weighted sum a shared cause adds one spread, `s_k` times the sum of its factors with their
+//! weights: a difference cancels it and a sum adds it up. The variances of the causes and of the
+//! values' own parts are then all positive and add up, which a list of correlations cannot offer.
+
+/// The spread a value has of its own when `shared` are the parts of its standard deviation `sigma`
+/// that come from shared causes, in any sign. 0 where they make up all of it but for rounding.
+/// `None` when they are more than it, or a number is negative (`sigma`) or not finite.
+#[must_use]
+pub fn own_spread(sigma: f64, shared: &[f64]) -> Option<f64> {
+    if !(sigma.is_finite() && sigma >= 0.0 && shared.iter().all(|s| s.is_finite())) {
+        return None;
+    }
+    if sigma == 0.0 {
+        return shared.iter().all(|s| *s == 0.0).then_some(0.0);
+    }
+    // As parts of `sigma`, so no square overflows or vanishes.
+    let taken: f64 = shared.iter().map(|s| (s / sigma) * (s / sigma)).sum();
+    let left = 1.0 - taken;
+    // The rounding of the numbers given, and of a square and an addition for each.
+    let rounding = 8.0 * (shared.len() as f64 + 1.0) * f64::EPSILON;
+    if left < -rounding {
+        None
+    } else if left <= rounding {
+        Some(0.0)
+    } else {
+        Some(sigma * left.sqrt())
+    }
+}
+
+/// What a shared cause with the standard deviation `sigma` adds to a weighted sum's spread, with a
+/// sign that says nothing: `loads` has the weight and the factor of each value it acts on.
+#[must_use]
+pub fn shared_part(sigma: f64, loads: &[(f64, f64)]) -> f64 {
+    sigma
+        * loads
+            .iter()
+            .map(|(weight, factor)| weight * factor)
+            .sum::<f64>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Seats of 0.02 and 0.01 that share 0.01: the first keeps `sqrt(3e-4)`, the second nothing.
+    /// `A - B` is then `sqrt(3e-4)` wide, `A + B` `sqrt(3e-4 + 0.02^2)`.
+    #[test]
+    fn a_shared_cause_cancels_in_a_difference_and_adds_up_in_a_sum() {
+        let own = [0.02, 0.01].map(|sigma| own_spread(sigma, &[0.01]).unwrap());
+        assert!((own[0] - 3e-4_f64.sqrt()).abs() < 1e-16);
+        assert_eq!(own[1], 0.0);
+        let sum = |sign: f64| {
+            let shared = shared_part(0.01, &[(1.0, 1.0), (sign, 1.0)]);
+            own[0].hypot(own[1]).hypot(shared)
+        };
+        assert!((sum(-1.0) - 3e-4_f64.sqrt()).abs() < 1e-16);
+        assert!((sum(1.0) - 7e-4_f64.sqrt()).abs() < 1e-16);
+    }
+
+    /// 0.012 and 0.016 make up 0.02 (3, 4, 5) and leave nothing; a millionth more is too much.
+    #[test]
+    fn shared_parts_are_taken_out_of_the_whole() {
+        assert_eq!(own_spread(0.02, &[0.012, -0.016]), Some(0.0));
+        assert_eq!(own_spread(0.02, &[0.012, 0.016_001]), None);
+        assert_eq!(own_spread(0.3 / 3.0, &[0.1]), Some(0.0));
+        assert_eq!(own_spread(0.02, &[]), Some(0.02));
+        assert_eq!(own_spread(0.0, &[0.0]), Some(0.0));
+        assert_eq!(own_spread(0.0, &[1e-300]), None);
+        assert!((own_spread(5e200, &[3e200]).unwrap() / 4e200 - 1.0).abs() < 1e-15);
+        assert_eq!(own_spread(1e-300, &[1e300]), None);
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(own_spread(bad, &[]), None);
+            assert_eq!(own_spread(1.0, &[bad]), None);
+        }
+        assert_eq!(own_spread(-1.0, &[]), None);
+    }
+}

@@ -1,7 +1,7 @@
 //! How the sum of several varying values spreads, when some of them are known only by their limits.
 //!
-//! Independent values add their variances, whatever their shape, and values that vary together add
-//! what they share as well, so the sum's standard deviation is exact. The probabilities take the sum as normally distributed, which is exact when every varying
+//! Independent values add their variances, whatever their shape, so the sum's standard deviation is
+//! exact. The probabilities take the sum as normally distributed, which is exact when every varying
 //! part is normal and an approximation otherwise (the central limit theorem). A part known only by
 //! its limits has no distribution: it moves the mean between two ends, and each side's probability
 //! is the one at the worse end.
@@ -44,9 +44,8 @@ pub struct SpreadSum {
     pub min: f64,
     /// `level` standard deviations above the highest mean, but no higher than the sum can get.
     pub max: f64,
-    /// Each part's share of the variance, in the order given, adding up to 1. From 0 to 1 for
-    /// independent parts; [`Correlation::sum_shares`] says how others share. All 0 when nothing
-    /// varies.
+    /// Each part's share of the variance, in the order given: 0 to 1, adding up to 1. All 0 when
+    /// nothing varies.
     pub shares: Vec<f64>,
     /// The lowest and the highest the sum can get, when every varying part has ends.
     reach: Option<(f64, f64)>,
@@ -57,19 +56,6 @@ pub struct SpreadSum {
 /// that is not finite.
 #[must_use]
 pub fn spread_sum(nominal: f64, parts: &[Part], level: f64) -> Option<SpreadSum> {
-    let independent = Correlation::new(parts.len(), &[]).ok()?;
-    correlated_spread_sum(nominal, parts, &independent, level)
-}
-
-/// [`spread_sum`] of parts that vary together: `correlation` has one value for each of `parts`. A
-/// part known only by its limits has no spread to share, so its correlations are not read.
-#[must_use]
-pub fn correlated_spread_sum(
-    nominal: f64,
-    parts: &[Part],
-    correlation: &Correlation,
-    level: f64,
-) -> Option<SpreadSum> {
     let (mut mean_min, mut mean_max) = (nominal, nominal);
     let mut reach = Some((nominal, nominal));
     let mut sigmas = Vec::with_capacity(parts.len());
@@ -85,22 +71,33 @@ pub fn correlated_spread_sum(
             .zip(ends)
             .map(|((min, max), (low, high))| (min + low, max + high));
     }
-    let sigma = correlation.sum_sigma(&sigmas).ok()?;
-    let shares = correlation.sum_shares(&sigmas).ok()?;
+    let sigma = Correlation::new(parts.len(), &[])
+        .and_then(|independent| independent.sum_sigma(&sigmas))
+        .ok()?;
     let (mut min, mut max) = (mean_min - level * sigma, mean_max + level * sigma);
     if let Some((low, high)) = reach {
         min = min.max(low);
         max = max.min(high);
     }
-    (min.is_finite() && max.is_finite()).then_some(SpreadSum {
-        mean_min,
-        mean_max,
-        sigma,
-        min,
-        max,
-        shares,
-        reach,
-    })
+    let share = |s: f64| {
+        if sigma > 0.0 {
+            (s / sigma).powi(2)
+        } else {
+            0.0
+        }
+    };
+    [min, max]
+        .into_iter()
+        .all(f64::is_finite)
+        .then(|| SpreadSum {
+            mean_min,
+            mean_max,
+            sigma,
+            min,
+            max,
+            shares: sigmas.into_iter().map(share).collect(),
+            reach,
+        })
 }
 
 impl SpreadSum {
@@ -114,6 +111,14 @@ impl SpreadSum {
         self.max += by;
         self.reach = self.reach.map(|(low, high)| (low - by, high + by));
         (by >= 0.0 && self.min.is_finite() && self.max.is_finite()).then_some(self)
+    }
+
+    /// How many parts of equal variance would spread the variance as widely: `(sum v)^2 / sum v^2`,
+    /// 1 when one part makes all of it. `None` when nothing varies.
+    #[must_use]
+    pub fn effective_count(&self) -> Option<f64> {
+        let squares: f64 = self.shares.iter().map(|s| s * s).sum();
+        (squares > 0.0).then(|| 1.0 / squares)
     }
 
     /// The probability of a sum below `limit`, at most, whatever the parts known only by their
@@ -165,39 +170,6 @@ mod tests {
         assert_eq!(s.mean_min, s.mean_max);
         assert_eq!((s.below(0.0) * 1e6).round(), 8198.0);
         assert_eq!((s.above(1.0) * 1e6).round(), 159.0);
-    }
-
-    /// Equal spreads that always move together cancel in a difference and double in a sum. The part
-    /// known only by its limits stays outside: it moves the mean and nothing else.
-    #[test]
-    fn parts_that_move_together_cancel_or_double() {
-        let same = Correlation::new(3, &[(0, 1, 1.0)]).unwrap();
-        let sum = |sign: f64| {
-            let parts = [
-                normal(0.0, 0.02),
-                normal(0.0, sign * 0.02),
-                Part::Between {
-                    low: -0.1,
-                    high: 0.1,
-                },
-            ];
-            correlated_spread_sum(1.0, &parts, &same, 3.0).unwrap()
-        };
-        let difference = sum(-1.0);
-        assert_eq!(
-            (difference.sigma, difference.min, difference.max),
-            (0.0, 0.9, 1.1)
-        );
-        assert_eq!(difference.shares, [0.0; 3]);
-        assert_eq!((difference.below(0.9), difference.above(1.1)), (0.0, 0.0));
-        let sum = sum(1.0);
-        close(sum.sigma, 0.04);
-        close(sum.min, 0.78);
-        close(sum.shares[0], 0.5);
-        assert_eq!(
-            correlated_spread_sum(1.0, &[normal(0.0, 1.0)], &same, 3.0),
-            None
-        );
     }
 
     /// A part known by its limits moves the mean by its whole width and adds no variance: sigma
@@ -256,6 +228,19 @@ mod tests {
         for by in [-0.1, f64::NAN, f64::INFINITY] {
             assert_eq!(s.clone().drifting(by), None);
         }
+    }
+
+    /// Four equal variances count as 4 and one as 1. Of 0.36 and 0.64: `1 / (0.1296 + 0.4096)`.
+    #[test]
+    fn an_effective_count_shows_how_few_parts_matter() {
+        let count = |sigmas: &[f64]| {
+            let parts: Vec<Part> = sigmas.iter().map(|&s| normal(0.0, s)).collect();
+            spread_sum(0.0, &parts, 3.0).unwrap().effective_count()
+        };
+        close(count(&[0.1, -0.1, 0.1, 0.1]).unwrap(), 4.0);
+        close(count(&[0.0, 0.1, 0.0]).unwrap(), 1.0);
+        close(count(&[0.3, 0.4]).unwrap(), 1.0 / 0.5392);
+        assert_eq!(count(&[0.0, 0.0]), None);
     }
 
     #[test]

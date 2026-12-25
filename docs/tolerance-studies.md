@@ -67,53 +67,72 @@ independent of each other unless `shared_effects` says otherwise.
 
 ## Parts that vary together
 
-Two parts from one batch, or two bores machined in one setup, tend to be off to the same side.
-`shared_effects` lists groups of variables that vary together, with the `correlation` of every two of
-them: 1 always the same way, 0 independent, -1 always opposite ways.
+Two seats machined in one clamping tend to be off to the same side. A shared effect names such a cause,
+its standard deviation in mm and the variables it moves:
 
 ```json
-"shared_effects": [{"variables": ["A", "B"], "correlation": 0.5}]
+"shared_effects": [
+  {"name": "Same clamping", "sigma": 0.01, "acts_on": [{"variable": "Seat A"}, {"variable": "Seat B", "factor": 1}]}
+]
 ```
 
-For A - B with standard deviations of 0.02 and 0.01 mm, σ is 0.022361 mm when the two are independent
-and 0.017321 mm with this correlation: part of the variation cancels. In a sum it adds up instead. Two
-equal spreads with a correlation of 1 cancel completely in a difference and double in a sum.
+The effect is part of the spread given for each variable and not added to it, because a measured spread
+already contains it. For seat A with a σ of 0.02 mm and seat B with 0.01 mm:
 
+| σ of | independent | with the shared 0.01 mm |
+|---|---|---|
+| A - B | 0.0224 mm | 0.0173 mm, the shared part cancels |
+| A + B | 0.0224 mm | 0.0265 mm, the shared part counts twice |
+
+This is the same as a correlation of 0.5. Seats of equal spread that share all of it cancel completely in a
+difference and double in a sum.
+
+- `factor` (default 1) says how strongly the effect moves a variable. A negative one moves it the
+  opposite way.
+- In `variance_shares` the effect has a row of its own, named by `shared_effect`. A variable's row holds
+  what it varies by on its own. All rows are positive and add up to 1.
 - The worst case and `satisfied` stay as they are: each part may still be at its worst limit.
-- Each variable needs a `process` of kind `normal`. Other shapes are refused here, because they would
-  not keep their shape.
-- A pair may be in one group only. A pair in no group is independent.
-- Not every set of correlations can exist: three parts cannot all move against each other. Such a set
-  is refused.
-- `variance_shares` splits what two variables add together evenly between them. A share can then be
-  below 0: that variable takes back variation the others bring.
+- An effect larger than the spread of one of its variables is refused, also when only several effects
+  together are. Each variable needs a `process` of kind `normal`.
+- One dimension that appears twice in a chain is no shared effect: name the same variable in both terms.
 
-`tolerance.study.simulate` takes `shared_effects` too and draws these parts together.
+`tolerance.study.simulate` takes `shared_effects` too and draws each effect once an attempt.
 
-## Means that drift, and a planning factor
+`effective_count` says how many sources of equal variance would spread the dimension as widely: 4 for four
+equal parts, 1 when a single one makes all of it. It shows how concentrated the variance is. A high count does
+not prove that the result is normal.
 
-A tool wears and a machine is set up again, so the mean of a long run is not where a sample put it.
-`shift_share` on a normal process gives the mean a share of half the limits' width, 0 to 1: it may be
-anywhere within that share to each side of the middle, or of the given `mean`. The rest of the width is
-left to the spread around it. A measured `sigma` stays as given.
+## Means that drift
 
-Drifts add up as in a worst case and spreads statistically. For the housing of ±0.3 mm and the insert of
-±0.4 mm at 3σ, the gap's range reaches this far to each side of 0.4 mm:
+A tool wears and a machine is set up again, so the mean of a long run is not where a sample put it. `drift` on a
+normal process says how far the mean may move to each side, in mm. Nobody knows how often it is where, so drifts
+add up in full, as in the worst case, and only the spreads add up statistically.
 
-| `shift_share` of both | drift | 3σ | range |
+A drift of ±0.1 mm on the insert widens the gap's 3σ range from -0.1…0.9 to -0.2…1.0 mm. The share below 0 rises
+from 0.8 % to at most 3.6 %: each failure rate is the one with every mean at the worse end. `drift` in the reply
+is the drifts' part of `mean_min` and `mean_max`.
+
+`shift_share` is for a drift that is not known in mm. It gives the mean a share of half the limits' width, 0 to 1,
+and leaves only the rest to the spread. With the same share on both parts, the gap reaches this far to each side
+of 0.4 mm:
+
+| `shift_share` | drift | 3σ | together |
 |---|---|---|---|
-| 0 (default) | 0 | 0.5 mm | 0.5 mm |
+| 0 | 0 | 0.5 mm | 0.5 mm |
 | 0.5 | 0.35 mm | 0.25 mm | 0.6 mm |
 | 1 | 0.7 mm | 0 | 0.7 mm, the worst case |
 
-`drift` in the reply is this part of `mean_min` and `mean_max`. The failure rate on each side is the one
-with every mean at the worse end. `tolerance.study.simulate` refuses a drifting mean, because nobody knows
-how often it is where; give the shifted `mean` to try one.
+It cannot go with a measured `sigma`, which the limits do not divide; give `drift` instead. A `sigma` measured over
+a long run already contains the drift, so give none beside it. `tolerance.study.simulate` refuses a drifting mean;
+give the shifted `mean` to try one.
 
-`planning_factor` (1 to 10) is something else: a margin from experience. It adds a `planning` range to
-each dimension with a spread, `factor` times 3σ beyond the mean. Without drift, a factor of 1.5 turns the
-0.5 mm above into an `allowance` of 0.75 mm. The factor widens neither the drift nor `spread`, and no failure
-rate reads it.
+## A planning factor
+
+`planning_factor` (1 to 10) is a margin from experience, not a statement about parts. It adds a `planning` range to
+each dimension with a spread, that many times 3σ beyond the mean. For the gap, a factor of 1.5 turns 0.5 mm into an
+`allowance` of 0.75 mm, from -0.35 to 1.15 mm. That is wider than the worst case of -0.3 to 1.1 mm, so
+`wider_than_worst_case` is true and the worst case is the better number. No failure rate reads the factor, and it
+does not widen a drift.
 
 ## Simulating assemblies
 

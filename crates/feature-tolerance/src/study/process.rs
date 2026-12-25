@@ -4,11 +4,10 @@
 //! the other: a process may be off centre, or wider than its limits. A process whose numbers are
 //! left out is filled in from the limits, and its [`Spread`] says so.
 
-use cad_geom::process_drift;
 use cad_geom::process_spread::ProcessKind;
 use thiserror::Error;
 
-use super::{Range, Variable};
+use super::{Drift, Range, Variable};
 
 /// Standard deviations a normal process fits between its mean and either limit when nobody says.
 const DEFAULT_LEVEL: f64 = 3.0;
@@ -73,10 +72,14 @@ pub enum ProcessRefusal {
     Sigma,
     #[error("`sigma_level` must be above 0 and at most {MAX_LEVEL}")]
     Level,
+    #[error("`drift` must be finite and >= 0")]
+    Drift,
     #[error("`shift_share` must be from 0 to 1")]
     ShiftShare,
-    #[error("`shift_share` needs a process of kind `normal`")]
-    ShiftWithoutNormal,
+    #[error("`shift_share` divides the limits between drift and spread and cannot go with a measured `sigma`: give `drift` in mm instead")]
+    ShareOfMeasured,
+    #[error("a drifting mean needs a process of kind `normal`")]
+    DriftWithoutNormal,
     #[error("`min` and `max` must be finite")]
     Ends,
     #[error("`min` ({min}) must be <= `max` ({max})")]
@@ -104,11 +107,8 @@ pub struct Spread {
 impl Variable {
     /// The process in numbers, `None` when only the limits are known.
     pub fn spread(&self) -> Result<Option<Spread>, ProcessRefusal> {
-        if !(0.0..=1.0).contains(&self.shift_share) {
-            return Err(ProcessRefusal::ShiftShare);
-        }
-        if self.shift_share > 0.0 && !matches!(self.process, Process::Normal { .. }) {
-            return Err(ProcessRefusal::ShiftWithoutNormal);
+        if self.drift != Drift::None && !matches!(self.process, Process::Normal { .. }) {
+            return Err(ProcessRefusal::DriftWithoutNormal);
         }
         let limits = Range { min: self.nominal + self.limits.lower, max: self.nominal + self.limits.upper };
         let spread = match self.process {
@@ -117,7 +117,10 @@ impl Variable {
                 if mean.is_some_and(|m| !m.is_finite()) {
                     return Err(ProcessRefusal::Mean);
                 }
-                let split = process_drift::split(0.5 * (self.limits.upper - self.limits.lower), self.shift_share).ok_or(ProcessRefusal::Overflow)?;
+                if matches!((self.drift, spread), (Drift::Share(_), NormalSpread::Sigma(_))) {
+                    return Err(ProcessRefusal::ShareOfMeasured);
+                }
+                let split = self.drift.split(0.5 * (self.limits.upper - self.limits.lower))?;
                 let sigma = match spread {
                     NormalSpread::Sigma(sigma) if sigma.is_finite() && sigma >= 0.0 => sigma,
                     NormalSpread::Sigma(_) => return Err(ProcessRefusal::Sigma),
@@ -132,7 +135,7 @@ impl Variable {
                     drift: split.mean,
                     sigma,
                     ends: None,
-                    from_limits: mean.is_none() || matches!(spread, NormalSpread::Level(_)) || split.mean > 0.0,
+                    from_limits: mean.is_none() || matches!(spread, NormalSpread::Level(_)),
                 }
             }
             Process::Bounded { shape, min, max } => {

@@ -48,9 +48,13 @@ pub enum StudyProcessInput {
         #[serde(default)]
         #[schemars(schema_with = "super::tolerance_stack::sigma_schema")]
         sigma_level: Option<f64>,
-        /// The mean may drift over time by this share of half the limits' width to each side, 0 to 1.
-        /// The rest of that width is left to the spread; a given `sigma` stays. Default: 0. A
-        /// drifting mean is evaluated at its worst and cannot be simulated.
+        /// The mean may move this far to each side, in mm. Default: 0. The spread stays, and drifts add
+        /// up in full. A drifting mean cannot be simulated.
+        #[serde(default)]
+        #[schemars(range(min = 0.0))]
+        drift: Option<f64>,
+        /// The mean may move by this share of half the limits' width to each side, 0 to 1, and only
+        /// the rest of that width is left to the spread. Cannot be combined with `drift` or `sigma`.
         #[serde(default)]
         #[schemars(range(min = 0.0, max = 1.0))]
         shift_share: Option<f64>,
@@ -127,18 +131,32 @@ pub struct StudyClosingInput {
     pub requirement: Option<StudyRequirement>,
 }
 
-/// Variables that vary together because one cause moves them all, such as parts from one batch. It
-/// changes how closing dimensions spread, never their worst case.
+/// A cause that several variables share, such as parts made in the same clamping. It is part of the
+/// spread given for each variable and not added to it. It never changes the worst case.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StudySharedEffectInput {
-    /// The names of 2 or more variables, each with a `process` of kind `normal`.
-    #[schemars(length(min = 2))]
-    pub variables: Vec<String>,
-    /// The correlation of every two of them. 1: always off to the same side by as many standard
-    /// deviations. 0: independent. -1: always opposite.
-    #[schemars(range(min = -1.0, max = 1.0))]
-    pub correlation: f64,
+    /// Unique name of this effect (at most 200 characters).
+    pub name: String,
+    /// Its standard deviation in mm.
+    #[schemars(range(min = 0.0))]
+    pub sigma: f64,
+    /// The variables it moves, each with a `process` of kind `normal`.
+    #[schemars(length(min = 1))]
+    pub acts_on: Vec<StudyActsOnInput>,
+}
+
+/// How strongly a shared effect moves one variable.
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct StudyActsOnInput {
+    /// The name of one of the study's variables.
+    pub variable: String,
+    /// How far the variable moves for each mm of the effect. Default: 1. Below 0 it moves the
+    /// opposite way. Must be finite and non-zero. The effect's `sigma` times this may not exceed the
+    /// variable's own standard deviation.
+    #[serde(default)]
+    pub factor: Option<f64>,
 }
 
 /// `tolerance.study.evaluate`: nominal value and worst case of closing dimensions, checked against
@@ -150,8 +168,8 @@ pub struct ToleranceStudyParams {
     pub variables: Vec<StudyVariableInput>,
     /// 1 to 64 dimensions to evaluate.
     pub closing_dimensions: Vec<StudyClosingInput>,
-    /// Up to 1024 groups of variables that vary together, no pair in two of them. Default: all
-    /// variables are independent.
+    /// What variables vary by together. Default: nothing; all are independent of each other. At most
+    /// 256 variables and shared effects together.
     #[serde(default)]
     pub shared_effects: Vec<StudySharedEffectInput>,
     /// Adds a `planning` range to each closing dimension with a spread: `range_sigmas` standard
@@ -263,14 +281,17 @@ pub struct StudyProcessReport {
     pub from_limits: bool,
 }
 
-/// A variable's share of a closing dimension's variance.
+/// The share of a closing dimension's variance that a variable or a shared effect makes.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct StudyVarianceShare {
-    /// The variable's name.
-    pub variable: String,
-    /// All shares add up to 1, or are 0 when nothing varies. What two variables add together is
-    /// split evenly between them, so with `shared_effects` a share can be below 0: the variable
-    /// takes back variation the others bring. Without them each is 0 to 1.
+    /// The variable's name. What it shares with others is not in its share but in the effect's.
+    /// Absent in the row of a shared effect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub variable: Option<String>,
+    /// The shared effect's name. Absent in the row of a variable.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_effect: Option<String>,
+    /// 0 to 1. All shares add up to 1, or are 0 when nothing varies.
     pub share: f64,
 }
 
@@ -309,8 +330,14 @@ pub struct StudySpreadReport {
     pub all_normal: bool,
     /// The variables without a process.
     pub limits_only: Vec<String>,
-    /// What each variable with a process adds to the variance, in the equation's order.
+    /// What each variable with a process adds to the variance, in the equation's order, then what each
+    /// shared effect on one of them adds.
     pub variance_shares: Vec<StudyVarianceShare>,
+    /// How many sources of equal variance would spread it as widely: 1 when a single one makes all of
+    /// it. It says how concentrated the variance is, not that the sum is normal. Absent when nothing
+    /// varies.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_count: Option<f64>,
     /// Expected failures; with `limits_only` variables or drift the most there can be. Absent without a
     /// requirement.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -329,6 +356,8 @@ pub struct StudyPlanningReport {
     pub min: f64,
     /// `mean_max` plus the allowance, in mm.
     pub max: f64,
+    /// Whether this range is wider than the worst case, which is then the better number to plan with.
+    pub wider_than_worst_case: bool,
 }
 
 /// One evaluated closing dimension.

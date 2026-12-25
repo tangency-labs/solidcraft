@@ -48,7 +48,8 @@ fn tolerance_study_replies_with_its_schema() {
     for i in 0..2 {
         together["variables"][i]["process"] = json!({"kind": "normal"});
     }
-    together["shared_effects"] = json!([{"variables": ["Bore", "Pin"], "correlation": 0.5}]);
+    together["shared_effects"] = json!([{"name": "Setup", "sigma": 0.002, "acts_on": [{"variable": "Bore"}, {"variable": "Pin", "factor": -1}]}]);
+    together["variables"][0]["process"]["drift"] = json!(0.001);
     together["variables"][1]["process"]["shift_share"] = json!(0.25);
     together["planning_factor"] = json!(1.5);
     let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &together).unwrap();
