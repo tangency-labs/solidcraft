@@ -278,10 +278,9 @@ fn a_wall_ends_askew(body: &Body, face: usize, plane: &Plane, along: f64) -> Res
         if !sides.iter().any(|f| walls.contains(f)) || !sides.iter().any(|&f| askew(f)) {
             continue;
         }
-        let record = body.record();
-        let ends = record.edges.get(e).map(|e| e.vertices.iter()).into_iter().flatten();
-        let mut points: Vec<Vec3> = ends.filter_map(|&v| record.vertices.get(v as usize)).map(|v| Vec3::from(v.point)).collect();
-        points.extend(unless_stopped(crate::curvature_comb::edge_middle(body, e))?.flatten());
+        // The whole edge counts: on a round wall beside a corner of two chamfers it is lowest at
+        // neither end.
+        let Some(points) = body.edge_curve(e).and_then(|c| c.extremes(way)) else { return Ok(true) };
         let Some(&first) = points.first() else { return Ok(true) };
         // how far on its way the face is at each point
         let on = |p: &Vec3| plane.height(*p) * along.signum();

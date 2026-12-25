@@ -1,9 +1,11 @@
 //! Where a curve, seen along a direction, turns back on itself (not upstream): the parameters
-//! where a curve projected along that direction onto a surface crosses the surface's outline.
+//! where a curve projected along that direction onto a surface crosses the surface's outline. And
+//! where it stops running up or down a direction, which bounds how far it reaches that way.
 //!
 //! | Rust            | Upstream |
 //! |-----------------|----------|
 //! | [`folds_along`] | (none)   |
+//! | [`turns_along`] | (none)   |
 //!
 //! A spline's turns are isolated on Bernstein coefficients with
 //! [`super::tangent_edge::bernstein_roots`], which is why this is a query and not part of
@@ -79,16 +81,7 @@ pub fn folds_along(curve: &CurveEval, [a, b]: [f64; 2], direction: Vec3) -> Opti
             for e in [u, v] {
                 // The part along `e`: -rx (x·e) sin t + ry (y·e) cos t.
                 let (sin, cos) = (-radii[0] * axes.x.dot(e), radii[1] * axes.y.dot(e));
-                if sin == 0.0 && cos == 0.0 {
-                    continue;
-                }
-                let first = det::atan2(-cos, sin);
-                let pi = std::f64::consts::PI;
-                let mut t = first + pi * ((a - first) / pi).floor();
-                while t < b {
-                    roots.push(t);
-                    t += pi;
-                }
+                conic_turn_roots([sin, cos], [a, b], &mut roots);
             }
         }
         CurveEval::Spline(spline) => spline_turn_roots(spline, [a, b], [u, v], &mut roots)?,
@@ -109,6 +102,104 @@ pub fn folds_along(curve: &CurveEval, [a, b]: [f64; 2], direction: Vec3) -> Opti
     Some(out)
 }
 
+/// Parameters inside `[a, b]` that hold every place where `curve` stops running up `direction`
+/// and starts running down it, or the other way: with the two ends, the curve's least and
+/// greatest reach along `direction` over the interval are among its points there.
+///
+/// A conic's derivative along the direction is `A sin t + B cos t`, zero at `atan2(-B, A) + kπ`. A
+/// spline's is isolated on each knot span's Bézier piece as [`folds_along`] does it, and the knots
+/// between the pieces are given too, where the curve may have a corner, as a polyline's corners
+/// are. A piece that stays level within rounding has none. Ascending. `None` when they are not
+/// known: an interval or a direction that is not finite and nonzero, a traced intersection (its
+/// tangent is not held), a conic over more than 64 half turns, or a spline whose roots could not
+/// all be isolated.
+pub fn turns_along(curve: &CurveEval, [a, b]: [f64; 2], direction: Vec3) -> Option<Vec<f64>> {
+    let d = direction.normalized()?;
+    if !(a.is_finite() && b.is_finite() && a <= b) {
+        return None;
+    }
+    let mut out = Vec::new();
+    match curve {
+        CurveEval::Line { .. } => {}
+        CurveEval::Polyline(points) => out.extend((0..points.len()).map(|i| i as f64)),
+        CurveEval::Conic { axes, radii } => {
+            if (b - a) / std::f64::consts::PI > FOLD_HALF_TURNS {
+                return None;
+            }
+            conic_turn_roots(
+                [-radii[0] * axes.x.dot(d), radii[1] * axes.y.dot(d)],
+                [a, b],
+                &mut out,
+            );
+        }
+        CurveEval::Spline(spline) => {
+            let cuts = knot_cuts(spline, [a, b])?;
+            for w in cuts.windows(2) {
+                let &[s0, s1] = w else { continue };
+                let poles = spline.bezier(s0, s1)?;
+                let weights: Vec<f64> = poles.iter().map(|(p, _)| p[3]).collect();
+                let along: Vec<f64> = poles
+                    .iter()
+                    .map(|(p, _)| p[0] * d.x + p[1] * d.y + p[2] * d.z)
+                    .collect();
+                let (part, size) = turn_numerator(&along, &weights);
+                // Against the size of the reach itself: a piece that lies level has only rounding.
+                let largest = |c: &[f64]| c.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
+                let size = size.max(largest(&along) * largest(&weights));
+                if !size.is_finite() || part.iter().any(|c| !c.is_finite()) {
+                    return None;
+                }
+                let mut work = MAX_SUBDIVISIONS;
+                if part.iter().any(|c| c.abs() > ROUNDING * size)
+                    && !bernstein_roots(&part, s0, s1, MAX_DEPTH, &mut work, &mut out)
+                {
+                    return None;
+                }
+            }
+            out.extend(cuts);
+        }
+        CurveEval::Intersection(_) => return None,
+    }
+    out.retain(|t| *t > a && *t < b);
+    out.sort_by(f64::total_cmp);
+    out.dedup();
+    Some(out)
+}
+
+/// The roots of `sin · sin t + cos · cos t` from the last one at or before `a` up to `b`; none
+/// where both are zero.
+fn conic_turn_roots([sin, cos]: [f64; 2], [a, b]: [f64; 2], out: &mut Vec<f64>) {
+    if sin == 0.0 && cos == 0.0 {
+        return;
+    }
+    let first = det::atan2(-cos, sin);
+    let pi = std::f64::consts::PI;
+    let mut t = first + pi * ((a - first) / pi).floor();
+    while t < b {
+        out.push(t);
+        t += pi;
+    }
+}
+
+/// `[a, b]` within the knots of `spline`, cut at every knot between: rising, of two at least, or
+/// empty where the interval has no length there. `None` for a spline without its knots.
+fn knot_cuts(spline: &EvalCurve, [a, b]: [f64; 2]) -> Option<Vec<f64>> {
+    let knots = spline.knots();
+    let (lo, hi) = (
+        *knots.get(spline.degree())?,
+        *knots.get(spline.ctrl().len())?,
+    );
+    let (a, b) = (a.max(lo), b.min(hi));
+    if !(a < b) {
+        return Some(Vec::new());
+    }
+    let mut cuts = vec![a];
+    cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
+    cuts.push(b);
+    cuts.dedup();
+    Some(cuts)
+}
+
 /// The roots, on each knot span of `spline` inside `[a, b]`, of the part of its derivative
 /// along `dirs[0]` and along `dirs[1]` ([`folds_along`]): where each changes sign, isolated on
 /// the Bernstein coefficients of the span's Bézier piece. A part whose coefficients all lie
@@ -122,24 +213,8 @@ fn spline_turn_roots(
     dirs: [Vec3; 2],
     out: &mut Vec<f64>,
 ) -> Option<()> {
-    let knots = spline.knots();
-    let (lo, hi) = (
-        *knots.get(spline.degree())?,
-        *knots.get(spline.ctrl().len())?,
-    );
-    let (a, b) = (a.max(lo), b.min(hi));
-    if !(a < b) {
-        return Some(());
-    }
-    let mut cuts = vec![a];
-    cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
-    cuts.push(b);
-    cuts.dedup();
-    for w in cuts.windows(2) {
+    for w in knot_cuts(spline, [a, b])?.windows(2) {
         let &[s0, s1] = w else { continue };
-        if !(s0 < s1) {
-            continue;
-        }
         let mut work = MAX_SUBDIVISIONS;
         let poles = spline.bezier(s0, s1)?;
         let weights: Vec<f64> = poles.iter().map(|(p, _)| p[3]).collect();
@@ -281,6 +356,60 @@ mod tests {
         assert!(folds_along(&line, [0., 1.], Vec3::new(1., 0., 0.))
             .unwrap()
             .is_empty());
+    }
+
+    /// How far a curve reaches along a direction: a circle of radius 20 stops running along y at
+    /// (0, ±20). The rational quarter circle from (√2, √2) through (2, 0) to (√2, -√2) is furthest
+    /// along x at (2, 0), and stops nowhere along y. A quarter circle leaned over by 45° about y
+    /// lies level along the way square to its plane, though its coordinates there are rounded. The
+    /// corners of a polyline are given.
+    #[test]
+    fn a_curve_reaches_furthest_at_its_turns_or_ends() {
+        let circle = CurveEval::new(&Curve::Circle {
+            frame: Frame {
+                origin: [0.; 3],
+                x_axis: [1., 0., 0.],
+                y_axis: [0., 1., 0.],
+            },
+            radius: 20.,
+        })
+        .unwrap();
+        let y = Vec3::new(0., 3., 0.);
+        let turns = turns_along(&circle, [0., TAU], y).unwrap();
+        assert_eq!(turns.len(), 2, "{turns:?}");
+        for (t, at) in turns.iter().zip([20., -20.]) {
+            let p = circle.point(*t).unwrap();
+            assert!(close(p, Vec3::new(0., at, 0.), 1e-12), "{p:?}");
+        }
+        let (w, r) = (std::f64::consts::FRAC_1_SQRT_2, std::f64::consts::SQRT_2);
+        let knots = vec![0., 0., 0., 1., 1., 1.];
+        // The tangents at the two ends meet at (2√2, 0).
+        let quarter = CurveEval::new(&Curve::RationalSpline {
+            knots: knots.clone(),
+            homogeneous: vec![[r, r, 0., 1.], [2. * r * w, 0., 0., w], [r, -r, 0., 1.]],
+        })
+        .unwrap();
+        let turns = turns_along(&quarter, [0., 1.], Vec3::new(1., 0., 0.)).unwrap();
+        assert_eq!(turns.len(), 1, "{turns:?}");
+        let p = quarter.point(turns[0]).unwrap();
+        assert!(close(p, Vec3::new(2., 0., 0.), 1e-9), "{p:?}");
+        assert!(turns_along(&quarter, [0., 1.], y).unwrap().is_empty());
+        let lean = |[x, y, z, w]: [f64; 4]| [x * r / 2. + z, y, x * r / 2. + 7. * w - z, w];
+        let leaned = CurveEval::new(&Curve::RationalSpline {
+            knots,
+            homogeneous: [[r, r, 0., 1.], [2. * r * w, 0., 0., w], [r, -r, 0., 1.]]
+                .map(lean)
+                .to_vec(),
+        })
+        .unwrap();
+        let level = turns_along(&leaned, [0., 1.], Vec3::new(1., 0., -1.)).unwrap();
+        assert!(level.is_empty(), "{level:?}");
+        let corners = CurveEval::new(&Curve::Polyline {
+            points: vec![[0.; 3], [1., 5., 0.], [2., 0., 0.]],
+        })
+        .unwrap();
+        assert_eq!(turns_along(&corners, [0., 2.], y).unwrap(), [1.]);
+        assert!(turns_along(&circle, [0., TAU], Vec3::ZERO).is_none());
     }
 
     /// Two turns closer than any sampling would part: the cubic

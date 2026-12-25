@@ -723,6 +723,37 @@ fn a_cavitys_floor_moved_up_past_a_chamfers_edge_ends_on_the_chamfer() {
     }
 }
 
+/// #39890: a round cavity beside a corner where two chamfers meet, opened by both. The edge the
+/// chamfers cut on its wall is lowest between its ends, so its floor can pass that place and still
+/// be under both ends and the middle. The floor moved short of the edge is the block drawn with the
+/// higher floor; moved past its lowest point it is that too, or refused, with no wedge left outside
+/// the chamfers.
+#[test]
+fn a_round_cavitys_floor_moved_past_the_lowest_point_of_its_edge_leaves_no_wedge() {
+    let (x, y, z) = (53.679, 28.6171, 30.4274);
+    let (axis, r, floor) = (Vec3::new(4.9337, 4.8723, 0.0), 4.5848, 22.3589);
+    let rim = [Vec3::new(x / 2.0, 0.0, z), Vec3::new(0.0, y / 2.0, z), Vec3::new(x / 2.0, y, z), Vec3::new(x, y / 2.0, z)];
+    let block = crate::chamfer(&box_solid(Vec3::ZERO, Vec3::new(x, y, z)).unwrap(), &rim, 7.0351).unwrap();
+    let hollow = box_solid(Vec3::new(32.2074, 17.1703, 1.5), Vec3::new(36.2074, 21.1703, 4.5)).unwrap();
+    let block = boolean(&block, &hollow, BoolOp::Cut).unwrap().unwrap();
+    let drawn = |from: f64| {
+        let cavity = crate::cylinder(axis + Vec3::Z * from, Vec3::Z, r, 31.4274 - from).unwrap();
+        boolean(&block, &cavity, BoolOp::Cut).unwrap().unwrap()
+    };
+    let volume = |b: &Body| b.measured_volume().unwrap();
+    let b = drawn(floor);
+    assert_eq!(b.shell_count(), 2);
+    let moved = |by: f64| crate::offset_faces(&b, &[Vec3::new(6.9969, 7.1647, floor)], by);
+    let short = volume(&moved(1.0).unwrap());
+    assert!((short - volume(&drawn(floor + 1.0))).abs() < 1e-6, "{short}");
+    let want = volume(&drawn(floor + 1.8209));
+    assert!((want - 42903.3181).abs() < 1e-3, "{want}");
+    match moved(1.8209) {
+        Ok(past) => assert!((volume(&past) - want).abs() < 1e-6, "{} not {want}", volume(&past)),
+        Err(e) => assert!(e.to_string().contains("the face can't be moved by this amount"), "{e}"),
+    }
+}
+
 /// #36367: a boss's top moved down onto the block leaves the block, and one moved out through a
 /// plate over it is one body with the plate where they meet.
 #[test]
