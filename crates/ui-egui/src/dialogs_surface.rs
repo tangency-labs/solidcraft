@@ -1510,7 +1510,7 @@ fn boundary_loop_shape(join: bool, inputs: &[SelInput]) -> bool {
 /// to the other). A saved value on two curves at Position stays in view. A network takes none.
 fn boundary_shows_fullness(join: bool, inputs: &[SelInput], continuity: Continuity, crown: f64) -> bool {
     let picks = items(inputs, 0);
-    let mut named = picks.iter().filter_map(pick_sketch).flatten();
+    let mut named = picks.iter().filter_map(pick_sketch);
     let one_sketch = named.next().is_none_or(|first| named.all(|k| k == first));
     boundary_loop_shape(join, inputs) && one_sketch && (picks.len() > 2 || continuity != Continuity::G0 || crown != 0.0)
 }

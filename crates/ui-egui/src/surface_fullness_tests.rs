@@ -224,7 +224,7 @@ fn boundary_fullness_makes_a_dome_and_goes_back_to_flat() {
     ok(&mut h);
     assert_eq!(saved(&h).1, [0.3]);
     let [area, low, high] = size(&h);
-    assert!(area > 1500.0 && high - low > 10.0, "{area} {low} {high}");
+    assert!((high - 21.209).abs() < 0.01 && low.abs() < 0.01 && (area - 1912.53).abs() < 0.1, "{area} {low} {high}");
     let name = h.app.session.doc.features.last().unwrap().name.clone();
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
