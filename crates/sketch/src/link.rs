@@ -45,6 +45,24 @@ impl SurfaceDirection {
     }
 }
 
+/// The side of its source curve a [`LinkSource::FaceOffset`] goes to, seen along the curve's
+/// direction with the normal of the face's surface pointing up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaceOffsetSide {
+    Left,
+    Right,
+}
+
+/// The side a [`LinkSource::FaceOffset`] keeps, with the face point it was picked by. An older
+/// version that picks another point leaves this as it was, so it counts only while the link still
+/// has that point.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PickedSide {
+    pub side: FaceOffsetSide,
+    pub at: Vec3,
+}
+
 /// How a [`LinkSource::FaceOffset`] measures its distance (#34047).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -184,9 +202,11 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994). `whole`: a curve that runs on round the face is kept or
-    /// left out whole, not cut to the side the projection meets first (a design saved by 0.69.0
-    /// or before, whose line across a whole cylinder is a closed ring and stays one).
+    /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
+    /// goes on along the face's surface continued until the curve ends (#34823); without, it
+    /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
+    /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
     OnSurface {
         sketch: u64,
         curve: String,
@@ -194,6 +214,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_edge: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         whole: bool,
     },
@@ -209,10 +231,14 @@ pub enum LinkSource {
     /// on the side of `from` that `at` is on: `from` is an `Edge` of that face or a `SketchCurve`
     /// lying on it. Fitted within `tolerance` mm (none: [`FACE_OFFSET_TOLERANCE`]). 3D curves.
     /// `flip`: from a `SketchCurve`, to the other side of it than `at` (an edge's offset always
-    /// goes into the face). `distance_expr`: the expression `distance` was typed as, when it
-    /// names a parameter (#34047): the document evaluates it into `distance` before the link is
-    /// refreshed (`Document::apply_text_values`), as a text's. `measure`: along the face (the
-    /// default) or in a straight line.
+    /// goes into the face).
+    /// `side`: from a `SketchCurve`, the side of it that `at` was on when it was picked. The
+    /// offset stays on that side when the curve moves past `at` (#37146). None, or kept for
+    /// another point than `at`: the side `at` is on now, as in a design saved before `side` was.
+    /// `distance_expr`: the expression `distance` was typed as, when it names a parameter (#34047):
+    /// the document evaluates it into `distance` before the link is refreshed
+    /// (`Document::apply_text_values`), as a text's. It never says the side: 0 or less is refused.
+    /// `measure`: along the face (the default) or in a straight line.
     FaceOffset {
         body: String,
         at: Vec3,
@@ -222,6 +248,8 @@ pub enum LinkSource {
         tolerance: Option<f64>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        side: Option<PickedSide>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         distance_expr: Option<String>,
         #[serde(default, skip_serializing_if = "FaceOffsetMeasure::is_surface")]

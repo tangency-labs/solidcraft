@@ -1128,6 +1128,7 @@ fn body_pattern_measure_isolates_edits_nesting_placements_saved_and_nonrigid_cop
             copy_frames: Vec::new(),
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
             body_features: Vec::new(),
         };
         doc.add_feature(move_copy, None).unwrap();
@@ -9868,6 +9869,7 @@ fn pinned_sketch_under_face_offset_is_not_read_through_its_live_component() {
         distance: 2.0,
         tolerance: None,
         flip: false,
+        side: None,
         distance_expr: None,
         measure: Default::default(),
     };
@@ -10616,6 +10618,7 @@ fn parallel_pattern_mirror_fillet_scale_move_and_cut_are_deterministic() {
             copy_frames: vec![frame, frame],
             carry: Vec::new(),
             leave: Vec::new(),
+            follows_bodies: None,
         },
         None,
     )
@@ -12328,6 +12331,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 copy_frames: Vec::new(),
                 carry: Vec::new(),
                 leave: Vec::new(),
+                follows_bodies: None,
             },
             Some("ArmCopy"),
         )
@@ -13251,6 +13255,7 @@ fn planar_surface_sweep_rail_in_moved_component_recomputes_and_matches_fresh() {
                 spline_as_samples: false,
                 stays_surface: true,
                 whole_curves: false,
+                edge_path_stays: false,
             },
             None,
         )
@@ -17763,6 +17768,7 @@ fn moving_one_body_does_not_read_every_earlier_state() {
                     copy_frames: Vec::new(),
                     carry: Vec::new(),
                     leave: Vec::new(),
+                    follows_bodies: None,
                 },
                 None,
             )
@@ -17804,6 +17810,7 @@ fn counted_states_are_states_the_cache_already_holds_weakly() {
         copy_frames: Vec::new(),
         carry: Vec::new(),
         leave: Vec::new(),
+        follows_bodies: None,
     };
     let all_noted = |model: &Model, when: &str| {
         let (live, missing) = model.held_states_not_noted();

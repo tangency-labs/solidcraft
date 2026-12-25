@@ -105,7 +105,7 @@ fn helix(s: &mut Session, p: &Value) -> Result<Value> {
             (one_link(s, cmd, LinkKind::Include, src)?, r)
         }
         Some(link) => {
-            let (made, report, _) = relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), report)?;
+            let (made, report, _) = relink(s, cmd, &link, src, |old| matches!(old, LinkSource::Helix { .. }), |st, _, src| report(st, src))?;
             (made, report)
         }
     };

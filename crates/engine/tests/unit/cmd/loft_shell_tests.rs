@@ -65,6 +65,15 @@ fn a_loft_from_an_octagon_to_a_circle_still_shells() {
     shells_to(&[(Polygon(8, 10.0), Circle(9.0), 25.0, 0.4, false, 677.2039), (Polygon(8, 10.0), Circle(8.6), 25.0, 0.36, false, 600.369)]);
 }
 
+/// 0.69.0 and 0.71.0 build this wall, with this volume. The quick try leaves a gap open at a corner
+/// between two sides, and the full try after it closes it (#38609, #39354).
+#[test]
+fn a_wall_whose_corner_only_the_full_try_closes_shells() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        shells_to(&[(Polygon(6, 10.0), Circle(5.0), 8.0, 2.0, true, 678.6997)]);
+    });
+}
+
 /// Shells the loft from the first section to the second, `height` above it, to a wall inside it,
 /// open at the top and, where asked, at the bottom, and compares the volume.
 fn shells_to(cases: &[(Section, Section, f64, f64, bool, f64)]) {

@@ -8,3 +8,7 @@
 //! says, and they keep their ids by their order, as they did, until the sketch or the link is changed.
 //! Nothing is rewritten. The last release warns about the newer format number, opens what it can
 //! read and keeps the rest; it gives ids by the order of the curves.
+//!
+//! The `side` such a link keeps (`sketch-link-face-offset-side.rs`) is told on the face the link picks.
+//! On a face joined smoothly to that one it is the same side of the source, so one `side` stands for a
+//! source that runs over several faces, or that has moved onto another of them.

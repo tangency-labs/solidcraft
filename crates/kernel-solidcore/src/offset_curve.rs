@@ -34,11 +34,13 @@
 //! touches the faces and is left out ([`Region::touches`]). A source curve that runs over several
 //! joined faces is parted at the edges between them (the kernel's `part_on_face`), each part offset
 //! from its own face, all to one side of the curve: the side the point picked is on is told at the
-//! part nearest it and carried from part to part ([`part_sides`]). A face with no smooth neighbour is
-//! offset exactly as before.
+//! part nearest it and carried from part to part ([`part_sides`]). A side asked for by name (left or
+//! right of the curve, #37146) is told on the face picked, and is the same side of the curve on every
+//! joined face ([`turned_parts`]). A face with no smooth neighbour is offset exactly as before.
 
 use std::cell::OnceCell;
-use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -71,6 +73,8 @@ const SQUARELY: f64 = 1e-8;
 pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
 pub use solidcraft_kernel_api::op_values::{FaceOffset, OffsetPiece};
+
+use solidcraft_kernel_api::op_values::{CurveSide, OffsetToward};
 
 pub use solidcraft_kernel_api::op_values::OffsetMeasure;
 
@@ -616,18 +620,22 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
 /// smooth edge, and an edge's offset is that edge's, not its tangent chain's. For a caller that
 /// lays something on the face picked (a row of spots along one edge of it).
 pub fn offset_on_face_alone(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward, tolerance, false, OffsetMeasure::Surface, false)
+    offset(body, face, from, distance, toward.into(), tolerance, false, OffsetMeasure::Surface, false)
 }
 
-/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`
-/// (the side point stays where it was picked; the offset goes the other way). From a face's edge
-/// the offset always goes into the face, so `flip` is refused there.
+/// [`offset_on_face`], to the side of curves lying on the face that `toward` gives (the side a
+/// point is on, or a side named by the curves' own direction), or to the other side when `flip`
+/// (`toward` stays what was picked; the offset goes the other way). From a face's edge the offset
+/// always goes into the face, so `toward` is not read and `flip` is refused there.
+///
+/// Where the curves run on over faces joined smoothly to `face`, a named side is seen on `face`
+/// and is the same side of the curves on every one of them.
 pub fn offset_on_face_to(
     body: &Body,
     face: usize,
     from: OffsetFrom<'_>,
     distance: f64,
-    toward: Vec3,
+    toward: impl Into<OffsetToward>,
     tolerance: f64,
     flip: bool,
 ) -> Result<FaceOffset> {
@@ -646,12 +654,12 @@ pub fn offset_on_face_measured(
     face: usize,
     from: OffsetFrom<'_>,
     distance: f64,
-    toward: Vec3,
+    toward: impl Into<OffsetToward>,
     tolerance: f64,
     flip: bool,
     measure: OffsetMeasure,
 ) -> Result<FaceOffset> {
-    offset(body, face, from, distance, toward, tolerance, flip, measure, true)
+    offset(body, face, from, distance, toward.into(), tolerance, flip, measure, true)
 }
 
 /// The offset of the edge `edge` of face `face` of `body` into the face by `distance` (mm, > 0)
@@ -697,7 +705,7 @@ fn offset(
     face: usize,
     from: OffsetFrom<'_>,
     distance: f64,
-    toward: Vec3,
+    toward: OffsetToward,
     tolerance: f64,
     flip: bool,
     measure: OffsetMeasure,
@@ -787,6 +795,7 @@ fn offset(
     let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
     let sheet = on.sheet(body, face)?;
     let mut edge_at = None;
+    let mut asked = None;
     let mut pick = OffsetPiece::Face(face);
     // whether some of the source is the edge picked or lies on the face picked
     let edges = matches!(from, OffsetFrom::Edge(_));
@@ -906,11 +915,29 @@ fn offset(
             // a part of a curve that runs on across a smooth edge (a part on a joined face, or one of
             // its parts on this face) that cannot be sided is left out; curves wholly on this face
             // are sided or refused as before
-            let sides = part_sides(&region, curves, &parts, face, sheet.record(), toward, distance, size, &mut warnings)?;
+            let turned = turned_parts(&region, face, &parts);
+            let sides = match toward {
+                OffsetToward::Point(point) => {
+                    let sides = part_sides(&region, curves, &parts, face, sheet.record(), point, distance, size, &mut warnings)?;
+                    asked = one_side(&sides, &turned);
+                    sides
+                }
+                OffsetToward::Side(side) => {
+                    asked = Some(side);
+                    if turned.contains(&None) {
+                        let e = "the side of the curve there could not be told from the face picked";
+                        warnings.push(left_out(&KernelError::Invalid(e.into())));
+                    }
+                    turned.iter().map(|turned| turned.map(|turned| seen(side, turned))).collect()
+                }
+            };
             let mut out = Vec::new();
             for (part, side) in parts.iter().zip(sides) {
                 let (Some(side), Some((curve, _)), Some(along)) = (side, curves.get(part.curve), alongs.get(part.curve)) else { continue };
-                let side = if flip { other_side(side) } else { side };
+                let side = match (flip, side) {
+                    (false, CurveSide::Left) | (true, CurveSide::Right) => OffsetSide::Left,
+                    (false, CurveSide::Right) | (true, CurveSide::Left) => OffsetSide::Right,
+                };
                 let piece = if part.face == face { OffsetPiece::Picked } else { OffsetPiece::Face(part.face) };
                 out.push(Source { curve: curve.clone(), range: part.range, face: part.face, side, chained: !part.whole, piece, along: *along });
             }
@@ -921,7 +948,7 @@ fn offset(
         }
     };
     let mut out = offset_sources(&region, sources, distance, tolerance, edges)?;
-    (out.picked, out.edge_at) = (pick, edge_at);
+    (out.picked, out.edge_at, out.side) = (pick, edge_at, asked);
     if out.curves.is_empty() {
         return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
     }
@@ -956,6 +983,7 @@ fn offset_sources(region: &Region<'_>, sources: Vec<Source>, distance: f64, tole
         deviation: 0.0,
         clipped: false,
         edge_at: None,
+        side: None,
         stopped_at: Vec::new(),
         warnings: Vec::new(),
     };
@@ -1267,6 +1295,15 @@ fn other_side(side: OffsetSide) -> OffsetSide {
     }
 }
 
+/// `side` of a curve as it is seen where the surface faces the same way, or the other (`turned`).
+fn seen(side: CurveSide, turned: bool) -> CurveSide {
+    match (side, turned) {
+        (side, false) => side,
+        (CurveSide::Left, true) => CurveSide::Right,
+        (CurveSide::Right, true) => CurveSide::Left,
+    }
+}
+
 /// A part of one of the curves offset, on one of the joined faces.
 struct Part {
     /// The curve, by its place among them.
@@ -1282,6 +1319,58 @@ struct Join {
     parts: [usize; 2],
     /// What is left of the one, on its face's own sheet, is right of the other.
     turned: bool,
+}
+
+/// Whether the own sheet of the face each of `parts` lies on faces against that of `face`, the face
+/// picked: what is left of a curve on the one is right of it on the other then. None for a part on a
+/// face `face` does not lead to. This is what makes a side named on `face` one side of the curves
+/// on every joined face, also when a curve has moved from `face` onto the next.
+///
+/// Told from face to face by the edges they share, with no geometry: a face lies to the left of its
+/// loops about its surface's own normal, so two surfaces face the same way where their loops run
+/// opposite ways along the edge, and a face's own sheet faces as the body uses the face. So all face
+/// alike on a solid or a sheet, unless some of the sheet's faces were turned over.
+fn turned_parts(region: &Region<'_>, face: usize, parts: &[Part]) -> Vec<Option<bool>> {
+    let mut known = BTreeMap::from([(face, false)]);
+    if parts.iter().any(|p| p.face != face) {
+        // each edge's uses by the region's faces: the face, and whether its loop runs along the
+        // edge seen from the side the face's own sheet faces
+        let mut uses: BTreeMap<u32, Vec<(usize, bool)>> = BTreeMap::new();
+        for (&f, on) in region.faces.iter().zip(region.on) {
+            for wire in region.body.record().faces.get(f).map_or(&[][..], |face| &face.loops) {
+                let brep::Loop::Edges { edges } = wire else { continue };
+                for u in edges {
+                    uses.entry(u.edge).or_default().push((f, u.forward == on.forward));
+                }
+            }
+        }
+        // two sheets that face the same way run opposite ways along the edge between them
+        let between: Vec<[(usize, bool); 2]> = uses.into_values().filter_map(|uses| <[(usize, bool); 2]>::try_from(uses).ok()).collect();
+        let mut next = vec![(face, false)];
+        while let Some((f, turned)) = next.pop() {
+            for &[a, b] in &between {
+                for ((from, along), (to, back)) in [(a, b), (b, a)] {
+                    if from != f {
+                        continue;
+                    }
+                    if let Entry::Vacant(slot) = known.entry(to) {
+                        let there = *slot.insert(turned != (along == back));
+                        next.push((to, there));
+                    }
+                }
+            }
+        }
+    }
+    parts.iter().map(|p| known.get(&p.face).copied()).collect()
+}
+
+/// The one side all of the parts go to, `sides` on their own faces, named as it is seen on the face
+/// picked (`turned` as [`turned_parts`]). None where they go to different ones, or one has none: no
+/// single name stands for what the point gave then, and the point decides again next time.
+fn one_side(sides: &[Option<CurveSide>], turned: &[Option<bool>]) -> Option<CurveSide> {
+    let mut named = sides.iter().zip(turned).map(|(side, turned)| Some(seen((*side)?, (*turned)?)));
+    let first = named.next().flatten()?;
+    named.all(|side| side == Some(first)).then_some(first)
 }
 
 /// The side each of `parts` (of `curves`, on the faces of `region`) is offset to, on its face's own
@@ -1302,13 +1391,13 @@ fn part_sides(
     distance: f64,
     size: f64,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Option<OffsetSide>>> {
+) -> Result<Vec<Option<CurveSide>>> {
     let accept = region.accept();
     let curve_of = |p: &Part| {
         let missing = || KernelError::Failed("offset curve: a part of no curve".into());
         curves.get(p.curve).map(|(curve, _)| curve).ok_or_else(missing)
     };
-    let by_point = |p: &Part, range: [f64; 2]| -> Result<OffsetSide> {
+    let by_point = |p: &Part, range: [f64; 2]| -> Result<CurveSide> {
         let curve = curve_of(p)?;
         if p.face == face {
             return curve_side(curve, range, sheet, toward, distance, size, accept);
@@ -1355,7 +1444,7 @@ fn part_sides(
             for less in [0.0, 0.01, 0.1] {
                 match by_point(p, [a + less * (b - a), b - less * (b - a)]) {
                     Ok(side) => {
-                        told = Some(if turned { other_side(side) } else { side });
+                        told = Some(seen(side, turned));
                         break 'asked;
                     }
                     Err(e @ KernelError::Stopped(_)) => return Err(e),
@@ -1372,7 +1461,7 @@ fn part_sides(
         }
         for (at, turned) in run {
             if let Some(slot) = sides.get_mut(at) {
-                *slot = told.map(|side| if turned { other_side(side) } else { side });
+                *slot = told.map(|side| seen(side, turned));
             }
         }
     }
@@ -1441,7 +1530,7 @@ fn distance_to(curve: &brep::Curve, range: [f64; 2], toward: Vec3, size: f64) ->
 /// whether its nearest point to `toward` is nearer than the curve's (each the kernel's closest
 /// point). A point within `on` (the face's own tolerance) of the curve lies on it; the step is
 /// less than the point's distance, so a point near the curve still has its side.
-fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<OffsetSide> {
+fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: Vec3, distance: f64, size: f64, on: f64) -> Result<CurveSide> {
     // a stop is passed on, here and from the trial offsets
     let nearest = |c: &brep::Curve, r: [f64; 2]| distance_to(c, r, toward, size);
     let here = nearest(curve, range)?.ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
@@ -1450,8 +1539,7 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
         return Err(on_curve());
     }
     let step = side_step(size, distance).min(0.5 * here);
-    for (probe, toward_is) in [(OffsetSide::Left, [OffsetSide::Left, OffsetSide::Right]), (OffsetSide::Right, [OffsetSide::Right, OffsetSide::Left])]
-    {
+    for (probe, toward_is) in [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])] {
         let o = match solidcore_ops::curve::offset_on_surface_over(curve, range, sheet, step, probe, step * 1e-2) {
             Ok(o) => o,
             Err(e) if crate::body::ops_stopped(&e) => return Err(refused(e)),
