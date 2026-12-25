@@ -24,6 +24,8 @@ const LABELS: [&str; FIELDS] = ["X", "Y", "Height", "Angle", "Letter Spacing", "
 const KINDS: [ValueKind; FIELDS] =
     [ValueKind::Length, ValueKind::Length, ValueKind::Length, ValueKind::Angle, ValueKind::Length, ValueKind::Unitless];
 const FIELDS: usize = 6;
+/// The first field after the position: these carry over to the next text.
+const HEIGHT: usize = 2;
 /// The field shown in degrees, and the one without a unit.
 const ANGLE: usize = 3;
 const LINE_SPACING: usize = 5;
@@ -77,11 +79,65 @@ pub struct Tx {
     tried: Option<Value>,
     /// The source the live preview made: a design that shows it was changed by the dialog itself.
     shown: Option<Source>,
+    /// The Text tool put this text down: Apply is offered, and the next text starts like it.
+    placed: bool,
+    /// Apply kept the last text: no text is edited until a click places the next one.
+    waiting: bool,
+}
+
+impl Tx {
+    /// The Text tool placed this dialog's text (not Edit Text on a text already there).
+    pub(crate) fn placed(&self) -> bool {
+        self.placed
+    }
+
+    /// Apply kept the last text and the dialog waits for the click that places the next one.
+    pub(crate) fn waiting(&self) -> bool {
+        self.waiting
+    }
+
+    /// Start a text just placed with what the dialog showed: everything but where it stands
+    /// (its position, and the curve the last text followed).
+    fn carry(&mut self, last: &Tx) {
+        self.text.clone_from(&last.text);
+        self.font.clone_from(&last.font);
+        self.color = last.color;
+        self.style.bold = last.style.bold;
+        self.style.italic = last.style.italic;
+        self.style.align = last.style.align;
+        self.style.vertical_align = last.style.vertical_align;
+        for (value, last) in self.values.iter_mut().zip(&last.values).skip(HEIGHT) {
+            value.clone_from(last);
+        }
+    }
+}
+
+/// The font and height of the text placed last (this session): the next one starts with them.
+#[derive(Clone, Debug)]
+pub(crate) struct LastText {
+    /// Empty: the built-in font.
+    font: String,
+    /// In mm.
+    height: f64,
+    /// The expression the height followed.
+    height_expr: Option<String>,
+}
+
+impl LastText {
+    /// `sketch.text`'s height: the expression where this design can work it out to a height the
+    /// command takes, else the size it had.
+    fn height(&self, doc: &solidcraft_engine::doc::Document) -> Value {
+        let usable = |e: &&String| doc.eval(e, ValueKind::Length).is_ok_and(|v| v > 1e-6 && v < 1e5);
+        self.height_expr.as_ref().filter(usable).map_or_else(|| json!(self.height), |e| json!(e))
+    }
 }
 
 /// A text source as the dialog sees it: text (`=` and its expression when the words follow one),
 /// font (empty: built-in), its values, its style and the expressions behind its values.
 type Source = (String, String, Option<[u8; 3]>, [f64; FIELDS], TextStyle, [Option<String>; FIELDS]);
+
+/// The Text tool's command.
+const TOOL: &str = "sketch.text";
 
 /// What the Text tool puts down, ready to be typed over.
 const PLACEHOLDER: &str = "Text";
@@ -332,6 +388,8 @@ pub(crate) fn sync_path(d: &mut Dialog) {
         k.style.path = picked;
         k.picking = false;
     }
+    // The next click places the next text; it picks no path.
+    k.picking &= !k.waiting;
     if !k.picking {
         d.active = NO_INPUT;
     }
@@ -372,6 +430,8 @@ fn kind_for(app: &SolveApp, entity: &str) -> Option<Kind> {
         folded: false,
         tried: None,
         shown: None,
+        placed: false,
+        waiting: false,
     };
     // The canvas already shows the fields as they open.
     tx.tried = edit_params(app, &tx).ok();
@@ -401,24 +461,75 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
-/// OK keeps it as one undo step.
+/// OK keeps it as one undo step. It starts with the font and height of the text placed last;
+/// the first one is `height` high in the built-in font. After Apply the open dialog goes on with
+/// the new text and keeps all its settings.
 pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
-    let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
+    let open = if waiting(app) { app.dialog.take() } else { None };
+    let mut params = json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height});
+    let mut font = false;
+    if let Some(last) = &app.last_text {
+        params["height"] = last.height(&app.session.doc);
+        if !last.font.trim().is_empty() {
+            params["font"] = json!(last.font);
+            font = true;
+        }
+    }
+    let mut placed = app.run("sketch.text", params.clone());
+    // The last font can be gone (uninstalled, its file moved, or known to another design only):
+    // the text is placed all the same, in the built-in font.
+    if font && placed.is_err() {
+        params["font"] = Value::Null;
+        placed = app.run("sketch.text", params);
+    }
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
     match curve.and_then(|curve| kind_for(app, &curve)) {
         Some(Kind::Text(mut tx)) => {
             tx.start = Some(checkpoint);
             tx.folded = true;
-            app.dialog = Some(dialog(tx));
+            tx.placed = true;
+            app.dialog = Some(match open {
+                Some(mut d) => {
+                    if let Kind::Text(last) = &d.kind {
+                        tx.carry(last);
+                    }
+                    d.inputs = inputs_for(&tx);
+                    d.kind = Kind::Text(tx);
+                    d.active = NO_INPUT;
+                    d
+                }
+                None => dialog(tx),
+            });
             app.tool = None;
         }
         _ => {
             let forget = placed.is_err();
             let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": forget}));
             app.set_status(placed.err().unwrap_or_else(|| "the text could not be placed".into()), true);
+            // Still waiting for a click that places it.
+            app.dialog = open;
         }
     }
+}
+
+/// Apply kept the text: the dialog stays open with its settings, and the Text tool takes the
+/// click that places the next one. The text kept is an undo step of its own.
+pub(crate) fn place_next(app: &mut SolveApp, k: &mut Tx) {
+    closed(app, k, true);
+    // As saved: a value typed as `name = value` made its parameter, and the next text follows it.
+    if let Some((text, font, color, original, _, exprs)) = source(app, k.sketch, &k.link) {
+        let (scale, unit) = crate::prefs::unit_scale(&app.session.doc.units);
+        k.values = fields(&original, &exprs, unit, scale);
+        (k.text, k.font, k.color) = (text, font, color);
+    }
+    k.link.clear();
+    k.style.path = None;
+    k.style.reverse = false;
+    k.waiting = true;
+    crate::sketch_tools::clear_snap();
+    app.tool = crate::tools::Tool::for_command(TOOL);
+    app.set_tool_hint(crate::tools::hint(TOOL));
 }
 
 /// Run one of the dialog's changes: the undo history keeps one step for the whole dialog (the
@@ -439,6 +550,9 @@ fn folded<T>(app: &mut SolveApp, k: &mut Tx, run: impl FnOnce(&mut SolveApp) -> 
 /// no text (an empty one, a half-typed value) leave the last good preview.
 /// A changed preview returns its result for the dialog's error row; unchanged fields keep it.
 pub(crate) fn preview(app: &mut SolveApp, k: &mut Tx) -> Option<Result<(), String>> {
+    if k.waiting {
+        return None;
+    }
     let Ok(params) = edit_params(app, k) else { return None };
     if k.tried.as_ref() == Some(&params) {
         return None;
@@ -484,17 +598,29 @@ fn value_of_definition(v: &mut Value) {
 }
 
 /// OK: the fields' final edit (which also brings the features after the sketch up to date), in
-/// the dialog's one undo step.
+/// the dialog's one undo step. With no text placed since Apply there is nothing left to do.
 pub(crate) fn apply(app: &mut SolveApp, k: &mut Tx) -> Result<(), String> {
+    if k.waiting {
+        return Ok(());
+    }
     let params = edit_params(app, k)?;
     folded(app, k, |app| app.run("sketch.edit_text", params))?;
     k.shown = source(app, k.sketch, &k.link);
+    if k.placed
+        && let Some((_, font, _, [_, _, height, ..], _, [_, _, height_expr, ..])) = &k.shown
+    {
+        app.last_text = Some(LastText { font: font.clone(), height: *height, height_expr: height_expr.clone() });
+    }
     Ok(())
 }
 
 /// The dialog closed: applied, its changes stay; otherwise the design goes back to how it was
-/// before them (a placed text goes away).
+/// before them (a placed text goes away). Texts kept with Apply stay either way, and the tool
+/// waiting to place the next one ends with the dialog.
 pub(crate) fn closed(app: &mut SolveApp, k: &mut Tx, applied: bool) {
+    if k.waiting && placing(app) {
+        app.tool = None;
+    }
     if let Some(checkpoint) = k.start.take() {
         let _ = app.session.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint, "forget": applied}));
     }
@@ -505,10 +631,24 @@ pub(crate) fn editing(app: &SolveApp) -> bool {
     matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Text(_)))
 }
 
+/// Is it open after Apply, waiting for the click that places the next text?
+pub(crate) fn waiting(app: &SolveApp) -> bool {
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Text(k)) if k.waiting)
+}
+
+/// Is the Text tool running?
+fn placing(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(|tool| tool.cmd == TOOL)
+}
+
 /// Keep the dialog in step with the design: false once its text is gone (sketch finished, the
 /// text deleted or undone). Other design changes leave it open; when the saved source itself
-/// changed (undo, a script), fields the user has not touched follow it.
+/// changed (undo, a script), fields the user has not touched follow it. While it waits for the
+/// next text it lasts as long as the Text tool does: Esc ends both.
 pub(crate) fn refresh(app: &SolveApp, k: &mut Tx) -> bool {
+    if k.waiting {
+        return app.session.active_sketch == Some(k.sketch) && placing(app);
+    }
     let Some(current) = source(app, k.sketch, &k.link) else { return false };
     // What the live preview made is the dialog's own doing.
     if k.shown.as_ref() == Some(&current) {
@@ -1560,6 +1700,171 @@ mod tests {
         assert!(!h.app.session.model.is_stale());
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(texts(&h).is_empty());
+    }
+
+    /// The repository's second font, as a file path.
+    const SECOND_FONT: &str = concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/biz-udp-gothic/BIZUDPGothic-Regular.ttf");
+
+    fn set_font(h: &mut Harness, font: &str) {
+        match h.app.dialog.as_mut().map(|d| &mut d.kind) {
+            Some(Kind::Text(k)) => k.font = font.into(),
+            _ => panic!("Edit Text is not open"),
+        }
+        h.frames(2);
+    }
+
+    /// The words, font and height of the active sketch's texts, in the order they were placed.
+    fn looks(h: &Harness) -> Vec<(String, Option<String>, f64)> {
+        let look = |source: &LinkSource| match source {
+            LinkSource::Text { text, font, height, .. } => (text.clone(), font.clone(), *height),
+            other => panic!("{other:?}"),
+        };
+        texts(h).iter().map(look).collect()
+    }
+
+    /// #36875: a new text starts with the font and height of the one placed before it, whatever
+    /// the zoom; Cancel and an edit of a text already there leave what is remembered alone.
+    #[test]
+    fn the_next_text_starts_with_the_font_and_height_used_last() {
+        let (mut h, _) = text_tool();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.frames(2);
+        let first = looks(&h);
+        assert_eq!(first[0].1, None, "the first text of a session is in the built-in font");
+        assert!((first[0].2 - 3.5).abs() > 0.1, "3.5 mm is not the height the view gives: {}", first[0].2);
+        replace(&mut h, "dialog:Height", "3.5");
+        set_font(&mut h, SECOND_FONT);
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        // Another zoom would give another height.
+        h.app.cam.distance = 200.0;
+        h.frames(2);
+        let font = Some(SECOND_FONT.to_string());
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), font.clone(), 3.5));
+        assert_eq!(tx(&h.app).font, SECOND_FONT, "the dialog shows it");
+        // A text that was cancelled was not used.
+        replace(&mut h, "dialog:Height", "9");
+        h.frames(2);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h).len(), 1);
+        // Neither is an edit of a text already there.
+        let sid = h.app.session.active_sketch.unwrap();
+        let id = h.app.session.doc.sketch(sid).unwrap().curves[0].id.clone();
+        h.app.session.selection = vec![Sel::SketchCurve { id, sketch: None }];
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Height", "8");
+        ok(&mut h);
+        assert_eq!(looks(&h)[0].2, 8.0);
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), font, 3.5));
+    }
+
+    /// #36875: a height that followed a parameter follows it in the next text too; where the
+    /// parameter or the font is missing (another design, a font uninstalled) the text is still
+    /// placed, with the size it had and the built-in font.
+    #[test]
+    fn a_remembered_font_or_parameter_that_is_gone_does_not_stop_the_next_text() {
+        let (mut h, _) = text_tool();
+        h.app.run("parameters.add", json!({"name":"LabelHeight","expression":"4 mm"})).unwrap();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.frames(2);
+        replace(&mut h, "dialog:Height", "LabelHeight");
+        ok(&mut h);
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(matches!(&texts(&h)[1], LinkSource::Text { height, exprs, .. } if *height == 4.0 && exprs.height.as_deref() == Some("LabelHeight")));
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+        h.frames(2);
+
+        h.app.last_text = Some(LastText { font: "No Such Font 36875".into(), height: 2.5, height_expr: Some("NoSuchParameter".into()) });
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"start":"sketch.text"})).unwrap();
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app));
+        assert_eq!(looks(&h)[1], (PLACEHOLDER.to_string(), None, 2.5));
+        ok(&mut h);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+    }
+
+    /// #36875: Apply keeps the text and the dialog, and the next click places another text with
+    /// the same settings, its words selected. Each text is an undo step of its own.
+    #[test]
+    fn apply_keeps_the_text_and_the_next_click_places_another() {
+        let (mut h, undo) = text_tool();
+        h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+        h.step(&json!({"text":"12"})).unwrap();
+        replace(&mut h, "dialog:Height", "3");
+        replace(&mut h, "dialog:Angle", "30");
+        set_font(&mut h, SECOND_FONT);
+        assert!(h.widget("Done").is_some(), "a window with Apply ends the run with Done");
+        h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+        h.frames(2);
+        assert!(waiting(&h.app) && placing(&h.app), "the dialog stays open and the next click places a text");
+        assert_eq!(texts(&h).len(), 1);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
+        assert!(!h.app.session.model.is_stale());
+
+        h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+        h.frames(2);
+        assert!(editing(&h.app) && !waiting(&h.app) && h.app.tool.is_none());
+        let font = Some(SECOND_FONT.to_string());
+        assert_eq!(looks(&h)[1], ("12".to_string(), font.clone(), 3.0));
+        let place = |source: &LinkSource| match source {
+            LinkSource::Text { at, angle, .. } => (*at, angle.to_degrees()),
+            other => panic!("{other:?}"),
+        };
+        let (at, angle) = place(&texts(&h)[1]);
+        assert!(at.dist(cad_values::Vec2::new(-5.0, -5.0)) < 1e-9 && (angle - 30.0).abs() < 1e-9, "{at:?} {angle}");
+        // Typing replaces the words; Done keeps this one and closes.
+        h.step(&json!({"text":"1"})).unwrap();
+        h.frames(2);
+        ok(&mut h);
+        assert!(!editing(&h.app) && h.app.tool.is_none());
+        assert_eq!(looks(&h), [("12".to_string(), font.clone(), 3.0), ("1".to_string(), font.clone(), 3.0)]);
+        assert_eq!(h.app.session.undo.len(), undo + 2);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(looks(&h), [("12".to_string(), font, 3.0)]);
+    }
+
+    /// #36875: after Apply, Esc, Cancel or another tool ends the run: the dialog and the Text tool
+    /// go together and the texts applied stay. Cancel on the next text takes only that one away.
+    #[test]
+    fn ending_after_apply_keeps_the_applied_text() {
+        for end in ["Escape", "Cancel", "tool", "place"] {
+            let (mut h, undo) = text_tool();
+            h.step(&json!({"click":{"sketch":[5,5]}})).unwrap();
+            h.step(&json!({"text":"A"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click":{"handle":"dialog:apply"}})).unwrap();
+            h.frames(2);
+            assert!(waiting(&h.app), "{end}");
+            match end {
+                "Escape" => h.step(&json!({"key":"Escape"})).unwrap(),
+                "Cancel" => h.step(&json!({"widget":"Cancel"})).unwrap(),
+                "tool" => h.app.start("sketch.line"),
+                _ => {
+                    h.step(&json!({"click":{"sketch":[-5,-5]}})).unwrap();
+                    h.frames(2);
+                    assert_eq!(texts(&h).len(), 2);
+                    h.step(&json!({"widget":"Cancel"})).unwrap();
+                }
+            }
+            h.frames(3);
+            assert!(!editing(&h.app), "{end}: the dialog is closed");
+            assert_eq!(h.app.tool.as_ref().map(|t| t.cmd), (end == "tool").then_some("sketch.line"), "{end}");
+            assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, .. }] if text == "A"), "{end}");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "{end}");
+            assert!(h.app.session.active_sketch.is_some(), "{end}: the sketch stays open");
+        }
     }
 
     #[test]
