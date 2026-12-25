@@ -1818,6 +1818,30 @@ fn an_edge_picked_on_the_second_placement_is_that_placements() {
     }
 }
 
+/// #10998: a line of a part's sketch is taken at the placement that is active, where the sketch is
+/// drawn: 100 mm along X for the second one. An exploded view that lifts it doesn't change that.
+#[test]
+fn a_sketch_line_of_the_active_placement_stays_there_in_an_exploded_view() {
+    let mut s = Session::default();
+    let arm = run(&mut s, "component.create", json!({"name": "Arm", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Layout"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -20], [0, 20]], "ids": ["hinge"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let copy = run(&mut s, "occurrence.copy", json!({"component": arm["component"], "translate": [100, 0, 0]}))["occurrence"].clone();
+    let view = run(&mut s, "explode.create", json!({"moves": [{"occurrence": copy, "translate": [0, 0, 60]}]}))["view"].clone();
+    run(&mut s, "component.activate", json!({"component": arm["component"], "occurrence": copy, "path": [copy]}));
+    for shown in [json!({}), json!({"view": view})] {
+        run(&mut s, "explode.show", shown.clone());
+        let about = json!({"axis": {"sketch": "Layout", "curve": "hinge"}});
+        let r = run(&mut s, "occurrence.properties", json!({"occurrence": copy, "about": about}))["total"]["inertia_about"].clone();
+        let at = |k: usize| r["axis"]["origin"][k].as_f64().unwrap();
+        assert!((at(0) - 100.0).abs() < 1e-9 && at(2).abs() < 1e-9, "{shown}: {r}");
+        near(r["moment_g_mm2"].as_f64().unwrap(), 10.32 * (40.0 * 40.0 + 10.0 * 10.0) / 3.0);
+    }
+}
+
 /// #10998: `about` that finds nothing, or something with no axis, is refused with the reason and
 /// gives no value: never the one about a neighbour.
 #[test]
