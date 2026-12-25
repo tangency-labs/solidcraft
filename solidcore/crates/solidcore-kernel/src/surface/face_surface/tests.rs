@@ -1139,6 +1139,107 @@ fn recognise_revolved_classifies_analytics_and_barrel() {
     );
 }
 
+/// The straight length of a 1.2 mm pipe between two bends that meet it a microradian off (#33469),
+/// as its STEP file has it: three rings of nine points, the last tilted by 9.5e-7, the middle
+/// weights of the ruling a rounding below the ends'. Those weights read as an arc of radius
+/// 5.75 / (2 sqrt(2 * 1.1e-16)) = 1.9e8 mm, and the net was taken for a surface turned about an
+/// axis that far away. It is not a cylinder either (the tilted ring is 5.4e-13 inside), so it
+/// stays the spline it is.
+#[test]
+fn a_straight_sweep_is_not_turned_about_an_axis_far_away() {
+    use core::f64::consts::FRAC_1_SQRT_2;
+
+    // each ruling's three points, a quarter turn and its corner at a time
+    let rulings: [[[f64; 3]; 3]; 8] = [
+        [
+            [22.7, -18.01695, 36.52617],
+            [22.7, -16.591635, 34.02935],
+            [22.7, -15.16632, 31.53253],
+        ],
+        [
+            [22.7, -17.495874772694417, 36.82362690021991],
+            [22.699999999999996, -16.070559772694416, 34.32680690021991],
+            [22.7, -14.645244490375083, 31.829986405661085],
+        ],
+        [
+            [23.3, -17.495874772694417, 36.82362690021991],
+            [23.3, -16.070559772694416, 34.32680690021991],
+            [23.3, -14.645244490375084, 31.82998640566108],
+        ],
+        [
+            [23.900000000000002, -17.495874772694417, 36.82362690021991],
+            [23.9, -16.070559772694416, 34.32680690021991],
+            [23.900000000000002, -14.645244490375083, 31.82998640566108],
+        ],
+        [
+            [23.900000000000002, -18.01695, 36.52617],
+            [23.900000000000002, -16.591635, 34.02935],
+            [23.900000000000002, -15.166319999999999, 31.53253],
+        ],
+        [
+            [23.900000000000002, -18.538025227305585, 36.228713099780094],
+            [23.9, -17.112710227305584, 33.731893099780095],
+            [23.900000000000002, -15.687395509624915, 31.235073594338918],
+        ],
+        [
+            [23.3, -18.538025227305585, 36.228713099780094],
+            [23.3, -17.112710227305584, 33.731893099780095],
+            [23.3, -15.687395509624917, 31.23507359433892],
+        ],
+        [
+            [22.7, -18.538025227305585, 36.228713099780094],
+            [22.699999999999996, -17.112710227305584, 33.731893099780095],
+            [22.7, -15.687395509624915, 31.23507359433892],
+        ],
+    ];
+    // the double next below the corner weight
+    let below = f64::from_bits(FRAC_1_SQRT_2.to_bits() - 1);
+    let homogeneous: Vec<Vec<[f64; 4]>> = (0..9)
+        .map(|i: usize| {
+            let weights = if i.is_multiple_of(2) {
+                [1.0, 1.0, 1.0]
+            } else {
+                [FRAC_1_SQRT_2, below, FRAC_1_SQRT_2]
+            };
+            rulings[i % 8]
+                .iter()
+                .zip(weights)
+                .map(|([x, y, z], w)| [x * w, y * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let leg = Record::RationalSpline {
+        u_knots: vec![
+            0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+        ],
+        v_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        homogeneous,
+    };
+    let found = recognise_revolved(&k(), &leg, [[0.0, 1.0], [0.0, 1.0]]).unwrap();
+    assert!(found.is_none(), "{found:?}");
+}
+
+/// What tells a turn from a straight sweep is its bend against the rounding of points made about
+/// the axis, not how far the axis is (#33469). Over 5 mm a radius of 1e4 mm bends by
+/// 25 / 8e4 = 3.1e-4 mm, against 8 * 1.1e-16 * 4e4 = 3.6e-11 mm of rounding: a turn. A radius of
+/// 1.9e8 mm bends by 1.6e-8 mm, against 6.7e-7 mm: none to be seen.
+#[test]
+fn a_wide_turn_is_told_from_a_straight_sweep_by_its_bend() {
+    let axis = Vec3::new(0.0, 0.0, 1.0);
+    for (radius, turns) in [(10.0, true), (1.0e4, true), (1.9e8, false)] {
+        let rows: Vec<Vec<Vec3>> = [0.0, 1.0]
+            .iter()
+            .map(|&z| [-2.5, 0.0, 2.5].map(|y| Vec3::new(0.0, y, z)).to_vec())
+            .collect();
+        let origin = Vec3::new(-radius, 0.0, 0.0);
+        assert_eq!(
+            sweep_is_resolved(&rows, origin, axis, Vec3::new(0.0, 0.0, 0.0)),
+            turns,
+            "radius {radius}"
+        );
+    }
+}
+
 #[test]
 fn recognise_revolved_recognises_multi_turn_cylinders_only_when_continuous_and_exact() {
     use core::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4, SQRT_2};
