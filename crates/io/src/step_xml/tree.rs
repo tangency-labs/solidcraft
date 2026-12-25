@@ -393,7 +393,7 @@ impl Tree {
     }
 
     /// Count a step; false once there have been too many.
-    fn step(&self) -> bool {
+    pub fn step(&self) -> bool {
         self.steps.set(self.steps.get().saturating_add(1));
         !self.is_exhausted()
     }

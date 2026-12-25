@@ -436,6 +436,33 @@ fn an_ordinary_assembly_has_nothing_to_tell() {
     assert!(read.warnings.contains(&left_out.to_string()), "{:?}", read.warnings);
 }
 
+/// The model of an assembly can refer to those of its parts in the same place as well, with the
+/// positions in the uses. The files of the parts are in the parts, also where a use is left out or the
+/// part is deeper in the assembly. A part with no parts of its own that has the same model has them all.
+#[test]
+fn the_shape_of_an_assembly_is_without_those_of_its_parts() {
+    let own = r#"<DefiningGeometry uidRef="m"/>"#;
+    let same = matrix(NO_TURN, "0 0 0");
+    let scaled = same.replace("<Translation", "<Scale>2</Scale><Translation");
+    let model = composed("m", &[("m-weld.stp", SAME, ""), ("m-bolt.stp", SAME, ""), ("m-nut.stp", SAME, "")]);
+    let bolt = part("bolt", &(shape("bolt.stp") + &occurrence("bolt.1")));
+    let nut = part("nut", &(shape("nut.stp") + &occurrence("nut.1")));
+    let sub = part("sub", &(occurrence("sub.1") + &usage("nut.1", &same)));
+    let left_out = "1 part was left out because the position can't be read or is not a rigid one: `bolt.1` of `top`".to_string();
+    for (placement, children, warnings) in [(&same, 2, vec![]), (&scaled, 1, vec![left_out])] {
+        let top = part("top", &(own.to_string() + &usage("bolt.1", placement) + &usage("sub.1", &same)));
+        let stored = ["weld.stp", "bolt.stp", "nut.stp"].map(stored).concat();
+        let read = read_ok(&file(&[MM, &top, &bolt, &sub, &nut, &part("twin", own), &model, &stored].concat()));
+        let s = &read.structure;
+        let named = |label: &str| s.parts.iter().find(|p| p.label() == label).unwrap();
+        let files = |label: &str| named(label).geometry.iter().map(|f| s.files[*f].path.as_str()).collect::<Vec<_>>();
+        assert_eq!((named("top").children.len(), files("top")), (children, vec!["weld.stp"]), "{placement}");
+        assert_eq!((files("sub"), files("nut")), (vec![], vec!["nut.stp"]), "{placement}");
+        assert_eq!(files("twin"), ["weld.stp", "bolt.stp", "nut.stp"], "{placement}");
+        assert_eq!(read.warnings, warnings, "{placement}");
+    }
+}
+
 /// 7.8.2: a flexible part has another shape in one of its uses.
 #[test]
 fn a_shape_of_one_use_only_is_told() {

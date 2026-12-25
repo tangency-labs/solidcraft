@@ -337,6 +337,18 @@ struct View {
     model: Option<usize>,
 }
 
+/// What the assemblies of the file place, by element. It is in the parts placed, and no piece of an
+/// assembly's own shape.
+struct Placing {
+    /// The relationships that place a part.
+    relations: HashSet<usize>,
+    /// The geometric models each view and each occurrence names.
+    models: HashMap<usize, Vec<usize>>,
+    /// For each view, the views placed in it, and the occurrences there with a model of their own.
+    /// Also those whose use is left out.
+    within: HashMap<usize, HashSet<usize>>,
+}
+
 struct Reading<'a> {
     tree: &'a Tree,
     by_uid: HashMap<&'a str, usize>,
@@ -396,9 +408,7 @@ impl<'a> Reading<'a> {
             }
         }
         let views = self.views(&objects);
-        // A relationship that places a part in an assembly is no part of the assembly's own shape.
-        let placing: HashSet<usize> =
-            tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
+        let placing = self.placing(&views);
         let (usages, used) = self.usages(&views, &placing)?;
         let placed = nesting(&usages, |view| self.label(views.get(view)))?;
         let shapes = self.shapes(&views, &placing)?;
@@ -409,20 +419,15 @@ impl<'a> Reading<'a> {
         if tops.is_empty() {
             return Err(Error::Nothing);
         }
-        self.say_what_is_left_out(&views, &shapes, &used, &placing);
+        self.say_what_is_left_out(&views, &shapes, &placing);
         self.say_what_was_assumed();
         let structure = self.structure(&views, &usages, &shapes, &tops);
         Ok(Read { structure, skipped: self.skipped, warnings: self.warnings })
     }
 
     /// Tell of the geometry that is in no shape read, each thing once.
-    fn say_what_is_left_out(&mut self, views: &[View], shapes: &[Shape], used: &HashSet<usize>, placing: &HashSet<usize>) {
+    fn say_what_is_left_out(&mut self, views: &[View], shapes: &[Shape], placing: &Placing) {
         let tree = self.tree;
-        let occurrences: Vec<usize> = tree.all().filter(|n| tree.name(*n) == "Occurrence").collect();
-        // The model of an assembly can refer to those of the parts placed in it, which bring in their
-        // shapes themselves.
-        let placed = views.iter().enumerate().filter(|(i, _)| used.contains(i)).map(|(_, v)| v.node).chain(occurrences.iter().copied());
-        let of_placed: HashSet<usize> = placed.flat_map(|node| self.models_named(node)).filter_map(|m| self.referred(m)).collect();
         let (mut moved, mut without, mut reshaped, mut loose) = (Named::default(), Named::default(), Named::default(), Named::default());
         let mut relations = HashSet::new();
         let mut of_view = HashSet::new();
@@ -433,26 +438,26 @@ impl<'a> Reading<'a> {
                 of_view.insert((view.node, *file));
                 told.insert(*file);
             }
-            let models = self.models_of(&self.models_named(view.node), placing);
+            let inside = self.models_inside(view.node, placing);
+            let models = self.models_of(&self.models_named(view.node), placing, &inside);
             // A model without its file is none when a document names the file.
             if models.missing && (!models.files.is_empty() || shape.geometry.is_empty()) {
                 without.add(|| format!("`{}`", self.label(Some(view))));
             }
-            let assembly = tree.child(view.node, "ViewOccurrenceRelationship").is_some();
             for (relation, related) in models.apart {
-                let model = self.referred(related);
-                if (assembly && model.is_some_and(|m| of_placed.contains(&m))) || !relations.insert(relation) {
+                if !relations.insert(relation) {
                     continue;
                 }
-                let files = self.files_of(&[related], placing);
-                let name = files.first().map(|f| self.file(*f).path).or_else(|| self.id(model?)).unwrap_or_else(|| "unnamed model".into());
+                let files = self.files_of(&[related], placing, &inside);
+                let named = files.first().map(|f| self.file(*f).path).or_else(|| self.id(self.referred(related)?));
+                let name = named.unwrap_or_else(|| "unnamed model".into());
                 moved.add(|| format!("`{name}` of `{}`", self.label(Some(view))));
                 told.extend(files);
             }
         }
         // A flexible part has another shape in each use (7.8.2).
-        for occurrence in occurrences {
-            let own = self.models_of(&self.models_named(occurrence), placing);
+        for occurrence in tree.all().filter(|n| tree.name(*n) == "Occurrence") {
+            let own = self.models_of(&self.models_named(occurrence), placing, &HashSet::new());
             let part = tree.around(occurrence, "PartView").unwrap_or(occurrence);
             if own.missing || own.files.iter().any(|f| !of_view.contains(&(part, *f))) {
                 reshaped.add(|| format!("`{}`", self.id(occurrence).unwrap_or_else(|| "unnamed occurrence".into())));
@@ -631,7 +636,7 @@ impl<'a> Reading<'a> {
 
     /// The parts placed in each view, by the index of their view; and every view that is used in
     /// an assembly, also where that use is left out.
-    fn usages(&mut self, views: &[View], placing: &HashSet<usize>) -> Result<(Vec<Vec<Usage>>, HashSet<usize>)> {
+    fn usages(&mut self, views: &[View], placing: &Placing) -> Result<(Vec<Vec<Usage>>, HashSet<usize>)> {
         let tree = self.tree;
         let view_of: HashMap<usize, usize> = views.iter().enumerate().map(|(i, v)| (v.node, i)).collect();
         let (mut lost, mut special, mut unplaced) = (0, 0, 0);
@@ -725,7 +730,7 @@ impl<'a> Reading<'a> {
 
     /// Where a `Placement` puts `child` in the assembly `view`; `None` when it can't be read, or is
     /// scaled or mirrored, which a placement must not be (7.3, 7.7).
-    fn position(&mut self, given: usize, view: &View, child: Option<&View>, placing: &HashSet<usize>) -> Result<Option<Position>> {
+    fn position(&mut self, given: usize, view: &View, child: Option<&View>, placing: &Placing) -> Result<Option<Position>> {
         let tree = self.tree;
         if let Some(matrix) = tree.child(given, "CartesianTransformation").and_then(|t| self.object(t)) {
             // It holds for every shape of the part (7.1).
@@ -747,14 +752,15 @@ impl<'a> Reading<'a> {
         let Some(placement) = self.relation(relation)? else { return Ok(None) };
         let mut elsewhere = Vec::new();
         if relations.len() > 1 {
-            let here: HashSet<usize> = self.files_of(shape.as_slice(), placing).into_iter().collect();
+            let inside = child.map(|c| self.models_inside(c.node, placing)).unwrap_or_default();
+            let here: HashSet<usize> = self.files_of(shape.as_slice(), placing, &inside).into_iter().collect();
             for (_, (relation, shape)) in relations.iter().enumerate().filter(|(at, _)| *at != chosen) {
                 // An unknown unit does not refuse the file here: this shape may not be needed.
                 let other = self.relation(*relation).unwrap_or_default();
                 if other == Some(placement) {
                     continue;
                 }
-                let files = self.files_of(shape.as_slice(), placing);
+                let files = self.files_of(shape.as_slice(), placing, &inside);
                 elsewhere.extend(files.into_iter().filter(|f| !here.contains(f)).map(|f| (f, other)));
                 if self.elsewhere.saturating_add(elsewhere.len()) > MAX_FILES_NAMED {
                     return Err(Error::TooManyElements);
@@ -830,7 +836,7 @@ impl<'a> Reading<'a> {
     }
 
     /// The files of each view's shape.
-    fn shapes(&mut self, views: &[View], placing: &HashSet<usize>) -> Result<Vec<Shape>> {
+    fn shapes(&mut self, views: &[View], placing: &Placing) -> Result<Vec<Shape>> {
         let tree = self.tree;
         let mut out = Vec::with_capacity(views.len());
         let mut named = 0usize;
@@ -839,12 +845,13 @@ impl<'a> Reading<'a> {
             if named > MAX_FILES_NAMED { Err(Error::TooManyElements) } else { Ok(()) }
         };
         for view in views {
+            let inside = self.models_inside(view.node, placing);
             let defining: Vec<usize> = tree.each(view.node, "DefiningGeometry").collect();
-            let mut geometry = distinct(self.files_of(&defining, placing));
+            let mut geometry = distinct(self.files_of(&defining, placing, &inside));
             // Each other model is a whole shape, with all the files it is split into.
             let mut alternatives = Vec::new();
             for model in tree.each(view.node, "AuxiliaryGeometry").flat_map(|a| tree.each(a, "GeometricModel")) {
-                let files = distinct(self.files_of(&[model], placing));
+                let files = distinct(self.files_of(&[model], placing, &inside));
                 count(&files)?;
                 alternatives.push(files);
             }
@@ -883,22 +890,65 @@ impl<'a> Reading<'a> {
         tree.each(node, "DefiningGeometry").chain(others).collect()
     }
 
+    /// What the assemblies of the file place.
+    fn placing(&self, views: &[View]) -> Placing {
+        let tree = self.tree;
+        let relations = tree.all().filter(|n| tree.name(*n) == "Placement").flat_map(|p| tree.children(p)).filter_map(|r| self.referred(r)).collect();
+        let mut models = HashMap::new();
+        for node in tree.all().filter(|n| matches!(tree.name(*n), "PartView" | "Occurrence")) {
+            let named: Vec<usize> = self.models_named(node).into_iter().filter_map(|m| self.referred(m)).collect();
+            if !named.is_empty() {
+                models.insert(node, named);
+            }
+        }
+        let mut within = HashMap::new();
+        for view in views {
+            let mut placed = HashSet::new();
+            for usage in tree.each(view.node, "ViewOccurrenceRelationship") {
+                let occurrence = tree.child(usage, "Related").and_then(|r| self.referred(r)).filter(|o| tree.name(*o) == "Occurrence");
+                placed.extend(occurrence.and_then(|o| tree.around(o, "PartView")));
+                placed.extend(occurrence.filter(|o| models.contains_key(o)));
+            }
+            if !placed.is_empty() {
+                within.insert(view.node, placed);
+            }
+        }
+        Placing { relations, models, within }
+    }
+
+    /// The geometric models of the parts in the assembly `view`, however deep in it.
+    fn models_inside(&self, view: usize, placing: &Placing) -> HashSet<usize> {
+        let mut out = HashSet::new();
+        let (mut open, mut seen) = (vec![view], HashSet::from([view]));
+        while let Some(at) = open.pop() {
+            for placed in placing.within.get(&at).into_iter().flatten().take_while(|_| self.tree.step()) {
+                if seen.insert(*placed) {
+                    out.extend(placing.models.get(placed).into_iter().flatten().take_while(|_| self.tree.step()));
+                    open.push(*placed);
+                }
+            }
+        }
+        out
+    }
+
     /// The file a geometric model is in.
     fn file_of(&self, model: usize) -> Option<usize> {
         self.tree.child(model, "ExternalFile").and_then(|f| self.object(f)).filter(|f| self.tree.name(*f) == "File")
     }
 
-    fn files_of(&self, given: &[usize], placing: &HashSet<usize>) -> Vec<usize> {
-        self.models_of(given, placing).files
+    fn files_of(&self, given: &[usize], placing: &Placing, inside: &HashSet<usize>) -> Vec<usize> {
+        self.models_of(given, placing, inside).files
     }
 
     /// The files the geometric models `given` refers to are in: each model's own file, and those of
     /// the models it is made of in the same place (geometry of an assembly, 11.1; a split model).
-    /// With them, what these models name that is not among the files.
-    fn models_of(&self, given: &[usize], placing: &HashSet<usize>) -> Models {
+    /// With them, what these models name that is not among the files. The model of an assembly can
+    /// refer to those of the parts `inside` it ([`Self::models_inside`]): these are not looked at, for
+    /// the parts bring in their files themselves.
+    fn models_of(&self, given: &[usize], placing: &Placing, inside: &HashSet<usize>) -> Models {
         let tree = self.tree;
         let mut out = Models { missing: given.iter().any(|g| self.referred(*g).is_none()), ..Default::default() };
-        let mut open: Vec<usize> = given.iter().rev().filter_map(|g| self.referred(*g)).collect();
+        let mut open: Vec<usize> = given.iter().rev().filter_map(|g| self.referred(*g)).filter(|m| !inside.contains(m)).collect();
         let mut seen = HashSet::new();
         while let Some(model) = open.pop() {
             if !seen.insert(model) {
@@ -908,11 +958,14 @@ impl<'a> Reading<'a> {
             out.missing |= file.is_none() && self.kind(model).starts_with("External");
             out.files.extend(file);
             let mut parts = Vec::new();
-            for relation in tree.each(model, "RepresentationRelationship").filter(|r| !placing.contains(r)) {
+            for relation in tree.each(model, "RepresentationRelationship").filter(|r| !placing.relations.contains(r)) {
                 let Some((related, of)) = tree.child(relation, "Related").and_then(|r| Some((r, self.referred(r)?))) else {
                     out.missing = true;
                     continue;
                 };
+                if inside.contains(&of) {
+                    continue;
+                }
                 let same = matches!(
                     self.kind(relation),
                     "GeometricRepresentationRelationshipWithSameCoordinateSpace" | "GeneralGeometricRepresentationRelationship"

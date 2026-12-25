@@ -189,7 +189,7 @@ impl Plan {
 
     /// `selected`: the import reads one body occurrence of the file (`body_index`), so a root it
     /// keeps is the import's own component only when the file had no other root.
-    fn of(imp: &StepImport, selected: bool) -> Plan {
+    pub(super) fn of(imp: &StepImport, selected: bool) -> Plan {
         let mut plan = Plan::default();
         // One root product is the import's own component; several are components under it.
         // (A root whose solids all failed holds no component.)

@@ -983,6 +983,43 @@ fn a_step_xml_component_with_several_assembly_files_unlocks_at_once() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A part file can be an assembly, and what is in it counts as often as the part is placed. By hand:
+/// a tray of 10 rows of 10 cubes has 10 × 11 = 110 placements, 1000 trays in three levels of 10 make
+/// 10 + 100 + 1000 of their own, so 111,110 in all, of 30 uses in the XML and 20 in the STEP file.
+#[test]
+fn a_step_xml_assembly_with_too_much_in_its_part_files_is_refused() {
+    let dir = temp_dir("stpx-many");
+    let cube = box_solid(Vec3::ZERO, Vec3::new(1.0, 1.0, 1.0)).unwrap();
+    let product = |name: &str, bodies, child: Option<usize>| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
+        name: name.into(),
+        bodies,
+        children: child.into_iter().flat_map(|c| (0..10_i32).map(move |i| (c, at(f64::from(i) * 2.0, 0.0, 0.0), format!("{c}-{i}")))).collect(),
+    };
+    let products = [
+        product("Tray", Vec::new(), Some(1)),
+        product("Row", Vec::new(), Some(2)),
+        product("Cube", vec![ExportBody { name: "Cube".into(), body: &cube, color: None }], None),
+    ];
+    std::fs::write(dir.join("tray.stp"), step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    let names: Vec<[String; 3]> = (0..10).map(|i| ["rack", "shelf", "tray"].map(|part| format!("{part}.{i}"))).collect();
+    let ten = |part: &'static str, level: usize| names.iter().map(|n| (part, n[level].as_str(), cartesian(NO_TURN, "0 0 0"))).collect::<Vec<_>>();
+    let (racks, shelves, trays) = (ten("Rack", 0), ten("Shelf", 1), ten("Tray", 2));
+    let parts: [(&str, &str, &[(&str, &str, String)]); 4] =
+        [("Hall", "", &racks), ("Rack", "", &shelves), ("Shelf", "", &trays), ("Tray", "tray.stp", &[])];
+    let path = written(&dir, "hall.stpx", &step_xml("milli metre", &parts, ""));
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+    let before = s.doc.to_json();
+    for command in ["file.insert_step", "doc.open"] {
+        let e = s.execute(command, &json!({"path": path})).unwrap_err().to_string();
+        assert!(e.contains("with what is in its part files") && e.contains("more than 100000 placements"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Deleting an import deletes the component it made, unless the STEP XML file put more in it: another
 /// file of the part, or the parts of an assembly with a file of its own. By hand: cubes of 1 to 4 mm,
 /// the pair of files moved by 100 and the part of one file by 200.

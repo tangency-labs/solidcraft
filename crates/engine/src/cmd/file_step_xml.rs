@@ -14,7 +14,7 @@ use cad_geom::rigid::Rigid3;
 use cad_geom::vector::scaled;
 use serde_json::Value;
 use solidcraft_doc::joints::placement_moved;
-use solidcraft_doc::{IDENTITY, Mat};
+use solidcraft_doc::{IDENTITY, MAX_PLACEMENTS, Mat};
 use solidcraft_io::step_xml::{self, File, Frame, Named, Placement, Structure};
 use solidcraft_io::{StepFeature, vfs};
 
@@ -324,6 +324,41 @@ fn holding_bodies(plan: &Plan, contents: &[(Option<usize>, Vec<String>)]) -> Has
     holding
 }
 
+/// How many placements `plan` makes in the import's component, each repetition of an assembly counted
+/// with all that is in it. `more` are those each slot has besides (`None`: the component itself).
+fn placements(plan: &Plan, more: HashMap<Option<usize>, usize>) -> usize {
+    let mut above: HashMap<usize, Vec<Option<usize>>> = HashMap::new();
+    // The placements in each slot that are not counted yet: a slot is counted when it has none.
+    let mut open_in: HashMap<Option<usize>, usize> = HashMap::new();
+    for place in &plan.places {
+        above.entry(place.slot).or_default().push(place.parent);
+        *open_in.entry(place.parent).or_default() += 1;
+    }
+    let mut inside = more;
+    let mut whole: Vec<usize> = (0..plan.slots.len()).filter(|slot| !open_in.contains_key(&Some(*slot))).collect();
+    while let Some(slot) = whole.pop() {
+        let each = inside.get(&Some(slot)).copied().unwrap_or(0).saturating_add(1);
+        for parent in above.remove(&slot).into_iter().flatten() {
+            let sum = inside.entry(parent).or_default();
+            *sum = sum.saturating_add(each);
+            let Some(left) = open_in.get_mut(&parent) else { continue };
+            *left = left.saturating_sub(1);
+            if *left == 0 {
+                whole.extend(parent);
+            }
+        }
+    }
+    inside.get(&None).copied().unwrap_or(0)
+}
+
+/// Whether the design still shows whole with `inside` placements in a new component of the active one:
+/// past [`MAX_PLACEMENTS`] the rest would be missing without a word.
+fn fits(s: &Session, inside: usize) -> bool {
+    let there = s.doc.placements();
+    let times = there.iter().filter(|(component, ..)| *component == s.active_component).count().max(1);
+    there.len().saturating_add(times.saturating_mul(inside.saturating_add(1))) <= MAX_PLACEMENTS
+}
+
 /// Add the assembly of the STEP XML file at `path`, read as `bytes`, in a new component named after
 /// the file. The design stays as it was when that fails.
 pub(super) fn add(
@@ -364,6 +399,17 @@ pub(super) fn add(
     // A file read to see whether a shape is whole there is in no part when another shape was taken.
     let used: HashSet<&String> = contents.iter().flat_map(|(_, keys)| keys).collect();
     files.read.retain(|key, _| used.contains(key));
+    // The reader counted what the XML places. A part file can be an assembly too, and is there as often
+    // as its part.
+    let in_file = |sf: &StepFeature| placements(&Plan::of(&sf.import, false), HashMap::new());
+    let in_files: HashMap<&String, usize> = files.read.iter().filter_map(|(key, sf)| Some((key, in_file(sf.as_ref().ok()?)))).collect();
+    let of_part = |keys: &[String]| keys.iter().filter_map(|key| in_files.get(key)).fold(0usize, |sum, n| sum.saturating_add(*n));
+    let more = contents.iter().map(|(slot, keys)| (*slot, of_part(keys))).collect();
+    if !fits(s, placements(&layout.plan, more)) {
+        return Err(failed(format!(
+            "with what is in its part files, the assembly would bring the design to more than {MAX_PLACEMENTS} placements, the most SolidCraft shows"
+        )));
+    }
     let mut said = warnings;
     if layout.refused.count > 0 {
         let parts = counted(layout.refused.count, "part was", "parts were");
@@ -600,6 +646,23 @@ mod tests {
         ] {
             assert_eq!(of(axes), None, "{axes:?}");
         }
+    }
+
+    /// By hand: a pair (slot 1) holds two bolts (slot 0), each with 5 placements in its file, so
+    /// 2 × 6 = 12, and the import a bolt of its own beside the pair, 6 + 13 = 19. A bolt comes first.
+    #[test]
+    fn placements_in_part_files_count_as_often_as_the_part() {
+        let place = |slot, parent| Place { slot, parent, transform: IDENTITY, name: None };
+        let mut plan = Plan::default();
+        plan.slots.extend([Slot::default(), Slot::default()]);
+        plan.places.extend([place(0, None), place(1, None), place(0, Some(1)), place(0, Some(1))]);
+        assert_eq!(placements(&plan, HashMap::new()), 4);
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), 5)])), 19);
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), 5), (None, 3)])), 22, "a file of the assembly itself");
+        assert_eq!(placements(&plan, HashMap::from([(Some(0), usize::MAX)])), usize::MAX);
+        let s = Session::default();
+        // The design itself and the import's component are two of them.
+        assert_eq!([MAX_PLACEMENTS - 2, MAX_PLACEMENTS - 1, usize::MAX].map(|inside| fits(&s, inside)), [true, false, false]);
     }
 
     /// A file two parts name is read once: the second finds it though it is gone by then.
