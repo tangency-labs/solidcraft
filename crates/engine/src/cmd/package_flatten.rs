@@ -217,9 +217,11 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
 /// Take the design's saved notes out of `doc`, a copy to send, named in `left_out` when it has any:
 /// they hold what the person asked the Assistant, in their own words. The copy records none either.
 pub(super) fn without_design_notes(doc: &mut Document, left_out: &mut Vec<String>) {
-    if !std::mem::take(&mut doc.design_notes).entries.is_empty() {
+    if doc.has_saved_notes() {
+        doc.clear_saved_notes();
         left_out.push("the design's saved notes".into());
     }
+    doc.design_notes = Default::default();
 }
 
 /// `doc` without its history: no features, sketches, parameters, configurations, links,

@@ -3376,12 +3376,14 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
     for snap in s.undo.iter_mut().chain(s.redo.iter_mut()) {
         if snap.doc.name == from {
             let old = std::sync::Arc::as_ptr(&snap.doc);
+            let held = std::sync::Arc::downgrade(&snap.doc);
             if let Some((_, new)) = renamed.iter().find(|(known, _)| *known == old) {
                 snap.doc = new.clone();
             } else {
                 std::sync::Arc::make_mut(&mut snap.doc).name = to.to_string();
                 renamed.push((old, snap.doc.clone()));
             }
+            snap.rewritten_from(held);
         }
     }
     let follow = |doc: &mut std::sync::Arc<solidcraft_doc::Document>| match renamed.iter().find(|(old, _)| *old == std::sync::Arc::as_ptr(doc)) {
@@ -3453,9 +3455,9 @@ fn leave_out_notes(s: &mut Session, keep: &[solidcraft_doc::design_notes::Design
         let at = Arc::as_ptr(doc);
         if let Some((_, without)) = made.get(&at) {
             *doc = without.clone();
-        } else if doc.design_notes.entries.iter().any(|note| !keep.contains(note)) {
+        } else if doc.has_saved_notes_beside(keep) {
             let mut without = (**doc).clone();
-            without.design_notes.entries.retain(|note| keep.contains(note));
+            without.leave_out_saved_notes(keep);
             let without = Arc::new(without);
             let old = std::mem::replace(doc, without.clone());
             made.insert(at, (old, without));
@@ -3472,7 +3474,9 @@ fn leave_out_notes(s: &mut Session, keep: &[solidcraft_doc::design_notes::Design
         modes.extend(checkpoint.mode.as_mut());
     }
     for step in steps {
+        let held = Arc::downgrade(&step.doc);
         leave_out(&mut step.doc);
+        step.rewritten_from(held);
         sketches.extend(step.sketch_entry.as_mut());
     }
     for entry in sketches {
@@ -4201,7 +4205,7 @@ impl Session {
     pub fn without_notes(&self) -> Session {
         let mut copy = self.scratch();
         copy.path.clone_from(&self.path);
-        copy.doc_mut().design_notes.clear();
+        copy.doc_mut().clear_saved_notes();
         copy
     }
 
@@ -4596,8 +4600,8 @@ impl Session {
         if design.kernel != kernel {
             design.to_mut().kernel = kernel;
         }
-        if self.leaves_out_notes && !design.design_notes.entries.is_empty() {
-            design.to_mut().design_notes.clear();
+        if self.leaves_out_notes && design.has_saved_notes() {
+            design.to_mut().clear_saved_notes();
         }
         design
     }
@@ -5866,7 +5870,7 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin_named = str_(p, "format").filter(|f| f.contains('.')).is_some_and(|f| crate::plugin::exporters(s).into_iter().any(|e| e.id == f));
     let format_named = if plugin_named { None } else { Format::from_name(str_(p, "format").unwrap_or(path)).ok() };
     // Design JSON without the saved notes: written from a copy, so the design keeps them.
-    if format_named == Some(Format::DESIGN) && !keeps_notes(cmd, p)? && !s.doc.design_notes.entries.is_empty() {
+    if format_named == Some(Format::DESIGN) && !keeps_notes(cmd, p)? && s.doc.has_saved_notes() {
         return export(&mut s.without_notes(), p);
     }
     if let Some(which) = crate::schema::file::model_threads(p.get("model_threads"), format_named).map_err(|e| bad(cmd, e))? {

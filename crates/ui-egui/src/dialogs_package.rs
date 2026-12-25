@@ -25,7 +25,7 @@ pub struct Package {
 /// Open the window: history kept, every body exact B-rep when it is turned off.
 pub fn open(app: &mut SolveApp) {
     let bodies = app.session.world_state().map(|w| w.bodies.iter().map(|b| (b.name.clone(), false)).collect()).unwrap_or_default();
-    let notes = (!app.session.doc.design_notes.entries.is_empty()).then_some(true);
+    let notes = app.session.doc.has_saved_notes().then_some(true);
     app.dialog = Some(Dialog::new(Kind::Package(Package { keep_history: true, notes, bodies }), Vec::new()));
 }
 

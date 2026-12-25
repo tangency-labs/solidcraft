@@ -26,6 +26,7 @@ use std::fmt::Write as _;
 use std::io::{Cursor, Read};
 
 use serde::de::IgnoredAny;
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use solidcraft_doc::json_layout::{compact, depth, pretty_within};
 use solidcraft_format::container::digest;
@@ -110,6 +111,33 @@ pub fn design_text(bytes: &[u8]) -> String {
         Ok(_) => summary("not JSON and not a SolidCraft container", bytes),
         Err(_) => summary("not text and not a SolidCraft container", bytes),
     }
+}
+
+/// Whether the design in `bytes` has a property called `key`, at any depth of its JSON, told by the
+/// property names as JSON reads them, whatever escapes they are written with. The design need not
+/// read as one: a damaged file is told too. `None` when it can't be told: the container or its
+/// `document.json` doesn't read, or what is there is not the JSON of a design.
+pub fn design_names_property(bytes: &[u8], key: &str) -> Option<bool> {
+    fn named(v: &Value, key: &str) -> bool {
+        match v {
+            Value::Array(a) => a.iter().any(|v| named(v, key)),
+            Value::Object(o) => o.contains_key(key) || o.values().any(|v| named(v, key)),
+            _ => false,
+        }
+    }
+    let text: Cow<'_, [u8]> = if is_design_container(bytes) {
+        const DOCUMENT: &str = "document.json";
+        let mut reader = PackageReader::new(Cursor::new(bytes)).ok()?;
+        let names = reader.indexed_part_names();
+        let mut found = names.iter().filter(|(name, _)| name == DOCUMENT);
+        let (Some((_, index)), None) = (found.next(), found.next()) else { return None };
+        Cow::Owned(reader.limited_part_at(*index, part_limit(DOCUMENT)).ok()?)
+    } else {
+        Cow::Borrowed(bytes)
+    };
+    let design: Value = serde_json::from_slice(&text).ok()?;
+    design.get("features")?;
+    Some(named(&design, key))
 }
 
 /// One line for a file too large to read whole, from its bytes read a piece at a time. It says

@@ -57,7 +57,7 @@ fn ask(app: &mut SolveApp, waiting: Waiting) {
 }
 
 fn has_notes(app: &SolveApp) -> bool {
-    !app.session.doc.design_notes.entries.is_empty()
+    app.session.doc.has_saved_notes()
 }
 
 /// Whether a save of the design to `path` writes its notes to a second file: it has a file of its

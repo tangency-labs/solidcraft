@@ -2155,11 +2155,32 @@ mod tests {
         let plain = String::from_utf8(solidcraft_engine::io::write_design(&plain).unwrap()).unwrap();
         let damaged = |text: &str| text.replacen("\"features\": [", "\"features\": [7,", 1).into_bytes();
         assert!(solidcraft_engine::io::read_design(&damaged(&plain)).is_err(), "it does not open");
+        // A design container holding only the design's own part, as `document` has it.
+        let damaged_container = |document: &[u8]| {
+            use std::io::Write as _;
+            let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            for (name, part) in [("container.json", &br#"{"format":"solidcraft-container/1"}"#[..]), ("document.json", document)] {
+                zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+                zip.write_all(part).unwrap();
+            }
+            zip.finish().unwrap().into_inner()
+        };
+        let mut newer: serde_json::Value = serde_json::from_str(&plain).unwrap();
+        newer["format"] = json!(solidcraft_engine::doc::format::format_string(solidcraft_engine::doc::format::FORMAT + 1));
+        newer["design_notes"] = json!({"entries": [{"id": "later", "request": NOTE_WORDS}]});
+        let newer = newer.to_string();
+        let kept = solidcraft_engine::io::read_design(newer.as_bytes()).unwrap();
+        assert!(kept.design_notes.entries.is_empty() && kept.to_json().contains(NOTE_WORDS), "kept unread, for the next save");
         for (what, file, sent) in [
             ("container", container, true),
             ("json", text.clone().into_bytes(), true),
             ("damaged, with notes", damaged(&text), false),
+            // The same key to every JSON reader, but not to a search of the text.
+            ("damaged, with notes under an escaped key", damaged(&text.replace("\"design_notes\"", "\"design\\u005fnotes\"")), false),
+            ("damaged container, with notes", damaged_container(&damaged(&text)), false),
             ("damaged, without", damaged(&plain), true),
+            ("damaged container, without", damaged_container(&damaged(&plain)), true),
+            ("of a newer version, its notes not readable here", newer.into_bytes(), true),
             ("not a design", b"not a design".to_vec(), false),
         ] {
             let design = dir.join("design.sc");

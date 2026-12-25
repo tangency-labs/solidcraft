@@ -445,4 +445,67 @@ mod tests {
         assert!(!session_holds_the_words(&s));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// #33142: notes of a newer version this one can't read are kept for the next save. Every file
+    /// written without the notes is without those too, and so is the open design once it is that file;
+    /// the original keeps them.
+    #[test]
+    fn notes_kept_unread_stay_out_of_every_file_written_without_the_notes() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-copy-notes-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut plain = Session::default();
+        plain.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let mut file: serde_json::Value = serde_json::from_str(&plain.doc.to_json()).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        file["design_notes"] = json!({"record": true, "entries": [{"id": "later", "request": WORDS}]});
+        let original = dir.join("newer.json");
+        std::fs::write(&original, file.to_string()).unwrap();
+        let open = || {
+            let mut s = Session::default();
+            s.execute("doc.open", &json!({"path": original})).unwrap();
+            assert!(s.doc.design_notes.entries.is_empty() && s.doc.to_json().contains(WORDS), "kept unread");
+            s
+        };
+        let mut s = open();
+        for (command, name) in [("file.save_as", "with.sc"), ("file.export", "with.json")] {
+            let path = dir.join(name);
+            open().execute(command, &json!({"path": path})).unwrap();
+            assert!(!parts_with_the_words(&path).is_empty(), "{command}: kept unless told otherwise");
+        }
+        for (command, name, more) in [
+            ("file.package", "sent.sc", json!({"design_notes": false})),
+            ("file.package", "bodies.sc", json!({"keep_history": false})),
+            ("file.export", "sent.json", json!({"design_notes": false})),
+        ] {
+            let path = dir.join(name);
+            let mut params = json!({"path": path});
+            params.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            s.execute(command, &params).unwrap();
+            assert_eq!(parts_with_the_words(&path), Vec::<String>::new(), "{command} {name}");
+            assert!(s.doc.to_json().contains(WORDS), "{command}: the open design keeps them");
+        }
+        for taken_up in [false, true] {
+            let mut s = open();
+            s.execute("solid.sphere", &json!({"diameter": 4, "operation": "new"})).unwrap();
+            let path = dir.join(format!("copy {taken_up}.sc"));
+            let params = json!({"path": path, "design_notes": false});
+            if taken_up {
+                let mut worker = s.scratch();
+                worker.path.clone_from(&s.path);
+                worker.execute("file.save_as", &params).unwrap();
+                s.adopt_save(&worker);
+            } else {
+                s.execute("file.save_as", &params).unwrap();
+            }
+            assert_eq!(parts_with_the_words(&path), Vec::<String>::new());
+            assert!(!s.is_dirty() && !session_holds_the_words(&s), "taken up: {taken_up}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert!(!s.doc.to_json().contains(WORDS));
+        }
+        s.execute("design_notes.clear", &json!({})).unwrap();
+        assert!(!s.doc.to_json().contains(WORDS), "Delete Saved Notes deletes them");
+        assert!(!parts_with_the_words(&original).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

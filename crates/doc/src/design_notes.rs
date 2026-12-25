@@ -179,6 +179,54 @@ impl DesignNotes {
     }
 }
 
+/// The notes' section in a design's file.
+pub const SECTION: &str = "design_notes";
+
+/// Taking the saved notes out of a design, wherever that is done (#33142): the entries this build
+/// read, and what it keeps of a newer build's notes it could not read ([`crate::newer_file`]), which
+/// a save would write back.
+impl crate::Document {
+    /// Whether the design holds saved notes, read or kept unread.
+    pub fn has_saved_notes(&self) -> bool {
+        self.has_saved_notes_beside(&[])
+    }
+
+    /// [`Self::has_saved_notes`], not counting the entries in `keep`.
+    pub fn has_saved_notes_beside(&self, keep: &[DesignNote]) -> bool {
+        self.design_notes.entries.iter().any(|note| !keep.contains(note)) || self.newer_file.as_ref().is_some_and(|file| file.holds(SECTION))
+    }
+
+    /// Take every saved note out; recording stays as it is. Returns how many entries there were.
+    pub fn clear_saved_notes(&mut self) -> usize {
+        let read = self.design_notes.entries.len();
+        self.leave_out_saved_notes(&[]);
+        read
+    }
+
+    /// Take the saved notes out but for the entries in `keep`.
+    pub fn leave_out_saved_notes(&mut self, keep: &[DesignNote]) {
+        self.design_notes.entries.retain(|note| keep.contains(note));
+        if !self.newer_file.as_ref().is_some_and(|file| file.holds(SECTION)) {
+            return;
+        }
+        // A part of the container the notes named stays when something else kept unread names it.
+        let mut used = std::collections::HashSet::new();
+        for feature in &self.features {
+            if let crate::FeatureKind::NewerFileFeature { raw } = &feature.kind {
+                solidcraft_format::newer::strings_in(&raw.0, &mut |s| {
+                    used.insert(s.to_owned());
+                });
+            }
+        }
+        for file in self.drawings.iter().filter_map(|drawing| drawing.newer_file.as_ref()) {
+            used.extend(file.part_names().map(str::to_owned));
+        }
+        if let Some(file) = &mut self.newer_file {
+            std::sync::Arc::make_mut(file).forget(SECTION, |name| used.contains(name));
+        }
+    }
+}
+
 impl DesignNote {
     /// The entry for a turn that took the design from `before` to `after`, or `None` when it changed
     /// no feature and no parameter. `at`: when the turn ended (ms since the epoch, UTC).
@@ -407,6 +455,54 @@ mod tests {
         let mut notes = DesignNotes { record: true, entries: vec![DesignNote { id: u64::MAX, ..entry() }] };
         assert_eq!(notes.push(entry()), 2);
         assert_eq!(notes.entries.iter().map(|e| e.id).collect::<Vec<_>>(), vec![1, 2]);
+    }
+
+    /// #33142: a newer build's notes this build can't read, or fields of them it doesn't know, are kept
+    /// for the next save; taking the notes out takes them too, and only them, with no word of them left
+    /// in what is said about the file.
+    #[test]
+    fn notes_kept_unread_are_taken_out_with_the_others() {
+        const WORDS: &str = "zebra-quilt-4711";
+        let mut file: serde_json::Value = serde_json::from_str(&crate::Document::new("Part").to_json()).unwrap();
+        file["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        file["future_section"] = serde_json::json!({"keep": "me"});
+        for (notes, read) in [
+            (serde_json::json!({"record": true, "entries": [{"id": WORDS, "request": WORDS}]}), 0),
+            (serde_json::json!(WORDS), 0),
+            (serde_json::json!({"record": true, "entries": [{"id": 1, "at": 1, "request": "x", "reply": WORDS}]}), 1),
+            (serde_json::json!({"record": true, "transcript": [WORDS]}), 0),
+        ] {
+            file["design_notes"] = notes.clone();
+            let mut doc = crate::format::read(&file.to_string()).unwrap();
+            assert_eq!(doc.design_notes.entries.len(), read, "{notes}");
+            assert!(doc.to_json().contains(WORDS), "{notes}: a save keeps them");
+            let said = doc.newer_file.as_ref().unwrap().warnings().join("\n");
+            assert!(said.contains("design_notes") && !said.contains(WORDS), "{notes}: named, not quoted: {said}");
+            assert!(doc.has_saved_notes(), "{notes}");
+            let recorded = doc.design_notes.record;
+            assert_eq!(doc.clear_saved_notes(), read, "{notes}");
+            assert!(!doc.has_saved_notes() && doc.design_notes.record == recorded, "{notes}");
+            let json = doc.to_json();
+            assert!(!json.contains(WORDS) && json.contains("future_section"), "{notes}: {json}");
+            assert!(!doc.newer_file.as_ref().unwrap().warnings().join("\n").contains("design_notes"), "{notes}");
+        }
+        file["design_notes"] = serde_json::json!({"record": false, "entries": []});
+        assert!(!crate::format::read(&file.to_string()).unwrap().has_saved_notes(), "nothing is noted");
+    }
+
+    /// A container's part that only the notes named goes with them; one something else names stays.
+    #[test]
+    fn a_part_only_the_notes_named_goes_with_them() {
+        let mut file: serde_json::Value = serde_json::from_str(&crate::Document::new("Part").to_json()).unwrap();
+        file["format"] = serde_json::json!(crate::format::format_string(crate::format::FORMAT + 1));
+        file["design_notes"] = serde_json::json!({"later": ["blobs/notes", "blobs/shared"]});
+        file["future_section"] = serde_json::json!({"part": "blobs/shared"});
+        let mut doc = crate::format::read(&file.to_string()).unwrap();
+        let kept = std::sync::Arc::make_mut(doc.newer_file.as_mut().unwrap());
+        kept.parts = ["blobs/notes", "blobs/shared", "blobs/other"].map(|name| (name.to_owned(), std::sync::Arc::from(&b"x"[..]))).to_vec();
+        doc.clear_saved_notes();
+        let names: Vec<&str> = doc.newer_file.as_ref().unwrap().parts.iter().map(|(name, _)| name.as_str()).collect();
+        assert_eq!(names, ["blobs/shared", "blobs/other"]);
     }
 
     #[test]

@@ -1889,6 +1889,30 @@ mod tests {
         }
     }
 
+    /// #33142: clean view shows only the model, but its Save As key works: the question shows there, and
+    /// its buttons and Escape answer it, Escape without leaving clean view.
+    #[test]
+    fn the_notes_question_is_answered_in_clean_view() {
+        for (step, copied) in [(json!({"click": {"handle": "dialog:apply"}}), Some(0)), (json!({"key": "Escape"}), None)] {
+            let mut h = crate::scenario::Harness::new();
+            with_a_note(&mut h, "Part.sc");
+            h.app.run("tab.window.clean", json!({"window": 0, "on": true})).unwrap();
+            h.frames(2);
+            let copy = h.dir.join("Copy.sc");
+            let chosen = copy.to_string_lossy().into_owned();
+            h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+            h.step(&json!({"key": "S", "cmd": true, "shift": true})).unwrap();
+            h.frames(4);
+            assert!(h.app.copy_notes.is_some() && crate::view_windows::is_clean(&h.app), "{step}: asked");
+            h.step(&step).unwrap();
+            h.frames(2);
+            h.settle();
+            assert!(h.app.copy_notes.is_none() && !h.app.file_picker_busy(), "{step}");
+            assert_eq!(copy.exists().then(|| notes_in(&copy)), copied, "{step}");
+            assert!(crate::view_windows::is_clean(&h.app), "{step}: the view stays as it was");
+        }
+    }
+
     /// #33142: a copy that can't be written leaves the notes in the open design, on a worker and
     /// through a browser's storage, where they leave only once the storage has the file.
     #[test]

@@ -474,25 +474,21 @@ type DesignChoice = (Option<(String, Vec<u8>)>, Option<&'static str>, Option<&'s
 /// saved notes: they repeat what the person asked the Assistant, and no fault needs them (#33142).
 fn attached(doc: &solidcraft_engine::doc::Document) -> Option<Vec<u8>> {
     let mut doc = std::borrow::Cow::Borrowed(doc);
-    if !doc.design_notes.entries.is_empty() {
-        doc.to_mut().design_notes.clear();
+    if doc.has_saved_notes() {
+        doc.to_mut().clear_saved_notes();
     }
     solidcraft_engine::io::write_design_container_as_is(&doc).ok()
 }
 
-/// The design file `bytes` without its saved notes: as it is when it has none. `None` when it can't
-/// be read and may hold some.
+/// The design file `bytes` without its saved notes: as it is when its JSON has no section for them,
+/// damaged or not. `None` when it doesn't read as a design and it can't be told that it has none.
 fn file_without_notes(bytes: Vec<u8>) -> Option<Vec<u8>> {
-    // The design may be what the app crashed on.
-    match std::panic::catch_unwind(|| solidcraft_engine::io::read_design(&bytes)) {
-        Ok(Ok(doc)) if doc.design_notes.entries.is_empty() => Some(bytes),
-        Ok(Ok(doc)) => attached(&doc),
-        // The text of a damaged file still shows whether the design's own part is there and has notes.
-        _ => {
-            let text = solidcraft_engine::io::design_text(&bytes);
-            (text.contains("\"features\"") && !text.contains("\"design_notes\"")).then_some(bytes)
-        }
+    if solidcraft_engine::io::design_names_property(&bytes, solidcraft_engine::doc::design_notes::SECTION) == Some(false) {
+        return Some(bytes);
     }
+    // The design may be what the app crashed on.
+    let doc = std::panic::catch_unwind(|| solidcraft_engine::io::read_design(&bytes)).ok()?.ok()?;
+    attached(&doc)
 }
 
 /// The design a report attaches, always without its saved notes.

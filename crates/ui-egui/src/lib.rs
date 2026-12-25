@@ -7075,6 +7075,9 @@ impl SolveApp {
                 dialogs::show(self, ui.ctx());
             }
             insert_design_options::show(self, ui.ctx());
+            // Save As works by its key here too: its question about the saved notes must show, or the
+            // save would wait for an answer nobody can give.
+            copy_notes::show(self, ui.ctx());
             return;
         }
         if !self.embedded && !self.embed_editor {
