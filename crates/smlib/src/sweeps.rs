@@ -291,6 +291,21 @@ impl Brep {
         core::sweep::project_curves(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
     }
 
+    /// [`Brep::project_curves`], each curve with the parameters inside its interval, in order,
+    /// where it turns back at the outline of the face's surface seen along `direction`: between
+    /// two of them it lies on the near side of the face or on the far one.
+    #[allow(clippy::type_complexity)]
+    pub fn project_curves_with_turns(
+        &self,
+        face_point: [f64; 3],
+        pick_tolerance: f64,
+        curves: &[Curve],
+        direction: [f64; 3],
+        tolerance: f64,
+    ) -> Result<Vec<(Curve, [f64; 2], Vec<f64>)>> {
+        core::sweep::project_curves_with_turns(self.core(), face_point, pick_tolerance, curves, direction, tolerance)
+    }
+
     /// [`Brep::project_curves`] with each piece on the face continued past the face's edges on
     /// the face's surface extended, untrimmed, until the curve ends or the projection turns
     /// round the surface's outline: per piece, the face's curves, their continuation (`None`

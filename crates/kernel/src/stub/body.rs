@@ -2392,6 +2392,14 @@ pub fn plane_section_regions(_body: &Body, _plane: &Plane, _tolerance: f64) -> R
     refused("plane section")
 }
 
+/// The regions where `plane` cuts `body`, measured.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn section_measure(_body: &Body, _plane: &Plane, _tolerance: f64) -> Result<Vec<solidcraft_kernel_api::SectionRegion>> {
+    refused("section measure")
+}
+
 /// Planar regions `a` combined with `b` by `op`.
 ///
 /// # Errors
