@@ -1030,9 +1030,9 @@ fn mark_piece_names(d: &mut Document, version: u32, applied: Option<&[String]>) 
     }
 }
 
-/// The last format change made before Convert Mesh united parts of a mesh that run through each
-/// other (#37394, in 0.72.0), which changed no format of its own: a design without it was converted
-/// the old way.
+/// The last format change of 0.72.0, the release that began to unite parts of a mesh that run
+/// through each other in Convert Mesh (#37394). That changed no format of its own: a design without
+/// this change was converted the old way.
 const MESH_PARTS_UNITED: &str = "joins-saved-as-one";
 
 /// Have each Convert Mesh of `d`, just read from a design from before parts were united, keep them

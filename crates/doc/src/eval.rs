@@ -37640,7 +37640,7 @@ pub fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName], turn: Option<&
 pub const PARTS_MAY_OVERLAP: &str = "Parts of the mesh may still overlap and couldn't be united, so the body's volume may be too high.";
 
 /// What Convert Mesh says of a design from before it united such parts, which keeps its body.
-pub const PARTS_KEPT_APART: &str = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh unites the parts.";
+pub const PARTS_KEPT_APART: &str = "Parts of the mesh may overlap, so the body's volume may be too high. The body is kept as an older version made it; a new Convert Mesh tries to unite the parts.";
 
 /// The warning of a fillet that could not keep the edges past its faces and rolled past them
 /// instead (#30466).

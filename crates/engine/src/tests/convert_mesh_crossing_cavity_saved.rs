@@ -56,7 +56,7 @@ fn opened(name: &str) -> (Session, String) {
 
 /// Whether a step warns that the mesh's parts are kept apart, as an older version made them.
 fn warns_of_parts_kept_apart(s: &Session) -> bool {
-    s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("a new Convert Mesh unites the parts"))
+    s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("a new Convert Mesh tries to unite the parts"))
 }
 
 /// `mesh-parts-on-an-edge-0.71.0.sc`, saved by SolidCraft 0.71.0: a mesh of a 20 x 20 x 2 mm plate and

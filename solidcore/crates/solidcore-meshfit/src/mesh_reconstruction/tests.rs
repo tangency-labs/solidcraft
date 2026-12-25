@@ -3237,8 +3237,8 @@ fn a_post_through_a_plate_stays_its_own_shell_when_asked() {
             &mesh.positions,
             &mesh.triangles,
             0.05,
-            super::Strips::Close,
-            super::Overlaps::Keep,
+            Strips::Close,
+            Overlaps::Keep,
         )
         .unwrap();
         assert_eq!(result.overlapping, shared, "{what}");
