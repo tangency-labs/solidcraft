@@ -1,7 +1,10 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! Where the stretches of a split edge meet (#6748, `sheet.flange`'s `segments`), and the relief a
-//! segment asks for there (`relief`, FR-13). The sheet's surfaces are the definition: a junction
-//! is a pair of its bends (see [`SurfaceSheet::junctions`]), and what is cut at it is derived
-//! from them.
+//! segment asks for there (`relief`, FR-13). A junction is a pair of the
+//! sheet's bends (see [`SurfaceSheet::junctions`]), and what is cut at it is derived from them.
 //!
 //! - Two stretches that bend to opposite sides are parted along the junction by a cut with no
 //!   width, from the deeper of the two bends' tangent lines out to the nearer far edge

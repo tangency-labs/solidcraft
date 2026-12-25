@@ -1,4 +1,4 @@
-//! Sheet metal rules, and what the sheets made from surfaces share (#6748).
+//! Sheet metal rules, and what the model's sheets share (#6748).
 //!
 //! A rule (thickness, K-factor, bend radius, reliefs and gaps) is kept as expressions that may use
 //! the design's parameters, and evaluated to [`RuleValues`] for each sheet: a sheet's thickness
@@ -831,7 +831,7 @@ pub struct SheetHardware {
 }
 
 /// A pocket in the flat: `region` recessed from `z0` to `z1` through the thickness, z 0 the
-/// bottom and z t the top. A sheet made from surfaces is an oriented surface: the input surfaces
+/// bottom and z t the top. A sheet's outlines are drawn on an oriented surface: the input surfaces
 /// with their outward normals, continuous across every bend. Its top is the normal side,
 /// everywhere, folded or flat; its bottom is the face one thickness into the material. A Convert
 /// pick names which face is the surface, `flip` reverses it, and a sketch sheet's surface faces
@@ -993,7 +993,7 @@ impl Letters {
 }
 
 /// The name a sketch on a flat face of a sheet kept in designs saved before:
-/// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a sheet made from surfaces
+/// `sheet:<body>:<panel>:<top|bottom>`. No sheet names a face so now (a `SurfaceSheet`
 /// reports what each face of its body was made for, and the model names the face, #7990), so such
 /// a name finds no face: a sketch attached by one has lost its face.
 /// Why `body` is refused by a sheet metal command or feature: it is no sheet metal body, and a

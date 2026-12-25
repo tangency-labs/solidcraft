@@ -1,3 +1,7 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! A plane can divide a sheet directly. Clip each panel in its own chart
 //! and rebuild the two sheets. A cut held across the entire flat would also
 //! cut away material added by a later flange on the split edge.

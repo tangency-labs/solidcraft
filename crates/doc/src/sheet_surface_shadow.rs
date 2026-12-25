@@ -1,4 +1,8 @@
-//! The flat shape of a cut through a panel of a sheet made from surfaces whose walls are not
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! The flat shape of a cut through a panel of a sheet whose walls are not
 //! square to it (#6748): the region of the panel's parameters whose fibers, square through the
 //! sheet's thickness, meet the material the cut took, read from the faces the cut left (its
 //! walls), exactly. Its outline is made of:

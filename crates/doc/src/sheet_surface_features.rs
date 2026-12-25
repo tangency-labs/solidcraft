@@ -1,4 +1,8 @@
-//! Sheet metal features on a sheet made from surfaces (#6748): each changes the sheet's panels and
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! Sheet metal features on a sheet (#6748): each changes the sheet's panels and
 //! joints, and the body is built again from them. An edge flange is a new panel bent from a free
 //! edge of the sheet; a hem, a new panel turned back over the sheet by half a turn; a fold, a flat
 //! panel cut in two along a line and bent there, its bend zone taken from the panel's own

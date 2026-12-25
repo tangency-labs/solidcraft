@@ -1,3 +1,7 @@
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
 //! Folding a developed sheet: where each of its panels and bends lies in space, and where each
 //! point of its flat pattern goes on the folded sheet, at any depth through its thickness.
 //!

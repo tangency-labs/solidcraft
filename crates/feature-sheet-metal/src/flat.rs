@@ -1,15 +1,20 @@
-//! Developing a sheet metal part from its surfaces into its flat pattern, and folding the flat
-//! back onto the part.
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
 //!
-//! A [`Sheet`] is a sheet metal part's surfaces, kept as the master: its panels, each drawn in its
-//! own chart (a map of the panel's surface onto the plane that keeps lengths and angles), and the
-//! joints where panels meet. A bend joint is anchored where the two panels' surfaces would meet
-//! (the virtual sharp), so a bend's radius, the thickness and the K-factor stay values of the
-//! bend: nothing in the panels depends on them. A hem, which has no sharp, is anchored at its
-//! tangent lines. A roll is a panel of its own, on a cylinder or a cone, whose radius is its
-//! geometry; a seam joins it to its neighbours, and a rip cuts panels apart. Every panel lies on a
-//! plane, a right circular cylinder or a right circular cone, whose flat has a closed form
-//! (ε = 0); a free-form surface's has none, and is no panel's: [`Surface`] cannot name one.
+//! Laying a sheet metal part's panels out as its flat pattern, and folding the flat back into the
+//! part.
+//!
+//! A [`Sheet`] is a sheet metal part as 2D outlines: its panels, each drawn in its own chart (a map
+//! of the panel's surface onto the plane that keeps lengths and angles), and the joints where
+//! panels meet. A bend joint is anchored where the two panels' surfaces would meet (the virtual
+//! sharp), so a bend's radius, the thickness and the K-factor stay values of the bend: nothing in
+//! the panels depends on them. A hem, which has no sharp, is anchored at its tangent lines. A roll
+//! is a panel of its own, on a cylinder or a cone, whose radius is its geometry; a seam joins it to
+//! its neighbours, and a rip cuts panels apart. Every panel lies on a plane, a right circular
+//! cylinder or a right circular cone, whose flat has a closed form (ε = 0); a free-form surface's
+//! has none, and [`Surface`] cannot name one. That is this engine's limit, not sheet metal's: #6748
+//! has free-form panels.
 //!
 //! [`develop`] lays the sheet out flat. Each panel goes onto its neutral surface first (for a
 //! planar panel, its own shape; for a roll, longer or shorter round it). One panel's chart is

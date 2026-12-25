@@ -1,4 +1,4 @@
-//! A sheet metal part's surfaces as the development takes them: its panels, each drawn in its own
+//! A sheet metal part as the development takes it: its panels, each drawn in its own
 //! chart, the joints where they meet, and the reliefs cut where bends meet. Plain data, beside the
 //! record's own (`solidcore-record`'s `develop`, which `solidcore-convert` copies field by field),
 //! and what a rip's lap and a bend's allowance, setback and spread come to.

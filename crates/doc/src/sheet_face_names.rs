@@ -1,4 +1,4 @@
-//! What each face of a folded sheet made from surfaces (#6748) was made for. A sheet has no names
+//! What each face of a folded sheet (#6748) was made for. A sheet has no names
 //! of its own: it reports to the model what each face of its body was made for
 //! (`FaceNamer::part`, a [`SheetPart`]), and the model names the face from that, as it names
 //! every feature's faces (#7990, see `lineage::sheet_lineage`).
@@ -14,7 +14,7 @@ use crate::sheet_surface_convert::{HoleRecord, PanelMade, RimEdge, SheetFace, Sh
 
 use crate::SurfaceSheet;
 
-/// What the builder of a folded sheet made from surfaces sews a face for (see
+/// What the builder of a folded sheet sews a face for (see
 /// `sheet_surface_fold::solid`): one of a piece's two caps, on the sheet's surface or the other
 /// face, `at` the middle of the piece, a wall along the run of its outline from `a` through
 /// `mid` to `b` (flat coordinates), a face of the sheet's `bead`th bead (see
@@ -31,7 +31,7 @@ pub(crate) enum FaceRole {
 /// More walls than a perforation's hole has (a round hole's two), so each hole's walls rank apart.
 const PERFORATION_WALLS: f64 = 8.0;
 
-/// What each face of a folded sheet made from surfaces (#6748) was made for, as its builder makes
+/// What each face of a folded sheet was made for, as its builder makes
 /// it, read from the sheet itself (see [`SheetPart`]): never a name, which the model gives from it
 /// (#7990). A face's part is what it was made for, never read back from where it lies.
 pub(crate) struct FaceNamer<'a> {

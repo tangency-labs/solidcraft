@@ -1,4 +1,8 @@
-//! Sheet development for SolidCraft: a sheet metal part's surfaces ([`Sheet`]) laid out flat,
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! Sheet development for SolidCraft: a sheet metal part's panels ([`Sheet`]) laid out flat,
 //! folded back, and the motions that place panels, all computed here on plain values
 //! (`crate::flat`); curves carried into the flat go through the router's `developables`. This
 //! crate words a refusal for the user ([`DevelopError`]).

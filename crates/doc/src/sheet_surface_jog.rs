@@ -1,4 +1,8 @@
-//! Jog on a sheet made from surfaces (#6046, #6748): an offset step across a flat panel, made as
+//! Part of the folding engine, which makes the solid from the flat. #6748 rules that out and
+//! replaces it. Fix bugs here, but don't copy it or build new features on it: see
+//! `.agents/skills/solidcraft-sheet-engine/SKILL.md`.
+//!
+//! Jog on a sheet (#6046, #6748): an offset step across a flat panel, made as
 //! two folds. The first bends the panel along the jog line; the second bends the panel the first
 //! made back the other way, a straight wall further on, so the far side ends up parallel to where
 //! it was and `offset` from it. Both bends take their zones from the panels' own material, so the

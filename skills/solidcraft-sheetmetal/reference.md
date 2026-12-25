@@ -259,16 +259,20 @@ With bend angle θ (radians), inner radius R, thickness T and K-factor k:
 - leg (the flat panel past the bend): the height less what sits before it, which is
   `(R + T) · tan(θ/2)` for `height_from` `outer`, `R · tan(θ/2)` for `inner`, and `R + T` for
   `tangent` past 90°.
-- flat size: the base less its setback, plus the allowance, plus the leg. The folded volume is the
-  flat area times the thickness.
+- flat size: the panel the bend stands on less its setback, plus the allowance, plus the leg.
+- volume: worked out in 3D, not from the flat: T times the area of the surface halfway through the
+  metal, less cut-outs. A bend's or roll's is `θ · (R + T/2) · length`. The flat area times T is the
+  same only at k 0.5, which every roll and cone unfolds at, whatever the rule's k. Under the default
+  rule (T 2.5, R 2.5, k 0.44) a 90° bend 100 mm long holds 1472.62 mm³, and its flat times T is
+  1413.72 mm³.
 
 For the AL2 rule above (T 2, k 0.5, R 1) at 90°: allowance π = 3.141592653589793, setback 3, so a
 20 mm flange has a 17 mm leg. At 45°: allowance π/2, setback 3·tan(22.5°) =
 1.2426406871192852, and a 15 mm flange has a 13.757359312880714 mm leg.
 
-The worked numbers here and the volume check (flat area times thickness) assume the rule's K-factor
-is 0.5, as the example rule's is: with another K the allowance, the flat area and the volume it
-implies all change.
+The worked example's rule has K 0.5, so there the flat area times T is the volume too. With another
+K the allowance and the flat change, and the folded part doesn't. Fold and Jog are exceptions: they
+bend a blank of the size drawn, so there the folded part changes with K.
 
 ## Rule values and the unfold method
 
@@ -298,9 +302,9 @@ this: a deduction at each angle is another K (BA = 2·(R + T)·tan(θ/2) − BD)
 
 ## Corners and relief
 
-- Bends that meet at a corner of the base are closed toward each other (mitred), whether one
-  feature or separate features made them, with the rule's `gap` between them, and the corner
-  relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
+- As built today, bends that meet at a corner of a panel are closed toward each other (mitred),
+  whether one feature or separate features made them, with the rule's `gap` between them, and the
+  corner relief the rule (or the feature's `corner_relief_shape`/`corner_relief`) gives; between two
   features, the relief of the later one that sets either parameter (a later feature that sets
   neither keeps the earlier one's).
 - Two bends of one split edge never close toward each other at a junction.
