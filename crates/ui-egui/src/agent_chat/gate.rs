@@ -412,6 +412,33 @@ fn refuse_shape(what: &str, kind: &str) -> Verdict {
     Verdict::Refuse(format!("`{what}`: parameters must be an object of named fields, not {kind}"))
 }
 
+/// Why the registered command `id` never runs for the agent, whatever its parameters, its reach
+/// and the permission mode, and what to do instead where there is something; `None` for a command
+/// that may run. The one rule for that: [`command_on`] refuses by it, and [`refused_commands`]
+/// tells the agent's tools the same, so they don't offer what is refused here.
+fn never_runs(id: &str) -> Option<String> {
+    let why = if id.contains("crash") {
+        ": crash reports stay with the user"
+    } else if id == "diagnostics.validation" {
+        ": when bodies are checked is the user's setting; `inspect.measure` says which bodies are closed"
+    } else if id.starts_with("diagnostics.report_issue") {
+        ": the user files problem reports, with Report a bug in the app; tell them what went wrong"
+    } else if id.starts_with("diagnostics.") {
+        ": the app's diagnostics are the user's"
+    } else if id.starts_with("app.") || id.starts_with("prefs.") {
+        ""
+    } else {
+        return None;
+    };
+    Some(format!("`{id}` is not available in the agent chat{why}"))
+}
+
+/// Every registered command the gate always refuses ([`never_runs`]), with the reason: what the
+/// chat's `mcp.options` reply tells the agent's tools, so their command search leaves these out.
+pub fn refused_commands() -> serde_json::Map<String, Value> {
+    solidcraft_engine::command_specs().into_iter().filter_map(|spec| Some((spec.id.to_string(), Value::String(never_runs(spec.id)?)))).collect()
+}
+
 /// One command as the agent would run it. `undo_left`: steps this turn may still undo without
 /// reaching changes made before it.
 pub fn command(id: &str, params: &Value, undo_left: usize) -> Verdict {
@@ -427,11 +454,8 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
 fn command_on(id: &str, params: &Value, undo_left: usize, reach: Reach, unsaved: bool) -> Verdict {
     // Every rule below compares registered ids: decide on the command the engine will run.
     let Some(id) = resolve(id) else { return unknown(id) };
-    if id.starts_with("diagnostics.") || id.contains("crash") {
-        return Verdict::Refuse(format!("`{id}` is not available in the agent chat: crash reports stay with the user"));
-    }
-    if id.starts_with("app.") || id.starts_with("prefs.") {
-        return Verdict::Refuse(format!("`{id}` is not available in the agent chat"));
+    if let Some(why) = never_runs(id) {
+        return Verdict::Refuse(why);
     }
     // Files are found by field name: parameters sent any other way (a list, which the engine
     // reads as the fields in order, or a bare value) never run unchecked.
@@ -1153,6 +1177,57 @@ mod tests {
         for m in ["document.export", "document.import", "document.saved"] {
             assert!(matches!(request(m, &json!({}), 0), Verdict::Refuse(_)), "{m}");
         }
+    }
+
+    /// The commands the agent's tools are told are refused are exactly those the gate refuses, with
+    /// the gate's own words, for either kind of agent: the search can leave out no more and no less.
+    #[test]
+    fn the_refused_commands_are_exactly_those_the_gate_always_refuses() {
+        solidcraft_engine_app::install();
+        let told = refused_commands();
+        for spec in solidcraft_engine::command_specs() {
+            for reach in [Reach::AppOnly, Reach::OwnFiles] {
+                let refused = match command_as(spec.id, &json!({}), 5, reach) {
+                    Verdict::Refuse(why) => Some(why),
+                    _ => None,
+                };
+                assert_eq!(told.get(spec.id).and_then(Value::as_str), refused.as_deref(), "{} {reach:?}", spec.id);
+            }
+        }
+        for id in [
+            "diagnostics.crash_reports",
+            "diagnostics.crash_report",
+            "diagnostics.crash_reports.clear",
+            "diagnostics.crash_test",
+            "diagnostics.validation",
+            "diagnostics.profile",
+            "diagnostics.report_issue",
+            "diagnostics.report_issue_status",
+        ] {
+            assert!(told.contains_key(id), "{id} stays refused");
+        }
+        for id in ["solid.box", "inspect.measure", "document.revision", "file.save"] {
+            assert!(!told.contains_key(id), "{id}");
+        }
+    }
+
+    /// A refusal says why that command is refused, and names what to use instead where there is
+    /// something: only the crash commands speak of crash reports.
+    #[test]
+    fn a_refusal_gives_the_commands_own_reason() {
+        let why = |id: &str| match exec(id, json!({})) {
+            Verdict::Refuse(why) => why,
+            other => panic!("{id}: {other:?}"),
+        };
+        for id in ["diagnostics.crash_reports", "diagnostics.crash_report", "diagnostics.crash_reports.clear", "diagnostics.crash_test"] {
+            assert!(why(id).contains("crash reports stay with the user"), "{}", why(id));
+        }
+        for id in ["diagnostics.validation", "diagnostics.profile", "diagnostics.report_issue", "diagnostics.report_issue_status"] {
+            assert!(why(id).contains("is not available in the agent chat: ") && !why(id).contains("crash"), "{}", why(id));
+        }
+        assert!(why("diagnostics.validation").contains("`inspect.measure`"));
+        assert_eq!(exec("inspect.measure", json!({})), Verdict::Run { change: false }, "what the refusal names does run");
+        assert!(why("diagnostics.report_issue").contains("Report a bug"));
     }
 
     /// #29607: the agent's tools watch the design over `control.subscribe`; it reads only, with

@@ -4435,7 +4435,9 @@ fn pump_tools_for(
     let policy_mode = policy.locks("ai_permissions").then_some(preferences.ai_permissions);
     for mut req in rx.try_iter().take(64) {
         if req.method == "mcp.options" {
-            let _ = req.reply.send(json!({"ok": true, "result": {"compact": preferences.mcp_compact, "in_app_assistant": true}}));
+            // With the commands the gate never runs, so the agent's command search leaves them out.
+            let options = json!({"compact": preferences.mcp_compact, "in_app_assistant": true, "refused_commands": gate::refused_commands()});
+            let _ = req.reply.send(json!({"ok": true, "result": options}));
             continue;
         }
         let refuse = |req: ControlRequest, e: String| {

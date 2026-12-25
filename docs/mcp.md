@@ -432,7 +432,9 @@ solidcraft-cli mcp --all-tools
   `{height: LengthExpr, length: LengthExpr, width: LengthExpr, corner?: PointExpr3, ...}` (`?` is
   optional, `a|b` the choices, `T[]` a list), and `types` spells out each named type once
   (`"LengthExpr": "num | str"`). `doc` is the first 400 characters of the parameter notes, all of
-  them with `detail: true`.
+  them with `detail: true`. In the in-app Assistant, `find_commands` and `list_commands` leave out
+  the commands the Assistant never runs (`diagnostics.*`), and `describe_command` of one gives the
+  reason as `refused`; every other client is offered all of them.
 - `call_command {id, params?}` checks `params` against the command's schema, as
   `--param-check strict` does, and refuses a mismatch naming the field, without running anything.
   Otherwise it runs the command as `execute` does with `verbose: false`. It is a `batch` step too

@@ -9146,6 +9146,48 @@ fn core_listing_exposes_assistant_tools_for_external_desktop_clients_only() {
     assert_eq!(unavailable_names, crate::CORE_TOOLS);
 }
 
+/// The in-app Assistant's gate never runs some commands and says so in its `mcp.options` reply:
+/// the command search, the catalog (as a tool, a command, a batch step and a resource) leave them
+/// out, and the command help gives the gate's reason. A client that is told of none, as every
+/// external one is, still finds them all.
+#[test]
+fn the_assistant_is_not_offered_what_its_gate_refuses() {
+    let why = "`diagnostics.validation` is not available in the agent chat: the reason";
+    let server = |options: Value| {
+        let app = AppWithPrefs { inner: Headless::new(app_session()), replies: vec![Ok(Some(options))], asked: Default::default() };
+        Server::new(Box::new(app))
+    };
+    let catalog = |s: &mut Server| {
+        let read = call(s, 2, "resources/read", json!({"uri": "solidcraft://commands"}));
+        serde_json::from_str::<Value>(read["result"]["contents"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let has = |list: &Value, id: &str| list.as_array().unwrap().iter().any(|c| c["id"] == id);
+    let offers = |s: &mut Server, id: &str| {
+        let batch = json!({"commands": [{"command": "list_commands", "params": {"filter": "validation"}}, {"command": "engine.commands"}]});
+        let batched = tool(s, "batch", batch);
+        [
+            has(&catalog(s), id),
+            has(&tool(s, "find_commands", json!({"query": id}))["matches"], id),
+            has(&tool(s, "list_commands", json!({"prefix": "diagnostics."})), id),
+            has(&tool(s, "call_command", json!({"id": "engine.commands"})), id),
+            has(&batched["results"][0], id),
+            has(&batched["results"][1], id),
+        ]
+    };
+    let id = "diagnostics.validation";
+
+    let mut assistant = server(json!({"compact": false, "in_app_assistant": true, "refused_commands": {id: why}}));
+    assert_eq!(offers(&mut assistant, id), [false; 6]);
+    assert!(has(&catalog(&mut assistant), "solid.box"), "the rest stays");
+    assert_eq!(tool(&mut assistant, "describe_command", json!({"id": id}))["refused"], why);
+    assert_eq!(tool(&mut assistant, "call_command", json!({"id": "engine.describe", "params": {"command": id}}))["refused"], why);
+    assert!(tool(&mut assistant, "describe_command", json!({"id": "solid.box"})).get("refused").is_none());
+
+    let mut external = server(json!({"compact": false}));
+    assert_eq!(offers(&mut external, id), [true; 6]);
+    assert!(tool(&mut external, "describe_command", json!({"id": id})).get("refused").is_none());
+}
+
 /// The core instructions name only tools the core listing has (or batch steps), and real commands.
 #[test]
 fn core_instructions_name_only_listed_tools() {

@@ -20,7 +20,7 @@ use solidcraft_mcp_server::{Incoming, cancelled_notification, read_message, resp
 use crate::backend::{Backend, DesignState};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::backend::{ChangeEvent, Remote, SubscribeOutcome};
-use crate::options::Options;
+use crate::options::{Options, Refused};
 use crate::tools::{ASSISTANT_TOOLS, CONJURE_TOOLS, CORE_TOOLS, CallContext, call_tool_with_context, tool_definitions_with};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::tools::{call_tool_with, text_result};
@@ -625,6 +625,9 @@ struct Agent {
     options: Options,
     /// The options the app's Preferences ask for, once it has answered (`None`: not yet).
     app_options: Option<Options>,
+    /// The commands the app never runs for this session's agent (the in-app Assistant's), as it
+    /// told with its options; none for any other client.
+    refused: Refused,
     /// The options of the last listing: a call runs with the tools as the listing it was checked
     /// against defined them.
     listed: Options,
@@ -766,6 +769,7 @@ impl Agent {
             && let Ok(reply) = self.backend.app_options()
         {
             self.app_options = Some(reply.as_ref().map(Options::from_app).unwrap_or_default());
+            self.refused = reply.as_ref().map(Refused::from_app).unwrap_or_default();
         }
         self.options.or(self.app_options.unwrap_or_default())
     }
@@ -917,6 +921,7 @@ impl Tools for Agent {
             cancel: self.cancel.clone(),
             step_log: self.step_log.clone(),
             checkpoints: self.checkpoints.clone(),
+            refused: self.refused.clone(),
         };
         self.backend.set_progress(progress.cloned());
         self.backend.set_cancel_flag(self.cancel.clone());
@@ -1017,7 +1022,14 @@ impl Tools for Agent {
         match uri {
             "solidcraft://design" => Some(self.backend.call("document.inspect", json!({"measure": true})).map(|v| Contents::json(&v))),
             "solidcraft://selection" => Some(self.backend.call("document.selection", json!({})).map(|v| Contents::json(&v))),
-            "solidcraft://commands" => Some(self.backend.call("engine.commands", json!({})).map(|v| Contents::json(&v))),
+            "solidcraft://commands" => {
+                // Asked first: a resource may be read before any tool is listed.
+                self.options();
+                Some(self.backend.call("engine.commands", json!({})).map(|mut v| {
+                    self.refused.shape("engine.commands", &mut v);
+                    Contents::json(&v)
+                }))
+            }
             _ => crate::resources::read_template(self.backend.as_mut(), uri),
         }
     }
@@ -1253,6 +1265,7 @@ impl Server {
             scope: None,
             options: Options::default(),
             app_options: None,
+            refused: Refused::default(),
             listed: Options::default(),
             cancel: None,
             initialized: false,

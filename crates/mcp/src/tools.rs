@@ -12,7 +12,7 @@ use solidcraft_engine::timing;
 use solidcraft_mcp_server::{Effect, object, string, tool};
 
 use crate::backend::{Backend, STILL_RUNNING};
-use crate::options::Options;
+use crate::options::{Options, Refused};
 
 /// Most commands in one `batch` call.
 const MAX_BATCH: usize = 10_000;
@@ -1257,6 +1257,8 @@ pub struct CallContext {
     pub step_log: Option<crate::StepLog>,
     /// Named milestone bookmarks (`name -> engine checkpoint id`).
     pub checkpoints: crate::conjure::CheckpointStore,
+    /// The commands the app never runs for this session's agent: not offered to it.
+    pub(crate) refused: Refused,
 }
 
 impl CallContext {
@@ -1535,7 +1537,12 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "run_script" => return crate::code_mode::run_script(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts, ctx),
-        "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
+        "find_commands" => {
+            let offered: Vec<_> = solidcraft_engine::command_specs().into_iter().filter(|spec| !ctx.refused.has(spec.id)).collect();
+            crate::find::find_commands(&offered, a)
+        }
+        "list_commands" => list_commands(b, a, &ctx.refused),
+        "describe_command" => describe_command(b, a, &ctx.refused),
         "call_command" => return call_command(b, a, opts, ctx),
         "undo" if opts.conjure => return conjure_simple_mutation(b, "undo", "edit.undo", a, opts),
         "redo" if opts.conjure => return conjure_simple_mutation(b, "redo", "edit.redo", a, opts),
@@ -1673,6 +1680,7 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
     };
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
+            ctx.refused.shape(command, &mut v);
             if let Some(ref mut rp) = cp {
                 rp.mark_after_command(b);
             }
@@ -2399,25 +2407,6 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             // Auto may have discovered the app while making this call.
             Ok(json!({"version": version, "commit": commit, "mode": if b.has_ui() { "app" } else { "headless" }}))
         }
-        "list_commands" => {
-            let query = CommandQuery::parse(a)?;
-            let all = b.call("engine.commands", json!({}))?;
-            let narrowed = query.apply(all);
-            if query.fields.as_deref() == Some(&["id".to_string()])
-                && let Ok(compact_json) = serde_json::to_string(&narrowed)
-            {
-                return Ok(Value::String(compact_json));
-            }
-            Ok(narrowed)
-        }
-        "describe_command" => {
-            let id = str_arg(a, "id").ok_or("`id` is required (pass `id`, not `command`)")?;
-            let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
-            // The engine rejects the requested id inside its own error, so the tool-name
-            // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
-            let reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
-            Ok(if full_schemas { reply } else { compact_describe(id, reply) })
-        }
         "execute" => {
             let id = str_arg(a, "command").ok_or("`command` is required")?;
             let v = exec(b, id, a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({})))?;
@@ -2673,6 +2662,32 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 /// (`list_commands`; not the parameter docs, which name other commands, #269).
 /// The keys of a `list_commands` entry, which `fields` may keep.
 const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "ribbon", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
+
+/// `list_commands`: the catalog narrowed as the call asks, without the commands in `refused`.
+fn list_commands(b: &mut dyn Backend, a: &Map<String, Value>, refused: &Refused) -> Result<Value, String> {
+    let query = CommandQuery::parse(a)?;
+    let mut all = b.call("engine.commands", json!({}))?;
+    refused.shape("engine.commands", &mut all);
+    let narrowed = query.apply(all);
+    if query.fields.as_deref() == Some(&["id".to_string()])
+        && let Ok(compact_json) = serde_json::to_string(&narrowed)
+    {
+        return Ok(Value::String(compact_json));
+    }
+    Ok(narrowed)
+}
+
+/// `describe_command`: one command's docs, with `refused` (the reason) when the app never runs it
+/// for this session's agent.
+fn describe_command(b: &mut dyn Backend, a: &Map<String, Value>, refused: &Refused) -> Result<Value, String> {
+    let id = str_arg(a, "id").ok_or("`id` is required (pass `id`, not `command`)")?;
+    let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
+    // The engine rejects the requested id inside its own error, so the tool-name
+    // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
+    let mut reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
+    refused.shape("engine.describe", &mut reply);
+    Ok(if full_schemas { reply } else { compact_describe(id, reply) })
+}
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
 /// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
@@ -3915,9 +3930,14 @@ fn batch_run(
     }
     // A tool step's result as the tool would reply it: a `list_commands` step's catalog filtered,
     // a `measure {summary: true}` step's reply summarised.
-    let narrow = |i: usize, v: Value| match narrows.iter().find(|(j, _)| *j == i) {
-        Some((_, n)) => n.apply(v),
-        None => v,
+    let narrow = |i: usize, mut v: Value| {
+        if let Some(command) = steps.get(i).and_then(|s| s.get("command").or_else(|| s.get("id"))).and_then(Value::as_str) {
+            ctx.refused.shape(command, &mut v);
+        }
+        match narrows.iter().find(|(j, _)| *j == i) {
+            Some((_, n)) => n.apply(v),
+            None => v,
+        }
     };
     // An app that runs batches itself answers the whole batch in one request, so one frame
     // (#743). One too long for a control line goes step by step: the app would refuse it unrun.
