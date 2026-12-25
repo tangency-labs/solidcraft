@@ -7642,8 +7642,9 @@ fn a_surface_of_open_and_closed_shells_is_trimmed_again() {
     }
 }
 
-/// A solid is still no surface to trim: as the body to cut, as the cutting body and on either side
-/// of a mutual trim it is refused by name, and the design is left as it was. A saved trim whose
+/// A solid is still no surface to trim: as the body to cut and on either side of a mutual trim it
+/// is refused by name, and the design is left as it was. As the cutting body it cuts (#34048): the
+/// box, 10 x 10 across the square, keeps the 100 of it inside. A saved trim whose
 /// surface an earlier edit closes into a solid is refused in the rebuild, and the solid stays: the
 /// can's Stitch, given its missing lid, makes 100π·20 = 2000π.
 #[test]
@@ -7654,7 +7655,6 @@ fn a_trim_by_a_whole_surface_refuses_solids() {
     let before = s.doc.to_json();
     for (p, says) in [
         (json!({"body": "Box", "tool": {"body": "Knife"}, "keep": [0, 0, -4]}), "`Box` is a solid"),
-        (json!({"body": "Knife", "tool": {"body": "Box"}, "keep": [0, 0, -8]}), "takes two surface bodies"),
         (json!({"body": "Knife", "keep": [0, 0, -8], "with": "Box", "keep_with": [0, 0, -4]}), "`Box` is a solid"),
         (json!({"body": "Can", "keep": [5, 0, 0], "with": ["Knife", "Box"], "keep_with": [[0, 0, -8], [0, 0, -4]]}), "`Box` is a solid"),
     ] {
@@ -7662,6 +7662,8 @@ fn a_trim_by_a_whole_surface_refuses_solids() {
         assert!(e.contains(says), "{p}: {e}");
         assert_eq!(s.doc.to_json(), before, "{p}: the design is as it was");
     }
+    s.execute("surface.trim", &json!({"body": "Knife", "tool": {"body": "Box"}, "keep": [0, 0, -8]})).unwrap();
+    assert!((sheet_of(&s, "Knife").0 - 100.0).abs() < 1e-7, "{}", sheet_of(&s, "Knife").0);
 
     let mut s = closed_can_and_knife();
     for (curve, name) in [("l1", "Top"), ("l2", "Wall"), ("l3", "Lid")] {

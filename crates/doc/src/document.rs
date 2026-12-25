@@ -4746,10 +4746,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_original: bool,
     },
-    /// A surface body trimmed by a plane, a complete bounded sheet (`tool_body`), a face of a
-    /// body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
-    /// keeps the connected region of `keep`; a plane or face keeps its side. With `keep_more`,
-    /// it keeps the regions (pieces that hang together once cut) those points pick instead.
+    /// A surface body trimmed by a plane, a complete bounded sheet or a solid (`tool_body`), a face
+    /// of a body (`tool`, its surface extended), or sketch curves swept onto it (`curves`). A sheet
+    /// keeps the connected region of `keep`; a plane or face keeps its side, and a solid every
+    /// region on `keep`'s side of it, inside or outside. With `keep_more`,
+    /// it keeps the regions (pieces that hang together once cut) those points pick instead
+    /// (`keep` again there where a list of one point picks a region of a cut by a whole body).
     /// With `with`, a mutual trim: `body` and `with` (either or both of several faces) cut each
     /// other, each by the other's surface extended where the other is one face or lies on one
     /// surface, else by the other's whole sheet as it is; `with` keeps what its `keep_with`
@@ -4761,7 +4763,7 @@ pub enum FeatureKind {
         plane: PlaneRef,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool: Option<FaceAt>,
-        /// The complete bounded cutting sheet. Older designs use `tool` for one extended face.
+        /// The complete bounded cutting sheet, or the cutting solid. Older designs use `tool` for one extended face.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_body: Option<BodyName>,
         keep: Position,

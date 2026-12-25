@@ -3641,6 +3641,7 @@ impl Dialog {
             }
         }
         if cleared {
+            crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
             self.list_hover = None;
             self.pick_refused = Some("dialog.places_cleared");
         }
@@ -3866,6 +3867,7 @@ impl Dialog {
         {
             self.active = 1;
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.error = None;
         self.sync_thread(s);
         self.sync_material(s);
@@ -4060,6 +4062,7 @@ impl Dialog {
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
             self.awaiting_pick = false;
@@ -4289,6 +4292,7 @@ impl Dialog {
         {
             self.profiles_picked_in.insert(*sketch);
         }
+        crate::dialogs_surface::drop_changed_trim_keeps(&self.kind, &self.inputs, &mut self.extra);
         self.list_hover = None;
         self.error = None;
         if matches!(self.kind, Kind::Frame(_)) {
@@ -6928,6 +6932,7 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
     }
     let Some(inp) = d.inputs.get_mut(i) else { return };
     inp.items.clear();
+    crate::dialogs_surface::drop_changed_trim_keeps(&d.kind, &d.inputs, &mut d.extra);
     if i == 0 {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
