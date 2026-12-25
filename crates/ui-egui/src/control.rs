@@ -3505,6 +3505,26 @@ pub(crate) mod tests {
         assert!(!h.app.offers_rebuilt());
     }
 
+    /// #38721: a join an older design had suppressed is brought back: the window says which step to check.
+    #[test]
+    fn a_join_brought_back_says_the_step_to_check() {
+        let mut h = crate::scenario::Harness::new();
+        let fixture = concat!(env!("CARGO_MANIFEST_DIR"), "/../engine/src/tests/fixtures/spoked-wheel-9-0.69.0.sc");
+        let mut doc = solidcraft_engine::io::read_design(&std::fs::read(fixture).unwrap()).unwrap();
+        for f in doc.features.iter_mut().filter(|f| ["J", "Pat"].contains(&f.name.as_str())) {
+            f.suppressed = true;
+        }
+        let path = std::env::temp_dir().join(format!("solidcraft-join-brought-back-{}.json", std::process::id()));
+        std::fs::write(&path, doc.to_json()).unwrap();
+        h.app.run("doc.open", json!({"path": path})).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        // Evaluated on another thread, as the timeline's menu runs it.
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(60));
+        h.app.run_heavy("timeline.suppress", json!({"features": ["J", "Pat"], "suppressed": false})).unwrap();
+        let (said, _, error) = h.app.status.clone().unwrap();
+        assert!(said.contains("check that Mv, made on one of them") && !error, "{said}");
+    }
+
     /// #37253: a wheel whose hub and rim 0.69.0 saved as one body opens as one. The message says so with
     /// the button that makes them two, which the menus of the steps that keep it one have too.
     #[test]
