@@ -1445,12 +1445,16 @@ mod worker_completion {
             let mut params = json!({"command":"inspect.interference","params":{}});
             if background {
                 crate::documents::new_tab(&mut app);
+                assert_ne!(app.session.document_id, design);
                 params["document"] = json!(design);
             }
             let shown = app.session.uid;
             let (req, reply) = ControlRequest::new("engine.execute", params);
             let wake = dispatch(&mut app, &ctx, req);
-            if !background {
+            if background {
+                let slot = app.docs.background_slots().find(|slot| slot.session.document_id == design).expect("original design in background");
+                assert_eq!(slot.jobs.chat_jobs.answering.len(), 1);
+            } else {
                 assert_eq!(app.control_answering.len(), 1);
             }
             let answer = finish(&mut app, &ctx, wake, &reply);

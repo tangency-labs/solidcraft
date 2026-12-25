@@ -2557,9 +2557,17 @@ pub fn run() -> eframe::Result {
         let mut app = SolveApp::new(Session::default(), services(cc, native_window.as_deref(), &dialog_folder));
         // On an inactive Wayland workspace a repaint can wait indefinitely. Give a completed
         // request the same logic-only pass as an incoming one (#33305).
-        if app.services.window_system == Some("wayland") {
-            let worker_wake = wake.clone();
-            app.services.worker_wake = Some(std::sync::Arc::new(move || worker_wake.run_logic_now()));
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
+            if let Some(window) = native_window.as_deref()
+                && let Ok(handle) = window.window_handle()
+                && matches!(handle.as_raw(), RawWindowHandle::Wayland(_))
+            {
+                let worker_wake = wake.clone();
+                app.services.worker_wake = Some(std::sync::Arc::new(move || worker_wake.run_logic_now()));
+            }
         }
         app.apply_off_thread = Some(solidcraft_ui_egui::dialogs::APPLY_AT_ONCE);
         // Windows with OpenGL when the child surface host could not attach: fall back to the system title bar (#22530, #2063).

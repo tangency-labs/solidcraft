@@ -909,7 +909,7 @@ pub(crate) fn spawn<T: Send + 'static>(
     spawn_with_wake(None, scope, progress, f)
 }
 
-fn spawn_with_wake<T: Send + 'static>(
+pub(crate) fn spawn_with_wake<T: Send + 'static>(
     wake: Option<&crate::WorkerWake>,
     scope: Option<solidcraft_engine::io::vfs::PathScope>,
     progress: Arc<Progress>,
