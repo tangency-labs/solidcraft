@@ -14,21 +14,46 @@ pub(crate) enum Device {
     Mouse,
 }
 
-/// The device that made `events`, the last one that tells, or None when nothing tells.
-pub(crate) fn device(events: &[egui::Event]) -> Option<Device> {
-    events.iter().rev().find_map(|event| match event {
-        egui::Event::Zoom(_) | egui::Event::Rotate(_) => Some(Device::Touchpad),
-        egui::Event::MouseWheel { source: egui::MouseWheelSource::Wheel, .. } => Some(Device::Mouse),
-        egui::Event::MouseWheel { source: egui::MouseWheelSource::Unknown, unit, .. } => match unit {
-            // A precision touchpad scrolls in points, a wheel in lines (Windows, X11, Wayland).
-            egui::MouseWheelUnit::Point => Some(Device::Touchpad),
-            egui::MouseWheelUnit::Line | egui::MouseWheelUnit::Page => Some(Device::Mouse),
-        },
-        egui::Event::MouseWheel { .. } => Some(Device::Touchpad),
-        // A touchpad's two-finger click is a right press too, so only the middle button tells.
-        egui::Event::PointerButton { button: egui::PointerButton::Middle, pressed: true, .. } => Some(Device::Mouse),
-        _ => None,
-    })
+/// The device that made `events`, the last one that tells, or None when nothing tells. `swiping`
+/// is whether a bracketed swipe goes on, kept from frame to frame. `browser`: a wheel notch comes in
+/// points too, so a point step counts as a swipe only inside the bracket that
+/// [`crate::WebWheelGestures`] puts round one.
+pub(crate) fn device(events: &[egui::Event], swiping: &mut bool, browser: bool) -> Option<Device> {
+    use egui::{Event, MouseWheelSource, MouseWheelUnit, PointerButton, TouchPhase};
+    let mut last = None;
+    for event in events {
+        let device = match event {
+            Event::Zoom(_) | Event::Rotate(_) => Some(Device::Touchpad),
+            Event::MouseWheel { source: MouseWheelSource::Wheel, .. } => Some(Device::Mouse),
+            // A precision touchpad scrolls in points, a wheel in lines (Windows, Wayland). X11 sends
+            // both in lines, so a touchpad's scroll counts as the mouse there.
+            Event::MouseWheel { source: MouseWheelSource::Unknown, unit: MouseWheelUnit::Line | MouseWheelUnit::Page, .. } => Some(Device::Mouse),
+            Event::MouseWheel { source: MouseWheelSource::Unknown, unit: MouseWheelUnit::Point, phase, .. } => match phase {
+                TouchPhase::Start => {
+                    *swiping = true;
+                    Some(Device::Touchpad)
+                }
+                TouchPhase::Move if browser && !*swiping => Some(Device::Mouse),
+                TouchPhase::Move => Some(Device::Touchpad),
+                TouchPhase::End | TouchPhase::Cancel => {
+                    *swiping = false;
+                    None
+                }
+            },
+            Event::MouseWheel { .. } => Some(Device::Touchpad),
+            // A touchpad's two-finger click is a right press too, so only the middle button tells.
+            Event::PointerButton { button: PointerButton::Middle, pressed: true, .. } => Some(Device::Mouse),
+            _ => None,
+        };
+        last = device.or(last);
+    }
+    last
+}
+
+/// Whether a button is held from an earlier frame: a press in this frame starts a drag, it isn't
+/// in one.
+pub(crate) fn held(pointer: &egui::PointerState) -> bool {
+    egui::PointerButton::ALL.into_iter().any(|button| pointer.button_down(button) && !pointer.button_pressed(button))
 }
 
 /// Follows the device in use; called once a frame before navigation reads the preset. A choice
@@ -95,6 +120,55 @@ mod tests {
     fn saved_nav_in_file(app: &SolveApp) -> String {
         let saved: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap_or_default();
         saved["preferences"]["nav"].as_str().unwrap_or_default().to_owned()
+    }
+
+    /// The device of one frame's `events` on the desktop.
+    fn device(events: &[Event]) -> Option<Device> {
+        super::device(events, &mut false, false)
+    }
+
+    /// In a browser a wheel notch comes in points as a touchpad's scroll does. The rule that tells
+    /// them apart for zooming tells them apart here: a step of 40 points or more is a notch, a
+    /// smaller one starts a swipe, and bigger steps in that swipe still belong to it.
+    #[test]
+    fn a_browsers_wheel_notch_is_the_mouse_and_a_small_step_the_touchpad() {
+        use crate::prefs::BrowserScrollWheel::{AlwaysZoom, Automatic};
+        let run = |mut gestures: crate::WebWheelGestures, browser: bool, mode, steps: &[(f64, f32)]| {
+            let mut swiping = false;
+            let mut seen = Vec::new();
+            for &(time, y) in steps {
+                let delta = vec2(0.0, y);
+                let (unit, source) = (MouseWheelUnit::Point, MouseWheelSource::Unknown);
+                let event = Event::MouseWheel { unit, delta, phase: TouchPhase::Move, source, modifiers: Modifiers::NONE };
+                let mut raw = egui::RawInput { events: vec![event], ..Default::default() };
+                gestures.update(&mut raw, time, mode);
+                seen.push(super::device(&raw.events, &mut swiping, browser).unwrap());
+            }
+            seen
+        };
+        use Device::{Mouse, Touchpad};
+        let web = crate::WebWheelGestures::default;
+        assert_eq!(run(web(), true, Automatic, &[(1.0, 100.0), (1.05, -100.0)]), [Mouse, Mouse]);
+        assert_eq!(run(web(), true, Automatic, &[(1.0, 4.0), (1.05, 90.0)]), [Touchpad, Touchpad], "one swipe");
+        assert_eq!(run(web(), true, Automatic, &[(1.0, 4.0), (2.0, 100.0)]), [Touchpad, Mouse], "the swipe is over");
+        assert_eq!(run(web(), true, AlwaysZoom, &[(1.0, 4.0)]), [Mouse], "a wheel that scrolls smoothly");
+        // Windows sends points for the touchpad only.
+        let windows = crate::WebWheelGestures::every_point_swipes;
+        assert_eq!(run(windows(), false, Automatic, &[(1.0, 100.0), (1.05, 4.0), (2.0, 400.0)]), [Touchpad; 3]);
+    }
+
+    #[test]
+    fn a_middle_press_during_a_left_drag_switches_nothing() {
+        let mut app = app();
+        let ctx = egui::Context::default();
+        frame(&mut app, &ctx, vec![wheel(MouseWheelUnit::Point, MouseWheelSource::Unknown)]);
+        frame(&mut app, &ctx, vec![Event::PointerMoved(pos2(400.0, 300.0)), press(PointerButton::Primary)]);
+        frame(&mut app, &ctx, vec![press(PointerButton::Middle)]);
+        assert_eq!(app.preferences.nav, TOUCHPAD_NAV, "the left button is still held");
+        let release = |button| Event::PointerButton { pos: pos2(400.0, 300.0), button, pressed: false, modifiers: Modifiers::NONE };
+        frame(&mut app, &ctx, vec![release(PointerButton::Primary), release(PointerButton::Middle)]);
+        frame(&mut app, &ctx, vec![press(PointerButton::Middle)]);
+        assert_eq!(app.preferences.nav, "fusion");
     }
 
     #[test]

@@ -1492,6 +1492,8 @@ pub struct SolveApp {
     synthetic_buttons: u8,
     /// The preset the user chose, while the Touchpad preset stands in for it (`touchpad_auto`).
     pub(crate) touchpad_borrowed: Option<String>,
+    /// A bracketed touchpad swipe goes on (`touchpad_auto`).
+    touchpad_swiping: bool,
     control_rx: Option<Receiver<ControlRequest>>,
     /// The app's control channel turned on and off from the settings ([`control_switch`]).
     pub control_switch: control_switch::ControlSwitch,
@@ -1907,6 +1909,7 @@ impl SolveApp {
             synthetic_press: false,
             synthetic_buttons: 0,
             touchpad_borrowed: None,
+            touchpad_swiping: false,
             control_rx: None,
             control_switch: Default::default(),
             agent_chat: Default::default(),
@@ -6473,8 +6476,9 @@ impl SolveApp {
         ui_kit::install_keyboard_focus(ctx);
         // A setting the organization's policy sets keeps its value, whatever changed it.
         policy::enforce(self);
-        // Held from an earlier frame: a press in this frame starts a drag, it isn't in one.
-        let (device, held) = ctx.input(|i| (touchpad_auto::device(&i.events), i.pointer.any_down() && !i.pointer.any_pressed()));
+        let swiping = &mut self.touchpad_swiping;
+        let (device, held) =
+            ctx.input(|i| (touchpad_auto::device(&i.events, swiping, cfg!(target_arch = "wasm32")), touchpad_auto::held(&i.pointer)));
         touchpad_auto::follow(self, device, held);
         // Shortcuts run here, before `ui` installs the language scope: a tool started by its
         // key must build its translated hint in the user's language, not in English.
