@@ -5013,6 +5013,75 @@ fn a_combine_leaves_out_a_tool_whose_feature_is_suppressed() {
     assert!(m.result(join).unwrap().error.as_deref().is_some_and(|e| e.contains("unknown body")), "{:?}", m.result(join).unwrap().error);
 }
 
+/// #40447: a Remove leaves out a body whose feature is suppressed and says so, and removes the
+/// others. A body that is missing for another reason is an error as before: no feature ever made it,
+/// its feature is deleted, or its feature fails, also beside a suppressed one of the same body name.
+#[test]
+fn a_remove_leaves_out_a_body_whose_feature_is_suppressed() {
+    let mut doc = Document::new("suppressed body");
+    let boxes = [0.0, 20.0, 40.0].map(|x| cube(&mut doc, Vec3::new(x, 0.0, 0.0), [10.0; 3], Operation::NewBody));
+    let remove = doc.add_feature(FeatureKind::Remove { bodies: vec!["Body1".into(), "Body2".into()], body_features: Vec::new() }, None).unwrap();
+    // The names are stored on the features as soon as they have bodies (`Session::pin_body_names`).
+    for (id, name) in boxes.into_iter().zip(["Body1", "Body2", "Body3"]) {
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
+    // One model all along: a result it keeps must not be served where it is another one now.
+    let mut m = Model::new();
+    let mut look = |doc: &Document| {
+        m.evaluate(doc);
+        let r = m.result(remove).unwrap();
+        let bodies: Vec<String> = m.state().bodies.iter().map(|b| b.name.clone()).collect();
+        (r.error.clone().unwrap_or_default(), r.warning.clone().unwrap_or_default(), bodies)
+    };
+    let left_out = |name: &str| format!("`{name}` is left out: the feature that makes it is suppressed");
+    let clean = (String::new(), String::new(), vec!["Body3".to_string()]);
+    let [first, second, _] = boxes;
+    assert_eq!(look(&doc), clean);
+    doc.feature_mut(first).unwrap().suppressed = true;
+    assert_eq!(look(&doc), (String::new(), left_out("Body1"), clean.2.clone()), "one of two");
+    doc.feature_mut(second).unwrap().suppressed = true;
+    assert_eq!(look(&doc), (String::new(), format!("{}; {}", left_out("Body1"), left_out("Body2")), clean.2.clone()), "both");
+    for id in [first, second] {
+        doc.feature_mut(id).unwrap().suppressed = false;
+    }
+    assert_eq!(look(&doc), clean, "back again");
+
+    let unknown = |(error, warning, _): (String, String, Vec<String>)| error.contains("unknown body `Body1`") && warning.is_empty();
+    doc.feature_mut(first).unwrap().suppressed = true;
+    look(&doc);
+    let mut deleted = doc.clone();
+    deleted.features.retain(|f| f.id != first);
+    assert!(unknown(look(&deleted)), "its feature is deleted");
+    let mut never = doc.clone();
+    never.feature_mut(first).unwrap().body_names = vec!["Other".into()];
+    assert!(unknown(look(&never)), "no feature makes it");
+    // The box between the suppressed one and the Remove makes `Body1` too, and fails.
+    let fail = |doc: &mut Document, id: u64| {
+        let f = doc.feature_mut(id).unwrap();
+        f.body_names = vec!["Body1".into()];
+        let FeatureKind::Box { height, .. } = &mut f.kind else { panic!("a box") };
+        *height = "0".into();
+    };
+    let mut beside = doc.clone();
+    fail(&mut beside, second);
+    assert!(unknown(look(&beside)), "another feature of that body name fails");
+    let mut failing = doc.clone();
+    failing.feature_mut(first).unwrap().suppressed = false;
+    fail(&mut failing, first);
+    assert!(unknown(look(&failing)), "its feature fails");
+
+    // The same with the features picked instead of their bodies.
+    let mut picked = doc.clone();
+    picked.feature_mut(remove).unwrap().kind = FeatureKind::Remove { bodies: Vec::new(), body_features: vec![FeatureId(first)] };
+    let name = picked.feature(first).unwrap().name.clone();
+    let kept = vec!["Body2".to_string(), "Body3".to_string()];
+    assert_eq!(look(&picked), (String::new(), format!("`{name}` is left out: the feature is suppressed"), kept.clone()));
+    picked.feature_mut(first).unwrap().suppressed = false;
+    assert_eq!(look(&picked), (String::new(), String::new(), kept));
+    fail(&mut picked, first);
+    assert!(look(&picked).0.contains("no input bodies remain"), "its feature fails");
+}
+
 /// A body of two pieces joined apart, split by a plane through both pieces: the split gives the
 /// halves of every piece, not the halves of one of them (#6738).
 #[test]

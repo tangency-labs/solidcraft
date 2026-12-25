@@ -3604,6 +3604,82 @@ fn replace_face_align_remove() {
     assert_eq!(measure(&mut s)["body_count"], 1);
 }
 
+/// #40447: a Remove of two bodies with the feature of one suppressed failed with "unknown body", so
+/// the other body stayed in the design. By hand, with a timeline folder, or in a configuration that
+/// suppresses the feature or its folder: the Remove says what it leaves out and takes the rest, and
+/// the features after it build as they did, among them a body of the same name and a pattern that
+/// repeats the Remove.
+#[test]
+fn a_remove_leaves_out_a_body_that_a_configuration_or_a_folder_suppresses() {
+    let bodies =
+        |s: &Session| -> Vec<(String, f64)> { s.model.state().bodies.iter().map(|b| (b.name.clone(), b.volume().unwrap().round())).collect() };
+    let gone = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Gone").unwrap().id;
+        s.model.result(id).unwrap().warning.clone()
+    };
+    let note = |name: &str| format!("`{name}` is left out: the feature that makes it is suppressed");
+    for way in ["by hand", "a folder", "a row", "a row of a folder"] {
+        for suppressed in [&["BoxA"][..], &["BoxA", "BoxB"]] {
+            let what = format!("{way}: {suppressed:?}");
+            let mut s = Session::default();
+            for (name, x) in [("A", 0), ("B", 20), ("C", 40)] {
+                let new = json!({"length": 4, "width": 4, "height": 4, "corner": [x, 0, 0], "operation": "new_body", "name": format!("Box{name}"), "body_name": name});
+                run(&mut s, "solid.box", new);
+            }
+            run(&mut s, "solid.remove", json!({"bodies": ["A", "B"], "name": "Gone"}));
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 4, "width": 4, "height": 4, "corner": [44, 0, 0], "operation": "join", "targets": ["C"], "name": "Longer"}),
+            );
+            run(
+                &mut s,
+                "solid.box",
+                json!({"length": 2, "width": 2, "height": 2, "corner": [60, 0, 0], "operation": "new_body", "name": "Late", "body_name": "A"}),
+            );
+            if suppressed.len() == 1 {
+                // Copies B and takes the copy away again.
+                run(
+                    &mut s,
+                    "solid.pattern.rectangular",
+                    json!({"features": ["BoxB", "Gone"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 30, "name": "Row"}),
+                );
+            }
+            let left = [("C".to_string(), 128.0), ("A".to_string(), 8.0)];
+            assert_eq!(bodies(&s), left, "{what}");
+            let folder = run(&mut s, "timeline.group", json!({"name": "First", "features": suppressed}))["group"].clone();
+            let mut rows = Vec::new();
+            if way.starts_with("a row") {
+                let columns = if way == "a row" { json!({"params": [], "features": suppressed}) } else { json!({"params": [], "folders": [folder]}) };
+                let table = run(&mut s, "config.configure", columns);
+                let values: serde_json::Map<String, Value> =
+                    table["columns"].as_array().unwrap().iter().map(|c| (c.as_str().unwrap().to_string(), json!(true))).collect();
+                assert!(!values.is_empty(), "{table}");
+                run(&mut s, "config.row", json!({"name": "Bare", "values": values}));
+                rows = vec![json!("Bare"), table["rows"][0]["name"].clone()];
+            }
+            let turn = |s: &mut Session, off: bool| match way {
+                "by hand" => run(s, "timeline.suppress", json!({"features": suppressed, "suppressed": off})),
+                "a folder" => run(s, "timeline.suppress", json!({"groups": [folder], "suppressed": off})),
+                _ => run(s, "config.activate", json!({"row": rows[usize::from(!off)]})),
+            };
+            let notes = suppressed.iter().map(|f| note(&f[3..])).collect::<Vec<_>>().join("; ");
+            for _ in 0..2 {
+                turn(&mut s, true);
+                let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+                for s in [&s, &reopened] {
+                    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}: {:?}", s.model.results);
+                    assert_eq!(bodies(s), left, "{what}");
+                    assert_eq!(gone(s).as_deref(), Some(notes.as_str()), "{what}");
+                }
+                turn(&mut s, false);
+                assert!(s.model.results.iter().all(|r| r.error.is_none()), "{what}, back: {:?}", s.model.results);
+                assert_eq!((bodies(&s), gone(&s)), (left.to_vec(), None), "{what}, back");
+            }
+        }
+    }
+}
+
 /// A picked point that lies on no face is said to lie on no face, in a millimetre and an inch
 /// design. Before, it was refused as "not supported yet: replacing a face that is not planar",
 /// which blamed a face the pick never found. A point on a curved face still says that.
