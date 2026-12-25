@@ -7271,12 +7271,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             });
             let detail = shown_error(&error);
             let fit = match &plain {
-                Some(FilletRefusal::FitSize { size_mm }) => Some(crate::length_input::shown(&app.session.doc, *size_mm)),
+                Some(FilletRefusal::FitSize { size_mm } | FilletRefusal::BuildsAt { size_mm }) => {
+                    Some(crate::length_input::shown(&app.session.doc, *size_mm))
+                }
                 _ => None,
             };
             let msg = match &plain {
                 Some(FilletRefusal::Plain(words)) => Some(words.clone()),
                 Some(FilletRefusal::FitSize { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_fit", size = size)),
+                Some(FilletRefusal::BuildsAt { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_builds_at", size = size)),
                 Some(FilletRefusal::InField) => None,
                 None => Some(detail.clone()),
             };
@@ -7313,11 +7316,11 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
             if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
-                fields.push(
-                    Field::action("use_fit_size", label, true, &mut apply_fit)
-                        .target("dialog:use_fit_size")
-                        .with_help(tr!("ui.fillet_use_fit_size_tip")),
-                );
+                let tip = match &plain {
+                    Some(FilletRefusal::BuildsAt { .. }) => tr!("ui.fillet_use_builds_at_tip"),
+                    _ => tr!("ui.fillet_use_fit_size_tip"),
+                };
+                fields.push(Field::action("use_fit_size", label, true, &mut apply_fit).target("dialog:use_fit_size").with_help(tip));
             }
             if plain.is_some() {
                 fields.push(
@@ -7661,6 +7664,9 @@ pub(crate) enum FilletRefusal {
     /// Too large for the faces beside the edges, with SMLib's largest fitting size (mm), so the
     /// dialog names it and asks the user whether to apply it (#10849).
     FitSize { size_mm: f64 },
+    /// Too large, with a size at which the round stays on its faces, as larger ones may too: the
+    /// dialog offers it, and does not call it the largest (#36093).
+    BuildsAt { size_mm: f64 },
     /// Not again: the Setback field already flags the value and names the least it takes.
     InField,
 }
@@ -7707,6 +7713,7 @@ pub(crate) fn fillet_plain_error(error: &str, setback_in_field: bool) -> Option<
         Some(FilletRefusal::Plain(tr!("ui.fillet_error_no_radius").to_string()))
     } else if too_large {
         match fit_mm {
+            Some(size_mm) if solidcraft_engine::kernel::stays_on_its_faces_at(error).is_some() => Some(FilletRefusal::BuildsAt { size_mm }),
             Some(size_mm) => Some(FilletRefusal::FitSize { size_mm }),
             None => Some(FilletRefusal::Plain(tr!("ui.fillet_error_too_large").to_string())),
         }
