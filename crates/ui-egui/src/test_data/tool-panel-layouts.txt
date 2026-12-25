@@ -12,3 +12,5 @@ personal_sheet_rules.rs::name_prompt 3
 weld_panel/chrome.rs::symbol_band 1
 # The standalone weld specimen hosts a header, scroll area and footer for layout verification.
 weld_panel_sections.rs::show_contents_measured 4
+# The weld symbol editor is a floating window: its header, the symbol drawn large and its resize grip.
+weld_panel_sections.rs::symbol_window 3

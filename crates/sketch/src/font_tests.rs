@@ -233,8 +233,16 @@ fn text_in_a_font_closes_into_profiles_with_counters() {
     let folder = Folder::new("profiles");
     let (at, height) = (v(10.0, 20.0), 7.0);
     let font = folder.font();
-    let source =
-        LinkSource::Text { text: "O".into(), at, height, angle: 0.0, font: Some(font.clone()), style: Default::default(), exprs: Default::default() };
+    let source = LinkSource::Text {
+        text: "O".into(),
+        at,
+        height,
+        angle: 0.0,
+        font: Some(font.clone()),
+        color: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
     let mut sk = Sketch::new();
     sk.add_link(LinkKind::Text, source, &text_geometry_in(Some(&font), "O", at, height, 0.0).unwrap()).unwrap();
     // The block with the counter in it is 8 x 7 mm minus 4 x 3 mm; the counter is a region of its own.
@@ -499,6 +507,7 @@ fn a_font_is_kept_in_the_design_and_old_designs_read_without_one() {
         height: 5.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -691,6 +700,7 @@ fn indic_sketch_text_falls_back_per_run_without_changing_latin_outlines() {
         height: 10.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -765,6 +775,7 @@ fn hindi_sketch_text_in_default_font_shapes_when_indic_font_is_installed() {
         height: 10.0,
         angle: 0.0,
         font: None,
+        color: None,
         style: Default::default(),
         exprs: Default::default(),
     };
@@ -783,6 +794,7 @@ fn saved_text_and_complex_fallback_report_only_unresolved_missing_glyphs() {
         height: 7.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: TextStyle { bold, ..TextStyle::default() },
         exprs: Default::default(),
     };
@@ -873,6 +885,7 @@ fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_l
         height: 10.0,
         angle: 0.0,
         font: font.map(str::to_string),
+        color: None,
         style: TextStyle::default(),
         exprs: Default::default(),
     };
@@ -926,4 +939,150 @@ fn shaping_controls_hidden_by_harfrust_are_not_reported_as_missing_while_plain_l
     let (latin_geom, latin_missing) = sk.text_source_geometry_with_missing(&make_src("A\u{202c}B", Some(&latin_font))).unwrap();
     assert_eq!(latin_geom, text_geometry_in(Some(&latin_font), "A?B", Vec2::ZERO, 10.0, 0.0).unwrap());
     assert_eq!(latin_missing, ['\u{202c}']);
+}
+
+/// A folder stamp is trusted only once the folder has stayed as it is for a while (see `SETTLED`).
+fn settle() {
+    std::thread::sleep(std::time::Duration::from_millis(250));
+}
+
+/// #33319: every text of a drawing looks its font up, and each lookup walked every font folder
+/// again. A lookup made before, with the folders as they were, walks none: for a font that is
+/// installed and for one that is not.
+#[test]
+fn a_repeated_font_lookup_does_not_walk_the_font_folders_again() {
+    let folder = Folder::new("lookup-cache");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let first = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+    assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    let walks = crate::fonts::dir_walks();
+    for _ in 0..3 {
+        let again = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font again");
+        assert_eq!(again.0.bytes(), first.0.bytes());
+        assert_eq!((again.0.index, again.1, again.2), (first.0.index, first.1, first.2));
+        assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    }
+    assert_eq!(crate::fonts::dir_walks(), walks, "a repeated lookup walked the font folders again");
+}
+
+/// A kept lookup is dropped when a font is added to a folder it walked (also a nested one), and when
+/// the font it chose goes.
+#[test]
+fn a_kept_font_lookup_follows_the_font_folders() {
+    let folder = Folder::new("lookup-follows");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_some());
+    assert!(crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().is_none());
+    // A font added in the nested folder is found by a name that found nothing before.
+    let walks = crate::fonts::dir_walks();
+    let zed = Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let zed_file = folder.0.join("nested").join("zed.ttf");
+    std::fs::write(&zed_file, build_font("Zed Block", &[zed])).unwrap();
+    let found = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().expect("the font added");
+    assert!(crate::fonts::dir_walks() > walks, "the added font was not looked for");
+    assert_eq!(found.0.path(), Some(zed_file.as_path()));
+    // The font a name was found in goes: the name is searched again and found nowhere.
+    settle();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_some());
+    let walks = crate::fonts::dir_walks();
+    std::fs::remove_file(folder.0.join("nested").join("tiny.ttf")).unwrap();
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none());
+    assert!(crate::fonts::dir_walks() > walks, "the removed font was still answered from the kept lookup");
+}
+
+/// The outlines of a text set in an installed font are the same whether its lookup was cached.
+#[test]
+fn text_outlines_are_the_same_with_a_cached_font_lookup() {
+    let folder = Folder::new("outline-cache");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let lay = || {
+        let (font, _, _) = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+        let style = TextStyle::default();
+        crate::text::lay_text_with_missing_in(dirs, &font, false, "HIO\nOH", Vec2::new(1.0, 2.0), 7.0, 0.0, &style, None).unwrap().0
+    };
+    let walks = crate::fonts::dir_walks();
+    let first = lay();
+    assert_eq!(crate::fonts::dir_walks(), walks + 1, "the first lookup walks once");
+    assert!(!first.is_empty());
+    for _ in 0..3 {
+        assert_eq!(lay(), first);
+    }
+    assert_eq!(crate::fonts::dir_walks(), walks + 1, "the later ones walk none");
+}
+
+/// Timing, to read by eye on a computer with the fonts (not a check): `cargo test -p solidcraft-sketch --lib
+/// -- --ignored --nocapture timing_of_system_font_texts`. Sets a short text 500 times in each of the named
+/// fonts through the public layout and prints the first call and the rest; and looks each font up alone,
+/// to tell the lookup from the layout.
+#[test]
+#[ignore = "timing on a computer with Arial installed; prints only"]
+fn timing_of_system_font_texts() {
+    crate::fonts::set_recheck_ms(100);
+    let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
+    for name in ["Arial", "ISOCPEUR", "No Such Font"] {
+        let mut times = Vec::new();
+        let mut ok = false;
+        for _ in 0..500 {
+            let started = std::time::Instant::now();
+            ok = text_geometry_in(Some(name), "DRAWN BY 12.5", Vec2::ZERO, 3.5, 0.0).is_ok();
+            times.push(started.elapsed());
+        }
+        let rest: std::time::Duration = times[1..].iter().sum();
+        let started = std::time::Instant::now();
+        for _ in 0..500 {
+            let _ = crate::fonts::font_data_styled(Some(name), false, false);
+        }
+        eprintln!(
+            "TIMING {name}: found={ok} first call {:.1} ms, calls 2-500 {:.1} ms in all ({:.3} ms each); lookup alone {:.3} ms each",
+            ms(times[0]),
+            ms(rest),
+            ms(rest) / 499.0,
+            ms(started.elapsed()) / 500.0
+        );
+    }
+}
+
+/// A change made while a slow walk goes on is seen by the next lookup: the walk's stamps are those
+/// from before it listed each folder, not from after it ended.
+#[test]
+fn a_font_installed_during_a_slow_walk_is_found_by_the_next_lookup() {
+    let folder = Folder::new("lookup-slow-walk");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    let zed_file = folder.0.join("zed.ttf");
+    let zed = Glyph { ch: 'I', advance: 200, contours: vec![block(0, 0, 100, 700)] };
+    let file = zed_file.clone();
+    // The folders are listed, then the font is installed and the walk takes longer than `SETTLED`.
+    crate::fonts::on_walk(move || {
+        std::fs::write(&file, build_font("Zed Block", &[zed])).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    });
+    let first = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap();
+    assert!(first.is_none(), "the walk had listed the folder before the font came");
+    let again = crate::fonts::find_style_in(dirs, "Zed Block", false, false).unwrap().expect("the font installed during the walk");
+    assert_eq!(again.0.path(), Some(zed_file.as_path()));
+}
+
+/// A kept answer is used for a while without asking the disk again; with no such window the change is seen.
+#[test]
+fn a_kept_font_lookup_is_trusted_inside_its_recheck_window() {
+    let folder = Folder::new("lookup-window");
+    let dirs = std::slice::from_ref(&folder.0);
+    settle();
+    crate::fonts::set_recheck_ms(60_000);
+    let first = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font");
+    // The first lookup compared nothing yet, so a second one inside the window is the kept one.
+    let again = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().expect("the font again");
+    assert_eq!(again.0.bytes(), first.0.bytes());
+    let walks = crate::fonts::dir_walks();
+    std::fs::remove_file(folder.0.join("nested").join("tiny.ttf")).unwrap();
+    let inside = crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap();
+    assert!(inside.is_some(), "inside the window the kept answer is used");
+    assert_eq!(crate::fonts::dir_walks(), walks, "inside the window nothing is walked");
+    crate::fonts::set_recheck_ms(0);
+    assert!(crate::fonts::find_style_in(dirs, "Tiny Block", false, false).unwrap().is_none(), "outside it the change is seen");
+    assert!(crate::fonts::dir_walks() > walks);
 }

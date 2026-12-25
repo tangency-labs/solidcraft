@@ -514,6 +514,22 @@ impl<'a> ExactSketchCurves<'a> {
 }
 
 impl ExactSketchCurves<'_> {
+    /// For each chain, for each of its segments, whether it is a span of the same spline of
+    /// `sketch` as the segment before it, the last coming before the first (the `one_curve` of
+    /// the kernel's sketch split tool). An ellipse's pieces are each their own: the one wall a
+    /// thickened cut would have along it refuses a fillet.
+    pub(crate) fn one_curve(&self, sketch: &solidcraft_sketch::Sketch, chains: &[Vec<Seg2>]) -> Vec<Vec<bool>> {
+        let spline = |id: &String| sketch.curves.iter().any(|c| c.id == *id && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }));
+        chains
+            .iter()
+            .map(|chain| {
+                let ids: Vec<Option<String>> = chain.iter().map(|s| self.find_free_form(s).filter(spline)).collect();
+                let before = ids.iter().cycle().skip(ids.len().saturating_sub(1));
+                ids.iter().zip(before).map(|(id, before)| id.is_some() && id == before).collect()
+            })
+            .collect()
+    }
+
     /// Whether there are any analytic sketch curves for [`Self::find_all_along`] to match.
     pub(crate) fn has_analytic_candidates(&self) -> bool {
         !self.segments.is_empty()
@@ -658,7 +674,12 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
         }
         (Seg2::Arc { center: a, radius: ar, start: os, sweep: ow }, Seg2::Arc { center: b, radius: br, start: gs, sweep: gw }) => {
             let tau = std::f64::consts::TAU;
-            let tolerance = 1e-10;
+            // The sketch solver stops when every residual is under its tolerance, so an arc's end
+            // may sit that far off its circle, and the angle read from it then differs from the
+            // generated segment's by up to that much over the radius, at either end (#32314: the
+            // same sketch solved in one step or in two gave ends 1.2e-10 rad apart, and the
+            // closer of the two was the only one whose walls kept their names).
+            let tolerance = (2. * solidcraft_sketch::SOLVE_TOLERANCE / ar.max(*br)).clamp(1e-10, 1e-7);
             let length = ow.abs();
             let generated_length = gw.abs();
             if a.dist(*b) > 1e-10 * ar.max(*br).max(1.)
@@ -918,7 +939,8 @@ impl Document {
         // start share their role), the face by another name of its own (`F7:cap:low`), made by the
         // same feature. Only a name that finds this face, with its pieces, on one plane is taken.
         if let Some(info) = names.info.get(index) {
-            candidates.extend(info.synonyms.iter().map(String::as_str).filter(|name| crate::persistent_name::made_by(name) == Some(origin)));
+            let own = |name: &&str| crate::persistent_name::made_by(name) == Some(origin) && !name.contains(crate::eval::SHARED_CAP_ROLE);
+            candidates.extend(info.synonyms.iter().map(String::as_str).filter(own));
         }
         candidates.into_iter().find_map(|name| {
             let target = crate::config::ConfigFaceTarget {
@@ -1281,7 +1303,7 @@ mod tests {
         doc.appearances.faces.push(crate::appearance::FaceLook {
             body: "Block".into(),
             point: Vec3::new(5.0, 5.0, 10.0),
-            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None },
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None, origin: None },
             name: Some("F1:+z".into()),
             strict_name: false,
             certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
@@ -1300,6 +1322,12 @@ mod tests {
         assert!(exact_segment_contains(&arc(30., -40.), &arc(15., -20.)));
         assert!(!exact_segment_contains(&arc(350., 40.), &arc(345., 20.)));
         assert!(exact_segment_contains(&arc(0., 360.), &arc(20., -360.)));
+        // #32314: ends the sketch solver left within its tolerance of the circle (1e-9 mm on a
+        // 3.5 mm radius here) read 1.2e-10 rad apart; a real overhang is still refused.
+        let solved = |start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(0., 0.), radius: 3.4999999991246753, start, sweep };
+        assert!(exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.9972275070795975)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.99722751)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.71377522, 5.997227506958961)));
     }
 
     /// Test: an offset face that has lost its Box certificate should still attach
