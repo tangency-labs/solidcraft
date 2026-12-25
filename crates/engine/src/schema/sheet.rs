@@ -1876,9 +1876,8 @@ pub struct FlatPocket {
     /// Its outer contour, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub outline: Option<Vec<FlatPoint>>,
-    /// Its compact outer contour, in a summary.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub outline_shape: Option<FlatShape>,
+    /// The same contour exactly; in a summary, compactly.
+    pub outline_shape: FlatShape,
     /// Islands inside it that keep their material, as points within 0.001 mm (omitted in a summary).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cutouts: Option<Vec<Vec<FlatPoint>>>,
