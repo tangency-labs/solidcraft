@@ -819,6 +819,47 @@ fn instances_of_joined_infinite_lines_never_turn_back() {
     assert!(changed.is_err() || near(&heights(&s), [10.0, 20.0]), "{changed:?} {:?}", heights(&s));
 }
 
+/// A short side that the first instances use up is left out, and the next instances go on without
+/// it, as they do for ordinary lines: the two lines beside it meet at their own corner.
+#[test]
+fn instances_of_joined_infinite_lines_go_on_without_a_used_up_side() {
+    let outline = |points: Value, ids: &[&str]| {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": points, "ids": ids, "infer": false}));
+        run(&mut s, "sketch.infinite", json!({"curves": ids}));
+        s
+    };
+    let has_line = |s: &Session, made: &[String], want: [Vec2; 2]| {
+        let sk = sketch(s);
+        made.iter().any(|id| {
+            let CurveKind::Line { a, b } = curve(&sk, id).kind else { return false };
+            let ends = [sk.point(a).unwrap(), sk.point(b).unwrap()];
+            want.iter().all(|w| ends.iter().any(|e| e.dist(*w) < 0.01))
+        })
+    };
+    let made = |r: &Value| -> Vec<String> { r["curves"].as_array().unwrap().iter().filter_map(Value::as_str).map(str::to_string).collect() };
+
+    // A house 60 wide with a 6 mm ridge: the ridge is used up in the second instance.
+    let mut s = outline(json!([[0, 0], [60, 0], [60, 40], [33, 60], [27, 60], [0, 40], [0, 0]]), &["a", "b", "c", "d", "e", "f"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": 5, "side": [30, 5], "instances": 3}));
+    let lines = made(&r);
+    assert_eq!(lines.len(), 16, "{r}");
+    let corners = [Vec2::new(15.0, 15.0), Vec2::new(45.0, 15.0), Vec2::new(45.0, 32.44), Vec2::new(30.0, 43.56), Vec2::new(15.0, 32.44)];
+    for (k, a) in corners.iter().enumerate() {
+        assert!(has_line(&s, &lines, [*a, corners[(k + 1) % corners.len()]]), "side {k} of the third instance");
+    }
+    // They follow the distance.
+    run(&mut s, "parameters.change", json!({"name": r["param"], "expression": "5.5 mm"}));
+    assert!(has_line(&s, &lines, [Vec2::new(16.5, 16.5), Vec2::new(43.5, 16.5)]), "at 5.5 mm");
+
+    // A plate 80 x 46 with one 6 mm cut corner.
+    let mut s = outline(json!([[0, 0], [80, 0], [80, 40], [74, 46], [0, 46], [0, 0]]), &["a", "b", "c", "d", "e"]);
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["a"], "distance": 5, "side": [40, 5], "instances": 4}));
+    let lines = made(&r);
+    assert!(has_line(&s, &lines, [Vec2::new(20.0, 20.0), Vec2::new(60.0, 20.0)]), "{r}");
+    assert!(has_line(&s, &lines, [Vec2::new(60.0, 26.0), Vec2::new(20.0, 26.0)]), "the last instance has a square corner: {r}");
+}
+
 /// A distance that would put a corner past the largest sketch is refused and changes nothing.
 #[test]
 fn joined_infinite_lines_stay_within_the_largest_sketch() {

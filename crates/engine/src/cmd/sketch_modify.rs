@@ -5510,8 +5510,7 @@ type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
 /// One line goes at a time, and what is left is looked at again.
 fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Walk {
     let (mut order, mut sources) = (order.to_vec(), sources.to_vec());
-    // Infinite lines always have room (#36431).
-    if order.len() != sources.len() || sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str())) {
+    if order.len() != sources.len() {
         return (order, sources);
     }
     loop {
