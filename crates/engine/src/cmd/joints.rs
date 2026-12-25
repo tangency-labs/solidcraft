@@ -2438,7 +2438,7 @@ fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Ve
         Some(Value::Array(a)) => a.clone(),
         // A `value` beside a `values` that is no list wins, as it always did: both a lone number
         // and `""`, a boolean or an object go to the value.
-        Some(_) if p.get("value").is_some() => vec![p.get("value").unwrap().clone()],
+        Some(_) if p.get("value").is_some() => vec![p.get("value").cloned().unwrap_or(Value::Null)],
         // A lone number or non-blank text is read as a list of one.
         Some(v @ (Value::Number(_) | Value::String(_))) if !filled_text(v) => vec![v.clone()],
         // What cannot be read as a value, with no `value` to fall back on.
