@@ -19,7 +19,7 @@ pub use pmi::{
 pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
 pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
-pub use solidcraft_kernel_api::step_export::{StepExport, StepHeader};
+pub use solidcraft_kernel_api::step_export::{Ap242Edition, StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
@@ -31,8 +31,9 @@ fn product_header(h: &StepHeader) -> product::Header {
         author: h.author.clone(),
         organization: h.organization.clone(),
         description: if h.description.is_empty() { "SolidCraft model".into() } else { h.description.clone() },
-        preprocessor_version: "SolidCraft".into(),
+        preprocessor_version: product::PREPROCESSOR.into(),
         originating_system: "SolidCraft".into(),
+        edition: h.edition,
     }
 }
 
@@ -1296,6 +1297,82 @@ mod tests {
         for (what, edit) in refused {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
+    }
+
+    /// A closed surface (a full turn of a profile from the axis back to the axis, as a surface:
+    /// a can's side and both lids with nothing inside) is written as a surface, a
+    /// SHELL_BASED_SURFACE_MODEL of its CLOSED_SHELL, and read back as a surface of the same area,
+    /// not as a solid of the volume it encloses (#35269): the reader knows the file is ours by
+    /// its FILE_NAME preprocessor version.
+    #[test]
+    fn a_closed_surface_is_written_and_read_back_as_a_surface() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let profile = vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(5.0, 0.0) },
+            Seg2::Line { a: p(5.0, 0.0), b: p(5.0, 10.0) },
+            Seg2::Line { a: p(5.0, 10.0), b: p(0.0, 10.0) },
+        ];
+        let can = crate::revolve_sheet(&Plane::XZ, &[profile], Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let skin = crate::as_surface(&can).unwrap();
+        assert!(skin.is_surface());
+        let text = crate::step_export(&[&skin], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 0, "{text}");
+        assert_eq!(text.matches("SHELL_BASED_SURFACE_MODEL(").count(), 1, "{text}");
+        assert_eq!(text.matches("CLOSED_SHELL(").count(), 1, "{text}");
+        let read = crate::step_import(&text).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(read.bodies[0].body.is_surface(), "read back as a solid: {:?}", read.warnings);
+        // pi r^2 for each lid and 2 pi r h for the side
+        let want = std::f64::consts::PI * (2.0 * 25.0 + 2.0 * 5.0 * 10.0);
+        let area = crate::measure(&read.bodies[0].body).unwrap().area;
+        assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
+        // The same surface model in another system's file is the solid it encloses, as other
+        // systems read a closed shell: pi r^2 h.
+        assert_eq!(text.matches("'SolidCraft','SolidCraft'").count(), 1, "{text}");
+        let foreign = text.replacen("'SolidCraft','SolidCraft'", "'Other','Other'", 1);
+        let read = crate::step_import(&foreign).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(!read.bodies[0].body.is_surface(), "another system's closed shell is a solid");
+        let volume = crate::measure(&read.bodies[0].body).unwrap().volume;
+        let want = std::f64::consts::PI * 25.0 * 10.0;
+        assert!((volume - want).abs() < 1e-6 * want, "{volume} vs {want}");
+        // The solid it was made from is still written as a solid.
+        let text = crate::step_export(&[&can], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{text}");
+    }
+
+    /// #35269: a closed all-void surface body exports to STEP as a `SHELL_BASED_SURFACE_MODEL`
+    /// over a `CLOSED_SHELL` (never `MANIFOLD_SOLID_BREP`), reads back as a closed surface body
+    /// with zero warnings (no false `OpenBody` defect), and exports to IGES as a top-level
+    /// closed shell (Type 514 Form 1) without Type 186.
+    #[test]
+    fn a_closed_surface_body_round_trips_through_step_and_writes_iges_closed_shell() {
+        let solid = crate::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap();
+        let surface = solid.as_closed_surface().unwrap();
+        assert!(surface.is_surface(), "all-void closed shell must be a surface");
+
+        let step = step_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!step.contains("MANIFOLD_SOLID_BREP("), "closed surface must not write MANIFOLD_SOLID_BREP:\n{step}");
+        assert!(step.contains("SHELL_BASED_SURFACE_MODEL('Hull',"), "missing SHELL_BASED_SURFACE_MODEL:\n{step}");
+        assert!(step.contains("CLOSED_SHELL("), "missing CLOSED_SHELL:\n{step}");
+        assert!(step.contains("MANIFOLD_SURFACE_SHAPE_REPRESENTATION("), "missing MANIFOLD_SURFACE_SHAPE_REPRESENTATION:\n{step}");
+        assert!(!step.contains("OPEN_SHELL("), "closed surface must not write OPEN_SHELL:\n{step}");
+
+        let imp = crate::step_in::step_import(&step).unwrap();
+        assert!(imp.warnings.is_empty(), "closed surface round-trip must emit no OpenBody warning: {:?}", imp.warnings);
+        assert_eq!(imp.bodies.len(), 1);
+        let back = &imp.bodies[0];
+        assert!(!back.closed && back.body.is_surface(), "re-imported closed surface became a solid");
+        assert!(back.body.topology().open_face_shells().is_empty(), "re-imported closed surface must remain closed");
+        let area = crate::measure(&back.body).unwrap().area;
+        assert!((area - 3800.0).abs() < 1e-6, "area {area} vs 3800.0");
+
+        let iges =
+            crate::iges_out::iges_export_bodies(&[ExportBody { name: "Hull".into(), body: &surface, color: None }], &StepHeader::default()).unwrap();
+        assert!(!iges.contains("186,"), "closed surface must not write IGES 186 solid:\n{iges}");
+        assert!(iges.contains("514,"), "closed surface must write IGES 514 shell:\n{iges}");
+        assert!(iges.lines().any(|l| l.len() >= 73 && &l[72..73] == "D" && l.starts_with("     514")), "missing 514 directory entry");
     }
 }
 

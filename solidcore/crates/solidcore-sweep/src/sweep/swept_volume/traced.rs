@@ -382,7 +382,7 @@ fn fit(pts: &[V]) -> Option<(Vec<f64>, Vec<V>)> {
 }
 
 /// The point of the spline (knots, points) at `t`, by de Boor.
-fn spline_at(knots: &[f64], points: &[V], t: f64) -> Option<V> {
+pub(super) fn spline_at(knots: &[f64], points: &[V], t: f64) -> Option<V> {
     let p = knots.len().checked_sub(points.len() + 1)?;
     let n = points.len();
     let mut k = p;

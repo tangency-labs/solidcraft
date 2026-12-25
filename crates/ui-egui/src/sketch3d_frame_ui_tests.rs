@@ -1,7 +1,7 @@
 //! Real 3D drawing and triad input in a rotated second component occurrence.
 
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use serde_json::json;
 use solidcraft_engine::geom::prelude::*;
 
@@ -716,8 +716,8 @@ fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "and 3D Line running: {:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
     assert_eq!(h.app.settled_cam(), before, "the view does not turn: there is no plane to face");
-    let hint = tr!(h.app, "sketch.hint.create3d").to_owned();
-    assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint says how to leave the plane");
+    let hint = tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string();
+    assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint names the plane and the key that changes it");
     // The box's top-face vertices are off the plane the sketch rests on: the line keeps them.
     for p in OFF_PLANE {
         h.step(&json!({"click": {"world": p}})).unwrap();
@@ -1220,6 +1220,32 @@ fn tab_steps_the_3d_line_tools_drawing_plane_and_clicks_land_on_it() {
     assert_eq!(plane_name(&h), Some("XY"));
 }
 
+/// The drawing plane's name beside the cursor is not under the tool at the cursor, and stays 10
+/// right of and 14 above the point while that preference is off (#37389).
+#[test]
+fn the_tool_at_the_cursor_does_not_cover_the_drawing_plane_hint() {
+    let (mut h, _) = line3d_in_an_empty_sketch(json!("XY"));
+    assert!(!h.app.ui.tool_cursor, "off by default");
+    let pos = off_centre(&h, -80.0, 40.0);
+    let hint_at = |h: &mut crate::scenario::Harness| {
+        h.step(&json!({"move": [pos.x, pos.y]})).unwrap();
+        h.frames(2);
+        crate::scenario::rect_of("viewport:snap_hint").expect("the plane hint is drawn")
+    };
+    // Nothing to snap to: the point is on the drawing plane, under the pointer.
+    let plain = hint_at(&mut h);
+    assert!(plain.left_bottom().distance(pos + egui::vec2(10.0, -14.0)) < 0.5, "{plain:?} by {pos:?}");
+
+    h.app.ui.tool_cursor = true;
+    let moved = hint_at(&mut h);
+    let badge = crate::scenario::rect_of("viewport:tool_cursor").expect("the badge is drawn");
+    assert!(plain.intersects(badge), "the badge {badge:?} is where the hint {plain:?} was");
+    assert!(!moved.intersects(badge), "the badge {badge:?} covers the hint {moved:?}");
+
+    h.app.ui.tool_cursor = false;
+    assert_eq!(hint_at(&mut h), plain);
+}
+
 /// #24156: Tab is the 3D Line tool's key only. In a flat sketch, and for the Line tool of a 3D
 /// sketch, there is no drawing plane to step and the tool's hint stays.
 #[test]
@@ -1263,6 +1289,44 @@ fn the_3d_line_tool_on_a_tilted_sketch_plane_draws_on_it_until_tab() {
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"));
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string()));
+}
+
+/// In a turned component the drawing planes are the component's own, as the axis snap's X, Y and Z
+/// are: a sketch on its XY plane starts on XY, and Tab's planes hold its axes, not the model's.
+#[test]
+fn the_3d_line_tools_planes_follow_a_turned_component() {
+    let mut h = crate::scenario::Harness::new();
+    let component = h.app.run("component.create", json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    let occurrence = h.app.session.doc.occurrence_of(component).unwrap().id;
+    h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"axis":[1,0,0],"angle":"30 deg","capture":true})).unwrap();
+    h.app.run("component.activate", json!({"component":component,"occurrence":occurrence})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.frames(2);
+    let sketch = h.app.session.active_sketch.unwrap();
+    assert_eq!(plane_name(&h), Some("XY"), "{:?}", status(&h));
+    // The component's Y and Z after 30 degrees about X, by hand: (0, cos, sin) and (0, -sin, cos).
+    let (cos, sin) = (3.0_f64.sqrt() / 2.0, 0.5);
+    let normals = [("XY", Vec3::new(0.0, -sin, cos)), ("YZ", Vec3::X), ("ZX", Vec3::new(0.0, cos, sin))];
+    let pos = off_centre(&h, -80.0, 40.0);
+    let _ = click_on_plane(&mut h, pos);
+    for ((name, _), (dx, dy)) in normals.iter().zip([(60.0, 50.0), (90.0, -60.0), (-40.0, -90.0)]) {
+        assert_eq!(plane_name(&h), Some(*name));
+        let pos = off_centre(&h, dx, dy);
+        let _ = click_on_plane(&mut h, pos);
+        h.step(&json!({"key": "Tab"})).unwrap();
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 3, "{:?}", status(&h));
+    for (wire, (name, normal)) in wires.iter().zip(normals) {
+        let run = wire.fit[1] - wire.fit[0];
+        assert!(run.len() > 1.0 && run.dot(normal).abs() < 1e-9 * run.len(), "{name}: {run:?}");
+    }
 }
 
 /// A point `along` an axis from `from` that shows at least 100 px from it on screen, and a screen
@@ -1784,4 +1848,341 @@ fn true_3d_constraint_does_not_replace_a_foreign_curve_with_its_projection() {
     assert_eq!(sk.links.iter().filter(|link| link.kind == solidcraft_engine::sketch::LinkKind::Include).count(), 1);
     let d = wire_direction(&h, active, &drawn);
     assert!((d.x - d.y).abs() < 1e-6 && d.z.abs() < 1e-6, "drawn line should follow the foreign direction, not its projection: {d:?}");
+}
+
+/// A new 3D sketch (the 3D Sketch command) with nothing to snap to, the origin hidden, seen from
+/// `view`, with `tool` running.
+fn empty_3d_sketch(view: &str, tool: &'static str) -> (crate::scenario::Harness, u64) {
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create3d", json!({})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.set_origin_shown(false);
+    h.call("ui.view", json!({ "view": view }));
+    h.frames(3);
+    h.app.start(tool);
+    h.frames(2);
+    (h, sketch)
+}
+
+fn fit_points(h: &crate::scenario::Harness, sketch: u64) -> Vec<Vec<Vec3>> {
+    h.app.session.world_state().unwrap().sketch(sketch).unwrap().sketch.wires.iter().map(|w| w.fit.clone()).collect()
+}
+
+/// The iso view faces the XY, YZ and ZX planes alike (each normal at cos 1/sqrt 3 to the view), so
+/// the sketch plane keeps the clicks; a view turned clearly toward a side draws on that side.
+#[test]
+fn the_3d_drawing_plane_is_the_sketch_frame_plane_facing_the_view() {
+    let xy = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let facing = |plane: &Plane, back: Vec3| cad_geom::sketch::plane_frame_facing(plane, back, Vec3::ZERO, crate::sketch3d::SIDE_MARGIN).unwrap().0;
+    let back = |yaw: f64, pitch: f64| solidcraft_viewport::Camera { yaw, pitch, ..Default::default() }.back();
+    let iso = (1.0f64 / 2.0f64.sqrt()).det_atan();
+    for yaw in [0.25, 0.75, -0.25, -0.75].map(|q| q * std::f64::consts::PI) {
+        assert_eq!(facing(&xy, back(yaw, iso)), 0, "iso at yaw {yaw}");
+        // The iso view as the app turns to it (pitch 0.615, a hair under the true iso angle).
+        assert_eq!(facing(&xy, back(yaw, 0.615)), 0, "app iso at yaw {yaw}");
+    }
+    // Front (looking along +Y): the ZX plane; Right (along -X): YZ; Top: XY.
+    assert_eq!(facing(&xy, Vec3::new(0.0, -1.0, 0.0)), 2);
+    assert_eq!(facing(&xy, Vec3::X), 1);
+    assert_eq!(facing(&xy, Vec3::Z), 0);
+    // 20 degrees above the horizon, looking along +Y: ZX faces at cos 20 = 0.94, XY at sin 20 = 0.34.
+    assert_eq!(facing(&xy, back(0.0, 20f64.to_radians())), 2);
+    // A sketch frame turned off the world axes uses its own axes, not the world's.
+    let tilted = Plane::new(Vec3::ZERO, Vec3::new(1.0, 1.0, 0.0).normalized().unwrap(), Vec3::Z).unwrap();
+    assert_eq!(facing(&tilted, tilted.normal()), 0);
+    assert_eq!(facing(&tilted, tilted.x), 1);
+    assert_eq!(facing(&tilted, tilted.y), 2);
+}
+
+/// #19426: in a new 3D sketch seen from the front, a 3D Line click that snaps to nothing lands on
+/// the ZX plane (y = 0), not on the sketch's XY plane, which the front view sees edge-on. Turning
+/// to the top view then draws on the XY plane through the last point taken (z = 20).
+#[test]
+fn a_3d_line_in_empty_space_draws_on_the_plane_facing_the_view_through_the_last_point() {
+    let (mut h, sketch) = empty_3d_sketch("front", "sketch.line3d");
+    let first = Vec3::new(10.0, 0.0, 20.0);
+    let [x, y] = h.at(&json!({"world":[10, 0, 20]})).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let (_, name) = crate::sketch3d::drawing_plane(&h.app, "sketch.line3d", &proj).unwrap();
+    assert_eq!(name, "ZX");
+    // Exactly what main's sketch-plane landing cannot give: the front view's rays run along the
+    // XY plane, so before this a click there took no point at all.
+    let main_plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+    let (o, d) = proj.ray(egui::pos2(x as f32, y as f32));
+    assert!(main_plane.intersect_ray(o, d).is_none_or(|p| p.dist(first) > 1.0));
+    h.step(&json!({"click":{"world":[10, 0, 20]}})).unwrap();
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let (plane, name) = crate::sketch3d::drawing_plane(&h.app, "sketch.line3d", &proj).unwrap();
+    assert_eq!(name, "XY");
+    assert!((plane.origin.z - 5.0).abs() < 1e-9, "through the last point: {plane:?}");
+    h.step(&json!({"click":{"world":[40, 30, 5]}})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    let wires = fit_points(&h, sketch);
+    let pts: Vec<Vec3> = wires.iter().flatten().copied().collect();
+    // Clicks land on whole pixels, so a point is where it was aimed to a few micrometres; the
+    // plane it lands on is exact: y = 0 from the front, z = 5 (the last point's) from the top.
+    let want = [first, Vec3::new(30.0, 0.0, 5.0), Vec3::new(40.0, 30.0, 5.0)];
+    assert!(want.iter().all(|w| pts.iter().any(|p| p.dist(*w) < 1e-3)), "{wires:?}");
+    assert!(pts.iter().all(|p| want.iter().any(|w| p.dist(*w) < 1e-3)), "{wires:?}");
+    assert!(pts.iter().filter(|p| p.dist(Vec3::new(40.0, 30.0, 5.0)) < 1e-3).all(|p| (p.z - 5.0).abs() < 1e-9), "{wires:?}");
+    assert!(pts.iter().filter(|p| p.dist(Vec3::new(40.0, 30.0, 5.0)) >= 1e-3).all(|p| p.y.abs() < 1e-9), "{wires:?}");
+}
+
+/// From the iso view the 3D Point tool lands on the sketch plane, as it did before the drawing
+/// plane followed the view: the iso view faces the three planes alike and the sketch plane wins.
+#[test]
+fn the_iso_view_keeps_3d_clicks_on_the_sketch_plane() {
+    let (mut h, sketch) = empty_3d_sketch("iso", "sketch.point3d");
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert_eq!(crate::sketch3d::drawing_plane(&h.app, "sketch.point3d", &proj).unwrap().1, "XY");
+    h.step(&json!({"click":{"world":[12, 7, 0]}})).unwrap();
+    let st = h.app.session.world_state().unwrap();
+    let pts: Vec<Vec3> = st.sketch(sketch).unwrap().sketch.wires.iter().flat_map(|w| w.pts.iter().chain(w.fit.iter()).copied()).collect();
+    assert!(pts.iter().any(|p| p.dist(Vec3::new(12.0, 7.0, 0.0)) < 1e-3 && p.z.abs() < 1e-9), "{pts:?}");
+}
+
+/// The drawing plane is for the 3D tools of 3D sketches only. A 2D sketch's clicks land on its
+/// plane exactly as before from any view, with every tool, and the planar tools in a 3D sketch
+/// keep the sketch plane too.
+#[test]
+fn a_2d_sketch_session_is_unchanged_by_the_3d_drawing_plane() {
+    let mut h = crate::scenario::Harness::new();
+    let sketch = h.app.run("sketch.create", json!({"plane":"XY","name":"Flat"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.set_origin_shown(false);
+    h.call("ui.view", json!({"view":"home"}));
+    h.frames(2);
+    // Turned so the ZX plane faces the view most squarely (20 degrees above the horizon): a 3D
+    // sketch's 3D tools would draw on ZX from here.
+    h.app.cam.yaw = 0.2;
+    h.app.cam.pitch = 20f64.to_radians();
+    h.call("ui.view", json!({"view":"fit"}));
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let flat = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+    assert_eq!(cad_geom::sketch::plane_frame_facing(&flat, proj.cam.back(), flat.origin, crate::sketch3d::SIDE_MARGIN).unwrap().0, 2);
+    for tool in [
+        "sketch.line",
+        "sketch.arc.three_point",
+        "sketch.spline.fit_point",
+        "sketch.point",
+        "sketch.line3d",
+        "sketch.arc3d",
+        "sketch.spline3d",
+        "sketch.spline3d.control_point",
+        "sketch.point3d",
+    ] {
+        let (plane, name) = crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap();
+        assert_eq!((plane, name), (flat, "Plane"), "{tool} in a 2D sketch");
+    }
+    assert!(!crate::sketch3d::active(&h.app));
+    // A line drawn by clicks lands where the pointer's ray meets the sketch plane (to the pixel).
+    h.app.start("sketch.line");
+    h.frames(2);
+    for p in [[10, 20, 0], [35, 5, 0]] {
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    h.step(&json!({"key":"Escape"})).unwrap();
+    let st = h.app.session.world_state().unwrap();
+    let ss = st.sketch(sketch).unwrap();
+    let ends: Vec<Vec3> = ss.sketch.points.iter().filter(|q| q.id != "origin").map(|q| ss.plane.to_world(q.pos)).collect();
+    for want in [Vec3::new(10.0, 20.0, 0.0), Vec3::new(35.0, 5.0, 0.0)] {
+        assert!(ends.iter().any(|p| p.dist(want) < 1e-3), "{want:?} in {ends:?}");
+    }
+    // The same sketch with 3D Sketch on: its plane was picked, so every tool still takes it.
+    h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    for tool in PLANAR_TOOLS.into_iter().chain(FREE_TOOLS) {
+        // 3D Line names the plane Tab starts from, which is the sketch's own.
+        let name = if tool == "sketch.line3d" { "XY" } else { "Plane" };
+        assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap(), (flat, name), "{tool} on a picked plane");
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // A sketch started by 3D Sketch, seen from the same side: only the 3D tools leave its plane.
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.cam.yaw = 0.2;
+    h.app.cam.pitch = 20f64.to_radians();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    for tool in PLANAR_TOOLS {
+        assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap(), (flat, "Plane"), "{tool} in a 3D sketch");
+    }
+    for tool in FREE_TOOLS {
+        assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap().1, "ZX", "{tool} in a 3D sketch");
+    }
+}
+
+const PLANAR_TOOLS: [&str; 5] = ["sketch.line", "sketch.arc.three_point", "sketch.spline.fit_point", "sketch.point", "sketch.spline.control_point"];
+const FREE_TOOLS: [&str; 5] = ["sketch.line3d", "sketch.arc3d", "sketch.spline3d", "sketch.spline3d.control_point", "sketch.point3d"];
+
+/// The height of the plane `tool` draws on from the top view, where it must be XY.
+fn height_from_the_top(h: &mut crate::scenario::Harness, tool: &str) -> f64 {
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let (plane, name) = crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap();
+    assert_eq!(name, "XY");
+    plane.origin.z
+}
+
+/// #19426: the 3D Point tool draws through its last point too. A point placed from the front at
+/// z = 20 puts the next one, clicked in empty space from the top, at z = 20 and not back at 0.
+#[test]
+fn a_3d_point_lands_at_the_last_points_height() {
+    let (mut h, sketch) = empty_3d_sketch("front", "sketch.point3d");
+    h.step(&json!({"click":{"world":[10, 0, 20]}})).unwrap();
+    let first = fit_points(&h, sketch)[0][0];
+    assert!(first.dist(Vec3::new(10.0, 0.0, 20.0)) < 1e-3, "{first:?}");
+    assert!((height_from_the_top(&mut h, "sketch.point3d") - first.z).abs() < 1e-9);
+    h.step(&json!({"click":{"world":[40, 30, 20]}})).unwrap();
+    let points = fit_points(&h, sketch);
+    assert_eq!(points.len(), 2, "{points:?}");
+    let second = points[1][0];
+    assert!(second.dist(Vec3::new(40.0, 30.0, 20.0)) < 1e-3 && (second.z - first.z).abs() < 1e-9, "{second:?}");
+    // Undone, a point is no longer the last one placed: with none left, the origin is.
+    for _ in 0..2 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(height_from_the_top(&mut h, "sketch.point3d"), 0.0);
+}
+
+/// #19426: the last point stays the last one when its curve is finished, and for the next tool,
+/// but not in another sketch.
+#[test]
+fn a_new_3d_curve_starts_at_the_finished_ones_last_point() {
+    let (mut h, sketch) = empty_3d_sketch("front", "sketch.line3d");
+    h.step(&json!({"click":{"world":[10, 0, 20]}})).unwrap();
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "the tool stays for the next line");
+    let end = fit_points(&h, sketch)[0][1];
+    assert!(end.dist(Vec3::new(30.0, 0.0, 5.0)) < 1e-3, "{end:?}");
+    assert!((height_from_the_top(&mut h, "sketch.line3d") - end.z).abs() < 1e-9);
+    h.step(&json!({"click":{"world":[40, 30, 5]}})).unwrap();
+    h.step(&json!({"click":{"world":[50, 10, 5]}})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    let wires = fit_points(&h, sketch);
+    assert_eq!(wires.len(), 2, "{wires:?}");
+    assert!(wires[1].iter().all(|p| (p.z - end.z).abs() < 1e-9), "{wires:?}");
+    // A 3D Arc goes on from there, and its third click is then the last point.
+    h.app.start("sketch.arc3d");
+    h.call("ui.view", json!({"view":"front"}));
+    h.frames(3);
+    for p in [[-20, 10, 5], [0, 10, 5], [-10, 10, 15]] {
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    let wires = fit_points(&h, sketch);
+    assert_eq!(wires.len(), 3, "{wires:?}");
+    assert!(wires[2].iter().all(|p| (p.y - 10.0).abs() < 1e-3), "on the ZX plane through the last point: {wires:?}");
+    assert!((height_from_the_top(&mut h, "sketch.spline3d") - 15.0).abs() < 1e-3);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    assert_eq!(height_from_the_top(&mut h, "sketch.line3d"), 0.0, "a new sketch starts at its origin");
+}
+
+/// #19426 with #24156: in a sketch started by 3D Sketch, 3D Line draws on the plane facing the view
+/// and the status bar names it, also after the view turns. Tab goes on from that plane, and its
+/// choice then stays from any view, through the last point placed, until the tool starts again.
+#[test]
+fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
+    let (mut h, _) = empty_3d_sketch("top", "sketch.line3d");
+    let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
+    assert_eq!((plane_name(&h), status(&h)), (Some("XY"), named(&h, "XY")));
+    h.call("ui.view", json!({"view":"front"}));
+    h.frames(3);
+    assert_eq!((plane_name(&h), status(&h)), (Some("ZX"), named(&h, "ZX")), "the plane follows the view");
+    h.call("ui.view", json!({"view":"right"}));
+    h.frames(3);
+    assert_eq!(plane_name(&h), Some("YZ"));
+
+    h.step(&json!({"key": "Tab"})).unwrap();
+    assert_eq!((plane_name(&h), status(&h)), (Some("ZX"), named(&h, "ZX")), "Tab goes on from the plane facing the view");
+    for view in ["home", "top", "front"] {
+        h.call("ui.view", json!({ "view": view }));
+        h.frames(3);
+        let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+        let (plane, name) = crate::sketch3d::drawing_plane(&h.app, "sketch.line3d", &proj).unwrap();
+        assert_eq!((name, plane_name(&h)), ("ZX", Some("ZX")), "{view}");
+        assert!(plane.normal().dot(Vec3::Y).abs() > 1.0 - 1e-12, "{view}: {plane:?}");
+        // Tab is 3D Line's own: the other 3D tools still draw on the plane facing the view.
+        let other = crate::sketch3d::drawing_plane(&h.app, "sketch.point3d", &proj).unwrap().1;
+        assert_eq!(other, if view == "front" { "ZX" } else { "XY" }, "{view}");
+    }
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.start("sketch.line3d");
+    h.frames(2);
+    assert_eq!(plane_name(&h), Some("XY"));
+}
+
+/// #37399: Line, started again from the Sketch tab or with its key in a sketch started by 3D
+/// Sketch, is the 3D Line tool the sketch opened with: it names its plane, and Tab steps it.
+#[test]
+fn line_restarted_in_a_3d_sketch_is_3d_line_with_its_plane_and_tab() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.settle();
+    let running = |h: &crate::scenario::Harness| h.app.tool.as_ref().map(|t| t.cmd);
+    let named = |h: &crate::scenario::Harness, plane: &str| Some(tr!(h.app, "sketch.hint.line3d_plane", plane = plane).to_string());
+    for restart in [json!({"click": {"handle": "button:sketch.line"}}), json!({"key": "L"})] {
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert_eq!(running(&h), None, "Escape leaves the tool");
+        h.app.ui.tab = "SKETCH".into();
+        h.frames(4);
+        let shown = crate::scenario::handle_at("button:sketch.line").is_some();
+        assert!(shown, "tab {}, context {:?}, tabs {:?}", h.app.ui.tab, h.app.ui.ribbon_context, crate::workspace::visible_tabs(&h.app));
+        h.step(&restart).unwrap();
+        h.frames(2);
+        assert_eq!(running(&h), Some("sketch.line3d"), "{restart}");
+        // Seen from the top, the plane facing the view is XY, and Tab goes on to YZ.
+        assert_eq!((plane_name(&h), status(&h)), (Some("XY"), named(&h, "XY")), "{restart}");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        assert_eq!((plane_name(&h), status(&h)), (Some("YZ"), named(&h, "YZ")), "{restart}");
+    }
+    // Line's button and key still end the tool they started.
+    assert!(crate::toolbar::end_running_command(&mut h.app, "sketch.line"));
+    assert_eq!(running(&h), None);
+}
+
+/// `sketch3d-0.69.0.sc` was saved by SolidCraft 0.69.0: `Sketch1`, started by 3D Sketch, with two 3D
+/// lines, and `Picked`, on a plane 25 mm up that faces the front, with 3D turned on and one 3D line.
+/// 0.69.0 drew in both on the sketch's plane, whichever way the view faced. The file can't say which
+/// of the two was started without a plane, so both keep that: the lines are where they were, every
+/// 3D tool draws on the sketch's plane from any side, and saving again marks neither.
+#[test]
+fn a_3d_sketch_saved_by_0_69_0_opens_unchanged_and_keeps_drawing_on_its_plane() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sketch3d-0.69.0.sc");
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let first = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let picked = Plane::new(v(0.0, 0.0, 25.0), Vec3::X, Vec3::Z).unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.app.set_origin_shown(false);
+    for (sketch, plane, lines) in [
+        (1, first, vec![vec![v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0)], vec![v(30.0, 0.0, 0.0), v(30.0, 20.0, 15.0)]]),
+        (2, picked, vec![vec![v(-10.0, 0.0, 30.0), v(-40.0, 0.0, 45.0)]]),
+    ] {
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        assert_eq!(h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane, plane, "sketch {sketch}");
+        assert_eq!(fit_points(&h, sketch), lines, "sketch {sketch}");
+        for view in ["top", "front", "right", "home"] {
+            h.call("ui.view", json!({"view": view}));
+            h.frames(3);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            for tool in FREE_TOOLS {
+                let (drawn, _) = crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap();
+                let same = drawn.origin.dist(plane.origin) < 1e-9 && drawn.normal().dot(plane.normal()).abs() > 1.0 - 1e-12;
+                assert!(same, "{tool} in sketch {sketch} from the {view}: {drawn:?}");
+            }
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let saved = h.app.session.doc.to_json();
+    assert_eq!((saved.matches("\"three_d\": true").count(), saved.matches("no_plane_chosen").count()), (2, 0), "{saved}");
 }
