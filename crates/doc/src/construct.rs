@@ -110,7 +110,14 @@ pub enum SnapAt {
 pub enum AxisDef {
     /// The axis of a cylinder, cone or torus face (or a circular edge), or of the modelled thread
     /// a face or edge is part of.
-    ThroughFace { face: GeoRef },
+    ThroughFace {
+        face: GeoRef,
+        /// The pick was on a modelled thread's groove and had no axis of its own, so the axis is
+        /// the thread's. Saved, as after an edit the name of the picked edge can be that of a
+        /// straight one at the thread's flat end, which has a line of its own (#39062).
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        thread: bool,
+    },
     /// Perpendicular to a face, through a point (projected onto the face).
     NormalToFace { face: GeoRef, point: GeoRef },
     /// Where two planes meet.
@@ -1148,6 +1155,10 @@ fn groove_thread<'a>(st: &'a ModelState, g: &GeoRef) -> Option<Result<(&'a Model
         .flat_map(|b| records.iter().filter(move |t| t.body == b.name).map(move |t| (b, t)))
         .collect();
     let first = *threads.first()?;
+    // A body scaled since has the groove but no record: the other bodies' threads are not its own.
+    if picked_groove(st, g).is_some_and(|(b, face)| !threads.iter().any(|(_, t)| within_reach(b, face, t))) {
+        return None;
+    }
     let one_axis = threads.iter().all(|(b, t)| on_thread_axis(b, first.1, (t.axis_point, *t.axis)));
     let from_axis = |t: &ThreadInfo| kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), at.into());
     let (b, t) = if one_axis {
@@ -1179,6 +1190,16 @@ fn groove_thread<'a>(st: &'a ModelState, g: &GeoRef) -> Option<Result<(&'a Model
     groove.first()?;
     let root = groove.into_iter().filter_map(|face| cylinder_axis(b, face)).find(|line| on_thread_axis(b, t, *line));
     Some(Ok((b, (t.axis_point, root.map_or(*t.axis, |(_, along)| along)))))
+}
+
+/// Whether face `face` of `b` lies no farther from thread `t`'s axis than its groove reaches, by the
+/// middles of the face's edges.
+fn within_reach(b: &ModelBody, face: usize, t: &ThreadInfo) -> bool {
+    let reach = t.radius.max(t.major_diameter * 0.5) + t.pitch;
+    kernel::face_edge_indices(&b.body, face)
+        .into_iter()
+        .filter_map(|edge| kernel::edge_middle(&b.body, edge).ok().flatten())
+        .all(|p| kernel::distance_to_line(t.axis_point.into(), (*t.axis).into(), p.into()) <= reach)
 }
 
 /// Whether both face `face` of `b` and the point `at` lie within thread `t`: no farther from its
@@ -1226,10 +1247,19 @@ fn wall_edge(st: &ModelState, g: &GeoRef) -> Option<GeoRef> {
     Some(GeoRef::Edge { at, name: Some(name) })
 }
 
-/// The axis of an [`AxisDef::ThroughFace`]: the picked face's or edge's own, or else that of the
-/// modelled thread it is part of.
-fn axis_through(ctx: &Ctx, g: &GeoRef) -> Result<(Vec3, Vec3)> {
-    line(ctx, g).or_else(|refused| groove_thread(ctx.st, g).map_or(Err(refused), |thread| thread.map(|(_, axis)| axis)))
+/// Whether an Axis Through Cylinder on `g` is the axis of the modelled thread `g` is part of
+/// ([`AxisDef::ThroughFace`]'s `thread`): `g` is on its groove and has no axis or line of its own.
+pub fn takes_thread_axis(st: &ModelState, g: &GeoRef) -> bool {
+    matches!(g, GeoRef::Face { .. } | GeoRef::Edge { .. }) && model_line(st, g).is_err() && groove_thread(st, g).is_some()
+}
+
+/// The axis of an [`AxisDef::ThroughFace`]: with `thread` that of the modelled thread the pick is
+/// part of, else the picked face's or edge's own.
+fn axis_through(ctx: &Ctx, g: &GeoRef, thread: bool) -> Result<(Vec3, Vec3)> {
+    match thread.then(|| groove_thread(ctx.st, g)).flatten() {
+        Some(found) => found.map(|(_, axis)| axis),
+        None => line(ctx, g),
+    }
 }
 
 /// A flat face that meets the straight body edge `g` picks, as its body's name, its index and a
@@ -2221,7 +2251,7 @@ fn vertex_body(st: &ModelState, p: Vec3) -> Option<&ModelBody> {
 
 pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
     match d {
-        AxisDef::ThroughFace { face } => axis_through(ctx, face),
+        AxisDef::ThroughFace { face, thread } => axis_through(ctx, face, *thread),
         AxisDef::Edge { edge } => match edge {
             GeoRef::Edge { at, name } => {
                 let (b, i, _) = edge_pick(ctx.st, *at, name)?;
@@ -2646,7 +2676,7 @@ impl GeoRef {
 impl AxisDef {
     pub fn refs(&self) -> Vec<&GeoRef> {
         match self {
-            AxisDef::ThroughFace { face } => vec![face],
+            AxisDef::ThroughFace { face, .. } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],
@@ -2655,7 +2685,7 @@ impl AxisDef {
 
     pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
         match self {
-            AxisDef::ThroughFace { face } => vec![face],
+            AxisDef::ThroughFace { face, .. } => vec![face],
             AxisDef::Edge { edge } => vec![edge],
             AxisDef::NormalToFace { face, point } => vec![face, point],
             AxisDef::TwoPlanes { a, b } | AxisDef::TwoPoints { a, b } => vec![a, b],

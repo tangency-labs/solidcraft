@@ -8,7 +8,7 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, thread_axis_pick};
+use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef, takes_thread_axis, thread_axis_pick};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
@@ -469,8 +469,9 @@ pub(super) fn pick_names(s: &Session) -> Result<std::sync::Arc<solidcraft_doc::M
 }
 
 fn axis_face(s: &mut Session, p: &Value) -> Result<Value> {
-    let face = pick_ref(s, p.get("face"), "construct.axis.through_cylinder", "face")?;
-    axis(s, p, AxisDef::ThroughFace { face })
+    let cmd = "construct.axis.through_cylinder";
+    let made = picked_axis_in(s, cmd, p, &*pick_names(s)?)?.ok_or_else(|| bad(cmd, "not an axis made of picks"))?;
+    axis(s, p, made)
 }
 
 fn axis_normal(s: &mut Session, p: &Value) -> Result<Value> {
@@ -678,7 +679,11 @@ pub fn picked_plane_refs(plane: &PlaneRef) -> Option<(&'static str, Vec<(&'stati
 pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Option<AxisDef>> {
     let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
     Ok(Some(match cmd {
-        "construct.axis.through_cylinder" => AxisDef::ThroughFace { face: pick("face")? },
+        "construct.axis.through_cylinder" => {
+            let face = pick("face")?;
+            let thread = takes_thread_axis(st, &face);
+            AxisDef::ThroughFace { face, thread }
+        }
         "construct.axis.normal_to_face" => AxisDef::NormalToFace { face: pick("face")?, point: pick("point")? },
         "construct.axis.two_planes" => AxisDef::TwoPlanes { a: pick("a")?, b: pick("b")? },
         "construct.axis.two_points" => AxisDef::TwoPoints { a: pick("a")?, b: pick("b")? },
@@ -691,7 +696,7 @@ pub(crate) fn picked_axis_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft_
 /// takes it. Edit Feature fills the command's form from it; every kind of axis is made of picks.
 pub fn picked_axis_refs(def: &AxisDef) -> (&'static str, Vec<(&'static str, &GeoRef)>) {
     match def {
-        AxisDef::ThroughFace { face } => ("construct.axis.through_cylinder", vec![("face", face)]),
+        AxisDef::ThroughFace { face, .. } => ("construct.axis.through_cylinder", vec![("face", face)]),
         AxisDef::NormalToFace { face, point } => ("construct.axis.normal_to_face", vec![("face", face), ("point", point)]),
         AxisDef::TwoPlanes { a, b } => ("construct.axis.two_planes", vec![("a", a), ("b", b)]),
         AxisDef::TwoPoints { a, b } => ("construct.axis.two_points", vec![("a", a), ("b", b)]),
