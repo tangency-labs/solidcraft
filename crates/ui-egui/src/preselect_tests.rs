@@ -2167,6 +2167,30 @@ fn path_pattern_editor(params: serde_json::Value) -> crate::scenario::Harness {
     h
 }
 
+/// An evenly spaced pattern's window shows no Distance Type choice and no step: the pattern works
+/// its step out from the path, so there is nothing there to type. OK keeps it evenly spaced.
+#[test]
+fn path_pattern_window_shows_no_step_for_even_spacing() {
+    let mut h = path_pattern_editor(json!({"bodies":["Pin"],"even_spacing":true}));
+    let id = h.app.session.doc.find_feature("Copies").unwrap().id;
+    h.app.edit_feature(id);
+    h.frames(4);
+    assert!(h.step(&json!({"widget":"Extent"})).is_err(), "no Distance Type choice");
+    assert!(h.step(&json!({"widget":"Spacing"})).is_err(), "no step field");
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.clone()));
+    let saved = h.app.session.doc.find_feature("Copies").unwrap();
+    assert!(
+        matches!(
+            &saved.kind,
+            solidcraft_engine::doc::FeatureKind::Pattern { pattern: solidcraft_engine::doc::PatternKind::Path { even_spacing: true, .. }, .. }
+        ),
+        "{:?}",
+        saved.kind
+    );
+}
+
 /// #32876: the window has a Distance Type choice. Extent sends the length as `distance`, the
 /// way from the first copy to the last; Spacing sends it as `spacing` again. A pitch is not an
 /// extent (owner, 2026-12-17: a mode switch never relabels a value), so Extent starts at the
