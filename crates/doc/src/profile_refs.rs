@@ -519,6 +519,27 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
 /// the feature takes; empty for any other selection. Public so that a command's reply can say it
 /// too, from the same words.
 pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
+    let verb = match &feature.kind {
+        crate::FeatureKind::Extrude { .. } => "extrudes",
+        crate::FeatureKind::Revolve { .. } => "revolves",
+        _ => "takes",
+    };
+    crossing_notes(ss, selection, &format!("`{}` {verb}", feature.name))
+}
+
+/// [`crossing_loop_notes`] for a section worked out before there is a feature.
+pub fn crossing_section_notes(ss: &SolvedSketch, selection: &ProfileSel) -> Vec<String> {
+    crossing_notes(ss, selection, "the section takes")
+}
+
+/// That the outline `crossing` of `ss` crosses itself, and which of its curves do.
+pub(crate) fn crossing_outline(ss: &SolvedSketch, crossing: &solidcraft_sketch::CrossingLoop) -> String {
+    let pairs: Vec<String> = crossing.crossings.iter().map(|(a, b)| format!("`{a}` and `{b}`")).collect();
+    format!("the outline of `{}` crosses itself ({} cross)", ss.name, pairs.join(", "))
+}
+
+/// The notes of [`crossing_loop_notes`], with `takes` saying who takes each region.
+fn crossing_notes(ss: &SolvedSketch, selection: &ProfileSel, takes: &str) -> Vec<String> {
     // The default pick takes every profile too while the sketch has no loop inside another.
     let every = match selection {
         ProfileSel::All => true,
@@ -536,28 +557,11 @@ pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &
     if taken.len() < 2 {
         return Vec::new();
     }
-    let loops = solidcraft_sketch::crossing_loops(&ss.sketch);
-    if loops.is_empty() {
-        return Vec::new();
-    }
-    let verb = match &feature.kind {
-        crate::FeatureKind::Extrude { .. } => "extrudes",
-        crate::FeatureKind::Revolve { .. } => "revolves",
-        _ => "takes",
-    };
-    loops
+    solidcraft_sketch::crossing_loops(&ss.sketch)
         .iter()
         .filter_map(|l| {
             let regions = taken.iter().filter(|p| !p.outer_curves.is_empty() && p.outer_curves.iter().all(|c| l.curves.contains(c))).count();
-            (regions > 1).then(|| {
-                let pairs: Vec<String> = l.crossings.iter().map(|(a, b)| format!("`{a}` and `{b}`")).collect();
-                format!(
-                    "the outline of `{}` crosses itself ({} cross), so it bounds {regions} regions and `{}` {verb} each of them",
-                    ss.name,
-                    pairs.join(", "),
-                    feature.name
-                )
-            })
+            (regions > 1).then(|| format!("{}, so it bounds {regions} regions and {takes} each of them", crossing_outline(ss, l)))
         })
         .collect()
 }

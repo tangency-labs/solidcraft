@@ -88,9 +88,6 @@ pub fn section_moments(region: &Region2) -> Option<SectionMoments> {
         }
     }
     let [area, sx, sy, yy, xx, xy] = sums;
-    if !(area > 0.0) {
-        return None;
-    }
     let c = Vec2::new(sx / area, sy / area);
     let found = SectionMoments {
         area,
@@ -102,7 +99,7 @@ pub fn section_moments(region: &Region2) -> Option<SectionMoments> {
     let finite = [found.area, found.ixx, found.iyy, found.ixy]
         .iter()
         .all(|v| v.is_finite());
-    (finite && found.centroid.is_finite()).then_some(found)
+    (found.area > 0.0 && finite && found.centroid.is_finite()).then_some(found)
 }
 
 #[cfg(test)]
@@ -178,8 +175,9 @@ mod tests {
 
     /// An L, 30 x 10 with 10 x 20 standing on its left end. Its parts have areas 300 and 200 and
     /// centroids (15, 5) and (5, 20), so the whole's is (11, 11). By the parallel axis theorem
-    /// Ixx = 2500 + 300 · 6² + 20000/3 + 200 · 9² = 109000/3, Iyy = 22500 + 300 · 4² + 5000/3 +
-    /// 200 · 6² = 109000/3 (the L is its own mirror image) and
+    /// Ixx = 2500 + 300 · 6² + 20000/3 + 200 · 9² = 2500 + 10800 + 20000/3 + 16200 = 108500/3,
+    /// Iyy = 22500 + 300 · 4² + 5000/3 + 200 · 6² = 22500 + 4800 + 5000/3 + 7200 = 108500/3 (the
+    /// same: the L is its own mirror image in y = x) and
     /// Ixy = 300 · 4 · (−6) + 200 · (−6) · 9 = −18000.
     #[test]
     fn an_angle_has_a_product_of_inertia() {
@@ -195,7 +193,7 @@ mod tests {
         check(
             "L",
             &l,
-            [500.0, 11.0, 11.0, 109000.0 / 3.0, 109000.0 / 3.0, -18000.0],
+            [500.0, 11.0, 11.0, 108500.0 / 3.0, 108500.0 / 3.0, -18000.0],
             30.0,
             1e-13,
         );
@@ -315,8 +313,9 @@ mod tests {
             ],
         };
         let m = section_moments(&solid(l)).unwrap();
-        let area = x * y - y.asinh();
-        let ixx = 2.0 * x * y * y * y / 3.0 - (y * (2.0 * y * y + 1.0) * x - y.asinh()) / 4.0;
+        let area = x * y - crate::det::asinh(y);
+        let ixx =
+            2.0 * x * y * y * y / 3.0 - (y * (2.0 * y * y + 1.0) * x - crate::det::asinh(y)) / 4.0;
         assert!(
             (m.area / area - 1.0).abs() < 1e-11,
             "area {} not {area}",
