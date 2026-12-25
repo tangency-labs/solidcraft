@@ -1042,7 +1042,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
                 crate::dialogs::cancel(app);
             }
             app.dialog = Some(crate::dialogs::Dialog::new(
-                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app) },
+                crate::dialogs::Kind::StepExport { named_selections: false, pmi: step_pmi_default(app), edition: 0 },
                 Vec::new(),
             ));
         }
@@ -1341,16 +1341,23 @@ fn step_pmi_default(app: &SolveApp) -> bool {
     STEP_PMI_BY_DEFAULT && app.session.doc.annotations.has_pmi()
 }
 
-/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file. Leave the
-/// user's usual writer and assembly structure alone when the boxes are clear.
-pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool) {
-    if !named_selections && !pmi {
+/// The AP242 editions STEP options offers, in its order: the first is what every other export writes.
+const STEP_EDITIONS: [u8; 3] = [1, 3, 4];
+
+/// Only SolidCraft's STEP writer supports named faces and GD&T, both in a flat file, and a later
+/// AP242 `edition` (an index into [`STEP_EDITIONS`]). Leave the user's usual writer and assembly
+/// structure alone when the options are as they start.
+pub(crate) fn export_step(app: &mut SolveApp, named_selections: bool, pmi: bool, edition: usize) {
+    if !named_selections && !pmi && edition == 0 {
         return export_as(app, "step", None);
     }
     let name = export_filename(app, "step");
     app.pick_save(&name, &["step"], move |app, path| {
         if let Some(path) = path {
-            let mut params = json!({});
+            let mut params = json!({"instance_suffix": app.preferences.step_export_instance_suffix});
+            if let Some(edition) = STEP_EDITIONS.get(edition).filter(|_| edition > 0) {
+                params["ap242_edition"] = json!(edition);
+            }
             if named_selections {
                 params["named_selections"] = json!(true);
             }
@@ -3816,7 +3823,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             next_reset += 1;
         }
         use egui::Key;
-        if crate::forms_prototype::undo_insert_point_key(app, k, mods) {
+        if crate::forms_prototype::take_back_pick_key(app, k, mods) {
             ran.push(index);
             consumed.push(index);
             continue;
@@ -4108,9 +4115,14 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     app.last_escape = None;
                 } else if crate::viewport_status::enabled(app) && crate::viewport_status::escape(app, repeat) {
                     app.last_escape = None;
-                } else if app.session.has_selection() || app.tree.selected_weld.is_some() || app.session.active_sketch.is_none() {
+                } else if app.session.has_selection()
+                    || app.tree.selected_weld.is_some()
+                    || !app.tree.picked_canvases.is_empty()
+                    || !app.tree.picked_joints.is_empty()
+                    || app.session.active_sketch.is_none()
+                {
                     crate::edit_clipboard::drop_cut(app);
-                    app.tree.picked_joints.clear();
+                    crate::browser::let_go_of_picks(app);
                     // A weld selected by its bead or its row in the Welds folder lets go too.
                     app.tree.selected_weld = None;
                     app.viewport.edit_dimensions = None;
@@ -4681,6 +4693,43 @@ mod header_report_tests {
         assert_eq!((text.matches("DATUM_FEATURE(").count(), text.matches("PARALLELISM_TOLERANCE(").count()), (1, 1), "a flat file: {text}");
     }
 
+    /// #36562: STEP options › AP242 edition: as it starts the file is the one the plain STEP… row
+    /// writes; Edition 3 or 4 is what the file then declares, with or without the other options.
+    #[test]
+    fn step_options_choose_the_edition_the_file_declares() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let target = std::rc::Rc::new(std::cell::RefCell::new(String::new()));
+        let chosen = target.clone();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.borrow().clone())))));
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"})).unwrap();
+        let export = |h: &mut crate::scenario::Harness, row: &str, edition: Option<&str>| {
+            let path = h.dir.join("block.step");
+            *target.borrow_mut() = path.to_string_lossy().into_owned();
+            run_file_row(&mut h.app, row);
+            h.frames(3);
+            if let Some(edition) = edition {
+                h.step(&json!({"click":{"handle":"dialog:step:edition"}})).unwrap();
+                h.frames(2);
+                h.step(&json!({"click":{"handle":format!("dialog:AP242 edition:{edition}")}})).unwrap();
+                h.frames(2);
+            }
+            if row == "export_step_options" {
+                h.step(&json!({"click":{"handle":"dialog:ok"}})).unwrap();
+                h.frames(3);
+            }
+            h.settle();
+            std::fs::read_to_string(path).unwrap()
+        };
+        let plain = export(&mut h, "file.export_step", None);
+        assert!(plain.contains("{ 1 0 10303 442 1 1 4 }"));
+        assert_eq!(export(&mut h, "export_step_options", None), plain);
+        for (edition, declared) in [("step_export.edition_3", "{ 1 0 10303 442 4 1 4 }"), ("step_export.edition_4", "{ 1 0 10303 442 7 1 4 }")] {
+            let text = export(&mut h, "export_step_options", Some(edition));
+            assert!(text.contains(declared) && text.contains("MANIFOLD_SOLID_BREP("), "{edition}: {text}");
+        }
+    }
+
     /// The GD&T counts join the status about the file: its text, its error and its Undo stay. A
     /// status about something else is replaced.
     #[test]
@@ -4936,9 +4985,10 @@ mod header_report_tests {
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
-    /// then offers the model's name with no `.sdf` ending and no file type: the name given is the
-    /// model's folder, with `model.sdf` and `model.config` in it and the meshes in its `meshes/`
-    /// folder.
+    /// how `model.sdf` names its meshes (relative to it unless chosen otherwise) and whether the
+    /// bodies collide as simple shapes (off unless ticked), then offers the model's name with no
+    /// `.sdf` ending and no file type: the name given is the model's folder, with `model.sdf` and
+    /// `model.config` in it and the meshes in its `meshes/` folder.
     #[test]
     fn file_menu_exports_sdf_as_a_model_folder_of_the_name_given() {
         let mut h = crate::scenario::Harness::new();
@@ -4950,15 +5000,19 @@ mod header_report_tests {
         }));
         h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
         h.app.session.doc_mut().name = "Bracket".into();
-        // The menu item opens the dialog, gravity on; its Export button asks for the folder.
-        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+        // The menu item opens the dialog, gravity on, files named relative to model.sdf and meshes
+        // as collisions; its Export button asks for the folder.
+        let export_with = |h: &mut crate::scenario::Harness, form: crate::dialogs_sdf::SdfExport| {
             run_file_row(&mut h.app, "file.export_sdf");
-            let Some(crate::dialogs::Kind::SdfExport(form)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
-            assert!(form.gravity, "gravity is on unless unticked");
+            let Some(crate::dialogs::Kind::SdfExport(shown)) = h.app.dialog.as_ref().map(|d| d.kind.clone()) else { panic!("no SDF dialog") };
+            assert!(shown.gravity && shown.mesh_paths == 0 && !shown.simple_collisions, "{shown:?}");
             h.app.dialog = None;
-            crate::dialogs_sdf::run(&mut h.app, &crate::dialogs_sdf::SdfExport { gravity }).unwrap();
+            crate::dialogs_sdf::run(&mut h.app, &form).unwrap();
             h.frames(3);
             h.settle();
+        };
+        let export = |h: &mut crate::scenario::Harness, gravity: bool| {
+            export_with(h, crate::dialogs_sdf::SdfExport { gravity, ..crate::dialogs_sdf::SdfExport::default() });
         };
         export(&mut h, false);
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket".to_string(), Vec::new())));
@@ -4977,6 +5031,19 @@ mod header_report_tests {
         export(&mut h, true);
         let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
         assert!(!sdf.contains("<gravity>"), "{sdf}");
+
+        // Mesh paths "model:// and file://" and Simple collision shapes ticked: model.sdf names
+        // the meshes model://Bracket/…, model_file_uris.sdf beside it file:// and the folder's
+        // full path, and the box collides as a box, not as its mesh.
+        let both = crate::dialogs_sdf::SdfExport { mesh_paths: 3, simple_collisions: true, ..crate::dialogs_sdf::SdfExport::default() };
+        export_with(&mut h, both);
+        let sdf = std::fs::read_to_string(folder.join("model.sdf")).unwrap();
+        assert!(sdf.contains("<uri>model://Bracket/meshes/"), "{sdf}");
+        let collision = sdf.split("<collision ").nth(1).unwrap_or_default();
+        assert!(collision.contains("<box><size>") && !collision.contains("<mesh>"), "{sdf}");
+        let file_uris = std::fs::read_to_string(folder.join("model_file_uris.sdf")).unwrap();
+        assert!(file_uris.contains("<uri>file://") && file_uris.contains("/Bracket/meshes/"), "{file_uris}");
+        assert!(std::fs::read_dir(folder.join("meshes")).unwrap().count() == 1, "the box's STL, and no collision mesh");
 
         // A refused export says why on the status line: a regular file where the folder goes.
         std::fs::remove_dir_all(&folder).unwrap();
