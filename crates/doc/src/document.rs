@@ -11138,6 +11138,7 @@ impl Document {
         for p in self.text_params.iter().filter(|p| p.built) {
             used.extend(crate::text_params::references(&p.text));
         }
+        used.extend(self.drawings.iter().flat_map(|d| &d.sketches).flat_map(|s| s.parameters()));
         used
     }
 

@@ -137,13 +137,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&USERS_CONTRACT)
         .output(output_schema_for::<ParamUsersResult>)
-        .params("name → users (parameters, feature inputs, dimensions) and the features it drives"),
+        .params("name → users (parameters, feature inputs, dimensions, sketches on drawing sheets) and the features it drives"),
     CommandSpec::new("parameters.graph", "Parameter Graph", crate::checked!("parameters.graph", graph))
         .icon("graph")
         .noundo()
         .contract(&GRAPH_CONTRACT)
         .output(output_schema_for::<ParamGraphResult>)
-        .params("→ nodes, edges [user, used] (users include Feature:<name>), cycles, errors"),
+        .params("→ nodes, edges [user, used] (users include Feature:<name> and Drawing:<name>), cycles, errors"),
     CommandSpec::new("parameters.export", "Export Parameters", crate::checked!("parameters.export", export))
         .icon("export")
         .noundo()
