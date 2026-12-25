@@ -1803,6 +1803,153 @@ fn step_source_link_assembly_update_keeps_repeated_bodies_and_components() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// The STEP record of the usage named `name` in `text`: its id and the whole line.
+fn usage_line<'a>(text: &'a str, name: &str) -> (&'a str, &'a str) {
+    let line = text.lines().find(|l| l.contains(&format!("=NEXT_ASSEMBLY_USAGE_OCCURRENCE('{name}'"))).unwrap_or_else(|| panic!("no usage {name}"));
+    (line.split('=').next().unwrap(), line)
+}
+
+/// `text` with its record `line` written as `record`.
+fn with_record(text: &str, line: &str, record: &str) -> String {
+    let (id, _) = line.split_once('=').unwrap();
+    let out = text.replace(line, &format!("{id}={record};"));
+    assert_ne!(out, text);
+    out
+}
+
+/// The design an older STEP reader made of a file (#40820): `seen` is a file that this reader
+/// reads the way the older one read `file`, the same records but one, so the design has the
+/// bodies, names, tree and components it had then, and the feature holds `file` itself.
+fn saved_by_an_older_reader(dir: &std::path::Path, seen: &str, file: &str, flatten: bool) -> (Session, solidcraft_doc::Document) {
+    let path = dir.join("rig.step");
+    std::fs::write(&path, seen).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path, "flatten": flatten}));
+    let mut doc = (*s.doc).clone();
+    let import = doc.features.iter_mut().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::Import { .. })).unwrap();
+    if let solidcraft_doc::FeatureKind::Import { step, .. } = &mut import.kind {
+        *step = file.into();
+    }
+    std::fs::write(&path, file).unwrap();
+    (s, doc)
+}
+
+/// Each body the design shows, by name and place.
+fn shown_bodies(s: &Session) -> Vec<(String, [i64; 6])> {
+    let mut out: Vec<_> =
+        s.world_state().unwrap().bodies.iter().map(|b| (b.name.clone(), key(solidcraft_kernel::measure(&b.body).unwrap().bbox))).collect();
+    out.sort();
+    out
+}
+
+/// The rig as an older reader read it when one of its records is of a kind that reader
+/// misread, and the file with that record: what was read, and the name of the usage it is of.
+/// The usage's record can come before or after the ones it names.
+fn misread_rigs(dir: &std::path::Path) -> Vec<(String, String, String)> {
+    let rig = std::fs::read_to_string(rig_file(dir)).unwrap();
+    let refs = |line: &str| -> Vec<String> { line.split(['(', ',', ')']).skip(1).filter(|p| p.starts_with('#')).map(str::to_string).collect() };
+    let mut out = Vec::new();
+    // The pin beside the arms is only the name of the first arm's pin, seen from the rig: the
+    // older reader placed one more pin. It is the last body, or (swapped with the base's
+    // usage) the first, which the arms' pins are then further placements of.
+    let (_, pin) = usage_line(&rig, "Pin-3");
+    let (_, base) = usage_line(&rig, "Base-1");
+    let after = |l: &str| l.split_once('=').unwrap().1.trim_end_matches(';').to_string();
+    let swapped = {
+        let marked = with_record(&rig, pin, "MARK");
+        with_record(&marked, base, &after(pin)).replace("=MARK;", &format!("={};", after(base)))
+    };
+    for (what, seen) in [("a deeper name, last", rig.clone()), ("a deeper name, first", swapped)] {
+        let (_, line) = usage_line(&seen, "Pin-3");
+        let (ends, arm, inner) = (refs(line), usage_line(&seen, "Arm-1").0, usage_line(&seen, "Pin-1").0);
+        let named = format!("SPECIFIED_HIGHER_USAGE_OCCURRENCE('Pin-3','','',{},{},$,{arm},{inner})", ends[0], ends[1]);
+        out.push((what.to_string(), seen.clone(), with_record(&seen, line, &named)));
+    }
+    // A usage with a quantity: the older reader did not see it, so the part came in beside the
+    // assembly, at the origin.
+    for name in ["Beam-1", "Base-1"] {
+        let (_, line) = usage_line(&rig, name);
+        let ends = refs(line);
+        let counted = format!(
+            "(ASSEMBLY_COMPONENT_USAGE($)NEXT_ASSEMBLY_USAGE_OCCURRENCE()PRODUCT_DEFINITION_RELATIONSHIP('{name}','{name}','',{},{})PRODUCT_DEFINITION_USAGE()QUANTIFIED_ASSEMBLY_COMPONENT_USAGE(#90001))",
+            ends[0], ends[1]
+        );
+        let measure = "#90001=MEASURE_WITH_UNIT(COUNT_MEASURE(4.),#90002);\n#90002=NAMED_UNIT($);\nENDSEC;\nEND-ISO";
+        let file = with_record(&rig, line, &counted).replace("ENDSEC;\nEND-ISO", measure);
+        assert!(file.contains("#90001=MEASURE"));
+        out.push((format!("a quantity of {name}"), with_record(&rig, line, "UNREAD()"), file));
+    }
+    // The rig's definition lists its documents: the older reader took it for no top part, so
+    // each part came in once, at the origin.
+    let (top, _) = usage_line(&rig, "Base-1").1.split_once(",#").map(|(_, rest)| rest.split_once(',').unwrap()).unwrap();
+    let line = rig.lines().find(|l| l.starts_with(&format!("#{top}=PRODUCT_DEFINITION("))).expect("the rig's definition");
+    let listed = after(line).replace("PRODUCT_DEFINITION(", "PRODUCT_DEFINITION_WITH_ASSOCIATED_DOCUMENTS(");
+    let listed = format!("{},())", listed.trim_end_matches(')'));
+    let unread = after(line).replace("PRODUCT_DEFINITION(", "UNREAD(");
+    out.push(("documents".into(), with_record(&rig, line, &unread), with_record(&rig, line, &listed)));
+    out
+}
+
+/// A design saved with one more part than its file has, or with parts outside their assembly
+/// (#40820), opens as it was saved: this reader numbers the file's bodies otherwise, and each
+/// stored name, component and place stays with its own body. By index the names went to other
+/// parts, and parts were left out. Nested, the extra placement stays too; flattened, the extra
+/// body is gone, as the file has none. Saved and opened again, nothing changes.
+#[test]
+fn a_design_with_an_older_readers_assembly_opens_with_its_parts_in_place() {
+    let dir = temp_dir("older-assembly");
+    for (what, seen, file) in misread_rigs(&dir) {
+        for flatten in [false, true] {
+            let what = format!("{what}, flatten {flatten}");
+            let (older, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+            let mut expected = shown_bodies(&older);
+            if flatten && what.starts_with("a deeper name") {
+                let extra = if what.contains("last") { [90000, 50000, 5000, 92000, 52000, 15000] } else { [0, 0, 0, 2000, 2000, 10000] };
+                let count = expected.len();
+                expected.retain(|(_, at)| *at != extra);
+                assert_eq!(expected.len(), count - 1, "{what}: {expected:?}");
+            }
+            let opened = Session::opened(doc, None);
+            let errors: Vec<_> = opened.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(errors.is_empty(), "{what}: {errors:?}");
+            assert_eq!(shown_bodies(&opened), expected, "{what}");
+            let again = Session::opened((*opened.doc).clone(), None);
+            assert_eq!(shown_bodies(&again), expected, "{what}, opened again");
+            assert_eq!(again.doc.features, opened.doc.features, "{what}, opened again");
+            assert_eq!(again.doc.body_offsets, opened.doc.body_offsets, "{what}, opened again");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Update Links on such a design: the file as it was changes nothing, and once the file is
+/// written again the design is what a new insert of it gives, with the placements the file
+/// never had named in the reply (#40820).
+#[test]
+fn update_links_gives_an_older_readers_assembly_the_files_own_structure() {
+    let dir = temp_dir("older-assembly-link");
+    let path = dir.join("rig.step");
+    for (what, seen, file) in misread_rigs(&dir) {
+        for flatten in [false, true] {
+            let what = format!("{what}, flatten {flatten}");
+            let (_, doc) = saved_by_an_older_reader(&dir, &seen, &file, flatten);
+            let mut s = Session::opened(doc, None);
+            let before = shown_bodies(&s);
+            let reply = run(&mut s, "component.update_links", json!({}));
+            eprintln!("{what} unchanged: {reply}");
+            assert_eq!(shown_bodies(&s), before, "{what}: the same file: {reply}");
+            std::fs::write(&path, file.replacen("ISO-10303-21;", "ISO-10303-21;\n/* written again */", 1)).unwrap();
+            let reply = run(&mut s, "component.update_links", json!({}));
+            eprintln!("{what} changed: {reply}");
+            assert_eq!(shown_boxes(&s), file_boxes(&path.to_string_lossy()), "{what}: {reply}");
+            if !flatten && what.starts_with("a deeper name") {
+                assert!(reply["warnings"].to_string().contains("no longer has these placements, so they were removed: Pin-3"), "{what}: {reply}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn step_source_link_update_rebuilds_downstream_features() {
     let dir = temp_dir("link-downstream");

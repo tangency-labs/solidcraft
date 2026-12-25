@@ -2289,6 +2289,13 @@ impl Session {
             .filter_map(|new| self.doc.feature(new.id).filter(|old| *old != new).map(|old| (old, new)))
             .collect();
         let moved_none = moved.is_empty();
+        // A body the file now places elsewhere has another offset with it, which keeps it in place.
+        let offsets: Vec<(&String, Option<&solidcraft_doc::Mat>, &solidcraft_doc::Mat)> = realigned
+            .body_offsets
+            .iter()
+            .map(|(name, new)| (name, self.doc.body_offsets.get(name), new))
+            .filter(|(_, old, new)| *old != Some(*new))
+            .collect();
         if !moved_none {
             for step in self.undo.iter_mut().chain(&mut self.redo) {
                 if !step.doc.features.iter().any(|f| moved.iter().any(|(old, _)| f == *old)) {
@@ -2298,6 +2305,11 @@ impl Session {
                 for feature in &mut doc.features {
                     if let Some((_, new)) = moved.iter().find(|(old, _)| feature == *old) {
                         feature.clone_from(new);
+                    }
+                }
+                for (name, old, new) in &offsets {
+                    if doc.body_offsets.get(*name) == *old {
+                        doc.body_offsets.insert((*name).clone(), **new);
                     }
                 }
                 step.doc = Arc::new(doc);

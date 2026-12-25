@@ -41316,6 +41316,15 @@ pub fn import_body_names(st: &ModelState, body_names: &[String], imp: &kernel::S
         .collect()
 }
 
+/// The names an import's bodies get from its stored `names`, by body index, after bodies named
+/// `taken`: a name another body has is numbered. A skipped body's name, and an empty one (the
+/// file's name is used there), stay as they are.
+pub fn numbered_body_names<'a>(taken: impl Iterator<Item = &'a String>, names: &[String], skip: &std::collections::HashSet<u64>) -> Vec<String> {
+    let mut used = BodyNames { taken: taken.cloned().collect(), next: std::collections::HashMap::new() };
+    let as_stored = |k: usize, name: &str| name.trim().is_empty() || skip.contains(&(k as u64));
+    names.iter().enumerate().map(|(k, name)| if as_stored(k, name) { name.clone() } else { used.unique(name) }).collect()
+}
+
 /// [`unique_body_name`] for many bodies in a row: the same names, in time linear in the bodies.
 struct BodyNames {
     taken: std::collections::HashSet<String>,

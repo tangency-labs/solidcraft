@@ -1,0 +1,1 @@
+exchange: a STEP record that only names a deeper placement adds no part, and a usage with a quantity or a top part with documents keeps its assembly (#40820)
