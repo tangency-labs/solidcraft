@@ -396,4 +396,18 @@ fn a_slanted_line_between_opposite_edges_offsets_on_either_side() {
         assert!((a.dist(b) - (10.0 * norm - 0.8)).abs() < 2.0 * TOL);
     }
     assert!(offset_on_face(&body, 0, from, 2.0, Vec3::new(25.0, 0.0, 20.0), TOL).unwrap_err().to_string().contains("lies on the curve"));
+
+    // Steep slanted line where an endpoint-projected pick has tiny perpendicular separation
+    // relative to tangential distance past the start: total distance to the probe can grow
+    // even on the picked side, so signed transverse projection must still choose the right side.
+    let narrow = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(1.0, 0.0) }]], 0.0, 40.0).unwrap();
+    let steep = (brep::Curve::Line { start: [0.0, 0.0, 10.0], end: [1.0, 0.0, 30.0] }, [0.0, 1.0]);
+    let steep_from = OffsetFrom::Curves(std::slice::from_ref(&steep));
+    let r = offset_on_face(&narrow, 0, steep_from, 0.1, Vec3::new(0.0, 0.0, 9.9), TOL).unwrap();
+    assert_eq!(r.curves.len(), 1);
+    let steep_norm = 401.0_f64.sqrt();
+    // Pick (0, 0, 9.9) lies on the side 20x - z + 10 > 0 (since 20*0 - 9.9 + 10 = +0.1 > 0).
+    for p in points(&r.curves[0], 8) {
+        assert!(((20.0 * p.x - p.z + 10.0) / steep_norm - 0.1).abs() < TOL, "{p:?}");
+    }
 }

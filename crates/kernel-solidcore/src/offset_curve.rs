@@ -345,8 +345,11 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
     // the surface, one at each end. Then pull the ends halfway toward the nearest parameter so
     // the distance comparison still includes the foot, even for a pick near an end.
     let [a, b] = range;
-    let local = [a.midpoint(foot.parameter), b.midpoint(foot.parameter)];
-    for span in [range, local] {
+    let at = foot.parameter.clamp(a.min(b), a.max(b));
+    let local = [a.midpoint(at), b.midpoint(at)];
+    let foot_pt = Vec3::from(foot.point);
+    let to_pick = toward - foot_pt;
+    for (idx, span) in [range, local].into_iter().enumerate() {
         let mut both_leave = true;
         for (probe, [nearer, farther]) in
             [(OffsetSide::Left, [CurveSide::Left, CurveSide::Right]), (OffsetSide::Right, [CurveSide::Right, CurveSide::Left])]
@@ -356,12 +359,36 @@ fn curve_side(curve: &brep::Curve, range: [f64; 2], sheet: &brep::Brep, toward: 
                 continue;
             }
             both_leave = false;
-            let Ok(o) = offset else { continue };
-            let Some(there) = curve_range(&o.curve).and_then(|r| nearest(&o.curve, r)) else { continue };
-            if (there.distance - here).abs() <= step * 1e-3 {
+            let o = match offset {
+                Ok(o) => o,
+                Err(e) if crate::body::ops_stopped(&e) => return Err(crate::body::ops_failure("offset curve", e)),
+                Err(_) => continue,
+            };
+            let Some(r) = curve_range(&o.curve) else { continue };
+            if idx == 0 {
+                let Some(there) = nearest(&o.curve, r) else { continue };
+                if (there.distance - here).abs() <= step * 1e-3 {
+                    return Err(on_curve());
+                }
+                return Ok(if there.distance < here { nearer } else { farther });
+            }
+            // For a local retry (which may have an endpoint foot whose total distance is dominated
+            // by tangential offset past the end), compare the signed transverse projection onto the
+            // probe's displacement from `foot.point` so probe step size cannot overshoot and invert
+            // the side.
+            let Some(o_foot) = solidcore_ops::curve::closest_point_over(&o.curve, r, foot.point, size * 1e-9).ok().flatten() else {
+                continue;
+            };
+            let disp = Vec3::from(o_foot.point) - foot_pt;
+            let disp_len = (disp.x * disp.x + disp.y * disp.y + disp.z * disp.z).sqrt();
+            if disp_len <= size * 1e-12 {
+                continue;
+            }
+            let signed = (disp.x * to_pick.x + disp.y * to_pick.y + disp.z * to_pick.z) / disp_len;
+            if signed.abs() <= on.max(step * 1e-3) {
                 return Err(on_curve());
             }
-            return Ok(if there.distance < here { nearer } else { farther });
+            return Ok(if signed > 0.0 { nearer } else { farther });
         }
         if !both_leave {
             break;
