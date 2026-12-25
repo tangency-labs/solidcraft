@@ -95,7 +95,7 @@ use crate::body::Body;
 use crate::history::{Change, FaceOrigin, FaceProv};
 use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::surface_trim::TrimKeep;
-use crate::surfaces::Parts;
+use crate::surfaces::{Parts, nearest_record_edge};
 use crate::{KernelError, Result, SplitTool, record};
 
 /// Most edge picks.
@@ -113,8 +113,6 @@ const FIRST_ROOM: f64 = 1.25;
 /// The shortest first length of an extension up to a target, in body sizes ([`first_length`]):
 /// a target the edges already reach, or nearly, is not searched for from nothing.
 const FIRST_REACH: f64 = 0.1;
-/// Samples along an edge that find the edge nearest a pick.
-const PICK_SAMPLES: usize = 32;
 
 pub use solidcraft_kernel_api::op_values::{ExtendMode, ExtendNote};
 
@@ -351,23 +349,6 @@ fn plain_planar(record: &brep::Brep) -> bool {
         && edges.iter().all(|u| record.edges.get(u.edge as usize).is_some_and(|e| matches!(e.curve, brep::Curve::Line { .. })))
 }
 
-/// The record edge nearest `p` by samples along each edge (`curves`, one per edge), and its
-/// distance: the first of equals.
-fn nearest_edge(record: &brep::Brep, curves: &[ExactCurve], p: Vec3) -> Option<(f64, usize)> {
-    let mut best: Option<(f64, usize)> = None;
-    for (i, (e, c)) in record.edges.iter().zip(curves).enumerate() {
-        let [t0, t1] = e.interval;
-        for k in 0..=PICK_SAMPLES {
-            let Some(q) = c.point(t0 + (t1 - t0) * k as f64 / PICK_SAMPLES as f64) else { continue };
-            let d = q.dist(p);
-            if best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, i));
-            }
-        }
-    }
-    best
-}
-
 /// Each record edge's curve.
 fn edge_curves(record: &brep::Brep) -> Result<Vec<ExactCurve>> {
     record
@@ -383,19 +364,26 @@ fn on_an_outline(e: &brep::Edge) -> bool {
     matches!(e.uses.as_slice(), [only] if only.r#loop == 0)
 }
 
-/// The picks `at`, one moved where [`picked_edges`] would take an edge that can't be extended at a
-/// point where an outline edge ends too (where a full cylinder's seam meets its rim, [r, 0, h]):
-/// to the middle of that outline edge, so that every later pick from the point finds it.
+/// The picks `at`, one moved where it is at a point where an edge that can't be extended and an
+/// outline edge both end (where a full cylinder's seam meets its rim, [r, 0, h]), and
+/// [`picked_edges`] would take the first of the two or a rim that closes on itself there: to the
+/// middle of that outline edge, so that every later pick from the point finds it.
 fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
     let on = size * 1e-9 + 1e-9;
     let curves = edge_curves(record)?;
     let mut out = at.to_vec();
     for p in &mut out {
-        let Some((d, taken)) = nearest_edge(record, &curves, *p) else { continue };
+        let Some((d, taken)) = nearest_record_edge(record, *p, size * 0.05 + 1e-6) else { continue };
         let ends_here = |(e, c): (&brep::Edge, &ExactCurve)| e.interval.into_iter().filter_map(|t| c.point(t)).any(|q| q.dist(*p) <= on);
-        // Only a pick at an end of the unextendable edge moves: one along its middle is on it.
-        let at_its_end = record.edges.get(taken).zip(curves.get(taken)).is_some_and(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
-        if d > on || !at_its_end {
+        // Only a pick at an end moves: one along an edge's middle is on it. A closed rim moves
+        // too where an edge that can't be extended ends on it: a later pick there can take that one.
+        let seam_ends_here = || record.edges.iter().zip(&curves).any(|(e, c)| !on_an_outline(e) && ends_here((e, c)));
+        let at_a_seam = record
+            .edges
+            .get(taken)
+            .zip(curves.get(taken))
+            .is_some_and(|(e, c)| ends_here((e, c)) && (!on_an_outline(e) || (e.vertices[0] == e.vertices[1] && seam_ends_here())));
+        if d > on || !at_a_seam {
             continue;
         }
         let rim = record.edges.iter().zip(&curves).position(|(e, c)| on_an_outline(e) && ends_here((e, c)));
@@ -407,18 +395,15 @@ fn off_seams(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<Vec3>> {
 }
 
 /// The boundary edges the points pick, each with its face: for each point, the record edge
-/// nearest it (by samples along each edge), within a twentieth of the body's size. An edge two
+/// nearest it ([`nearest_record_edge`]), within a twentieth of the body's size. An edge two
 /// faces share, or one of a hole, is refused.
 fn picked_edges(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<Vec<(usize, usize)>> {
-    let curves = edge_curves(record)?;
     let reach = size * 0.05 + 1e-6;
     let mut picked = Vec::with_capacity(at.len());
     for p in at {
-        let (index, edge) = match nearest_edge(record, &curves, *p) {
-            Some((d, i)) if d <= reach => record.edges.get(i).map(|e| (i, e)),
-            _ => None,
-        }
-        .ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
+        let (index, edge) = nearest_record_edge(record, *p, reach)
+            .and_then(|(_, i)| record.edges.get(i).map(|e| (i, e)))
+            .ok_or_else(|| KernelError::Invalid(format!("no edge at {p}")))?;
         let [only] = edge.uses.as_slice() else {
             return Err(KernelError::Invalid("an edge between two faces can't be extended: pick edges on the surface's boundary".into()));
         };
@@ -3146,6 +3131,53 @@ mod tests {
         assert_eq!(join_refusal(solidcore_ops::Error::Unsupported("turns")), Ok(()));
     }
 
+    /// Where a tube's seam meets its rim, (5, 0, 10), both edges are at no distance: the pick
+    /// takes the first of the two, whichever comes first (not the rim for being closed), and is
+    /// moved to the rim's middle, half a turn round at (-5, 0, 10).
+    #[test]
+    fn a_pick_where_a_seam_meets_its_rim_is_moved_onto_the_rim() {
+        let circle = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: 2.0 * PI }];
+        let tube = crate::extrude_sheet(&Plane::XY, &[circle], 0.0, 10.0).unwrap();
+        let mut record = crate::native::brep_record(&tube).unwrap();
+        let corner = Vec3::new(5.0, 0.0, 10.0);
+        for _ in 0..2 {
+            let ends_there = |e: &brep::Edge| {
+                let c = ExactCurve::read(e.parameters()).unwrap();
+                e.interval.into_iter().any(|t| c.point(t).unwrap().dist(corner) < 1e-9)
+            };
+            let first = record.edges.iter().position(ends_there);
+            let taken = nearest_record_edge(&record, corner, tube.size() * 0.05 + 1e-6).map(|(_, i)| i);
+            assert_eq!(taken, first);
+            let moved = off_seams(&record, tube.size(), &[corner]).unwrap();
+            assert!(moved[0].dist(Vec3::new(-5.0, 0.0, 10.0)) < 1e-9, "{moved:?}");
+            record.edges.reverse();
+        }
+    }
+
+    /// A sheet 20 wide (x) and 40 high (z), 800 mm^2, one edge extended by 5: a side edge gives
+    /// 25 × 40 = 1000, the top or bottom 20 × 45 = 900. A point on an edge picks that edge however
+    /// near its end it lies, nearer than half of a 32nd of the edge (#37541).
+    #[test]
+    fn a_pick_near_the_end_of_an_edge_takes_the_edge_it_lies_on() {
+        let line = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[line], 0.0, 40.0).unwrap();
+        let picks = [
+            ([20.0, 0.0, 20.0], 1000.0),
+            ([20.0, 0.0, 0.5], 1000.0),
+            ([20.0, 0.0, 0.3], 1000.0),
+            ([0.0, 0.0, 39.7], 1000.0),
+            ([0.2, 0.0, 0.0], 900.0),
+            ([0.2, 0.0, 40.0], 900.0),
+        ];
+        for ([x, y, z], want) in picks {
+            for neighbours in [true, false] {
+                let opts = with(ExtendMode::Natural, ExtendLimit::Distance(5.0), neighbours);
+                let out = extend_surface(&sheet, &[Vec3::new(x, y, z)], &opts).unwrap();
+                assert!(rel(area(&out), want) < 1e-9, "({x}, {y}, {z}), neighbours {neighbours}: {}", area(&out));
+            }
+        }
+    }
+
     /// A pick along the middle of a tube's seam stays there, though an outline edge ends at it.
     #[test]
     fn a_pick_along_a_seam_stays_where_an_outline_edge_ends_on_it() {
@@ -3608,6 +3640,51 @@ mod tests {
         }
     }
 
+    /// The same strip run off a short way (#35351). Its one face is then a single spline: the
+    /// arc's knot span (5π wide) and the run-off's straight one. The check for running back
+    /// through the face splits that face along the old edge; the arc's piece keeps the whole
+    /// spline, its trims over the arc's span alone. Where the arc's span is the wider (5, 8, 10
+    /// and 12 mm), SMLib's import took that piece for the cylinder its trims lie on but compared
+    /// the two over the whole spline, run-off and all, and refused the piece ("a surface its
+    /// analytic form does not match"): the check could not be made, and the extension came with
+    /// a note saying so. At 15 mm the run-off's span is the wider, no cylinder is read and the
+    /// piece stays a spline, so it was checked. Nothing crosses the face at any distance (the
+    /// run-off is tangent to the circle), so each builds as one face, of area 5π · 20 + d · 20,
+    /// with nothing said.
+    #[test]
+    fn a_short_tangent_run_off_of_the_issues_strip_is_checked_without_a_note() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 8.0, 10.0, 12.0, 15.0] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &with(ExtendMode::Tangent, ExtendLimit::Distance(d), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = 5.0 * PI * 20.0 + d * 20.0;
+            let got = measure(&out).unwrap().area;
+            assert!((got - want).abs() < want * 1e-6, "{d}: {got} vs {want}");
+        }
+    }
+
+    /// The strip run off 5 mm, then split by the plane x = 0, which runs along the old edge: the
+    /// arc's piece keeps the whole spline with trims over the arc alone (as in
+    /// [`a_short_tangent_run_off_of_the_issues_strip_is_checked_without_a_note`]). SMLib's import
+    /// refused that piece, so every operation that goes through SMLib failed on the split sheet.
+    /// Thickened 1 mm it is what the unsplit sheet thickens to: the quarter annulus from radius
+    /// 10 to 11 and the 5 × 1 slab off the run-off, 20 tall: 20 · (π/4 · (11² − 10²) + 5).
+    #[test]
+    fn a_short_run_off_split_along_the_old_edge_still_thickens() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let (out, _) = extend_surface_noted(&c, &[Vec3::new(0.0, 10.0, 10.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
+        let along = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
+        let split = crate::split_faces(&out, &[0], &along).unwrap();
+        assert_eq!(split.face_count(), 2);
+        split.smlib().unwrap();
+        let thick = crate::thicken(&split, 1.0, false).unwrap();
+        let want = 20.0 * (FRAC_PI_4 * (121.0 - 100.0) + 5.0);
+        let got = measure(&thick).unwrap().volume;
+        assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+    }
+
     /// A sheet that really does run back through itself: one cubic span, a hook, from (0, 0)
     /// (control points (15, 0) and (4, 12)) to (4, 6), extruded 0…20. Its end tangent is
     /// P3 − P2 = (0, −6), straight down, so the flat Tangent run-off past the edge at (4, 6) is
@@ -4046,9 +4123,10 @@ mod tests {
     /// share on straight to (-5, 10, 10) and end on that one point, sharing one edge. Each strip
     /// 50π + 5 · 10. (A trimmed plane next to such a face, a quarter disc capping the strip, is
     /// refused at its corner in every mode: the faces carry their side on along different curves.)
-    /// Each grown face is checked against itself as it was, as a one-face sheet is (#35119). Here
-    /// the check cannot split either run-off along its strip's edge (SMLib refuses the face), as
-    /// it cannot for the low strip extended alone, so each says it was not checked, as that does.
+    /// Each grown face is checked against itself as it was, as a one-face sheet is (#35119), and
+    /// neither crosses itself, so nothing is said, as for the low strip extended alone. (Both came
+    /// with a note that they could not be checked until SMLib's import took the piece the check
+    /// splits off, a cylinder over its trims only: #35351.)
     #[test]
     fn tangent_faces_curved_across_their_edges_meet_at_their_corner() {
         let arc = || vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
@@ -4059,9 +4137,9 @@ mod tests {
         let picks = [Vec3::new(0.0, 10.0, 5.0), Vec3::new(0.0, 10.0, 15.0)];
         let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true);
         let (_, alone) = extend_surface_noted(&low, &picks[..1], &tangent).unwrap();
-        assert!(matches!(alone.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{alone:?}");
+        assert_eq!(alone, Vec::new(), "checked, and nothing to say");
         let (out, note) = extend_surface_noted(&stacked, &picks, &tangent).unwrap();
-        assert!(matches!(note.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }, ExtendNote::SelfCrossingUnchecked { .. }]), "{note:?}");
+        assert_eq!(note, Vec::new(), "both checked, and nothing to say");
         assert_eq!(out.face_count(), 2);
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{bb:?}");
@@ -4750,7 +4828,7 @@ mod tests {
     fn a_law_extension_of_an_offset_sheets_arc() {
         let s = square();
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 8.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None, one_curve: Vec::new() };
         let disc = crate::trim(&s, &cut, Vec3::new(1.0, 1.0, 0.0)).unwrap();
         assert!(rel(area(&disc), 16.0 * PI) < 1e-6, "{}", area(&disc));
         let off = crate::offset_surface(&disc, &[0], 2.0, 1e-3).unwrap();
@@ -4895,7 +4973,7 @@ mod tests {
         let s = square();
         let at = [Vec3::new(10.0, 5.0, 0.0)];
         let line = vec![Seg2::Line { a: Vec2::new(17.0, -5.0), b: Vec2::new(17.0, 15.0) }];
-        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None };
+        let curves = SplitTool::Curves { plane: Plane::XY, curves: vec![line], along: None, one_curve: Vec::new() };
         let out = extend_surface(&s, &at, &law(0.0, ExtendLimit::UpTo(&curves))).unwrap();
         assert!(rel(area(&out), 170.0) < 1e-9, "{}", area(&out));
         let out = extend_surface(&s, &at, &law(30.0, ExtendLimit::UpTo(&curves))).unwrap();
@@ -5110,7 +5188,7 @@ mod tests {
     /// trimmed face, 400 − 25π/4, its corner (20, 20) and the edges there as the plate's.
     fn bitten_plate() -> Body {
         let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 5.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None };
+        let cut = SplitTool::Curves { plane: Plane::XY, curves: vec![arc], along: None, one_curve: Vec::new() };
         let out = crate::trim(&plate(), &cut, Vec3::new(15.0, 15.0, 0.0)).unwrap();
         assert!(rel(area(&out), 400.0 - 6.25 * PI) < 1e-6, "{}", area(&out));
         out

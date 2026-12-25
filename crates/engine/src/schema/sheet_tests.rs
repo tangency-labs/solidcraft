@@ -1011,12 +1011,12 @@ fn path_flange_replies_match_the_output_schema() {
 }
 
 /// The keys of `v`, at any depth, that the schema node `node` of `root` does not describe (by
-/// their path), following `$ref`, `anyOf`, `properties` and `items`.
+/// their path), following `$ref`, `anyOf`, `oneOf`, `properties` and `items`.
 fn undescribed(root: &Value, node: &Value, v: &Value, path: &str, out: &mut Vec<String>) {
     if let Some(name) = node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")) {
         return undescribed(root, &root["$defs"][name], v, path, out);
     }
-    if let Some(branches) = node.get("anyOf").and_then(Value::as_array) {
+    if let Some(branches) = node.get("anyOf").or_else(|| node.get("oneOf")).and_then(Value::as_array) {
         // The branch that describes the most of `v`.
         let mut best: Option<Vec<String>> = None;
         for b in branches {
@@ -1122,7 +1122,7 @@ fn flat_pattern_replies_match_the_output_schema() {
     assert!((circles[0]["radius"].as_f64().unwrap_or_default() - 3.0).abs() < 1e-9, "{f}");
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1), "{f}");
     assert_eq!((&f["pockets"][0]["side"], &f["pockets"][0]["depth_mm"]), (&json!("bottom"), &json!(1.0)), "{f}");
-    assert!(f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
+    assert!(f["pockets"][0]["outline_shape"].is_object() && f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
     let perforation = &f["perforations"][0];
     let count = perforation["count"].as_f64().unwrap_or_default();
     assert!(count > 0.0, "{f}");

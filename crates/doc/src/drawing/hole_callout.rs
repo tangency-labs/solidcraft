@@ -79,10 +79,10 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
-use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
+use crate::tolerance::DIAMETER_SIGN;
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
@@ -218,10 +218,10 @@ pub struct TextStyle {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CountPlace {
-    /// Before the first line, `2× Ø6 THRU` (ISO 129-1).
+    /// Before the first line, `2× ⌀6 THRU` (ISO 129-1).
     #[default]
     Before,
-    /// After the first line, `Ø6 THRU (x2)`.
+    /// After the first line, `⌀6 THRU (x2)`.
     After,
 }
 
@@ -2253,7 +2253,7 @@ fn designation(thread: &str, class: Option<&str>, hand: Option<ThreadHand>) -> S
 /// dimension's number is, so a callout and a dimension on one sheet read alike (including the
 /// decimal mark, which is the formatter's and not the content language's). A positive length
 /// that would read 0 at the style's decimals takes the decimals that show its first significant
-/// digit instead (`Ø0.05`, never `Ø0`), as inch lengths already keep a meaningful fourth digit; one
+/// digit instead (`⌀0.05`, never `⌀0`), as inch lengths already keep a meaningful fourth digit; one
 /// too small to show even with [`MAX_DECIMALS`] is refused.
 fn length(mm: f64, style: &TextStyle) -> Result<String> {
     let nonzero = |s: &str| s.bytes().any(|b| (b'1'..=b'9').contains(&b));
@@ -2336,24 +2336,24 @@ mod tests {
     fn text_can_put_the_count_after_the_first_line() {
         let after = TextStyle { count: CountPlace::After, ..style("mm", 1, "en") };
         let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8 });
-        assert_eq!(text(&cb, &after).unwrap(), ["Ø6.6 THRU (x2)", "⌴ Ø11.0 ↧ 6.8"]);
+        assert_eq!(text(&cb, &after).unwrap(), ["⌀6.6 THRU (x2)", "⌴ ⌀11.0 ↧ 6.8"]);
         let one = callout(1, Extent::Through, Form::Simple);
-        assert_eq!(text(&one, &after).unwrap(), ["Ø6.6 THRU"]);
+        assert_eq!(text(&one, &after).unwrap(), ["⌀6.6 THRU"]);
     }
 
     #[test]
     fn text_has_the_count_the_size_the_extent_and_the_top_form() {
         let en = style("mm", 1, "en");
         let cb = callout(2, Extent::Through, Form::Counterbore { diameter: 11.0, depth: 6.8 });
-        assert_eq!(text(&cb, &en).unwrap(), ["2× Ø6.6 THRU", "⌴ Ø11.0 ↧ 6.8"]);
+        assert_eq!(text(&cb, &en).unwrap(), ["2× ⌀6.6 THRU", "⌴ ⌀11.0 ↧ 6.8"]);
         let cs = callout(1, Extent::Blind { depth: 12.0 }, Form::Countersink { diameter: 12.0, angle: 90f64.to_radians() });
-        assert_eq!(text(&cs, &en).unwrap(), ["Ø6.6 ↧ 12.0", "⌵ Ø12.0 × 90°"]);
+        assert_eq!(text(&cs, &en).unwrap(), ["⌀6.6 ↧ 12.0", "⌵ ⌀12.0 × 90°"]);
         let mut tapped = callout(1, Extent::Blind { depth: 12.0 }, Form::Simple);
         tapped.thread = Some("M8".into());
         assert_eq!(text(&tapped, &style("mm", 0, "en")).unwrap(), ["M8 ↧ 12"]);
-        assert_eq!(text(&callout(1, Extent::Through, Form::Simple), &style("in", 2, "en")).unwrap(), ["Ø0.2598 THRU"]);
+        assert_eq!(text(&callout(1, Extent::Through, Form::Simple), &style("in", 2, "en")).unwrap(), ["⌀0.2598 THRU"]);
         // Any length unit a drawing may fix, such as yards or micrometres.
-        assert_eq!(text(&callout(1, Extent::Through, Form::Simple), &style("um", 0, "en")).unwrap(), ["Ø6600 THRU"]);
+        assert_eq!(text(&callout(1, Extent::Through, Form::Simple), &style("um", 0, "en")).unwrap(), ["⌀6600 THRU"]);
     }
 
     #[test]
@@ -2363,7 +2363,7 @@ mod tests {
         c.thread = Some("M8".into());
         assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["2× M8 ↧ 15.00"]);
         c.thread_depth = Some(10.0);
-        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["2× M8 ↧ 10.00", "Ø6.75 ↧ 15.00"]);
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["2× M8 ↧ 10.00", "⌀6.75 ↧ 15.00"]);
         // As deep as the hole, or (never from the model, which keeps a thread within the wall)
         // deeper: the thread runs its length, one line as before, never two that disagree.
         for t in [15.0, 16.0] {
@@ -2375,7 +2375,7 @@ mod tests {
         c.thread_depth = Some(14.0);
         c.extent = Extent::Through;
         c.form = Form::Counterbore { diameter: 14.0, depth: 4.0 };
-        assert_eq!(text(&c, &style("mm", 2, "de")).unwrap(), ["2× M8 ↧ 14.00", "Ø6.75 DURCH", "⌴ Ø14.00 ↧ 4.00"]);
+        assert_eq!(text(&c, &style("mm", 2, "de")).unwrap(), ["2× M8 ↧ 14.00", "⌀6.75 DURCH", "⌴ ⌀14.00 ↧ 4.00"]);
     }
 
     /// BTUSALLC/solidcraft issue 19: the class after the size, then `-LH` (ISO 965-1, ASME B1.1).
@@ -2387,7 +2387,7 @@ mod tests {
         c.hand = Some(ThreadHand::Left);
         assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["M22x1-6H-LH ↧ 15.00"]);
         c.thread_depth = Some(10.0);
-        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["M22x1-6H-LH ↧ 10.00", "Ø6.60 ↧ 15.00"]);
+        assert_eq!(text(&c, &style("mm", 2, "en")).unwrap(), ["M22x1-6H-LH ↧ 10.00", "⌀6.60 ↧ 15.00"]);
         assert_eq!(designation("1/4-20 UNC", Some("2B"), Some(ThreadHand::Right)), "1/4-20 UNC-2B");
         assert_eq!(designation("1/4-20 UNC", Some("2B"), Some(ThreadHand::Left)), "1/4-20 UNC-2B-LH");
         assert_eq!(designation("M10", None, Some(ThreadHand::Left)), "M10-LH");
@@ -2409,18 +2409,18 @@ mod tests {
     #[test]
     fn angles_and_small_lengths_read_as_a_drawing_writes_them() {
         let cs = |angle: f64| callout(1, Extent::Through, Form::Countersink { diameter: 12.0, angle: angle.to_radians() });
-        assert_eq!(text(&cs(90.0), &style("mm", 6, "en")).unwrap(), ["Ø6.600000 THRU", "⌵ Ø12.000000 × 90°"]);
-        assert_eq!(text(&cs(82.0), &style("in", 0, "en")).unwrap(), ["Ø0.2598 THRU", "⌵ Ø0.4724 × 82°"]);
-        assert_eq!(text(&cs(82.5), &style("mm", 0, "en")).unwrap(), ["Ø7 THRU", "⌵ Ø12 × 82.5°"]);
+        assert_eq!(text(&cs(90.0), &style("mm", 6, "en")).unwrap(), ["⌀6.600000 THRU", "⌵ ⌀12.000000 × 90°"]);
+        assert_eq!(text(&cs(82.0), &style("in", 0, "en")).unwrap(), ["⌀0.2598 THRU", "⌵ ⌀0.4724 × 82°"]);
+        assert_eq!(text(&cs(82.5), &style("mm", 0, "en")).unwrap(), ["⌀7 THRU", "⌵ ⌀12 × 82.5°"]);
         assert_eq!(ANGLE_DECIMALS, crate::drafting_profile::DraftingProfile::default().angle_decimals);
         // 90° made from radians and back is not exactly 90.
         assert_eq!(degrees(std::f64::consts::FRAC_PI_2).unwrap(), "90");
         let mut tiny = callout(1, Extent::Blind { depth: 0.2 }, Form::Simple);
         tiny.diameter = 0.05;
-        assert_eq!(text(&tiny, &style("mm", 0, "en")).unwrap(), ["Ø0.05 ↧ 0.2"]);
-        assert_eq!(text(&tiny, &style("mm", 3, "en")).unwrap(), ["Ø0.050 ↧ 0.200"]);
-        assert_eq!(text(&tiny, &style("um", 0, "en")).unwrap(), ["Ø50 ↧ 200"]);
-        // Too small to show even with every decimal: refused, never `Ø0`.
+        assert_eq!(text(&tiny, &style("mm", 0, "en")).unwrap(), ["⌀0.05 ↧ 0.2"]);
+        assert_eq!(text(&tiny, &style("mm", 3, "en")).unwrap(), ["⌀0.050 ↧ 0.200"]);
+        assert_eq!(text(&tiny, &style("um", 0, "en")).unwrap(), ["⌀50 ↧ 200"]);
+        // Too small to show even with every decimal: refused, never `⌀0`.
         tiny.diameter = 1e-7;
         assert!(text(&tiny, &style("mm", 0, "en")).unwrap_err().to_string().contains("too small to show"));
         // A dimension and a callout on one German sheet read alike: the decimal mark is the
@@ -2428,16 +2428,16 @@ mod tests {
         let c = callout(1, Extent::Through, Form::Simple);
         let dimension = super::super::dimension::reading_label(super::super::dimension::LabelKind::Diameter, 6.6, "mm", 2);
         assert_eq!(text(&c, &style("mm", 2, "de-DE")).unwrap(), [format!("{dimension} DURCH")]);
-        assert_eq!(dimension, "Ø6.60");
+        assert_eq!(dimension, "⌀6.60");
     }
 
     #[test]
     fn words_follow_the_content_language() {
         let through = callout(6, Extent::Through, Form::Simple);
-        assert_eq!(text(&through, &style("mm", 1, "de-DE")).unwrap(), ["6× Ø6.6 DURCH"]);
-        assert_eq!(text(&through, &style("mm", 1, "en-GB")).unwrap(), ["6× Ø6.6 THRU"]);
+        assert_eq!(text(&through, &style("mm", 1, "de-DE")).unwrap(), ["6× ⌀6.6 DURCH"]);
+        assert_eq!(text(&through, &style("mm", 1, "en-GB")).unwrap(), ["6× ⌀6.6 THRU"]);
         // A language without its own words yet is written in English.
-        assert_eq!(text(&through, &style("mm", 1, "ja")).unwrap(), ["6× Ø6.6 THRU"]);
+        assert_eq!(text(&through, &style("mm", 1, "ja")).unwrap(), ["6× ⌀6.6 THRU"]);
     }
 
     #[test]

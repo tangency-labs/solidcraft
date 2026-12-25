@@ -1,0 +1,1 @@
+make: a primitive or sweep whose merge meets a vertex within the tolerance of an edge, to its rounding, splits the edge there

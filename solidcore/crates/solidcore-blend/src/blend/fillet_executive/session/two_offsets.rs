@@ -791,10 +791,28 @@ fn unfolded_wedge(narrowest: f64, setbacks: [f64; 2], widest: f64, margin: f64) 
     narrowest.max(least.min(widest))
 }
 
+/// Whether the offsets `size` asks for at the wedge `own` are within `tol` of those it asks for
+/// at `wedge`, as [`planar_anchor_within_tolerance`] compares planar edges'. A size with no
+/// offsets at either wedge does not agree.
+///
+/// One pair of offsets `[r1, r2]` serves both edges then. The setbacks are linear in them
+/// ([`ChamferDefinition::of_offsets`]): `[(r2 + r1 c) / s, (r1 + r2 c) / s]` with `c`, `s` the
+/// cosine and sine of the edge's own wedge. So an edge of wedge `own` keeps each setback the
+/// size asks for there within `tol (1 + |c|) / s`.
+fn offsets_agree(size: ChamferSize, own: f64, wedge: f64, tol: f64) -> bool {
+    let offsets = |w: f64| ChamferDefinition::new(size, w).and_then(|c| c.offsets());
+    match (offsets(own), offsets(wedge)) {
+        (Ok(a), Ok(b)) => a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol),
+        _ => false,
+    }
+}
+
 /// Whether each of the chain's edges `on_chain` has the wedge `wedge` all along it: the section
 /// across it is the same circle or line on each face at every station ([`section_is_exact`]), and
-/// its wedge is `wedge` to rounding. No station of such a chain is wider than the one the sizes
-/// are measured at. A wider bound from the faces' control nets ([`widest_wedge_bound`]) is only
+/// the offsets `size` asks for at its wedge are those at `wedge` within half the body's
+/// tolerance ([`offsets_agree`]). Two arcs of one rim between the same surfaces can measure
+/// wedges further apart than the rounding of an angle between two unit vectors. No station of
+/// such a chain is wider than the one the sizes are measured at. A wider bound from the faces' control nets ([`widest_wedge_bound`]) is only
 /// slack, and moving the wedge towards it lengthens a short setback: a cone's rim chamfered 1
 /// at 0.1 degrees came out at 0.24.
 fn one_wedge_all_along(
@@ -804,14 +822,14 @@ fn one_wedge_all_along(
     on_chain: &[usize],
     wedges: &[f64],
     wedge: f64,
+    size: ChamferSize,
 ) -> Result<bool> {
-    // the rounding of an angle measured from two unit vectors, as `chain_wedge`'s
-    let room = 64.0 * f64::EPSILON / det::sin(wedge);
+    let tol = 0.5 * b.tolerance();
     for &other in on_chain {
         let (Some(&id), Some(&w)) = (edges.get(other), wedges.get(other)) else {
             return Err(defect(OP_ALONG, ONE_PER_EDGE));
         };
-        if (w - wedge).abs() > room {
+        if !offsets_agree(size, w, wedge, tol) {
             return Ok(false);
         }
         let u0 = edge::blend_edgeuse(k, b, id)?
@@ -1941,7 +1959,9 @@ impl FilletSession<'_> {
             let setbacks = ChamferDefinition::new(size, wedge).map(|c| c.setbacks());
             if let (false, Ok([d1, d2])) = (on_chain.iter().any(planes), setbacks) {
                 // a chain of one wedge all along has no station to fold at
-                if d1 != d2 && !one_wedge_all_along(k, target, edges, &on_chain, &wedges, wedge)? {
+                if d1 != d2
+                    && !one_wedge_all_along(k, target, edges, &on_chain, &wedges, wedge, size)?
+                {
                     let mut tolerance = 0.0_f64;
                     for &other in &on_chain {
                         let id = edges.get(other).copied().ok_or_else(|| {
@@ -2959,5 +2979,21 @@ mod tests {
             10.0,
             tol
         ));
+    }
+
+    /// A cylinder of radius 1 under a cone falling 0.625 out per 1 up: the wedge at the rim is
+    /// `w` with `tan(pi - w) = 0.625`. Setbacks 0.25 and 0.00125 have the offsets
+    /// `[(d2 - d1 cos w) / sin w, (d1 - d2 cos w) / sin w]`, about `[0.402, 0.474]`, which
+    /// move by less than 1 per radian of `w`. So a wedge 1e-12 off (two arcs of one rim
+    /// measured apart) keeps them within 5e-7, and the wedge of a cone falling 0.375 per 1
+    /// up, 0.2 rad away, does not.
+    #[test]
+    fn a_rim_s_arcs_share_offsets_only_where_their_wedges_give_the_same() {
+        let size = ChamferSize::Distances([0.25, 0.00125]);
+        let w = crate::math::PI - det::atan(0.625);
+        assert!(offsets_agree(size, w + 1e-12, w, 0.5e-6));
+        let other = crate::math::PI - det::atan(0.375);
+        assert!(!offsets_agree(size, other, w, 0.5e-6));
+        assert!(!offsets_agree(size, w, other, 0.5e-6));
     }
 }

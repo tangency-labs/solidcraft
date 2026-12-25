@@ -284,8 +284,9 @@ pub enum EdgeNotice {
     /// The cap was asked `asked` wide, wider than the plates' stack: it spans the stack, `spans` wide.
     Wider { asked: f64, spans: f64 },
     /// The cap turns a corner of the path at `at` (as [`EdgeCorners::of`] it): the Weld panel
-    /// draws it to be clicked (pg2 W2).
-    Corner { at: [f64; 3] },
+    /// draws it to be clicked (pg2 W2). `rounds`: [`EdgeCorner::Round`] turns it otherwise than
+    /// [`EdgeCorner::Wrap`] (not over a fold of the parts, W128).
+    Corner { at: [f64; 3], rounds: bool },
 }
 
 /// An edge weld's body, and what the user should know about it.
@@ -408,7 +409,7 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<
         let (_, t1) = laid[joint - 1].tangents();
         let (t2, _) = laid[joint].tangents();
         let corner = asked.of(b);
-        told.push(EdgeNotice::Corner { at: b });
+        told.push(EdgeNotice::Corner { at: b, rounds: true });
         let middle = affine::apply_point(&affine::rotation([0.0; 3], n, angle / 2.0)?, t1);
         let r = wide * (1.0 + (angle.abs() / 2.0).det_tan()) + height + 1.0;
         let sec = section(joint - 1);
@@ -1440,7 +1441,7 @@ pub fn edge_welds_joined(runs: Vec<EdgeRun>, corners: impl Into<EdgeCorners>) ->
                     Meeting::Touching => {}
                     Meeting::Turned(made) => {
                         turns.extend(made.into_iter().map(|turn| (i, turn)));
-                        told.push((i, EdgeNotice::Corner { at }));
+                        told.push((i, EdgeNotice::Corner { at, rounds: false }));
                     }
                 }
                 joined[i][ei] = true;

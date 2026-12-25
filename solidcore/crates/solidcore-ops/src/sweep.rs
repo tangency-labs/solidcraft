@@ -59,6 +59,7 @@ use solidcore::sweep::api_surfaces::{
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
+use solidcore::sweep::past_face;
 use solidcore::sweep::point_dome::dome_wall_net;
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
@@ -85,6 +86,8 @@ pub use solidcore::curve::arc::{Join, OnOneCircle};
 /// Which comparison of a path the kernel left undecided ([`Error::PathUndecided`]).
 pub use solidcore::curve::path::PathCheck;
 pub use solidcore::geom::certified::Verdict;
+/// The part of a drafted profile whose wall closes before the far end.
+pub use solidcore::sweep::api_brep::ClosingPart;
 /// Why [`DraftCorner::Curvature`] could not close a corner ([`Error::DraftCornerRefused`]): the
 /// kernel's own reasons.
 pub use solidcore::sweep::api_brep::TaperCornerRefusal as CornerRefusal;
@@ -2926,7 +2929,7 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
-            LoftEnd::Square { weight, order } => (weight, order, 0.0),
+            LoftEnd::Square { weight, order, .. } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
                 weight,
@@ -2941,7 +2944,17 @@ fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
             return Err(Error::Argument);
         }
         *to = if angle == 0.0 {
-            SkinEnd::Square { weight, order }
+            SkinEnd::Square {
+                weight,
+                order,
+                by_control_points: matches!(
+                    end,
+                    LoftEnd::Square {
+                        by_control_points: true,
+                        ..
+                    }
+                ),
+            }
         } else {
             SkinEnd::Drafted {
                 angle,
@@ -3305,6 +3318,11 @@ pub enum LoftEnd {
         weight: f64,
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
+        /// Between two circles, the speeds are measured between their arcs' control points, as
+        /// before tangency-labs/solidcraft#38055, which creases the wall at the arcs' ends: for
+        /// a caller that keeps the shape of a loft it made then. `false` measures between the
+        /// circles' points, and about one axis the wall is a surface of revolution.
+        by_control_points: bool,
     },
     /// Along the section's drafted extrusion: as [`LoftEnd::Square`], each line of the section
     /// leaving along the plane through it that leans `angle` (radians) from square, outward
@@ -4217,6 +4235,47 @@ pub fn project_curves(
     if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
         return Err(Error::Argument);
     }
+    let made = projected_with(body, order, face, curves, direction, tolerance, false)?;
+    Ok(made
+        .into_iter()
+        .map(|(c, interval, _)| (c, interval))
+        .collect())
+}
+
+/// A projected curve, its interval, and its turns: the parameters inside it, in order, where it
+/// turns back at the outline of the face's surface seen along the projection.
+pub type Turning = (Curve, [f64; 2], Vec<f64>);
+
+/// [`project_curves`], each curve with its turns ([`past_face::turns`]): between two of them it
+/// lies on the side of the face the projection meets first, or on the side behind. A curve whose
+/// turns cannot be found has none.
+///
+/// # Errors
+/// As [`project_curves`].
+pub fn project_curves_with_turns(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<Turning>> {
+    if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    projected_with(body, order, face, curves, direction, tolerance, true)
+}
+
+/// [`project_curves`] and [`project_curves_with_turns`] (`turns`), their numbers checked.
+fn projected_with(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+    turns: bool,
+) -> Result<Vec<Turning>> {
     with_body("project_curves", body, |k, b| {
         let given = parsed!(parse(k, curves));
         let face = parsed!(face_of(b, order, face));
@@ -4241,8 +4300,17 @@ pub fn project_curves(
                 Err(e) => return Ok(Err(directed_or_status(e))),
             };
             for m in &projected {
+                let turned = if turns {
+                    match past_face::turns(k, c, m, v3(direction), tolerance) {
+                        Ok(t) => t,
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Err(_) => Vec::new(),
+                    }
+                } else {
+                    Vec::new()
+                };
                 match put_curve(m)? {
-                    Ok(x) => out.push(x),
+                    Ok((c, interval)) => out.push((c, interval, turned)),
                     Err(e) => return Ok(Err(e)),
                 }
             }
@@ -4253,6 +4321,209 @@ pub fn project_curves(
             Ok(out)
         })
     })?
+}
+
+/// One piece of [`project_curves_past_face`]: the projection onto the face and its continuation
+/// past the face's edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges (one or more pieces, as
+    /// [`project_curves`] gives them).
+    pub on_face: Vec<(Curve, [f64; 2])>,
+    /// The same projection continued past the face's edges on the face's surface extended,
+    /// holding every piece of [`PastFace::on_face`]; `None` where it could not be continued.
+    pub whole: Option<(Curve, [f64; 2])>,
+    /// It stops short of the source's end at a limit of the surface's extension (not at a
+    /// fold, where the surface turns away seen along the projection).
+    pub cut: bool,
+}
+
+/// [`project_curves`] with each piece on the face continued past the face's edges on the face's
+/// surface extended, untrimmed, until the curve ends or the projection reaches a fold
+/// (`solidcore::sweep::past_face`). A piece that cannot be continued is given as the face cuts
+/// it, never refused.
+///
+/// Where curves that run on into each other (the spans of one spline) meet past the face's edge, one
+/// may go on past the face in the other: a curve that misses the face altogether, or one whose own
+/// pieces do not come back to where they meet. They are projected as one curve
+/// ([`runs_past_face`]).
+///
+/// # Errors
+/// As [`project_curves`].
+pub fn project_curves_past_face(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<PastFace>> {
+    if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    with_body("project_curves_past_face", body, |k, b| {
+        let given = parsed!(parse(k, curves));
+        let face = parsed!(face_of(b, order, face));
+        let mut made = Vec::with_capacity(given.curves.len());
+        for c in &given.curves {
+            if !matches!(
+                c.kind(),
+                CurveKind::BSpline(_) | CurveKind::Line(_) | CurveKind::Ellipse(_)
+            ) {
+                return Ok(Err(Error::Argument));
+            }
+            made.push(parsed!(past_face_pieces(
+                k, b, face, c, direction, tolerance
+            )?));
+        }
+        let mut out = Vec::new();
+        for run in runs_past_face(k, curves, &given.curves, &made, tolerance)? {
+            let mut alone = Vec::new();
+            for &i in &run {
+                if let Some(m) = made.get_mut(i) {
+                    alone.append(&mut m.pieces);
+                }
+            }
+            if run.len() == 1 || alone.is_empty() {
+                out.append(&mut alone);
+                continue;
+            }
+            let one = joined_spans(curves, &run)
+                .and_then(|c| parse(k, &[c]).ok())
+                .and_then(|one| one.curves.into_iter().next());
+            let together = match one {
+                Some(c) => past_face_pieces(k, b, face, &c, direction, tolerance)?
+                    .map_or_else(|_| Vec::new(), |m| m.pieces),
+                None => Vec::new(),
+            };
+            if together.iter().any(|p| p.whole.is_some()) {
+                out.extend(together);
+            } else {
+                // the curves on the face stand, short of where the run goes
+                out.extend(alone.into_iter().map(|p| PastFace { cut: true, ..p }));
+            }
+        }
+        Ok(if out.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(out)
+        })
+    })?
+}
+
+/// What one curve projects to ([`past_face_pieces`]).
+struct SpanMade {
+    /// The pieces on the face and what they go on as past it; none where the curve misses it.
+    pieces: Vec<PastFace>,
+    /// Whether the pieces, continued, reach the point where the curve starts, and where it ends.
+    reached: [bool; 2],
+}
+
+/// The pieces of `c` on `face` and what they go on as past it, in the record's terms.
+fn past_face_pieces(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    c: &KCurve,
+    direction: [f64; 3],
+    tolerance: f64,
+) -> solidcore::Result<Out<SpanMade>> {
+    let pieces = match past_face::project_past_face(k, b, face, c, v3(direction), tolerance) {
+        Ok(p) => p,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
+            return Ok(Err(Error::Argument))
+        }
+        Err(e) => return Ok(Err(status(e))),
+    };
+    let reached = past_face::reached_ends(k, &pieces, c, v3(direction), tolerance)?;
+    let mut out = Vec::with_capacity(pieces.len());
+    for p in pieces {
+        let mut on_face = Vec::with_capacity(p.on_face.len());
+        for m in &p.on_face {
+            on_face.push(parsed!(put_curve(m)?));
+        }
+        // a continuation the record cannot hold leaves the face's pieces
+        let whole = match p.whole.as_ref().map(put_curve).transpose()? {
+            Some(Ok(x)) => Some(x),
+            Some(Err(_)) | None => None,
+        };
+        out.push(PastFace {
+            on_face,
+            whole,
+            cut: p.cut,
+        });
+    }
+    Ok(Ok(SpanMade {
+        pieces: out,
+        reached,
+    }))
+}
+
+/// The indices of `curves` (`given` the kernel's, `made` what each projects to alone) in runs, each
+/// to be projected as one curve: two spans that meet end to end within `tolerance` are one run
+/// where one of them misses the face, or only one of the two reaches the point where they meet (the
+/// other turns away behind the surface first, seen along the projection). The list may close on
+/// itself. An arc is a curve of its own, in no run.
+fn runs_past_face(
+    k: &Kernel,
+    curves: &[Curve],
+    given: &[KCurve],
+    made: &[SpanMade],
+    tolerance: f64,
+) -> solidcore::Result<Vec<Vec<usize>>> {
+    let n = curves.len();
+    let after = |i: usize| (i + 1) % n;
+    let parts = |i: usize, j: usize| match (made.get(i), made.get(j)) {
+        (Some(a), Some(b)) => {
+            a.pieces.is_empty() || b.pieces.is_empty() || a.reached[1] != b.reached[0]
+        }
+        _ => false,
+    };
+    let span = |i: usize| !matches!(curves.get(i), None | Some(Curve::Arc { .. }));
+    // whether each curve and the one after it are one run
+    let mut joins = Vec::with_capacity(n);
+    for i in 0..n {
+        let j = after(i);
+        joins.push(match (given.get(i), given.get(j)) {
+            (Some(a), Some(b)) if n > 1 && parts(i, j) && span(i) && span(j) => {
+                arc::curves_meet(k, a, b, tolerance)?.is_yes()
+            }
+            _ => false,
+        });
+    }
+    // from just past a break, or from the first where the whole list is one closed run
+    let first = joins.iter().position(|j| !j).map_or(0, after);
+    let mut runs: Vec<Vec<usize>> = Vec::new();
+    let mut on = false;
+    for step in 0..n {
+        let i = (first + step) % n;
+        match runs.last_mut() {
+            Some(run) if on => run.push(i),
+            _ => runs.push(vec![i]),
+        }
+        on = joins.get(i).copied().unwrap_or(false);
+    }
+    Ok(runs)
+}
+
+/// The spans `run` of `curves` as one curve ([`join_profile_pieces`]); `None` where they are not
+/// Béziers of one degree.
+fn joined_spans(curves: &[Curve], run: &[usize]) -> Option<Curve> {
+    let spans = run
+        .iter()
+        .map(|&i| {
+            Some(match curves.get(i)? {
+                Curve::Line { start, end } => Curve::Nurbs {
+                    degree: 1,
+                    points: [start, end].map(|p| [p[0], p[1], p[2], 1.0]).to_vec(),
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                },
+                c => c.clone(),
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    join_profile_pieces(&spans).ok()
 }
 
 /// The section of record face `face` of `body` (through `order`, its record's [`Order`]) by the
@@ -5192,6 +5463,75 @@ mod tests {
             assert!((got - open).abs() < 0.01, "{degrees}: {got} for {open}");
             let got = volume(&step(degrees));
             assert!((got - 6104.0).abs() < 0.01, "{degrees}: {got}");
+        }
+    }
+
+    /// The plate 60 by 30 with a V-groove 15 deep and 30 wide at its mouth, its flat floor `floor`
+    /// wide at each of the sections at z = 0, 30 and 60, turned by `degrees` in its sketches, every
+    /// corner then rounded to `decimals` places, as a person types it.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test turns its input, within rounding"
+    )]
+    fn typed_groove(floor: [f64; 3], degrees: f64, decimals: i32) -> Vec<Vec<Curve>> {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let scale = (0..decimals).fold(1.0, |scale, _| scale * 10.0);
+        [0.0, 30.0, 60.0]
+            .into_iter()
+            .zip(floor)
+            .map(|(z, width)| {
+                let f = width / 2.0;
+                let corners = [
+                    [-30.0, -15.0],
+                    [30.0, -15.0],
+                    [30.0, 15.0],
+                    [15.0, 15.0],
+                    [f, 0.0],
+                    [-f, 0.0],
+                    [-15.0, 15.0],
+                    [-30.0, 15.0],
+                ]
+                .map(|[x, y]: [f64; 2]| {
+                    let typed = |value: f64| (value * scale).round() / scale;
+                    [typed(cos * x - sin * y), typed(sin * x + cos * y), z]
+                });
+                corners
+                    .iter()
+                    .zip(corners.iter().cycle().skip(1))
+                    .map(|(a, b)| Curve::Line { start: *a, end: *b })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Rounded corners leave the floor's direction a little different from section to section (at
+    /// 17 degrees and 4 places by 1e-5 radians), but its width is still the parabola through 10,
+    /// 0.5 and 0.5, -0.69 at its least, and both sides of the groove leave it upwards: they cross.
+    #[test]
+    fn a_loft_of_a_groove_typed_as_rounded_numbers_is_refused_when_its_sides_cross() {
+        for degrees in [17.0, 33.0] {
+            for decimals in [2, 3, 4, 6] {
+                let message = loft(&typed_groove([10.0, 0.5, 0.5], degrees, decimals), 2, true)
+                    .expect_err("the groove's sides cross")
+                    .to_string();
+                assert!(
+                    message.contains("walls cross"),
+                    "{degrees} {decimals}: {message}"
+                );
+            }
+        }
+    }
+
+    /// The floor narrows through 10, 2.6 and 0.01: about 9.62 t² - 19.61 t + 10, which stays above
+    /// 0 up to t = 1, so nothing turns round. The section's area is 1800 - 15 (30 + w)/2 =
+    /// 1575 - 7.5 w, and with the mean of w 3.40 the volume is 60 (1575 - 25.5) = 92 969.
+    #[test]
+    fn a_loft_of_a_groove_narrowing_to_nearly_nothing_builds() {
+        for (degrees, decimals) in [(0.0, 4), (17.0, 4), (33.0, 3)] {
+            let body = loft(&typed_groove([10.0, 2.6, 0.01], degrees, decimals), 2, true)
+                .expect("the sides stay apart");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!((got - 92_969.0).abs() < 30.0, "{degrees}: {got}");
         }
     }
 

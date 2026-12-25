@@ -4646,6 +4646,54 @@ fn grouped_thread_redefinition_checks_owners_before_later_body_removals() {
     }
 }
 
+/// #29622: a Thread is redefined by its body and face with the history marker anywhere before it, also
+/// before its body, and in a part that was moved. It keeps its face and builds once the marker is past it.
+#[test]
+fn a_thread_is_redefined_with_the_marker_before_its_body() {
+    for placed in [false, true] {
+        for marker in [0, 1] {
+            for named in [true, false] {
+                let case = format!("placed {placed}, marker {marker}, body named {named}");
+                let mut s = Session::default();
+                let part = run(&mut s, "component.create", json!({"name":"Part","grounded":false}));
+                run(&mut s, "solid.cylinder", json!({"radius":4,"height":20,"body_name":"Shaft"}));
+                run(&mut s, "component.activate", json!({"component":0}));
+                if placed {
+                    run(&mut s, "occurrence.move", json!({"occurrence":part["occurrence"],"translate":[10,20,0],"capture":true}));
+                }
+                assert_eq!(crate::frames::placed(&s), placed);
+                let point = if placed { json!([14, 20, 2]) } else { json!([4, 0, 2]) };
+                let id = run(&mut s, "solid.thread", json!({"face":point,"designation":"M8"}))["feature"].as_u64().unwrap();
+                run(&mut s, "timeline.roll_to", json!({"position":marker}));
+                assert_eq!(s.model.state().bodies.len(), marker, "{case}");
+
+                let with = |body: &str| {
+                    let mut params = if named { json!({"faces":[{"body":body,"point":point}]}) } else { json!({"face":point}) };
+                    params["designation"] = json!("M8x1");
+                    json!({"feature":id,"command":"solid.thread","params":params})
+                };
+                let reply = run(&mut s, "timeline.redefine", with("Shaft"));
+                assert!(reply["note"].as_str().is_some_and(|note| note.contains("is after the history marker")), "{case}: {reply}");
+                assert_eq!(s.doc.marker, Some(marker), "{case}");
+                if named {
+                    // A body the thread's own place in the history does not have is still refused.
+                    let before = s.doc.to_json();
+                    let error = s.execute("timeline.redefine", &with("Nope")).unwrap_err().to_string();
+                    assert!(error.contains("`Nope` is missing or ambiguous"), "{case}: {error}");
+                    assert_eq!(s.doc.to_json(), before, "{case}");
+                }
+
+                let end = s.doc.features.len();
+                run(&mut s, "timeline.roll_to", json!({"position": end}));
+                let solidcraft_doc::FeatureKind::Thread { face, designation, .. } = &s.doc.feature(id).unwrap().kind else { panic!("Thread") };
+                assert!(face.0.dist(Vec3::new(4.0, 0.0, 2.0)) < 1e-8, "{case}: {face:?}");
+                assert_eq!(designation.as_deref(), Some("M8x1"), "{case}");
+                assert_eq!(s.model.state().threads.len(), 1, "{case}");
+            }
+        }
+    }
+}
+
 /// Explicit identities distinguish coincident bodies and follow a body rename and a copied reference.
 #[test]
 fn grouped_thread_keeps_ordered_body_identities_on_coincident_shafts() {
@@ -7188,7 +7236,7 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
                 continue;
             }
             let error = result.expect_err(&what).to_string();
-            assert!(error.contains("the hole leaves no wall to thread: no Ø4.2 mm cylindrical wall is left around it"), "{what}: {error}");
+            assert!(error.contains("the hole leaves no wall to thread: no ⌀4.2 mm cylindrical wall is left around it"), "{what}: {error}");
             let block = s.model.state().body("Body1").map(|b| b.body.validity().is_empty());
             assert_eq!(block, Some(true), "{what}: the block is kept");
             let cube = side * side * side;
@@ -7394,7 +7442,7 @@ fn a_blind_tapped_hole_over_a_narrow_post_reports_no_wall() {
         )
         .unwrap_err()
         .to_string();
-    assert!(error.contains("the hole leaves no wall to thread: no Ø6.8 mm cylindrical wall is left around it"), "{error}");
+    assert!(error.contains("the hole leaves no wall to thread: no ⌀6.8 mm cylindrical wall is left around it"), "{error}");
     assert!(!error.contains("use Hole with a thread"), "{error}");
     assert_eq!(s.doc.to_json(), before);
     assert!(s.model.state().threads.is_empty());

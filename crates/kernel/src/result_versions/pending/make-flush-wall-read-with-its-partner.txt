@@ -1,0 +1,1 @@
+make: a boolean inside the operation reads both bodies' walls that nearly coincide from one edge on the same way, where one could be turned over and the other kept (#39583)

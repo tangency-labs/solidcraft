@@ -611,6 +611,41 @@ fn a_face_moved_over_a_flush_piece_in_a_closed_hollow_builds() {
     r.history().unwrap().check(&r, &[&b]).unwrap();
 }
 
+/// #37519 with #38507: a round beside a face moved over a separate piece. In the hollow of the test
+/// above, the post has an edge along the move rounded by 1, away from the flush piece: the kernel's
+/// move refuses, the swept space makes the body, and no round is told of. A block with an edge
+/// rounded by 2, its side moved past a bar that sticks out: the kernel moves it, the swept space
+/// makes the body again, and the round the kernel extended is still told of.
+#[test]
+fn a_round_beside_a_face_moved_over_a_piece_goes_along() {
+    let block = |lo: [f64; 3], size: [f64; 3]| {
+        let lo = Vec3::from(lo);
+        box_solid(lo, lo + Vec3::from(size)).unwrap()
+    };
+    let with = |a: &Body, b: &Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+    // what a round of radius 1 takes off an edge, for each mm of it
+    let off = 1.0 - std::f64::consts::FRAC_PI_4;
+    let walls = boolean(&block([-20.0; 3], [40.0; 3]), &block([-15.0; 3], [30.0; 3]), BoolOp::Cut).unwrap().unwrap();
+    let post = crate::fillet(&block([-9.0, -5.0, -7.0], [6.0, 8.0, 13.5]), &[Vec3::new(-6.0, 3.0, 6.5)], 1.0).unwrap();
+    let refused = with(&with(&walls, &post), &block([-1.0, -5.0, 5.5], [4.0, 6.0, 1.0]));
+    let bar = crate::fillet(&block([-30.0, 0.0, 0.0], [30.0, 25.0, 25.0]), &[Vec3::new(-15.0, 0.0, 0.0)], 2.0).unwrap();
+    let settled = with(&bar, &block([-60.0, 5.0, 10.0], [5.0, 25.0, 10.0]));
+    for (what, b, at, by, want, told) in [
+        ("the kernel refuses", refused, [-3.0, -1.0, 0.0], 18.0, 64_000.0 - 27_000.0 + 24.0 * (8.0 * 13.5 - off), 0),
+        ("the kernel moves it", settled, [-30.0, 9.0, 11.0], 35.0, 65.0 * (625.0 - 4.0 * off) + 250.0, 1),
+    ] {
+        let at = Vec3::from(at);
+        let face = b.face_within(at, 1e-6).unwrap().unwrap();
+        let (sb, order) = crate::native::smlib_operand_ordered(&b).unwrap();
+        let index = order.filter(|o| !o.faces.is_empty()).map_or(face, |o| o.faces.iter().position(|&f| f == face).unwrap());
+        assert_eq!(sb.tagged(0).unwrap().offset_faces_by_index(&[index], by).is_err(), told == 0, "{what}");
+        let r = crate::offset_faces(&b, &[at], by).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{what}: {} not {want}", r.measured_volume().unwrap());
+        assert_eq!(crate::extended_rounds(&r).len(), told, "{what}");
+        r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
 /// #38490: a face moved partly over a separate piece of its body, over one that is flush with its
 /// walls, or along another piece adds the space there was. Beside a 30 x 25 x 25 block: a bar the
 /// face passes that sticks out of the block's wall by 5; a post its walls are flush with. Above
@@ -1125,6 +1160,33 @@ fn thicken_offsets_the_surface() {
     assert!((volume(&against) - 200.0).abs() < 1e-6);
 }
 
+/// tangency-labs/solidcraft#37149: a floor and a wall whose seam is not square to their side
+/// edges, thickened into the corner, is built from the moved sheet. Its two sides and its walls
+/// are named from the sheet as a square corner's are: the faces on the sheet are its own, the
+/// faces 3 off it their offsets, and a side wall stands on its edge.
+#[test]
+fn thicken_a_skewed_corner_keeps_the_sides_of_the_sheet() {
+    let outer = Loop2::polygon(&[Vec2::ZERO, Vec2::new(100.0, 0.0), Vec2::new(100.0, 50.0), Vec2::new(0.0, 40.0)]);
+    let prism = extrude(&Plane::XY, &[Region2 { outer, holes: vec![] }], 0.0, 50.0).unwrap().pop().unwrap();
+    // The floor, and the wall on the slanted edge y = 40 + x / 10.
+    let kept = [face_at(&prism, Vec3::new(50.0, 20.0, 0.0)), face_at(&prism, Vec3::new(50.0, 45.0, 25.0))];
+    let drop: Vec<usize> = (0..prism.face_count()).filter(|f| !kept.contains(f)).collect();
+    let s = crate::remove_faces(&prism, &drop).unwrap();
+    let t = crate::thicken(&s, -3.0, false).unwrap();
+    let h = t.history().unwrap();
+    let origins = |p: Vec3| h.faces[face_at(&t, p)].origins.clone();
+    // The wall's inward normal is (1, -10, 0) / sqrt(101): 3 along it from (50, 45, 25).
+    let (floor, wall) = (Vec3::new(50.0, 20.0, 0.0), Vec3::new(50.0, 45.0, 25.0));
+    for (on, off) in [(floor, Vec3::new(50.0, 20.0, 3.0)), (wall, Vec3::new(50.298_511, 42.014_888, 25.0))] {
+        let source = face_at(&s, on);
+        assert_eq!(origins(on), [face(source)], "{h:?}");
+        assert_eq!(origins(off), [FaceOrigin::Offset { operand: 0, face: source }], "{h:?}");
+    }
+    // The walls on the floor's edge y = 0 and on the wall's top edge, halfway through.
+    assert_eq!(origins(Vec3::new(50.0, 0.0, 1.5)), [edge(edge_at(&s, Vec3::new(50.0, 0.0, 0.0)))], "{h:?}");
+    assert_eq!(origins(Vec3::new(50.149_256, 43.507_444, 50.0)), [edge(edge_at(&s, Vec3::new(50.0, 45.0, 50.0)))], "{h:?}");
+}
+
 #[test]
 fn mirrored_copy_keeps_every_face_and_edge() {
     let b = ell();
@@ -1541,8 +1603,9 @@ mod smlib {
 
     /// #37063: a cube rounded on every edge, whose corner patches run to a point where they meet
     /// the rounds unevenly. Moved in by 0.4 mm, patch 18 and the round beside it part by 3.2e-3 mm,
-    /// ten times what the kernel joins there. The fast run says so at once, naming both, and leaves
-    /// nothing for a certified run: main refused it after both and two thinner walls each.
+    /// ten times what the kernel joins there. The fast run leaves the refusal to the certified run
+    /// that follows it, which can close a gap the fast run measures open, and the refusal that is
+    /// shown names both faces.
     #[test]
     fn a_cube_whose_corner_patch_parts_from_its_round_is_refused_naming_both() {
         use crate::rigor::{CertifiedRetry, Rigor, with_rigor};
@@ -1550,8 +1613,9 @@ mod smlib {
         let cube = crate::step_import(text).unwrap().bodies.remove(0).body;
         let retry = CertifiedRetry::follows(true);
         let e = with_rigor(Rigor::Fast, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
-        assert!(!retry.worded_by_rigor(), "{e}");
+        assert!(retry.worded_by_rigor(), "{e}");
         drop(retry);
+        let e = with_rigor(Rigor::Certified, || offset_backend::shell(&cube, &[], 0.4)).unwrap_err();
         assert!(matches!(&e, crate::KernelError::Invalid(m) if m.contains("face 18 and face 6 no longer meet at their corner")), "{e}");
         assert!(!e.to_string().contains("builds"), "{e}");
         let shared = cube.edge_faces_and_points().into_iter().any(|(faces, _)| faces.contains(&18) && faces.contains(&6));

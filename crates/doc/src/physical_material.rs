@@ -128,6 +128,51 @@ pub struct Conditions {
     /// Schema 3: the thickest stock the value holds for, in metres.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thickness_max_m: Option<f64>,
+    /// Schema 4: the end of the temperature range the value holds over, from `temperature_k`, such
+    /// as a mean thermal expansion's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub temperature_max_k: Option<f64>,
+    /// Schema 4: the least and greatest outside diameter of round stock or tube, in metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_min_m: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diameter_max_m: Option<f64>,
+    /// Schema 4: the least and greatest cross-section area of the stock, in square metres.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_min_m2: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub area_max_m2: Option<f64>,
+    /// Schema 4: a casting's strength class as its specification names it, such as "2" or "10".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casting_class: Option<String>,
+    /// Schema 4: where in a casting the value holds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub casting_location: Option<CastingLocation>,
+}
+
+impl Conditions {
+    /// The thickness range, open where an end isn't given.
+    fn thickness(&self) -> (f64, f64) {
+        (self.thickness_min_m.unwrap_or(0.), self.thickness_max_m.unwrap_or(f64::INFINITY))
+    }
+    /// Schema 4 lets a value repeat when no stock has both thicknesses, or when the test methods
+    /// differ, such as two gauge lengths. Ranges may share an end, as "to 0.5" and "over 0.5" do; one
+    /// exact thickness given twice is the same thickness, not two that meet.
+    fn apart_from(&self, other: &Self) -> bool {
+        let ((min, max), (other_min, other_max)) = (self.thickness(), other.thickness());
+        let thicknesses_apart = (max <= other_min || other_max <= min) && (min, max) != (other_min, other_max);
+        thicknesses_apart || (self.method.is_some() && other.method.is_some() && self.method != other.method)
+    }
+}
+
+/// Where in a casting a value holds. A drawing designates the critical areas, and the foundry assures
+/// a higher strength there than in the other areas.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CastingLocation {
+    DesignatedArea,
+    OtherArea,
+    AnyArea,
 }
 
 /// The form a metal was made into. A design value of wrought metal depends on it.
@@ -163,7 +208,9 @@ pub enum Basis {
 /// The direction a value was measured in: the card's material axes, wood's grain axes, or a
 /// printed part's layers (`xy` in the layer, `z` across the layers). Wrought metal's grain
 /// directions are `longitudinal` (the direction of rolling or extrusion), and, from schema 3,
-/// `long_transverse` (across it, in the width) and `short_transverse` (through the thickness).
+/// `long_transverse` (across it, in the width) and `short_transverse` (through the thickness). From
+/// schema 4, `transverse` is any direction across the grain, for stock whose source doesn't tell those
+/// two apart, and `diagonal` is 45° to the rolling direction, in the plane of the sheet.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Direction {
@@ -178,11 +225,16 @@ pub enum Direction {
     Z,
     LongTransverse,
     ShortTransverse,
+    Transverse,
+    Diagonal,
 }
 
 impl Direction {
     fn since_version_3(self) -> bool {
         matches!(self, Self::LongTransverse | Self::ShortTransverse)
+    }
+    fn since_version_4(self) -> bool {
+        matches!(self, Self::Transverse | Self::Diagonal)
     }
 }
 
@@ -222,6 +274,13 @@ pub enum MaterialAxes {
 /// - `CompressionModulus`: Young's modulus in compression (Ec), when it differs from the tensile one.
 /// - `ShearModulus`: a measured or printed shear modulus (G). An isotropic `Elasticity` stays the
 ///   complete stiffness: its own G follows from E and Poisson's ratio, and may differ a little.
+///
+/// The kinds from `ReductionOfArea` on are schema 4:
+/// - `ReductionOfArea`: the loss of cross-section where a tensile specimen broke, as a ratio (RA).
+/// - `PoissonRatio`: Poisson's ratio alone, for a source that gives Young's modulus by direction.
+///   `Elasticity` stays the complete stiffness.
+/// - `SecondaryModulus` and `SecondaryCompressionModulus`: the lower modulus of clad sheet once its
+///   cladding has yielded. `Elasticity` and `CompressionModulus` hold the first, primary one.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PropertyData {
@@ -246,6 +305,10 @@ pub enum PropertyData {
     BearingYieldStrength { pa: f64, edge_distance_ratio: f64 },
     CompressionModulus { pa: f64 },
     ShearModulus { pa: f64 },
+    ReductionOfArea { ratio: f64 },
+    PoissonRatio { ratio: f64 },
+    SecondaryModulus { pa: f64 },
+    SecondaryCompressionModulus { pa: f64 },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -398,7 +461,18 @@ impl PropertyData {
             Self::BearingYieldStrength { .. } => "bearing_yield_strength",
             Self::CompressionModulus { .. } => "compression_modulus",
             Self::ShearModulus { .. } => "shear_modulus",
+            Self::ReductionOfArea { .. } => "reduction_of_area",
+            Self::PoissonRatio { .. } => "poisson_ratio",
+            Self::SecondaryModulus { .. } => "secondary_modulus",
+            Self::SecondaryCompressionModulus { .. } => "secondary_compression_modulus",
         }
+    }
+    /// A kind card schema 3 doesn't have.
+    fn since_version_4(&self) -> bool {
+        matches!(
+            self,
+            Self::ReductionOfArea { .. } | Self::PoissonRatio { .. } | Self::SecondaryModulus { .. } | Self::SecondaryCompressionModulus { .. }
+        )
     }
     /// A kind card schema 2 doesn't have.
     fn since_version_3(&self) -> bool {
@@ -454,7 +528,12 @@ impl PropertyData {
             | Self::TensileModulus { pa }
             | Self::CompressiveYieldStrength { pa }
             | Self::CompressionModulus { pa }
-            | Self::ShearModulus { pa } => positive(*pa, 1e15, self.kind())?,
+            | Self::ShearModulus { pa }
+            | Self::SecondaryModulus { pa }
+            | Self::SecondaryCompressionModulus { pa } => positive(*pa, 1e15, self.kind())?,
+            Self::ReductionOfArea { ratio } => positive(*ratio, 1., "reduction_of_area.ratio")?,
+            // The bound an orthotropic stiffness keeps: a laminate's ratio can pass 0.5.
+            Self::PoissonRatio { ratio } => number(*ratio, -1e6, 1e6, "poisson_ratio.ratio")?,
             Self::BearingUltimateStrength { pa, edge_distance_ratio } | Self::BearingYieldStrength { pa, edge_distance_ratio } => {
                 positive(*pa, 1e15, self.kind())?;
                 positive(*edge_distance_ratio, 100., "edge_distance_ratio")?;
@@ -491,8 +570,8 @@ impl PropertyData {
 impl Property {
     /// The property's name in reports: its kind, then what tells its repeats apart, such as
     /// `tensile_strength:z`, `hardness:shore_a`, `yield_strength:minimum` or
-    /// `bearing_yield_strength:e_d_1.5`. A schema 1 property's label is its kind. No two properties
-    /// of a valid card share a label.
+    /// `bearing_yield_strength:e_d_1.5`. A schema 1 property's label is its kind. Two properties of a
+    /// card share it only when their thickness or test method tells them apart (`MaterialCard::labels`).
     pub fn label(&self) -> String {
         let mut parts = vec![self.data.kind().to_string()];
         match &self.data {
@@ -513,13 +592,63 @@ impl MaterialCard {
     /// The oldest card schema that holds this card. A reader never rewrites a card's version, so
     /// a card's bytes, and the revisions and fingerprints made from them, never move under it.
     pub fn needed_version(&self) -> u32 {
-        if self.version_3_use().is_some() {
+        if self.version_4_use().is_some() {
+            4
+        } else if self.version_3_use().is_some() {
             3
         } else if self.version_2_use().is_some() {
             2
         } else {
             1
         }
+    }
+
+    /// Every property's own label, in the card's order: [`Property::label`], and for values that share
+    /// it, the thickness in metres and the test method they hold for, such as
+    /// `elongation_break:minimum:t_0.0005-0.001`. No two properties of a valid card have the same one.
+    pub fn labels(&self) -> Vec<String> {
+        let shared: Vec<String> = self.properties.iter().map(Property::label).collect();
+        let own = |(property, label): (&Property, &String)| {
+            let mut parts = vec![label.clone()];
+            if shared.iter().filter(|other| *other == label).count() > 1 {
+                let c = &property.conditions;
+                if c.thickness_min_m.is_some() || c.thickness_max_m.is_some() {
+                    let end = |t: Option<f64>| t.map(|t| t.to_string()).unwrap_or_default();
+                    parts.push(format!("t_{}-{}", end(c.thickness_min_m), end(c.thickness_max_m)));
+                }
+                parts.extend(c.method.as_ref().map(|method| format!("method_{method}")));
+            }
+            parts.join(":")
+        };
+        self.properties.iter().zip(&shared).map(own).collect()
+    }
+
+    /// The first thing the card holds that schema 3 can't.
+    fn version_4_use(&self) -> Option<&'static str> {
+        let new = self.properties.iter().find_map(|property| {
+            let c = &property.conditions;
+            if property.data.since_version_4() {
+                return Some(property.data.kind());
+            }
+            [
+                (c.direction.is_some_and(Direction::since_version_4), "a transverse or diagonal direction"),
+                (c.temperature_max_k.is_some(), "a temperature range"),
+                (c.diameter_min_m.is_some() || c.diameter_max_m.is_some(), "a diameter range"),
+                (c.area_min_m2.is_some() || c.area_max_m2.is_some(), "a cross-section area range"),
+                (c.casting_class.is_some(), "a casting class"),
+                (c.casting_location.is_some(), "a casting location"),
+            ]
+            .into_iter()
+            .find_map(|(used, what)| used.then_some(what))
+        });
+        let repeats = || {
+            let labels: Vec<String> = self.properties.iter().map(Property::label).collect();
+            self.properties.iter().zip(&labels).enumerate().any(|(i, (property, label))| {
+                let earlier = self.properties.iter().zip(&labels).take(i);
+                !property.data.single() && earlier.filter(|(_, l)| *l == label).any(|(p, _)| p.conditions.apart_from(&property.conditions))
+            })
+        };
+        new.or_else(|| repeats().then_some("a value that repeats by its thickness or test method"))
     }
 
     /// The first thing the card holds that schema 2 can't.
@@ -572,11 +701,15 @@ impl MaterialCard {
 
     pub fn validate(&self) -> Result<Validation> {
         let (version, needed) = (self.schema_version, self.needed_version());
-        if !(1..=3).contains(&version) {
-            return Err(invalid("unsupported material card schema_version (expected 1, 2 or 3)"));
+        if !(1..=4).contains(&version) {
+            return Err(invalid("unsupported material card schema_version (expected 1, 2, 3 or 4)"));
         }
         if version < needed {
-            let what = if needed == 3 { self.version_3_use() } else { self.version_2_use() };
+            let what = match needed {
+                4 => self.version_4_use(),
+                3 => self.version_3_use(),
+                _ => self.version_2_use(),
+            };
             return Err(invalid(format!("material card uses {}: use schema_version {needed}", what.unwrap_or("newer data"))));
         }
         if version > needed {
@@ -612,23 +745,30 @@ impl MaterialCard {
             }
         }
         let mut kinds = BTreeSet::new();
-        // Each label with the temperature its value holds at.
-        let mut labels = BTreeMap::new();
+        let own_labels = self.labels();
+        // Each shared label with the conditions of the values that have it.
+        let mut labels: BTreeMap<String, Vec<&Conditions>> = BTreeMap::new();
         let mut used_sources = BTreeSet::new();
         let mut unspecified = Vec::new();
         let mut missing_condition_fields = BTreeMap::new();
         let mut unspecified_basis = Vec::new();
         let mut isotropic_moduli = None;
-        for property in &self.properties {
+        for (property, label) in self.properties.iter().zip(own_labels) {
             let kind = property.data.kind();
-            let label = property.label();
             if !kinds.insert(kind.to_string()) && property.data.single() {
                 return Err(invalid(format!("duplicate property kind: {kind} (a card holds one)")));
             }
             let conditions = &property.conditions;
-            if let Some(other) = labels.insert(label.clone(), conditions.temperature_k) {
+            let shared = property.label();
+            let others = labels.entry(shared.clone()).or_default();
+            let clash = others.iter().find(|other| !conditions.apart_from(other)).map(|other| other.temperature_k);
+            others.push(conditions);
+            if let Some(other) = clash {
+                let label = shared;
                 return Err(invalid(if other == conditions.temperature_k {
-                    format!("two {label} values: repeats need another direction, basis, hardness scale, test load or edge distance")
+                    format!(
+                        "two {label} values: repeats need another direction, basis, hardness scale, test load, edge distance or test method, or a thickness range apart"
+                    )
                 } else {
                     format!("two {label} values at other temperatures: temperature tables come later")
                 }));
@@ -649,6 +789,12 @@ impl MaterialCard {
             if let Some(t) = conditions.temperature_k {
                 positive(t, 20000., "temperature_k")?;
             }
+            if let Some(max) = conditions.temperature_max_k {
+                positive(max, 20000., "temperature_max_k")?;
+                if conditions.temperature_k.is_none_or(|min| min > max) {
+                    return Err(invalid(format!("{label}: temperature_max_k needs a temperature_k at or below it")));
+                }
+            }
             if let Some(m) = conditions.moisture_dry_basis_kg_kg {
                 number(m, 0., 1e6, "moisture_dry_basis_kg_kg")?;
             }
@@ -658,15 +804,29 @@ impl MaterialCard {
             if let Some(state) = &conditions.state {
                 text(state, 1024, "conditions.state")?;
             }
-            for (thickness, field) in [(conditions.thickness_min_m, "thickness_min_m"), (conditions.thickness_max_m, "thickness_max_m")] {
-                if let Some(t) = thickness {
-                    positive(t, 10., field)?;
+            for (min, max, high, least, most) in [
+                (conditions.thickness_min_m, conditions.thickness_max_m, 10., "thickness_min_m", "thickness_max_m"),
+                (conditions.diameter_min_m, conditions.diameter_max_m, 10., "diameter_min_m", "diameter_max_m"),
+                (conditions.area_min_m2, conditions.area_max_m2, 100., "area_min_m2", "area_max_m2"),
+            ] {
+                for (end, field) in [(min, least), (max, most)] {
+                    if let Some(end) = end {
+                        positive(end, high, field)?;
+                    }
+                }
+                if let (Some(min), Some(max)) = (min, max)
+                    && min > max
+                {
+                    return Err(invalid(format!("{label}: {least} is above {most}")));
                 }
             }
-            if let (Some(min), Some(max)) = (conditions.thickness_min_m, conditions.thickness_max_m)
-                && min > max
+            if let Some(class) = &conditions.casting_class {
+                text(class, 64, "conditions.casting_class")?;
+            }
+            if (conditions.casting_class.is_some() || conditions.casting_location.is_some())
+                && conditions.product_form.is_some_and(|form| form != ProductForm::Casting)
             {
-                return Err(invalid(format!("{label}: thickness_min_m is above thickness_max_m")));
+                return Err(invalid(format!("{label}: a casting class or location needs the product form casting")));
             }
             let mut missing = Vec::new();
             for (absent, field) in [

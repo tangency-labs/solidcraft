@@ -35,7 +35,8 @@
 //! `SmBrep::SubdivideFaceAtDiscontinuities` and `ReplaceCurve`) and, where a corner dips or
 //! peaks, builds the round there as the union of its balls (`BuildLawCorners`, 7babe17
 //! with 62fcc82 and 58d03ef): each side its piece, the zone at a dip, the crossing at a
-//! peak (the live session's `law_corners`).
+//! peak (the live session's `law_corners`). A round past its faces is built there before it is
+//! trimmed at its creases (not the fork's, tangency-labs/solidcraft#29652).
 //!
 //! Not the fork's (#430): where each piece passes a variable round's definition gate, the
 //! pieces are rounds by their definitions, the law trimmed to each piece
@@ -271,12 +272,30 @@ pub fn find_law_corner_pieces(
     kept: &mut [LawCornerPieces],
     surface: &Surface,
 ) -> Result<Option<usize>> {
+    let found = law_corner_pieces_joined_in(k, kept, surface)?;
+    if let Some(pieces) = found.and_then(|i| kept.get_mut(i)) {
+        pieces.taken = true;
+    }
+    Ok(found)
+}
+
+/// The match of [`find_law_corner_pieces`], the pieces left unmarked (not the fork's,
+/// tangency-labs/solidcraft#29652): which of `kept`, not matched yet, `surface` is joined from.
+///
+/// # Errors
+///
+/// Those of `GetKnots` and `GetDegree`.
+pub fn law_corner_pieces_joined_in(
+    k: &Kernel,
+    kept: &[LawCornerPieces],
+    surface: &Surface,
+) -> Result<Option<usize>> {
     let u_knots = net_joints(k, surface)?;
     // the fork's virtual `GetNaturalUVDomain()`: for a fillet's B-spline surface, its own
     // domain
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tol = 1.0e-9 * (1.0 + domain.min().x.abs() + domain.max().x.abs());
-    for (i, pieces) in kept.iter_mut().enumerate() {
+    for (i, pieces) in kept.iter().enumerate() {
         if pieces.taken || pieces.joined_ends.len() < 2 {
             continue;
         }
@@ -288,7 +307,6 @@ pub fn find_law_corner_pieces(
             .take(corners)
             .all(|&end| u_knots.iter().any(|&knot| (knot - end).abs() <= tol));
         if same {
-            pieces.taken = true;
             return Ok(Some(i));
         }
     }

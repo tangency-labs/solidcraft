@@ -525,6 +525,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
             ("delete_faces", "forms.prototype.delete_faces"),
             ("delete_edges", "forms.prototype.delete_edges"),
             ("delete_points", "forms.prototype.delete_points"),
+            ("add_face", "forms.prototype.add_face"),
             ("dissolve", "forms.prototype.dissolve"),
             ("fill_hole", "forms.prototype.fill_hole"),
             ("erase_and_fill", "forms.prototype.erase_and_fill"),
@@ -597,7 +598,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     app,
                     ui.ctx(),
                     "form.prototype.extrude_drag",
-                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":true,"checkpoint":true}),
+                    json!({"faces":faces,"edges":edges,"displacement":[d.x,d.y,d.z],"surface":!cage::on(app),"checkpoint":true}),
                 );
                 return;
             }
@@ -978,6 +979,61 @@ mod tests {
         leans(&app, 5.0);
     }
 
+    /// Edit Face on a cylinder's side: from one point of its top, growing to one of Row and Column
+    /// picks the 8 points round the top, to the other the 2 points of the line down the side. Region
+    /// needs two points, and picks the block between them.
+    #[test]
+    fn edit_face_points_grow_to_a_row_a_column_and_a_region() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.preferences.language = "en".into();
+        app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+        app.run("form.edit_face", json!({"face": [10, 0, 10], "body": "Can", "freeform": true})).unwrap();
+        crate::forms_prototype::opened(&mut app);
+        let points = app.session.forms_prototype.as_ref().unwrap().control_positions();
+        // The points of each end in order round the axis, and the point below another.
+        let ring = |z: f64| {
+            let mut ids: Vec<usize> = (0..points.len()).filter(|&id| (points[id].z - z).abs() < 1e-9).collect();
+            ids.sort_by(|&a, &b| points[a].y.det_atan2(points[a].x).total_cmp(&points[b].y.det_atan2(points[b].x)));
+            ids
+        };
+        let (top, base) = (ring(20.0), ring(0.0));
+        assert_eq!((top.len(), base.len()), (8, 8));
+        let ctx = egui::Context::default();
+        let grown = |app: &mut SolveApp, from: &[usize], button: &str| {
+            app.forms_prototype.elements = from.iter().copied().map(Element::Vertex).collect();
+            app.forms_prototype.selected = from.iter().copied().collect();
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(
+                    &ctx,
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(260.0, 700.0))),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| super::super::panel::net_lines(app, ui),
+                );
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at(button).unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.forms_prototype.selected.clone()
+        };
+        let set = |ids: &[usize]| ids.iter().copied().collect::<BTreeSet<usize>>();
+        for k in 0..8 {
+            let one = [top[k]];
+            let (row, column) = (grown(&mut app, &one, "forms_select_row"), grown(&mut app, &one, "forms_select_column"));
+            let side = set(&[top[k], base[k]]);
+            assert!((row == set(&top) && column == side) || (row == side && column == set(&top)), "{k}: {row:?} {column:?}");
+            assert_eq!(grown(&mut app, &one, "forms_select_region"), set(&one), "one point has no region");
+            // A point of the top and one of the base two places on: the three lines from one to the
+            // other, on both ends, never the long way round.
+            let (next, last) = ((k + 1) % 8, (k + 2) % 8);
+            let block = grown(&mut app, &[top[k], base[last]], "forms_select_region");
+            assert_eq!(block, set(&[top[k], top[next], top[last], base[k], base[next], base[last]]), "{k}");
+        }
+    }
+
     fn click_topology(app: &mut SolveApp, ctx: &egui::Context, tool: &str) {
         let mut draw = |events| {
             let _ = crate::test_support::frame(
@@ -1104,7 +1160,7 @@ mod tests {
         let opened = draw(&mut app, Vec::new());
         assert!((opened.right() - closed.right()).abs() < 1.0, "opening Topology must keep the card's width");
         let actions: std::collections::BTreeMap<_, _> = crate::scenario::rects("forms_topology_").into_iter().collect();
-        assert_eq!(actions.len(), 17);
+        assert_eq!(actions.len(), 18);
         assert!(actions.values().all(|rect| rect.left() >= opened.right() - 1.0 && rect.right() <= 1600.0));
         let first_row = actions.values().next().unwrap().top();
         assert!(actions.values().any(|rect| (rect.top() - first_row).abs() > 1.0));

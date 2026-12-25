@@ -5904,3 +5904,245 @@ fn one_big_spline_edge_is_read_from_a_fresh_budget() {
     // Without a body budget the plain entry point reads no big net.
     assert!(planar_curves(&k, &r, &xy(), 1e-7, &mut 262_144usize).is_none());
 }
+
+/// The arc from `a` through `t` to `b`, counter-clockwise, turned `turn` radians about the origin.
+fn turned_arc(a: (f64, f64), t: (f64, f64), b: (f64, f64), turn: f64) -> Seg2 {
+    let (sn, cs) = det::sin_cos(turn);
+    let turned = |q: (f64, f64)| p(q.0 * cs - q.1 * sn, q.0 * sn + q.1 * cs);
+    let (a, t, b) = (turned(a), turned(t), turned(b));
+    // the centre of the circle through the three points, from `a`
+    let (u, v) = (t - a, b - a);
+    let (uu, vv) = (u.x * u.x + u.y * u.y, v.x * v.x + v.y * v.y);
+    let d = 2.0 * (u.x * v.y - u.y * v.x);
+    let c = a + p((v.y * uu - u.y * vv) / d, (u.x * vv - v.x * uu) / d);
+    let angle = |q: Point2| det::atan2(q.y - c.y, q.x - c.x);
+    let start = angle(a);
+    let mut sweep = angle(b) - start;
+    if sweep <= 0.0 {
+        sweep += TAU;
+    }
+    Seg2::Arc {
+        center: c,
+        radius: (a - c).length(),
+        start,
+        sweep,
+    }
+}
+
+/// Three arcs of radius about 9.3 that meet at about 6 degrees, turned `turn` radians.
+fn blunt_arcs(turn: f64) -> Region2 {
+    let (a, b, c) = ((8.598, 2.66), (-6.602, 6.116), (-1.996, -8.776));
+    Region2 {
+        outer: Loop2 {
+            segs: vec![
+                turned_arc(a, (1.936, 8.515), b, turn),
+                turned_arc(b, (-8.342, -2.58), c, turn),
+                turned_arc(c, (6.406, -5.934), a, turn),
+            ],
+        },
+        holes: Vec::new(),
+    }
+}
+
+/// The area those arcs enclose: the triangle of their ends, 105.220032 by the shoelace sum, and
+/// each arc's segment `r^2 (t - sin t) / 2` (`r` the circle through its three points, `t` twice
+/// the angle the chord leaves of a half turn at the middle point): 46.475387, 46.470453 and
+/// 46.478657.
+const BLUNT_AREA: f64 = 244.644_528_96;
+
+#[test]
+fn an_end_of_a_prism_of_arcs_meeting_bluntly_moves_however_it_is_turned() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+    use crate::mass::integrator::properties::brep_volume_default;
+
+    for degrees in [0.0, 10.0, 90.0, 180.0] {
+        for distance in [1.0, -1.0, 0.1, -0.1] {
+            let mut k = Kernel::default();
+            k.fixes.linear_sweep_arc_is_cylinder = true;
+            let turn = degrees * PI / 180.0;
+            let mut b = extrude_region(&mut k, &xy(), &blunt_arcs(turn), 0.0, 12.0).unwrap();
+            for (level, height) in [(12.0, 12.0 + distance), (0.0, 12.0 + distance)] {
+                let cap = only_face(&k, &mut b, Vec3::new(0.0, 0.0, level), 1e-6)
+                    .unwrap()
+                    .unwrap();
+                let mut made = prism_end_move(&mut k, &mut b, &[cap], distance)
+                    .unwrap()
+                    .unwrap();
+                let volume = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+                let want = BLUNT_AREA * height;
+                assert!(
+                    (volume - want).abs() < 1e-6 * want,
+                    "{degrees} degrees, {level} moved {distance}: {volume} against {want}"
+                );
+                assert_eq!(made.face_list().len(), 5);
+            }
+            // moved in by its whole height, the walls would vanish
+            let cap = only_face(&k, &mut b, Vec3::new(0.0, 0.0, 12.0), 1e-6)
+                .unwrap()
+                .unwrap();
+            let gone = prism_end_move(&mut k, &mut b, &[cap], -12.0).unwrap();
+            assert!(gone.is_none());
+        }
+    }
+}
+
+/// Only an end of a prism is taken: not where a wall leans to the end, nor where material stands
+/// over the face (a slot's floor).
+#[test]
+fn a_face_that_is_no_end_of_a_prism_is_not_moved_as_one() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+
+    // outlines in the xz plane, extruded 4 towards -y
+    let xz = Frame {
+        origin: [0.0; 3],
+        x_axis: [1.0, 0.0, 0.0],
+        y_axis: [0.0, 0.0, 1.0],
+    };
+    let outline = |corners: &[(f64, f64)]| Region2 {
+        outer: Loop2 {
+            segs: corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(a, b)| Seg2::Line {
+                    a: p(a.0, a.1),
+                    b: p(b.0, b.1),
+                })
+                .collect(),
+        },
+        holes: Vec::new(),
+    };
+    let leaning = outline(&[(0.0, 0.0), (10.0, 0.0), (8.0, 5.0), (2.0, 5.0)]);
+    let slotted = outline(&[
+        (0.0, 0.0),
+        (10.0, 0.0),
+        (10.0, 10.0),
+        (0.0, 10.0),
+        (0.0, 7.0),
+        (5.0, 7.0),
+        (5.0, 3.0),
+        (0.0, 3.0),
+    ]);
+    for (region, at) in [
+        (leaning, Vec3::new(5.0, -2.0, 5.0)),
+        (slotted, Vec3::new(2.5, -2.0, 3.0)),
+    ] {
+        let mut k = Kernel::default();
+        let mut b = extrude_region(&mut k, &xz, &region, 0.0, 4.0).unwrap();
+        let face = only_face(&k, &mut b, at, 1e-6).unwrap().unwrap();
+        for distance in [1.0, -1.0] {
+            let made = prism_end_move(&mut k, &mut b, &[face], distance).unwrap();
+            assert!(made.is_none(), "{at:?} moved {distance}");
+        }
+    }
+}
+
+/// A stop is the error, not an answer that the body is no prism.
+#[test]
+fn a_stopped_end_move_says_it_was_stopped() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+    use crate::{CancelToken, SolidError};
+
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let mut b = extrude_region(&mut k, &xy(), &blunt_arcs(0.0), 0.0, 12.0).unwrap();
+    let cap = only_face(&k, &mut b, Vec3::new(0.0, 0.0, 12.0), 1e-6)
+        .unwrap()
+        .unwrap();
+    let token = CancelToken::new();
+    token.cancel();
+    k.set_cancel_token(token);
+    let stopped = prism_end_move(&mut k, &mut b, &[cap], 1.0);
+    assert!(matches!(stopped, Err(SolidError::Cancelled { .. })));
+}
+
+/// A block 10 by 10, 1 high along y, whose far face is 4e-9 off along x. The proof takes it for a
+/// prism: its size is about 14.2, so the two walls may be out by 8e-10 of it, 1.1e-8, over the
+/// height. Moved by 1, the straight extrusion is 4e-9 off the walls continued; moved by 10000 it
+/// would be 4e-5 off, past the body's 1e-5.
+#[test]
+fn a_leaning_wall_is_not_extruded_far_past_its_proof() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::vector3d::Vec3;
+    use crate::mass::integrator::properties::brep_volume_default;
+    use crate::primitive::api_primitives::create_wedge;
+
+    let mut k = Kernel::default();
+    let mut b = create_wedge(
+        &mut k,
+        Vec3::new(0.0, 0.0, 0.0),
+        [10.0, 1.0, 10.0],
+        [4e-9, 10.0 + 4e-9],
+        [0.0, 10.0],
+    )
+    .unwrap();
+    let cap = only_face(&k, &mut b, Vec3::new(5.0, 1.0, 5.0), 1e-6)
+        .unwrap()
+        .unwrap();
+    let mut made = prism_end_move(&mut k, &mut b, &[cap], 1.0)
+        .unwrap()
+        .unwrap();
+    let volume = brep_volume_default(&k, &mut made, 1e-9).unwrap();
+    assert!((volume - 200.0).abs() < 1e-4, "{volume}");
+    let far = prism_end_move(&mut k, &mut b, &[cap], 10_000.0).unwrap();
+    assert!(far.is_none());
+}
+
+/// Two faces that share a reference attribute still share one after the move; a copy attribute on
+/// both stays one each.
+#[test]
+fn a_shared_attribute_stays_shared_when_an_end_moves() {
+    use super::end_move::prism_end_move;
+    use super::shell::only_face;
+    use crate::geom::attribute::{Attribute, AttributeValue, Behavior};
+    use crate::geom::vector3d::Vec3;
+    use solidcore_kernel::EntityRef;
+
+    let mut k = Kernel::default();
+    k.fixes.linear_sweep_arc_is_cylinder = true;
+    let mut b = extrude_region(&mut k, &xy(), &blunt_arcs(0.0), 0.0, 12.0).unwrap();
+    let cap = |b: &mut Brep, level: f64| {
+        only_face(&k, b, Vec3::new(0.0, 0.0, level), 1e-6)
+            .unwrap()
+            .unwrap()
+    };
+    let (bottom, top) = (cap(&mut b, 0.0), cap(&mut b, 12.0));
+    let held = b
+        .add_attribute(
+            EntityRef::Face(bottom),
+            Attribute::long(10_007, 5, Behavior::Reference),
+        )
+        .unwrap();
+    b.attach_attribute(EntityRef::Face(top), held).unwrap();
+    for f in [bottom, top] {
+        b.add_attribute(
+            EntityRef::Face(f),
+            Attribute::long(10_008, 6, Behavior::Copy),
+        )
+        .unwrap();
+    }
+    let made = prism_end_move(&mut k, &mut b, &[top], 1.0)
+        .unwrap()
+        .unwrap();
+    let carrying = |id: u64, value: i64| {
+        made.face_list()
+            .iter()
+            .flat_map(|&f| made.entity_attributes(EntityRef::Face(f)))
+            .filter(|(_, a)| a.attribute_id() == id)
+            .inspect(|(_, a)| assert_eq!(a.value(), &AttributeValue::Long(value)))
+            .map(|(h, _)| h)
+            .collect::<Vec<_>>()
+    };
+    let shared = carrying(10_007, 5);
+    assert_eq!(shared.len(), 2);
+    assert_eq!(shared.first(), shared.last());
+    let copied = carrying(10_008, 6);
+    assert_eq!(copied.len(), 2);
+    assert_ne!(copied.first(), copied.last());
+}

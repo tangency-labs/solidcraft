@@ -161,7 +161,7 @@ use crate::surface::torus::Torus;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::edgeuse::p3::{evaluate_binormal, BinormalOptions};
 use crate::topology::face::p2 as face_p2;
-use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
+use crate::topology::{edge, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, VertexId};
 use crate::topology::{vertex, VertexuseId};
 
 const OP: &str = "blend::fillet_solver::p1";
@@ -2596,6 +2596,34 @@ pub trait FilletSolverOps: AsFilletSolverOps {
         Ok(true)
     }
 
+    /// Whether this solver evaluates a variable-radius law (`VariableRadiusFs` only).
+    /// Constant-distance and other solvers inherit `false` so variable-radius extension pinch
+    /// guards never alter their path.
+    fn has_variable_radius_law(&self) -> bool {
+        false
+    }
+
+    /// Pure read-only evaluation of a variable-radius law at `tsect`, without mutating the
+    /// solver's offset surfaces. Implemented only by `VariableRadiusFs`; returns `Ok(None)`
+    /// for all other solvers.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from law evaluation.
+    fn law_radius_at(&mut self, _tsect: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
+    /// Minimum radius allowed on a curved-support extension at `tsect`, if capped above
+    /// tolerance.
+    ///
+    /// # Errors
+    ///
+    /// Cancellation or unported errors from law evaluation.
+    fn extension_radius_floor(&mut self, _tsect: &TsectPnt) -> Result<Option<f64>> {
+        Ok(None)
+    }
+
     /// `SetupOffsetExtension(pSurf, rDomain)` (virtual): the base is
     /// [`FilletSolver::setup_offset_extension`]. `SmSurfaceSurfaceFS` overrides it (unit
     /// `blend.fillet_standard_solver_p1`); a solver of that class implements this hook.
@@ -4119,6 +4147,42 @@ pub fn test_side_edge_convexity(
     Ok(false)
 }
 
+/// Not upstream (#38009): [`test_side_edge_convexity`] on one side of a sheet, `side`, a use of
+/// the face the rail lies on.
+///
+/// Upstream's test finds the material side of an edge as the one that is not in the infinite
+/// region. Both sides of a sheet are, so it asked both, and one of them is always convex. The
+/// fillet's own edge is judged on the side its ball rolls on, so a wall standing on that side
+/// (a hole's, beside a rounded outside edge) read as falling away from it, a cliff to patch
+/// over, where the ball runs into it and the wall is to be trimmed. Judged on the ball's side
+/// the two compare as they do on a solid. A side edge that is not on `side` is judged as
+/// upstream.
+///
+/// # Errors
+///
+/// Those of [`test_side_edge_convexity`].
+pub(crate) fn sheet_side_edge_convexity(
+    k: &Kernel,
+    b: &mut Brep,
+    side_edge: EdgeId,
+    side: FaceuseId,
+    is_tangential: bool,
+) -> Result<bool> {
+    for edge_use in edge::edgeuses(b, side_edge, None, None)? {
+        if eu::faceuse(b, edge_use)? == Some(side) {
+            return crate::topology::edgeuse::p2::is_convex_radial_sector(
+                k,
+                b,
+                edge_use,
+                10,
+                is_tangential,
+                0.0,
+            );
+        }
+    }
+    test_side_edge_convexity(k, b, side_edge, is_tangential)
+}
+
 /// `sm_FindNextGoodInterval(pCC, lStartSearch, rbFound, rlFoundIndex)`: the first
 /// interval from `start` whose interior is on a face or an edge.
 #[must_use]
@@ -4349,6 +4413,30 @@ mod tests {
         );
         assert_eq!(pseudo.geom(ids[1]).unwrap().deviations[0], 0.0);
         assert_eq!(pseudo.geom(ids[2]).unwrap().deviations[0], 0.0);
+    }
+
+    /// #38009: a box's edge is a quarter turn seen from inside (not convex) and three quarters
+    /// seen from outside (convex): the side asked decides, not whichever side is convex.
+    #[test]
+    fn a_side_edge_is_judged_on_the_side_asked() {
+        let mut k = Kernel::default();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
+                .unwrap();
+        let e = target.edges().ids().next().unwrap();
+        let outside_region = target.infinite_region();
+        let mut seen = [0, 0];
+        for edge_use in edge::edgeuses(&target, e, None, None).unwrap() {
+            let shell = eu::shell(&target, edge_use).unwrap().unwrap();
+            let outside = target.shell(shell).unwrap().region == outside_region;
+            let side = eu::faceuse(&target, edge_use).unwrap().unwrap();
+            assert_eq!(
+                sheet_side_edge_convexity(&k, &mut target, e, side, false).unwrap(),
+                outside
+            );
+            seen[usize::from(outside)] += 1;
+        }
+        assert_eq!(seen, [2, 2]);
     }
 
     #[test]

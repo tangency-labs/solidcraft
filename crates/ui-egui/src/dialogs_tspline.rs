@@ -466,6 +466,19 @@ pub(crate) fn open_menu(app: &mut SolveApp, at: egui::Pos2) -> bool {
     true
 }
 
+/// A right-click on a marker a drag moves: the drag's handle takes the press before the view does, so
+/// the marker's menu opens from here ([`open_menu`]), as in the fill's cage editor.
+pub(crate) fn marks_menu(app: &mut SolveApp, ui: &egui::Ui) {
+    let Some(at) = ui.input(|i| if i.pointer.secondary_clicked() { i.pointer.interact_pos() } else { None }) else { return };
+    if crate::mouse_gesture::took_press(app) || crate::select_other::holding(app) {
+        return;
+    }
+    // Not through a menu or a window that lies over the marker.
+    if ui.rect_contains_pointer(egui::Rect::from_center_size(at, egui::Vec2::splat(1.0))) {
+        open_menu(app, at);
+    }
+}
+
 /// The marker menu's row for an Opening: `corner` or `straight` makes the place a mark of that
 /// kind (a layout's turn or corner becomes one), `none` takes the mark away. The preview lays the
 /// rim out again; where it is refused, the marks go back ([`settle`]).

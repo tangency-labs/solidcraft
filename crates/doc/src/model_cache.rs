@@ -2724,7 +2724,9 @@ fn lost_records(lost: &[crate::LostProjection]) -> Json {
 
 /// The family every evaluated feature of `kind` names in its tag, for work no routed kernel
 /// operation marks, so a tag saved before it was named leaves it out (an empty tag holds under
-/// every later build): a sketch's solve; Delete Face's face removal; a sheet metal conversion,
+/// every later build): a sketch's solve; Delete Face's face removal; Parting Draft (whose flat-back
+/// path can accept already-tapered faces via `pull_side_facts` without calling `draft_faces` or
+/// splitting); a sheet metal conversion,
 /// which reads a modelled thread as a plain hole by deleting its faces; the surfaces, lofts,
 /// meshes and repairs made by operations the router did not mark before. The evaluation adds it to
 /// each such feature's tag, and a saved record of that kind whose tag leaves it out is not known
@@ -2746,6 +2748,7 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
     match kind {
         FeatureKind::Sketch { .. } => Some(Family::Sketch),
         FeatureKind::DeleteFace { .. }
+        | FeatureKind::PartingDraft { .. }
         | FeatureKind::SheetConvert { .. }
         | FeatureKind::SheetSurfaceConvert { .. }
         | FeatureKind::SheetRecognize { .. } => Some(Family::Offset),
@@ -2770,8 +2773,14 @@ pub(super) fn required_family(kind: &FeatureKind, vals: &BTreeMap<String, Value>
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
             Some(Family::Split)
         }
+        // Its cut lines are each edge's offset along the face (`kernel::inset_face`).
+        FeatureKind::SurfaceInset { .. } => Some(Family::Offset),
         // A join of many bodies (`union_apart`, `join_apart`) went round the router.
         FeatureKind::Combine { .. } => Some(Family::Boolean),
+        // The copies of a path pattern stand on the path: along a 3D sketch arc or spline they
+        // follow the curve itself (the make family's `make-3d-path-exact-curves` entry), and a
+        // pattern's copies are moved, not made, so no operation of the kernel tags them.
+        FeatureKind::Pattern { pattern: crate::PatternKind::Path { .. }, .. } => Some(Family::Make),
         // Surface Extend moves a face's edges out along its surface (`kernel::extend_surface`).
         FeatureKind::SurfaceOffset { .. }
         | FeatureKind::SurfaceMatch { .. }

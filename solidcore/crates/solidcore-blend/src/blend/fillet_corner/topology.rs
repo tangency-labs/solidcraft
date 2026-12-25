@@ -925,6 +925,7 @@ impl FilletCorner {
         let mut end_face = None;
         let mut extend_edge = None;
         let mut turned_back = [None, None];
+        let mut short_end = [None, None];
         let mut turned_back_past = 0.0_f64;
 
         for rail in 0..2 {
@@ -1020,12 +1021,14 @@ impl FilletCorner {
                         solver_rail,
                         side,
                         vertex,
+                        self.this_approx_tol_3d(),
                     ) {
-                        Ok(Some((tb, past))) => {
-                            if past > turned_back_past {
-                                turned_back_past = past;
+                        Ok(Some(end)) => {
+                            if end.past > turned_back_past {
+                                turned_back_past = end.past;
                             }
-                            Some(tb)
+                            *need(short_end.get_mut(rail), "side index")? = end.short;
+                            Some(end.turned)
                         }
                         // only Unported and a cancellation pass on: any other failure,
                         // `FaceTrimsUnavailable` from the classification included, declines
@@ -1075,6 +1078,7 @@ impl FilletCorner {
             end_face,
             extend_edge,
             turned_back,
+            short_end,
             turned_back_past,
         })
     }

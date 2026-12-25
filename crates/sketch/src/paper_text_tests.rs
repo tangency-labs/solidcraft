@@ -656,16 +656,26 @@ fn the_status_names_what_fell_back_and_looks_for_nothing() {
 
 #[test]
 fn hole_callout_symbols_are_searchable_paper_text_without_installed_fonts() {
-    let callout = "⌴ Ø12 ↧ 4\n⌵ Ø10 × 90°";
+    let callout = "⌴ ⌀12 ↧ 4\n⌵ ⌀10 × 90°";
     let style = TextStyle::default();
     let (runs, fonts) = mixed(paper_text_in(&[], callout, None, "", AT, 5.0, 0.0, &style).unwrap().unwrap());
     let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
     assert_eq!(symbols.embed, Embed::Subset);
-    assert_eq!(symbols.glyphs.len(), 3);
+    assert_eq!(symbols.glyphs.len(), 4);
     assert!(symbols.glyphs.values().all(|glyph| !glyph.outline.is_empty()));
     let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
-    assert_eq!(text, "⌴↧⌵");
+    assert_eq!(text, "⌴⌀↧⌵⌀");
     assert!(fonts.iter().any(|font| font.family == "Liberation Sans"));
+}
+
+#[test]
+fn diameter_needs_no_font_search_and_keeps_the_letter_o_with_stroke_distinct() {
+    let folder = Folder::new("diameter", &[]);
+    let (runs, fonts) = mixed(paper_text_now(&folder.dirs(), "Ø ⌀12", None, "", AT, 5.0, 0.0, &TextStyle::default()).unwrap().unwrap());
+    let symbols = fonts.iter().find(|font| font.postscript_name == "SolidCraftDrawingSymbols").unwrap();
+    let text: String = runs.iter().filter(|run| run.font == symbols.id).map(|run| run.text.as_str()).collect();
+    assert_eq!(text, "⌀");
+    assert_eq!(runs.iter().map(|run| run.text.as_str()).collect::<String>(), "Ø ⌀12");
 }
 
 /// No font folders, as in the browser: each script the web covers waits for its own font, is set by
@@ -1163,8 +1173,7 @@ fn a_long_right_to_left_run_splits_at_whole_clusters_without_moving_glyphs() {
     assert!(runs.iter().flat_map(|run| &run.clusters).any(|cluster| cluster.glyphs.len() > 1));
 }
 
-/// The marks dimensions and tolerances write that the built-in font has are set as its own glyphs,
-/// never its missing-glyph box: Ø ° ± ′ ″ × ≤ ≥ (#4890 B3b).
+/// The built-in font still sets the Ø in older notes and the marks ° ± ′ ″ × ≤ ≥ (#4890 B3b).
 #[test]
 fn dimension_marks_are_the_built_in_fonts_own_glyphs() {
     let (runs, font) = set("\u{d8}12 30\u{b0} \u{b1}0.1 5\u{2032} 7\u{2033} 2\u{d7} \u{2264} \u{2265}", &TextStyle::default());

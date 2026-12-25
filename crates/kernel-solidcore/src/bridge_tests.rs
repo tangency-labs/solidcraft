@@ -522,6 +522,78 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
 
+/// #38505's cylinders, both 10 high: radius 4 from z = 0, and radius 18 from `gap` above it,
+/// turned by `turn` about the axis (its rims' vertices with it).
+fn coaxial_cylinders(gap: f64, turn: f64) -> (Body, Body) {
+    let low = cylinder(Vec3::ZERO, Vec3::Z, 4.0, 10.0).unwrap();
+    let high = cylinder(Vec3::new(0.0, 0.0, 10.0 + gap), Vec3::Z, 18.0, 10.0).unwrap();
+    (low, crate::transform(&high, Vec3::ZERO, Vec3::ZERO, Vec3::Z, turn).unwrap())
+}
+
+/// The two rims of [`coaxial_cylinders`] blended at 41 stations (Blend Surface's own count) and
+/// stitched: its faces and its volume, checked closed.
+fn coaxial_blend(gap: f64, turn: f64, orders: [Continuity; 2]) -> (usize, f64) {
+    let (low, high) = coaxial_cylinders(gap, turn);
+    let (rim_low, rim_high) = ([Vec3::new(4.0, 0.0, 10.0)], [Vec3::new(18.0, 0.0, 10.0 + gap)]);
+    let (made, _) = blend_between(&low, &rim_low, &high, &rim_high, orders, [0.0, 0.0], None, None, 41, true)
+        .unwrap_or_else(|e| panic!("gap {gap}, turned {turn}, {orders:?}: {e}"));
+    assert!(!made.is_surface(), "gap {gap}, turned {turn}, {orders:?}: not closed");
+    (made.face_count(), made.volume_at(1e-6).unwrap())
+}
+
+/// Rims whose vertices stand at one angle pair vertex to vertex at any size: the second rim's
+/// stations start on its vertex itself, not a rounding error to one side of it (#38505).
+#[test]
+fn a_closed_rim_in_line_with_the_first_starts_on_its_own_vertex() {
+    for gap in [2.0, 5.0, 10.0, 20.0, 30.0] {
+        let (low, high) = coaxial_cylinders(gap, 0.0);
+        let line = |body: &Body, pick: Vec3| ChainLine::of(body, &chain(body, &[pick]).unwrap()).unwrap();
+        let low = line(&low, Vec3::new(4.0, 0.0, 10.0));
+        let high = line(&high, Vec3::new(18.0, 0.0, 10.0 + gap));
+        let paired = pair_with(&low.stations(41, 0.0, false).unwrap(), &high, None).unwrap();
+        assert_eq!(paired[0].p, high.samples[0].p, "gap {gap}: the blend's seam is off the rim's vertex");
+    }
+}
+
+/// #38505: a G0 blend between coaxial round rims is the cone between them, at every distance
+/// (5 was refused; 2, 10 and 20 were not), and whatever the angle between the rims' vertices.
+///
+/// Volume: pi 4^2 10 + pi 18^2 10 + pi gap / 3 (4^2 + 4 18 + 18^2) = 3400 pi + 412 pi gap / 3.
+/// The rims are cubics through 40 even steps of 2 pi / 40 round the circle, off it by at most
+/// R h^4 / 384 = 18 (0.15708)^4 / 384 = 2.9e-5 mm, so the blend holds within
+/// 2 pi 18 (2.9e-5) 20 = 0.066 mm3 of the cone's volume at the widest gap. The sliver between a
+/// cubic and its circle, at most 2 pi 18 (2.9e-5) = 0.0033 mm2, is in neither face: summed over
+/// the faces as flux of p / 3, with p at most 44 mm, it can leave out 0.049 mm3 more.
+#[test]
+fn a_blend_between_coaxial_round_rims_is_the_cone_between_them() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    for (gap, turn) in [(2.0, 0.0), (5.0, 0.0), (10.0, 0.0), (20.0, 0.0), (5.0, FRAC_PI_2), (5.0, 1.0)] {
+        let (faces, volume) = coaxial_blend(gap, turn, [Continuity::G0; 2]);
+        let want = 3400.0 * PI + 412.0 * PI * gap / 3.0;
+        assert_eq!(faces, 5, "gap {gap}, turned {turn}: two walls, two caps and the blend");
+        assert!((volume - want).abs() < 0.12, "gap {gap}, turned {turn}: volume {volume}, {want} by the frustum");
+    }
+}
+
+/// The same rims 5 apart joined G1: each cross-section leaves both walls straight along the axis.
+///
+/// Its Bezier has the control points (r, z) = (4, 10), (4, 10 + a), (18, 15 - a), (18, 15) with
+/// a = chord / 9, chord = sqrt(14^2 + 5^2). So r = 4 + 14 s with s = 3 v^2 - 2 v^3, and
+/// dz/dv = 3 a (1 - v)^2 + 6 (5 - 2 a) v (1 - v) + 3 a v^2. The integrals over v of dz, s dz and
+/// s^2 dz are 5, 5/2 and 5/3 + 4 a / 35, so the volume under the blend is
+/// pi (16 5 + 112 5/2 + 196 (5/3 + 4 a / 35)) = pi (360 + 980/3 + 22.4 a), and the two cylinders
+/// add 3400 pi. The cubic round the rims keeps within 2 pi 18 (2.9e-5) 5 = 0.017 mm3 of it, and
+/// the sliver beside it (as for the cone, p at most 31 mm) within 0.034 mm3 more.
+#[test]
+fn a_tangent_blend_between_coaxial_round_rims_holds_its_sections_volume() {
+    use std::f64::consts::PI;
+    let a = 221f64.sqrt() / 9.0;
+    let want = PI * (3400.0 + 360.0 + 980.0 / 3.0 + 22.4 * a);
+    let (faces, volume) = coaxial_blend(5.0, 0.0, [Continuity::G1; 2]);
+    assert_eq!(faces, 5);
+    assert!((volume - want).abs() < 0.06, "volume {volume}, {want} by its cross-section");
+}
+
 /// A block whose top outline has a 0.019 mm edge between two long ones (#35276): picking the two
 /// long edges only is refused with the two picks named, the gap measured and the edge between
 /// them pointed out; picking that edge too chains all three.
