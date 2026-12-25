@@ -7,7 +7,9 @@
 use cad_geom::linear_solve::{self, Bounds, Rest, Window};
 use thiserror::Error;
 
-use super::{ClosingDimension, ClosingRefusal, Equation, EquationKind, Limits, Range, Requirement, Study, StudyRefusal, Variable, row};
+use super::{
+    ClosingDimension, ClosingRefusal, Equation, EquationKind, Limits, Range, Requirement, Study, StudyRefusal, Variable, measure, row, shown,
+};
 
 /// Most values a variable may be chosen from.
 pub const MAX_CHOICES: usize = 1000;
@@ -108,11 +110,11 @@ pub struct Tolerance {
 pub enum SolveRefusal {
     #[error(transparent)]
     Study(#[from] StudyRefusal),
-    #[error("`solve`: the study has no such variable or closing dimension")]
+    #[error("the study has no such variable or measure")]
     NoSuchRow,
     #[error("{dimension}: `requirement` is needed to solve for a variable")]
     NoRequirement { dimension: String },
-    #[error("{dimension}: {variable} has the factor 0, so no setting can change the result")]
+    #[error("{dimension}: `{variable}` has the factor 0, so no setting can change the result")]
     Independent { variable: String, dimension: String },
     #[error("{dimension}: only a linear equation can be solved")]
     NotLinear { dimension: String },
@@ -189,17 +191,20 @@ pub fn solve(study: &Study, closing: usize, variable: usize, find: Find, adjust:
     super::check(study)?;
     let dimension = study.closing_dimensions.get(closing).ok_or(SolveRefusal::NoSuchRow)?;
     let solved = study.variables.get(variable).ok_or(SolveRefusal::NoSuchRow)?;
-    let variable_row = || row("variables", variable, &solved.name);
-    let dimension_row = || row("closing_dimensions", closing, &dimension.name);
+    let variable_row = || row(variable, &solved.name);
+    let dimension_row = || measure(closing, &dimension.name);
     let refused = |why| StudyRefusal::Closing { index: closing, name: dimension.name.clone(), why };
     let overflow = || SolveRefusal::Overflow { variable: variable_row() };
 
     let requirement = dimension.requirement.ok_or_else(|| SolveRefusal::NoRequirement { dimension: dimension_row() })?;
     let window = Window { min: requirement.min, max: requirement.max };
-    let whole = dimension.equation.closing(&study.variables).map_err(refused)?;
     let coefficients = coefficients(&dimension.equation, variable).ok_or_else(|| SolveRefusal::NotLinear { dimension: dimension_row() })?;
-    let own = whole.influences.iter().find(|i| i.variable == variable).filter(|_| !linear_solve::cancels(&coefficients));
-    let own = own.ok_or_else(|| SolveRefusal::Independent { variable: variable_row(), dimension: dimension_row() })?;
+    let independent = || SolveRefusal::Independent { variable: shown(&solved.name), dimension: dimension_row() };
+    if linear_solve::cancels(&coefficients) {
+        return Err(independent());
+    }
+    let whole = dimension.equation.closing(&study.variables).map_err(refused)?;
+    let own = whole.influences.iter().find(|i| i.variable == variable).ok_or_else(independent)?;
     let c = own.sensitivity;
 
     // What the requirement asks of the variable's size when it has these limits.

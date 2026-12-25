@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::tolerance_study::{StudyClosingInput, StudyVariableInput};
+use super::tolerance_study::{StudyDefinition, StudyRange, StudySides};
 
 /// What to find for the variable.
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -20,41 +20,22 @@ pub enum SolveFind {
     Tolerance,
 }
 
-/// The question.
-#[derive(Debug, Clone, Deserialize, JsonSchema)]
+/// `tolerance.study.solve`: one variable of a study, worked out from the requirement of a measure in
+/// the worst case. Nothing is changed.
+#[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-pub struct SolveInput {
+pub struct ToleranceSolveParams {
+    /// The study, as for `tolerance.study.evaluate`. A variable's `adjust` says which sizes it can be
+    /// given. Nothing is saved.
+    pub definition: StudyDefinition,
     /// What to find.
     pub find: SolveFind,
-    /// The name of the variable to solve for.
+    /// The id of the variable to solve for.
     pub variable: String,
-    /// The name of the closing dimension whose requirement counts. Default: the only one.
+    /// The id of the measure whose requirement counts; it needs a limit. The others play no part.
+    /// Default: the only one.
     #[serde(default)]
-    pub closing_dimension: Option<String>,
-}
-
-/// `tolerance.study.solve`: one variable of a study, worked out from the requirement of a closing
-/// dimension in the worst case. Nothing is changed.
-#[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields)]
-pub struct ToleranceSolveParams {
-    /// 1 to 256 input dimensions.
-    pub variables: Vec<StudyVariableInput>,
-    /// 1 to 64 closing dimensions. Only the one solved for plays a part, and it needs a requirement.
-    pub closing_dimensions: Vec<StudyClosingInput>,
-    /// The question.
-    pub solve: SolveInput,
-}
-
-/// A range of sizes in mm.
-#[derive(Debug, Clone, Copy, Serialize, JsonSchema)]
-pub struct SolveRange {
-    /// Smallest size. Absent when nothing limits it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub min: Option<f64>,
-    /// Largest size. Absent when nothing limits it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub max: Option<f64>,
+    pub measure: Option<String>,
 }
 
 /// One available size, for one setting.
@@ -64,10 +45,8 @@ pub struct SolveSettingChoice {
     pub size: f64,
     /// Whether it fits every assembly.
     pub works: bool,
-    /// The closing dimension's smallest value with it, in mm.
-    pub min: f64,
-    /// The closing dimension's largest value with it, in mm.
-    pub max: f64,
+    /// The measure's worst case with it.
+    pub worst_case: StudyRange,
     /// How far that passes the requirement, in mm, on its worse side. Absent when it works.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub misses_by: Option<f64>,
@@ -90,7 +69,7 @@ pub enum SolveAnswer {
     Setting {
         /// The sizes that fit every assembly, available or not. Absent when none does.
         #[serde(skip_serializing_if = "Option::is_none")]
-        sizes: Option<SolveRange>,
+        sizes: Option<StudySides>,
         /// The size to take, in mm: the available one that works and is nearest to the middle of
         /// `sizes`, or to its only end. Absent when none works.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -112,7 +91,7 @@ pub enum SolveAnswer {
         /// The sizes any one of which fits every assembly, so that nothing has to adjust. Absent
         /// when there is none.
         #[serde(skip_serializing_if = "Option::is_none")]
-        one_setting: Option<SolveRange>,
+        one_setting: Option<StudySides>,
         /// Low end of the shortest travel that is enough, in mm. Absent when one setting fits or
         /// no travel does.
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -138,7 +117,7 @@ pub enum SolveAnswer {
     Tolerance {
         /// The actual sizes the variable may have. Absent when there are none.
         #[serde(skip_serializing_if = "Option::is_none")]
-        sizes: Option<SolveRange>,
+        sizes: Option<StudySides>,
         /// The remaining width in mm. Absent when there is none or nothing limits it.
         #[serde(skip_serializing_if = "Option::is_none")]
         width: Option<f64>,
@@ -154,9 +133,11 @@ pub enum SolveAnswer {
 /// A variable behind the answer.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SolveDeciding {
-    /// Its name.
+    /// Its id.
     pub variable: String,
-    /// How far it moves the closing dimension from one of its limits to the other, in mm.
+    /// Its name.
+    pub name: String,
+    /// How far it moves the measure from one of its limits to the other, in mm.
     pub width: f64,
 }
 
@@ -170,17 +151,17 @@ pub struct ToleranceSolveReply {
     /// it is not wider.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub short_by: Option<f64>,
-    /// The variable solved for.
+    /// The id of the variable solved for.
     pub variable: String,
-    /// The closing dimension whose requirement counts.
-    pub closing_dimension: String,
+    /// Its name.
+    pub name: String,
+    /// The id of the measure whose requirement counts.
+    pub measure: String,
     /// The answer.
     pub answer: SolveAnswer,
     /// The variables whose tolerances decide the answer, the widest first.
     pub decided_by: Vec<SolveDeciding>,
-    /// The other variables of the equation that have an `adjust`. They stay at their nominal size.
+    /// The ids of the other variables of the equation that have an `adjust`. They stay at their
+    /// nominal size.
     pub kept_at_nominal: Vec<String>,
-    /// In the warn parameter-check mode: what the call's parameters got wrong.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub param_warnings: Vec<String>,
 }

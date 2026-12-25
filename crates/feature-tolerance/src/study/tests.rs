@@ -2,7 +2,10 @@ use super::*;
 
 fn study(variables: Vec<Variable>, coefficients: &[f64], requirement: Option<Requirement>) -> Study {
     let terms = coefficients.iter().enumerate().map(|(variable, &coefficient)| Term { variable, coefficient }).collect();
-    Study { variables, closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms }), requirement }] }
+    Study {
+        variables,
+        closing_dimensions: vec![ClosingDimension { name: "Gap".into(), equation: Equation::Linear(Linear { terms, constant: 0.0 }), requirement }],
+    }
 }
 
 fn housing_and_insert(housing: f64, insert: f64) -> Vec<Variable> {
@@ -75,31 +78,53 @@ fn a_refusal_names_the_row() {
     let said = |s: &Study| evaluate(s).unwrap_err().to_string();
     let mut s = study(variables(), &[1.0, -1.0], None);
     s.variables[1].name = "Housing".into();
-    assert_eq!(said(&s), "variables[1] (`Housing`): variables[0] has the same name");
+    assert_eq!(said(&s), "row 2 `Housing`: row 1 has the same name");
     s.variables[1].name = " ".into();
-    assert_eq!(said(&s), "variables[1]: `name` must not be empty");
+    assert_eq!(said(&s), "row 2: `name` must not be empty");
     s.variables[1] = Variable::new("Insert", f64::NAN, Limits::default());
-    assert_eq!(said(&s), "variables[1] (`Insert`): `nominal` must be finite");
+    assert_eq!(said(&s), "row 2 `Insert`: `nominal` must be finite");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.2, upper: 0.1 });
-    assert_eq!(said(&s), "variables[1] (`Insert`): the lower limit (0.2) must be <= the upper limit (0.1)");
+    assert_eq!(said(&s), "row 2 `Insert`: the lower limit (0.2) must be <= the upper limit (0.1)");
     s.variables[1] = Variable::new("Insert", 1.0, Limits { lower: 0.0, upper: f64::INFINITY });
-    assert_eq!(said(&s), "variables[1] (`Insert`): the limits must be finite");
+    assert_eq!(said(&s), "row 2 `Insert`: the limits must be finite");
     s.variables[1] = Variable::new("ä".repeat(MAX_NAME + 1), 1.0, Limits::default());
-    assert!(said(&s).ends_with("…`): `name` must have at most 200 characters"));
+    assert!(said(&s).ends_with("…`: `name` must have at most 200 characters"));
 
-    assert_eq!(said(&study(variables(), &[], None)), "closing_dimensions[0] (`Gap`): `terms` must contain at least 1 term");
-    assert_eq!(said(&study(variables(), &[1.0, 0.0], None)), "closing_dimensions[0] (`Gap`): terms[1]: `coefficient` must be finite and non-zero");
-    assert_eq!(said(&study(variables(), &[1.0, 1.0, 1.0], None)), "closing_dimensions[0] (`Gap`): terms[2]: the study has no such variable");
-    assert_eq!(said(&study(variables(), &[1e308, 1e308], None)), "closing_dimensions[0] (`Gap`): the values overflowed finite double precision");
+    assert_eq!(said(&study(variables(), &[], None)), "measure `Gap`: the equation must have at least 1 row");
+    assert_eq!(said(&study(variables(), &[1.0, 0.0], None)), "measure `Gap`: row 2: the factor must be finite and non-zero");
+    assert_eq!(said(&study(variables(), &[1.0, 1.0, 1.0], None)), "measure `Gap`: row 3: the variable is not defined in this study");
+    assert_eq!(said(&study(variables(), &[1e308, 1e308], None)), "measure `Gap`: the values overflowed finite double precision");
     let crossed = Requirement { min: Some(1.0), max: Some(0.5) };
-    assert_eq!(said(&study(variables(), &[1.0], Some(crossed))), "closing_dimensions[0] (`Gap`): `requirement`: `min` (1) must be <= `max` (0.5)");
+    assert_eq!(
+        said(&study(variables(), &[1.0], Some(crossed))),
+        "measure `Gap`: `requirement`: the lower limit (1) must be <= the upper limit (0.5)"
+    );
     assert_eq!(
         said(&study(variables(), &[1.0], Some(Requirement::default()))),
-        "closing_dimensions[0] (`Gap`): `requirement`: give `min`, `max` or both"
+        "measure `Gap`: `requirement`: give a lower limit, an upper limit or both"
     );
 
     let mut twice = study(variables(), &[1.0], None);
     twice.closing_dimensions.push(twice.closing_dimensions[0].clone());
-    assert_eq!(said(&twice), "closing_dimensions[1] (`Gap`): closing_dimensions[0] has the same name");
+    assert_eq!(said(&twice), "measure `Gap`: measure 1 has the same name");
     assert_eq!(said(&Study::default()), "`variables` must contain at least 1 variable");
+}
+
+/// Margins of the tracker's example against 0 to 1: -0.3 and -0.1. A limit reached has none left,
+/// a limit left open is not checked.
+#[test]
+fn checks_give_signed_margins() {
+    let at = |tolerance: f64, requirement: Requirement| {
+        let variables = vec![Variable::new("Housing", 30.0, Limits::symmetric(0.3)), Variable::new("Insert", 29.6, Limits::symmetric(tolerance))];
+        requirement.checks(&only(&study(variables, &[1.0, -1.0], None)).closing)
+    };
+    let both = Requirement { min: Some(0.0), max: Some(1.0) };
+    let [lower, upper] = at(0.4, both)[..] else { panic!() };
+    assert_eq!((lower.status, upper.status), (Status::Violated, Status::Violated));
+    assert!((lower.margin + 0.3).abs() < 1e-12 && (upper.margin + 0.1).abs() < 1e-12);
+    // ±0.1 on the insert: 0 to 0.8.
+    let [lower, upper] = at(0.1, both)[..] else { panic!() };
+    assert_eq!((lower.status, lower.margin, upper.status), (Status::AtLimit, 0.0, Status::Met));
+    assert!((upper.margin - 0.2).abs() < 1e-12);
+    assert_eq!(at(0.4, Requirement { min: None, max: Some(2.0) }).len(), 1);
 }

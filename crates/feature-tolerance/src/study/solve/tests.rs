@@ -7,7 +7,7 @@ fn study(variables: Vec<Variable>, coefficients: &[f64], min: Option<f64>, max: 
         variables,
         closing_dimensions: vec![ClosingDimension {
             name: "Play".into(),
-            equation: Equation::Linear(Linear { terms }),
+            equation: Equation::Linear(Linear { terms, constant: 0.0 }),
             requirement: Some(Requirement { min, max }),
         }],
     }
@@ -142,13 +142,13 @@ fn a_refusal_names_the_row() {
     let said = |s: &Study, variable: usize, adjust: Option<&Adjust>| solve(s, 0, variable, Find::Travel, adjust).unwrap_err().to_string();
     let mut s = less_part((0.5, 0.1), 0.0, 0.15, 0.35);
     s.variables.push(Variable::new("Lid", 1.0, Limits::default()));
-    let independent = "closing_dimensions[0] (`Play`): variables[2] (`Lid`) has the factor 0, so no setting can change the result";
+    let independent = "measure `Play`: `Lid` has the factor 0, so no setting can change the result";
     assert_eq!(said(&s, 2, None), independent);
     match &mut s.closing_dimensions[0].equation {
         Equation::Linear(linear) => linear.terms.extend([0.1, 0.2, -0.3].map(|coefficient| Term { variable: 2, coefficient })),
     }
     assert_eq!(said(&s, 2, None), independent);
-    assert_eq!(said(&s, 3, None), "`solve`: the study has no such variable or closing dimension");
+    assert_eq!(said(&s, 3, None), "the study has no such variable or measure");
 
     let steps = |from: f64, to: f64, step: f64| Adjust::Travel { from, to, step: Some(step) };
     for (adjust, why) in [
@@ -163,11 +163,11 @@ fn a_refusal_names_the_row() {
         (steps(-1e308, 1e308, 1.0), "at most 1000 sizes can be tried"),
         (steps(0.0, 1000.0, 1.0), "at most 1000 sizes can be tried"),
     ] {
-        assert_eq!(said(&s, 1, Some(&adjust)), format!("variables[1] (`Part`): `adjust`: {why}"));
+        assert_eq!(said(&s, 1, Some(&adjust)), format!("row 2 `Part`: `adjust`: {why}"));
     }
     assert_eq!(setting(&s, 1, Some(&steps(1.0, 1000.0, 1.0))).choices.len(), 1000);
     s.closing_dimensions[0].requirement = None;
-    assert_eq!(said(&s, 1, None), "closing_dimensions[0] (`Play`): `requirement` is needed to solve for a variable");
+    assert_eq!(said(&s, 1, None), "measure `Play`: `requirement` is needed to solve for a variable");
 }
 
 /// Every answer goes back into `evaluate`: it passes there, and a hair past it fails.
