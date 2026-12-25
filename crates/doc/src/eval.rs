@@ -19443,7 +19443,7 @@ fn is_pattern(doc: &Document, id: u64) -> bool {
 fn body_with_edge_on_another_copy(doc: &Document, st: &ModelState, name: &str, p: Vec3, with_ref: bool) -> Option<usize> {
     let on = |b: &ModelBody| {
         let moved = crate::name_lookup::edge_on_another_copy(b, name, p, with_ref, &[], &|id| is_pattern(doc, id));
-        matches!(moved, Some(crate::name_lookup::MovedCut::Chose(_)))
+        matches!(moved, Some(crate::name_lookup::MovedCut::Chose(_) | crate::name_lookup::MovedCut::MeetsOnly(Some(_))))
     };
     let mut hits = st.bodies.iter().enumerate().filter(|(_, b)| on(b)).map(|(i, _)| i);
     hits.next().filter(|_| hits.next().is_none())
@@ -19883,10 +19883,12 @@ fn replaced_blend_edge(
     let mut taken: Vec<usize> = found.iter().flatten().copied().collect();
     taken.extend_from_slice(replaced);
     let patterned = |id| is_pattern(doc, id);
+    let own_corner = || crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned);
     match crate::name_lookup::edge_on_another_copy(mb, name, p, saved.is_some(), &taken, &patterned) {
         Some(MovedCut::Chose(hit)) => Some(hit),
         Some(MovedCut::Taken) => None,
-        None => crate::naming::successor_edge(mb, name, p, saved?.dir, &taken, &patterned),
+        Some(MovedCut::MeetsOnly(hit)) => own_corner().or(hit),
+        None => own_corner(),
     }
 }
 

@@ -1252,6 +1252,53 @@ fn a_chamfer_on_a_slot_of_a_ring_does_not_move_to_the_slot_the_wall_still_meets(
     assert!((got - want).abs() < 1e-6, "{got} mm³, expected {want}");
 }
 
+/// A plate 120 x 80 x 5 (x from -60, y from -60) cut away below the line y = v + (a + b v) x, with a slot
+/// `width` wide and `deep` deep from y = -30 to -18 and the same slot turned `turn` degrees round the
+/// origin, and a fillet on the first slot's right side at `y`.
+fn ring_of_two_slots(v: f64, [a, b]: [f64; 2], [width, deep, turn, radius]: [f64; 4], y: f64) -> Session {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "v", "expression": format!("{v} mm")}));
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 5, "corner": [-60, -60, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "WallSketch"}));
+    let line = |x: f64| format!("v + ({a} + {b}*v/(1 mm))*({x} mm)");
+    run(&mut s, "sketch.line", json!({"points": [[-61, -200], [61, -200], [61, line(61.0)], [-61, line(-61.0)]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "WallSketch", "distance": 5, "operation": "cut", "name": "Wall"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SlotSketch"}));
+    let half = width / 2.0;
+    run(&mut s, "sketch.line", json!({"points": [[-half, -30], [half, -30], [half, -18], [-half, -18]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "SlotSketch", "distance": deep, "operation": "cut", "name": "Slot"}));
+    let ring =
+        json!({"features": ["Slot"], "axis": {"origin": [0, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": format!("{turn} deg"), "name": "Ring"});
+    run(&mut s, "solid.pattern.circular", ring);
+    run(&mut s, "solid.fillet", json!({"body": "Plate", "edges": [[half, y, deep / 2.0]], "radius": radius, "name": "Blend"}));
+    s
+}
+
+/// The same where the wall turns as it moves out (#39753): it leaves the picked slot and still meets the
+/// turned one, which it met before too, though not with the slant it has now. The fillet stays on the
+/// picked slot's own corner; it went to the other slot. The volumes are SolidCraft 0.72.0's, which has
+/// both right.
+#[test]
+fn a_fillet_on_a_slot_of_a_ring_stays_on_it_when_the_wall_turns_away() {
+    for (slant, slot, from, to, want) in [
+        ([0.112, -0.036], [3.03, 4.0, 23.9, 0.52], -27.64, -37.5, 28_559.235_353_381),
+        ([-0.094, -0.037], [4.35, 3.07, 21.5, 0.46], -26.47, -37.23, 29_094.991_802_553),
+    ] {
+        let [a, b] = slant;
+        let y = from + (a + b * from) * slot[0] / 2.0;
+        let mut s = ring_of_two_slots(from, slant, slot, y);
+        assert_eq!(error(&s, "Blend"), None, "{slot:?}");
+        change(&mut s, "v", &format!("{to} mm"));
+        assert_eq!(error(&s, "Blend"), None, "{slot:?}");
+        let got = volume_of(&s, "Plate");
+        assert!((got - want).abs() < 1e-6, "{slot:?}: {got} mm³, expected {want}");
+        let new = volume_of(&ring_of_two_slots(to, slant, slot, -30.0), "Plate");
+        assert!((got - new).abs() < 1e-6, "{slot:?}: {got} mm³, built new on the slot's corner {new}");
+    }
+}
+
 /// A bar of teeth cut on a slanted plane that follows the count: with one tooth more the pick lies
 /// straight over no edge of the cut. The valley beside the picked tooth is nearer than that tooth's own
 /// corner, so the chamfer asks for its edge again: it goes neither to the valley nor past it.

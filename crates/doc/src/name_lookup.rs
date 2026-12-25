@@ -1949,6 +1949,11 @@ pub(crate) enum MovedCut {
     Chose(EdgeHit),
     /// It chose another copy, whose edge another of the blend's references found: the reference is lost.
     Taken,
+    /// The one copy it meets now is another, turned round an axis, and it can meet no other. That does
+    /// not tell whether it met that copy before too: a wall that turns may leave the slot picked and
+    /// still meet the next one. So the picked copy's own corner comes first ([`successor_edge`]), and
+    /// this edge, `None` where another of the blend's references found it, only where there is none.
+    MeetsOnly(Option<EdgeHit>),
 }
 
 /// The edge a cut through one copy of a pattern makes on another copy now (#39363). A toothed
@@ -1968,7 +1973,8 @@ pub(crate) enum MovedCut {
 ///   onto stays where it was when one hole goes), and
 /// - the pick, carried straight onto the cut's surface as it is now, lies on exactly one such edge;
 ///   or, for a pick on none (copies turned round an axis), there is only one such edge, and the cut
-///   can meet no other copy (see [`cuts_one_copy`]). This second way needs `with_ref`: the pick was
+///   can meet no other copy (see [`cuts_one_copy`]): then only where the picked copy has no corner of
+///   its own to take ([`MovedCut::MeetsOnly`]). This second way needs `with_ref`: the pick was
 ///   saved with its place in the body. A recorded step can give a name with a point that never was on
 ///   the edge, and such a point off the cut does not show that the cut has moved.
 ///
@@ -1993,21 +1999,19 @@ pub(crate) fn edge_on_another_copy(
     if moved.is_empty() {
         return None;
     }
+    let hit = |edge: usize| {
+        let point = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten()?;
+        (!taken.contains(&edge)).then_some(EdgeHit { edge, point, verified: false, on_point: false })
+    };
     let mut under = moved.iter().filter(|(c, at)| solidcraft_kernel::edge_distance(&b.body, c.edge, *at).ok().flatten().is_some_and(|d| d <= reach));
-    let edge = match (under.next(), under.next()) {
-        (Some((c, _)), None) => Some(c.edge),
+    match (under.next(), under.next()) {
+        (Some((c, _)), None) => Some(hit(c.edge).map_or(MovedCut::Taken, MovedCut::Chose)),
         (None, _) => match (edges.as_slice(), moved.as_slice()) {
-            ([_], [(c, _)]) if with_ref && cuts_one_copy(b, c, near, reach) => Some(c.edge),
+            ([_], [(c, _)]) if with_ref && cuts_one_copy(b, c, near, reach) => Some(MovedCut::MeetsOnly(hit(c.edge))),
             _ => None,
         },
         _ => None,
-    };
-    let edge = edge?;
-    if taken.contains(&edge) {
-        return Some(MovedCut::Taken);
     }
-    let Some(point) = solidcraft_kernel::edge_middle(&b.body, edge).ok().flatten() else { return Some(MovedCut::Taken) };
-    Some(MovedCut::Chose(EdgeHit { edge, point, verified: false, on_point: false }))
 }
 
 /// The edges between another copy of one face of the lost edge name `wanted` (without its number)
