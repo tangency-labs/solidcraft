@@ -1998,6 +1998,124 @@ mod tests {
         assert!((v - want).abs() <= 1e-9 * want, "{v} {want}");
     }
 
+    /// Rib `i` of eleven round the z axis, 60 high and turned half round on the way: from radius 22
+    /// to a spline of 40 spans at 24, 0.14 to either side of its middle.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test places its input, within rounding"
+    )]
+    fn twisted_rib(i: u32) -> Body {
+        use crate::sweep::controlled::{sweep_controlled, ControlledSweep, Piece};
+        use crate::sweep::Curve;
+        use std::f64::consts::{PI, TAU};
+        let middle = TAU * f64::from(i) / 11.0;
+        let at = |radius: f64, off: f64| {
+            let (sin, cos) = (middle + off).sin_cos();
+            [radius * cos, radius * sin, 0.0]
+        };
+        let outer = (0..=42_u32).map(|j| {
+            let [x, y, z] = at(24.0, 0.14 * (f64::from(j) / 21.0 - 1.0));
+            [x, y, z, 1.0]
+        });
+        let knots = [0.0; 3]
+            .into_iter()
+            .chain((0..=40_u32).map(|j| f64::from(j) / 40.0))
+            .chain([1.0; 3]);
+        let profile = [
+            Curve::Nurbs {
+                degree: 3,
+                points: outer.collect(),
+                knots: knots.collect(),
+            },
+            Curve::Line {
+                start: at(24.0, 0.14),
+                end: at(22.0, 0.14),
+            },
+            // about the axis turned over, so back from +0.14 to -0.14
+            Curve::Arc {
+                center: [0.0; 3],
+                axis: [0.0, 0.0, -1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 22.0,
+                start: -(middle + 0.14),
+                end: 0.14 - middle,
+            },
+            Curve::Line {
+                start: at(22.0, -0.14),
+                end: at(24.0, -0.14),
+            },
+        ];
+        let path = [Piece::Line {
+            a: [0.0; 3],
+            b: [0.0, 0.0, 60.0],
+        }];
+        let laws = ControlledSweep {
+            twist: PI,
+            ..ControlledSweep::default()
+        };
+        sweep_controlled(&profile, [0.0, 0.0, 1.0], &path, &laws)
+            .unwrap()
+            .0
+    }
+
+    /// solidcraft#39018: eleven twisted ribs with a spline side, about 6 apart, every one's box
+    /// overlapping all the others'. Alone they are joined side by side; with a core of radius 23
+    /// that reaches 1 into each, the core takes one boolean with all of them together.
+    ///
+    /// The counts also say that the comparisons stay within the work a union may spend on them
+    /// (2^14 pairs of pieces for each body): a pair of ribs compared after it is used up would be
+    /// united by a boolean. Comparing every patch of one spline side with every patch of the other
+    /// used it up on the first pair of ribs: with 425 patches or more, as 425^2 is over 11 x 2^14.
+    /// (Expected from a model of the boxes, not measured in the kernel yet: 800 patches, 40 spans by
+    /// some 20 along the path; about 5000 pairs of pieces for two ribs beside each other, 550 or
+    /// fewer for any others, some 70000 for all 55 pairs of ribs, where the ribs alone may take
+    /// 11 x 2^14, or 180224.)
+    #[test]
+    fn twisted_ribs_with_spline_sides_take_one_boolean_with_their_core() {
+        use solidcore::kernel::WorkCounters;
+        use solidcore_record::brep::Surface;
+        all_fixes();
+        let ribs = || (0..11).map(twisted_rib);
+        let rib = twisted_rib(0);
+        let (record, _) = rib.to_record().unwrap();
+        let patches = record.faces.iter().map(|f| match &f.surface {
+            Surface::Spline {
+                u_knots, v_knots, ..
+            } => {
+                let spans = |knots: &[f64]| knots.windows(2).filter(|w| w[0] < w[1]).count();
+                spans(u_knots) * spans(v_knots)
+            }
+            _ => 0,
+        });
+        let patches = patches.max().unwrap();
+        assert!(patches >= 450, "a spline side of {patches} patches");
+        let one = rib.volume(1e-9).unwrap();
+
+        let counted = |bodies: &dyn Fn() -> Vec<Body>| {
+            let (operands, again) = (bodies(), bodies());
+            let (u, ran) = session::counted(WorkCounters::booleans, || union_all(operands));
+            let (_, beside) = session::counted(WorkCounters::apart_unions, || union_all(again));
+            (u.unwrap(), (ran, beside))
+        };
+        let (alone, counts) = counted(&|| ribs().collect());
+        assert_eq!(counts, (0, 10), "booleans, unions side by side");
+        assert_eq!(alone.solid_count().unwrap(), 11);
+        let v = alone.volume(1e-9).unwrap();
+        assert!((v - 11.0 * one).abs() <= 1e-8 * v, "{v}, 11 times {one}");
+
+        let core = || make_cylinder([0.0, 0.0, -1.0], 23.0, 62.0).unwrap();
+        let (whole, counts) = counted(&|| std::iter::once(core()).chain(ribs()).collect());
+        assert_eq!(counts, (1, 10), "booleans, unions side by side");
+        assert_eq!(whole.solid_count().unwrap(), 1);
+        assert_eq!(whole.check(CheckLevel::All).unwrap().failures, 0);
+        // every section of a rib is its profile turned, and the core holds the sector from 22 to 23
+        // of it, 0.28 wide
+        let inside = 0.14 * (23.0 * 23.0 - 22.0 * 22.0) * 60.0;
+        let want = std::f64::consts::PI * 529.0 * 62.0 + 11.0 * (one - inside);
+        let v = whole.volume(1e-9).unwrap();
+        assert!((v - want).abs() <= 1e-5 * want, "{v} {want}");
+    }
+
     /// Four fins whose inner ends overlap each other inside a hub (#15913's shape): no pair is
     /// apart, so every union is a boolean, as before. The pairwise booleans are the reference.
     #[test]

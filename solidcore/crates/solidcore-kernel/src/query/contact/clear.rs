@@ -7,15 +7,14 @@
 //!
 //! **The proof.** Every face of a body is cut into the pieces of
 //! [`crate::query::distance_bound`], each with a box that holds it, about one point common to all
-//! the bodies compared. A pair of pieces, one of each body, whose hulls are proved farther apart
-//! than the margin is done with; the larger piece of any other pair is cut in four, and a quarter
-//! proved off its face ([`super::piece_on_face`]) is dropped. When no pair is left, the two
-//! boundaries lie farther apart than the margin. A face starts as one box round all its pieces,
-//! halved until each holds one: a spline face can have thousands of pieces, too many to pair each
-//! with each. The solids then share nothing unless one lies
-//! inside the other, which a point of each shell classified in the other body tells
-//! ([`super::point_in`]). A body with a cavity is proved clear of nothing: another could lie in the
-//! cavity, where no region of its own is outside.
+//! the bodies compared. A face starts as one box round all its pieces, halved until each holds one:
+//! a spline face can have thousands of pieces, too many to pair each with each. A pair of boxes, one
+//! of each body, or of pieces' hulls, that is proved farther apart than the margin is done with; the
+//! larger of any other pair is halved, or a piece cut in four, and a quarter proved off its face
+//! ([`super::piece_on_face`]) is dropped. When no pair is left, the two boundaries lie farther apart
+//! than the margin. The solids then share nothing unless one lies inside the other, which a point of
+//! each shell classified in the other body tells ([`super::point_in`]). A body with a cavity is
+//! proved clear of nothing: another could lie in the cavity, where no region of its own is outside.
 //!
 //! No witness of a contact is looked for, unlike [`super::meets`]: a pair still open after
 //! [`DEEPEST`] cuts of both pieces ends the proof, which two bodies that touch reach in a few
