@@ -4957,6 +4957,17 @@ fn compare_picture(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -
     }
 }
 
+/// Run `read` on the file at `path`, which `b` has just written and confirmed. An app a server
+/// follows without `--allow-path` judges the write with its open design's folder, which this
+/// server does not know (`Backend::design_path`), so for this one read that file counts too
+/// (#39798). Its folder does not, and a server with `--allow-path` keeps to its own folders.
+pub(crate) fn reading_back<T>(b: &dyn Backend, path: &str, read: impl FnOnce() -> T) -> T {
+    match vfs::current_scope().filter(|s| !b.in_process() && s.follows_open_design()) {
+        Some(scope) => vfs::scoped(Some(scope.with_file_to_read(path)), read),
+        None => read(),
+    }
+}
+
 fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
     // Reject degree-valued FOV upfront with a clear radians suggestion instead of a generic camera failure.
     if let Some(fov) = a.get("camera").and_then(|c| c.get("fov")).and_then(Value::as_f64)
@@ -5063,7 +5074,12 @@ fn capture(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Valu
     } else {
         (render(b)?, "model")
     };
-    let read = vfs::read(&path, MAX_IMAGE_BYTES).map_err(|e| format!("{path}: {e} (is the app on another machine?)"));
+    let read = reading_back(b, &path, || vfs::read(&path, MAX_IMAGE_BYTES))
+        .map_err(|e| format!("{path}: {e} (is the app on another machine?)"))
+        // The path may name another file here than it does for an app on another machine.
+        .and_then(
+            |png| if png.starts_with(b"\x89PNG") { Ok(png) } else { Err(format!("{path}: not a PNG picture (is the app on another machine?)")) },
+        );
     if keep.is_none() {
         let _ = vfs::remove(&path);
     }

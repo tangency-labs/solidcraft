@@ -791,6 +791,23 @@ impl PathScope {
         self.with_design_root(dir)
     }
 
+    /// Also the one file at `path` (given in full), to read and never to write: a file the app
+    /// wrote for a bridged server and confirmed. Its folder does not join. Anything else (a
+    /// folder, a missing file, a relative path) adds nothing.
+    pub fn with_file_to_read(mut self, path: &str) -> PathScope {
+        if (cfg!(windows) && windows_refusal(path).is_some()) || !std::path::Path::new(path).is_absolute() {
+            return self;
+        }
+        if let Some(file) = canonical(std::path::Path::new(path))
+            && file.is_file()
+            && !self.contains(&file)
+        {
+            self.roots.push(file.clone());
+            self.read_only.push(file);
+        }
+        self
+    }
+
     fn with_design_root(mut self, dir: &std::path::Path) -> PathScope {
         if design_folder_refusal(dir).is_none()
             && let Some(d) = canonical(dir)
@@ -2891,6 +2908,34 @@ mod tests {
         assert!(err.contains("temporary folder"), "{err}");
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
+    }
+
+    /// #39798: a file added to read is read and never written, and nothing beside it is
+    /// reached; a folder, a missing file and a relative path add nothing.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_file_added_to_read_brings_nothing_else_into_reach() {
+        let root = tempfile::tempdir().unwrap();
+        let (mine, design) = (root.path().join("mine"), root.path().join("design"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&design).unwrap();
+        for name in ["shot.png", "beside.txt"] {
+            std::fs::write(design.join(name), b"keep").unwrap();
+        }
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::new([mine.clone()]).without_hidden();
+        let shot = text(&design.join("shot.png"));
+        super::scoped(Some(scope.clone().with_file_to_read(&shot)), || {
+            assert_eq!(super::read(&shot, 16).unwrap(), b"keep");
+            assert!(super::write(&shot, b"lost").is_err() && super::remove(&shot).is_err());
+            assert!(super::read(&text(&design.join("beside.txt")), 16).is_err());
+            super::write(&text(&mine.join("out.txt")), b"ok").unwrap();
+        });
+        assert_eq!(std::fs::read(design.join("shot.png")).unwrap(), b"keep");
+        for nothing in [text(&design), text(&design.join("missing.png")), "shot.png".into()] {
+            let same = scope.clone().with_file_to_read(&nothing);
+            assert!(same.check(&shot).is_err() && same.check(&text(&design.join("beside.txt"))).is_err(), "{nothing}");
+        }
     }
 
     /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,

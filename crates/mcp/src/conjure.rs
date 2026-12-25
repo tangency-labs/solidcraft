@@ -1185,7 +1185,7 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
             last_err = format!("export ({writer}) failed: {e}");
             continue;
         }
-        match roundtrip_verify_step(path, export_names.len(), pre_vol, posed_bbox, max_bytes) {
+        match crate::tools::reading_back(b, path, || roundtrip_verify_step(path, export_names.len(), pre_vol, posed_bbox, max_bytes)) {
             Ok(rt) => {
                 roundtrip_ok = Some(rt);
                 break;
@@ -1219,7 +1219,7 @@ pub(crate) fn finalize_part(b: &mut dyn Backend, a: &Map<String, Value>, opts: O
         );
     }
 
-    let file_bytes = vfs::read(path, 256 << 20).map(|bytes| bytes.len()).ok();
+    let file_bytes = crate::tools::reading_back(b, path, || vfs::read(path, 256 << 20)).map(|bytes| bytes.len()).ok();
     let pre_export = json!({
         "bodies": export_names,
         "volume_mm3": round3(pre_vol),

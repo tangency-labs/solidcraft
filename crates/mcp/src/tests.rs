@@ -4197,6 +4197,50 @@ fn bridged_screenshot_fit_fits_once_after_the_view() {
     }
 }
 
+/// #39798: a server without `--allow-path` follows the app's open design, whose folder only the
+/// app knows. A picture the app wrote there comes back instead of a refusal, while the folder does
+/// not become one of the server's own. A file that is not a picture is never handed over, and a
+/// server with `--allow-path` still refuses.
+#[test]
+fn a_bridged_screenshot_beside_the_open_design_comes_back() {
+    use solidcraft_engine::io::vfs;
+    let dir = tempfile::tempdir().unwrap();
+    let (design, other) = (dir.path().join("design"), dir.path().join("other"));
+    std::fs::create_dir_all(&design).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let shot = design.join("shot.png").to_string_lossy().to_string();
+    let text = design.join("notes.png").to_string_lossy().to_string();
+    let beside = design.join("beside.txt").to_string_lossy().to_string();
+    std::fs::write(&beside, "private").unwrap();
+    let (addr, _) = scripted_app(|req| match req["method"].as_str() {
+        Some("ui.screenshot" | "ui.render") => {
+            let path = req["params"]["path"].as_str().unwrap();
+            std::fs::write(path, if path.ends_with("notes.png") { &b"private"[..] } else { b"\x89PNG" }).unwrap();
+            json!({"ok": true, "result": {"path": path, "width": 64, "height": 48}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+    let mut remote = crate::Remote::connect_with_token(&addr, Some("0123456789abcdef0123456789abcdef")).unwrap();
+    let mut shoot = |scope: vfs::PathScope, path: &str, source: &str| {
+        vfs::scoped(Some(scope), || {
+            let reply = crate::tools::call_tool(&mut remote, "screenshot", &json!({"path": path, "source": source}));
+            assert!(vfs::read(&beside, 100).is_err(), "the design's folder did not join");
+            assert!(vfs::read(path, 100).is_err(), "the file counts for the one read only");
+            reply
+        })
+    };
+    let follows = || crate::agent_scope_with(None, []);
+    for source in ["window", "model"] {
+        let reply = shoot(follows(), &shot, source);
+        assert_ne!(reply["isError"], true, "{source}: {reply}");
+        assert!(reply["content"].as_array().unwrap().iter().any(|c| c["type"] == "image"), "{source}: {reply}");
+    }
+    let reply = shoot(follows(), &text, "model");
+    assert!(reply["isError"] == true && reply.to_string().contains("not a PNG picture"), "{reply}");
+    let reply = shoot(crate::agent_scope_with(None, [other]), &shot, "model");
+    assert!(reply["isError"] == true && reply.to_string().contains("outside the folders this agent may use"), "{reply}");
+}
+
 /// #1677: a hidden window gives no picture. With no `source`, a model render comes back and says
 /// it is one (`fallback`); asked for the window, the tool says why there is none, at once.
 #[test]
