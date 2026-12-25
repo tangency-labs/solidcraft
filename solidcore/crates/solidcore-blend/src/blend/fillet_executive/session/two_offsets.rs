@@ -1271,8 +1271,12 @@ impl FilletSession<'_> {
         Ok(())
     }
 
-    /// The refusal of a chamfer of `edge` that `face` beside it is in the way of.
-    fn larger_than_face(&mut self, edge: EdgeId, face: crate::topology::FaceId) -> SolidError {
+    /// The refusal of a chamfer of `edge`, with the face in the way where known.
+    fn larger_than_face(
+        &mut self,
+        edge: EdgeId,
+        face: Option<crate::topology::FaceId>,
+    ) -> SolidError {
         use crate::blend::fillet_executive::NoRoomReason;
         use crate::error::blend::BlendFailure;
 
@@ -1285,12 +1289,44 @@ impl FilletSession<'_> {
             Some("Fillet Error: the chamfer's line would run through a face beside its edge"),
         );
         error.no_room = Some(NoRoomReason::RailLeavesFace);
-        error.side_face = Some(object(EntityRef::Face(face)));
+        error.side_face = face.map(|f| object(EntityRef::Face(f)));
         SolidError::blend_at(
             OP_ALONG,
             BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
             EntityRef::Edge(edge),
         )
+    }
+
+    /// No section at the requested angle. The fit is a scale of the first
+    /// distance alone, with the usual margin below the open limit.
+    fn refuse_angle<T>(
+        &mut self,
+        edge: EdgeId,
+        uses: [EdgeuseId; 2],
+        wedge: f64,
+        bends: [f64; 2],
+        distance: f64,
+        angle: f64,
+    ) -> Result<T> {
+        let (limit, on) = chamfer_section::angle_limit(wedge, bends, distance, angle)?;
+        let target = &*self.objects.target;
+        let face = match on {
+            Some(i) => eu1::face(target, value(OP_ALONG, &uses, i)?)?,
+            None => None,
+        };
+        let fit = limit - FOLD_MARGIN * edge::tolerance(target, edge)?;
+        if fit > 0.0 {
+            self.executive.note_fit_radius(
+                fit / distance,
+                Some(FilletObject::Topology(
+                    FilletBody::Target,
+                    EntityRef::Edge(edge),
+                )),
+                crate::blend::fillet_executive::FitKind::Scale,
+            );
+            self.executive.fit_open_limit = limit / distance;
+        }
+        Err(self.larger_than_face(edge, face))
     }
 
     /// The offsets, in the order of the edge uses `uses`, of knife edge `id`'s chamfer of
@@ -1335,7 +1371,7 @@ impl FilletSession<'_> {
             if !reaches {
                 let face =
                     eu1::face(target, own)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
-                return Err(self.larger_than_face(id, face));
+                return Err(self.larger_than_face(id, Some(face)));
             }
         }
         match chamfer_section::knife(bends, d)? {
@@ -1680,7 +1716,8 @@ impl FilletSession<'_> {
     /// faces' curves from the edge), sizes or setbacks that are not finite and positive, or
     /// normal offsets that overflow;
     /// [`BlendFailure::NoRoom`](crate::error::blend::BlendFailure::NoRoom) at the edge for a
-    /// knife edge's distance with no foot on its face;
+    /// knife edge's distance with no foot on its face or a distance and angle that do
+    /// not fit the exact section;
     /// [`BlendRefusal::ChamferAngleTooLarge`] for an angle past the wedge's room;
     /// [`BlendFailure::SizeBelowResolution`](crate::error::blend::BlendFailure::SizeBelowResolution)
     /// at the edge for a setback (a distance, or one computed from an angle or a chord at
@@ -2342,14 +2379,6 @@ impl FilletSession<'_> {
                         } else {
                             bends
                         };
-                        // No chamfer of these sizes on the exact section (the angle's line
-                        // misses the other face, the distances fold on the faces' curves, the
-                        // chord does not fit, the offsets' setbacks on the straight section
-                        // fold at this wedge), so the size is measured on the straight section:
-                        // the exact section refuses a chamfer the straight section builds only
-                        // where a face is in the way of the one asked
-                        // (`chamfer_section::blocked_by`) and the one built would land on that
-                        // face all the same, at another size than the one asked.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
                                 let r = if on_second {
@@ -2374,6 +2403,16 @@ impl FilletSession<'_> {
                                 return Err(size_invalid(id));
                             }
                             chamfer_section::Section::NoChamfer(_) => {
+                                // A fixed angle leaves the first foot along one ray. Where
+                                // it misses even the continued support, crossing a trim or
+                                // seam cannot help. Straight offsets would move the foot.
+                                if let ChamferSize::DistanceAngle { distance, angle } = size {
+                                    let uses = if on_second { [u1, u0] } else { [u0, u1] };
+                                    return self
+                                        .refuse_angle(id, uses, wedge, bends, distance, angle);
+                                }
+                                // For distances keep the straight section unless its foot
+                                // lands on the very face that blocks the requested chamfer.
                                 let landing = chamfer_section::blocked_by(wedge, bends, size)
                                     .zip(asked.offsets().ok())
                                     .and_then(|(on, r)| {
@@ -2392,7 +2431,7 @@ impl FilletSession<'_> {
                                     if let Some(face) =
                                         face_reaches(k, target, uses, middle, bend, along)?
                                     {
-                                        return Err(self.larger_than_face(id, face));
+                                        return Err(self.larger_than_face(id, Some(face)));
                                     }
                                 }
                                 None

@@ -16,8 +16,8 @@
 //!
 //! Sizes with no chamfer on that section (an angle's line that misses the other face, distances
 //! whose feet leave the wedge, a chord longer than the faces allow, offsets whose setbacks on the
-//! straight section fold at the wedge) are not an error: [`Section::NoChamfer`] says so, and
-//! the caller measures the size on the straight section instead.
+//! straight section fold at the wedge) give [`Section::NoChamfer`]. For a fixed angle the
+//! distance that fits is then limited by the same section ([`angle_limit`]).
 //!
 //! A cone's section square to an edge is no circle, and it changes along the edge as the cone
 //! narrows. Beside a flat its two distances are measured on that section itself, at the one
@@ -344,6 +344,32 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
     Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
 }
 
+/// The open limit on the distance at a fixed angle, given a distance the exact section
+/// refused. Bisect the section alone, keeping the angle at the moving foot. A tangent
+/// ray, a missing foot and a fold can each end the branch that starts at the edge.
+/// Keep the failing end to identify the support in the way at the limit.
+pub(crate) fn angle_limit(
+    wedge: f64,
+    kappa: [f64; 2],
+    distance: f64,
+    angle: f64,
+) -> Result<(f64, Option<usize>)> {
+    let size = |distance| ChamferSize::DistanceAngle { distance, angle };
+    let (mut lo, mut hi) = (0.0, distance);
+    // Allow for a request many orders of magnitude larger than the circles.
+    for _ in 0..100 {
+        let mid = lo + 0.5 * (hi - lo);
+        if mid == lo || mid == hi {
+            break;
+        }
+        match offsets(wedge, kappa, size(mid))? {
+            Section::Fits(_) => lo = mid,
+            Section::NoChamfer(_) => hi = mid,
+        }
+    }
+    Ok((lo, blocked_by(wedge, kappa, size(hi))))
+}
+
 /// The offsets of a knife edge's chamfer of distances `[d_1, d_2]` (the first along support 1),
 /// whose faces are tangent along the edge and fold back on each other (no wedge), each bending
 /// towards the other by `kappa` (1/length, per support; they differ, or the faces would not
@@ -650,6 +676,27 @@ mod tests {
         for kappa in [[0.0, -ring], [0.0, 0.0]] {
             let size = distances([7.0, 7.0]);
             assert_eq!(blocked_by(wedge, kappa, size), None);
+        }
+    }
+
+    /// Two bars of radii a and b with centres 5 apart. At the last possible foot
+    /// the chamfer is tangent to b. Its normal projects the first radius to
+    /// a cos(angle) and the line of centres to b - a cos(angle). The turn from
+    /// the original radius to that foot therefore follows from two cosines.
+    #[test]
+    fn a_chamfer_between_bars_is_limited_by_the_tangent_to_the_other_bar() {
+        let angle = crate::math::PI / 4.0;
+        let wedge = det::acos(-0.2);
+        for (a, b) in [(2.0, 5.0), (5.0, 2.0)] {
+            let bends = [-1.0 / a, -1.0 / b];
+            let start = det::acos((b * b - a * a - 25.0) / (10.0 * a));
+            let turn = start - angle - det::acos((b - a * det::cos(angle)) / 5.0);
+            let tangent = 2.0 * a * det::sin(0.5 * turn);
+            for distance in [4.8, 4.1, 3.0] {
+                let (limit, side) = angle_limit(wedge, bends, distance, angle).unwrap();
+                assert!(close(limit, tangent), "{a} first: {limit} vs {tangent}");
+                assert_eq!(side, Some(1));
+            }
         }
     }
 
