@@ -21,8 +21,10 @@ fn chamfered_slot(s: &mut Session, turned: bool) {
 }
 
 /// #35655: SolidCraft 0.70.0 saved `chamfered-slot-over-seam-0.70.0.sc` from the design above, the
-/// slot over the seam. Its chamfer took 435.722 off the slotted cup, where it took 459.140 off the
-/// same cup with the slot a quarter turn from the seam.
+/// slot over the seam. Its chamfer took 435.722 off the slotted cup (31216.184), where it took
+/// 459.140 off the same cup with the slot a quarter turn from the seam. Now it takes 387.887 off
+/// there. That change is not the seam's: since #38206 a chamfer between a cone and a flat measures
+/// its distance on the cone.
 ///
 /// The design opens as saved, the rebuild says it came out differently, and Undo shows the chamfer
 /// the turned slot has.
@@ -36,7 +38,7 @@ fn a_chamfered_slot_over_a_cups_seam_saved_by_0_70_0_opens_as_saved_and_says_it_
     let mut turned = Session::default();
     chamfered_slot(&mut turned, true);
     let want = volume(&mut turned);
-    assert!((saved - want - 23.418).abs() < 1e-3, "the slot off the seam: {want}");
+    assert!((want - saved - 47.835).abs() < 1e-3, "the slot off the seam: {want}");
     let mut fresh = Session::default();
     chamfered_slot(&mut fresh, false);
     near(&mut fresh, want, "built here");
