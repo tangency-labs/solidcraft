@@ -93,7 +93,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{ExtendRefusal, PastCorner};
 use solidcore_ops::measure::Toward;
-use solidcore_ops::ruled_strip::{Reach, Refused, far_tolerance, ruling_angle};
+use solidcore_ops::ruled_strip::{Look, Reach, Refused, far_tolerance, ruling_angle};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self};
 use solidcraft_smlib::trim::{Continuation, Measure};
@@ -3002,8 +3002,9 @@ fn flat_target(tool: &SplitTool) -> Option<(Vec3, Vec3)> {
 /// How far from `p` along the unit `along` the plane through a point with a normal lies: 0 where
 /// it is behind, or never met.
 fn run_to(p: Vec3, along: Vec3, (point, normal): (Vec3, Vec3)) -> f64 {
-    let run = (point - p).dot(normal) / along.dot(normal);
-    if run.is_finite() && run > 0.0 { run } else { 0.0 }
+    let [p, along, point, normal] = [p, along, point, normal].map(|v| [v.x, v.y, v.z]);
+    let run = solidcore_ops::lines::plane_crossing(p, along, point, normal);
+    run.filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0)
 }
 
 /// Refuses a law strip off edges between two faces (picked by `at`) that would lie on a face of
@@ -3052,8 +3053,8 @@ fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>, length
         }
         reach /= 2.0;
     }
-    let clear = PROBE_CLEARANCE * tol;
-    if on_the_body && crate::surface_ruled::copies_a_face(body, at, &law_rulings(angle, first, face)?, length, clear, [first, tol])? {
+    let look = Look { clear: PROBE_CLEARANCE * tol, within: tol, reach: first, tol };
+    if on_the_body && crate::surface_ruled::copies_a_face(body, at, &law_rulings(angle, first, face)?, length, look)? {
         return Err(KernelError::Invalid(
             "the Angle strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
         ));
@@ -5621,6 +5622,25 @@ mod tests {
                 assert!(has_vertex(&out, Vec3::new(20.0, 20.0, z), 1e-6));
             }
         }
+    }
+
+    /// Up a wall of one spline face, 20 tall, that is flat (y = 20) but for a smooth bump from
+    /// z = 4.4 to 6, 0.67 high: 16 long the strip leaves the wall at the bump, between the points
+    /// 2 apart it is read at, and is built, 20 × 16 = 320. 4 long it is a copy of the flat part.
+    #[test]
+    fn a_law_strip_up_a_wall_with_a_bump_is_built() {
+        let knots: Vec<f64> = [0.0; 3].into_iter().chain((0..=50).map(|k| f64::from(k) * 0.4)).chain([20.0; 3]).collect();
+        let rows = (0..knots.len() - 4).map(|i| [if i == 14 { 21.0 } else { 20.0 }, (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0]);
+        let points: Vec<Vec3> = rows.flat_map(|[y, z]| [Vec3::new(0.0, y, z), Vec3::new(20.0, y, z)]).collect();
+        let s = NurbsSurface::new([1, 3], [vec![0.0, 0.0, 1.0, 1.0], knots], &points, &vec![1.0; points.len()]).unwrap();
+        let b = sewn_up(&floor(&FLOOR), &crate::surfaces::tensor_sheet(&s).unwrap());
+        let on_floor = Vec3::new(10.0, 10.0, 0.0);
+        let f = crate::surfaces::picked_face(&b, on_floor).unwrap();
+        let deg = 90.0 * b.face_normal_at(f, on_floor).unwrap().unwrap().z.signum();
+        let up = |d: f64| extend_surface_noted(&b, &[Vec3::new(10.0, 20.0, 0.0)], &law_from(deg, ExtendLimit::Distance(d), Some(on_floor)));
+        let (out, _) = up(16.0).unwrap();
+        assert!(rel(area(&out), 320.0) < 1e-9, "{}", area(&out));
+        assert!(on_the_body(up(4.0)));
     }
 
     /// The reported box at a hundredth and a hundred times its size, and 25 m from the origin:

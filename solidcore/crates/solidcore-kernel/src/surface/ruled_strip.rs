@@ -15,11 +15,19 @@
 //!   halved ([`crate::nurbs::knots::span_midpoints`]), at most [`MAX_HALVINGS`] times.
 //! - A straight strip whose corners leave no length along its edge ([`cut_away`]).
 //! - A copy: a strip whose rulings lie on a face beside its edge wherever they are beside it
-//!   ([`ruling_on_face`]).
+//!   ([`ruling_copies_face`]: read at points of a ruling by [`ruling_on_face`], and proved
+//!   between them).
+//! - The face a strip leaves: along a chain, the one that carries on from the edge before it
+//!   ([`nearest_normal`]); its directions are made unit by [`unit_direction`].
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 
+use crate::eval::vec::VecExt;
 use crate::geom::vector3d::Vec3;
+
+mod face;
+
+pub use face::{ruling_copies_face, Look, MOST_READS};
 
 /// The largest law-extension angle (radians, either way): a right angle, where the strip stands
 /// along the surface's normal (a perpendicular extension). An angle past it within
@@ -149,6 +157,25 @@ pub fn cut_away(step: Vec3, direction: Vec3, eps: f64) -> bool {
     step.dot(direction) <= eps
 }
 
+/// `v` made unit, for a strip's fixed direction or the direction its angle is measured from.
+/// `None` where it has no length, or one that is not finite.
+#[must_use]
+pub fn unit_direction(v: Vec3) -> Option<Vec3> {
+    v.normalized().filter(|u| VecExt::is_finite(*u))
+}
+
+/// Which of `normals`, the unit normals of the faces beside an edge at its vertex, is nearest
+/// `want`, that of the face the strip before it leaves there: the last of equal ones, a face with
+/// no normal behind every other. `None` for no faces.
+#[must_use]
+pub fn nearest_normal(want: Vec3, normals: impl Iterator<Item = Option<Vec3>>) -> Option<usize> {
+    normals
+        .map(|n| n.map_or(f64::NEG_INFINITY, |n| n.dot(want)))
+        .enumerate()
+        .max_by(|(_, a), (_, b)| a.total_cmp(b))
+        .map(|(k, _)| k)
+}
+
 /// How many equal steps of the length asked for [`ruling_on_face`] reads a face at.
 pub const LOOK_STEPS: usize = 8;
 
@@ -180,10 +207,10 @@ impl FaceBeside {
     }
 }
 
-/// Whether a ruling lies on a face beside the edge it leaves, wherever it is beside that face up
-/// to `length` from the edge. `at(s)` reads the face at the ruling's point `s` out, `Ok(None)`
-/// where the point is not beside it (past its end, over a hole in it). `Some(false)`: the ruling
-/// leaves the face; `Some(true)`: it does not; `None`: no point read is beside the face.
+/// Whether a ruling lies on a face beside the edge it leaves, at points of it up to `length` from
+/// the edge. `at(s)` reads the face at the ruling's point `s` out, `Ok(None)` where the point is
+/// not beside it (past its end, over a hole in it). `Some(false)`: the ruling leaves the face;
+/// `Some(true)`: no point read shows it leaving; `None`: no point read is beside the face.
 ///
 /// It leaves the face where the face bends or turns away from it by more than `tol` within
 /// `reach`, to second order at a point read, or where such a point is off the face by more than
@@ -193,9 +220,9 @@ impl FaceBeside {
 /// cone and a sphere: along a line their equations are polynomials of degree 2 at most, so a line
 /// that touches one with no slope and no curvature there lies on it whole. A torus or a spline
 /// can touch a line closer than that and leave it later, so it is read again at [`LOOK_STEPS`]
-/// steps of `length` and at halvings of the first ([`LOOK_HALVINGS`]). Those are samples: a face
-/// that leaves the ruling and comes back between them is not caught. At `length` itself only the
-/// height counts, since the face may start to bend right there.
+/// steps of `length` and at halvings of the first ([`LOOK_HALVINGS`]). Those are samples: what
+/// lies between them is [`ruling_copies_face`]'s to prove. At `length` itself only the height
+/// counts, since the face may start to bend right there.
 ///
 /// # Errors
 /// Those of `at`.
@@ -322,6 +349,35 @@ mod tests {
         };
         assert_eq!(look(15.0, cubic), Some(false));
         assert_eq!(look(0.02, cubic), Some(true));
+    }
+
+    /// A direction is made unit whatever its length; none, or one not finite, has no unit.
+    #[test]
+    fn a_direction_is_made_unit() {
+        let unit = unit_direction(Vec3::new(3.0, 0.0, -4.0)).unwrap();
+        assert!((unit - Vec3::new(0.6, 0.0, -0.8)).length() < 1e-15);
+        for none in [
+            Vec3::ZERO,
+            Vec3::new(f64::NAN, 1.0, 0.0),
+            Vec3::new(f64::INFINITY, 0.0, 0.0),
+        ] {
+            assert_eq!(unit_direction(none), None, "{none:?}");
+        }
+    }
+
+    /// The nearest of the normals wins, the last of two alike; a face with none only where no
+    /// other has one.
+    #[test]
+    fn the_nearest_normal_is_carried_on() {
+        let up = Vec3::new(0.0, 0.0, 1.0);
+        let (level, tilted) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.8));
+        let nearest = |n: &[Option<Vec3>]| nearest_normal(up, n.iter().copied());
+        assert_eq!(nearest(&[Some(level), Some(tilted)]), Some(1));
+        assert_eq!(nearest(&[Some(tilted), Some(level), Some(-up)]), Some(0));
+        assert_eq!(nearest(&[Some(tilted), Some(tilted)]), Some(1));
+        assert_eq!(nearest(&[Some(-up), None]), Some(0));
+        assert_eq!(nearest(&[None]), Some(0));
+        assert_eq!(nearest(&[]), None);
     }
 
     #[test]

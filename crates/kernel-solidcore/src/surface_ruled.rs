@@ -25,6 +25,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::{BTreeSet, HashMap};
 
 use solidcore_ops::eval_surface::ExactSurface;
+use solidcore_ops::ruled_strip::{Look, ruling_copies_face};
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::bspline::{CurveN, HPoint, NurbsSurface};
@@ -188,7 +189,7 @@ fn beside(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Beside> {
         return Err(KernelError::Invalid("pick the edges of a chain".into()));
     }
     let unit =
-        |v: Vec3, what: &str| v.normalized().filter(|u| u.is_finite()).ok_or_else(|| KernelError::Invalid(format!("the {what} has no length")));
+        |v: Vec3, what: &str| solidcore_ops::ruled_strip::unit_direction(v).ok_or_else(|| KernelError::Invalid(format!("the {what} has no length")));
     let mode = match r.mode {
         RuledMode::Angle { angle, reference } => {
             if !(angle.is_finite() && angle.abs() <= std::f64::consts::TAU) {
@@ -255,10 +256,7 @@ fn beside(body: &Body, at: &[Vec3], r: &Ruled) -> Result<Beside> {
                 let (face, _) = around.get(k)?.get(chosen.get(k).copied().flatten()?)?;
                 let want = normal(*face, *p)?;
                 let list = around.get(j)?;
-                (0..list.len()).max_by(|a, b| {
-                    let dot = |k: &usize| list.get(*k).and_then(|(i, _)| normal(*i, *p)).map_or(f64::NEG_INFINITY, |nn| nn.dot(want));
-                    dot(a).total_cmp(&dot(b))
-                })
+                solidcore_ops::ruled_strip::nearest_normal(want, list.iter().map(|(i, _)| normal(*i, *p)))
             });
             if let (Some(k), Some(slot)) = (pick, chosen.get_mut(j)) {
                 *slot = Some(k);
@@ -298,19 +296,11 @@ fn rulings_on<'a>(bases: &'a [CurveN<4>], sides: &[Sides], surfaces: &'a [Option
 const FOLLOWED: usize = 8;
 
 /// Whether the ruled surface of `r` is, on one of the edges `at` picks, a copy of the face across
-/// that edge from the one its rulings leave: none of the rulings followed ([`FOLLOWED`], evenly
-/// along the edge) leaves that face where it is beside it
-/// ([`solidcore_ops::ruled_strip::ruling_on_face`], which says what `clear`, `reach` and `tol`
-/// are). Nothing is built. `length` gives how far the ruling from a point in a direction is
-/// followed; `r.distance` is not used.
-pub(crate) fn copies_a_face(
-    body: &Body,
-    at: &[Vec3],
-    r: &Ruled,
-    length: impl Fn(Vec3, Vec3) -> f64,
-    clear: f64,
-    [reach, tol]: [f64; 2],
-) -> Result<bool> {
+/// that edge from the one its rulings leave: each of the rulings followed ([`FOLLOWED`], evenly
+/// along the edge) lies on that face wherever it is beside it, read as `look` says
+/// ([`solidcore_ops::ruled_strip::ruling_copies_face`]). Nothing is built. `length` gives how far
+/// the ruling from a point in a direction is followed; `r.distance` is not used.
+pub(crate) fn copies_a_face(body: &Body, at: &[Vec3], r: &Ruled, length: impl Fn(Vec3, Vec3) -> f64, look: Look) -> Result<bool> {
     let Beside { mode, surfaces, bases, sides, .. } = beside(body, at, r)?;
     let field = Field { mode, flip: r.flip, distance: r.distance };
     'edges: for (rulings, s) in rulings_on(&bases, &sides, &surfaces, &field)?.iter().zip(&sides) {
@@ -319,8 +309,8 @@ pub(crate) fn copies_a_face(
         let mut copies = false;
         for k in 0..FOLLOWED {
             let (p, _, _, along) = rulings.at((k as f64 + 0.5) / FOLLOWED as f64)?;
-            let read = |out: f64| face_beside(body, across, surface, p + along * out, along, tol);
-            match solidcore_ops::ruled_strip::ruling_on_face(clear, length(p, along), [reach, tol], read)? {
+            let on_face = |foot: Vec3| -> Result<bool> { Ok(body.point_lies_on_face(across, foot, look.within)?.is_some()) };
+            match ruling_copies_face(surface, [p, along], length(p, along), &look, on_face)? {
                 Some(false) => continue 'edges,
                 Some(true) => copies = true,
                 None => {}
@@ -331,32 +321,6 @@ pub(crate) fn copies_a_face(
         }
     }
     Ok(false)
-}
-
-/// Face `f` of `body` (its surface `surface`) beside the point `q` of a ruling running along the
-/// unit `along`: read where `q` drops square onto the surface, when that foot is on the face as it
-/// is trimmed, within `tol`. `None` where it is not, or the surface has no normal there.
-fn face_beside(
-    body: &Body,
-    f: usize,
-    surface: &ExactSurface,
-    q: Vec3,
-    along: Vec3,
-    tol: f64,
-) -> Result<Option<solidcore_ops::ruled_strip::FaceBeside>> {
-    let read = || {
-        let uv = surface.project(q, None, f64::INFINITY)?;
-        surface.is_foot(uv, q, tol)?.then_some(())?;
-        let (foot, su, sv) = surface.derivs(uv[0], uv[1])?;
-        let normal = su.cross(sv).normalized()?;
-        let slope = along.dot(normal);
-        // 0 where it can't be read, or the ruling runs along the normal: height and slope still count.
-        let bend = |t: Vec3| solidcore_ops::eval_surface::normal_section(&surface.partials(uv[0], uv[1])?, normal, t);
-        let curvature = (along - normal * slope).normalized().and_then(bend).map_or(0.0, |s| s.curvature);
-        Some((foot, solidcore_ops::ruled_strip::FaceBeside { height: (q - foot).dot(normal), slope, curvature }))
-    };
-    let Some((foot, face)) = read() else { return Ok(None) };
-    Ok(body.point_lies_on_face(f, foot, tol)?.map(|_| face))
 }
 
 /// The chain picked by `at`, each edge's rulings read, and its strips with their far edges (the
