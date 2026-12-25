@@ -247,3 +247,59 @@ fn a_box_cut_by_a_side_that_rises_before_it_dips_is_not_refused() {
     });
     assert!(volume.as_ref().is_ok_and(|v| (v - 140.061494380979).abs() < 2e-6), "{volume:?}");
 }
+
+/// #37415: a plate whose lower side waves through the box's top at a clear angle, joined to the box
+/// and cut by it. Each came out with one rise or dip of the side lost, 0.0085 and 0.138 mm³ too large:
+/// the body was held against a side's dips only where the side met the face all but flush. Right or
+/// refused, but not wrong. The volumes are the integrals of the splines.
+#[test]
+fn a_side_that_waves_through_a_face_loses_no_rise_without_a_word() {
+    let (joined, cut) = solidcraft_kernel::rigor::following_designs(|| {
+        let joined = combined(&[
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-25.093478921666794, -12.18145253815144, 11.594475900296132], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "S"}),
+            ),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0.0, -0.0057408791216837715], [1.0, -0.023821768560421532], [2.0, 0.04509216778846635], [3.0, -0.041496292835053517], [4.0, -0.04285168493442146], [5.0, 0.03925342518757956], [6.0, 0.046318485421873654], [7.0, -0.009699926855520277], [8.0, -0.029245016184441953], [9.0, 0.03435581802565861], [10.0, 0.03020745376145144], [11.0, 0.043206799708380414]], "degree": 5, "knots": [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 7.0, 7.0, 7.0, 7.0, 7.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.0057408791216837715], [0, 3], [11.0, 3], [11.0, 0.043206799708380414]], "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 2.0, "operation": "new", "body_name": "Plate"})),
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-24.887216421165686, -12.235974935557843, 10.617499396449652], "x_dir": [0.9445348952283061, -0.2496736284915601, 0.21334692623028606], "y_dir": [0.2555574545637114, 0.9667938701796348, 0.0]}, "name": "Q"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [-1, -5], "p1": [12.0, 0]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Q", "distance": 4.0, "operation": "new", "body_name": "Box"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "join"})),
+        ]);
+        let cut = combined(&[
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-21.49761449122316, -23.08609714303607, 36.216787353168996], "x_dir": [0.7203982595586294, -0.27807663972911373, 0.6353736932403343], "y_dir": [0.3601073650578569, 0.932910866927322, 0.0]}, "name": "S"}),
+            ),
+            (
+                "sketch.spline.control_knots",
+                json!({"points": [[0.0, -0.02377789510795435], [1.0, -0.0069699291551383324], [2.0, 0.0010783636743662353], [3.0, -0.02731993848773706], [4.0, 0.009627787428355863], [5.0, 0.04681911169128769], [6.0, 0.020195415932098254], [7.0, 0.012146601385989463], [8.0, -0.038820206962766], [9.0, 0.029285503223196382], [10.0, 0.007337382797547601], [11.0, -0.041917516959769474], [12.0, -0.024931985877128506]], "degree": 3, "knots": [0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 10.0, 10.0, 10.0]}),
+            ),
+            ("sketch.line", json!({"points": [[0.0, -0.02377789510795435], [0, 3], [12.0, 3], [12.0, -0.024931985877128506]], "infer": false})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "S", "distance": 8.0, "operation": "new", "body_name": "Plate"})),
+            (
+                "sketch.create",
+                json!({"plane": {"origin": [-20.904867468239505, -23.314899889535926, 35.44458254229423], "x_dir": [0.7203982595586294, -0.27807663972911373, 0.6353736932403343], "y_dir": [0.3601073650578569, 0.932910866927322, 0.0]}, "name": "Q"}),
+            ),
+            ("sketch.rectangle.two_point", json!({"p0": [-1, -5], "p1": [13.0, 0]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Q", "distance": 10.0, "operation": "new", "body_name": "Box"})),
+            ("solid.combine", json!({"target": "Plate", "tools": ["Box"], "operation": "cut"})),
+        ]);
+        (joined, cut)
+    });
+    for (volume, want) in [(joined, 325.7410388840242), (cut, 287.2782756878351)] {
+        assert!(volume.as_ref().map_or(true, |v| (v - want).abs() < 2e-5), "{volume:?} for {want}");
+    }
+}

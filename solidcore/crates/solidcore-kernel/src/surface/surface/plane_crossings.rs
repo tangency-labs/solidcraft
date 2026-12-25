@@ -330,20 +330,16 @@ fn dips_of(excursions: &[Excursion], tolerance: f64) -> Vec<Dip> {
         .collect()
 }
 
-/// How far, as a sine, a curve's direction may stand off a plane it meets for the two to run
-/// flush there ([`flush_dips`]).
-const FLUSH: f64 = 0.01;
-
 /// The points where `curve`, whose control points are `nurb`'s, is farthest from the plane through
-/// `origin` with unit normal `normal` between its meetings with it, where it runs flush with the
-/// plane at one of them and lies on both sides of it (not upstream, #37415). Whatever the solves
-/// find of such a curve, the body made is to hold these points on the right side. None for any
-/// other curve.
+/// `origin` with unit normal `normal` between its meetings with it, where it lies on both sides of
+/// it (not upstream, #37415). Whatever the solves find of such a curve, the body made is to hold
+/// these points on the right side: also where it crosses the plane at a clear angle, as a rise
+/// between two such crossings can be lost too. None for any other curve.
 ///
 /// # Errors
 ///
 /// Those of the curve's evaluation.
-pub(crate) fn flush_dips(
+pub(crate) fn dips_through(
     k: &Kernel,
     curve: &Curve,
     nurb: &NlCurve,
@@ -357,17 +353,6 @@ pub(crate) fn flush_dips(
     let Some(at) = meetings(nurb, &interval, origin, normal) else {
         return Ok(Vec::new());
     };
-    let mut flush = false;
-    for &t in &at {
-        let ders = curve.evaluate(k, t, 1, true, true)?;
-        // (a direction that vanishes tells nothing, and counts as flush)
-        flush |= ders
-            .get(1)
-            .is_some_and(|d| normal.dot(*d).abs() <= FLUSH * d.length());
-    }
-    if !flush {
-        return Ok(Vec::new());
-    }
     let excursions = excursions(k, curve, &interval, at, (origin, normal), tolerance)?;
     let above = excursions.iter().any(|e| e.far > 0.0);
     let below = excursions.iter().any(|e| e.far < 0.0);
@@ -414,6 +399,36 @@ mod tests {
         .iter()
         .map(|c| c.t)
         .collect()
+    }
+
+    /// #37415: a curve that goes through the plane has the farthest point of each stretch between its
+    /// crossings noted, however steeply it crosses; one that stays on one side has none.
+    #[test]
+    fn the_dips_of_a_curve_are_noted_however_steeply_it_crosses() {
+        let noted = |heights: &[f64; 4]| {
+            let k = Kernel::default();
+            let cpts = (0_u32..)
+                .zip(heights)
+                .map(|(i, &y)| CPoint::new(f64::from(i), y, 0.0, 1.0))
+                .collect();
+            let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+            let nurb = NlCurve::new(cpts, 3, knots).expect("curve");
+            let curve = Curve::from(BSplineCurve::from_nurb(nurb.clone(), 3, false));
+            let plane = (Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+            let dips = dips_through(&k, &curve, &nurb, plane, 5e-6).expect("dips");
+            dips.iter().map(|d| d.at[1]).collect::<Vec<_>>()
+        };
+        for steep in [0.001, 0.1, 1.0] {
+            // y = 3 h t (1 - t) (1 - 2 t), farthest from the plane at t = (3 -+ sqrt 3) / 6, where it
+            // is h / (2 sqrt 3)
+            let far = steep / (2.0 * 3.0_f64.sqrt());
+            let dips = noted(&[0.0, steep, -steep, 0.0]);
+            assert!(
+                matches!(dips[..], [a, b] if (a - far).abs() < 1e-3 * far && (b + far).abs() < 1e-3 * far),
+                "{steep}: {dips:?}"
+            );
+            assert!(noted(&[0.0, steep, steep, 0.0]).is_empty());
+        }
     }
 
     /// #36862: a clean crossing is given; one whose rise the bodies' tolerance hides is not; and

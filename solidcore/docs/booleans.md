@@ -1138,7 +1138,9 @@ What the port does today:
   the edge (`edge_along_face.rs`, "One dip"), and where a curve's two ends disagree whether it runs
   in a face, a point between them decides. All of this is tried first
   (`AddedCrossings::further`, `solidcore-ops/src/session.rs`): where the body made does not stand,
-  or is wrong at a dip, the operation is done again without it (#37415).
+  or is wrong at a dip, the operation is done again without it (#37415). The body is held against
+  the dips and rises of every side that goes through the flat, however steeply it crosses
+  (`dips_through`): a rise between two clear crossings can be lost too.
 - **Circles a hair less than tangent.** Two coplanar circles that overlap past touching by δ
   cross at two points `2√(2δ r1 r2 / (r1 ± r2))` apart (`2√(rδ)` for equal radii from
   outside), far beyond δ, while the circles stay within δ of each other between them; each

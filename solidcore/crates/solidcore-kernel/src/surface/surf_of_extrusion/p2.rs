@@ -121,7 +121,7 @@ use crate::surface::surface::p2::{
 };
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::plane_crossings::{
-    crossings_left_out, flush_dips, on_plane_within, Crossing,
+    crossings_left_out, dips_through, on_plane_within, Crossing,
 };
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::surface::volume::Volume;
@@ -657,13 +657,13 @@ impl SurfOfExtrusion {
     }
 
     /// Notes the points where `gen`, this extrusion's generator, dips through `plane`, a plane
-    /// along the extrusion that it runs flush with ([`flush_dips`]), for the body made to be held
+    /// along the extrusion ([`dips_through`]), for the body made to be held
     /// against ([`Self::between_ends`]). None where the operation takes no further crossings.
     ///
     /// # Errors
     ///
     /// Those of the generator's evaluation.
-    fn note_flush_dips(&self, k: &Kernel, gen: &Curve, plane: &Plane, tol: f64) -> Result<()> {
+    fn note_dips_through(&self, k: &Kernel, gen: &Curve, plane: &Plane, tol: f64) -> Result<()> {
         let readings = k.contact_readings();
         let nurb = match gen.kind() {
             CurveKind::BSpline(b) if readings.adds_further() => b.gw_nurb(),
@@ -674,7 +674,7 @@ impl SurfOfExtrusion {
         };
         let position = plane.position();
         let at = (position.origin(), position.z_axis());
-        let dips = flush_dips(k, gen, nurb, at, tol)?;
+        let dips = dips_through(k, gen, nurb, at, tol)?;
         readings.crossings().note_dips(&self.between_ends(&dips));
         Ok(())
     }
@@ -1265,7 +1265,7 @@ impl SurfOfExtrusion {
                     )
                 })
                 .collect();
-            self.note_flush_dips(k, gen, plane, tol)?;
+            self.note_dips_through(k, gen, plane, tol)?;
             // Not upstream (#37415): a range the profile leaves is cut down to what lies on the
             // plane. It proves no patch, and the general intersection it was left to lost the
             // crossings the analysis had found.
