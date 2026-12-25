@@ -1247,8 +1247,13 @@ What the port does today:
   read: a ball of radius 12 less a cylinder of radius 11.999985 whose wall is split at the ball's
   middle lost the ring, and a rod with a split wall 1.5e-5 clear of its hole was refused. The
   zones are lowered for that gap first (`distinct_smooth_circles`), as they are for two rims in
-  one plane. The same holds for a torus's own seam beside a ball, whose cut out of the ball ran out
-  of steps at 1.05e-5.
+  one plane. The gap is the least the wall comes near the circle: where the two axes lie a hair
+  apart it is less that offset, and it allows for rounding at the wall's size, not only the
+  circle's. The zones are lowered where a point of the circle lies in the wall's face, asked once
+  in each piece the circle is cut in by its quarters and by the face's vertices, so that a wall
+  kept over a narrow sector counts; a wall that dips to the circle between two of its vertices
+  can still be passed over. The same holds for a torus's own seam beside a ball, whose cut out of
+  the ball ran out of steps at 1.05e-5.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
