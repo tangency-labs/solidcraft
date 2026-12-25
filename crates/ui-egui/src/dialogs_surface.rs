@@ -235,8 +235,8 @@ crate::dialog_descriptor::dialog_descriptors! {
                 face_normal: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
-            /// `outer` and `full` are the Outer boundary row's three choices ([`UNTRIM_OUTER`]):
-            /// neither, `outer` alone, or both for the full turn (`outer: "full"`).
+            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit and
+            /// sent only while `outer` is on ([`untrim_rows`]).
             Untrim {
                 holes: usize,
                 outer: bool,
@@ -1063,40 +1063,18 @@ pub(crate) fn rows(
     enter
 }
 
-/// What Untrim does with the outer boundary: left as it is, put back to the surface's natural
-/// bounds, or (faces that turn round an axis only) all the way round.
-const UNTRIM_OUTER: [&str; 3] = ["ui.untrim_outer_keep", "ui.untrim_outer_restore", "ui.untrim_outer_full"];
-
-/// Untrim's rows. The full turn is offered on a face that turns round an axis, the only ones it
-/// changes, and stays in the list while it is the choice.
+/// Untrim's rows. Full turn goes with Restore outer boundary, which it takes all the way round, on
+/// a face that turns round an axis, the only ones it changes. Turned on, it stays shown for any
+/// face, so it can be turned off. It is the last row, so that none moves when it comes or goes.
 pub(crate) fn untrim_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut Surf, inputs: &[SelInput]) -> bool {
     let Surf::Untrim { holes, outer, in_place, full } = k else { return false };
-    let mut enter = render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
-    let before = match (*outer, *full) {
-        (false, _) => 0,
-        (true, false) => 1,
-        (true, true) => 2,
-    };
-    let mut boundary = before;
-    let [keep, restore, _] = UNTRIM_OUTER;
-    let two = [keep, restore];
-    let choices: &[&str] = if before == 2 || turns_round(&app.session, items(inputs, 0)) { &UNTRIM_OUTER } else { &two };
-    enter |= render(
-        host,
-        [Field::section(
-            "untrim_options",
-            "Options",
-            true,
-            vec![
-                Field::choice("outer", "ui.untrim_outer", &mut boundary, choices).with_help(tr!("ui.untrim_outer_tip")),
-                Field::toggle("in_place", "In place (surfaces)", in_place),
-            ],
-        )],
-    );
-    if boundary != before {
-        (*outer, *full) = (boundary > 0, boundary == 2);
+    let enter = render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
+    let offers_full = *outer && (*full || turns_round(&app.session, items(inputs, 0)));
+    let mut options = vec![Field::toggle("outer", "Restore outer boundary", outer), Field::toggle("in_place", "In place (surfaces)", in_place)];
+    if offers_full {
+        options.push(Field::toggle("full", "ui.untrim_outer_full", full).with_help(tr!("ui.untrim_outer_full_tip")));
     }
-    enter
+    enter | render(host, [Field::section("untrim_options", "Options", true, options)])
 }
 
 /// Whether a picked face is held as a cylinder, cone, sphere or torus: Untrim takes those all the
@@ -2195,6 +2173,14 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
         }
+        // Hidden for one face alone, Corners and the tolerance neither stop it nor change what the
+        // feature has saved: a redefine that names neither keeps them.
+        if let Surf::Offset { chain, .. } = k
+            && !offset_joins(*chain, inputs)
+        {
+            m.remove("corners");
+            m.remove("tolerance");
+        }
     }
     if matches!(k, Surf::SplitFace { .. }) {
         let picks = items(inputs, 0)
@@ -2646,7 +2632,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
             // Edges an Unstitch opens come back in the box, where they are shown on their body
-            // (kept in its frame, as its faces are). When that body is not there to pick them on,
+            // (kept in its frame, as its faces are). When one of them is not there to pick any more,
             // the body stands in the box and they are sent back unchanged while it stays the one
             // picked and no faces are picked in their place.
             let mut opened = None;

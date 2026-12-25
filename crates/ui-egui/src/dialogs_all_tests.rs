@@ -1105,7 +1105,7 @@ fn check_form_with(command: &str, labels: &[&str], absent: &[&str], set: impl Fn
         "surface.trim" => &["Extend to meet", "Stitch the kept pieces"],
         "surface.fillet" | "surface.chamfer" => &["Extend to meet"],
         "surface.ruled" => &["Flip"],
-        "surface.untrim" => &["In place (surfaces)"],
+        "surface.untrim" => &["Restore outer boundary", "In place (surfaces)"],
         "surface.stitch" => &["Keep as surface", "Open edges are intended"],
         "component.create" => &["Activate"],
         "joint.gear" => &["Reverse", "Internal gear"],
@@ -1181,7 +1181,7 @@ fn control_role(command: &str, label: &str) -> Option<egui::accesskit::Role> {
         | "Bend Line Position" | "From Snap" | "To Snap" | "Joint" | "Joint 1" | "Joint 2" | "Gear 1" | "Gear 2" | "Pinion" | "Rack" | "Screw"
         | "Nut" | "Cam" | "Follower" | "Anchor" | "Bolt Pattern" => Role::ComboBox,
         "Inset By" | "Extent Type" => Role::ComboBox,
-        "ui.sheet_jog.measure" | "ui.untrim_outer" => Role::ComboBox,
+        "ui.sheet_jog.measure" => Role::ComboBox,
         "Thickness Placement" if command == "frame.gusset" => return None, // icon buttons, checked by the gusset interaction test
         "Outline" => Role::ComboBox,
         "Style" if command == "solid.dogbone" => Role::ComboBox,
@@ -7719,48 +7719,61 @@ fn offset_opens_advanced_for_a_saved_tolerance_after_a_plain_one_left_it_folded(
     assert!(in_view(), "the remembered tolerance is in view");
 }
 
-form_case!(surface_untrim_outer_boundary, "surface.untrim", ["Holes", "ui.untrim_outer"]);
-
-/// Untrim offers the full turn on a face that turns round an axis only. The choice changes the
-/// outer boundary alone, and a saved full turn stays in the list whatever is picked then.
+/// Restore outer boundary is a checkbox, as it was. Full turn comes with it, under every other row,
+/// on a face that turns round an axis only. Each changes its own value alone: Full turn waits
+/// unsent while the boundary is left as it is, and stays shown, once on, whatever is picked then.
 #[test]
 fn untrim_offers_the_full_turn_on_round_faces_only() {
     use crate::dialogs_surface::Surf;
+    const OUTER: &str = "dialog:checkbox:Restore outer boundary";
+    const FULL: &str = "dialog:checkbox:ui.untrim_outer_full";
     let mut h = Harness::new();
     h.app.run("solid.cylinder", json!({"base": [0, 0, 0], "radius": 10, "height": 20, "body_name": "Post"})).unwrap();
     let (flat, round) = (Vec3::new(0.0, 0.0, 20.0), Vec3::new(0.0, 10.0, 10.0));
-    let full = "dialog:ui.untrim_outer:ui.untrim_outer_full";
     let open = |h: &mut Harness, at: Vec3| {
         h.app.dialog = None;
         h.app.session.selection = vec![crate::dialogs::face_sel(&h.app.session, at).unwrap()];
         h.app.start("surface.untrim");
         h.frames(4);
-        h.step(&json!({"click": {"handle": "dialog:ui.untrim_outer"}})).unwrap();
+    };
+    let click = |h: &mut Harness, handle: &str| {
+        h.step(&json!({"click": {"handle": handle}})).unwrap();
         h.frames(2);
     };
     let sent = |h: &Harness| apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0).1;
+    let full_shown = || scenario::handle_at(FULL).is_some();
     open(&mut h, flat);
-    assert!(scenario::handle_at("dialog:ui.untrim_outer:ui.untrim_outer_restore").is_some(), "the list is open");
-    assert!(scenario::handle_at(full).is_none(), "no full turn on a flat face");
     assert!(sent(&h).get("outer").is_none(), "a new Untrim leaves the outer boundary");
-    h.step(&json!({"click": {"handle": "dialog:ui.untrim_outer:ui.untrim_outer_restore"}})).unwrap();
-    h.frames(2);
+    click(&mut h, OUTER);
     assert_eq!(sent(&h)["outer"], json!(true));
+    assert!(!full_shown(), "no full turn on a flat face");
+
     open(&mut h, round);
     let before = sent(&h);
-    h.step(&json!({"click": {"handle": full}})).unwrap();
-    h.frames(2);
-    let mut expected = before;
+    assert!(!full_shown(), "nor while the outer boundary is left as it is");
+    let in_place = scenario::rect_of("dialog:row:In place (surfaces)").unwrap();
+    click(&mut h, OUTER);
+    let mut expected = before.clone();
+    expected["outer"] = json!(true);
+    assert_eq!(sent(&h), expected);
+    assert_eq!(scenario::rect_of("dialog:row:In place (surfaces)").unwrap().top(), in_place.top(), "no row moves");
+    click(&mut h, FULL);
     expected["outer"] = json!("full");
     assert_eq!(sent(&h), expected);
+    click(&mut h, OUTER);
+    assert_eq!(sent(&h), before, "off, the full turn waits unsent");
+    assert!(!full_shown());
+    click(&mut h, OUTER);
+    assert_eq!(sent(&h), expected, "and is there again with it");
+
     // The flat face picked instead: the choice stands, and shows.
     let top = crate::dialogs::face_sel(&h.app.session, flat).unwrap();
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![top];
     h.frames(4);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::Surface(Surf::Untrim { outer: true, full: true, .. })));
-    h.step(&json!({"click": {"handle": "dialog:ui.untrim_outer"}})).unwrap();
-    h.frames(2);
-    assert!(scenario::handle_at(full).is_some());
+    assert!(full_shown());
+    click(&mut h, FULL);
+    assert_eq!(sent(&h)["outer"], json!(true));
 }
 
 /// A Stitch whose preview stays open says so under its rows, with what to try: two flat sheets

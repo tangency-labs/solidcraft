@@ -12,11 +12,8 @@
     "ui.unstitch_picks": "Body, faces or edges",
     "ui.unstitch_picks_tip": "A body: all its faces come apart. Faces: only these are taken out. Edges: the body opens along them and stays one body. Pick faces or edges, not both.",
     "ui.unstitch_faces_or_edges": "Pick faces to take out or edges to open, not both",
-    "ui.untrim_outer": "Outer boundary",
-    "ui.untrim_outer_keep": "Keep",
-    "ui.untrim_outer_restore": "Restore",
     "ui.untrim_outer_full": "Full turn",
-    "ui.untrim_outer_tip": "Keep: the outer edge stays as it is. Restore: the face goes back to its untrimmed outline. Full turn: a cylinder, cone, sphere or torus goes all the way round."
+    "ui.untrim_outer_full_tip": "A cylinder, cone, sphere or torus is restored all the way round."
   },
   "en-GB": {
     "ui.offset_tolerance_tip": "How far apart the edges of two neighbouring faces may lie after the offset and still be joined into one edge. Empty: 0.01 mm. It doesn't change the shape of any face. It plays no part at sharp corners that are Joined."
@@ -34,11 +31,8 @@
     "ui.unstitch_picks": "جسم أو أوجه أو حواف",
     "ui.unstitch_picks_tip": "جسم: تنفصل كل أوجهه. أوجه: تُستخرج هذه فقط. حواف: ينفتح الجسم على طولها ويبقى جسمًا واحدًا. اختر أوجهًا أو حوافًا، لا كليهما.",
     "ui.unstitch_faces_or_edges": "اختر أوجهًا لاستخراجها أو حوافًا لفتحها، لا كليهما",
-    "ui.untrim_outer": "الحد الخارجي",
-    "ui.untrim_outer_keep": "إبقاء",
-    "ui.untrim_outer_restore": "استعادة",
     "ui.untrim_outer_full": "دورة كاملة",
-    "ui.untrim_outer_tip": "إبقاء: تبقى الحافة الخارجية كما هي. استعادة: يعود الوجه إلى حدوده قبل القص. دورة كاملة: تلتف الأسطوانة أو المخروط أو الكرة أو الطارة دورة كاملة."
+    "ui.untrim_outer_full_tip": "تُستعاد الأسطوانة أو المخروط أو الكرة أو الطارة دورة كاملة."
   },
   "de": {
     "ui.offset_joined": "Verbunden",
@@ -53,11 +47,8 @@
     "ui.unstitch_picks": "Körper, Flächen oder Kanten",
     "ui.unstitch_picks_tip": "Ein Körper: Alle seine Flächen werden getrennt. Flächen: Nur diese werden herausgenommen. Kanten: Der Körper öffnet sich an ihnen und bleibt ein Körper. Wählen Sie Flächen oder Kanten, nicht beides.",
     "ui.unstitch_faces_or_edges": "Wählen Sie Flächen zum Herausnehmen oder Kanten zum Öffnen, nicht beides",
-    "ui.untrim_outer": "Äußere Begrenzung",
-    "ui.untrim_outer_keep": "Beibehalten",
-    "ui.untrim_outer_restore": "Wiederherstellen",
     "ui.untrim_outer_full": "Voller Umlauf",
-    "ui.untrim_outer_tip": "Beibehalten: Der äußere Rand bleibt, wie er ist. Wiederherstellen: Die Fläche erhält ihren ungetrimmten Umriss zurück. Voller Umlauf: Zylinder, Kegel, Kugel oder Torus gehen ganz herum."
+    "ui.untrim_outer_full_tip": "Zylinder, Kegel, Kugel oder Torus werden ganz herum wiederhergestellt."
   },
   "he": {
     "ui.offset_joined": "מחוברות",
@@ -70,13 +61,10 @@
     "ui.stitch_allow_open_tip": "משמיט את האזהרה שהתוצאה נשארת פתוחה. מה שמחובר אינו משתנה.",
     "ui.stitch_open_hint": "אם שני צדדים אמורים להיפגש כאן, נסו סבולת מעט גדולה מהרווח ביניהם. אם היא נדחית, הפגישו אותם קודם בעזרת הרחבה או גיזום. אם הפתח אמור להיות שם, הפעילו את ״הקצוות הפתוחים מכוונים״.",
     "ui.unstitch_picks": "גוף, פאות או קצוות",
-    "ui.unstitch_picks_tip": "גוף: כל הפאות שלו נפרדות. פאות: רק הן מוצאות. קצוות: הגוף נפתח לאורכם ונשאר גוף אחד. בחרו פאות או קצוות, לא את שניהם.",
+    "ui.unstitch_picks_tip": "גוף: כל הפאות שלו נפרדות. פאות: רק הן מופרדות מהגוף. קצוות: הגוף נפתח לאורכם ונשאר גוף אחד. בחרו פאות או קצוות, לא את שניהם.",
     "ui.unstitch_faces_or_edges": "בחרו פאות להוצאה או קצוות לפתיחה, לא את שניהם",
-    "ui.untrim_outer": "הגבול החיצוני",
-    "ui.untrim_outer_keep": "שמירה",
-    "ui.untrim_outer_restore": "שחזור",
     "ui.untrim_outer_full": "סיבוב מלא",
-    "ui.untrim_outer_tip": "שמירה: הקצה החיצוני נשאר כפי שהוא. שחזור: הפאה חוזרת לקו המתאר שלפני החיתוך. סיבוב מלא: גליל, חרוט, כדור או טורוס משלימים סיבוב שלם."
+    "ui.untrim_outer_full_tip": "גליל, חרוט, כדור או טורוס משוחזרים בסיבוב שלם."
   },
   "ja": {
     "ui.offset_joined": "結合",
@@ -91,11 +79,8 @@
     "ui.unstitch_picks": "ボディ、面、またはエッジ",
     "ui.unstitch_picks_tip": "ボディ: すべての面を分離します。面: 選択した面だけを取り出します。エッジ: ボディはそこで開き、1 つのボディのままです。面かエッジのどちらか一方を選択してください。",
     "ui.unstitch_faces_or_edges": "取り出す面か、開くエッジのどちらか一方を選択してください",
-    "ui.untrim_outer": "外側の境界",
-    "ui.untrim_outer_keep": "維持",
-    "ui.untrim_outer_restore": "復元",
     "ui.untrim_outer_full": "全周",
-    "ui.untrim_outer_tip": "維持: 外側のエッジはそのままです。復元: 面をトリム前の輪郭に戻します。全周: 円筒、円錐、球、トーラスを一周させます。"
+    "ui.untrim_outer_full_tip": "円筒、円錐、球、トーラスを一周分復元します。"
   },
   "ko": {
     "ui.offset_joined": "연결",
@@ -110,11 +95,8 @@
     "ui.unstitch_picks": "바디, 면 또는 모서리",
     "ui.unstitch_picks_tip": "바디: 모든 면이 분리됩니다. 면: 선택한 면만 떼어 냅니다. 모서리: 바디가 그 모서리를 따라 열리고 하나의 바디로 남습니다. 면이나 모서리 중 하나만 선택하세요.",
     "ui.unstitch_faces_or_edges": "떼어 낼 면이나 열 모서리 중 하나만 선택하세요",
-    "ui.untrim_outer": "외부 경계",
-    "ui.untrim_outer_keep": "유지",
-    "ui.untrim_outer_restore": "복원",
     "ui.untrim_outer_full": "한 바퀴",
-    "ui.untrim_outer_tip": "유지: 바깥 모서리를 그대로 둡니다. 복원: 면을 자르기 전 윤곽으로 되돌립니다. 한 바퀴: 원통, 원뿔, 구 또는 토러스가 완전히 한 바퀴 돕니다."
+    "ui.untrim_outer_full_tip": "원통, 원뿔, 구 또는 토러스를 완전히 한 바퀴 복원합니다."
   },
   "vi": {
     "ui.offset_joined": "Nối liền",
@@ -129,11 +111,8 @@
     "ui.unstitch_picks": "Khối, mặt hoặc cạnh",
     "ui.unstitch_picks_tip": "Khối: mọi mặt của nó tách rời. Mặt: chỉ các mặt này được lấy ra. Cạnh: khối mở ra dọc theo chúng và vẫn là một khối. Chọn mặt hoặc cạnh, không chọn cả hai.",
     "ui.unstitch_faces_or_edges": "Chọn các mặt cần lấy ra hoặc các cạnh cần mở, không chọn cả hai",
-    "ui.untrim_outer": "Biên dạng bao ngoài",
-    "ui.untrim_outer_keep": "Giữ nguyên",
-    "ui.untrim_outer_restore": "Khôi phục",
     "ui.untrim_outer_full": "Trọn vòng",
-    "ui.untrim_outer_tip": "Giữ nguyên: cạnh ngoài không đổi. Khôi phục: mặt trở lại đường bao chưa cắt. Trọn vòng: mặt trụ, nón, cầu hoặc xuyến đi hết một vòng."
+    "ui.untrim_outer_full_tip": "Mặt trụ, nón, cầu hoặc xuyến được khôi phục trọn một vòng."
   },
   "zh": {
     "ui.offset_joined": "相连",
@@ -148,10 +127,7 @@
     "ui.unstitch_picks": "实体、面或边",
     "ui.unstitch_picks_tip": "实体：其所有面都会分开。面：仅取出这些面。边：实体沿这些边打开，仍为一个实体。请选择面或边，不要同时选择。",
     "ui.unstitch_faces_or_edges": "请选择要取出的面或要打开的边，不要同时选择",
-    "ui.untrim_outer": "外边界",
-    "ui.untrim_outer_keep": "保持",
-    "ui.untrim_outer_restore": "恢复",
     "ui.untrim_outer_full": "整圈",
-    "ui.untrim_outer_tip": "保持：外侧边不变。恢复：面恢复到未修剪的轮廓。整圈：圆柱、圆锥、球或圆环面绕满一整圈。"
+    "ui.untrim_outer_full_tip": "将圆柱、圆锥、球或圆环面恢复为完整一圈。"
   }
 }
