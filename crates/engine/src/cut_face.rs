@@ -169,8 +169,7 @@ impl CutFaceWork {
         Some(match slot.get()? {
             Err(e) => Err(e.clone()),
             Ok(faces) => match self.pick(faces) {
-                Some(face) if face.sheet.get().is_some() => Ok(face),
-                Some(_) => return None,
+                Some(face) => face.sheet.get()?.as_ref().map(|_| face.clone()).map_err(Clone::clone),
                 None => Err(self.nothing_there()),
             },
         })
@@ -279,7 +278,10 @@ impl Session {
             return;
         }
         let (old, new) = (section_cuts(&before.planes, &before.slices), self.section_cuts());
-        self.selection.retain(|x| !let_go(x, &old, &new));
+        // A copy a command is computed on has no section ([`Session::scratch`]), and what is picked.
+        if old != new {
+            self.selection.retain(|x| !let_go(x, &old, &new));
+        }
     }
 }
 

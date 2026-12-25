@@ -1608,6 +1608,8 @@ fn a_chats_cut_face_is_missing_once_the_body_ends_below_it() {
     h.app.run("inspect.section", json!({"plane": "XZ", "at": 20})).unwrap();
     let sel = solidcraft_engine::Sel::CutFace { body: "Block".into(), plane: 1, point: cad_values::Vec3::new(5.0, 20.0, 20.0) };
     let context = solidcraft_engine::selection_context::describe(&mut h.app.session, &[sel]);
+    h.app.agent_chat.open = true;
+    h.app.agent_chat.detection = Some(Default::default());
     h.app.agent_chat.pills.push(crate::agent_chat::Pill { id: 1, label: "Cut face".into(), context });
     // As the open chat asks each frame.
     let missing = |h: &mut Harness| {
@@ -1628,4 +1630,24 @@ fn a_chats_cut_face_is_missing_once_the_body_ends_below_it() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     panic!("still there: {:?}", h.app.agent_chat.gone.pills);
+}
+
+/// Clicks on one cut face that came before it was found toggle it as later ones do (#6620): once
+/// it is found, two at different places leave nothing picked, and a third leaves the third.
+#[test]
+fn early_clicks_on_one_cut_face_toggle_it_once_it_is_found() {
+    let mut h = block_cut_through_its_hole();
+    let at = |x: f64, z: f64| solidcraft_engine::Sel::CutFace { body: "Block".into(), plane: 1, point: cad_values::Vec3::new(x, 20.0, z) };
+    // The other side of the hole is a cut face of its own.
+    let other = at(55.0, 5.0);
+    h.app.session.selection = vec![at(5.0, 5.0), other.clone(), at(8.0, 15.0), at(3.0, 20.0)];
+    assert!(h.app.session.cut_face_ready(&other).is_none(), "not found yet");
+    for _ in 0..400 {
+        h.frames(1);
+        if h.app.session.selection.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(h.app.session.selection, [other, at(3.0, 20.0)]);
 }
