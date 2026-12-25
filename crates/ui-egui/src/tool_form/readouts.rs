@@ -91,6 +91,14 @@ pub(super) fn show(
         show_stacked(ui, namespace, wrapped, rows, chosen, hovered);
         return;
     }
+    // The names are read whole where the values leave room for them.
+    let names = rows.iter().map(|entry| ui_kit::ContentWidth::label(ui, &entry.name)).fold(0.0, f32::max);
+    let spare = (ui.available_width().min(ui.clip_rect().width()) - ui_kit::table_min_width(ui, &columns)).max(0.0);
+    if let Some(name) = columns.first_mut() {
+        *name = ui_kit::Column::new(solidcraft_ui_text::tr_label("Name"), 1.0)
+            .flex()
+            .min_content_width(names.min(solidcraft_theme::Tokens::get().control_height + spare));
+    }
     ui_kit::report_list(ui, id, ui_kit::table_row_height() * 10.0, &columns, "", |ui, table| {
         for (i, entry) in rows.iter().enumerate() {
             // a flagged row is drawn in the error colour only when stacked (`wrapped`)

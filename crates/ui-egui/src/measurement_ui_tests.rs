@@ -258,6 +258,10 @@ fn a_corners_two_angles_switch_with_an_arc_on_the_chosen_side() {
     let texts = painted_text(&mut h);
     let rows = |texts: &[String]| ["120.000°", "240.000°"].map(|angle| texts.iter().filter(|s| *s == angle).count());
     assert_eq!(rows(&texts), [1, 1], "both in the panel, none in the view: {texts:?}");
+    for name in ["Distance", "Angle", "Outside angle"] {
+        let whole = |s: &egui::epaint::ClippedShape| matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == name && !t.galley.elided);
+        assert!(painted_shapes(&mut h).iter().any(whole), "the name {name} is read whole");
+    }
     assert!(painted_arcs(&mut h).is_empty(), "no arc until a side is chosen");
     let (measured, picks) = (result(&h).clone(), h.call("ui.selection", json!({}))["result"].clone());
     let design = serde_json::to_string(&*h.app.session.doc).unwrap();
