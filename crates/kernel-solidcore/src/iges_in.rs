@@ -8,6 +8,7 @@
 //! that cannot be read becomes a warning.
 
 use cad_geom::det::DetMath;
+use solidcore_ops::form_fill::rechart::{Tensor, restricted};
 use solidcore_record::brep::{Curve, Frame};
 use solidcraft_geom::bspline::{HPoint, segment};
 use std::cell::RefCell;
@@ -633,19 +634,16 @@ impl Net {
         let pts = self.pts.get(i)?.iter().map(homogeneous).collect();
         Some(Nurbs { deg: self.deg[1], knots: self.knots[1].clone(), pts })
     }
-    /// The piece over `u` by `v` of its range: its curves along u cut, then those along v.
+    /// The piece over `u` by `v` of its range: solidcore's exact [`restricted`], a clamped surface
+    /// with the same points at the same parameters.
     fn piece(&self, u: (f64, f64), v: (f64, f64)) -> Option<Net> {
-        let rows = (0..self.width()).map(|j| piece(&self.row(j)?, u.0, u.1)).collect::<Option<Vec<_>>>()?;
-        let s_knots = rows.first()?.knots.clone();
-        let mut t_knots = Vec::new();
-        let mut pts = Vec::new();
-        for i in 0..rows.first()?.pts.len() {
-            let across = rows.iter().map(|row| row.pts.get(i).copied()).collect::<Option<_>>()?;
-            let line = piece(&Nurbs { deg: self.deg[1], knots: self.knots[1].clone(), pts: across }, v.0, v.1)?;
-            t_knots = line.knots;
-            pts.push(line.pts.iter().map(|h| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3])).collect());
-        }
-        Some(Net { deg: self.deg, knots: [s_knots, t_knots], pts })
+        let controls = (0..self.width()).map(|j| Some(self.row(j)?.pts)).collect::<Option<Vec<_>>>()?.concat();
+        let whole = Tensor { degree: self.deg, knots: self.knots.clone(), controls };
+        let part = restricted(&whole, [[u.0, u.1], [v.0, v.1]]).ok()?;
+        let count = part.knots[0].len().checked_sub(self.deg[0] + 1).filter(|n| *n > 0)?;
+        let at = |h: &[f64; 4]| ([h[0] / h[3], h[1] / h[3], h[2] / h[3]], h[3]);
+        let pts = (0..count).map(|i| part.controls.iter().skip(i).step_by(count).map(at).collect()).collect();
+        Some(Net { deg: part.degree, knots: part.knots, pts })
     }
 }
 
