@@ -480,7 +480,7 @@ fn edited_points(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.ui.forms_cage = selected == 1;
     }
 }
-fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
+pub(super) fn display(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = tr!(app, "forms.prototype.cage_only").to_owned();
     let (help, needs_cage) = (tr!(app, "forms.prototype.cage_only_help").to_owned(), tr!(app, "forms.prototype.cage_only_needs_cage").to_owned());
     let r = ui.add_enabled_ui(cage::on(app), |ui| ui_kit::checkbox(ui, &label, &mut app.ui.forms_cage_only).backing_on_hover_text(help)).inner;

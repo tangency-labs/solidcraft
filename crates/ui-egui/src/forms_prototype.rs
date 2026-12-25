@@ -2490,7 +2490,21 @@ mod tests {
         assert!(surface.iter().any(|(p, ..)| p.iter().all(|c| c.abs() < 19.0)), "the rounded surface is drawn");
         assert!(surface_lines > 0);
 
-        app.ui.forms_cage_only = true;
+        let ctx = egui::Context::default();
+        let click = |app: &mut SolveApp| {
+            let mut draw = |events| {
+                let _ = crate::test_support::frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| panel::display(app, ui));
+            };
+            draw(Vec::new());
+            let pos = crate::scenario::handle_at("forms_cage_only").unwrap();
+            draw(crate::test_support::pointer(pos, true));
+            draw(crate::test_support::pointer(pos, false));
+            app.ui.forms_cage_only
+        };
+        assert!(!click(&mut app), "the check box waits for Edit: Cage");
+        app.ui.forms_cage = true;
+        assert!(click(&mut app));
+        app.ui.forms_cage = false;
         assert_eq!(drawn(&mut app).0.len(), surface.len(), "with Surface chosen, the surface");
         app.ui.forms_cage = true;
         assert!(cage::draws_cage(&app) && inspect(&app)["cage_only"] == true);
