@@ -4793,7 +4793,7 @@ fn saved_joint_side_snap(app: &SolveApp, f: &JointForm, row: usize, input: &SelI
     let state = app.session.model.state();
     let frame = doc.origin_world(&state, origin).ok()?;
     let at = Vec3::new(frame[3][0], frame[3][1], frame[3][2]);
-    let z = Vec3::new(frame[2][0], frame[2][1], frame[2][2]).normalized()?;
+    let z = Vec3::new(frame[2][0], frame[2][1], frame[2][2]);
     let kind = match &origin.snap {
         Snap::FaceCenter { .. } | Snap::Plane { .. } => SnapKind::FaceCenter,
         Snap::CircleCenter { .. } => SnapKind::CircleCenter,
