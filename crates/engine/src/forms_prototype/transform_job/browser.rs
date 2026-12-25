@@ -362,6 +362,7 @@ impl FormTransformJob {
                 frozen: _,
                 result: _,
                 smooth_star_points: _,
+                smooth_star_seams: _,
             } = data.definition;
             form.imported = imported;
             form.pipe = pipe;

@@ -6973,6 +6973,7 @@ fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             }),
             tolerance: "0.01 mm".into(),
             operation: Operation::NewBody,

@@ -95,19 +95,29 @@ pub struct Definition {
     /// evaluates to the body it was saved with until it is edited and finished again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub smooth_star_points: bool,
+    /// Finished with one tangent plane all along the seams that end at a smooth star point
+    /// ([`StarFit::TiedWhereItFits`]). Never without [`Self::smooth_star_points`]: a Form with only
+    /// that one keeps the body it was saved with.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth_star_seams: bool,
 }
 impl Definition {
     /// How the roots at smooth star points are fitted. A Match and a refined Form fit their
     /// surfaces their own way, and a Form Surface is one surface.
     fn stars(&self) -> StarFit {
-        if self.smooth_star_points && self.has_its_own_cage_fit() { StarFit::SharedWhereItFits } else { StarFit::Independent }
+        match self.smooth_star_points && self.has_its_own_cage_fit() {
+            true if self.smooth_star_seams => StarFit::TiedWhereItFits,
+            true => StarFit::SharedWhereItFits,
+            false => StarFit::Independent,
+        }
     }
     fn has_its_own_cage_fit(&self) -> bool {
         self.profile.is_none() && self.matching.is_none() && self.hierarchy.is_none()
     }
-    /// With the mark of the fit Finish makes, where this Form can have that fit.
+    /// With the marks of the fit Finish makes, where this Form can have that fit.
     pub fn with_smooth_star_points(mut self) -> Self {
         self.smooth_star_points = self.has_its_own_cage_fit();
+        self.smooth_star_seams = self.smooth_star_points;
         self
     }
 }
@@ -148,6 +158,8 @@ pub struct ConversionReport {
     pub trimmed_roots: bool,
     /// The patches at each smooth star point share one tangent plane there.
     pub shared_star_planes: bool,
+    /// See [`solidcraft_feature_forms::Fit::tied_star_seams`].
+    pub tied_star_seams: bool,
     pub solid: bool,
 }
 impl Definition {
@@ -326,9 +338,10 @@ fn convert_source_with_preview(
     validate_definition(definition)?;
     let source = fitted_source_with(definition, tolerance, stars)?;
     match convert_fitted(definition, tolerance, compact_preview, source) {
-        // The patches fit but do not sew into a valid body: those fitted on their own may.
-        Err(_) if stars == StarFit::SharedWhereItFits && !crate::progress::cancelled() => {
-            convert_fitted(definition, tolerance, compact_preview, fitted_source_with(definition, tolerance, StarFit::Independent)?)
+        // The patches fit but do not sew into a valid body: those of the plainer fit may.
+        Err(_) if matches!(stars, StarFit::SharedWhereItFits | StarFit::TiedWhereItFits) && !crate::progress::cancelled() => {
+            let plainer = if stars == StarFit::TiedWhereItFits { StarFit::SharedWhereItFits } else { StarFit::Independent };
+            convert_source_with_preview(definition, tolerance, compact_preview, plainer)
         }
         converted => converted,
     }
@@ -421,6 +434,7 @@ fn convert_fitted(
             root_surfaces: fit.patches.len() + quad_caps.len(),
             trimmed_roots: *trimmed_roots,
             shared_star_planes: fit.shared_star_planes,
+            tied_star_seams: fit.tied_star_seams,
             patch_roots,
             solid,
         },
@@ -697,6 +711,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let curves = edge_curves(&source, 0.01, &[edge, [edge[1], edge[0]]]).unwrap();
         for t in [0.0, 0.3, 0.65, 1.0] {
@@ -816,6 +831,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let fitted = fitted_source(&source, 0.02).unwrap();
         assert!(fitted.trimmed_roots);
@@ -856,6 +872,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let fitted = fitted_source(&source, 0.05).unwrap();
         assert!(fitted.fit.charts.iter().all(|chart| chart.domain == [0.0, 0.0, 1.0, 1.0]));
@@ -1246,6 +1263,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let (body, report) = convert(&definition, 0.05).unwrap_or_else(|e| panic!("junction {id}: {e}"));
             assert!(!body.is_surface() && body.validity().is_empty(), "junction {id}");
@@ -1272,6 +1290,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_surface() && body.validity().is_empty() && report.solid);
@@ -1747,6 +1766,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
@@ -1930,6 +1950,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let saved = serde_json::to_vec(&definition).unwrap();
         assert!(!serde_json::to_value(&definition).unwrap()["profile"].as_object().unwrap().contains_key("partition"));
@@ -1974,6 +1995,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let before = definition.clone();
         let (upgraded, recovered) = profile.recompute(&definition, &state).unwrap();
@@ -2069,6 +2091,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let crate::FeatureKind::Cylinder { radius, height, .. } = &mut doc.feature_mut(source).unwrap().kind else { panic!("cylinder") };
         *radius = "4".into();
@@ -2265,6 +2288,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (unchanged, cage) = profile.recompute(&definition, &state).unwrap();
         assert_eq!(unchanged, profile);
@@ -2363,6 +2387,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let request =
                 MatchRequest { source: reference.clone(), adjacent_faces: true, edge: [ring[0], ring[1]], order, tolerances: Default::default() };
@@ -2425,6 +2450,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2549,6 +2575,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2775,6 +2802,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let config = face.initialize(&definition.cage, &placement, [ring[0], ring[1]], order, Default::default()).unwrap();
@@ -2823,6 +2851,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(!report.solid && body.is_surface());
@@ -2918,6 +2947,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.02).unwrap();
         assert!(report.solid && !body.is_mesh() && !body.is_surface());
@@ -2947,6 +2977,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!report.solid && body.is_surface() && !body.is_mesh());
@@ -2979,6 +3010,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         }
     }
     #[test]
@@ -3144,6 +3176,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             }),
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
@@ -3301,6 +3334,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let interior = layout.faces[5][..2].try_into().unwrap();
         (definition, seed, interior)
@@ -3391,6 +3425,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let prepared = prepare_quad_cap(&definition, 0.05, &[seed], &[]).unwrap();
         assert_eq!(prepared.face, face);
@@ -3560,6 +3595,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let single = author_quad_cap(&source, 0.05, &[first_edge], &[]).unwrap();
         let legacy = serde_json::to_value(&single).unwrap();
@@ -3673,6 +3709,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let single = author_quad_cap(&source, 0.05, &[a], &[]).unwrap();
         let both = author_quad_cap(&single, 0.05, &[b], &[]).unwrap();
@@ -3712,6 +3749,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let previous = fitted_source(&before, 0.05).unwrap();
         assert!(previous.trimmed_roots, "the fixture must retain the old root chart");
@@ -3771,6 +3809,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let (body, report) = convert(&definition, tolerance).unwrap();
             assert!(report.solid && report.sampled_deviation_mm <= tolerance, "{report:?}");
@@ -3796,6 +3835,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let started = std::time::Instant::now();
         let (body, report) = convert(&definition, 0.01).unwrap();
@@ -3822,6 +3862,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(report.trimmed_roots);
@@ -3872,6 +3913,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (saved, old, guides) = convert_with_guides(&definition, 0.05).unwrap();
         let (preview, new, preview_guides, _) = convert_with_selection(&definition, 0.05).unwrap();
@@ -3926,6 +3968,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(report.trimmed_roots);
@@ -3959,6 +4002,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_mesh());
@@ -3986,6 +4030,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let curves = edge_curves(&definition, 0.05, &definition.cage.edges().unwrap()).unwrap();
             let original_error = definition.cage.fit_patches(0.05).unwrap().sampled_deviation;
@@ -4041,6 +4086,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(report.solid && !body.is_surface() && !body.is_mesh());
@@ -4072,6 +4118,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
             let tolerance = 0.05;
@@ -4114,6 +4161,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(report.solid && !body.is_surface() && !body.is_mesh());
@@ -4149,14 +4197,19 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points,
+                smooth_star_seams: smooth_star_points,
             }
         };
         let record = |definition: &Definition, stars: StarFit| format!("{:?}", convert_with(definition, 0.05, stars).unwrap().0.record());
         let (saved, finished) = (made("box", [2; 3], false), made("box", [2; 3], true));
         let own = |definition: &Definition| format!("{:?}", convert(definition, 0.05).unwrap().0.record());
         assert_eq!(own(&saved), record(&saved, StarFit::Independent));
-        assert_eq!(own(&finished), record(&finished, StarFit::SharedWhereItFits));
+        assert_eq!(own(&finished), record(&finished, StarFit::TiedWhereItFits));
         assert_ne!(own(&saved), own(&finished));
+        // One saved with only the first mark keeps the body it was saved with.
+        let points_only = Definition { smooth_star_seams: false, ..finished.clone() };
+        assert_eq!(own(&points_only), record(&points_only, StarFit::SharedWhereItFits));
+        assert_ne!(own(&points_only), own(&finished));
         let (before, after) = (convert(&saved, 0.05).unwrap(), convert(&finished, 0.05).unwrap());
         assert_eq!(before.1.patch_roots, after.1.patch_roots, "the faces are the same, in the same order");
         assert!(after.1.sampled_deviation_mm <= 0.05);
@@ -4173,8 +4226,10 @@ mod tests {
             assert_eq!(kept, own(&saved), "the kept body is the one this definition makes");
             assert_eq!(kept_used, crate::kernel::result_versions::take_used());
             assert_eq!(kept, own(definition), "settling the mark does not change the body");
+            assert_eq!(saved.smooth_star_seams, saved.smooth_star_points && definition.smooth_star_seams);
             saved.smooth_star_points
         };
+        assert!(settled(&points_only));
         assert!(settled(&finished));
         assert!(!settled(&sphere), "the sphere's patches are fitted on their own");
         assert!(!settled(&made("torus", [2; 3], true)), "a torus has no star point");
@@ -4188,7 +4243,8 @@ mod tests {
         let changed = Definition { cage: sphere.cage.clone(), ..finished.clone() };
         assert!(!convert(&changed, 0.05).unwrap().1.shared_star_planes);
         let text = serde_json::to_string(&saved).unwrap();
-        assert!(!text.contains("smooth_star_points"), "{text}");
+        assert!(!text.contains("smooth_star_"), "{text}");
+        assert!(!serde_json::to_string(&points_only).unwrap().contains("smooth_star_seams"));
         assert_eq!(serde_json::from_str::<Definition>(&text).unwrap(), saved);
         assert_eq!(serde_json::from_str::<Definition>(&serde_json::to_string(&finished).unwrap()).unwrap(), finished);
     }
@@ -4209,6 +4265,7 @@ mod tests {
                 frozen: Default::default(),
                 result: None,
                 smooth_star_points: false,
+                smooth_star_seams: false,
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(!body.is_mesh());
@@ -4239,6 +4296,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         }
     }
 

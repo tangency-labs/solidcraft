@@ -214,6 +214,7 @@ mod tests {
             frozen: Default::default(),
             result: None,
             smooth_star_points: false,
+            smooth_star_seams: false,
         }
     }
 

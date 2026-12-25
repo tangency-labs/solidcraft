@@ -210,6 +210,7 @@ impl Profile {
                 root_surfaces: 1,
                 trimmed_roots: true,
                 shared_star_planes: false,
+                tied_star_seams: false,
                 solid: false,
             },
             patch,

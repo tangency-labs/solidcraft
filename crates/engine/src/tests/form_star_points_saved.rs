@@ -97,6 +97,7 @@ fn forms_saved_before_smooth_star_points_open_as_saved_and_finish_again_smooth()
             for f in &mut s.doc_mut().features {
                 if let solidcraft_doc::FeatureKind::Form { definition, .. } = &mut f.kind {
                     definition.smooth_star_points = false;
+                    definition.smooth_star_seams = false;
                 }
             }
             s.refresh();
