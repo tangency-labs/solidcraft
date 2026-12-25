@@ -1195,7 +1195,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 host,
                 [
                     Field::text("name", "Name", &mut name, ""),
-                    Field::choice("ex_dir", "Direction", &mut new_mode, &["One Side", "Two Sides", "Symmetric"]),
+                    Field::choice("ex_dir", "Direction", &mut new_mode, &SIDE_MODES),
                     Field::pick_choice("ex_ext", "Extent Type", &mut extent, &["Distance", "To Object", "All", "To Next"], &mut picked_extent)
                         .reveals(&[TO_OBJECT]),
                 ],
@@ -1360,8 +1360,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             let old_start = if object_on(&d.inputs, FROM_OBJECT) { 2 } else { usize::from(*offset_start) };
             let mut start_mode = old_start;
             let expanded = old_start != 0 || *taper_present || !taper2.trim().is_empty();
-            let mut fields =
-                vec![Field::choice("ex_start", "Start", &mut start_mode, &["Profile Plane", "Offset", "From Object"]).reveals(&[FROM_OBJECT])];
+            let mut fields = vec![Field::choice("ex_start", "Start", &mut start_mode, &EXTRUDE_STARTS).reveals(&[FROM_OBJECT])];
             if old_start != 0 {
                 fields.push(Field::expr("start_offset", "Offset", start, ""));
             }
@@ -2236,7 +2235,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     0
                 };
                 let mut dir = cur;
-                render(host, [Field::segments("revolve_direction", "Direction", &mut dir, &["One Side", "Two Sides", "Symmetric"], &[])]);
+                render(host, [Field::segments("revolve_direction", "Direction", &mut dir, &SIDE_MODES, &[])]);
                 if dir != cur {
                     if let Some(value) = d.extra.remove("angle2") {
                         d.revolve_second_angle = value.as_str().map(str::to_owned);

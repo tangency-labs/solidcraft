@@ -14,11 +14,11 @@ use solidcraft_engine::doc::{
     AxisRef, Direction, ExtendTo, FaceAt, FeatureKind, Mat, PlaneRef, Position, ProfileSel, RuledCorners, RuledMode, SurfaceFilletType,
 };
 use solidcraft_engine::geom::prelude::*;
-use solidcraft_engine::kernel::{Builds as _, Construction, Continuity};
+use solidcraft_engine::kernel::{Builds as _, Construction, Continuity, DraftCorner};
 use solidcraft_ui_intent::continuity::{self, Levels};
 
 use crate::SolveApp;
-use crate::dialogs::{Kind, OPS, op_index};
+use crate::dialogs::{Kind, OPS, TWO_SIDES, TWO_SIDES_REVERSED, op_index, two_sided};
 use crate::loft_sections::SurfaceSection;
 use crate::selection::{
     AXES, AXIS_PICKS, BODIES, CURVES, EDGES, FACES, PLANES, POINTS, PROFILES, SKETCH_LINES, SNAP_POINTS, SelInput, SelectionExt as _, VERTICES,
@@ -146,19 +146,31 @@ crate::dialog_descriptor::dialog_descriptors! {
             /// `to_next`: the extent is To Next (each wall runs on until it meets a body).
             /// `taper`: the angle the walls lean by, as typed, sent while it is not zero or the
             /// feature has one (`taper_present`: an authored zero taper is still a parameter).
+            /// `distance2`: Two Sides' second distance. `corner`: how the taper closes a sharp
+            /// corner (none: the command chooses); `corner_saved`: the edited feature has a rule,
+            /// which the command can change but not take off. `start`: how far from the sketch
+            /// the walls begin, while `offset_start`.
             Extrude {
                 distance: String,
                 direction: usize,
+                distance2: String,
                 to_object: bool,
                 to_next: bool,
                 to_offset: String,
                 taper: String,
                 taper_present: bool,
+                corner: Option<DraftCorner>,
+                corner_saved: bool,
+                start: String,
+                offset_start: bool,
             },
-            /// `axis`: a stored {origin, dir} axis, used while no axis is picked.
+            /// `axis`: a stored {origin, dir} axis, used while no axis is picked. `angle2`: how far
+            /// to turn the other way, while `two_sides`.
             Revolve {
                 angle: String,
                 symmetric: bool,
+                two_sides: bool,
+                angle2: String,
                 axis: Option<Value>,
             },
             Sweep(crate::dialogs_sweep::SweepOpts),
@@ -613,17 +625,47 @@ const EXTRUDE_EXTENTS: [&str; 3] = ["Distance", "To Object", "To Next"];
 /// The sides To Next offers: an index into [`EXTRUDE_SIDES`] for each (no Symmetric).
 const TO_NEXT_SIDES: [usize; 2] = [0, 2];
 
-/// The sides a surface extrude goes to (labels, and the `direction` parameter).
-const EXTRUDE_SIDES: [(&str, &str); 3] = [("One Side", "positive"), ("Symmetric", "symmetric"), ("Flipped", "negative")];
+/// The sides a surface extrude goes to (labels, and the `direction` parameter). The last two are
+/// Extrude's [`TWO_SIDES`] and [`TWO_SIDES_REVERSED`], sent with a second distance.
+const EXTRUDE_SIDES: [(&str, &str); 5] =
+    [("One Side", "positive"), ("Symmetric", "symmetric"), ("Flipped", "negative"), ("Two Sides", "positive"), ("Two Sides", "negative")];
+
+/// The Direction row's choices in Extrude's order, then Flipped: an index into [`EXTRUDE_SIDES`]
+/// for each. Two Sides stands for both its forms; Reverse Direction tells them apart.
+const EXTRUDE_DIRECTIONS: [usize; 4] = [0, TWO_SIDES, 1, 2];
+
+/// The label of the side `direction` (an index into [`EXTRUDE_SIDES`]).
+fn side_label(direction: usize) -> &'static str {
+    EXTRUDE_SIDES.get(direction).map_or("", |(label, _)| *label)
+}
 
 /// Whether a surface extrude to the side `direction` (an index into [`EXTRUDE_SIDES`]) takes a
-/// taper: One Side and Flipped do, Symmetric does not yet.
+/// taper: One Side and Flipped do, Symmetric and Two Sides do not yet.
 fn extrude_tapers(direction: usize) -> bool {
-    direction != 1
+    matches!(direction, 0 | 2)
+}
+
+/// How a surface extrude's taper closes a sharp corner (labels, and the `corner` parameter). The
+/// first leaves it to the command.
+const TAPER_CORNERS: [(&str, Option<DraftCorner>); 4] = [
+    ("Automatic", None),
+    ("ui.taper_corner_keep", Some(DraftCorner::PreserveCurvature)),
+    ("ui.continuity_tangent", Some(DraftCorner::Tangent)),
+    ("Round", Some(DraftCorner::Round)),
+];
+
+/// Whether a taper's text leans the walls: an angle that is not zero, or one written with a
+/// parameter, whose value the row does not know.
+fn taper_leans(taper: &str) -> bool {
+    solidcraft_engine::doc::Document::eval_as_features(&Default::default(), taper, ValueKind::Angle)
+        .map_or(!taper.trim().is_empty(), |angle| angle.abs() > 1e-12)
 }
 
 /// The ways a ruled surface leaves its edges (labels, and the `mode` parameter).
 const RULED_MODES: [(&str, &str); 4] = [("Normal", "normal"), ("Tangent", "tangent"), ("Angle", "angle"), ("Direction", "direction")];
+
+/// The second angle Two Sides starts with, as Revolve's does.
+const REVOLVE_ANGLE_2: &str = "90 deg";
 
 fn inputs(k: &Surf) -> Vec<SelInput> {
     match k {
@@ -700,13 +742,20 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "surface.extrude" => Surf::Extrude {
             distance: crate::dialogs::length_default(&app.session, "10"),
             direction: 0,
+            distance2: crate::dialogs::length_default(&app.session, "10"),
             to_object: false,
             to_next: false,
             to_offset: String::new(),
             taper: "0 deg".into(),
             taper_present: false,
+            corner: None,
+            corner_saved: false,
+            start: crate::dialogs::length_default(&app.session, "5"),
+            offset_start: false,
         },
-        "surface.revolve" => Surf::Revolve { angle: "360 deg".into(), symmetric: false, axis: None },
+        "surface.revolve" => {
+            Surf::Revolve { angle: "360 deg".into(), symmetric: false, two_sides: false, angle2: REVOLVE_ANGLE_2.into(), axis: None }
+        }
         "surface.sweep" => Surf::Sweep(crate::dialogs_sweep::SweepOpts::default()),
         "surface.loft" => Surf::Loft { rail_fit: 0, rail_type: 0, continuity: [Continuity::G0; 2], stored: Vec::new() },
         "surface.offset_curve" => {
@@ -843,11 +892,18 @@ pub(crate) fn rows(
                 *mode = level.unwrap_or(0);
             }
         }
-        Surf::Revolve { angle, symmetric, .. } => {
+        Surf::Revolve { angle, symmetric, two_sides, angle2, .. } => {
             enter |= render(host, [Field::expr("angle", "Angle", angle, "")]);
-            let mut dir = usize::from(*symmetric);
-            render(host, [Field::segments("symmetric", "Direction", &mut dir, &["One Side", "Symmetric"], &[])]);
-            *symmetric = dir == 1;
+            // A second angle wins over Symmetric, as it does in the build.
+            let before = if *two_sides { 1 } else { usize::from(*symmetric) * 2 };
+            let mut dir = before;
+            render(host, [Field::segments("symmetric", "Direction", &mut dir, &crate::dialogs::SIDE_MODES, &[])]);
+            if dir != before {
+                (*two_sides, *symmetric) = (dir == 1, dir == 2);
+            }
+            if *two_sides {
+                enter |= render(host, [Field::expr("angle2", "Angle 2", angle2, REVOLVE_ANGLE_2)]);
+            }
         }
         Surf::Offset { distance, chain } => {
             enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
@@ -864,7 +920,20 @@ pub(crate) fn rows(
             *round = corner == 1;
             render(host, [Field::section("ruled_options", "Options", true, vec![Field::toggle("flip", "Flip", flip)])]);
         }
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude {
+            distance,
+            direction,
+            distance2,
+            to_object,
+            to_next,
+            to_offset,
+            taper,
+            taper_present,
+            corner,
+            corner_saved,
+            start,
+            offset_start,
+        } => {
             let mut extent = if *to_object {
                 1
             } else if *to_next {
@@ -878,35 +947,59 @@ pub(crate) fn rows(
             *to_next = extent == 2;
             // The To Object input, the same one Extrude picks its object in.
             drafts.object(inputs, active, crate::dialogs::TO_OBJECT, *to_object);
-            if old_extent != extent {
-                if old_extent != 1 {
-                    drafts.surface_directions[usize::from(old_extent == 2)] = Some(*direction);
-                }
-                if extent != 1 {
-                    *direction =
-                        drafts.surface_directions[usize::from(extent == 2)].unwrap_or(if extent == 2 && *direction != 2 { 0 } else { *direction });
-                }
+            // Distance and To Object share the direction; To Next has its own.
+            let (was_next, next) = (old_extent == 2, extent == 2);
+            if was_next != next {
+                drafts.surface_directions[usize::from(was_next)] = Some(*direction);
+                *direction = drafts.surface_directions[usize::from(next)].unwrap_or(match *direction {
+                    2 | TWO_SIDES_REVERSED if next => 2,
+                    _ if next => 0,
+                    kept => kept,
+                });
             }
             if *to_object {
-                // To Object goes one way, toward the object.
                 enter |= render(host, [Field::expr("to_offset", "To Offset", to_offset, "")]);
+                // The first side goes toward the object; Two Sides adds a distance the other way.
+                let before = usize::from(two_sided(*direction));
+                let mut sides = before;
+                render(host, [Field::segments("object_direction", "Direction", &mut sides, &[side_label(0), side_label(TWO_SIDES)], &[])]);
+                if sides != before {
+                    *direction = match *direction {
+                        TWO_SIDES => 0,
+                        TWO_SIDES_REVERSED => 2,
+                        2 => TWO_SIDES_REVERSED,
+                        _ => TWO_SIDES,
+                    };
+                }
+                if two_sided(*direction) {
+                    enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]);
+                }
             } else if *to_next {
                 // To Next goes one way, along the normal or flipped: no length to type.
                 let mut side = usize::from(*direction == 2);
-                render(
-                    host,
-                    [Field::segments(
-                        "next_direction",
-                        "Direction",
-                        &mut side,
-                        &TO_NEXT_SIDES.map(|i| EXTRUDE_SIDES.get(i).map_or("", |(label, _)| *label)),
-                        &[],
-                    )],
-                );
+                render(host, [Field::segments("next_direction", "Direction", &mut side, &TO_NEXT_SIDES.map(side_label), &[])]);
                 *direction = TO_NEXT_SIDES.get(side).copied().unwrap_or(0);
             } else {
                 enter |= render(host, [Field::expr("distance", "Distance", distance, "")]);
-                render(host, [Field::segments("direction", "Direction", direction, &EXTRUDE_SIDES.map(|(label, _)| label), &[])]);
+                let before = EXTRUDE_DIRECTIONS.iter().position(|d| d == direction || (two_sided(*d) && two_sided(*direction))).unwrap_or(0);
+                let mut picked = before;
+                render(host, [Field::choice("direction", "Direction", &mut picked, &EXTRUDE_DIRECTIONS.map(side_label))]);
+                if picked != before {
+                    *direction = match EXTRUDE_DIRECTIONS.get(picked) {
+                        // The first side stays where Flipped had it.
+                        Some(&TWO_SIDES) if *direction == 2 => TWO_SIDES_REVERSED,
+                        side => side.copied().unwrap_or(0),
+                    };
+                }
+                if two_sided(*direction) {
+                    enter |= render(host, [Field::expr("distance2", "Distance 2", distance2, "")]);
+                    let before = *direction == TWO_SIDES_REVERSED;
+                    let mut reverse = before;
+                    render(host, [Field::section("se_options", "Options", true, vec![Field::toggle("reverse", "Reverse Direction", &mut reverse)])]);
+                    if reverse != before {
+                        *direction = if reverse { TWO_SIDES_REVERSED } else { TWO_SIDES };
+                    }
+                }
                 // A taper leans the walls of one side, as Extrude's does.
                 if extrude_tapers(*direction) {
                     let before = taper.clone();
@@ -919,8 +1012,29 @@ pub(crate) fn rows(
                     if *taper != before {
                         *taper_present = !taper.trim().is_empty();
                     }
+                    if *corner_saved || taper_leans(taper) {
+                        // A saved rule can be changed, not taken off: Automatic is not offered.
+                        let offered: Vec<_> = TAPER_CORNERS.into_iter().filter(|(_, rule)| rule.is_some() || !*corner_saved).collect();
+                        let labels: Vec<_> = offered.iter().map(|(label, _)| *label).collect();
+                        let mut at = offered.iter().position(|(_, rule)| rule == corner).unwrap_or(0);
+                        render(host, [Field::choice("se_corner", "Corners", &mut at, &labels).with_help(tr!("ui.taper_corner_tip"))]);
+                        if let Some((_, rule)) = offered.get(at) {
+                            *corner = *rule;
+                        }
+                    }
                 }
             }
+            // Extrude's Start, without From Object, which a surface extrude does not take yet.
+            let expanded = *offset_start;
+            let mut start_mode = usize::from(expanded);
+            let [plane, offset, _] = crate::dialogs::EXTRUDE_STARTS;
+            let starts = [plane, offset];
+            let mut fields = vec![Field::choice("se_start", "Start", &mut start_mode, &starts)];
+            if expanded {
+                fields.push(Field::expr("start_offset", "Offset", start, ""));
+            }
+            enter |= render(host, [Field::section("se_advanced", "Advanced", expanded, fields)]);
+            *offset_start = start_mode == 1;
         }
         Surf::Untrim { holes, outer, in_place, .. } => {
             enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
@@ -1484,7 +1598,20 @@ pub(crate) const SPLIT_MISSING_TARGET: &str = "_split_missing_target";
 pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<String, Value>) -> Result<Vec<(String, Value)>, String> {
     let need = |i: usize, what: &str| if items(inputs, i).is_empty() { Err(format!("select {what} first")) } else { Ok(()) };
     let (cmd, mut p) = match k {
-        Surf::Extrude { distance, direction, to_object, to_next, to_offset, taper, taper_present } => {
+        Surf::Extrude {
+            distance,
+            direction,
+            distance2,
+            to_object,
+            to_next,
+            to_offset,
+            taper,
+            taper_present,
+            corner,
+            corner_saved,
+            start,
+            offset_start,
+        } => {
             need(0, "profiles or curves to extrude")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
             if *to_next {
@@ -1495,9 +1622,15 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 if !to_offset.trim().is_empty() {
                     p["to_offset"] = json!(to_offset);
                 }
+                if two_sided(*direction) {
+                    p["distance2"] = json!(distance2);
+                }
             } else {
                 p["distance"] = json!(distance);
                 p["direction"] = json!(EXTRUDE_SIDES.get(*direction).map_or("positive", |(_, d)| *d));
+                if two_sided(*direction) {
+                    p["distance2"] = json!(distance2);
+                }
                 // As Extrude sends its taper: one the feature has, or one that is not zero (a
                 // text that is no angle goes too, so the command says so).
                 let tapered = app.session.doc.eval(taper, ValueKind::Angle).map(|v| v.abs() > 1e-12).unwrap_or(!taper.trim().is_empty());
@@ -1505,9 +1638,18 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                     p["taper"] = json!(taper);
                 }
             }
+            // The rule goes with the taper; one the feature has stays with it either way.
+            if let Some(rule) = corner
+                && (*corner_saved || p.get("taper").is_some())
+            {
+                p["corner"] = json!(rule);
+            }
+            if *offset_start {
+                p["start_offset"] = json!(start);
+            }
             ("surface.extrude", p)
         }
-        Surf::Revolve { angle, symmetric, axis } => {
+        Surf::Revolve { angle, symmetric, two_sides, angle2, axis } => {
             need(0, "profiles or curves to revolve")?;
             let mut p = sheet_picks(app, items(inputs, 0))?;
             // Same as a solid revolve: a bare curve id is resolved on this profile sketch, where
@@ -1522,6 +1664,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             p["angle"] = json!(angle);
             if *symmetric {
                 p["symmetric"] = json!(true);
+            }
+            if *two_sides {
+                p["angle2"] = json!(angle2);
             }
             ("surface.revolve", p)
         }
@@ -2177,16 +2322,18 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     None => (None, serde_json::to_value(geo).ok()),
                 },
             };
-            let mut extra = Map::new();
-            if let Some(a2) = angle2 {
-                extra.insert("angle2".into(), json!(a2));
-            }
-            let k = Surf::Revolve { angle: angle.to_string(), symmetric: *symmetric, axis: stored };
+            let k = Surf::Revolve {
+                angle: angle.to_string(),
+                symmetric: *symmetric,
+                two_sides: angle2.is_some(),
+                angle2: angle2.as_ref().map_or_else(|| REVOLVE_ANGLE_2.into(), ToString::to_string),
+                axis: stored,
+            };
             let mut ins = inputs(&k);
             for (inp, items) in ins.iter_mut().zip([sheet_sels(app, sketch.0, profiles.as_ref(), curves), pick.into_iter().collect()]) {
                 inp.items = items;
             }
-            return Some((Kind::Surface(k), ins, extra));
+            return Some((Kind::Surface(k), ins, kept));
         }
         FeatureKind::SurfaceSweep {
             sketch,
@@ -2326,20 +2473,29 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
         }
         FeatureKind::SurfaceExtrude { sketch, profiles, curves, extent, to_next, .. } => {
             let sels = sheet_sels(app, sketch.0, profiles.as_ref(), curves);
-            let direction = match extent.direction {
-                Direction::Positive => 0,
-                Direction::Symmetric => 1,
-                Direction::Negative => 2,
+            let direction = match (extent.direction, &extent.distance2) {
+                (Direction::Negative, Some(_)) => TWO_SIDES_REVERSED,
+                (_, Some(_)) => TWO_SIDES,
+                (Direction::Positive, None) => 0,
+                (Direction::Symmetric, None) => 1,
+                (Direction::Negative, None) => 2,
             };
+            let length_or =
+                |saved: Option<&str>, usual: &str| saved.map_or_else(|| crate::dialogs::length_default(&app.session, usual), str::to_string);
             let k = Surf::Extrude {
                 // To Next saves no length: Distance, if chosen instead, starts at the usual one.
                 distance: if *to_next { crate::dialogs::length_default(&app.session, "10") } else { extent.distance.to_string() },
                 direction,
+                distance2: length_or(extent.distance2.as_deref(), "10"),
                 to_object: extent.to.is_some(),
                 to_next: *to_next,
                 to_offset: extent.to_offset.as_deref().map(str::to_string).unwrap_or_default(),
                 taper: extent.taper.as_deref().map(str::to_string).unwrap_or_else(|| "0 deg".into()),
                 taper_present: extent.taper.is_some(),
+                corner: extent.corner,
+                corner_saved: extent.corner.is_some(),
+                start: length_or(extent.start_offset.as_deref(), "5"),
+                offset_start: extent.start_offset.is_some(),
             };
             let mut ins = inputs(&k);
             if let Some(input) = ins.first_mut() {
@@ -2358,9 +2514,17 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if extent.direction == Direction::Symmetric {
                 extra.insert("convention".into(), json!(extent.convention));
             }
-            // A corner rule the taper was given (the command takes one) stays with it.
-            if let Some(corner) = extent.corner {
-                extra.insert("corner".into(), json!(corner));
+            // To Object goes toward its object whatever the direction, so the window sends none
+            // there; one saved with it stays. Distance's and To Next's own rows win over it.
+            if extent.to.is_some() && extent.direction != Direction::Positive {
+                extra.insert("direction".into(), json!(extent.direction));
+            }
+            // The command gives an edit that names neither the ones the feature has. The rows say
+            // them while they are on; off, this null takes them off.
+            for (key, saved) in [("distance2", &extent.distance2), ("start_offset", &extent.start_offset)] {
+                if saved.is_some() {
+                    extra.insert(key.into(), Value::Null);
+                }
             }
             return Some((Kind::Surface(k), ins, extra));
         }

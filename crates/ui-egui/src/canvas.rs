@@ -249,6 +249,11 @@ pub fn anchor(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Option<Vec3>)> {
         },
         Kind::Sheet(_) => (at, crate::dialogs_sheet::arrow(app, d).or(normal)),
         Kind::Plastic(_) => (at, normal),
+        // A surface extrude's walls begin at its Start offset, as a solid extrude does.
+        Kind::Surface(crate::dialogs_surface::Surf::Extrude { start, offset_start: true, .. }) if !start.trim().is_empty() => {
+            let n = normal?;
+            (at + n * crate::length_input::eval(&app.session.doc, start, ValueKind::Length).ok()?, Some(n))
+        }
         // A surface extrude's profiles stand square to their sketch, as a solid extrude's do.
         Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. }) => (at, normal),
         // The way the first copy goes: Flip turns the arrow round (#8523).
@@ -1332,8 +1337,8 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
             }
         }
         (_, Kind::Extrude { direction: 1 | crate::dialogs::TWO_SIDES_REVERSED, .. }) => -1.0,
-        // Surface Extrude's sides are One Side, Symmetric, Flipped (`EXTRUDE_SIDES`).
-        (_, Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction: 2, .. })) => -1.0,
+        // Surface Extrude's Flipped is 2 (`EXTRUDE_SIDES`); its Two Sides are Extrude's.
+        (_, Kind::Surface(crate::dialogs_surface::Surf::Extrude { direction: 2 | crate::dialogs::TWO_SIDES_REVERSED, .. })) => -1.0,
         _ => 1.0,
     };
     // Quantity and Extent: the canvas value is the extent, which a centred pattern spreads half
@@ -1417,8 +1422,16 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // other way from it. (To Object's side is already in `sign`, and All is off with it.)
     let second_dir =
         dir.map(|n| n * solidcraft_engine::doc::second_side(all_span.map_or(sign, |reach| sign * reach), sign < 0.0, all_span.is_some()));
-    if let (Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }, Some(n2)) =
-        (&mut d.kind, second_dir)
+    if let (
+        Kind::Extrude { direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED, distance2, .. }
+        | Kind::Surface(crate::dialogs_surface::Surf::Extrude {
+            direction: crate::dialogs::TWO_SIDES | crate::dialogs::TWO_SIDES_REVERSED,
+            to_next: false,
+            distance2,
+            ..
+        }),
+        Some(n2),
+    ) = (&mut d.kind, second_dir)
         && second_is_distance
     {
         let before = distance2.clone();
@@ -2083,7 +2096,10 @@ fn draw_secondary_boxes(ui: &mut egui::Ui, d: &mut Dialog, secondary_boxes: Vec<
     // knows every arrow, including the primary arrow drawn after the secondary direction.
     for field in secondary_boxes {
         let value = match (field.field, &mut d.kind) {
-            (SecondaryCanvasField::ExtrudeDistance2, Kind::Extrude { distance2, .. })
+            (
+                SecondaryCanvasField::ExtrudeDistance2,
+                Kind::Extrude { distance2, .. } | Kind::Surface(crate::dialogs_surface::Surf::Extrude { distance2, .. }),
+            )
             | (SecondaryCanvasField::SketchOffsetDistance2, Kind::SketchModify(crate::sketch_modify_ui::Mod::Offset { distance2, .. })) => distance2,
             (SecondaryCanvasField::PatternExtent1, Kind::PatternRect { extent, .. }) => extent,
             (SecondaryCanvasField::PatternSpacing2, Kind::PatternRect { spacing2, .. }) => spacing2,

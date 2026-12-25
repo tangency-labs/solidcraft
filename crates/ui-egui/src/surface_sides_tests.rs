@@ -1,0 +1,361 @@
+//! Surface Extrude's and Surface Revolve's sides, Start and taper corners in their windows: each
+//! row shown and hidden, what OK saves, and saved features opened and closed.
+
+use crate::dialogs::{Dialog, Kind, TWO_SIDES, TWO_SIDES_REVERSED};
+use crate::dialogs_surface::Surf;
+use crate::scenario::Harness;
+use serde_json::{Value, json};
+use solidcraft_engine::doc::{Direction, Extent, FeatureKind};
+use solidcraft_engine::kernel::DraftCorner;
+
+/// A 10 mm square on XY under a lid whose bottom is at z = 20, extruded as the feature "Wall"
+/// (the body "Sheet") with `params`.
+fn walls(params: Value) -> Harness {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"corner":[-5,-5,20],"length":20,"width":20,"height":4,"body_name":"Lid"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut p = json!({"sketch":"Base","name":"Wall","body_name":"Sheet"});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    h.app.run("surface.extrude", p).unwrap();
+    h.frames(4);
+    h
+}
+
+/// A line from x = 20 to 30 turned about Z as the feature "Wall" (the body "Sheet") with `params`.
+fn fan(params: Value) -> Harness {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"Base"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[20,0],[30,0]],"ids":["l1"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut p = json!({"sketch":"Base","curves":["l1"],"axis":"Z","name":"Wall","body_name":"Sheet"});
+    p.as_object_mut().unwrap().extend(params.as_object().unwrap().clone());
+    h.app.run("surface.revolve", p).unwrap();
+    h.frames(4);
+    h
+}
+
+fn open(h: &mut Harness) {
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+    h.frames(8);
+}
+
+fn ok(h: &mut Harness) {
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    h.frames(4);
+}
+
+fn choose(h: &mut Harness, row: &str, option: &str) {
+    h.step(&json!({"click":{"handle":format!("dialog:{row}")}})).unwrap();
+    pick(h, row, option);
+}
+
+/// The option of a row whose choices stand side by side.
+fn pick(h: &mut Harness, row: &str, option: &str) {
+    h.step(&json!({"click":{"handle":format!("dialog:{row}:{option}")}})).unwrap();
+    h.frames(3);
+}
+
+fn type_in(h: &mut Harness, row: &str, text: &str) {
+    h.step(&json!({"click":{"handle":format!("dialog:{row}")}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":text})).unwrap();
+    h.frames(2);
+}
+
+fn shown(h: &Harness, row: &str) -> bool {
+    h.at(&json!({"handle":format!("dialog:{row}")})).is_ok()
+}
+
+fn saved(h: &Harness) -> FeatureKind {
+    h.app.session.doc.find_feature("Wall").unwrap().kind.clone()
+}
+
+fn extent(h: &Harness) -> Extent {
+    match saved(h) {
+        FeatureKind::SurfaceExtrude { extent, .. } => extent,
+        other => panic!("surface extrude: {other:?}"),
+    }
+}
+
+/// The surface revolve's second angle and whether it is symmetric.
+fn turn(h: &Harness) -> (Option<String>, bool) {
+    match saved(h) {
+        FeatureKind::SurfaceRevolve { angle2, symmetric, .. } => (angle2.map(|a| a.to_string()), symmetric),
+        other => panic!("surface revolve: {other:?}"),
+    }
+}
+
+fn direction(h: &Harness) -> usize {
+    match &h.app.dialog {
+        Some(Dialog { kind: Kind::Surface(Surf::Extrude { direction, .. }), .. }) => *direction,
+        _ => panic!("surface extrude dialog"),
+    }
+}
+
+/// The sheet's lowest and highest z.
+fn heights(h: &Harness) -> (f64, f64) {
+    let state = h.app.session.world_state().unwrap();
+    let bb = solidcraft_engine::kernel::measure(&state.body("Sheet").unwrap().body).unwrap().bbox;
+    (bb.min.z, bb.max.z)
+}
+
+fn assert_heights(h: &Harness, low: f64, high: f64) {
+    let (min, max) = heights(h);
+    assert!((min - low).abs() < 1e-6 && (max - high).abs() < 1e-6, "{min} to {max}, expected {low} to {high}");
+}
+
+fn length(h: &Harness, text: Option<&str>) -> Option<f64> {
+    text.map(|t| h.app.session.doc.eval(t, solidcraft_engine::doc::expr::Kind::Length).unwrap())
+}
+
+/// Two Sides shows Distance 2 and Reverse Direction and hides the taper; OK saves the second
+/// distance; One Side takes the rows and the saved distance away, and it stays away.
+#[test]
+fn surface_extrude_two_sides_adds_a_second_distance_and_one_side_takes_it_off() {
+    let mut h = walls(json!({"distance":"10 mm"}));
+    open(&mut h);
+    assert!(!shown(&h, "Distance 2") && !shown(&h, "Reverse Direction") && shown(&h, "Taper Angle"));
+    choose(&mut h, "Direction", "Two Sides");
+    assert_eq!(direction(&h), TWO_SIDES);
+    assert!(shown(&h, "Distance 2") && shown(&h, "Reverse Direction") && !shown(&h, "Taper Angle"));
+    type_in(&mut h, "Distance 2", "4 mm");
+    ok(&mut h);
+    assert_eq!(length(&h, extent(&h).distance2.as_deref()), Some(4.0));
+    assert_heights(&h, -4.0, 10.0);
+
+    // Opened again it shows the second side; Reverse Direction swaps the sides.
+    open(&mut h);
+    assert_eq!(direction(&h), TWO_SIDES);
+    h.step(&json!({"click":{"handle":"dialog:Reverse Direction"}})).unwrap();
+    h.frames(3);
+    assert_eq!(direction(&h), TWO_SIDES_REVERSED);
+    ok(&mut h);
+    assert_eq!(extent(&h).direction, Direction::Negative);
+    assert_heights(&h, -10.0, 4.0);
+
+    open(&mut h);
+    assert_eq!(direction(&h), TWO_SIDES_REVERSED);
+    choose(&mut h, "Direction", "One Side");
+    assert!(!shown(&h, "Distance 2") && !shown(&h, "Reverse Direction") && shown(&h, "Taper Angle"));
+    ok(&mut h);
+    assert_eq!(extent(&h).distance2, None);
+    assert_heights(&h, 0.0, 10.0);
+    open(&mut h);
+    assert_eq!(direction(&h), 0, "One Side stays");
+    ok(&mut h);
+    assert_eq!(extent(&h).distance2, None);
+}
+
+/// Two Sides picked at Flipped keeps the first side where it was.
+#[test]
+fn surface_extrude_two_sides_from_flipped_keeps_the_first_side() {
+    let mut h = walls(json!({"distance":"10 mm","direction":"negative"}));
+    open(&mut h);
+    choose(&mut h, "Direction", "Two Sides");
+    assert_eq!(direction(&h), TWO_SIDES_REVERSED);
+    type_in(&mut h, "Distance 2", "3 mm");
+    ok(&mut h);
+    assert_heights(&h, -10.0, 3.0);
+}
+
+/// Surface extrudes saved by a script open showing what they have, and OK with nothing changed
+/// saves the same extent.
+#[test]
+fn surface_extrude_opened_and_closed_keeps_every_saved_value() {
+    for (params, side) in [
+        (json!({"distance":"10 mm","distance2":"4 mm"}), TWO_SIDES),
+        (json!({"distance":"10 mm","distance2":"4 mm","direction":"negative","start_offset":"3 mm"}), TWO_SIDES_REVERSED),
+        (json!({"distance":"10 mm","direction":"symmetric","start_offset":"-2 mm"}), 1),
+        (json!({"distance":"10 mm","taper":"5 deg"}), 0),
+        (json!({"distance":"10 mm","direction":"negative","taper":"5 deg","corner":"round"}), 2),
+        (json!({"distance":"10 mm","corner":"tangent"}), 0),
+        (json!({"to":[5,5,20],"distance2":"4 mm"}), TWO_SIDES),
+        (json!({"to":[5,5,20],"distance2":"4 mm","direction":"negative"}), TWO_SIDES_REVERSED),
+        (json!({"to_next":true,"start_offset":"2 mm"}), 0),
+    ] {
+        let mut h = walls(params.clone());
+        let before = saved(&h);
+        open(&mut h);
+        assert_eq!(direction(&h), side, "{params}");
+        assert_eq!(shown(&h, "Distance 2"), params.get("distance2").is_some(), "{params}");
+        assert_eq!(shown(&h, "Offset"), params.get("start_offset").is_some(), "{params}: a start in use is open");
+        assert_eq!(shown(&h, "Corners"), params.get("taper").is_some() || params.get("corner").is_some(), "{params}");
+        ok(&mut h);
+        assert_eq!(saved(&h), before, "{params}");
+    }
+}
+
+/// To Object takes a second side too: One Side and Two Sides, the second distance going away from
+/// the object, and One Side takes it off.
+#[test]
+fn surface_extrude_to_object_shows_and_drops_its_second_side() {
+    let mut h = walls(json!({"to":[5,5,20],"distance2":"4 mm"}));
+    assert_heights(&h, -4.0, 20.0);
+    open(&mut h);
+    type_in(&mut h, "Distance 2", "6 mm");
+    ok(&mut h);
+    assert_heights(&h, -6.0, 20.0);
+    open(&mut h);
+    pick(&mut h, "Direction", "One Side");
+    assert!(!shown(&h, "Distance 2"));
+    ok(&mut h);
+    assert_eq!(extent(&h).distance2, None);
+    assert_heights(&h, 0.0, 20.0);
+    // To Next takes no second side.
+    open(&mut h);
+    pick(&mut h, "Direction", "Two Sides");
+    assert!(shown(&h, "Distance 2"));
+    choose(&mut h, "Extent Type", "To Next");
+    assert!(!shown(&h, "Distance 2"));
+    ok(&mut h);
+    assert_eq!(extent(&h).distance2, None);
+    assert_heights(&h, 0.0, 20.0);
+}
+
+/// Start, in Advanced as Extrude's is: Offset shows its length and the walls begin there; Profile
+/// Plane takes a saved one off, and it stays off.
+#[test]
+fn surface_extrude_starts_at_an_offset_and_goes_back_to_the_profile_plane() {
+    let mut h = walls(json!({"distance":"10 mm"}));
+    open(&mut h);
+    assert!(!shown(&h, "Start") && !shown(&h, "Offset"), "Advanced is folded while nothing in it is used");
+    h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
+    h.frames(3);
+    assert!(shown(&h, "Start") && !shown(&h, "Offset"));
+    assert!(!shown(&h, "Start:From Object"));
+    choose(&mut h, "Start", "Offset");
+    type_in(&mut h, "Offset", "3 mm");
+    ok(&mut h);
+    assert_eq!(length(&h, extent(&h).start_offset.as_deref()), Some(3.0));
+    assert_heights(&h, 3.0, 13.0);
+    open(&mut h);
+    assert!(shown(&h, "Offset"));
+    choose(&mut h, "Start", "Profile Plane");
+    assert!(!shown(&h, "Offset"));
+    ok(&mut h);
+    assert_eq!(extent(&h).start_offset, None);
+    assert_heights(&h, 0.0, 10.0);
+    open(&mut h);
+    ok(&mut h);
+    assert_eq!(extent(&h).start_offset, None, "the start stays off");
+}
+
+/// Corners shows while the taper leans the walls. Automatic saves no rule; a saved rule can be
+/// changed but, as the command cannot take it off, Automatic is not offered then.
+#[test]
+fn surface_extrude_taper_corners_show_with_a_taper() {
+    let mut h = walls(json!({"distance":"10 mm"}));
+    open(&mut h);
+    assert!(!shown(&h, "Corners"), "no taper, no corners");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    h.frames(3);
+    assert!(shown(&h, "Corners"));
+    ok(&mut h);
+    assert!(extent(&h).taper.is_some());
+    assert_eq!(extent(&h).corner, None, "Automatic leaves the rule to the command");
+
+    open(&mut h);
+    choose(&mut h, "Corners", "Round");
+    ok(&mut h);
+    assert_eq!(extent(&h).corner, Some(DraftCorner::Round));
+
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Corners"}})).unwrap();
+    assert!(!shown(&h, "Corners:Automatic") && shown(&h, "Corners:Round"));
+    pick(&mut h, "Corners", "ui.continuity_tangent");
+    ok(&mut h);
+    assert_eq!(extent(&h).corner, Some(DraftCorner::Tangent));
+
+    // Back at no taper on a new feature the row goes, and nothing is sent for it.
+    let mut h = walls(json!({"distance":"10 mm"}));
+    open(&mut h);
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle up"}})).unwrap();
+    h.frames(3);
+    choose(&mut h, "Corners", "Round");
+    h.step(&json!({"click":{"handle":"dialog:Taper Angle down"}})).unwrap();
+    h.frames(3);
+    assert!(!shown(&h, "Corners"));
+    ok(&mut h);
+    assert_eq!(extent(&h).corner, None);
+}
+
+/// The second distance has its own drag arrow, the other way from the first, and both begin at
+/// the Start offset.
+#[test]
+fn surface_extrude_two_sides_has_a_second_arrow_from_the_start() {
+    let mut h = walls(json!({"distance":"10 mm","distance2":"4 mm","start_offset":"3 mm"}));
+    open(&mut h);
+    let near = |h: &Harness, handle: &str, z: f64| {
+        let tip = h.at(&json!({"world":[5,5,z]})).unwrap();
+        let at = h.at(&json!({"handle":handle})).unwrap_or_else(|_| panic!("{handle} is shown"));
+        assert!((at[0] - tip[0]).abs() < 1.0 && (at[1] - tip[1]).abs() < 1.0, "{handle}: {at:?} expected {tip:?}");
+    };
+    near(&h, "arrow", 13.0);
+    near(&h, "arrow2", -1.0);
+    ok(&mut h);
+    assert_heights(&h, -1.0, 13.0);
+}
+
+/// In an inch design the new lengths start in inches and what is typed is saved in them.
+#[test]
+fn surface_extrude_second_distance_follows_the_designs_unit() {
+    let mut h = Harness::new();
+    h.app.run("document.units", json!({"units":"in"})).unwrap();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.extrude", json!({"sketch":"Base","distance":"1 in","name":"Wall","body_name":"Sheet"})).unwrap();
+    h.frames(4);
+    open(&mut h);
+    choose(&mut h, "Direction", "Two Sides");
+    type_in(&mut h, "Distance 2", "2");
+    ok(&mut h);
+    assert_heights(&h, -50.8, 25.4);
+}
+
+/// Surface Revolve's Two Sides shows Angle 2 and saves it; Symmetric and One Side take it off.
+#[test]
+fn surface_revolve_two_sides_adds_a_second_angle() {
+    let mut h = fan(json!({"angle":"60 deg"}));
+    open(&mut h);
+    assert!(!shown(&h, "Angle 2"));
+    pick(&mut h, "Direction", "Two Sides");
+    assert!(shown(&h, "Angle 2"));
+    type_in(&mut h, "Angle 2", "30 deg");
+    ok(&mut h);
+    assert_eq!(turn(&h), (Some("30 deg".into()), false));
+    for (side, symmetric) in [("Symmetric", true), ("One Side", false)] {
+        let mut h = fan(json!({"angle":"60 deg","angle2":"30 deg"}));
+        open(&mut h);
+        pick(&mut h, "Direction", side);
+        assert!(!shown(&h, "Angle 2"), "{side}");
+        ok(&mut h);
+        assert_eq!(turn(&h), (None, symmetric), "{side}");
+        open(&mut h);
+        assert!(!shown(&h, "Angle 2"), "{side} stays");
+        ok(&mut h);
+        assert_eq!(turn(&h), (None, symmetric), "{side}");
+    }
+}
+
+/// Surface revolves saved by a script open showing their second angle, and OK with nothing
+/// changed saves the same feature, one saved with both a second angle and Symmetric too.
+#[test]
+fn surface_revolve_opened_and_closed_keeps_every_saved_value() {
+    for params in [
+        json!({"angle":"60 deg"}),
+        json!({"angle":"60 deg","symmetric":true}),
+        json!({"angle":"60 deg","angle2":"30 deg"}),
+        json!({"angle":"60 deg","angle2":"30 deg","symmetric":true}),
+    ] {
+        let mut h = fan(params.clone());
+        let before = saved(&h);
+        open(&mut h);
+        assert_eq!(shown(&h, "Angle 2"), params.get("angle2").is_some(), "{params}");
+        ok(&mut h);
+        assert_eq!(saved(&h), before, "{params}");
+    }
+}

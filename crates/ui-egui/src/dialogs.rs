@@ -227,6 +227,11 @@ pub fn two_sided(direction: usize) -> bool {
     direction == TWO_SIDES || direction == TWO_SIDES_REVERSED
 }
 
+/// Which sides an extrude or a revolve goes to, as the solid and the surface windows name them.
+pub(crate) const SIDE_MODES: [&str; 3] = ["One Side", "Two Sides", "Symmetric"];
+/// Where an extrude starts, as the solid and the surface windows name it.
+pub(crate) const EXTRUDE_STARTS: [&str; 3] = ["Profile Plane", "Offset", "From Object"];
+
 /// Whether the Extrude window offers (and sends) a taper for `direction`: every direction but a
 /// thin wall on two sides or symmetric, or a symmetric extrude with Symmetric Offset
 /// (`symmetric_offset`), which the build does not draft yet.
@@ -9536,6 +9541,8 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis, .. }),
             Kind::Surface(crate::dialogs_surface::Surf::Revolve { axis: fresh, .. }),
         ) => *axis = fresh.clone(),
+        // The corner rule comes back; that it could not be taken off belonged to the edited feature.
+        (Kind::Surface(crate::dialogs_surface::Surf::Extrude { corner_saved, .. }), _) => *corner_saved = false,
         (Kind::Surface(crate::dialogs_surface::Surf::Sweep(opts)), Kind::Surface(crate::dialogs_surface::Surf::Sweep(fresh))) => {
             opts.direction = fresh.direction;
         }

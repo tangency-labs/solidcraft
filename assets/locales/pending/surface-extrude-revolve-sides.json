@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.taper_corner_keep": "Keep curvature",
+    "ui.taper_corner_tip": "How a sharp corner of the profile is closed when the taper opens a gap there.\nAutomatic: Keep curvature for lines and arcs, Tangent when the profile has other curves.\nKeep curvature: each wall runs on with its own shape until it meets the next.\nTangent: each wall runs on straight until it meets the next.\nRound: an arc about the corner joins the walls."
+  },
+  "ar": {
+    "ui.taper_corner_keep": "الحفاظ على الانحناء",
+    "ui.taper_corner_tip": "كيفية إغلاق ركن حاد في المقطع عندما يفتح الميل فجوة عنده.\nتلقائي: الحفاظ على الانحناء للخطوط والأقواس، ومماس عندما يحتوي المقطع على منحنيات أخرى.\nالحفاظ على الانحناء: يمتد كل جدار بشكله نفسه حتى يلتقي بالجدار التالي.\nمماس: يمتد كل جدار بشكل مستقيم حتى يلتقي بالجدار التالي.\nدائري: يصل قوس حول الركن بين الجدران."
+  },
+  "de": {
+    "ui.taper_corner_keep": "Krümmung beibehalten",
+    "ui.taper_corner_tip": "Wie eine scharfe Ecke des Profils geschlossen wird, wenn die Schräge dort eine Lücke öffnet.\nAutomatisch: Krümmung beibehalten bei Linien und Bögen, Tangential bei anderen Kurven im Profil.\nKrümmung beibehalten: Jede Wand läuft in ihrer eigenen Form weiter, bis sie die nächste trifft.\nTangential: Jede Wand läuft gerade weiter, bis sie die nächste trifft.\nRund: Ein Bogen um die Ecke verbindet die Wände."
+  },
+  "he": {
+    "ui.taper_corner_keep": "שמירת עקמומיות",
+    "ui.taper_corner_tip": "כיצד נסגרת פינה חדה של הפרופיל כאשר השיפוע פותח בה רווח.\nאוטומטי: שמירת עקמומיות עבור קווים וקשתות, משיק כאשר בפרופיל יש עקומות אחרות.\nשמירת עקמומיות: כל דופן ממשיכה בצורתה עד שהיא פוגשת את הבאה.\nמשיק: כל דופן ממשיכה ישר עד שהיא פוגשת את הבאה.\nעגול: קשת סביב הפינה מחברת את הדפנות."
+  },
+  "ja": {
+    "ui.taper_corner_keep": "曲率を維持",
+    "ui.taper_corner_tip": "勾配によってプロファイルの鋭い角に隙間ができるとき、その角をどのように閉じるか。\n自動: 直線と円弧では曲率を維持、ほかの曲線を含むプロファイルでは接線。\n曲率を維持: 各壁が自身の形状のまま隣の壁と交わるまで延びます。\n接線: 各壁が隣の壁と交わるまでまっすぐ延びます。\n丸め: 角を中心とする円弧で壁をつなぎます。"
+  },
+  "ko": {
+    "ui.taper_corner_keep": "곡률 유지",
+    "ui.taper_corner_tip": "기울기 때문에 프로파일의 날카로운 모서리에 틈이 생길 때 그 모서리를 닫는 방법입니다.\n자동: 선과 호에는 곡률 유지, 프로파일에 다른 곡선이 있으면 접선.\n곡률 유지: 각 벽이 자신의 형상대로 다음 벽과 만날 때까지 이어집니다.\n접선: 각 벽이 다음 벽과 만날 때까지 곧게 이어집니다.\n둥글게: 모서리를 중심으로 한 호가 벽을 잇습니다."
+  },
+  "vi": {
+    "ui.taper_corner_keep": "Giữ độ cong",
+    "ui.taper_corner_tip": "Cách khép kín một góc nhọn của biên dạng khi độ côn tạo ra khe hở tại đó.\nTự động: Giữ độ cong với đường thẳng và cung tròn, Tiếp tuyến khi biên dạng có đường cong khác.\nGiữ độ cong: mỗi vách tiếp tục theo hình dạng của nó cho đến khi gặp vách kế tiếp.\nTiếp tuyến: mỗi vách tiếp tục thẳng cho đến khi gặp vách kế tiếp.\nBo tròn: một cung tròn quanh góc nối các vách."
+  },
+  "zh": {
+    "ui.taper_corner_keep": "保持曲率",
+    "ui.taper_corner_tip": "当锥度使轮廓的尖角处出现间隙时，如何封闭该尖角。\n自动：直线和圆弧保持曲率，轮廓含其他曲线时相切。\n保持曲率：每面壁按自身形状延伸，直到与下一面壁相交。\n相切：每面壁沿直线延伸，直到与下一面壁相交。\n圆角：以该角为圆心的圆弧连接各壁。"
+  }
+}
