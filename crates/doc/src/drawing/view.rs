@@ -696,6 +696,30 @@ impl DetailBoundary {
 
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
+        // A design file holds no number larger than `MAX_REAL`: a region given with one was taken, and
+        // the drawing then saved but did not open again.
+        let held = |name: &str, x: f64| {
+            if x.abs() > crate::format::MAX_REAL {
+                return Err(DocError::Invalid(format!(
+                    "a detail view's boundary: `{name}` is {x:e}, past what a design file holds ({:e} either way); a design with it would not open again",
+                    crate::format::MAX_REAL
+                )));
+            }
+            Ok(())
+        };
+        match *self {
+            DetailBoundary::Circle { centre, radius } => {
+                held("centre[0]", centre[0])?;
+                held("centre[1]", centre[1])?;
+                held("radius", radius)?;
+            }
+            DetailBoundary::Rectangle { min, max } => {
+                held("min[0]", min[0])?;
+                held("min[1]", min[1])?;
+                held("max[0]", max[0])?;
+                held("max[1]", max[1])?;
+            }
+        }
         let made = match *self {
             DetailBoundary::Circle { centre, radius } => Boundary::circle(Vec2::from(centre), radius),
             DetailBoundary::Rectangle { min, max } => Boundary::rectangle(Vec2::from(min), Vec2::from(max)),
