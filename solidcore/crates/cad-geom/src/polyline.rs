@@ -55,6 +55,18 @@ pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
     line.last().copied()
 }
 
+/// The mean heading of `segments`, each from its first point to its second and counted once
+/// whatever its length, as a unit vector: the way the guide rails run where they cross a loft
+/// section (#40111). `None` when the segments have no heading between them.
+#[must_use]
+pub fn mean_heading(segments: impl IntoIterator<Item = (Vec3, Vec3)>) -> Option<Vec3> {
+    segments
+        .into_iter()
+        .filter_map(|(a, b)| (b - a).normalized())
+        .fold(Vec3::ZERO, |sum, d| sum + d)
+        .normalized()
+}
+
 /// Where a point `end` stops along a sampled path (`line`, with its direction `tangents` at each
 /// sample), measured by length along the path: `(total, stop, reached)`. `total` is the path's
 /// length; `reached` how far along it sample `i - 1` lies (0 for `i == 0`). `stop` is where `end`
@@ -203,6 +215,27 @@ mod tests {
         assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
         assert_eq!(polyline_point_at(&still, 0.5), None);
         assert_eq!(polyline_point_at(&line, f64::NAN), None);
+    }
+
+    /// #40111: segments of different lengths each count once toward the heading; ones that
+    /// cancel, or none, have no heading.
+    #[test]
+    fn segments_head_the_mean_of_their_ways() {
+        let o = Vec3::new(1.0, 2.0, 3.0);
+        let heading = super::mean_heading([
+            (o, o + Vec3::new(0.1, 0.0, 0.0)),
+            (o, o + Vec3::new(0.0, 30.0, 0.0)),
+            (o, o),
+        ])
+        .unwrap();
+        let half = 0.5_f64.sqrt();
+        assert!(
+            heading.dist(Vec3::new(half, half, 0.0)) < 1e-12,
+            "{heading:?}"
+        );
+        let x = Vec3::new(2.0, 0.0, 0.0);
+        assert_eq!(super::mean_heading([(o, o + x), (o + x, o)]), None);
+        assert_eq!(super::mean_heading([]), None);
     }
 
     /// #33928: a point between two samples' planes is read linearly between them; one before

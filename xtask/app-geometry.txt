@@ -1538,7 +1538,7 @@ crates/kernel-solidcore/src/helix.rs:helix_profile normalized=1
 crates/kernel-solidcore/src/iso.rs:iso_record cross=1
 crates/kernel-solidcore/src/loft_blend.rs:section_frames normalized=1
 crates/kernel-solidcore/src/loft_rails.rs:line_of dot=1,normalized=1
-crates/kernel-solidcore/src/loft_rails.rs:railed_ending normalized=2
+crates/kernel-solidcore/src/loft_rails.rs:railed_spaced normalized=2
 crates/kernel-solidcore/src/loft_rails.rs:section_normals dot=3
 crates/kernel-solidcore/src/loft_rails.rs:section_planes cross=1,dot=1,normalized=1
 crates/kernel-solidcore/src/matchsurf.rs:Patch::normal_near cross=1,normalized=1

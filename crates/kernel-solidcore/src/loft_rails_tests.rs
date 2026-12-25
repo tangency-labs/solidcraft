@@ -516,6 +516,37 @@ fn arcs_of_different_turns_take_rails() {
     assert!(worst < 1e-6, "the rail is {worst} mm off the loft");
 }
 
+/// A circle of diameter `d` square to the arc of radius 40 about the y axis, at `deg` along it,
+/// touching it from the inside.
+fn on_arc(deg: f64, d: f64) -> (Plane, Loop2) {
+    let a = deg * PI / 180.0;
+    let out = Vec3::new(a.det_cos(), 0.0, a.det_sin());
+    (Plane { origin: out * 40.0, x: out * -1.0, y: Vec3::Y }, Loop2::circle(Vec2::new(0.5 * d, 0.0), 0.5 * d))
+}
+
+/// A rail that runs on steadily from section to section is taken although the sections' sizes
+/// change sharply along it (#40111): an arc of radius 40 from 0° to 120°, with circles of
+/// diameter 28, 16, 28 and 3 at 0°, 15°, 105° and 120° touching it from the inside. Spaced by
+/// their vertices (opposite the rail), the plain loft through the four swings back past the
+/// small circle at 120°; spaced by their middles and faced along the rail it runs on. The rail
+/// lies on the loft, and the loft stays between its end sections' planes (z = 0 at 0°, x = -20 at
+/// 120° on the rail) and inside the rail (x ≤ 40, z ≤ 40), given in either order.
+#[test]
+fn a_rail_along_sections_of_very_different_sizes_takes_the_loft() {
+    let arc: Vec<Vec3> = (0..=240).map(|i| f64::from(i) * PI / 360.0).map(|a| Vec3::new(40.0 * a.det_cos(), 0.0, 40.0 * a.det_sin())).collect();
+    let sections = [on_arc(0.0, 28.0), on_arc(15.0, 16.0), on_arc(105.0, 28.0), on_arc(120.0, 3.0)];
+    let mut reversed = sections.clone();
+    reversed.reverse();
+    for sections in [sections, reversed] {
+        let b = loft_with_rails(&sections, std::slice::from_ref(&arc), RailFit::Scale).unwrap();
+        let worst = arc.iter().map(|p| off(&b, *p)).fold(0.0, f64::max);
+        assert!(worst < 1e-2, "the rail is {worst} mm off the loft");
+        let m = measure(&b).unwrap();
+        let (lo, hi) = (m.bbox.min, m.bbox.max);
+        assert!(lo.z > -1e-6 && lo.x > -20.0 - 1e-6 && hi.x < 40.0 + 1e-6 && hi.z < 40.0 + 1e-3, "{:?}", m.bbox);
+    }
+}
+
 /// A section on the plane through the origin with axes `x` and `y` (normal x × y), with no curves:
 /// enough for the normals.
 fn facing(x: Vec3, y: Vec3) -> crate::loft_rails::Section {
