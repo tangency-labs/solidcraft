@@ -1183,7 +1183,7 @@ impl Edit {
             let at = p.0.checked_mul(net.cols).and_then(|r| r.checked_add(p.1));
             let was = at.and_then(|n| net.points.get(n));
             match (was, moves.get(p)) {
-                (Some(was), Some(to)) => was.iter().zip(to).all(|(a, b)| (a - b).abs() <= tol),
+                (Some(was), Some(to)) => (Vec3::from(*was) - Vec3::from(*to)).length() <= tol,
                 (_, to) => to.is_none(),
             }
         };
