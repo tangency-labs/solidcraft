@@ -219,28 +219,25 @@ impl Other {
             if piece.reach.min_distance(&here) > least {
                 continue;
             }
-            let foot = match &piece.ellipse {
-                Some((e, range)) => {
-                    let stopped = || k.check_cancelled(OP).is_err();
-                    conic::closest_over(e, *range, &conic::Target::Point(values(p)), &stopped)
-                        .map_err(|conic::Cancelled| SolidError::Cancelled { operation: OP })?
-                        .map(|c| Point3::new(c.on_ellipse.x, c.on_ellipse.y, c.on_ellipse.z))
-                }
-                None => {
-                    let dropped = piece.made.curve.drop_point(
-                        k,
-                        &piece.made.interval,
-                        p,
-                        None,
-                        AT_END / 2.0,
-                        None,
-                        SolverOperation::Minimize,
-                    )?;
-                    if dropped.success {
-                        Some(piece.made.curve.evaluate_point(k, dropped.parameter)?)
-                    } else {
-                        None
-                    }
+            let foot = if let Some((e, range)) = &piece.ellipse {
+                let stopped = || k.check_cancelled(OP).is_err();
+                conic::closest_over(e, *range, &conic::Target::Point(values(p)), &stopped)
+                    .map_err(|conic::Cancelled| SolidError::Cancelled { operation: OP })?
+                    .map(|c| Point3::new(c.on_ellipse.x, c.on_ellipse.y, c.on_ellipse.z))
+            } else {
+                let dropped = piece.made.curve.drop_point(
+                    k,
+                    &piece.made.interval,
+                    p,
+                    None,
+                    AT_END / 2.0,
+                    None,
+                    SolverOperation::Minimize,
+                )?;
+                if dropped.success {
+                    Some(piece.made.curve.evaluate_point(k, dropped.parameter)?)
+                } else {
+                    None
                 }
             };
             if let Some(foot) = foot {
@@ -609,8 +606,8 @@ mod tests {
     }
 
     /// Arcs of radius 20 and 20.5: 0.5 apart everywhere about one centre. With the centres 0.5
-    /// apart too, a point of the first at angle t is √(400.25 - 20 cos t) from the second's, so
-    /// the distance runs from 1 at t = 0 to 0 at t = π.
+    /// apart too, a point of the first at angle t is √(400.25 - 20 cos t) from the second's, and
+    /// 20 cos t is its x, so the distance runs from 1 at t = 0 to 0 at t = π.
     #[test]
     fn arcs_of_different_radius() {
         let a = [arc(0.0, 20.0, [0.0, PI])];
@@ -621,8 +618,7 @@ mod tests {
         let g = apart(&a, &[arc(0.5, 20.5, [-0.1, 3.3])], None);
         near(top(&g).distance, 1.0, 1e-9);
         for s in &g.stations {
-            let t = s.point.y.atan2(s.point.x);
-            near(s.distance, 20.5 - (400.25 - 20.0 * t.cos()).sqrt(), 1e-9);
+            near(s.distance, 20.5 - (400.25 - s.point.x).sqrt(), 1e-9);
         }
     }
 
