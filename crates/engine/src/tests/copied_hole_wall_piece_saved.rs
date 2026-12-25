@@ -642,8 +642,8 @@ fn a_sketch_on_a_side_whose_lines_a_change_leaves_off_straight_is_not_put_on_ano
 }
 
 /// #35622: a side drawn as three lines, exactly straight or meeting 3.8e-8 mm off straight, is painted on one of them, and
-/// then its right or its left corner moves up by 3, which parts it. The paint is on the piece it was put on, also when
-/// the design was saved and opened before the change.
+/// the body is mirrored; then its right or its left corner moves up by 3, which parts it. The paint is on the piece it was
+/// put on, on the mirrored copy too, also when the design was saved and opened before the change.
 #[test]
 fn paint_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
     let right = ("l1.start", [45, -41]);
@@ -667,6 +667,8 @@ fn paint_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
                 run(&mut s, "sketch.line", json!({"points": [[-15, y], [-15, 24]]}));
                 run(&mut s, "solid.extrude", json!({"profiles": "all", "distance": 6}));
                 run(&mut s, "appearance.assign", json!({"body": "Body1", "faces": [[x, y, 3]], "color": "#ff0000"}));
+                let below = json!({"origin": [0, 0, -10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0], "normal": [0, 0, 1]});
+                run(&mut s, "solid.mirror", json!({"bodies": ["Body1"], "plane": below}));
                 if saved {
                     let dir = tempfile::tempdir().unwrap();
                     let path = dir.path().join("plate.sc");
@@ -676,10 +678,13 @@ fn paint_on_a_merged_side_stays_on_its_piece_once_the_side_parts() {
                 }
                 run(&mut s, "sketch.move_point", json!({"sketch": "S", "point": corner, "to": to}));
                 let state = s.model.state();
-                let body = state.body("Body1").unwrap();
-                let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(face, _)| face).collect();
-                let piece = solidcraft_doc::appearance::face_index_at(body, cad_values::Vec3::new(want[0], want[1], want[2])).unwrap();
-                assert_eq!(painted, [piece], "off {off}, painted at {x}, {corner} moved, saved {saved}");
+                for (name, z) in [("Body1", want[2]), ("Body1 (2)", -20.0 - want[2])] {
+                    let body = state.body(name).unwrap();
+                    let painted: Vec<usize> = s.doc.face_colors(body).into_iter().map(|(face, _)| face).collect();
+                    let at = cad_values::Vec3::new(want[0], want[1], z);
+                    let piece = solidcraft_doc::appearance::face_index_at(body, at).unwrap();
+                    assert_eq!(painted, [piece], "off {off}, painted at {x}, {corner} moved, saved {saved}, {name}");
+                }
             }
         }
     }
