@@ -122,12 +122,14 @@ pub fn find_closed_tip(
         return Ok(None);
     }
     let p = vertex::point(b, end)?;
+    if std::env::var("TD").is_ok() { eprintln!("TD candidate {side:?} to {end:?} {p:?} kinds {:?} {:?}", edge::curve(b, e)?.map(|c| std::mem::discriminant(c.kind())), edge::curve(b, n)?.map(|c| std::mem::discriminant(c.kind()))); } // DIAG
     let (Some(ce), Some(cn)) = (
         carried_on(k, b, e, at, p, vertex::tolerance(b, end)?)?,
         carried_on(k, b, n, at, p, vertex::tolerance(b, end)?)?,
     ) else {
         return Ok(None);
     };
+    if std::env::var("TD").is_ok() { eprintln!("TD carried on, backs {:?} {:?} tol side {:?} at {:?} end {:?}", ce.back, cn.back, edge::tolerance(b, side)?, vertex::tolerance(b, at)?, vertex::tolerance(b, end)?); } // DIAG
     if ce.back.dot(cn.back) < det::cos(k.tolerances.ang_tol_deg.to_radians()) {
         return Ok(None);
     }

@@ -443,7 +443,10 @@ pub fn chain_off_short_seam_pieces(
             continue;
         };
         let mut trial = b.clone_standing_for_self_keeping_definitions()?;
-        match open_closed_tip(k, &mut trial, tip) {
+        if std::env::var("TIP").as_deref() == Ok("1") { continue; } // DIAG
+        let opened = open_closed_tip(k, &mut trial, tip);
+        if std::env::var("TD").is_ok() { eprintln!("TD opened {opened:?}"); } // DIAG
+        match opened {
             Ok(()) => {
                 *b = trial;
                 moved = true;
@@ -469,13 +472,16 @@ fn closed_tip_at(
     at: VertexId,
     pair: [EdgeId; 2],
 ) -> Result<Option<ClosedTip>> {
+    if std::env::var("TIP").as_deref() == Ok("0") { return Ok(None); } // DIAG
     let mut seams = Vec::new();
     for x in vertex::edges(b, at, None)? {
         if edge::faces(b, x, None)?.len() == 1 && edge::is_seam(k, b, x)? {
             seams.push(x);
         }
     }
-    find_closed_tip(k, b, at, pair, &seams)
+    let r = find_closed_tip(k, b, at, pair, &seams);
+    if std::env::var("TD").is_ok() { eprintln!("TD tip at {at:?} {:?} pair {pair:?} seams {seams:?} edges {:?}: {:?}", vertex::point(b, at)?, vertex::edges(b, at, None)?, r.as_ref().map(|t| t.as_ref().map(|t| (t.end, t.side, t.faces)))); } // DIAG
+    r
 }
 
 /// Split point `v` of `b` ([`across_split_point`]), between two edges of the two faces `on`,
