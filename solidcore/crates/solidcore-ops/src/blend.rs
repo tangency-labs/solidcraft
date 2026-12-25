@@ -10521,14 +10521,16 @@ fn strips_then_the_rest(
 enum StripsAlone {
     /// All of it, the other edges gone with the strips: the faces made.
     Built(Vec<usize>),
-    /// They leave some of what the round of another edge would take: the middle of that edge.
+    /// They leave some of what the round of an edge that ends a strip would take: the middle of
+    /// that edge.
     LeavesOf(Option<[f64; 3]>),
 }
 
-/// The rounds `asked` of narrow flat strips' two long edges and of edges those rounds take away
-/// whole (a strip's ends): the long edges' alone, on `body`, where nothing is left of what each
-/// other edge's own round would take over its length. `None`, `body` untouched, where no strip is
-/// swallowed, what another edge's round takes is not known, or the long edges are refused.
+/// The rounds `asked` of narrow flat strips' two long edges, of edges that end those strips and go
+/// with them, and of any others: the long edges' first, taken where they leave nothing of what each
+/// end edge's own round would take over its length, then the others' on what that left. `None`,
+/// `body` untouched, where no strip is swallowed, no picked edge ends one, what an end edge's round
+/// takes is not known, or a turn is refused.
 ///
 /// # Errors
 /// The kernel's errors from the plan, the turns and the volumes; [`Error::ChangedMeanwhile`].
@@ -10567,28 +10569,46 @@ fn strips_without_their_ends(
         let (Some(places), Some(part)) = (places, part_size(k, b)?) else {
             return Ok(Ok(None));
         };
-        let mut others = Vec::new();
+        // the strips: the face each pair has on both sides of it
+        let mut strips = Vec::new();
+        for pair in &pairs {
+            let [Some(&one), Some(&other)] = pair.map(|i| picked.get(i)) else {
+                return Ok(Ok(None));
+            };
+            let far = edge::faces(b, other, None)?;
+            let near = edge::faces(b, one, None)?;
+            strips.extend(near.into_iter().filter(|f| far.contains(f)));
+        }
+        let mut turn_of = Vec::new();
+        let mut ends = Vec::new();
         for (i, (&e, &size)) in picked.iter().zip(each).enumerate() {
-            if pairs.iter().any(|pair| pair.contains(&i)) {
+            let pair = pairs.iter().position(|pair| pair.contains(&i));
+            let faces = edge::faces(b, e, None)?;
+            if pair.is_some() || !faces.iter().any(|f| strips.contains(f)) {
+                turn_of.push(Some(pair.unwrap_or(pairs.len())));
                 continue;
             }
+            turn_of.push(None);
             let Some(own) = own_round(k, b, e, size)? else {
                 return Ok(Ok(None));
             };
             let at = edge_end_points(b, e)?.map(|[p, q]| (p + (q - p) * 0.5).to_array());
-            others.push((own, at));
+            ends.push((own, at));
         }
-        Ok(Ok(Some((places, pairs, others, nothing_of(part)))))
+        Ok(Ok(Some((
+            places,
+            pairs.len(),
+            turn_of,
+            ends,
+            nothing_of(part),
+        ))))
     })??;
-    let Some((places, pairs, others, nothing)) = found else {
+    let Some((places, strips, turn_of, ends, nothing)) = found else {
         return Ok(None);
     };
-    if pairs.is_empty() {
+    if strips == 0 || ends.is_empty() {
         return Ok(None);
     }
-    let turn_of: Vec<Option<usize>> = (0..edges.len())
-        .map(|i| pairs.iter().position(|pair| pair.contains(&i)))
-        .collect();
     let turned = Turned {
         places: &places,
         turn_of: &turn_of,
@@ -10601,20 +10621,27 @@ fn strips_without_their_ends(
         },
         caps: None,
         whole: true,
-        strips: pairs.len(),
+        strips,
         measured: false,
         tag: PICKED_ID,
         alone: false,
     };
-    let sequence: Vec<usize> = (0..pairs.len()).collect();
-    let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
+    let sequence: Vec<usize> = (0..=strips).collect();
+    let alone = sequence.get(..strips).unwrap_or_default();
+    let Some((mut out, mut made, mut seen)) = in_turns(body, turned, alone)? else {
         return Ok(None);
     };
-    for (own, at) in &others {
+    for (own, at) in &ends {
         let left = consume::left_of(&copy, &out, own)?;
         if left.is_nan() || left.abs() > nothing {
             return Ok(Some(StripsAlone::LeavesOf(*at)));
         }
+    }
+    if turn_of.contains(&Some(strips)) {
+        let Some(all) = in_turns(body, turned, &sequence)? else {
+            return Ok(None);
+        };
+        (out, made, seen) = all;
     }
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);

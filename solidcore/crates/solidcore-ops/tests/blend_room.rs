@@ -3286,6 +3286,28 @@ fn a_strip_whose_end_edge_goes_with_it_is_rounded_as_its_long_edges_alone() {
                 (got - want).abs() < 1e-9 * want,
                 "{w} {end:?}: {got} vs {want}"
             );
+            // the far edge, away from the flat, picked besides, last and first: its round takes
+            // its own off, `r^2 (1 / tan(a/2) - (pi - a) / 2)` of the section, `a` its angle
+            let cos = -high / det::sqrt(1.0 + high * high);
+            let half = 0.5 * (std::f64::consts::PI - det::acos(cos));
+            let round = r * r * (det::sqrt((1.0 + cos) / (1.0 - cos)) - half);
+            let want = want - length * round;
+            let far = [far, top, 0.5 * length];
+            for first in [false, true] {
+                let mut picks = picks.clone();
+                picks.insert(if first { 0 } else { picks.len() }, far);
+                let b = part.copy().unwrap();
+                let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+                let sizes = vec![r; edges.len()];
+                blend(&b, Blend::Round, &edges, &sizes, &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{w} {end:?} far {first}: {e:?}"));
+                assert!(b.check(CheckLevel::All).unwrap().is_valid());
+                let got = b.volume(1e-12).unwrap();
+                assert!(
+                    (got - want).abs() < 1e-9 * want,
+                    "{w} {end:?} far {first}: {got} vs {want}"
+                );
+            }
         }
     }
     // steeper below, the long edges' rounds leave a piece of the end edge's own: that edge is
@@ -3307,6 +3329,18 @@ fn a_strip_whose_end_edge_goes_with_it_is_rounded_as_its_long_edges_alone() {
         panic!("{made:?}");
     };
     assert_eq!(edge_at(&b, at), edges[2], "{at:?}");
+    // the same with an edge far from the flat picked besides, last and first
+    let far = edge_at(&b, [81.411399035, -14.903077364, 22.0]);
+    for picks in [
+        [edges[0], edges[1], edges[2], far],
+        [far, edges[0], edges[1], edges[2]],
+    ] {
+        let made = blend(&b, Blend::Round, &picks, &[2.0; 4], &[], Corners::Filled);
+        let Err(Error::StripEndLeftOver { at: Some(at) }) = made else {
+            panic!("{made:?}");
+        };
+        assert_eq!(edge_at(&b, at), edges[2], "{at:?}");
+    }
 }
 
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
