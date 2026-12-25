@@ -408,6 +408,23 @@ pub(crate) const SMOOTH: f64 = 1e-5;
 /// line, a round of radius `r` stands `r s² / 2` proud of the face, 0.002 for a radius of 4.
 const TURN_PAST: f64 = 0.03;
 
+/// Whether a contact line `contact` from the edge lies past where `turns`
+/// ([`CarriedFace::other_turns`]) starts, by more than [`TURN_PAST`].
+fn past_turn(turns: Option<[f64; 2]>, contact: f64) -> bool {
+    turns.is_some_and(|[from, _]| from < contact * (1.0 - TURN_PAST))
+}
+
+/// [`CarriedFace::past_turn`] of a round `chord` wide from contact to contact, between the carried
+/// face and `other` ([`CarriedFace::other`]). The contact lines of a round lie equally far from the
+/// edge, `chord / (2 cos(a / 2))` for normals an angle `a` apart.
+#[must_use]
+pub fn chord_past_turn(turns: Option<[f64; 2]>, other: Option<[f64; 2]>, chord: f64) -> bool {
+    other.is_some_and(|[_, cos]| {
+        let apart = (2.0 * (1.0 + cos)).max(f64::MIN_POSITIVE).sqrt();
+        past_turn(turns, chord / apart)
+    })
+}
+
 /// Where the flat face `face` of the edge `e` runs on smoothly into faces that turn back behind
 /// its plane ([`CarriedFace::other_turns`]): `normal` is its outward unit normal, `off` the unit
 /// direction in it away from the edge, `origin` a point of the edge's line. Such a face is found
@@ -577,8 +594,7 @@ pub fn carried_faces(k: &Kernel, b: &mut Brep, e: EdgeId, radius: f64) -> Result
             other_side,
             other: flat.then(|| [other.dot(across), other.dot(normal)]),
             other_turns,
-            past_turn: other_turns
-                .is_some_and(|[from, _]| from < radius * half_tan * (1.0 - TURN_PAST)),
+            past_turn: past_turn(other_turns, radius * half_tan),
         });
     }
     Ok(out)

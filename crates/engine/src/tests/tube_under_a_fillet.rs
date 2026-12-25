@@ -472,6 +472,41 @@ fn a_low_step_s_rounds_beside_a_hole_in_the_floor_build() {
     assert!((volume(&mut s) - 13782.816584).abs() < 1e-5, "{}", volume(&mut s));
 }
 
+/// The foot's round given by its chord, over a hole in the wall. 4.10118 mm from contact to contact is a
+/// ball of 2.9 mm, which ends 0.1 mm short of the top round, so it builds, the hole open through it: the
+/// flat volume, less the top round, plus the foot's, less the hole's column integrated apart from the
+/// kernel. A chord of 5.65685 mm on the issue's step is its ball of 4 mm, and is refused as that is.
+#[test]
+fn a_low_step_s_chord_round_counts_as_its_ball_does() {
+    let step = |size: [f64; 3], wall: f64, height: f64, top: f64, hole: &Value| {
+        let mut s = Session::default();
+        let [length, width, base] = size;
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, 0, 0], "length": length, "width": width, "height": base, "operation": "new", "body_name": "P"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [0, wall, base], "length": length, "width": width - wall, "height": height, "operation": "join", "targets": ["P"]}),
+        );
+        run(&mut s, "solid.cylinder", hole.clone());
+        run(&mut s, "solid.fillet", json!({"edges": [[3, wall, base + height]], "radius": top}));
+        s
+    };
+    let hole = json!({"radius": 1.2, "height": 60, "base": [25, -5, 11.5], "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let mut s = step([40.0, 30.0, 10.0], 12.0, 8.0, 5.0, &hole);
+    run(&mut s, "solid.fillet", json!({"edges": [[3, 12, 10]], "type": "chord", "radius": 4.10118}));
+    assert!((volume(&mut s) - 17534.072894).abs() < 1e-3, "{}", volume(&mut s));
+
+    let hole = json!({"radius": 0.5, "height": 7, "base": [15, 6, 11], "axis": [0, 1, 0], "operation": "cut", "targets": ["P"]});
+    let mut s = step([30.0, 20.0, 10.0], 8.0, 6.0, 4.0, &hole);
+    let before = volume(&mut s);
+    assert!(s.execute("solid.fillet", &json!({"edges": [[3, 8, 10]], "type": "chord", "radius": 5.65685})).is_err());
+    assert!((volume(&mut s) - before).abs() < 1e-9, "the part stays as it was");
+}
+
 /// The same on its side: a tread 5.36 wide before a wall, its front edge rounded by 4.55, and a blind
 /// hole in the tread that comes out partly in that round. The round at the wall's foot closed it.
 /// It is refused; with the hole cut last the part builds.

@@ -9918,6 +9918,13 @@ impl CarriedFace {
         .map_err(|_| Error::Argument)
     }
 
+    /// [`Self::past_turn`] for a round `chord` wide from contact to contact, whose contact lines
+    /// lie nearer to the edge than those of a ball of that radius.
+    #[must_use]
+    pub fn chord_past_turn(&self, chord: f64) -> bool {
+        solidcore::blend::carried_face::chord_past_turn(self.other_turns, self.other, chord)
+    }
+
     /// Whether a round of the edge that would have rolled on over the face that turns back
     /// ([`Self::past_turn`]) was refused for a hole or pin that is not on the carried face, `lost`
     /// where those it would have removed stand ([`band_features_lost`]): one there stands in no

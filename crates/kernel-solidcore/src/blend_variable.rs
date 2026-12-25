@@ -370,7 +370,9 @@ pub fn fillet_chord_removing(body: &Body, edges: &[Vec3], chord: f64) -> Result<
         gone = dropped;
         b
     });
-    let b = crate::blend::or_carried_on(plain, body, edges, chord, |carried| crate::blend_smlib::fillet_chord(carried, edges, chord))?;
+    let b = crate::blend::or_carried_on(plain, body, edges, (chord, crate::blend::Rolls::Chord), |carried| {
+        crate::blend_smlib::fillet_chord(carried, edges, chord)
+    })?;
     Ok((b, gone))
 }
 
