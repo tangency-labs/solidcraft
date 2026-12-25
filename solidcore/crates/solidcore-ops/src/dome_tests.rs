@@ -541,3 +541,59 @@ fn issue_36079_shell_of_filleted_domed_block_and_hexagon_is_valid() {
     assert!(chk.is_valid(), "hex wall=0.8: {}", chk.text);
     assert_eq!(hex_domed.solid_count().unwrap(), 1);
 }
+
+/// Issue #36079 review (`rev-145`): unfilleted 4-sided and 3-sided domed prisms that `main`
+/// already shells cleanly must stay valid with the same volumes (2429.803 mm³ and 1009.488 mm³).
+#[test]
+fn issue_36079_shell_of_unfilleted_domed_quad_and_tri_prisms_stays_valid() {
+    use crate::offset::shell;
+    all_fixes();
+
+    let cases: &[(&str, &[[f64; 2]], f64, f64, f64, f64)] = &[
+        (
+            "quad",
+            &[
+                [23.2453645274313, 10.939961792853818],
+                [-13.674952241067276, 18.59629162194504],
+                [-23.2453645274313, -10.939961792853818],
+                [13.674952241067261, -18.596291621945046],
+            ],
+            13.187033563182414,
+            4.81405392351334,
+            0.8,
+            2429.803,
+        ),
+        (
+            "tri",
+            &[
+                [32.984769980905206, 5.746558964440969],
+                [-22.713217549891446, 19.979239510939735],
+                [-10.271552431013776, -25.725798475380696],
+            ],
+            7.916252025175699,
+            3.662909616763427,
+            0.4,
+            1009.488,
+        ),
+    ];
+
+    for &(label, pts, h, dome_h, wall, want_vol) in cases {
+        let base = prism(&polygon(pts, 0.0), h);
+        let (rec, _) = base.to_record().unwrap();
+        let (b, o) = Body::from_record(&rec, true).unwrap();
+        let top = flat_at(&b, &o, h);
+        let domed = dome(&b, &o, top, dome_h, DomeShape::Elliptical, false).unwrap();
+        let (rec, _) = domed.to_record().unwrap();
+        let (body, ord) = Body::from_record(&rec, true).unwrap();
+        let bottom = flat_at(&body, &ord, 0.0);
+        shell(&body, &ord, &[bottom], -wall).unwrap();
+        let chk = body.check(crate::CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "{label}: {}", chk.text);
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let got = volume(&body);
+        assert!(
+            (got - want_vol).abs() < 0.05,
+            "{label}: got {got:.6} vs {want_vol:.3}"
+        );
+    }
+}

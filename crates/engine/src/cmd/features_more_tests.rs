@@ -8461,7 +8461,7 @@ fn shelled_filleted_domed_block_and_hexagon_stay_valid() {
         .map(|i| {
             let a0 = f64::from(i) * std::f64::consts::PI / 3.0;
             let a1 = f64::from(i + 1) * std::f64::consts::PI / 3.0;
-            [7.5 * (a0.cos() + a1.cos()), 7.5 * (a0.sin() + a1.sin()), 15.0]
+            [7.5 * (a0.det_cos() + a1.det_cos()), 7.5 * (a0.det_sin() + a1.det_sin()), 15.0]
         })
         .collect();
     run(&mut h, "solid.fillet", json!({"edges": hex_edges, "radius": 2.5}));
