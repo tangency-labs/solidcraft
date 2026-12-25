@@ -390,3 +390,22 @@ fn a_leaning_wall_s_foot_is_rounded_over_a_bore_through_the_wall() {
         assert!((built - expected).abs() < 1e-5, "{r} {bore} {d}: {built} against {expected}");
     }
 }
+
+/// `fillet-leaning-wall-bore-0.71.0.sc`, saved by SolidCraft 0.71.0 (`solidcraft-cli run --save`): the
+/// part of the test above with a round of 6 over a bore of radius 0.5, 2 up the wall. Opened, it is
+/// shown as saved, and the rebuild makes the same part, where the fillet could not be rebuilt.
+#[test]
+fn a_leaning_wall_s_round_over_a_bore_saved_by_0_71_0_is_rebuilt_the_same() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-leaning-wall-bore-0.71.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    // by the sums of the test above, with the sketch's top corners at the 6 decimals they are saved with
+    let saved = 33_482.773_019;
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "shown as 0.71.0 saved it: {}", volume(&mut s));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently") && !said.contains("can't be rebuilt"), "{said}");
+    // made again from its sketch on
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!((volume(&mut s) - saved).abs() < 1e-4, "the rebuild: {}", volume(&mut s));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+}
