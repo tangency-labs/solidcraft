@@ -11088,7 +11088,7 @@ enum RunOutPlan {
         /// Chamfers that meet at a vertex are cut too, together.
         meeting: bool,
     },
-    /// After [`RunOutPlan::ChamferCut`] too: equal chamfers whose plane breaks through a wall into
+    /// In place of [`RunOutPlan::ChamferCut`]: equal chamfers whose plane breaks through a wall into
     /// the open air behind it, cut between the planes square to their edges' ends
     /// ([`solidcore::blend::run_out::plan_chamfer_through_walls`]).
     ChamferThroughWalls,
@@ -12135,7 +12135,7 @@ fn chamfer_sides_impl(
 /// is what the cuts leave of it, and where the blend failed to build: a refusal for want of room
 /// names what does fit, and stands.
 ///
-/// A chamfer refused because it breaks through a wall is then cut between its edge's ends
+/// A chamfer refused because it breaks through a wall is cut between its edge's ends instead
 /// ([`RunOutPlan::ChamferThroughWalls`]), unless the caller keeps hollows closed
 /// ([`with_voids_kept`]).
 ///
@@ -12169,42 +12169,37 @@ fn cut_where_refused(
             ..
         }
     ) && !past_voids::voids_kept();
-    let cuts = [
-        ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting }),
+    // no part whose chamfer breaks through a wall is convex round it, as the plane's cut asks
+    let (name, which) = if through_a_wall {
         (
             "ops.blend.chamfer_through_walls",
             RunOutPlan::ChamferThroughWalls,
-        ),
-    ];
-    for (name, which) in cuts {
-        if which == RunOutPlan::ChamferThroughWalls && !through_a_wall {
-            continue;
-        }
-        let note = crate::session::note();
-        let code = crate::session::code_now();
-        match crate::attempts::run_opt(name, || {
-            blend_running_out(
-                body,
-                order,
-                Blend::Chamfer,
-                edges,
-                each,
-                contract,
-                judge,
-                which,
-            )
-        }) {
-            Ok(Some(made)) => return Ok(made),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e);
-            }
-            Ok(None) | Err(_) => {
-                crate::session::note_back(note);
-                crate::session::code_back(code);
-            }
+        )
+    } else {
+        ("ops.blend.chamfer_cut", RunOutPlan::ChamferCut { meeting })
+    };
+    let note = crate::session::note();
+    let code = crate::session::code_now();
+    match crate::attempts::run_opt(name, || {
+        blend_running_out(
+            body,
+            order,
+            Blend::Chamfer,
+            edges,
+            each,
+            contract,
+            judge,
+            which,
+        )
+    }) {
+        Ok(Some(made)) => Ok(made),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Ok(None) | Err(_) => {
+            crate::session::note_back(note);
+            crate::session::code_back(code);
+            Err(refused)
         }
     }
-    Err(refused)
 }
 
 /// [`chamfer_sides_impl`] as the executives build it, built once more as [`or_with_swept_walls`]

@@ -1027,3 +1027,52 @@ fn a_rim_that_would_fall_in_two_keeps_its_corner() {
     assert!(matches!(r, Err(Error::TooLarge { .. })), "{r:?}");
     close(volume(&plate), RIMMED_PLATE);
 }
+
+/// [`rimmed_plate`] with a post joined to it.
+fn rimmed_plate_with(corner: [f64; 3], size: [f64; 3]) -> Body {
+    let post = make_box(corner, size).unwrap();
+    solidcore_ops::boolean::boolean(rimmed_plate(), post, BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
+/// A post on the plate within the chamfer is no wall of the corner: it would be cut away with it,
+/// so the chamfer is refused still, the body as it was. One the chamfer does not reach stays.
+#[test]
+fn a_post_behind_the_rims_corner_is_not_cut_away_with_it() {
+    all_fixes();
+    for (corner, d) in [([9.0, 9.0, 5.0], 30.0), ([14.0, 14.0, 5.0], 30.0)] {
+        let b = rimmed_plate_with(corner, [3.0, 3.0, 7.0]);
+        close(volume(&b), RIMMED_PLATE + 63.0);
+        let e = edge_at(&b, [0.0, 0.0, 8.5]);
+        let r = blend(&b, Blend::Chamfer, &[e], &[d], &[], Corners::Filled);
+        assert!(
+            matches!(r, Err(Error::TooLarge { .. })),
+            "{corner:?}: {r:?}"
+        );
+        close(volume(&b), RIMMED_PLATE + 63.0);
+    }
+    let b = rimmed_plate_with([20.0, 20.0, 5.0], [3.0, 3.0, 7.0]);
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE + 63.0 - off_the_corner(18.0));
+}
+
+/// The rim's inner corner rounded 4: all the round holds beside the sharp corner,
+/// (1 - pi / 4) 16 over its height 12, lies within the chamfer of 18 (its ends stand at
+/// x + y = 16), so what is left is what is left of the sharp one.
+#[test]
+fn a_chamfer_past_a_rims_rounded_inner_corner_leaves_the_same_walls() {
+    all_fixes();
+    let b = rimmed_plate();
+    let inner = edge_at(&b, [6.0, 6.0, 11.0]);
+    blend(&b, Blend::Round, &[inner], &[4.0], &[], Corners::Filled).unwrap();
+    close(
+        volume(&b),
+        RIMMED_PLATE + (1.0 - std::f64::consts::FRAC_PI_4) * 16.0 * 12.0,
+    );
+    let e = edge_at(&b, [0.0, 0.0, 8.5]);
+    blend(&b, Blend::Chamfer, &[e], &[18.0], &[], Corners::Filled).unwrap();
+    close(volume(&b), RIMMED_PLATE - off_the_corner(18.0));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
