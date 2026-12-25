@@ -837,6 +837,177 @@ pub fn radial_sector_classify_at_edge(
     )
 }
 
+/// How a face leaves an edge at one point of it: an edge use of the face, the edge's direction
+/// along that use and the direction into the face, square to it (its binormal).
+#[derive(Clone, Copy)]
+pub(crate) struct Leaving {
+    pub(crate) edgeuse: EdgeuseId,
+    tangent: Vec3,
+    binormal: Vec3,
+}
+
+/// The unit normal of `face` at `point`, a point on it, for a plane, a cylinder or a cone: known
+/// from the surface's definition, with no search for the point's parameters. `None` for any other
+/// surface, at a cone's apex and past it.
+///
+/// # Errors
+///
+/// Those of the surface's evaluation, which tells the side a cone's normal points to.
+fn normal_by_formula(k: &Kernel, b: &Brep, face: FaceId, point: Point3) -> Result<Option<Vec3>> {
+    let record = b.face(face)?;
+    let Some(surface) = record.surface.as_ref() else {
+        return Ok(None);
+    };
+    let cone = match surface.kind() {
+        SurfaceKind::Plane(plane) => return Ok(Some(plane.evaluate_normal())),
+        SurfaceKind::Cone(cone) if cone.rev().planar_generator => cone,
+        _ => return Ok(None),
+    };
+    let frame = cone.canonical().origin;
+    let axis = frame.z_axis();
+    let outward = |p: Point3| -> Option<Vec3> {
+        let d = p - frame.origin();
+        let height = d.dot(axis);
+        let across = d - height * axis;
+        let rho = across.length();
+        (rho > EFF_ZERO_SQRT && cone.radius(height) > EFF_ZERO_SQRT)
+            .then(|| (across / rho - cone.tan_semi_angle() * axis).unitize_or_z())
+    };
+    let middle = record.uv_domain.evaluate(0.5, 0.5);
+    let (Some(normal), Some(there)) = (outward(point), outward(surface.evaluate_point(k, middle)?))
+    else {
+        return Ok(None);
+    };
+    let side = there.dot(surface.evaluate_normal(
+        k,
+        middle,
+        crate::nurbs::knots::Side::Left,
+        crate::nurbs::knots::Side::Left,
+    )?);
+    Ok(if side > 0.5 {
+        Some(normal)
+    } else if side < -0.5 {
+        Some(-normal)
+    } else {
+        None
+    })
+}
+
+/// The middle point of `edge` and how each of its faces leaves it there, in the edge uses' order,
+/// where every one of them is a plane, a cylinder or a cone ([`normal_by_formula`]); `None` where
+/// one is not, or where the edge has no direction there. Reads the B-rep only: no trim is built
+/// and nothing is searched for.
+///
+/// # Errors
+///
+/// The B-rep walks' and those of the evaluations.
+pub(crate) fn faces_leaving_by_formula(
+    k: &Kernel,
+    b: &Brep,
+    edge: EdgeId,
+) -> Result<Option<(Point3, Vec<Leaving>)>> {
+    let record = b.edge(edge)?;
+    let Some(curve) = record.curve.as_ref() else {
+        return Ok(None);
+    };
+    let at = curve.evaluate(k, record.interval.evaluate(0.5), 1, true, true)?;
+    let (Some(&point), Some(&along)) = (at.first(), at.get(1)) else {
+        return Ok(None);
+    };
+    if along.length().is_nan() || along.length() <= EFF_ZERO {
+        return Ok(None);
+    }
+    let along = along.unitize_or_z();
+    let mut leaving = Vec::with_capacity(record.edgeuses.len());
+    let mut last: Option<(FaceId, Vec3)> = None;
+    for &edgeuse in &record.edgeuses {
+        let (Some(face), Some(faceuse)) = (eu1::face(b, edgeuse)?, eu1::faceuse(b, edgeuse)?)
+        else {
+            return Ok(None);
+        };
+        // an edge use and its mate are on one face
+        let normal = match last {
+            Some((f, normal)) if f == face => normal,
+            _ => match normal_by_formula(k, b, face, point)? {
+                Some(normal) => normal,
+                None => return Ok(None),
+            },
+        };
+        last = Some((face, normal));
+        let normal = if b.faceuse(faceuse)?.orientation == OrientType::Opposite {
+            -normal
+        } else {
+            normal
+        };
+        let tangent = if eu1::orientation(b, edgeuse)? == OrientType::Opposite {
+            -along
+        } else {
+            along
+        };
+        let binormal = normal.cross(tangent);
+        // a face that leaves the edge has its normal square to it
+        if binormal.length().is_nan() || binormal.length() < 0.999 {
+            return Ok(None);
+        }
+        leaving.push(Leaving {
+            edgeuse,
+            tangent,
+            binormal: binormal.unitize_or_z(),
+        });
+    }
+    Ok(Some((point, leaving)))
+}
+
+/// [`crate::topology::edge::find_radial_sector_at_edge`]'s sector at the edge's middle, from the
+/// directions of [`faces_leaving_by_formula`]: the edge use of `edge`, whose faces leave it by
+/// `sectors`, that holds the face leaving it by `classified`. By the same rule
+/// ([`radial_sector_classify_at_edge`]): the faces at least [`SECTOR_CLEAR_ANGLE`] apart and
+/// exactly one sector around the face. `None` where that does not decide, and for a wire or a
+/// lamina edge.
+///
+/// # Errors
+///
+/// The B-rep walks'.
+pub(crate) fn radial_sector_by_formula(
+    b: &Brep,
+    edge: EdgeId,
+    sectors: &[Leaving],
+    classified: &Leaving,
+) -> Result<Option<EdgeuseId>> {
+    if eu1::edge_is_lamina(b, edge)? {
+        return Ok(None);
+    }
+    let mut inside = None;
+    for one in sectors {
+        if eu1::orientation(b, one.edgeuse)? != OrientType::Same {
+            continue;
+        }
+        let radial = eu1::radial(b, one.edgeuse)?;
+        let Some(two) = sectors.iter().find(|l| Some(l.edgeuse) == radial) else {
+            return Ok(None);
+        };
+        let face = one.tangent.cross(classified.binormal).cross(one.tangent);
+        for (a, c) in [
+            (one.binormal, two.binormal),
+            (one.binormal, face),
+            (two.binormal, face),
+        ] {
+            if !a
+                .angle_between(c)
+                .is_ok_and(|angle| angle >= SECTOR_CLEAR_ANGLE)
+            {
+                return Ok(None);
+            }
+        }
+        if face.is_inside_sector(one.binormal, one.tangent.cross(one.binormal), two.binormal)
+            && inside.replace(one.edgeuse).is_some()
+        {
+            return Ok(None);
+        }
+    }
+    Ok(inside)
+}
+
 /// A point of an edge the sector classifications read at, with where the classified edge
 /// passes it: the parameters on both edges, the sum of their tolerances and the distance within
 /// which two places on them are one.
