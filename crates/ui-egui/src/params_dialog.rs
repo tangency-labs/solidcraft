@@ -3954,7 +3954,7 @@ mod tests {
         let neg = signed.iter().find(|x| x.name == "neg").cloned().unwrap_or_default();
         let grid =
             ParamGrid { app: &mut app, d: &mut d, rows: &[&neg], salt: "user", columns: &columns, right: 800.0, live: Default::default(), cols };
-        assert_eq!((grid.shown(&neg).0.as_str(), grid.text(0, value_col).as_ref()), ("−5.0000 mm", "-5.0000 mm"));
+        assert_eq!((grid.shown(&neg).0.as_str(), ui_kit::GridSource::text(&grid, 0, value_col).as_ref()), ("−5.0000 mm", "-5.0000 mm"));
         assert_eq!(check(&mut app, "grease * 4", "kg"), Ok("0.2000 kg".to_string()));
         assert_eq!(check(&mut app, "500 ml", "cm³"), Ok("500.0000 cm³".to_string()));
         assert!(check(&mut app, "grease", "mm").is_err());
