@@ -35,6 +35,21 @@ const LEADER_MM: f64 = 0.25;
 const ARROW_MM: f64 = 3.0;
 const ARROW_ANGLE: f64 = 20.0 * std::f64::consts::PI / 180.0;
 
+fn is_groove(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::SquareButt
+            | Kind::SingleVButt
+            | Kind::SingleBevelButt
+            | Kind::VBroadRootButt
+            | Kind::BevelBroadRootButt
+            | Kind::SingleUButt
+            | Kind::SingleJButt
+            | Kind::FlareVButt
+            | Kind::FlareBevelButt
+    )
+}
+
 /// Elementary weld kinds offered in the manual weld panel.
 const KINDS: &[Kind] = &[
     Kind::Fillet,
@@ -100,6 +115,19 @@ struct Picked {
     end: Option<Vec2>,
 }
 
+/// Snapshot of the fields loaded from an existing annotation, so editing one setting
+/// (for example moving the elbow or changing the tail) never drops unexposed fields.
+#[derive(Clone, Debug)]
+struct LoadedSides {
+    arrow: Option<WeldSide>,
+    other: Option<WeldSide>,
+    kind: Kind,
+    size_mm: String,
+    size_is_throat: bool,
+    length_mm: String,
+    contour: Option<Contour>,
+}
+
 /// One manual weld symbol being placed or edited.
 #[derive(Clone, Debug)]
 pub struct Draft {
@@ -121,6 +149,7 @@ pub struct Draft {
     field_weld: bool,
     system_b: bool,
     tail: String,
+    loaded: Option<LoadedSides>,
     refused: Option<String>,
 }
 
@@ -142,7 +171,7 @@ impl Draft {
             arrow_side: true,
             other_side: false,
             kind: Kind::Fillet,
-            size_mm: "4".into(),
+            size_mm: String::new(),
             size_is_throat: false,
             length_mm: String::new(),
             contour: None,
@@ -150,6 +179,7 @@ impl Draft {
             field_weld: false,
             system_b: false,
             tail: String::new(),
+            loaded: None,
             refused: None,
         }
     }
@@ -178,45 +208,61 @@ impl Draft {
         let Some(mm) = Self::parse_optional_mm(&self.size_mm)? else {
             return Ok(None);
         };
-        let size = match self.kind {
-            Kind::Fillet => {
-                if self.size_is_throat {
-                    Size::Throat(mm)
-                } else {
-                    Size::Leg(mm)
-                }
-            }
-            Kind::SquareButt
-            | Kind::SingleVButt
-            | Kind::SingleBevelButt
-            | Kind::VBroadRootButt
-            | Kind::BevelBroadRootButt
-            | Kind::SingleUButt
-            | Kind::SingleJButt
-            | Kind::FlareVButt
-            | Kind::FlareBevelButt => Size::ButtPenetration(mm),
-            _ => Size::Nominal(mm),
+        let size = if self.kind == Kind::Fillet {
+            if self.size_is_throat { Size::Throat(mm) } else { Size::Leg(mm) }
+        } else if is_groove(self.kind) {
+            Size::ButtPenetration(mm)
+        } else {
+            Size::Nominal(mm)
         };
         Ok(Some(size))
     }
 
-    /// Builds and validates the [`Weld`] record from the current form fields.
-    pub(crate) fn build_weld(&self) -> Result<Weld, String> {
-        let size = self.build_size()?;
+    fn build_side(&self, original: Option<&WeldSide>) -> Result<WeldSide, String> {
+        let side_fields_unchanged = self.loaded.as_ref().is_some_and(|l| {
+            l.kind == self.kind
+                && l.size_mm == self.size_mm
+                && l.size_is_throat == self.size_is_throat
+                && l.length_mm == self.length_mm
+                && l.contour == self.contour
+        });
+        if side_fields_unchanged
+            && let Some(orig) = original
+        {
+            return Ok(orig.clone());
+        }
+        let size_unchanged = self
+            .loaded
+            .as_ref()
+            .is_some_and(|l| l.kind == self.kind && l.size_mm == self.size_mm && l.size_is_throat == self.size_is_throat);
+        let size = if size_unchanged
+            && let Some(orig) = original
+            && orig.kind == self.kind
+        {
+            orig.size
+        } else {
+            self.build_size()?
+        };
         let length_mm = Self::parse_optional_mm(&self.length_mm)?;
-        let side = || WeldSide {
+        Ok(WeldSide {
             kind: self.kind,
             size,
             length_mm,
-            intermittent: None,
+            intermittent: original.and_then(|o| o.intermittent.clone()),
             contour: self.contour,
-            gap_mm: None,
-            angle_deg: None,
-        };
+            gap_mm: if is_groove(self.kind) { original.and_then(|o| o.gap_mm) } else { None },
+            angle_deg: if is_groove(self.kind) { original.and_then(|o| o.angle_deg) } else { None },
+        })
+    }
+
+    /// Builds and validates the [`Weld`] record from the current form fields.
+    pub(crate) fn build_weld(&self) -> Result<Weld, String> {
+        let orig_arrow = self.loaded.as_ref().and_then(|l| l.arrow.as_ref());
+        let orig_other = self.loaded.as_ref().and_then(|l| l.other.as_ref());
         let tail_trimmed = self.tail.trim();
         let weld = Weld {
-            arrow_side: self.arrow_side.then(side),
-            other_side: self.other_side.then(side),
+            arrow_side: self.arrow_side.then(|| self.build_side(orig_arrow)).transpose()?,
+            other_side: self.other_side.then(|| self.build_side(orig_other)).transpose()?,
             all_round: self.all_around,
             field: self.field_weld,
             tail: (!tail_trimmed.is_empty()).then(|| tail_trimmed.to_owned()),
@@ -259,6 +305,15 @@ impl Draft {
                 }
             }
         }
+        self.loaded = Some(LoadedSides {
+            arrow: weld.arrow_side.clone(),
+            other: weld.other_side.clone(),
+            kind: self.kind,
+            size_mm: self.size_mm.clone(),
+            size_is_throat: self.size_is_throat,
+            length_mm: self.length_mm.clone(),
+            contour: self.contour,
+        });
         self.all_around = weld.all_round;
         self.field_weld = weld.field;
         self.tail = weld.tail.clone().unwrap_or_default();
@@ -649,11 +704,78 @@ mod tests {
     fn draft_refuses_non_positive_size_and_empty_sides() {
         crate::i18n::install();
         let mut draft = Draft::new();
+        assert!(draft.size_mm.is_empty());
         draft.size_mm = "-2".into();
         assert!(draft.build_weld().is_err());
         draft.size_mm = "4".into();
         draft.arrow_side = false;
         draft.other_side = false;
         assert!(draft.build_weld().is_err());
+    }
+
+    #[test]
+    fn draft_preserves_unexposed_fields_on_edit() {
+        let original = Weld {
+            arrow_side: Some(WeldSide {
+                kind: Kind::Fillet,
+                size: Some(Size::UnequalLegs { first_mm: 5.0, second_mm: 8.0 }),
+                length_mm: Some(40.0),
+                intermittent: None,
+                contour: Some(Contour::Flush),
+                gap_mm: None,
+                angle_deg: None,
+            }),
+            other_side: Some(WeldSide {
+                kind: Kind::SquareButt,
+                size: Some(Size::ButtPenetration(3.0)),
+                length_mm: None,
+                intermittent: None,
+                contour: None,
+                gap_mm: Some(1.5),
+                angle_deg: None,
+            }),
+            all_round: false,
+            field: false,
+            tail: Some("GMAW".into()),
+        };
+        let mut draft = Draft::new();
+        draft.load_from_weld(&original);
+        // Editing tail or marks keeps both sides and unexposed fields intact.
+        draft.tail = "TIG".into();
+        draft.all_around = true;
+        let updated = draft.build_weld().unwrap();
+        assert_eq!(updated.arrow_side, original.arrow_side);
+        assert_eq!(updated.other_side, original.other_side);
+        assert_eq!(updated.tail.as_deref(), Some("TIG"));
+        assert!(updated.all_round);
+        // Editing length still preserves unexposed size variant on arrow_side.
+        draft.length_mm = "50".into();
+        let updated_len = draft.build_weld().unwrap();
+        let arrow = updated_len.arrow_side.unwrap();
+        assert_eq!(arrow.size, Some(Size::UnequalLegs { first_mm: 5.0, second_mm: 8.0 }));
+        assert_eq!(arrow.length_mm, Some(50.0));
+        // A groove weld preserves gap_mm and angle_deg across length edits too.
+        let groove = Weld {
+            arrow_side: Some(WeldSide {
+                kind: Kind::SingleVButt,
+                size: Some(Size::ButtPenetration(6.0)),
+                length_mm: Some(30.0),
+                intermittent: None,
+                contour: None,
+                gap_mm: Some(2.0),
+                angle_deg: Some(60.0),
+            }),
+            other_side: None,
+            all_round: false,
+            field: false,
+            tail: None,
+        };
+        let mut groove_draft = Draft::new();
+        groove_draft.load_from_weld(&groove);
+        groove_draft.length_mm = "45".into();
+        let updated_groove = groove_draft.build_weld().unwrap().arrow_side.unwrap();
+        assert_eq!(updated_groove.length_mm, Some(45.0));
+        assert_eq!(updated_groove.gap_mm, Some(2.0));
+        assert_eq!(updated_groove.angle_deg, Some(60.0));
     }
 }
