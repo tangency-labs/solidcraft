@@ -187,3 +187,28 @@ fn a_cut_in_another_sheet_is_read_as_without_the_move() {
         assert_eq!(part(square, true), part(square, false), "square: {square}");
     }
 }
+
+/// `flange-past-rounded-end-0.72.0.sc` was saved by SolidCraft 0.72.0: a 100 x 60 x 2.5 sheet with a flange, its
+/// end cut off at x = 98 across the bend, the corner there rounded, and a second flange that ran on to the old end at
+/// x = 100. It opens as saved and says so; built again, the flange stops at the end as on a sheet drawn 98 long
+/// (20036.324 mm³, see `a_flange_past_a_rounded_corner_of_the_moved_end_stops_at_the_end`).
+#[test]
+fn a_flange_past_a_rounded_end_saved_by_0_72_0_opens_as_saved_and_stops_at_the_end_when_rebuilt() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/flange-past-rounded-end-0.72.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let size = |s: &mut Session| {
+        let body = run(s, "inspect.measure", json!({}))["bodies"][0].clone();
+        [body["volume_mm3"].as_f64().unwrap(), body["bbox"]["max"][0].as_f64().unwrap()]
+    };
+    let saved = size(&mut s);
+    near(saved[0], 20089.749014717858, "volume as saved");
+    near(saved[1], 100.0, "reach as saved");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said:?}");
+    assert_eq!(size(&mut s), saved, "kept as saved");
+    run(&mut s, "timeline.use_rebuilt", json!({}));
+    let rebuilt = size(&mut s);
+    near(rebuilt[0], 20036.324490942938, "volume rebuilt");
+    near(rebuilt[1], 98.0, "reach rebuilt");
+}
