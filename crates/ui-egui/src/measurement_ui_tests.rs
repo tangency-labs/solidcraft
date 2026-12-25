@@ -129,7 +129,16 @@ fn painted_text(h: &mut Harness) -> Vec<String> {
 
 /// The measured lines painted in the view: each one's two ends, on screen.
 fn painted_spans(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
-    let stroke = egui::Stroke::new(2.0, solidcraft_theme::Tokens::get().manipulator);
+    painted_segments(h, 2.0)
+}
+
+/// The leaders painted from what is measured to a label dragged away: where each starts and ends.
+fn painted_leaders(h: &mut Harness) -> Vec<[egui::Pos2; 2]> {
+    painted_segments(h, 1.0)
+}
+
+fn painted_segments(h: &mut Harness, width: f32) -> Vec<[egui::Pos2; 2]> {
+    let stroke = egui::Stroke::new(width, solidcraft_theme::Tokens::get().manipulator);
     let span = |s: &egui::epaint::ClippedShape| match &s.shape {
         egui::Shape::LineSegment { points, stroke: drawn } if *drawn == stroke => Some(*points),
         _ => None,
@@ -578,6 +587,8 @@ fn measure_only(h: &mut Harness, items: Vec<Sel>) {
 }
 
 fn choose(h: &mut Harness, row: &str) {
+    // Long enough after the last click not to be the second of a double-click.
+    h.frames(20);
     h.step(&json!({"click":{"handle":format!("dialog:list:{row}")}})).unwrap();
     h.frames(3);
 }
@@ -673,6 +684,14 @@ fn a_circles_label_drags_away_while_its_ends_stay_on_the_circle() {
         for view in ["iso", "top", "front", "right", "bottom"] {
             h.call("ui.view", json!({"view":view}));
             assert_span_joins(&mut h, a, b, &format!("{row}, {view}"));
+            let rim = h.call("ui.at", json!({"world":[b.x, b.y, b.z]}))["result"].clone();
+            let rim = egui::pos2(rim[0].as_f64().unwrap() as f32, rim[1].as_f64().unwrap() as f32);
+            let (leaders, end) = (painted_leaders(&mut h), label().clamp(rim));
+            let [leader] = leaders.as_slice() else { panic!("{row}, {view}: one leader, not {leaders:?}") };
+            assert!(
+                leader[0].distance(rim) < 0.1 && leader[1].distance(end) < 0.1 && rim.distance(end) > 10.0,
+                "{row}, {view}: {leader:?} joins the rim at {rim:?} to the label at {end:?}"
+            );
             assert_eq!(circle_ends(&h).unwrap().1, a, "{row}, {view}: the same place on the circle");
         }
         h.call("ui.view", json!({"view":"iso"}));
@@ -680,12 +699,49 @@ fn a_circles_label_drags_away_while_its_ends_stay_on_the_circle() {
         h.call("ui.click", json!({"x": at.x, "y": at.y, "double": true}));
         h.frames(2);
         assert_eq!(label(), own, "{row}: a double-click puts the label back");
+        assert!(painted_leaders(&mut h).is_empty(), "{row}: beside the rim it needs no leader");
     }
     // Close up, the rim leaves the view: the label stays in it.
     h.app.cam.distance = 5.0;
     h.frames(3);
     let view = crate::scenario::rect_of("measure:label").unwrap();
     assert!(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1600.0, 1000.0)).contains_rect(view), "{view:?}");
+}
+
+/// The rows that draw a circle's size keep their text to mark and copy, as the panel's other lines:
+/// a drag over one marks it and draws nothing, a double-click marks a word and draws the size once.
+#[test]
+fn a_circles_size_rows_can_be_marked_and_copied() {
+    let mut h = plate_with_a_hole(false);
+    let items = vec![rim(&h, cad_values::Vec3::new(10.0, 5.0, 5.0), 2.0)];
+    measure_only(&mut h, items);
+    h.call("ui.view", json!({"view":"fit"}));
+    let copied = |h: &mut Harness| {
+        h.app.synthetic.push(egui::Event::Copy);
+        let mut copied = Vec::new();
+        for _ in 0..4 {
+            h.frame();
+            copied.extend(h.output.commands.iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text.clone()),
+                _ => None,
+            }));
+        }
+        copied
+    };
+    for (row, line) in [("diameter", "Item 1  ⌀  4.00 mm"), ("radius", "R  2.00 mm")] {
+        let at = crate::scenario::rect_of(&format!("dialog:list:{row}")).unwrap();
+        let y = at.center().y;
+        h.call("ui.drag", json!({"x0": at.left() + 2.0, "y0": y, "x1": at.right() - 4.0, "y1": y, "steps": 6}));
+        h.frames(2);
+        assert_eq!(copied(&mut h), [line], "{row}");
+        assert!(circle_ends(&h).is_none(), "{row}: marking chooses nothing");
+    }
+    let at = crate::scenario::rect_of("dialog:list:diameter").unwrap();
+    h.frames(20);
+    h.call("ui.click", json!({"x": at.left() + 14.0, "y": at.center().y, "double": true}));
+    h.frames(2);
+    assert_eq!(copied(&mut h), ["Item"], "a double-click marks the word");
+    assert!(circle_ends(&h).is_some(), "and draws the diameter, not on and off again");
 }
 
 /// A circle of a placed part is drawn where the part is: the plate moved by (30, 20, 10) and turned

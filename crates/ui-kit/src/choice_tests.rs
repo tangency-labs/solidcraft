@@ -578,3 +578,51 @@ fn a_checkbox_grid_gives_up_columns_for_labels_that_do_not_fit() {
     assert_eq!(fits(&[50.0, 120.0, 60.0], 300.0, 1), 1, "a single column stays one");
     assert_eq!(fits(&[], 300.0, 2), 2, "no labels, no change");
 }
+
+/// A line to choose reads as a button with its state and takes the keyboard. Its text is marked by
+/// a drag and copied, alone or on into the report line below it, and only a click chooses.
+#[test]
+fn a_line_to_choose_keeps_its_text_to_mark_and_copy() {
+    use egui::{Event, Key, OutputCommand};
+    const LINE: &str = "R  2.00 mm";
+    const BELOW: &str = "Circumference  12.57 mm";
+    let ctx = context();
+    ctx.enable_accesskit();
+    let mut time = 0.0;
+    let mut step = |events: Vec<Event>| {
+        // Slow enough that no two clicks are a double-click.
+        time += 0.2;
+        let mut clicked = false;
+        let output = raw_frame(&ctx, egui::RawInput { time: Some(time), events, ..Default::default() }, |ui| {
+            egui::Frame::NONE.inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+                clicked |= line_picker(ui, "radius", LINE, true).clicked();
+                text(ui, BELOW, Text::Report("below", false));
+            });
+        });
+        (clicked, output.platform_output)
+    };
+    let copied = |output: &egui::PlatformOutput| {
+        output.commands.iter().find_map(|c| if let OutputCommand::CopyText(text) = c { Some(text.clone()) } else { None })
+    };
+    step(vec![]);
+    let tree = step(vec![]).1.accesskit_update.unwrap();
+    let node = tree.nodes.iter().map(|(_, node)| node).find(|node| node.label() == Some(LINE)).unwrap();
+    assert_eq!((node.role(), node.toggled()), (egui::accesskit::Role::Button, Some(egui::accesskit::Toggled::True)));
+
+    let line = registry::rect_of("dialog:list:radius").unwrap();
+    let below = registry::rect_of("dialog:report:below").unwrap();
+    let start = egui::pos2(line.left() + 1.0, line.center().y);
+    for (end, marked) in [(egui::pos2(line.right() - 1.0, start.y), vec![LINE]), (below.right_center() - egui::vec2(1.0, 0.0), vec![LINE, BELOW])] {
+        let chosen = [pointer(start, true), vec![Event::PointerMoved(end)], pointer(end, false)].map(|events| step(events).0);
+        assert_eq!(chosen, [false; 3], "a drag chooses nothing");
+        let text = copied(&step(vec![Event::Copy]).1).unwrap();
+        assert_eq!(text.lines().filter(|line| !line.is_empty()).collect::<Vec<_>>(), marked);
+    }
+    step(pointer(line.center(), true));
+    assert!(step(pointer(line.center(), false)).0, "a click chooses");
+    assert_eq!(copied(&step(vec![Event::Copy]).1).as_deref(), Some(LINE), "with nothing marked the clicked line is copied, as any label");
+    ctx.memory_mut(|m| m.stop_text_input());
+    step(key(Key::Tab));
+    assert!(ctx.memory(|m| m.focused()).is_some(), "Tab reaches it");
+    assert!(step(key(Key::Enter)).0, "Enter chooses");
+}
