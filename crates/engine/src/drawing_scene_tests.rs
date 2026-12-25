@@ -11815,6 +11815,7 @@ fn a_flat_views_perforation_gives_way_to_the_sheets_other_views() {
     let d = s.drawing("test").unwrap().clone();
     let record = Sheet { title_block: None, ..(**d.sheets.iter().find(|x| x.id == sheet).unwrap()).clone() };
     let view = |id: u64, items: Vec<Item>, holes: Holes| Drawn {
+        uncut_bodies: None,
         group: Some(Arc::new(Group { object: id, kind: ObjectKind::View, items })),
         status: Status::Drawn,
         stats: None,
