@@ -1228,10 +1228,11 @@ fn made_of_saved(doc: &Document, built: &BTreeSet<u64>, saved: &ModelState, rebu
 /// they were saved, where they would have been kept had the rebuild ended before the edit, after
 /// the features the design opened with and before those added since. A feature added since that
 /// fails on a saved shape is an edit of it too: then none is kept. Only a step that failed before
-/// the edit too is one this version refuses ([`keep_bodies`]). Returns what to say, and the
-/// rebuilt bodies from before the edit, by the base feature each kept body got.
-fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, ModelBody>) {
-    let Ok(original) = early.saved.final_state() else { return Default::default() };
+/// the edit too is one this version refuses ([`keep_bodies`]). Returns what to say, the
+/// rebuilt bodies from before the edit, by the base feature each kept body got, and the edited
+/// design before any body is kept ([`KeptDesign::before`]).
+fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, ModelBody>, Arc<Document>) {
+    let Ok(original) = early.saved.final_state() else { return (Vec::new(), BTreeMap::new(), s.doc.clone()) };
     let doubled = super::kept_body::settle_built_again(s, &early.saved, &early.opened);
     // With a body there twice, what later features make had other names than in the saved model: one
     // that made as many bodies there made none that is new.
@@ -1294,13 +1295,13 @@ fn keep_edited(s: &mut Session, early: &Early) -> (Vec<String>, BTreeMap<u64, Mo
         let shown = as_edited(&early.bodies.iter().collect::<Vec<_>>());
         let new = shown_new(&new, &early.rebuilt, s, now_called);
         let said = doubled.into_iter().chain(refused.iter().map(no_longer_builds)).chain(shown).chain(new).collect();
-        return (said, BTreeMap::new());
+        return (said, BTreeMap::new(), edited);
     }
     said.extend(as_edited(&changed));
     said.extend(doubled);
     said.extend(shown_new(&new, &early.rebuilt, s, now_called));
     let first = bodies.iter().filter_map(|(name, _)| Some((*bases.get(name)?, early_body(early, &renames, name)?.clone()))).collect();
-    (said, first)
+    (said, first, edited)
 }
 
 /// The body called `name` now, as rebuilt before the edit.
@@ -1893,12 +1894,15 @@ impl Recheck {
                 let keep = edited.is_some() || (against.is_some() && !(differs.is_empty() && refused.is_empty() && new.is_empty())) || doubled();
                 let kept = keep.then(|| {
                     let mut on = Session::with_model(design.clone(), solidcraft_doc::Visibility::default(), model.clone());
-                    let (said, first) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
+                    let (said, first, before) = solidcraft_doc::progress::watch(watched.clone(), || match (&edited, &against) {
                         (Some(early), _) => keep_edited(&mut on, early),
-                        (None, Some(saved)) => (keep_saved_model(&mut on, saved), BTreeMap::new()),
-                        (None, None) => Default::default(),
+                        (None, Some(saved)) => {
+                            let said = keep_saved_model(&mut on, saved);
+                            let before = on.undo.first().map_or_else(|| on.doc.clone(), |step| step.doc.clone());
+                            (said, BTreeMap::new(), before)
+                        }
+                        (None, None) => (Vec::new(), BTreeMap::new(), on.doc.clone()),
                     });
-                    let before = on.undo.first().map_or_else(|| on.doc.clone(), |step| step.doc.clone());
                     KeptDesign { doc: (*on.doc).clone(), before, model: on.model, said, first }
                 });
                 let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
