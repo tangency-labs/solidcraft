@@ -37,8 +37,8 @@ pub(crate) fn key(m: &Measuring) -> String {
 /// runs.
 pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(m) = &app.distances_measuring {
-        // Another tab, or the map turned off, wants it no more.
-        let wanted = m.session == app.session.uid && app.session.distances_asked().is_some();
+        // Another tab, another map or none wants it no more.
+        let wanted = m.session == app.session.uid && app.session.distances_asked() == Some(&*m.job.asked);
         if m.job.finished() || !wanted {
             let Some(m) = app.distances_measuring.take() else { return };
             if !wanted {
@@ -110,10 +110,11 @@ pub(crate) fn legend(app: &SolveApp) -> Option<AnalysisLegend> {
     Some((title, None, rows))
 }
 
-/// The range as the status row says it; the measuring while it is fitted to that.
+/// The range as the status row says it; while it is fitted to a measuring under way, that.
 pub(crate) fn setting(app: &SolveApp, range: Option<[f64; 2]>) -> String {
     match range {
         Some([low, high]) => format!("{} … {}", signed(app, low), signed(app, high)),
+        None if app.session.distances_failed().is_some() => tr!("ui.compare_map_not_compared").to_owned(),
         None => tr!("ui.compare_map_measuring").to_owned(),
     }
 }
@@ -199,7 +200,7 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     }
     let Some(shown) = app.session.distances_kept() else { return };
     let t = Tokens::get();
-    let mark = |d: &LargestDistance| {
+    let mark = |id: &str, d: &LargestDistance| {
         let Some(at) = proj.to_screen(Vec3::from(d.at)) else { return };
         let galley = painter.layout_no_wrap(signed(app, d.distance_mm), egui::FontId::proportional(t.font_body), t.text);
         let pad = egui::vec2(t.space_4, t.space_4);
@@ -210,9 +211,13 @@ pub(crate) fn paint(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         painter.rect_filled(rect, t.radius_sm, t.panel);
         painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
         painter.galley(rect.min + pad, galley, t.text);
+        crate::scenario::publish_target(id, rect);
     };
-    for d in [&shown.measured.largest_positive, &shown.measured.largest_negative].into_iter().flatten() {
-        mark(d);
+    if let Some(d) = &shown.measured.largest_positive {
+        mark("compare_map:largest_positive", d);
+    }
+    if let Some(d) = &shown.measured.largest_negative {
+        mark("compare_map:largest_negative", d);
     }
 }
 
@@ -223,5 +228,109 @@ pub(crate) fn settle(h: &mut crate::scenario::Harness) {
     while h.app.distances_measuring.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(2));
         h.frames(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use crate::scenario::Harness;
+    use crate::ui_kit::DetailValue as V;
+
+    /// A block `Old` and `New`, 0.3 mm higher, both selected, `New` first.
+    fn two_blocks() -> Harness {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Old"})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10.3, "operation": "new", "body_name": "New"})).unwrap();
+        h.app.session.selection = ["New", "Old"].map(|name| solidcraft_engine::Sel::Body { name: name.into() }).to_vec();
+        h
+    }
+
+    /// #40207: Compare Bodies started on two selected bodies returns at once and measures beside
+    /// the window, an operation Esc can stop; then the first body is coloured, the second is not
+    /// drawn over it though the Browser shows it, and the largest distance has its label. Turning
+    /// the colours off draws both as before. None of it is an undo step.
+    #[test]
+    fn compare_bodies_colours_the_first_of_two_selected() {
+        let mut h = two_blocks();
+        let (doc, undo) = (h.app.session.doc.clone(), h.app.session.undo.len());
+        h.app.start("inspect.compare");
+        assert!(h.app.session.distances_asked().is_some_and(|m| m.a == "New" && m.b == "Old"));
+        assert!(h.app.session.distances_kept().is_none(), "nothing is measured on the window's thread");
+        assert!(h.app.body_drawn("Old"), "both are drawn until there are colours");
+        h.frames(1);
+        let m = h.app.distances_measuring.as_ref().expect("a worker measures");
+        let row = crate::operations::current(&h.app).into_iter().find(|r| r.key == super::key(m)).expect("the measuring is an operation");
+        assert!(row.cancellable());
+        super::settle(&mut h);
+        h.frames(1);
+        let shown = h.app.session.distances_kept().expect("measured");
+        let largest = shown.measured.largest_positive.as_ref().expect("a distance outside `Old`");
+        assert!((largest.distance_mm - 0.3).abs() < 1e-6 && (largest.at[2] - 10.3).abs() < 1e-9, "{largest:?}");
+        assert!(h.app.session.body_visible("Old") && !h.app.body_drawn("Old") && h.app.body_drawn("New"));
+        assert!(crate::scenario::rect_of("compare_map:largest_positive").is_some(), "the largest distance is labelled");
+        assert_eq!(super::signed(&h.app, largest.distance_mm), format!("+{}", crate::prefs::show_mm(&h.app, 0.3, 1)));
+        assert_eq!(super::signed(&h.app, -0.3), format!("\u{2212}{}", crate::prefs::show_mm(&h.app, 0.3, 1)));
+        h.app.run("inspect.compare", json!({"clear": true})).unwrap();
+        h.frames(1);
+        assert!(h.app.body_drawn("Old") && crate::scenario::rect_of("compare_map:largest_positive").is_none());
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc) && undo == h.app.session.undo.len());
+    }
+
+    /// The range is fitted until one is typed, and each field of the card changes that field alone;
+    /// a new range colours what is measured already.
+    #[test]
+    fn the_details_card_sets_the_range_and_the_limit() {
+        let mut h = two_blocks();
+        h.app.start("inspect.compare");
+        super::settle(&mut h);
+        let effect = h.app.session.status_items().remove(0);
+        let card = crate::viewport_details::description(&h.app, &effect);
+        let ids = |card: &crate::ui_kit::Details| card.settings.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&card), ["high", "low", "fit", "limit"]);
+        assert!(matches!(card.settings[0].value, V::Length { value, .. } if (value - 0.3).abs() < 1e-6));
+        assert!(matches!(card.settings[1].value, V::Length { value, .. } if (value + 0.3).abs() < 1e-6));
+        assert!(matches!(card.settings[2].value, V::Check(true)));
+        assert_eq!((card.key.len(), card.readout.len()), (3, 2), "the colours' rows; the largest and the mean");
+        let length = |value: f64| V::Length { value, units: "mm".into(), decimals: 3 };
+        let edit = |h: &mut Harness, id: &str, value: &V| {
+            let effect = h.app.session.status_items().remove(0);
+            let params = crate::viewport_details::edit_params(&h.app, &effect, id, value).unwrap();
+            h.app.run(&effect.command, params).unwrap()
+        };
+        let reply = edit(&mut h, "high", &length(0.1));
+        assert!(reply["map"]["measured"].is_object() && reply["map"].get("measuring").is_none(), "nothing to measure again: {reply}");
+        let range = |h: &Harness| h.app.session.distance_range().unwrap();
+        assert!((range(&h)[0] + 0.3).abs() < 1e-6 && range(&h)[1] == 0.1);
+        edit(&mut h, "low", &length(-0.1));
+        assert_eq!(range(&h), [-0.1, 0.1]);
+        assert!(h.app.session.start_distance_job().is_none());
+        edit(&mut h, "limit", &V::Check(true));
+        super::settle(&mut h);
+        assert_eq!(h.app.session.distances_asked().unwrap().within, Some(0.1));
+        let effect = h.app.session.status_items().remove(0);
+        let card = crate::viewport_details::description(&h.app, &effect);
+        assert_eq!(ids(&card), ["high", "low", "fit", "limit", "within"]);
+        assert_eq!(card.key.len(), 4, "the top is further than 0.1 mm away: not compared");
+        edit(&mut h, "limit", &V::Check(false));
+        edit(&mut h, "fit", &V::Check(true));
+        assert!((range(&h)[1] - 0.3).abs() < 1e-6);
+    }
+
+    /// Esc stops the measuring, and it is not started again until the bodies are compared again.
+    #[test]
+    fn escape_stops_the_measuring() {
+        let mut h = two_blocks();
+        h.app.run("inspect.compare", json!({"map": {"only": true}, "spacing": 0.05})).unwrap();
+        h.frames(1);
+        assert!(super::cancel(&mut h.app), "Esc's cancel stops it");
+        super::settle(&mut h);
+        h.frames(3);
+        assert!(h.app.distances_measuring.is_none() && h.app.session.distances_kept().is_none());
+        h.app.start("inspect.compare");
+        super::settle(&mut h);
+        assert!(h.app.session.distances_kept().is_some());
     }
 }

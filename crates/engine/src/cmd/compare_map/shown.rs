@@ -24,8 +24,8 @@ const MAX_SHOWN: usize = 60_000;
 /// shape needs.
 const CHORD: f64 = 1.0 / 20_000.0;
 const FLAT_EDGE: f64 = 1.0 / 64.0;
-/// The most measurements kept: those of the last few views and ranges a person goes back to.
-const KEPT: usize = 8;
+/// The most measurements kept: those of the last few settings a person goes back to.
+const KEPT: usize = 4;
 
 /// A map as it was measured and is drawn.
 #[derive(Debug)]
@@ -42,21 +42,51 @@ pub struct ShownDistances {
     pub values: Arc<Vec<f32>>,
 }
 
-/// Which bodies, standing how, a measurement is of: a body that changes or moves has another
-/// display mesh.
+/// A body's exact geometry where it stands.
+#[derive(Clone)]
+enum Stands {
+    /// [`ModelBody::geometry_key`].
+    Keyed(u64),
+    /// A body without a key: its display mesh, another one once it changes or moves.
+    Meshed(Weak<Mesh>),
+}
+
+impl Stands {
+    fn of(body: &ModelBody) -> Stands {
+        body.geometry_key().map_or_else(|| Stands::Meshed(Arc::downgrade(&body.mesh())), Stands::Keyed)
+    }
+
+    fn same(&self, other: &Stands) -> bool {
+        match (self, other) {
+            (Stands::Keyed(a), Stands::Keyed(b)) => a == b,
+            (Stands::Meshed(a), Stands::Meshed(b)) => a.ptr_eq(b),
+            _ => false,
+        }
+    }
+
+    /// Whether a body may still stand so.
+    fn lives(&self) -> bool {
+        match self {
+            Stands::Keyed(_) => true,
+            Stands::Meshed(mesh) => mesh.strong_count() > 0,
+        }
+    }
+}
+
+/// What a measurement is of: the settings, and the two bodies as they stood.
 #[derive(Clone)]
 struct Key {
     asked: Arc<MapAsked>,
-    meshes: [Weak<Mesh>; 2],
+    bodies: [Stands; 2],
 }
 
 impl Key {
     fn of(asked: Arc<MapAsked>, a: &ModelBody, b: &ModelBody) -> Key {
-        Key { asked, meshes: [a, b].map(|body| Arc::downgrade(&body.mesh())) }
+        Key { asked, bodies: [a, b].map(Stands::of) }
     }
 
     fn same(&self, other: &Key) -> bool {
-        self.asked == other.asked && self.meshes.iter().zip(&other.meshes).all(|(a, b)| a.ptr_eq(b))
+        self.asked == other.asked && self.bodies.iter().zip(&other.bodies).all(|(a, b)| a.same(b))
     }
 }
 
@@ -104,7 +134,7 @@ impl DistanceView {
     /// Put `state` in place of what is kept for `key`; `None` forgets it.
     fn put(&self, key: &Key, state: Option<State>) {
         let mut kept = self.lock();
-        kept.retain(|(k, _)| !k.same(key) && k.meshes.iter().all(|m| m.strong_count() > 0));
+        kept.retain(|(k, _)| !k.same(key) && k.bodies.iter().all(Stands::lives));
         if let Some(state) = state {
             if kept.len() >= KEPT {
                 kept.remove(0);
@@ -241,9 +271,15 @@ impl Session {
         self.distances.generation.load(Ordering::Acquire)
     }
 
-    /// Why the map on now has no colours, when the kernel refused to measure it.
+    /// Why the map on now has no colours, when a body of it is gone or the kernel refused to
+    /// measure it.
     #[must_use]
     pub fn distances_failed(&self) -> Option<String> {
+        let asked = self.distances_asked()?;
+        let st = self.world_state().ok()?;
+        if let Some(name) = [&asked.a, &asked.b].into_iter().find(|name| st.body(name).is_none()) {
+            return Some(format!("no body `{name}`"));
+        }
         self.with_distance_key(|key, _, _| {
             self.distances.lock().iter().find(|(k, _)| k.same(&key)).and_then(|(_, state)| match state {
                 State::Ended(why) => why.clone(),
@@ -268,6 +304,8 @@ impl Session {
 /// A map measuring on a worker thread ([`Session::start_distance_job`]).
 #[derive(Debug)]
 pub struct DistanceJob {
+    /// What it measures.
+    pub asked: Arc<MapAsked>,
     /// Watches the work: its cancel stops it at the next check.
     pub progress: Arc<Progress>,
     finished: Arc<AtomicBool>,
@@ -277,7 +315,7 @@ impl DistanceJob {
     fn start(s: &Session, key: Key) -> Option<DistanceJob> {
         let view = s.distances.clone();
         let st = s.world_state().ok()?;
-        let job = DistanceJob { progress: Arc::new(Progress::default()), finished: Arc::new(AtomicBool::new(false)) };
+        let job = DistanceJob { asked: key.asked.clone(), progress: Arc::new(Progress::default()), finished: Arc::new(AtomicBool::new(false)) };
         let (progress, finished) = (job.progress.clone(), job.finished.clone());
         let (store, taken) = (view.clone(), key.clone());
         let spawned = std::thread::Builder::new().name("compare map".into()).spawn(move || {
