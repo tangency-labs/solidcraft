@@ -137,6 +137,7 @@ pub use fonts::font_folders;
 pub use fonts::font_override_dirs;
 pub use fonts::installed_families;
 pub use fonts::set_font_file_check;
+pub use fonts::set_font_file_reader;
 pub use freeform_offset::FreeformOffset;
 pub use freeform_offset::FreeformOffsetOutput;
 pub use freeform_offset::OFFSET_TOLERANCE;
