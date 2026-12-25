@@ -16,7 +16,7 @@ pub const MAX_LINKS: usize = placed::MAX_LINKS;
 /// Most different variables of one chain.
 pub const MAX_CHAIN_VARIABLES: usize = placed::MAX_INPUTS;
 /// The steps spent on each end of the range before a limit may stay undecided.
-const WORK: usize = 200_000;
+const WORK: usize = 100_000;
 
 /// A direction by its three components. It need not have length 1.
 pub type Direction = [f64; 3];

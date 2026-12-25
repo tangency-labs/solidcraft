@@ -44,17 +44,27 @@ fn tolerance_study_replies_with_its_schema() {
 fn a_chain_replies_with_its_schema() {
     let schema = output_schema_for::<ToleranceStudyReply>();
     let schema = schema.as_value();
-    let turns: Vec<Value> =
-        (0..24).flat_map(|_| [json!({"kind": "turn", "variable": "Turn"}), json!({"kind": "shift", "variable": "Arm", "axis": [1, 0, 0]})]).collect();
+    let (mut variables, mut links) = (vec![json!({"name": "Arm", "nominal": 10, "tolerance": 0.1})], Vec::new());
+    for i in 0..24 {
+        variables.push(json!({"name": format!("Turn {i}"), "nominal": 0, "tolerance": 60, "unit": "deg"}));
+        links.push(json!({"kind": "turn", "variable": format!("Turn {i}")}));
+        links.push(json!({"kind": "shift", "variable": "Arm", "axis": [1, 0, 0]}));
+    }
     let request = json!({
-        "variables": [{"name": "Arm", "nominal": 10, "tolerance": 0.1}, {"name": "Turn", "nominal": 0, "tolerance": 2, "unit": "deg"}],
+        "variables": variables,
         "closing_dimensions": [
-            {"name": "Reach", "equation": {"kind": "chain", "links": turns, "measure": {"kind": "distance"}}, "requirement": {"max": 242.4}},
-            {"name": "x", "equation": {"kind": "chain", "links": turns, "measure": {"kind": "along", "direction": [1, 0, 0]}}}
+            {"name": "Reach", "equation": {"kind": "chain", "links": links, "measure": {"kind": "distance"}}, "requirement": {"max": 100}},
+            {
+                "name": "x",
+                "equation": {"kind": "chain", "links": links, "measure": {"kind": "along", "direction": [1, 0, 0]}},
+                "requirement": {"min": -242.3}
+            }
         ]
     });
     let r = session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &request).unwrap();
     assert!(conforms(schema, schema, &r), "{r} doesn't match {schema}");
+    let [reach, x] = r["closing_dimensions"].as_array().unwrap().as_slice() else { panic!("{r}") };
+    assert!(reach["violations"][0].is_object() && x["undecided"][0].is_object() && x["reached"].is_object(), "{r}");
     let mut misspelt = request;
     misspelt["closing_dimensions"][0]["equation"]["measure"] = json!({"kind": "distance", "direction": [1, 0, 0]});
     assert!(session_at(ParamCheck::Strict).execute("tolerance.study.evaluate", &misspelt).is_err());

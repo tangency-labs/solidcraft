@@ -207,8 +207,9 @@ fn a_turning_link_reports_the_extreme_between_its_limits() {
     assert!(x.get("reached").is_none() && y.get("reached").is_none(), "{r:#}");
 }
 
-/// 24 arms of 10 mm, each turned by 0° ±60° against the one before, reach 240 mm when straight. That
-/// a limit just past 240 holds would take more work than a request may cost, so it stays open.
+/// 24 arms of 10 mm, each turned by 0° ±60° against the one before. Bent back at once, x is lowest at
+/// 10 (cos 60° + cos 120° - 22) = -220. That it keeps above -239.9 would take more work to prove than a
+/// request may cost, so the limit stays open.
 #[test]
 fn a_limit_the_search_cannot_settle_is_undecided() {
     let (mut variables, mut links) = (vec![json!({"name": "Arm", "nominal": 10})], Vec::new());
@@ -217,13 +218,13 @@ fn a_limit_the_search_cannot_settle_is_undecided() {
         links.push(json!({"kind": "turn", "variable": format!("Turn {i}")}));
         links.push(json!({"kind": "shift", "variable": "Arm"}));
     }
-    let read = [("x", json!({"kind": "along", "direction": [1, 0, 0]}), json!({"max": 240.000_001}))];
+    let read = [("x", json!({"kind": "along", "direction": [1, 0, 0]}), json!({"min": -239.9}))];
     let r = run(&chain(json!(variables), &json!(links), &read));
     let d = &r["closing_dimensions"][0];
     assert_eq!((&r["satisfied"], &d["satisfied"], &d["violations"]), (&json!(false), &json!(false), &json!([])), "{d:#}");
     let open = &d["undecided"][0];
-    assert_eq!((&open["limit"], &open["proved"], &open["reached"]), (&json!("max"), &d["max"], &d["reached"]["max"]));
-    assert!(open["reached"].as_f64().unwrap() <= 240.0 + 1e-9 && open["proved"].as_f64().unwrap() > 240.000_001, "{open}");
+    assert_eq!((&open["limit"], &open["proved"], &open["reached"]), (&json!("min"), &d["min"], &d["reached"]["min"]));
+    assert!(open["reached"].as_f64().unwrap() >= -220.0 - 1e-9 && open["proved"].as_f64().unwrap() < -239.9, "{open}");
 }
 
 #[test]

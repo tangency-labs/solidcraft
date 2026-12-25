@@ -6,7 +6,7 @@
 
 use std::f64::consts::PI;
 
-use crate::interval::{Ivl, cmax, norm3_upper, round_up};
+use crate::interval::{Ivl, cmax, cmin, norm3_upper, round_up};
 use crate::linear_range::Input as Limits;
 use crate::placement_chain::{Chain, ChainError, Extreme, Link, Measure, Search};
 
@@ -159,6 +159,21 @@ fn rounding(chain: &Chain, inputs: &[Input]) -> f64 {
     32.0 * f64::EPSILON * steps * reach
 }
 
+/// The farthest the chain can end from its start: its shifts laid out straight, rounded up. Turns
+/// keep lengths, so this bounds every result, also where the search's own bounds grow loose.
+fn reach(chain: &Chain, ranges: &[Ivl]) -> f64 {
+    chain.links().iter().fold(0.0, |sum, link| {
+        let length = match *link {
+            Link::Fixed(place) => norm3_upper(place.shift.into()),
+            Link::Shift { input, .. } => {
+                ranges.get(input).map_or(f64::INFINITY, |range| range.mag())
+            }
+            Link::Turn { .. } => 0.0,
+        };
+        round_up(sum + length)
+    })
+}
+
 /// Which inputs turn the whole chain about its start and do nothing else. No distance from the
 /// start depends on them, which rounded slopes cannot show: a search would divide them in vain.
 fn idle(chain: &Chain, measure: Measure, inputs: usize) -> Vec<bool> {
@@ -215,20 +230,29 @@ pub fn evaluate(
         gap: rounding,
         work,
     };
-    let range = chain.range(measure, &ranges, search)?;
+    let mut range = chain.range(measure, &ranges, search)?;
+    let reach = reach(chain, &ranges);
+    let least = if measure == Measure::Distance {
+        0.0
+    } else {
+        -reach
+    };
+    range.lowest.bound = cmax(range.lowest.bound, least);
+    range.highest.bound = cmin(range.highest.bound, reach);
     if !range.proved().is_finite() {
         return Err(ChainError::NotFinite);
     }
 
     // The search ends anywhere on a flat top. Where the nominal value or a limit does as well, it
-    // is the answer someone can use.
+    // is the answer someone can use. A search that ran out of work has no such top.
     let settle = |extreme: Extreme, lowest: bool| -> Result<End, ChainError> {
         let Extreme {
             bound,
             reached,
             mut at,
         } = extreme;
-        for (i, input) in taken.iter().enumerate() {
+        let closed = (bound - reached).abs() <= rounding;
+        for (i, input) in taken.iter().enumerate().filter(|_| closed) {
             let Some(&found) = at.get(i) else { continue };
             if found <= input.lower.hi || found >= input.upper.lo {
                 continue;
@@ -389,6 +413,28 @@ mod tests {
         let skew = UnitVec3::new(Vec3::new(1.0, 2.0, 0.5)).unwrap();
         for measure in [Measure::Along(skew), Measure::Distance] {
             assert_closed(&run(links.clone(), measure, &inputs));
+        }
+    }
+
+    /// Three arms of 10 ± 0.5 mm that turn freely end at most 31.5 mm away, however little work is
+    /// allowed, and no nearer than 0.
+    #[test]
+    fn an_unfinished_search_keeps_to_the_chains_length() {
+        let links = (0..3).flat_map(|i| [turn(UnitVec3::Z, i), shift(UnitVec3::X, 3)]);
+        let chain = Chain::new(links.collect(), 4).unwrap();
+        let inputs = [
+            degrees(0.0, 180.0),
+            degrees(0.0, 180.0),
+            degrees(0.0, 180.0),
+            mm(10.0, 0.5),
+        ];
+        for (measure, least) in [
+            (Measure::Distance, 0.0),
+            (Measure::Along(UnitVec3::X), -31.5),
+        ] {
+            let e = evaluate(&chain, measure, &inputs, 0).unwrap();
+            assert!((e.lowest.proved - least).abs() < 1e-12, "{e:?}");
+            assert!((e.highest.proved - 31.5).abs() < 1e-12, "{e:?}");
         }
     }
 
