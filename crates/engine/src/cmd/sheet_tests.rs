@@ -4409,6 +4409,23 @@ fn a_flange_set_back_less_than_the_bend_beside_it_reaches_says_the_flat_lies_ove
     }
 }
 
+/// A feature that doubles the flat at a second corner names that corner as well as the first, with
+/// what is doubled at both: a plate 100 x 80 with a flange set back 2.5 at both ends of one edge, and
+/// one on each edge beside it, each of which doubles 3.5 x 6 = 21 mm² at its own corner.
+#[test]
+fn a_flat_doubled_at_a_second_corner_names_both_corners() {
+    let mut s = flange_set_back_beside_another(2.5);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, 2]], "height": 25, "start_setback": 2.5, "end_setback": 2.5}));
+    run(&mut s, "sheet.flange", json!({"edges": [[0, 40, 2]], "height": 20}));
+    let first = lies_over(&s).unwrap_or_default();
+    assert!(first.contains("near (4.250, 3.000, ") && first.contains(" 21.000 mm²") && !first.contains("(95.750"), "{first}");
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 40, 2]], "height": 20}));
+    let both = lies_over(&s).unwrap_or_default();
+    assert!(both.contains("(4.250, 3.000, ") && both.contains("(95.750, 3.000, ") && both.contains(" 42.000 mm²"), "{both}");
+}
+
 /// Unfolded with one of its walls held in place, the flat lies in the wall's plane, so the doubled
 /// metal is somewhere else: still the same metal, which only the feature that doubled it speaks of.
 /// A plate 100 x 80 with a wall along one edge, drawn as one contour; on its far edge a flange set
@@ -10596,6 +10613,8 @@ fn returns_on_a_notched_tray_close_at_the_corner_away_from_the_notch() {
     // less than half a square millimetre.
     let warnings: Vec<String> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
     assert!(s.model.results.iter().all(|r| r.error.is_none()) && warnings.len() == 1 && lies_over(&s).is_some(), "{warnings:?}");
+    let doubled = warnings[0].split(" mm²").next().and_then(|w| w.rsplit(' ').next()).and_then(|a| a.parse::<f64>().ok());
+    assert!(doubled.is_some_and(|area| area > 0.0 && area < 0.5), "{warnings:?}");
     // The returns on x = 500 and y = 300 (z 18 … 20) are mitred on the diagonal through their
     // corner, the rule's gap apart: open on it, material on either side of it.
     assert!(!contains(&s, [490.0, 290.0, 19.0]), "the returns run through each other at (500, 300)");

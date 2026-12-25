@@ -955,9 +955,10 @@ pub const LIES_OVER_ITSELF: &str = "laid flat, the sheet lies over itself";
 pub(crate) struct Over {
     /// How much of the flat is there twice (mm²).
     pub area: f64,
-    /// The middle of the largest patch two pieces share, and a panel it lies on or beside: the one
-    /// both pieces belong to where there is one. `None` where no two pieces are found to share any.
-    pub near: Option<(Vec2, usize)>,
+    /// Each place it does: the middle of the largest patch two pieces share there, and a panel it
+    /// lies on or beside, the one both pieces belong to where there is one. The largest first, and
+    /// none where no two pieces are found to share any.
+    pub near: Vec<(Vec2, usize)>,
 }
 
 /// How much of the flat `dev` lays out as `pieces` lies over the rest of it: what they hold
@@ -978,8 +979,7 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
         Piece::Zone(z) => dev.zones.get(z).map_or([usize::MAX; 2], |zone| zone.panels),
     };
     let boxes: Vec<Aabb2> = pieces.iter().map(|(_, r)| loop_box(&r.outer)).collect();
-    let mut largest = 0.0;
-    let mut near = None;
+    let mut patches: Vec<(Aabb2, f64, usize)> = Vec::new();
     for (k, ((x, a), reach)) in pieces.iter().zip(&boxes).enumerate() {
         for ((y, b), other) in pieces.iter().zip(&boxes).skip(k + 1) {
             if boxes_clear(reach, std::slice::from_ref(other)) {
@@ -991,12 +991,21 @@ pub(crate) fn lies_over_itself(dev: &Development, pieces: &[(Piece, Region2)], f
             let mut work = FlatWork::new();
             let Ok(common) = planar_boolean(&[a], &[b], BoolOp::Intersect, &[from_a], &[from_b], &mut work) else { continue };
             for r in &common.geometry {
-                if r.area() > largest {
-                    largest = r.area();
-                    let [p, q] = of(x);
-                    let shared = of(y).into_iter().find(|s| *s == p || *s == q);
-                    near = Some((crate::sheet_surface_cuts::loop_box(&r.outer).center(), shared.unwrap_or(p)));
-                }
+                let [p, q] = of(x);
+                let shared = of(y).into_iter().find(|s| *s == p || *s == q);
+                patches.push((loop_box(&r.outer), r.area(), shared.unwrap_or(p)));
+            }
+        }
+    }
+    // Patches that meet are one place: a bend and its flange both lie over a wall there.
+    patches.sort_by(|a, b| b.1.total_cmp(&a.1));
+    let (mut near, mut places): (Vec<(Vec2, usize)>, Vec<Vec<Aabb2>>) = (Vec::new(), Vec::new());
+    for (reach, _, panel) in patches {
+        match places.iter_mut().find(|place| !boxes_clear(&reach, place)) {
+            Some(place) => place.push(reach),
+            None => {
+                near.push((reach.center(), panel));
+                places.push(vec![reach]);
             }
         }
     }

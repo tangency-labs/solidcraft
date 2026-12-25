@@ -2450,7 +2450,7 @@ fn mirror_y(r: &Region2) -> Region2 {
 
 /// Evaluates the sheet metal feature `f` (see [`sheet_feature`]) and adds to its warning what the
 /// build found of a sheet's flat lying over itself, whichever feature doubles it. A sheet that lay
-/// so before the feature, and as much, is not said again: the feature that did it says so.
+/// so before the feature, as much or more, is not said again: the feature that did it says so.
 pub(super) fn sheet_eval(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
@@ -2464,7 +2464,7 @@ pub(super) fn sheet_eval(
     sheet_feature(doc, vals, f, st, warning)?;
     for sheet in &st.surface_sheets {
         // To the three decimals the note gives.
-        let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && (area - had).abs() < 1e-3);
+        let as_before = |area: f64| before.iter().any(|(body, had)| *body == sheet.body && area < had + 1e-3);
         if sheet.doubled.is_some_and(|area| !as_before(area)) {
             for note in sheet.notes.iter().filter(|n| n.starts_with(crate::LIES_OVER_ITSELF)) {
                 append_warning(warning, note.clone());

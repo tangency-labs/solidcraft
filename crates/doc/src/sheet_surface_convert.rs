@@ -5627,14 +5627,26 @@ impl SurfaceSheet {
         let over = over.map(|over| {
             // On a flat panel; a rolled one's frame doesn't say where its flat's points are.
             let flat_panel = |p: usize| self.sheet.panels.get(p).is_some_and(|x| x.surface == Surface::Plane);
-            let place = over.near.filter(|(_, panel)| flat_panel(*panel)).and_then(|(q, panel)| {
-                let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
-                Some(format!(" near {}", at(frame.point(flat.inverse().point(q).extend(0.0)))))
-            });
+            let places: Vec<String> = over
+                .near
+                .iter()
+                .filter(|(_, panel)| flat_panel(*panel))
+                .filter_map(|&(q, panel)| {
+                    let (flat, frame) = (dev.placements.get(panel).copied().flatten()?, frames.get(panel).copied().flatten()?);
+                    Some(at(frame.point(flat.inverse().point(q).extend(0.0))))
+                })
+                .collect();
+            // Every place while they are few: a feature that doubles a second corner names it too.
+            const NAMED: usize = 4;
+            let place = match places.as_slice() {
+                [] => String::new(),
+                [one] => format!(" near {one}"),
+                [few @ .., last] if places.len() <= NAMED => format!(" near {} and {last}", few.join(", ")),
+                many => format!(" near {} and {} more", many.iter().take(NAMED).cloned().collect::<Vec<_>>().join(", "), many.len() - NAMED),
+            };
             format!(
-                "{}{}, {:.3} mm² of it: no flat piece folds into this part, so make a flange there shorter or set it back further",
+                "{}{place}, {:.3} mm² of it: no flat piece folds into this part, so make a flange there shorter or set it back further",
                 crate::LIES_OVER_ITSELF,
-                place.unwrap_or_default(),
                 over.area
             )
         });
