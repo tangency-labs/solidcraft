@@ -1822,6 +1822,45 @@ fn an_annotation_that_ends_behind_the_model_is_drawn_dimmed() {
     assert_eq!(dimmed(&h), Vec::<u64>::new(), "wireframe draws no faces");
 }
 
+/// #39544: an annotation is dimmed behind a body that covers all of the sign its leader ends with, as it is
+/// drawn: the base of a datum's triangle, level under its box, reaches 6 points to each side of its end, and a
+/// frame's dot 2.5. A cover that ends 3 or 5 points past their ends hides the dot and leaves a corner of the
+/// triangle, one that ends 2 points past leaves both, and one that ends 8 points past hides both.
+#[test]
+fn an_annotation_is_dimmed_only_behind_a_body_that_covers_all_of_its_sign() {
+    let mut h = no_timeline();
+    h.app.run("parameters.add", json!({"name": "cover", "expression": "50", "unit": "mm"})).unwrap();
+    h.app.run("solid.box", json!({"length": 80, "width": 10, "height": 40, "body_name": "Plate"})).unwrap();
+    // 10 mm in front of the plate, from its left side to past the annotations' ends at x = 40.
+    let cover = json!({"length": "cover", "width": 10, "height": 40, "corner": [0, -20, 0], "operation": "new", "body_name": "Cover"});
+    h.app.run("solid.box", cover).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let (triangle, dot) = ([40.0, 0.0, 25.0], [40.0, 0.0, 10.0]);
+    h.app.run("annotation.datum.add", json!({"plane": plane, "controls": {"face": triangle}, "at": [40, 60]})).unwrap();
+    let frame = json!({"plane": plane, "controls": {"face": dot}, "at": [50, -20], "characteristic": "flatness", "tolerance_mm": 0.05});
+    h.app.run("annotation.frame.add", frame).unwrap();
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let [from, to] = [40.0, 41.0].map(|x| proj.to_screen(Vec3::new(x, 0.0, 25.0)).unwrap());
+    // How much larger than their smallest the signs are drawn, in mm of the model.
+    let grow = crate::model_annotations::pixels_per_mm(proj.rect, h.app.preferences.ui_scale) * 3.5 / 16.0;
+    let mm = f64::from(grow / from.distance(to));
+    let full = solidcraft_theme::Tokens::get().text;
+    for (past, expected) in [(2.0, [false, false]), (3.0, [false, true]), (5.0, [false, true]), (8.0, [true, true])] {
+        let length = format!("{:.6} mm", 40.0 + past * mm);
+        h.app.run("parameters.change", json!({"name": "cover", "expression": length})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.cam, cam, "the same view");
+        let dimmed = [(triangle, "triangle"), (dot, "dot")].map(|(at, sign)| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(&h, ink, at.into()) == Some(sign));
+            assert!(shown != faint, "the {sign} {past} points past: full {shown}, dimmed {faint}");
+            faint
+        });
+        assert_eq!(dimmed, expected, "the triangle and the dot, the cover ending {past} points past their ends");
+    }
+}
+
 /// #39544: a body at 0% opacity isn't drawn and hides nothing: an annotation behind it is drawn in full from
 /// then on, and dimmed again once the body is back, with the view at rest all the while.
 #[test]

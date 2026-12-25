@@ -16561,23 +16561,25 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 }
 
 /// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
-/// body's name in the scene and its index there) or of an edge, that reaches `reach` points round it.
-/// A sign is hidden when a body is in front of all of it: one on a face or an edge at the model's
-/// outline, half over the body and half beside it, is seen. Wireframe draws no faces, so nothing is
-/// hidden. None while a large body's pick index is still being built.
+/// body's name in the scene and its index there) or of an edge, that reaches to the points `sign` on
+/// screen. A sign is hidden when a body is in front of all of them: one on a face or an edge at the
+/// model's outline, half over the body and half beside it, is seen. Wireframe draws no faces, so
+/// nothing is hidden. None while a large body's pick index is still being built.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
     at: Vec3,
-    reach: f32,
+    sign: &[Pos2],
     on: Option<(&str, usize)>,
     feedback: Option<&egui::Context>,
 ) -> Option<bool> {
-    let Some(centre) = proj.to_screen(at).filter(|_| app.ui.visual_style != 2) else { return Some(false) };
+    if app.ui.visual_style == 2 || sign.is_empty() {
+        return Some(false);
+    }
     // No more than rounding: a sheet face is covered by the other side of its own thin sheet.
     let slack = 1e-6 * (1.0 + scene_radius(app));
-    for aside in [vec2(0.0, 0.0), vec2(reach, 0.0), vec2(-reach, 0.0), vec2(0.0, reach), vec2(0.0, -reach)] {
-        if !ray_covered(app, proj.ray(centre + aside), at, slack, on, feedback)? {
+    for point in sign {
+        if !ray_covered(app, proj.ray(*point), at, slack, on, feedback)? {
             return Some(false);
         }
     }

@@ -335,20 +335,23 @@ pub(crate) fn screen_rect(app: &SolveApp, p: &Placed, proj: &Proj) -> Option<Rec
 
 /// The annotations whose leader ends behind the model, as a view tile last looked them up.
 pub(crate) struct HiddenEnds {
-    /// What it was looked up for: these annotations, the world the view drew, and
-    /// [`crate::viewport::body_cover_key`].
+    /// What it was looked up for: these annotations, each with its box's place and paper size, the
+    /// world the view drew, and [`crate::viewport::body_cover_key`] (the projection is in it) with the
+    /// scale the boxes and signs are drawn at.
     placed: Arc<Vec<Placed>>,
     world: Arc<ModelState>,
-    key: u64,
+    key: (u64, u32),
     hidden: Arc<BTreeSet<u64>>,
 }
 
-/// The annotations of `placed` whose leader ends behind the model: on a face or an edge a body is in
-/// front of. Looked up again only when the view, the model or what is shown changed, and not while
-/// the view is `navigating`, so turning it casts no rays; it is looked up when the view rests.
+/// The annotations of `placed` whose leader ends behind the model: on a face or an edge, with a body
+/// in front of all of the sign the leader ends with there. Looked up again only when the view, the
+/// model or what is shown changed, and not while the view is `navigating`, so turning it casts no
+/// rays; it is looked up when the view rests.
 fn hidden_ends(app: &SolveApp, ctx: &egui::Context, proj: &Proj, placed: &Arc<Vec<Placed>>, navigating: bool) -> Arc<BTreeSet<u64>> {
     let world = crate::open_meshing::shown_world(app);
-    let key = crate::viewport::body_cover_key(app, proj);
+    let scale = view_pixels_per_mm(app, proj);
+    let key = (crate::viewport::body_cover_key(app, proj), scale.to_bits());
     if let Ok(last) = app.viewport.leader_ends.lock()
         && let Some(last) = last.as_ref().filter(|last| Arc::ptr_eq(&last.placed, placed) && Arc::ptr_eq(&last.world, &world))
         && (navigating || last.key == key)
@@ -360,15 +363,17 @@ fn hidden_ends(app: &SolveApp, ctx: &egui::Context, proj: &Proj, placed: &Arc<Ve
     }
     #[cfg(test)]
     app.viewport.leader_end_evals.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    // Half a datum triangle's height: about what every sign reaches round the point it ends on.
-    let reach = 3.5 * view_pixels_per_mm(app, proj) / BASE_PIXELS_PER_MM;
     let mut known = true;
     let mut hidden = BTreeSet::new();
     for p in placed.iter() {
         // One on a size dimension ends on its annotation plane, not on the model.
         let Some(at) = p.end.filter(|_| p.dimension.is_none()) else { continue };
+        // With its box or its end behind the camera, no leader is drawn.
+        let (Some(rect), Some(end)) = (screen_rect(app, p, proj), proj.to_screen(at)) else { continue };
+        let drawn = leader(rect, end.into(), p.kind, p.on_seen_face(proj), Tokens::get().text, scale / BASE_PIXELS_PER_MM);
+        let sign = sign_points(end, drawn.as_ref().map(|(_, sign)| sign));
         let on = p.face.as_ref().map(|(body, face)| (body.as_str(), *face));
-        match crate::viewport::sign_covered(app, proj, at, reach, on, Some(ctx)) {
+        match crate::viewport::sign_covered(app, proj, at, &sign, on, Some(ctx)) {
             Some(true) => {
                 hidden.insert(p.id);
             }
@@ -587,6 +592,21 @@ pub(crate) fn leader(
         _ => end,
     };
     Some(([start, to], sign))
+}
+
+/// The points a body must be in front of to hide a leader's `sign` at `end`, as it is drawn: its end,
+/// and a dot's rim, or a triangle's or an arrowhead's corners. Only the end when the box covers it and
+/// there is no leader.
+fn sign_points(end: Pos2, sign: Option<&egui::Shape>) -> Vec<Pos2> {
+    let mut points = vec![end];
+    match sign {
+        Some(egui::Shape::Circle(dot)) => {
+            points.extend([vec2(1.0, 0.0), vec2(-1.0, 0.0), vec2(0.0, 1.0), vec2(0.0, -1.0)].map(|way| dot.center + way * dot.radius));
+        }
+        Some(egui::Shape::Path(path)) => points.extend(&path.points),
+        _ => {}
+    }
+    points
 }
 
 /// What finishes a leader arriving at `end` along `dir`: a datum's filled triangle standing on
