@@ -1963,6 +1963,47 @@ fn an_annotation_beside_the_middle_of_a_perspective_view_is_dimmed_behind_a_thin
     assert_eq!(signs(&mut h), [[None, Some("dot")]; 2], "behind the cover, in perspective and in parallel");
 }
 
+/// #39544: a section's cut face hides what is behind it, as it does for a click. From the front, a section at
+/// y = 45 takes a block 40 mm deep and a plate beside it away, and nothing is in front of an end on either.
+/// Moved to y = 20 with the view at rest, it leaves the back half of the block, with its cut face 20 mm in front
+/// of the end on the block's back and no other face before it; in front of the plate it passes through the air,
+/// and hides nothing there. Nor does the cut of a block that an Isolate left see-through.
+#[test]
+fn an_annotation_is_dimmed_behind_the_cut_face_of_a_section() {
+    let mut h = no_timeline();
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 40, "body_name": "Block"})).unwrap();
+    let plate = json!({"length": 40, "width": 10, "height": 40, "corner": [100, 30, 0], "operation": "new", "body_name": "Plate"});
+    h.app.run("solid.box", plate).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on": {"view": "front"}})).unwrap()["plane"].as_u64().unwrap();
+    let ends = [[40.0, 40.0, 20.0], [120.0, 30.0, 20.0]];
+    for end in ends {
+        let frame = json!({"plane": plane, "controls": {"face": end}, "at": [end[0], 60], "characteristic": "flatness", "tolerance_mm": 0.05});
+        h.app.run("annotation.frame.add", frame).unwrap();
+    }
+    look(&mut h, "front");
+    let cam = h.app.cam;
+    let full = solidcraft_theme::Tokens::get().text;
+    let dimmed = |h: &Harness| {
+        ends.map(|end| {
+            let [shown, faint] = [full, full.gamma_multiply(0.45)].map(|ink| leader_sign(h, ink, end.into()) == Some("dot"));
+            assert!(shown != faint, "at {end:?}: full {shown}, dimmed {faint}");
+            faint
+        })
+    };
+    assert_eq!(dimmed(&h), [true, false], "behind the whole block, and on the plate's front");
+    for (y, expected) in [(45, [false, false]), (20, [true, false])] {
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, y, 0], "normal": [0, -1, 0]}})).unwrap();
+        h.frames(3);
+        assert_eq!(dimmed(&h), expected, "with a section at y = {y}");
+        assert_eq!(h.app.cam, cam, "the view is at rest");
+    }
+    h.app.run("view.isolate_others", json!({"show": "transparent"})).unwrap();
+    h.app.run("browser.visibility", json!({"items": ["Plate"], "visible": true, "isolate": true})).unwrap();
+    h.settle();
+    h.frames(2);
+    assert_eq!(dimmed(&h), [false, false], "the block see-through");
+}
+
 /// The facets a hollow face is drawn with lie in front of the exact face its leader ends on, and do not
 /// hide that end: seen square on, at the bottom of a groove, the annotation is not dimmed (#39544).
 /// So it is on each placement of the part.

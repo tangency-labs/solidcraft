@@ -16564,9 +16564,9 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
 
 /// Whether the model hides the sign painted over the 3D scene at `at`, a point of face `on` (its
 /// body's name in the scene and its index there) or of an edge, that reaches to the points `sign` on
-/// screen. A sign is hidden when a body is in front of all of them: one on a face or an edge at the
-/// model's outline, half over the body and half beside it, is seen. Wireframe draws no faces, so
-/// nothing is hidden. None while a large body's pick index is still being built.
+/// screen. A sign is hidden when a body, or a section's cut face, is in front of all of them: one on a
+/// face or an edge at the model's outline, half over the body and half beside it, is seen. Wireframe
+/// draws no faces, so nothing is hidden. None while a large body's pick index is still being built.
 pub(crate) fn sign_covered(
     app: &SolveApp,
     proj: &Proj,
@@ -16588,11 +16588,25 @@ pub(crate) fn sign_covered(
         let (o, d) = proj.ray(*point);
         let Some(there) = depth.intersect_ray(o, d) else { return Some(false) };
         let t_at = cad_geom::vector::distance_along(there.into(), o.into(), d.into());
-        if !ray_covered(app, (o, d), t_at, slack, on, feedback)? {
+        if !ray_covered(app, (o, d), t_at, slack, on, feedback)? && !cut_face_covers(app, (o, d), t_at - slack) {
             return Some(false);
         }
     }
     Some(true)
+}
+
+/// Whether a section's cut face is drawn before `t_at` along the view ray `o + d·t`: the ray comes into
+/// what the section keeps inside a body, as a click on the cut face finds it.
+fn cut_face_covers(app: &SolveApp, (o, d): (Vec3, Vec3), t_at: f64) -> bool {
+    let section = section_planes(app);
+    let Some((t_cut, _)) = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < t_at) else { return false };
+    let st = crate::open_meshing::shown_world(app);
+    let bounds = body_bounds(app, &st);
+    // A body an Isolate left see-through can be clicked, but neither its faces nor its cut hide anything.
+    let on_ray = |i: usize| bounds.get(i).is_none_or(|(_, bb)| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some());
+    let see_through: Vec<String> =
+        st.bodies.iter().enumerate().filter(|(i, b)| !app.body_drawn(&b.name) && on_ray(*i)).map(|(_, b)| b.name.clone()).collect();
+    crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t_cut, true, &see_through, &None).is_some()
 }
 
 /// Whether a body the frame draws covers the point at `t_at` along the view ray `o + d·t`: a nearer kept
