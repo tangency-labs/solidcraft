@@ -397,7 +397,7 @@ pub(crate) fn cut(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<Opti
     }
     // The edge is off the line, on the side of what is cut: beside a thin wedge the line can pass
     // outside the edge and leave the corner standing.
-    if !(cross(p, q) > 1e-9 * length * length) {
+    if cross(p, q) <= 1e-9 * length * length {
         return Ok(None);
     }
     let middle = scale(add(p, q), 0.5);

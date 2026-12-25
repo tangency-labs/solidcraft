@@ -71,16 +71,27 @@ pub(super) fn at_the_size_asked(
     }
     match executives() {
         Ok(()) => {
-            let (made, seen) = asked.body.copy_counted()?;
-            if elsewhere(&made, &planned.cut)? {
-                cut_and_installed(
-                    asked.body,
-                    planned.snapshot,
-                    seen,
-                    &planned.cut,
-                    planned.expect,
-                    asked.contract,
-                )?;
+            // the executives' chamfer stands wherever it cannot be read again
+            let (noted, code) = (note(), code_now());
+            let read = asked
+                .body
+                .copy_counted()
+                .and_then(|(made, seen)| Ok(elsewhere(&made, &planned.cut)?.then_some(seen)));
+            match or_none(read)? {
+                Some(seen) => {
+                    cut_and_installed(
+                        asked.body,
+                        planned.snapshot,
+                        seen,
+                        &planned.cut,
+                        planned.expect,
+                        asked.contract,
+                    )?;
+                }
+                None => {
+                    note_back(noted);
+                    code_back(code);
+                }
             }
             Ok(())
         }

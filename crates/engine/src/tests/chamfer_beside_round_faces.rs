@@ -62,3 +62,33 @@ fn a_chamfer_beside_a_bite_out_of_a_bar_is_built_at_the_size_asked() {
         assert!((cut - want).abs() < 1e-4, "{r}, {q}, {d}: {cut} against {want}");
     }
 }
+
+/// The flat cut takes nothing but the chamfer's own corner: where it would run into a pin on the
+/// flat, or into a hole beside the edge, the chamfer is refused as it was before and the part stays
+/// as it is. Without the pin or the hole the same size builds.
+#[test]
+fn a_chamfer_cut_to_its_size_leaves_a_pin_or_hole_in_its_way_alone() {
+    let pin = json!({"base": [3.22, 0, 4], "axis": [0, 1, 0], "radius": 0.725, "height": 8.244, "operation": "join"});
+    let hole = json!({"base": [4.94, -0.631, -1], "axis": [0, 0, 1], "radius": 0.295, "height": 12, "operation": "cut"});
+    for (r, c, first, second, flip, in_the_way) in [(4.176f64, 0.867f64, 6.516, 0.796, false, pin), (6.406, -3.301, 6.836, 8.101, true, hole)] {
+        let x = (r * r - c * c).sqrt();
+        for blocked in [false, true] {
+            let mut s = Session::default();
+            run(&mut s, "solid.cylinder", json!({"base": [0, c, 0], "axis": [0, 0, 1], "radius": r, "height": 10, "operation": "new"}));
+            run(&mut s, "solid.box", json!({"corner": [-25, 0, -1], "length": 50, "width": 25, "height": 12, "operation": "cut"}));
+            if blocked {
+                run(&mut s, "solid.cylinder", in_the_way.clone());
+            }
+            let before = volume(&mut s);
+            let made = s.execute("solid.chamfer", &json!({"edges": [[x, 0, 2.5]], "distance": first, "distance2": second, "flip": flip}));
+            if blocked {
+                let refused = made.unwrap_err().to_string();
+                assert!(refused.contains("the largest that fits is"), "{refused}");
+                assert!((volume(&mut s) - before).abs() < 1e-9, "the part is as it was");
+            } else {
+                made.unwrap();
+                assert!(volume(&mut s) < before - 1.0);
+            }
+        }
+    }
+}
