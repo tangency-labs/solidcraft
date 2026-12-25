@@ -73,7 +73,9 @@ pub(super) fn merge_sort<T: Copy>(
             }
             start = end;
         }
-        items.copy_from_slice(&scratch);
+        for (dst, &src) in items.iter_mut().zip(&scratch) {
+            *dst = src;
+        }
         width = width.saturating_mul(2);
     }
     Ok(())

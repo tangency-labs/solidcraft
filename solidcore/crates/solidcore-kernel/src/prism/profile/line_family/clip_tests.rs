@@ -2265,3 +2265,140 @@ fn signed_zero_collinear_leftmost_vertex_and_mixed_zero_events_match_positive_ze
         assert_eq!(err, Invalid("region boundaries touch or intersect"));
     }
 }
+
+#[test]
+fn prepare_family_matches_line_by_line_clip_parameter_across_regions() {
+    use super::phase::Dyadic;
+
+    // Diverse regions exercising horizontal/vertical edges, holes, collinear shelves,
+    // ULP-perturbed corners, rotated polygons, and canonical circles.
+    let u_outer = polygon(&[
+        (0.0, 0.0),
+        (30.0, 0.0),
+        (30.0, 30.0),
+        (20.0, 30.0),
+        (20.0, 10.0),
+        (10.0, 10.0),
+        (10.0, 30.0),
+        (0.0, 30.0),
+    ]);
+    let cases = vec![
+        (
+            "perforated_plate",
+            perforated_plate(),
+            vec![
+                (0.0, Vec2::ZERO, 2.5),
+                (0.0, Vec2::ZERO, -2.5),
+                (FRAC_PI_4, Vec2::ZERO, 5.0),
+                (FRAC_PI_4, Vec2::ZERO, -5.0),
+                (FRAC_PI_2, p(3.0, -1.0), 3.0),
+            ],
+        ),
+        (
+            "concave_u_with_hole",
+            Region2 {
+                outer: u_outer,
+                holes: vec![rectangle(2.0, 15.0, 8.0, 25.0)],
+            },
+            vec![
+                (0.0, Vec2::ZERO, 5.0),
+                (0.0, Vec2::ZERO, -5.0),
+                (FRAC_PI_4, p(0.3, 0.0), 3.0),
+            ],
+        ),
+        (
+            "stepped_bore_wall",
+            Region2 {
+                outer: stepped_bore_wall(false),
+                holes: vec![],
+            },
+            vec![
+                (2.356194490192345, Vec2::ZERO, 1.5),
+                (2.356194490192345, Vec2::ZERO, -1.5),
+            ],
+        ),
+        (
+            "grid_of_octagonal_holes",
+            Region2 {
+                outer: rectangle(0.0, 0.0, 60.0, 60.0),
+                holes: (0..3)
+                    .flat_map(|r| {
+                        (0..3).map(move |c| {
+                            regular_polygon_hole(
+                                p(10.0 + f64::from(c) * 20.0, 10.0 + f64::from(r) * 20.0),
+                                4.0,
+                                8,
+                            )
+                        })
+                    })
+                    .collect(),
+            },
+            vec![
+                (FRAC_PI_4, p(0.3, 0.0), 2.5),
+                (FRAC_PI_4, p(0.3, 0.0), -2.5),
+                (0.37, p(-1.0, 2.0), 3.0),
+            ],
+        ),
+        (
+            "canonical_annulus",
+            Region2 {
+                outer: Loop2::circle(p(2.0, -1.0), 5.0),
+                holes: vec![Loop2::circle(p(2.0, -1.0), 3.0)],
+            },
+            vec![(0.0, Vec2::ZERO, 1.0), (FRAC_PI_4, p(0.2, 0.1), -1.0)],
+        ),
+    ];
+
+    for (name, region, families) in cases {
+        let prepared = PreparedRegion::new(&region, &mut Budget::default()).unwrap();
+        for (angle, origin, delta_y) in families {
+            let frame = Frame::new(origin, Vec2::from_angle(angle)).unwrap();
+            let mut fam_budget = Budget::default();
+            let mut ref_budget = Budget::default();
+            let mut prepared_family = prepared
+                .prepare_family(frame, delta_y > 0.0, &mut fam_budget)
+                .unwrap();
+            let ref_bounds = prepared.normal_bounds(&frame, &mut ref_budget).unwrap();
+            assert_eq!(
+                prepared_family.normal_bounds(),
+                ref_bounds,
+                "{name}: normal_bounds mismatch for angle={angle}, delta_y={delta_y}"
+            );
+            let (lo, hi) = ref_bounds;
+            let a = lo / delta_y;
+            let b = hi / delta_y;
+            let start = (a.min(b).floor() - 1.0) as i64;
+            let end = (a.max(b).ceil() + 1.0) as i64;
+            let spacing = Dyadic::from_f64(delta_y, &mut Budget::default()).unwrap();
+            for k in start..=end {
+                let offset = spacing
+                    .mul_index(k, &mut Budget::default())
+                    .unwrap()
+                    .param(&mut Budget::default())
+                    .unwrap();
+                let fam_res = prepared_family.clip_parameter(offset, &mut fam_budget);
+                let ref_res = prepared.clip_parameter(&frame, offset, &mut ref_budget);
+                match (fam_res, ref_res) {
+                    (Ok(fam_line), Ok(ref_line)) => {
+                        assert_eq!(
+                            fam_line.spans(),
+                            ref_line.spans(),
+                            "{name}: span mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (Err(fe), Err(re)) => {
+                        assert_eq!(
+                            fe, re,
+                            "{name}: error mismatch at k={k}, angle={angle}, delta_y={delta_y}"
+                        );
+                    }
+                    (fam_res, ref_res) => {
+                        panic!(
+                            "{name}: outcome mismatch at k={k}, angle={angle}, delta_y={delta_y}: family={fam_res:?} vs ref={ref_res:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
