@@ -43,7 +43,7 @@
     "help.sheet.jog": "Setzt ein flaches Blech entlang einer Skizzenlinie um einen vorgegebenen Abstand nach oben oder unten ab: zwei Biegungen und eine kurze gerade Wand in einer Funktion. Damit führen Sie einen Winkel, eine Abdeckung oder eine Montageplatte über ein anderes Teil hinweg.",
     "parts_library.card_size": "Kartengröße",
     "plugin_error.fuel_fixed_budget": "Der Listener oder Arbeitsbereich-Hook dieses Plugins hat den gesamten Fuel ({allowed}) verbraucht. Diese Einträge haben ein festes Budget, das keine Einstellung erhöhen kann. Bitten Sie den Autor des Plugins, den Aufwand des Eintrags zu verringern.",
-    "prefs.browser_hide_features_folder": "Ordner „Funktionen“ ausblenden",
+    "prefs.browser_hide_features_folder": "Ordner „Merkmale“ ausblenden",
     "prefs.kernel": "Kernel",
     "prefs.kernel_build_on": "Designs aufbauen mit",
     "prefs.kernel_note": "Wenn Sie einen anderen Kernel wählen, werden die geöffneten Designs damit neu aufgebaut. Was er nicht erzeugen kann, läuft weiterhin über solidcore.",

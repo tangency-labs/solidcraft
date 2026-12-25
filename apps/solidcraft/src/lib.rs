@@ -313,6 +313,8 @@ impl eframe::App for App {
         #[cfg(unix)]
         if system_quit::requested() {
             self.solve.quit_requested = true;
+            // Nor about the background programs still at work (update::at_quit).
+            solidcraft_ui_egui::update::at_quit::system_quit(&mut self.solve);
         }
         #[cfg(target_os = "windows")]
         self.reconcile_gl_titlebar(ctx);
@@ -657,6 +659,11 @@ impl eframe::App for App {
             let _ = handle.join();
         }
         for handle in agent_waits {
+            let _ = handle.join();
+        }
+        // The background programs quitting ended, so that an update can replace the
+        // installation (update::at_quit): gone before the next start begins.
+        if let Some(handle) = solidcraft_ui_egui::update::at_quit::take_ending(&mut self.solve) {
             let _ = handle.join();
         }
         // Before a restart (`App::start_next`) starts the next instance, which would otherwise get
@@ -1539,7 +1546,7 @@ fn agent_http_response(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest)
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 3600))))
+        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 86_400))))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent("SolidCraft")
         .max_redirects(0)
@@ -1715,7 +1722,7 @@ fn tickets_call(r: &solidcraft_ui_egui::agent_chat::backend::HttpRequest) -> Res
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .tls_config(tls)
         .http_status_as_error(false)
-        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 3600))))
+        .timeout_global(Some(Duration::from_secs(r.timeout_s.clamp(1, 86_400))))
         .timeout_connect(Some(Duration::from_secs(10)))
         .user_agent(concat!("SolidCraft/", env!("CARGO_PKG_VERSION")))
         .max_redirects(0)
