@@ -112,15 +112,19 @@ pub fn piece_bounds(seg: &Seg2, other: Partner) -> (f64, bool) {
 
 /// Where the gap turns twice between two steps, its rate has the same sign at both: of three steps in
 /// a row, each a parameter with its rate, the two the rate dips to zero between, and a parameter
-/// between them where it has the other sign (or is zero). `None` where it doesn't dip that far. The dip
-/// is found by the parabola through the three: beside a line a cubic's rate is one, and beside a
-/// round, or on a curve of a higher degree, it is close to one over so short a stretch.
+/// between them where it has the other sign (or is zero). `None` where it isn't seen to dip that far.
+/// The dip is looked for at the turning point of the parabola through the three, then through the lowest
+/// so far and the two beside it. Beside a line a cubic's rate is such a parabola. Beside a round, or on
+/// a curve of a higher degree, it is only close to one, so two turns very near each other can be missed.
 fn dip(
     at: &dyn Fn(usize, f64) -> Option<(Vec2, Vec2)>,
     i: usize,
     other: Partner,
     mut steps: [(f64, f64); 3],
 ) -> Option<[(f64, f64); 3]> {
+    // The lower of the two steps the dip is between, and where it was last looked for.
+    let mut first = None;
+    let mut last = f64::NAN;
     for _ in 0..8 {
         let [a, b, c] = steps;
         let (ab, bc) = ((b.1 - a.1) / (b.0 - a.0), (c.1 - b.1) / (c.0 - b.0));
@@ -133,16 +137,24 @@ fn dip(
             return None;
         }
         let sign = lo.1.signum();
-        let near = (lo.1 * sign).min(hi.1 * sign);
-        if sign * (a.1 + (t - a.0) * (ab + bend * (t - b.0))) > 0.5 * near {
+        let near = *first.get_or_insert((lo.1 * sign).min(hi.1 * sign));
+        let lowest = sign * (a.1 + (t - a.0) * (ab + bend * (t - b.0)));
+        if lowest > 0.9 * near || (t - last).abs() < 1e-9 {
             return None;
         }
+        last = t;
         let (q, d) = at(i, t)?;
         let middle = (t, other.rate(q, d));
-        steps = [lo, middle, hi];
         if middle.1 * sign <= 0.0 {
-            return Some(steps);
+            return Some([lo, middle, hi]);
         }
+        // (`middle` lies between `a` and `b` or between `b` and `c`)
+        let [p, q] = if t < b.0 { [middle, b] } else { [b, middle] };
+        steps = if p.1 * sign <= q.1 * sign {
+            [a, p, q]
+        } else {
+            [p, q, c]
+        };
     }
     None
 }
@@ -365,5 +377,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A round about as large as the curve's own bend, so that the gap turns at 0.270 and at 0.286,
+    /// both between the same two steps, where its rate is no parabola. The round goes through the first
+    /// of the two: it touches there.
+    #[test]
+    fn two_turns_between_two_steps_are_found_beside_a_round_of_the_curves_own_bend() {
+        let seg = Seg2::Cubic {
+            p0: Vec2::new(0.0, 0.0),
+            p1: Vec2::new(10.0, 60.0),
+            p2: Vec2::new(90.0, 40.0),
+            p3: Vec2::new(70.0, -10.0),
+        };
+        let centre = Vec2::new(38.081, 0.884);
+        let rate = |t: f64| (seg.point_at(t) - centre).dot(seg.derivative(t));
+        let (mut lo, mut hi) = (0.26, 0.28);
+        assert!(rate(lo) * rate(hi) < 0.0 && rate(hi) * rate(0.29) < 0.0);
+        for _ in 0..60 {
+            let middle = 0.5 * (lo + hi);
+            if rate(middle) * rate(lo) > 0.0 {
+                lo = middle;
+            } else {
+                hi = middle;
+            }
+        }
+        let other = Partner::Round(centre, seg.point_at(lo).dist(centre));
+        let at = |_: usize, t: f64| Some((seg.point_at(t), seg.derivative(t)));
+        let found = turning_gap(1, &at, &|_| piece_bounds(&seg, other), other)
+            .and_then(Touch::gap)
+            .unwrap();
+        assert!(found.abs() < 1e-9, "{found}");
     }
 }
