@@ -2881,7 +2881,15 @@ fn a_finding_that_was_not_measured_is_never_fixed() {
         assert_eq!((&row["decision"], &r["review"]["counts"]["fixed"]), (&json!("accepted"), &json!(0)), "{r}");
     };
     not_checked(&run(&mut s, "inspect.clearance", json!({"bodies": ["Clash"], "against": ["Far"], "review": true})), "leaves the pair out");
-    not_checked(&run(&mut s, "inspect.clearance", json!({"min_volume": 600, "review": true, "clearance": 0.5})), "least volume");
+    let coarse = run(&mut s, "inspect.clearance", json!({"min_volume": 600, "review": true, "clearance": 0.5}));
+    assert_eq!(
+        (&coarse["intended"][0]["distance_mm"], state(&coarse, "Clash", "Plate")),
+        (&json!(0.0), "accepted".into()),
+        "contact to it: {coarse}"
+    );
+    run(&mut s, "assembly.clash_review.set", json!({"a": "Clash", "b": "Plate", "state": "accepted", "clearance": 0}));
+    not_checked(&run(&mut s, "inspect.clearance", json!({"min_volume": 600, "review": true, "clearance": 0})), "least volume");
+    run(&mut s, "edit.undo", json!({}));
 
     run(&mut s, "timeline.suppress", json!({"feature": "ClashBox", "suppressed": true}));
     not_checked(&reviewed(&mut s), "suppressed");

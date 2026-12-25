@@ -215,6 +215,8 @@ impl SavedFinding {
         let value = match (self.value, now.value) {
             (Found::Overlap { volume: was, .. }, Found::Overlap { volume: is, .. }) => differs(was, is, check.min_volume),
             (Found::Gap(was), Found::Gap(is)) => differs(was, is, check.tolerance),
+            // A check with a larger least volume lists the same overlap as contact.
+            (Found::Overlap { volume: was, .. }, Found::Gap(is)) if was < check.min_volume => is > check.tolerance,
             _ => true,
         };
         let moved = self.moved(now).filter(|by| *by > PLACE_TOLERANCE);
@@ -466,6 +468,10 @@ mod tests {
         assert_eq!(gap(0.3).change(&gap(0.31), &check()), value);
         assert_eq!(gap(0.0).change(&gap(1e-7), &check()), None);
         assert_eq!(gap(0.0).change(&gap(0.01), &check()), value);
+        // An overlap that is contact now, unless the check calls such an overlap contact.
+        let contact = finding(clash(50.0).a, plate(), Found::Gap(0.0));
+        assert_eq!(clash(50.0).change(&contact, &check()), value);
+        assert_eq!(clash(50.0).change(&contact, &ClashCheck { min_volume: 600.0, ..check() }), None);
         // A gap that became a clash.
         assert!(finding(clash(50.0).a, plate(), Found::Gap(0.0)).change(&clash(50.0), &check()).is_some_and(|c| c.value));
     }
