@@ -1724,5 +1724,13 @@ mod tests {
         h.frames(2);
         assert_eq!(h.app.session.doc.metadata.part_number(), Some("PN-B"), "the file took the blank tab");
         assert!(h.app.design_properties.is_none(), "the blank design's window went with it");
+
+        // Closing the only tab puts a blank design in it.
+        h.app.start("document.metadata");
+        h.frames(2);
+        assert_eq!(h.app.docs.count(), 1);
+        crate::documents::close(&mut h.app, 0, true);
+        h.frames(2);
+        assert!(h.app.design_properties.is_none(), "the closed design's window went with it");
     }
 }

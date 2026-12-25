@@ -3626,6 +3626,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         *app.forms_prototype = Default::default();
         forget_sketch_views(app);
         give_up_renames_of_other_designs(app);
+        close_design_windows(app);
         if following {
             reset_chat(app);
         }
