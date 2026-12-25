@@ -87,11 +87,11 @@ fn a_box_side_a_hair_inside_a_chamfered_bore_combines() {
 }
 
 /// An oval bar 0.000003 mm past the top of a grooved block, turned about its axis, intersected with it.
-/// Its side crosses edges of the block twice close together, and kept apart the kernel refuses them. With one
-/// vertex for both it gives a closed body of 168.16 mm³ that passes the check, a third too small: the
-/// combine is refused, or right.
+/// Its side crosses edges of the block twice close together. With a vertex for each crossing, and with
+/// one for both, the kernel can give a closed body that passes the check and is wrong, such as one of
+/// 168.16 mm³, a third too small: the combine is right, or refused with both bodies as they were.
 #[test]
-fn an_answer_with_one_vertex_for_two_crossings_is_held_against_the_two_bodies() {
+fn an_answer_with_two_crossings_close_together_is_held_against_the_two_bodies() {
     let commands = [
         ("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 12, "height": 10, "operation": "new", "body_name": "A"})),
         (
@@ -113,19 +113,18 @@ fn an_answer_with_one_vertex_for_two_crossings_is_held_against_the_two_bodies() 
         ("sketch.ellipse", json!({"center": [0, 0], "major": [1.1369340652112898, 1.002814504961975], "minor_radius": 1.7234, "axes": false})),
         ("sketch.finish", json!({})),
         ("solid.extrude", json!({"sketch": "K", "distance": 37.7897, "operation": "new", "body_name": "B"})),
-        ("solid.combine", json!({"target": "A", "tools": ["B"], "operation": "intersect"})),
     ];
     let mut s = Session::default();
     for (id, params) in &commands {
-        // (the combine may be refused)
-        let _ = s.execute(id, params);
+        run(&mut s, id, params.clone());
     }
-    let failed: Vec<usize> = s.model.results.iter().enumerate().filter(|(_, r)| r.error.is_some()).map(|(i, _)| i).collect();
-    if failed.is_empty() {
-        let volume = volume(&mut s);
+    let apart = volume(&mut s);
+    let made = s.execute("solid.combine", &json!({"target": "A", "tools": ["B"], "operation": "intersect"}));
+    let bodies = s.model.state().bodies.len();
+    if made.is_ok() && s.model.results.iter().all(|r| r.error.is_none()) {
         // the bar's section inside the block's, summed along the bar
-        assert!(rel(volume, 245.8805911795312) < 1e-6, "{volume}");
+        assert!(bodies == 1 && rel(volume(&mut s), 245.8805911795312) < 1e-6, "{bodies} bodies, {}", volume(&mut s));
     } else {
-        assert_eq!(failed, [s.model.results.len() - 1], "only the combine");
+        assert_eq!((bodies, volume(&mut s)), (2, apart), "{made:?}");
     }
 }
