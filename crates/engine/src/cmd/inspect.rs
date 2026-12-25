@@ -108,6 +108,7 @@ pub static COMMANDS: &[CommandSpec] = &[
              B-spline, NURBS), in the component colours' palette, without changing appearances",
         ),
     CommandSpec::new("inspect.measure", "Measure", crate::checked!("inspect.measure", measure))
+        .for_viewing()
         .at("SOLID", "INSPECT")
         .icon("measure")
         .key("I")

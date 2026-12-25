@@ -175,6 +175,10 @@ the ribbon, file menus, or start page:
         width="960" height="540" title="Arm design"></iframe>
 ```
 
+Click into the frame and the viewing shortcuts work as in the full app: V shows or hides
+what is selected, and the view, zoom, fit, selection, and Measure keys and Esc do their usual
+job. Keys that change the design, open or save files, or open Preferences do nothing.
+
 Embedded designs do not save designs, preferences, or recovery copies to browser
 storage and do not ask before unloading. **Open in SolidCraft** opens the same link
 in the full app in a new tab. `?embed` without `open` keeps the normal app layout.
