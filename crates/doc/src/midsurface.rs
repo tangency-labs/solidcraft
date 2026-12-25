@@ -812,9 +812,14 @@ fn inside_point(body: &Body, q: &Query, f: usize, flat: Option<&Flat>, axis: Opt
     // A narrow wall (a short band, a small radius in a large body) holds no probe a thousandth of
     // the body out: each failed round tries a quarter as far, down to ten times the slack.
     let floor = tol * 10.0;
-    std::iter::successors(Some((body.size() * 1e-3).max(floor)), |s| Some(s * 0.25).filter(|s| *s >= floor))
-        .find_map(|step| directions.iter().find_map(|d| body.point_lies_on_face(f, p + vec3(*d) * step, step * 0.5).ok().flatten()))
-        .map(array)
+    let (step, on) = std::iter::successors(Some((body.size() * 1e-3).max(floor)), |s| Some(s * 0.25).filter(|s| *s >= floor)).find_map(|step| {
+        directions.iter().find_map(|d| body.point_lies_on_face(f, p + vec3(*d) * step, step * 0.5).ok().flatten()).map(|on| (step, on))
+    })?;
+    // The probe passes up to half a step past an edge, so on a face about a step wide (a shallow
+    // bend of a small radius in a long part), or beside a hole, it can lie on or past another edge:
+    // the kernel's point nearest it that is clear of every edge of the face. A probe that is clear
+    // already is that point; one with no such point is kept.
+    Some(array(body.face_point_clear_of_edges(f, on, step * 0.25).ok().flatten().unwrap_or(on)))
 }
 
 /// Face `f`'s loops read in `frame` as closed polygons through its edges' exact points (a

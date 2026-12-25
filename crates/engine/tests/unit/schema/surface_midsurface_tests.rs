@@ -385,7 +385,25 @@ fn a_bend_between_two_flat_legs_is_built_with_them() {
         ("sketch.finish", json!({})),
         extruded(),
     ];
-    for (what, commands, expected, faces) in [("fillets", filleted, strip, 3), ("arcs", drawn, strip, 3), ("ring", alone, ring, 1)] {
+    // A bend of 30 degrees and radii 1 and 2 about (0, 2), 40 wide between legs of 350: its inner
+    // arc is pi / 6 = 0.524 long, less than the thousandth of the part (0.68) a point is first
+    // moved off its edge. 2 x 350 x 40 + 1.5 pi / 6 x 40 = 28031.416 mm².
+    let (sin_15, cos_15, cos_30) = (0.258_819_045_102_520_74, 0.965_925_826_289_068_3, 0.866_025_403_784_438_6);
+    let along = |[x, y]: [f64; 2]| [x + 350.0 * cos_30, y + 175.0];
+    let (outer, inner) = ([1.0, 2.0 - 2.0 * cos_30], [0.5, 2.0 - cos_30]);
+    let shallow = vec![
+        ("sketch.create", json!({"plane": "XY", "name": "K"})),
+        ("sketch.line", json!({"points": [[-350, 0], [0, 0]]})),
+        ("sketch.arc.three_point", json!({"start": [0, 0], "through": [2.0 * sin_15, 2.0 - 2.0 * cos_15], "end": outer})),
+        ("sketch.line", json!({"points": [outer, along(outer), along(inner), inner]})),
+        ("sketch.arc.three_point", json!({"start": inner, "through": [sin_15, 2.0 - cos_15], "end": [0, 1]})),
+        ("sketch.line", json!({"points": [[0, 1], [-350, 1], [-350, 0]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 40, "operation": "new", "body_name": "Part"})),
+    ];
+    let long = 2.0 * 350.0 * 40.0 + 1.5 * FRAC_PI_2 / 3.0 * 40.0;
+    let cases = [("fillets", filleted, strip, 3), ("arcs", drawn, strip, 3), ("ring", alone, ring, 1), ("shallow", shallow, long, 3)];
+    for (what, commands, expected, faces) in cases {
         let mut s = design(&commands);
         let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
         assert!((area - expected).abs() < 1e-3, "{what}: {area} against {expected}, {warning}");
