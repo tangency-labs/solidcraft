@@ -716,11 +716,12 @@ fn named_vertex(st: &ModelState, at: Vec3, names: &[String]) -> Option<Vec3> {
 
 /// The corner that stands in for one whose sketch sides were deleted and drawn again: the faces
 /// beside them have new names, so no edge name finds them. It is the corner nearest `at` on every
-/// face of the reference that is still there (the extrude's top, say), and only when it is clearly
-/// the nearest: the next one is at least twice as far. `None` when no face was lost to a deleted
-/// sketch curve: a corner that was rounded, bevelled or cut away keeps its faces, or loses them
-/// with the feature that made them.
-fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<Vec3> {
+/// face of the reference that is still there (the extrude's top, say). The flag says it is
+/// clearly the nearest, the next one at least twice as far; otherwise the step says to check it.
+/// `None` when two are equally near, or when no face was lost to a deleted sketch curve: a corner
+/// that was rounded, bevelled or cut away keeps its faces, or loses them with the feature that
+/// made them.
+fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<(Vec3, bool)> {
     let mut faces: Vec<&str> = names.iter().flat_map(|n| crate::name_lookup::split_top_level_bars(n)).collect();
     faces.sort_unstable();
     faces.dedup();
@@ -757,7 +758,64 @@ fn redrawn_corner(ctx: &Ctx, names: &[String], at: Vec3) -> Option<Vec3> {
     }
     corners.sort_by(|p, q| p.dist(at).total_cmp(&q.dist(at)));
     let best = *corners.first()?;
-    corners.iter().skip(1).all(|p| p.dist(at) >= 2.0 * best.dist(at) && p.dist(best) > point_tolerance(best)).then_some(best)
+    let tol = point_tolerance(best);
+    // The same corner of two bodies is one place.
+    let next = corners.iter().find(|p| p.dist(best) > tol);
+    if next.is_some_and(|p| p.dist(at) - best.dist(at) <= tol) {
+        return None;
+    }
+    Some((best, next.is_none_or(|p| p.dist(at) >= 2.0 * best.dist(at))))
+}
+
+/// The edge of a vertex reference that no body has any more.
+fn lost_edge<'a>(st: &ModelState, at: Vec3, names: &'a [String]) -> Option<&'a String> {
+    names.iter().find(|n| bodies(st).all(|b| crate::name_lookup::locate_edge(b, n, at).is_err()))
+}
+
+/// What a step says when a corner it picked was taken for one whose sketch sides were drawn
+/// again, and another corner could fit ([`redrawn_corner`]).
+pub(crate) fn redrawn_corner_note(ctx: &Ctx, refs: &[&GeoRef]) -> Option<String> {
+    let corner = refs.iter().find_map(|g| {
+        let GeoRef::Vertex { at, edges: Some(names) } = g else { return None };
+        if named_vertex(ctx.st, *at, names).is_some() {
+            return None;
+        }
+        lost_edge(ctx.st, *at, names)?;
+        redrawn_corner(ctx, names, *at).filter(|(_, sure)| !sure).map(|(v, _)| v)
+    })?;
+    let mm = |x: f64| (x * 1000.0).round() / 1000.0 + 0.0;
+    Some(format!(
+        "the sketch sides at a picked corner were drawn again and more than one corner could be it: took the one at ({}, {}, {}) mm, check it",
+        mm(corner.x),
+        mm(corner.y),
+        mm(corner.z)
+    ))
+}
+
+/// [`redrawn_corner_note`] for the corners a construction plane picks, its base planes' too.
+pub(crate) fn plane_redrawn_corner_note(ctx: &Ctx, plane: &PlaneRef) -> Option<String> {
+    let mut refs: Vec<&GeoRef> = Vec::new();
+    let mut plane = Some(plane);
+    let mut depth = 0;
+    while let Some(p) = plane.take().filter(|_| depth < 64) {
+        depth += 1;
+        match p {
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane = Some(base),
+            PlaneRef::ThroughPoint { base, point } => {
+                refs.push(point);
+                plane = Some(base);
+            }
+            PlaneRef::AtAngle { base, line, pivot, .. } => {
+                refs.extend(line.iter().chain(pivot).map(|g| &**g));
+                plane = Some(base);
+            }
+            PlaneRef::Midplane { a, b, .. } | PlaneRef::TwoEdges { a, b } => refs.extend([&**a, &**b]),
+            PlaneRef::AxisPoint { axis, point } => refs.extend([&**axis, &**point]),
+            PlaneRef::ThreePoints { a, b, c } => refs.extend([&**a, &**b, &**c]),
+            _ => {}
+        }
+    }
+    redrawn_corner_note(ctx, &refs)
 }
 
 /// How near two points of a body are the same point: a millionth of their distance from the
@@ -897,10 +955,9 @@ pub(crate) fn point(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             }
             // An edge of the corner that is gone (its feature suppressed or deleted) takes the
             // corner with it: only a vertex still at the pick stands in, never one elsewhere.
-            let lost =
-                edges.as_deref().and_then(|names| names.iter().find(|n| bodies(ctx.st).all(|b| crate::name_lookup::locate_edge(b, n, *at).is_err())));
+            let lost = edges.as_deref().and_then(|names| lost_edge(ctx.st, *at, names));
             if lost.is_some()
-                && let Some(v) = edges.as_deref().and_then(|names| redrawn_corner(ctx, names, *at))
+                && let Some((v, _)) = edges.as_deref().and_then(|names| redrawn_corner(ctx, names, *at))
             {
                 return Ok(v);
             }

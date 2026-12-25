@@ -1953,21 +1953,30 @@ fn a_vertex_that_is_still_there_is_found_after_its_edges_change() {
         run(&mut s, "timeline.edit", json!({"feature": "Box2", "set": {"corner": [62, 0, 0]}}));
         assert!(near(point(&s, "P"), Vec3::new(72.0, 10.0, 20.0)), "{tools:?}: {:?}", point(&s, "P"));
     }
-    // Three sides drawn again 15 further out, and one side drawn again 1 further out.
+    // Three sides drawn again 15 further out, one side 1 further out, and three sides shorter:
+    // there another corner is less than twice as far, so the step says to check the one taken.
     let cases = [
-        (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0),
-        (json!(["b"]), json!([[40, 0], [41, 0], [41, 30], [40, 30]]), 41.0),
+        (json!(["a", "b", "c"]), json!([[0, 0], [55, 0], [55, 30], [0, 30]]), 55.0, false),
+        (json!(["b"]), json!([[40, 0], [41, 0], [41, 30], [40, 30]]), 41.0, false),
+        (json!(["a", "b", "c"]), json!([[0, 0], [15, 0], [15, 30], [0, 30]]), 15.0, true),
     ];
-    for (gone, drawn, x) in cases {
+    for (gone, drawn, x, warned) in cases {
         let mut s = crate::session();
         drawn_block(&mut s);
         let id = pin_corner(&mut s, [40, 30, 10]);
+        let three = json!({"a": {"vertex": [40, 30, 10]}, "b": {"point": [0, 0, 10]}, "c": {"point": [0, 30, 0]}});
+        let plane = run(&mut s, "construct.plane.three_points", three)["feature"].as_u64().unwrap();
         run(&mut s, "sketch.edit", json!({"sketch": "S"}));
         run(&mut s, "sketch.delete", json!({"entities": gone}));
         run(&mut s, "sketch.line", json!({"points": drawn}));
         run(&mut s, "sketch.finish", json!({}));
         assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "{drawn}");
         assert!(near(point(&s, "P"), Vec3::new(x, 30.0, 10.0)), "{drawn}: {:?}", point(&s, "P"));
+        let warning = s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("took the one at (15, 30, 10) mm, check it"), warned, "{drawn}: {warning:?}");
+        assert_eq!(warning.is_empty(), !warned, "{drawn}: {warning:?}");
+        let warning = s.model.result(plane).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert_eq!(warning.contains("check it"), warned, "plane, {drawn}: {warning:?}");
     }
 }
 
