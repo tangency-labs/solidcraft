@@ -1033,8 +1033,9 @@ fn corner_end(raw: &Raw, corner: &(usize, f64, f64), starts: Vec2) -> Result<Vec
 /// Where the pieces `before` and `after`, joined without a corner, share their node when a source
 /// line or arc keeps its form there (`held`: what a rebuild holds for the two outputs): on that
 /// line's or arc's own offset, so that it stays exact, and the other piece's fit takes up the gap.
-/// An arc goes before a line, whose offset can be turned by so little. `None` where neither
-/// comes first or the ends are farther apart than [`GAP`].
+/// An arc goes before a line, whose offset can be turned by so little. Of two arcs the first keeps
+/// its form where the point midway is too far off a circle for either ([`ARC_SLACK`]). `None` where
+/// neither comes first or the ends are farther apart than [`GAP`].
 fn exact_node(raw: &Raw, before: &(usize, f64, f64), after: &(usize, f64, f64), held: [Option<&CurveKind>; 2]) -> Result<Option<Vec2>> {
     let (end, start) = (raw.piece_point(before.0, before.2)?, raw.piece_point(after.0, after.1)?);
     if end.dist(start) > GAP {
@@ -1047,7 +1048,13 @@ fn exact_node(raw: &Raw, before: &(usize, f64, f64), after: &(usize, f64, f64), 
         _ => 0,
     };
     let (a, b) = (rank(before.0, held[0]), rank(after.0, held[1]));
+    let middle = end.lerp(start, 0.5);
+    let off = |piece: usize, own: Vec2| match raw.kinds.get(piece) {
+        Some(Kind::Circle { center, .. }) => (center.dist(middle) - center.dist(own)).abs() > ARC_SLACK,
+        _ => false,
+    };
     Ok(match a.cmp(&b) {
+        std::cmp::Ordering::Equal if a == 2 && (off(before.0, end) || off(after.0, start)) => Some(end),
         std::cmp::Ordering::Greater => Some(end),
         std::cmp::Ordering::Less => Some(start),
         std::cmp::Ordering::Equal => None,
@@ -3037,6 +3044,43 @@ mod tests {
                     }
                     check_offset(&sk, &source, &curves, distance.abs(), false);
                 }
+            }
+        }
+    }
+
+    /// Two arcs that go on from each other smoothly, the second's own start up to a hundred-thousandth
+    /// of a millimetre beside the first's end: they can't both be exact and meet, so where the gap is
+    /// more than an arc's ends may differ by, the first keeps its form and the second gives way.
+    #[test]
+    fn of_two_arcs_a_hair_apart_the_first_offset_stays_an_arc() {
+        for (gap, second_is_arc) in [(1e-7, true), (5e-6, false), (-5e-6, false)] {
+            for distance in [0.4, -0.4] {
+                let case = format!("gap {gap}, distance {distance}");
+                let mut sk = Sketch::new();
+                let spline = spline_to_origin(&mut sk);
+                let CurveKind::Spline { pts, .. } = &sk.curves[spline].kind else { panic!("a spline") };
+                let joint = pts[3];
+                // Clockwise about (0, -5) from the origin to (5, -5), then about (2, -5) down.
+                let [c, far, c2, start, end] = [(0.0, -5.0), (5.0, -5.0), (2.0 + gap, -5.0), (5.0 + gap, -5.0), (2.0 + gap, -8.0)]
+                    .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap());
+                let first = sk.add_curve(CurveKind::Arc { c, a: far, b: joint }, None).unwrap();
+                let second = sk.add_curve(CurveKind::Arc { c: c2, a: end, b: start }, None).unwrap();
+                let order = [(spline, true), (first, false), (second, false)];
+                let source: Vec<Seg2> = order.iter().flat_map(|(c, _)| sk.exact_pieces(*c)).collect();
+                let curves = sk.offset_freeform_chain(&order, distance).unwrap_or_else(|error| panic!("{case}: {error}"));
+                let &[_, first, second] = curves.as_slice() else { panic!("{case}: {} curves", curves.len()) };
+                let CurveKind::Arc { c, a, b } = sk.curves[first].kind else { panic!("{case}: the first arc's offset is an arc") };
+                let [c, a, b] = [c, a, b].map(|p| sk.points[p].pos);
+                for end in [a, b] {
+                    assert!((c.dist(end) - (5.0 + distance)).abs() < 5e-7, "{case}: radius {}", c.dist(end));
+                }
+                assert_eq!(matches!(sk.curves[second].kind, CurveKind::Arc { .. }), second_is_arc, "{case}");
+                check_offset(&sk, &source, &curves, distance.abs(), false);
+                // It rebuilds in those forms at another distance.
+                sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+                sk.freeform_chain_offsets[0].distance = distance * 1.5;
+                sk.refresh_freeform_chain_offsets().unwrap_or_else(|error| panic!("{case}, rebuilt: {error}"));
+                check_offset(&sk, &source, &curves, distance.abs() * 1.5, false);
             }
         }
     }
