@@ -16,11 +16,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use cad_values::{Plane, Region2, Vec2, Vec3};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
 use crate::model::{Curve, CurveKind, Sketch};
-use crate::profiles::find_profiles;
+use crate::profiles::{ENDPOINT_JOIN_TOL, find_profiles};
 use crate::wire::{WireArc, WireSpace};
 
 /// A closed loop of sketch curves lying in a plane of its own, with the ids of the curves
@@ -34,8 +34,26 @@ pub struct Profile3D {
     pub outer_curves: Vec<String>,
     /// Curve ids of each hole loop.
     pub hole_curves: Vec<Vec<String>>,
+    /// Whether the outer loop runs along the whole of each of its curves. It does not where they
+    /// cross each other or themselves (one lobe of a figure eight), run on past the loop or leave
+    /// its plane: the whole curves of `outer_curves`, end to end, are then not this loop.
+    pub outer_whole: bool,
+    /// The same for each hole loop.
+    pub holes_whole: Vec<bool>,
     pub area: f64,
     pub centroid: Vec3,
+}
+
+impl Profile3D {
+    /// The ids of the curves of its outline, each once, sorted: what finds the loop again among a
+    /// sketch's planar 3D loops however they come to be numbered (a solid loft's section, #32026).
+    #[must_use]
+    pub fn outline_ids(&self) -> Vec<String> {
+        let mut ids = self.outer_curves.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
 }
 
 /// End points within this (mm) are one node; plane coincidence is tested to it too.
@@ -50,6 +68,10 @@ const MAX_PLANES: usize = 256;
 const ARC_PLANE_DEG: f64 = 5.729_577_951_308_232e-8;
 /// A face smaller than this (mm²) is round-off, not a profile.
 const MIN_AREA: f64 = 1e-9;
+/// How much shorter (mm) than its curves a loop may be for each of them and still run along the
+/// whole of it: the tracing joins ends up to [`ENDPOINT_JOIN_TOL`] apart, and takes a piece that
+/// short beside a tangent joint as a point, at either end of a curve.
+const WHOLE_CURVE_TOL: f64 = 2.0 * ENDPOINT_JOIN_TOL;
 
 /// A lifted segment: node indices and the curve it came from.
 struct Edge3 {
@@ -161,6 +183,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
     }
     if edges.is_empty() {
         return Vec::new();
+    }
+    // How long each curve is as its edges, in whatever planes they lie.
+    let mut drawn: HashMap<&str, f64> = HashMap::new();
+    for e in &edges {
+        if let (Some(a), Some(b)) = (nodes.pts.get(e.a), nodes.pts.get(e.b)) {
+            *drawn.entry(e.id.as_str()).or_default() += a.dist(*b);
+        }
     }
     // The planes the nodes span, deduplicated. A plane needs at least three edges on it, one of
     // them from a wire, to bound anything this module should report. The sketch plane itself is a
@@ -290,6 +319,13 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
         if bad {
             continue;
         }
+        // The arcs traced as the arcs they are, by their own length rather than their samples'.
+        let arcs = temp.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Arc { .. }));
+        let arc_lengths: HashMap<&str, f64> = arcs.map(|(k, c)| (c.id.as_str(), temp.segs(k).iter().map(Seg2::length).sum())).collect();
+        let whole = |lp: &Loop2, ids: &[String]| {
+            let length = |id: &String| arc_lengths.get(id.as_str()).or_else(|| drawn.get(id.as_str())).copied().unwrap_or(f64::INFINITY);
+            runs_along_whole(lp, ids.iter().map(length))
+        };
         for p in find_profiles(&temp) {
             if p.area < MIN_AREA {
                 continue;
@@ -314,17 +350,30 @@ pub fn find_planar_3d_profiles(sk: &Sketch, plane: Plane) -> Vec<Profile3D> {
             if !seen.insert(key) {
                 continue;
             }
+            let outer_whole = whole(&p.region.outer, &outer);
+            let holes_whole = holes.iter().enumerate().map(|(k, ids)| p.region.holes.get(k).is_some_and(|h| whole(h, ids))).collect();
             out.push(Profile3D {
                 plane: basis,
                 region: p.region,
                 outer_curves: outer,
                 hole_curves: holes,
+                outer_whole,
+                holes_whole,
                 area: p.area,
                 centroid: basis.origin + basis.x * p.centroid.x + basis.y * p.centroid.y,
             });
         }
     }
     out
+}
+
+/// Whether the traced loop `lp` runs along the whole of each of its curves, `lengths` theirs. The
+/// tracing goes along each part of a curve at most once, so the loop is as long as its curves
+/// together when it uses all of each, and shorter by whatever part it leaves out.
+fn runs_along_whole(lp: &Loop2, lengths: impl Iterator<Item = f64>) -> bool {
+    let (all, slack) = lengths.fold((0.0, 0.0), |(all, slack), l| (all + l, slack + WHOLE_CURVE_TOL));
+    let run: f64 = lp.segs.iter().map(Seg2::length).sum();
+    all - run <= slack
 }
 
 /// Union-find root with path halving; an index outside `parent` is its own root.

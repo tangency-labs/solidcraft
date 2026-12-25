@@ -2236,7 +2236,8 @@ fn a_cut_saved_before_the_largest_piece_kept_the_name_opens_with_its_names() {
     slabbed_plate(&mut s, &[[9.0, 9.0, 1.0]]);
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     for f in file["features"].as_array_mut().unwrap() {
-        assert_eq!(f.get("name_kept_by").is_some(), f["name"] == "Slab", "{f}");
+        // The post's join saves the field too (#37253): it can keep touching pieces apart.
+        assert_eq!(f.get("name_kept_by").is_some(), matches!(f["name"].as_str(), Some("Slab" | "Post1")), "{f}");
         f.as_object_mut().unwrap().remove("name_kept_by");
     }
     let mut reopened = crate::session_new(solidcraft_doc::Document::from_json(&file.to_string()).unwrap());
@@ -3215,6 +3216,52 @@ fn saved_numbered_shell_wall_axis_reopens() {
     let mut moved = crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
     moved.refresh();
     assert_eq!(reselect(&moved, "Axis").as_deref(), Some("F2:inner:F1:side#1"));
+}
+
+/// #38864: a tube 60 mm across and 150 mm tall with four side ports `d` across at z = 60, shelled
+/// 2.5 mm with its ends and ports open, and a 1 mm chamfer on the open top's inner rim. From
+/// `d` = 2 · 30 / √2 ≈ 42.43 mm the ports meet on the tube's wall and split it in two before the
+/// shell, so the shell names its inner walls after the pieces they offset
+/// (`F4:inner(F1:side#[F1:top])`); from 2 · (27.5 / √2 + 2.5) ≈ 43.89 mm the bores meet inside and
+/// split the inner wall too. The chamfer picked at 40 mm keeps its edge at 44 mm, and the one picked
+/// at 44 mm keeps it at 40 mm: the rim is the same circle, 55 mm across at z = 150. The chamfer takes
+/// the ring that a 1 x 1 triangle sweeps about the axis: by Pappus, its area 1/2 times the path of its
+/// centroid, 2π · (27.5 + 1/3).
+#[test]
+fn a_chamfer_on_a_shelled_tube_keeps_its_rim_when_the_ports_split_the_wall() {
+    let tube = |d: &str| {
+        let mut s = crate::session();
+        run(&mut s, "parameters.add", json!({"name": "d", "expression": d, "unit": "mm"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 0], "axis": [0, 0, 1], "diameter": 60, "height": 150, "operation": "new", "name": "Tube"}),
+        );
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base": [0, 0, 60], "axis": [1, 0, 0], "diameter": "d", "height": 70, "operation": "join", "name": "Port"}),
+        );
+        run(&mut s, "solid.pattern.circular", json!({"features": ["Port"], "axis": "z", "count": 4, "name": "Ports"}));
+        let open = json!([[0, 0, 150], [0, 0, 0], [70, 0, 60], [-70, 0, 60], [0, 70, 60], [0, -70, 60]]);
+        run(&mut s, "solid.shell", json!({"faces": open, "thickness": 2.5, "name": "Shell"}));
+        let shelled = volume_of(&s, "Body1");
+        run(&mut s, "solid.chamfer", json!({"edges": [[27.5, 0, 150]], "distance": 1, "name": "Rim"}));
+        (s, shelled)
+    };
+    let ring = std::f64::consts::PI * (27.5 + 1.0 / 3.0);
+    let rim = |s: &Session| s.doc.feature(id(s, "Rim")).unwrap().edge_names.clone();
+    let (mut at40, shelled40) = tube("40 mm");
+    let (mut at44, shelled44) = tube("44 mm");
+    assert_eq!(rim(&at40), ["F1:top|F4:inner(F1:side)"]);
+    assert_eq!(rim(&at44), ["F1:top|F4:inner(F1:side#[F1:top])"]);
+    change(&mut at40, "d", "44 mm");
+    change(&mut at44, "d", "40 mm");
+    for (s, shelled, what) in [(&at40, shelled44, "picked at 40 mm, built at 44 mm"), (&at44, shelled40, "picked at 44 mm, built at 40 mm")] {
+        assert_eq!(error(s, "Rim"), None, "{what}");
+        let v = volume_of(s, "Body1");
+        assert!((v - (shelled - ring)).abs() < 1e-6, "{what}: {v} mm³, expected {} mm³", shelled - ring);
+    }
 }
 
 /// #4361: a tangent plane saved on the extension's separate cylindrical wall still
