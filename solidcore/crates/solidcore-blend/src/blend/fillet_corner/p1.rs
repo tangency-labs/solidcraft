@@ -2290,13 +2290,7 @@ impl FilletCorner {
         // placed: a piece that fails fails the corner)
         for foot in self.foot_ribs.clone() {
             if let Err(cause) = calculate(context, self, foot) {
-                if matches!(
-                    cause,
-                    SolidError::Unported { .. }
-                        | SolidError::Cancelled { .. }
-                        | SolidError::OutOfFuel { .. }
-                ) || cause.is_not_certified()
-                {
+                if cause.is_unported_or_cancelled() {
                     return Err(cause);
                 }
                 return Err(Failure::new(
@@ -4661,6 +4655,47 @@ mod tests {
                 );
                 assert_eq!((corner.edges, corner.foot_ribs), (vec![rib], vec![foot]));
             }
+        }
+    }
+
+    /// Work that was stopped at the rib's piece past the corner passes on as it is: it says
+    /// nothing about the corner, so no fallback may read it as a corner that can't be made.
+    #[test]
+    fn stopped_work_at_a_short_cap_passes_on_unchanged() {
+        for stopped in [
+            SolidError::Cancelled {
+                operation: "calculator",
+            },
+            SolidError::FaceTrimsUnavailable {
+                operation: "calculator",
+                entity: EntityRef::Face(FaceId::from_index(0)),
+            },
+        ] {
+            let mut pseudo = FilletBrep::new();
+            let start = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(0.0, 0.0, 0.0))
+                .unwrap();
+            let end = pseudo
+                .brep_mut()
+                .add_vertex(Point3::new(1.0, 0.0, 0.0))
+                .unwrap();
+            let foot = pseudo.new_fillet_edge(start, end, None).unwrap();
+            let mut corner =
+                FilletCorner::new(FilletCornerKind::NByOne, None, None, None, 1e-3, 0.1);
+            corner.foot_ribs = vec![foot];
+            let e = corner
+                .calc_corner_edge_geom_with(
+                    &mut pseudo,
+                    |_, _, _| Err(stopped.clone()),
+                    |_| true,
+                    |pseudo| pseudo,
+                    |_, _| panic!("no edge of the cap may be deleted"),
+                )
+                .unwrap_err();
+            assert_eq!(e.operation(), "calculator", "{e:?}");
+            assert!(e.is_unported_or_cancelled(), "{e:?}");
+            assert_eq!(e.blend_failure(), None, "{e:?}");
         }
     }
 
