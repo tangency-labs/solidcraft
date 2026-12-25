@@ -276,3 +276,183 @@ fn describes_property(schema: &Value, key: &str, depth: usize) -> bool {
     object.get("properties").and_then(Value::as_object).is_some_and(|p| p.contains_key(key))
         || object.values().any(|v| describes_property(v, key, depth + 1))
 }
+
+/// A number a command refuses outside a range publishes that range in its input schema, so a
+/// client that checks a call against the schema (or an agent that reads it) stops before the
+/// command does. Each row is a parameter whose handler refuses everything outside `min..=max`
+/// (the probes below send one step beyond each end); the schema had left it open (a type's whole
+/// range, or `0` with no top).
+#[test]
+fn a_parameter_the_command_bounds_publishes_the_bounds() {
+    const BOUNDED: &[(&str, &str, f64, f64)] = &[
+        ("sketch.spline.control_knots", "degree", 1.0, 9.0),
+        ("gear.insert", "teeth", 6.0, 1000.0),
+        ("gear.insert", "flank_points", 2.0, 64.0),
+        ("gear.insert", "clearance", 0.0, 0.6),
+        ("gear.insert", "helix_angle", -45.0, 45.0),
+        ("gear.edit", "teeth", 6.0, 1000.0),
+        ("gear.edit", "flank_points", 2.0, 64.0),
+        ("gear.edit", "clearance", 0.0, 0.6),
+        ("gear.edit", "helix_angle", -45.0, 45.0),
+        ("sketch.dimension_tolerance", "count", 2.0, 10000.0),
+        ("inspect.zebra", "stripes", 1.0, 200.0),
+        ("form.prototype.smooth", "iterations", 1.0, 100.0),
+    ];
+    let mut wrong = Vec::new();
+    for &(id, key, min, max) in BOUNDED {
+        let Some(contract) = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract) else {
+            wrong.push(format!("`{id}` has no contract"));
+            continue;
+        };
+        let schema = contract.input_schema().to_value();
+        let property = &schema["properties"][key];
+        let got = (property["minimum"].as_f64(), property["maximum"].as_f64());
+        let want = (min.is_finite().then_some(min), Some(max));
+        if got != want {
+            wrong.push(format!("`{id}` `{key}` publishes {got:?}, its handler takes {want:?}: {property}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The handlers refuse one step beyond either end, whatever the check level says.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    for (key, value, why) in [
+        ("teeth", json!(5), "tooth count"),
+        ("teeth", json!(1001), "tooth count"),
+        ("flank_points", json!(1), "flank"),
+        ("flank_points", json!(65), "flank"),
+        ("clearance", json!(-0.01), "clearance"),
+        ("clearance", json!(0.61), "clearance"),
+        ("helix_angle", json!(-46), "helix_angle"),
+        ("helix_angle", json!(46), "helix_angle"),
+    ] {
+        let mut call = json!({"module": 1, "teeth": 12});
+        call[key] = value.clone();
+        let e = s.execute("gear.insert", &call).unwrap_err().to_string();
+        assert!(e.contains(why), "gear.insert {key} {value}: {e}");
+    }
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    for degree in [0, 10] {
+        let call = json!({"points": [[0, 0], [1, 1], [2, 0], [3, 1]], "degree": degree, "knots": [0, 0, 0, 0, 1, 1, 1, 1]});
+        let e = s.execute("sketch.spline.control_knots", &call).unwrap_err().to_string();
+        assert!(e.contains("`degree` must be a whole number from 1 to 9"), "degree {degree}: {e}");
+    }
+}
+
+/// The same for the numbers the drawing and inspect commands bound: a parameter whose
+/// handler refuses everything outside a range publishes that range. Each row is the command, the
+/// path to the parameter in its input schema, and the schema's `minimum`, `maximum`,
+/// `exclusiveMinimum` and `exclusiveMaximum`: the handler takes `0` and `6` for `decimals`, and
+/// for `max_ld_ratio` anything above 0 up to and including 1e6. Before, each of these said only
+/// what its type allows (`0..255` for a `u8`, or no bound at all).
+#[test]
+fn a_drawing_or_inspect_parameter_the_command_bounds_publishes_the_bounds() {
+    type Bounds = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+    fn from_to(min: f64, max: f64) -> Bounds {
+        (Some(min), Some(max), None, None)
+    }
+    let rows: &[(&str, &[&str], Bounds)] = &[
+        ("drawing.dimension.add", &["decimals"], from_to(0.0, 6.0)),
+        ("drawing.dimension.add", &["text_height"], from_to(1.0, 50.0)),
+        ("drawing.dimension.edit", &["set", "decimals"], from_to(0.0, 6.0)),
+        ("drawing.dimension.edit", &["set", "text_height"], from_to(1.0, 50.0)),
+        ("drawing.view.snapshot", &["decimals"], from_to(0.0, 6.0)),
+        ("drawing.view.snapshot", &["reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.base", &["reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.edit", &["set", "reference_shown_percent"], from_to(0.0, 100.0)),
+        ("drawing.view.standard", &["gap_mm"], from_to(0.0, 1000.0)),
+        ("drawing.note.add", &["cap_mm"], from_to(0.5, 100.0)),
+        ("drawing.note.add", &["wrap_mm"], from_to(1.0, 5000.0)),
+        ("drawing.note.edit", &["set", "cap_mm"], from_to(0.5, 100.0)),
+        ("drawing.note.edit", &["set", "wrap_mm"], from_to(1.0, 5000.0)),
+        ("drawing.sheet.add", &["dpi"], from_to(25.0, 2400.0)),
+        ("drawing.sheet.set", &["dpi"], from_to(25.0, 2400.0)),
+        ("drawing.export", &["dpi"], from_to(25.0, 2400.0)),
+        ("inspect.machinability", &["min_internal_radius_mm"], from_to(0.0, 1e6)),
+        ("inspect.machinability", &["min_wall_mm"], from_to(0.0, 1e6)),
+        ("inspect.machinability", &["max_ld_ratio"], (None, Some(1e6), Some(0.0), None)),
+    ];
+    fn deref<'a>(root: &'a Value, node: &'a Value) -> &'a Value {
+        node.get("$ref").and_then(Value::as_str).and_then(|r| r.strip_prefix("#/$defs/")).and_then(|name| root["$defs"].get(name)).unwrap_or(node)
+    }
+    let mut wrong = Vec::new();
+    for (id, path, want) in rows {
+        let Some(contract) = command_specs().iter().find(|c| c.id == *id).and_then(|c| c.contract) else {
+            wrong.push(format!("`{id}` has no contract"));
+            continue;
+        };
+        let root = contract.input_schema().to_value();
+        let mut node = Some(&root);
+        for key in *path {
+            node = node.and_then(|n| deref(&root, n).get("properties")).and_then(|p| p.get(*key));
+        }
+        let Some(node) = node.map(|n| deref(&root, n)) else {
+            wrong.push(format!("`{id}` has no `{}`", path.join(".")));
+            continue;
+        };
+        let got = (node["minimum"].as_f64(), node["maximum"].as_f64(), node["exclusiveMinimum"].as_f64(), node["exclusiveMaximum"].as_f64());
+        if got != *want {
+            wrong.push(format!("`{id}` `{}` publishes {got:?}, its handler takes {want:?}: {node}", path.join(".")));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The handlers refuse one step beyond either end, with their own messages, whatever the check level says.
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0]})).unwrap();
+    for (key, value) in [
+        ("min_internal_radius_mm", json!(-1)),
+        ("min_internal_radius_mm", json!(1000001)),
+        ("min_wall_mm", json!(-1)),
+        ("min_wall_mm", json!(1000001)),
+    ] {
+        let e = s.execute("inspect.machinability", &json!({ key: value })).unwrap_err().to_string();
+        assert!(e.contains(&format!("`{key}` must be a number from 0 and at most 1000000")), "{key} {value}: {e}");
+    }
+    for value in [json!(0), json!(1000001)] {
+        let e = s.execute("inspect.machinability", &json!({"max_ld_ratio": value})).unwrap_err().to_string();
+        assert!(e.contains("`max_ld_ratio` must be a number above 0 and at most 1000000"), "max_ld_ratio {value}: {e}");
+    }
+    s.execute("drawing.create", &json!({})).unwrap();
+    let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1"})).unwrap()["view"].as_str().unwrap().to_string();
+    for (key, value, why) in [
+        ("decimals", json!(7), "at most 6 decimals"),
+        ("text_height", json!(0.5), "its text height is 1 to 50 mm"),
+        ("text_height", json!(51), "its text height is 1 to 50 mm"),
+    ] {
+        let mut call = json!({"view": view, "kind": {"linear": {"a": [0, 0, 0], "b": [20, 0, 0]}}});
+        call[key] = value.clone();
+        let e = s.execute("drawing.dimension.add", &call).unwrap_err().to_string();
+        assert!(e.contains(why), "drawing.dimension.add {key} {value}: {e}");
+    }
+    for value in [json!(24), json!(2401)] {
+        let e = s.execute("drawing.sheet.set", &json!({"sheet": "Sheet 1", "dpi": value})).unwrap_err().to_string();
+        assert!(e.contains("its pictures are 25 to 2400 dpi"), "dpi {value}: {e}");
+    }
+}
+
+/// A number that a mode of its command never reads has no bound in the schema, so a client that
+/// checks a call against the schema does not refuse a call the command takes. A helix wound by
+/// `pitch` ignores `turns` (while `input: turns` refuses more than 124), and a continuity call
+/// with `clear` clears the analysis before it reads `samples` (and `gap_tolerance_mm`).
+#[test]
+fn a_number_a_mode_ignores_is_not_bounded_in_the_schema() {
+    for (id, key, bounds) in [
+        ("sketch.helix", "turns", &["maximum"][..]),
+        ("inspect.continuity", "samples", &["minimum", "maximum"]),
+        ("inspect.continuity", "gap_tolerance_mm", &["maximum", "exclusiveMaximum"]),
+    ] {
+        let contract = command_specs().iter().find(|c| c.id == id).and_then(|c| c.contract).unwrap_or_else(|| panic!("`{id}` has no contract"));
+        let schema = contract.input_schema().to_value();
+        for bound in bounds {
+            assert!(schema["properties"][key].get(*bound).is_none(), "`{id}` `{key}` publishes `{bound}`: {}", schema["properties"][key]);
+        }
+    }
+    let mut s = crate::schema::tests::session_at(ParamCheck::Off);
+    s.execute("solid.cylinder", &json!({"radius": 5, "height": 20, "base": [0, 0, 0]})).unwrap();
+    s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s.execute("sketch.helix", &json!({"face": [5, 0, 10], "input": "pitch", "pitch": 2, "turns": 125})).unwrap();
+    for call in [json!({"clear": true, "samples": 2}), json!({"clear": true, "gap_tolerance_mm": 1e9})] {
+        s.execute("inspect.continuity", &call).unwrap_or_else(|e| panic!("{call}: {e}"));
+    }
+}

@@ -196,7 +196,7 @@ pub struct SheetSettings {
     pub title_block: Option<Value>,
     /// The resolution its pictures are rendered at: 25 to 2400 dots per inch.
     #[serde(default, deserialize_with = "number", skip_serializing_if = "Option::is_none")]
-    #[schemars(with = "f64")]
+    #[schemars(with = "f64", range(min = 25.0, max = 2400.0))]
     pub dpi: Option<f64>,
     /// The scale its views draw at, `"paper:model"` such as `"1:2"`; `null` for none. A view with a
     /// scale of its own keeps it. Not given: kept, or for a new sheet that of the sheet it follows.
