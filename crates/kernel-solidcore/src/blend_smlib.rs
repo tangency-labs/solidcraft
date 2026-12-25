@@ -417,7 +417,7 @@ mod imp {
             // A corner no blend builds in one: where it is two edges running on into each other
             // past a step, their blends build one after the other.
             Err(e @ KernelError::Invalid(_)) if edges.len() > 1 && !crate::blend::cancelled() => {
-                crate::blend::or_refused(e, || run_on_in_turns(body, what, kind, &picked, &sizes_of, square_walls, on_record))
+                crate::blend::or_refused(e, || run_on_in_turns(body, what, kind, &picked, sizes_of, square_walls, on_record))
             }
             out => out,
         };
