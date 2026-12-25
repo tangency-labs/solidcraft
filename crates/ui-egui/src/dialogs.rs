@@ -11373,9 +11373,14 @@ pub fn edit_saved_section(app: &mut SolveApp, name: &str) {
         edit_section_plane(app, Some(c.id));
         // A saved section always opens on its plane, if not as a dialog left it, as it stands.
         let hatch = app.session.section_hatch;
+        let saved = app.session.doc.saved_sections.iter().find(|x| x.name == name);
         if let Some(d) = app.dialog.as_mut()
             && matches!(d.kind, Kind::Section { .. })
         {
+            // What it shows is its own: the section on show may be another one with this plane.
+            if let Some(saved) = saved {
+                crate::viewport::section_show::choose(d, saved);
+            }
             if !d.extra.contains_key("plane") && !d.inputs.first().is_some_and(|i| !i.items.is_empty()) {
                 section_from_geometry(d, c, hatch, Some(c.id));
                 if let Some(&t) = app.session.section_slices.get(&c.id) {

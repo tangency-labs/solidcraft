@@ -329,6 +329,18 @@ fn the_dialogs_show_choice_previews_and_is_saved() {
     crate::dialogs::edit_saved_section(&mut h.app, &saved.name);
     h.frames(2);
     assert_eq!(section_show::show(&h.app), SectionShow::Outline);
+
+    // While another saved section with the same plane is on show, too: each keeps its own.
+    h.app.dialog = None;
+    h.app.run("inspect.section.show", json!({"section": saved.name})).unwrap();
+    h.app.run("inspect.section", json!({"show_as": "model"})).unwrap();
+    h.app.run("inspect.section.save", json!({"name": "Twin"})).unwrap();
+    crate::dialogs::edit_saved_section(&mut h.app, &saved.name);
+    h.frames(2);
+    assert_eq!(section_show::show(&h.app), SectionShow::Outline);
+    ok(&mut h);
+    let kept: Vec<_> = h.app.session.doc.saved_sections.iter().map(|x| (x.name.as_str(), x.show_as)).collect();
+    assert_eq!(kept, [(saved.name.as_str(), SectionShow::Outline), ("Twin", SectionShow::Model)]);
 }
 
 /// A click goes to what the Show choice shows (#40154): the cut face where there is one, and
