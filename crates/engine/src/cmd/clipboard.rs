@@ -828,6 +828,63 @@ mod tests {
         assert!(pasted.origin.dist(original.origin) < 1e-6, "{original:?} vs {pasted:?}");
     }
 
+    /// A sketch whose points read its other points by id (`p1.x`, `l1.end.y`) pastes into another
+    /// design: those coordinates come with the sketch and are no parameters. A parameter in the
+    /// same expression still comes along.
+    #[test]
+    fn foreign_sketch_paste_keeps_points_placed_from_the_sketchs_other_points() {
+        let mut source = Session::default();
+        run(&mut source, "parameters.add", json!({"name": "gap", "expression": "15 mm", "unit": "mm"}));
+        run(&mut source, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut source, "sketch.point", json!({"point": [5, 5]}));
+        run(&mut source, "sketch.circle.center", json!({"center": ["p1.x + 15 mm", "p1.y"], "radius": 4}));
+        run(&mut source, "sketch.line", json!({"points": [[0, 40], [30, 50]]}));
+        run(&mut source, "sketch.circle.center", json!({"center": ["p1.x + gap * 2", "l1.end.y"], "radius": 3}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+        // The target has a `gap` of its own, which the pasted sketch must not read.
+        let mut target = Session::default();
+        run(&mut target, "parameters.add", json!({"name": "gap", "expression": "1 mm", "unit": "mm"}));
+        target.foreign_copy = source.foreign_copy.clone();
+        let pasted = run(&mut target, "timeline.paste", json!({"from_design": true}));
+        let id = pasted["pasted"][0]["id"].as_u64().unwrap();
+        let centers = |s: &Session| -> Vec<[f64; 2]> {
+            let world = s.world_state().unwrap();
+            let sk = &world.sketch(id).unwrap().sketch;
+            sk.points.iter().filter(|p| p.exprs.is_some()).map(|p| [p.pos.x, p.pos.y]).collect()
+        };
+        let near = |got: Vec<[f64; 2]>, want: [[f64; 2]; 2]| {
+            assert_eq!(got.len(), want.len(), "{got:?}");
+            assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-6), "{got:?}, not {want:?}");
+        };
+        near(centers(&target), [[20.0, 5.0], [35.0, 50.0]]);
+        let names: Vec<&str> = target.doc.params.iter().filter(|p| !p.model).map(|p| p.name.as_str()).collect();
+        assert_eq!(names, ["gap", "gap_2"], "only the parameter comes along");
+        // The copy follows the parameter that came with it.
+        run(&mut target, "parameters.change", json!({"name": "gap_2", "expression": "20 mm"}));
+        near(centers(&target), [[20.0, 5.0], [45.0, 50.0]]);
+    }
+
+    /// A coordinate the design publishes (`mount.x`, #34665) is not the sketch's own: a sketch that
+    /// reads one is still refused, as nothing in the target design has it.
+    #[test]
+    fn foreign_sketch_paste_refuses_a_named_point_of_another_sketch() {
+        let mut source = Session::default();
+        let base = run(&mut source, "sketch.create", json!({"plane": "XY", "name": "Base"}))["sketch"].as_u64().unwrap();
+        run(&mut source, "sketch.point", json!({"point": [5, 5]}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "parameters.name_point", json!({"sketch": base, "point": "p1", "name": "mount"}));
+        run(&mut source, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut source, "sketch.circle.center", json!({"center": ["mount.x + 15 mm", 0], "radius": 4}));
+        run(&mut source, "sketch.finish", json!({}));
+        run(&mut source, "timeline.copy", json!({"features": ["S"]}));
+        let mut target = Session { foreign_copy: source.foreign_copy.clone(), ..Default::default() };
+        let before = target.doc.to_json();
+        let error = target.execute("timeline.paste", &json!({"from_design": true})).unwrap_err().to_string();
+        assert!(error.contains("mount.x"), "{error}");
+        assert_eq!(target.doc.to_json(), before);
+    }
+
     #[test]
     fn foreign_sketch_paste_refuses_external_references_and_bad_parameters_atomically() {
         let mut source = dimensioned_sketch();

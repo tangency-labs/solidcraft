@@ -395,6 +395,7 @@ pub use params::UserParameterGroup;
 pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
+pub use point_expr::expression_design_references;
 pub use points::Dir;
 pub use points::FacePick;
 pub use points::Position;
