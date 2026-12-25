@@ -458,7 +458,7 @@ fn mjcf_writes_collision_shapes() {
 
 /// MuJoCo refuses a mesh without volume unless its `inertia` is `shell`, a value it knows since
 /// 3.3.0 (#39876). So it is written for a component that is only a flat sheet, tilted or not, and
-/// not for an open tube, a block that is only drawn or one that collides as drawn.
+/// not for an open tube, a block that is only drawn, however small, or one that collides as drawn.
 #[test]
 fn mjcf_marks_only_a_mesh_without_volume_as_a_shell() {
     let mut s = Session::default();
@@ -477,14 +477,18 @@ fn mjcf_marks_only_a_mesh_without_volume_as_a_shell() {
     for (name, z) in [("Drawn", 50), ("Solid", 100)] {
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, z], "operation": "new", "body_name": name}));
     }
-    for name in ["Flat", "Tilted", "Tube", "Drawn", "Solid"] {
+    // 8e-15 m³, over the 1e-15 m³ MuJoCo asks for.
+    run(&mut s, "solid.box", json!({"length": 0.02, "width": 0.02, "height": 0.02, "corner": [0, 0, 0], "operation": "new", "body_name": "Speck"}));
+    for name in ["Flat", "Tilted", "Tube", "Drawn", "Solid", "Speck"] {
         run(&mut s, "component.from_bodies", json!({"bodies": [name]}));
     }
-    run(&mut s, "body.collision", json!({"component": "Drawn", "shape": "box"}));
+    for name in ["Drawn", "Speck"] {
+        run(&mut s, "body.collision", json!({"component": name, "shape": "box"}));
+    }
     let m = Model::of(&s);
     let meshes: Vec<(&str, Option<&str>)> = m.all("mesh").map(|e| (e.get("name"), e.attrs.get("inertia").map(String::as_str))).collect();
     let shell = Some("shell");
-    assert_eq!(meshes, [("t-Flat", shell), ("t-Tilted", shell), ("t-Tube", None), ("t-Drawn", None), ("t-Solid", None)]);
+    assert_eq!(meshes, [("t-Flat", shell), ("t-Tilted", shell), ("t-Tube", None), ("t-Drawn", None), ("t-Solid", None), ("t-Speck", None)]);
 }
 
 /// A route asked for as a tendon is a spatial tendon through a site at each anchor, each site in

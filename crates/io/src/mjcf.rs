@@ -194,7 +194,7 @@ fn mesh_name(file: &str) -> &str {
 /// a sum under 1e-15 m³. A tilted sheet's sum is the rounding of its 32-bit coordinates, which
 /// falls on either side of that, so a sum no larger than the rounding counts as none too.
 fn encloses_nothing(stl: &[u8]) -> bool {
-    const LEAST_VOLUME_M3: f64 = 1e-14;
+    const LEAST_VOLUME_M3: f64 = 1e-15;
     let number = |b: &[u8; 4]| f64::from(f32::from_le_bytes(*b));
     // A facet: its normal, three corners (32-bit numbers) and two bytes.
     let corners: Vec<[Vec3; 3]> = stl
