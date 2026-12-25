@@ -57,10 +57,17 @@ pub fn faceted_area_properties(
 /// densities far below 1e-300 do not underflow the weights to zero. `None` where they weigh
 /// nothing together (no body, no volume) or the result is not finite.
 pub fn weighted_center(bodies: &[(f64, f64, Vec3)]) -> Option<Vec3> {
-    let top = bodies.iter().map(|&(_, density, _)| density).fold(0.0f64, f64::max);
+    let top = bodies
+        .iter()
+        .map(|&(_, density, _)| density)
+        .fold(0.0f64, f64::max);
     let (mut mass, mut moment) = (0.0, Vec3::ZERO);
     for &(volume, density, center) in bodies {
-        let weight = if top > 0.0 { volume * (density / top) } else { volume };
+        let weight = if top > 0.0 {
+            volume * (density / top)
+        } else {
+            volume
+        };
         mass += weight;
         moment += center * weight;
     }
@@ -199,14 +206,21 @@ mod tests {
     #[test]
     fn the_centre_of_two_cubes_follows_their_densities() {
         let at = |near: f64, far: f64| {
-            weighted_center(&[(8000.0, near, Vec3::new(10.0, 10.0, 10.0)), (8000.0, far, Vec3::new(90.0, 10.0, 10.0))]).unwrap()
+            weighted_center(&[
+                (8000.0, near, Vec3::new(10.0, 10.0, 10.0)),
+                (8000.0, far, Vec3::new(90.0, 10.0, 10.0)),
+            ])
+            .unwrap()
         };
         assert!(at(7.85, 7.85).dist(Vec3::new(50.0, 10.0, 10.0)) < 1e-12);
         assert!(at(2.7, 5.4).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-12);
         assert!(at(1e-307, 2e-307).dist(Vec3::new(190.0 / 3.0, 10.0, 10.0)) < 1e-9);
         assert_eq!(weighted_center(&[]), None);
         assert_eq!(weighted_center(&[(0.0, 7.85, Vec3::X)]), None);
-        assert_eq!(weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]), None);
+        assert_eq!(
+            weighted_center(&[(f64::MAX, 7.85, Vec3::new(90.0, 0.0, 0.0))]),
+            None
+        );
     }
 
     /// The unit cube from (1, 2, 3), as twelve outward triangles.
