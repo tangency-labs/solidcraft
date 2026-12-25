@@ -6303,7 +6303,8 @@ pub(crate) mod tests {
 
         // The last step finds no point: it is named, and no move of the run stays.
         let before = h.app.session.doc.clone();
-        let refused = json!({"commands": [step("First", [60, 30], [70, 30]), step("Second", [140, 40], [140, 50]), step("Second", [0, 500], [1, 1])]});
+        let refused =
+            json!({"commands": [step("First", [60, 30], [70, 30]), step("Second", [140, 40], [140, 50]), step("Second", [0, 500], [1, 1])]});
         let v = batch(&mut h, refused);
         assert_eq!(v["result"]["failed"]["index"], 2, "{v}");
         assert_eq!(v["result"]["rolled_back"], true, "{v}");
