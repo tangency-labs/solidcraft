@@ -2831,6 +2831,8 @@ impl Dialog {
             Kind::PathPlane { t, .. } => ("Position (0 to 1)", ValueKind::Unitless, t),
             Kind::Rib { thickness, .. } => ("Thickness", ValueKind::Length, thickness),
             Kind::Emboss { depth, .. } => ("Depth", ValueKind::Length, depth),
+            // An evenly spaced pattern has no step to type: the path gives it.
+            Kind::PathPattern { .. } if even_path_spacing(&self.extra) => return None,
             Kind::PathPattern { spacing, .. } => {
                 (if self.extra.contains_key("distance") { "Distance" } else { "Spacing" }, ValueKind::Length, spacing)
             }
@@ -6993,6 +6995,15 @@ pub(crate) const PATTERN_DISTANCES: [(PatternDistance, &str); 4] = [
 
 pub(crate) const SOLID_PATTERN_DISTANCES: [(PatternDistance, &str); 5] =
     [PATTERN_DISTANCES[0], PATTERN_DISTANCES[1], (PatternDistance::CountTotal, "ui.pattern_count_total"), PATTERN_DISTANCES[2], PATTERN_DISTANCES[3]];
+
+/// The extra of a Pattern on Path whose copies are spread evenly over the path
+/// (`solid.pattern.path`'s `even_spacing`): set when such a pattern is edited.
+const EVEN_SPACING: &str = "even_spacing";
+
+/// Whether a Pattern on Path dialog's `extra` keeps the pattern evenly spaced ([`EVEN_SPACING`]).
+fn even_path_spacing(extra: &serde_json::Map<String, Value>) -> bool {
+    extra.get(EVEN_SPACING).and_then(Value::as_bool) == Some(true)
+}
 
 /// A rectangular pattern direction's distance type (`index` 0 or 1), from the dialog's extra
 /// parameters (#8523); count and spacing until one is chosen.
@@ -12891,8 +12902,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(1, "the path")?;
             let mut p = json!({"count": count});
             put_path(app, sels(d, 1), &mut p)?;
-            // A saved extent stays first-to-last distance when the quantity changes.
-            p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            // A saved extent stays first-to-last distance when the quantity changes. An evenly
+            // spaced pattern sends neither: its `even_spacing` goes with the other extras.
+            if !even_path_spacing(&d.extra) {
+                p[if d.extra.contains_key("distance") { "distance" } else { "spacing" }] = json!(spacing);
+            }
             if *fraction {
                 put(&mut p, &[("start_fraction", start_fraction)]);
             } else {
@@ -16752,6 +16766,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     skip,
                     skip_members,
                     straight_spacing,
+                    even_spacing,
                     ..
                 } => {
                     let mut d = start("solid.pattern.path")?;
@@ -16769,7 +16784,10 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("flip".into(), json!(flip));
                     d.extra.insert("orientation".into(), json!(if *orient { "path" } else { "identical" }));
                     d.extra.insert("spacing_measured".into(), json!(if *straight_spacing { "straight" } else { "along_path" }));
-                    if *extent {
+                    if *even_spacing {
+                        // Its step is worked out from the path at each rebuild: the edit keeps that.
+                        d.extra.insert(EVEN_SPACING.into(), json!(true));
+                    } else if *extent {
                         d.extra.insert("distance".into(), json!(spacing));
                     }
                     d
