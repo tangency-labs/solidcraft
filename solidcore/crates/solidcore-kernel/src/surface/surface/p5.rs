@@ -99,7 +99,7 @@ use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
 
 use super::p1::{
-    evaluate_1st_derivatives, get_surface_cache, FindPsNormalEnfo, SurfaceSolveContext,
+    evaluate_1st_derivatives, make_surface_cache, FindPsNormalEnfo, SurfaceSolveContext,
 };
 use super::p2::{LsiGlobalSolver, SurfaceEval, B_SPLINE_SURFACE_TYPE};
 use super::p4::is_point_on_normal;
@@ -1494,9 +1494,9 @@ impl Surface {
     /// # Errors
     ///
     /// [`SolidError::Unported`]: `GetFace`/`SmFace::GetTolerance` for an owned surface
-    /// without the face tolerance cached ([`Surface::owner_zone_tol_3d`]) and the
-    /// surface caches (`smsurf_GetSurfaceCache`). The status of the UV-guess
-    /// `LocalSurfaceSurfaceIntersect` is ignored, as upstream (no answer).
+    /// without the face tolerance cached ([`Surface::owner_zone_tol_3d`]), and those of
+    /// building the untrimmed surface caches ([`make_surface_cache`]). The status of the
+    /// UV-guess `LocalSurfaceSurfaceIntersect` is ignored, as upstream (no answer).
     #[allow(clippy::too_many_arguments)] // upstream's argument list
     pub fn local_surface_surface_intersect_xyz<O: SolutionObject>(
         &self,
@@ -1527,18 +1527,18 @@ impl Surface {
             // offsets. It does not read the standalone subdivision tree. Check
             // the same surface evaluations used to set up that tree and let the
             // global point solver build the search data it actually uses.
-            if surface.is_unowned_normal_offset_screw() {
+            if surface.is_unowned_normal_offset_screw() || kernel.context.doing_boolean() {
                 super::p1::cache_tolerances(kernel, surface)?;
             } else {
-                get_surface_cache(kernel, surface, None::<NoObject>)?;
+                make_surface_cache(kernel, surface, None::<NoObject>)?;
             }
         }
 
-        // nearest point of each surface (statuses ignored upstream; passed on as the
-        // fork does, WR-663, tangency-labs/smlib 21dcf69)
+        // nearest point of each surface without trim-boundary point testing (statuses
+        // ignored upstream; passed on as the fork does, WR-663, tangency-labs/smlib 21dcf69)
         let nearest =
             |s: &Self, domain: &Extent2d, fallback_domain: &Extent2d| -> Result<Option<Point2>> {
-                let mut sols = s.global_point_solve::<O>(
+                let mut sols = s.global_point_solve_point_test_off::<O>(
                     kernel,
                     None,
                     domain,
@@ -1550,7 +1550,7 @@ impl Surface {
                 )?;
                 if sols.is_empty() {
                     if let Some(g2) = opt_xyz_guess2 {
-                        sols = s.global_point_solve::<O>(
+                        sols = s.global_point_solve_point_test_off::<O>(
                             kernel,
                             None,
                             fallback_domain,
@@ -3240,7 +3240,7 @@ mod tests {
             surface: &Surface,
             handle: Option<NoObject>,
         ) -> Result<crate::surface::surface_cache::p1::SurfaceCache<NoObject>> {
-            get_surface_cache(k, surface, handle)
+            super::super::p1::get_surface_cache(k, surface, handle)
         }
 
         fn face_queries(
@@ -3363,6 +3363,62 @@ mod tests {
             assert_eq!(typed.is_port_failure(), before.is_port_failure());
             assert_eq!(typed.is_status_answer(), before.is_status_answer());
             assert_eq!(typed.surface_failure(), Some(&failure));
+        }
+    }
+
+    #[test]
+    fn local_surface_surface_intersect_xyz_accepts_face_owned_surfaces() {
+        use crate::geom::assert_array::labels::FACE_TYPE;
+        use crate::geom::attribute::ObjectKey;
+        use crate::geom::object::ObjectRef;
+        use crate::surface::plane::Plane;
+
+        let dom = Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0);
+        let owned_plane = |origin: Vec3, u: Vec3, v: Vec3, key: u64| {
+            let mut s = Surface::from(Plane::new(origin, u, v, Vec2::new(1.0, 1.0), &dom));
+            s.set_owner(Some(ObjectRef {
+                type_code: FACE_TYPE,
+                key: ObjectKey(key),
+            }));
+            s.set_owner_zone_tol_3d(Some(1e-5));
+            s
+        };
+        let s1 = owned_plane(
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            1,
+        );
+        let s2 = owned_plane(
+            Vec3::new(0.0, 2.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 1.0),
+            2,
+        );
+        let s3 = owned_plane(
+            Vec3::new(0.0, 0.0, 3.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            3,
+        );
+
+        let guess = Point3::new(1.0, 2.0, 3.0);
+        for doing_boolean in [false, true] {
+            let mut k = Kernel::default();
+            k.context.set_doing_boolean(doing_boolean);
+            let (found, sol) = s1
+                .local_surface_surface_intersect_xyz::<NoObject>(
+                    &k, &dom, &s2, &dom, &s3, &dom, guess, None,
+                )
+                .expect("face-owned 3-surface local intersection must not require SmFace");
+            assert!(found);
+            let p = s1
+                .evaluate_point(
+                    &k,
+                    Point2::new(sol.start.param(0).unwrap(), sol.start.param(1).unwrap()),
+                )
+                .unwrap();
+            assert!(p.distance(guess) < 1e-12, "got {p:?}");
         }
     }
 }

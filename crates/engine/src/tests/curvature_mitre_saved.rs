@@ -117,3 +117,111 @@ fn curvature_rounds_that_meet_refused_by_0_69_0_build_when_opened() {
     rounded_right(&mut opened, rounded_bar(135.0, 2.0));
     assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
 }
+
+/// Two blocks 40 wide, each with a post on it whose front turns at x = 0 (by 1 and by 45 degrees)
+/// and whose walls are drafted 5 degrees. 0.69.0 rounded the first post's foot 2
+/// curvature-continuously and saved it; the second's it refused ("not a closed solid"). Since
+/// #36224 drafted walls' rounds are mitred section by section too. Opened, the first rebuilds as
+/// the same solid with nothing said, and the second's foot rounds: each part is its own mirror
+/// image, so its two rounds have one area.
+#[test]
+fn curvature_rounds_of_drafted_walls_saved_by_0_69_0_reopen_and_the_refused_ones_build() {
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let m = run(s, "inspect.measure", json!({}));
+        m["bodies"].as_array().unwrap().iter().map(|b| b["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let rounds = |s: &mut Session, body: &str| -> Vec<f64> {
+        let m = run(s, "model.faces", json!({"body": body}));
+        let curved = m["faces"].as_array().unwrap().iter().filter(|f| f["surface_type"] != "plane");
+        curved.map(|f| f["area"].as_f64().unwrap()).collect()
+    };
+    let mut opened = open("curvature-rounds-drafted-0.69.0.sc");
+    let saved = volumes(&mut opened);
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty() && !opened.is_dirty(), "{said:?}");
+    for (was, now) in saved.iter().zip(volumes(&mut opened)) {
+        assert!((was - now).abs() < 1e-5, "{was} saved, {now} rebuilt");
+    }
+    let foot = 10.0 * 22.5f64.to_radians().det_tan();
+    run(&mut opened, "solid.fillet", json!({"edges": [[50, -foot, 0], [70, -foot, 0]], "radius": 2, "type": "curvature", "body": "Sharp"}));
+    for body in ["Wide", "Sharp"] {
+        let areas = rounds(&mut opened, body);
+        assert!(areas.len() == 2 && (areas[0] - areas[1]).abs() < 1e-5, "{body}: {areas:?}");
+    }
+    assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{:?}", opened.model.results);
+}
+
+/// #36507: four drafted blocks whose front turns at x = 0, their two front edges at z = 0 rounded
+/// curvature-continuously. 0.69.0 built each with the volume here; after it the rounds' mitre was
+/// left open or not built. The section takes off the circle's area, so the volume taken off is
+/// a constant-radius fillet's within the shift of the section's centroid.
+#[test]
+fn curvature_rounds_of_drafted_blocks_0_69_0_built_build_again() {
+    // half width, how far the front leans back over it, depth; height, taper; radius; plate
+    // under it; 0.69.0's volume and faces
+    type Case = ([f64; 3], [f64; 2], f64, bool, f64, u64);
+    let cases: [Case; 4] = [
+        (
+            [2.501_761_873_213_782_7, 1.171_677_698_973_343_7, 5.174_496_696_115_397],
+            [1.119_801_743_546_022_8, 10.0],
+            0.114_034_075_577_226_86,
+            false,
+            27.803_347,
+            9,
+        ),
+        (
+            [16.220_125_196_628_587, 4.346_169_447_568_335, 30.298_369_762_174_076],
+            [8.950_028_152_215_348, -2.0],
+            0.307_095_492_848_231_45,
+            false,
+            8_001.359_701,
+            9,
+        ),
+        (
+            [20.503_811_175_961_85, 0.017_892_955_253_475_687, 32.823_990_836_792_43],
+            [14.063_559_800_741_078, -5.0],
+            3.511_511_406_649_024_3,
+            true,
+            102_964.595_800,
+            14,
+        ),
+        (
+            [1.994_564_251_464_235_9, 0.017_406_298_522_702_153, 3.208_709_100_865_48],
+            [1.757_657_877_752_818, -5.0],
+            0.298_610_639_719_686_8,
+            false,
+            20.458_438,
+            9,
+        ),
+    ];
+    for ([x, lean, y], [height, taper], radius, plate, volume_069, faces) in cases {
+        let built = |kind: Option<&str>| -> (f64, u64) {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [x, lean], [x, y], [-x, y], [-x, lean]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": height, "taper": taper, "body_name": "B"}));
+            if plate {
+                let corner = [-41.007_622_351_923_7, -20.521_704_131_215_326, -height];
+                run(
+                    &mut s,
+                    "solid.box",
+                    json!({"corner": corner, "length": 82.015_244_703_847_4, "width": 73.867_399_099_223_08, "height": height, "operation": "join", "targets": ["B"]}),
+                );
+            }
+            if let Some(kind) = kind {
+                let edges = json!([[x / 2.0, lean / 2.0, 0], [-x / 2.0, lean / 2.0, 0]]);
+                run(&mut s, "solid.fillet", json!({"edges": edges, "radius": radius, "type": kind, "tangent_chain": true}));
+            }
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{kind:?}: {:?}", s.model.results);
+            let ([volume, _], faces) = bar(&mut s);
+            (volume, faces)
+        };
+        let (sharp, _) = built(None);
+        let (round, _) = built(Some("constant"));
+        let (g2, g2_faces) = built(Some("curvature"));
+        assert!(rel(g2, volume_069) < 1e-7, "{g2} against 0.69.0's {volume_069}");
+        assert_eq!(g2_faces, faces, "{volume_069}");
+        assert!(rel(sharp - g2, sharp - round) < 1e-3, "{volume_069}: {} taken off against {}", sharp - g2, sharp - round);
+    }
+}

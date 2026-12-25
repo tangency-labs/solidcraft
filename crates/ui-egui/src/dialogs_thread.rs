@@ -287,6 +287,13 @@ fn group_label(group: ThreadGroup) -> &'static str {
     }
 }
 
+/// The Designation row: a thread's name typed out (`M5`, `1/4-20 UNC`), with its tooltip.
+fn designation_text(host: &mut impl ToolBody, id: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
+    let mut changed = false;
+    let enter = render(host, [Field::tracked_text(id, "Designation", value, placeholder, &mut changed).with_help(tr!("thread.designation_tip"))]);
+    (enter, changed)
+}
+
 fn tracked_text(host: &mut impl ToolBody, id: &str, label: &str, value: &mut String, placeholder: &str) -> (bool, bool) {
     let mut changed = false;
     let enter = render(host, [Field::tracked_text(id, label, value, placeholder, &mut changed)]);
@@ -314,7 +321,8 @@ fn series_row(host: &mut impl ToolBody, id: &str, offered: &[ThreadItem], series
     // A long list under its groups' headings, opening at its choice (`dropdown` opens at the top).
     render(
         host,
-        [Field::content(id, Content::GroupedChoice { label: "thread.series", selected: &mut selected, options: &labels, headings: &headings })],
+        [Field::content(id, Content::GroupedChoice { label: "thread.series", selected: &mut selected, options: &labels, headings: &headings })
+            .with_help(tr!("thread.series_tip"))],
     );
     match listed.get(selected).filter(|_| selected != before) {
         Some(c) => {
@@ -485,7 +493,7 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         enter |= size_rows(host, doc, series, opts);
     }
     let hint = if custom { tr!("thread.custom_hint") } else { "M5, M5x0.5, 1/4-20 UNC" };
-    let (submitted, changed) = tracked_text(host, "hole_thread_designation", "Designation", &mut opts.thread, hint);
+    let (submitted, changed) = designation_text(host, "hole_thread_designation", &mut opts.thread, hint);
     enter |= submitted;
     if changed {
         if evaluated_designation(doc, &opts.thread) != opts.thread {
@@ -587,7 +595,8 @@ fn size_rows(host: &mut impl ToolBody, doc: &Document, series: ThreadItem, opts:
         let shown = selected;
         render(
             host,
-            [Field::content("hole_thread_size", Content::GroupedChoice { label: "Size", selected: &mut selected, options: &labels, headings: &[] })],
+            [Field::content("hole_thread_size", Content::GroupedChoice { label: "Size", selected: &mut selected, options: &labels, headings: &[] })
+                .with_help(tr!("thread.size_tip"))],
         );
         if selected != shown {
             match selected.checked_sub(first).and_then(|i| listed.get(i)) {
@@ -727,7 +736,7 @@ fn class_choice(host: &mut impl ToolBody, id: &str, offered: &[String], class: &
     labels.extend(other.as_deref());
     let mut selected = class.as_deref().and_then(|c| labels.iter().skip(1).position(|l| *l == c)).map_or(0, |i| i + 1);
     let before = selected;
-    render(host, [Field::choice(id, "thread.class", &mut selected, &labels).enabled(!written)]);
+    render(host, [Field::choice(id, "thread.class", &mut selected, &labels).enabled(!written).with_help(tr!("thread.class_tip"))]);
     if selected != before {
         *class = labels.get(selected).filter(|_| selected > 0).map(|c| (*c).to_string());
     }
@@ -745,12 +754,11 @@ const FULL: usize = 0;
 const LENGTH: usize = 1;
 const UP_TO_EXTENT: usize = 2;
 const EXTENTS: &[(&str, &str)] = &[("Full", "full"), ("Length", "length"), ("Up to", "up_to")];
-/// The thread's chamfered ends, the command's `tip`: none, the free end it starts from, or every
-/// free end it reaches (a shaft's tip, ISO 4753; a hole's countersunk entry).
-const CHAMFER_AT: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("Both", ThreadTip::Both)];
-/// The chamfered ends of a thread with an offset: its start lies inside the face, which no
-/// chamfer reaches, so none, or every free end it reaches.
-const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("Both", ThreadTip::Both)];
+/// Start and End require the chosen end to be free. Both chamfers every free end.
+const CHAMFER_AT: &[(&str, ThreadTip)] =
+    &[("None", ThreadTip::None), ("Start", ThreadTip::Start), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
+/// An offset moves the start inside the face, where it cannot be chamfered.
+const CHAMFER_AT_OFFSET: &[(&str, ThreadTip)] = &[("None", ThreadTip::None), ("End", ThreadTip::End), ("Both", ThreadTip::Both)];
 /// The thread's inner end: a square stop (the groove ends in its own profile) or a fade
 /// (ISO 3508's runout).
 const ENDS_AT: &[&str] = &["thread.end_square", "ui.fade"];
@@ -1210,9 +1218,13 @@ pub(crate) fn rows(
 
     let before = designation.trim().is_empty() || suggested.as_deref() == Some(designation.as_str());
     let mut automatic = before;
-    let mut options = vec![Field::toggle("modeled", "Modeled", modeled)];
+    let mut options = vec![Field::toggle("modeled", "Modeled", modeled).with_help(tr!("thread.modeled_tip"))];
     if !custom {
-        options.push(Field::toggle("automatic", "Automatic size", &mut automatic).enabled(!designation.trim().is_empty()));
+        options.push(
+            Field::toggle("automatic", "Automatic size", &mut automatic)
+                .enabled(!designation.trim().is_empty())
+                .with_help(tr!("thread.automatic_tip")),
+        );
     }
     render(host, [Field::section("thread_options", "Options", true, options)]);
     reset |= automatic && !before;
@@ -1220,6 +1232,9 @@ pub(crate) fn rows(
         *suggested = None;
         if automatic {
             designation.clear();
+            // A class is a class of a size, so the automatic size starts with none; choosing one
+            // keeps the size, as below.
+            o.class = None;
         }
     }
 
@@ -1237,7 +1252,7 @@ pub(crate) fn rows(
         }
         tr!("thread.fits_the_face", example = &example(s, internal == Some(true)))
     };
-    let (submitted, changed) = tracked_text(host, "thread_designation", "Designation", designation, &hint);
+    let (submitted, changed) = designation_text(host, "thread_designation", designation, &hint);
     enter |= submitted;
     if let Some(at) = crate::scenario::handle_at("dialog:Designation") {
         crate::scenario::publish_handle("dialog:thread_size", at);
@@ -1274,7 +1289,7 @@ pub(crate) fn rows(
 
     let extents: Vec<&str> = EXTENTS.iter().map(|x| x.0).collect();
     let extent = o.extent;
-    render(host, [Field::choice("thread_extent", "Extent", &mut o.extent, &extents).reveals(&[UP_TO])]);
+    render(host, [Field::choice("thread_extent", "Extent", &mut o.extent, &extents).reveals(&[UP_TO]).with_help(tr!("thread.extent_tip"))]);
     if o.extent == LENGTH {
         if extent != LENGTH && length.trim().is_empty() {
             *length = "10 mm".into();
@@ -1290,13 +1305,8 @@ pub(crate) fn rows(
         o.ease_out = Ease::default();
     }
     if host.expanded("thread_ends", "Ends", true) {
-        // The chamfered ends, the command's `tip`: none, the free end the thread starts from, or
-        // every free end it reaches (a stud's two ends); a shaft's tip (ISO 4753), a hole's
-        // countersunk entry, on a cosmetic or a modelled thread. An offset start lies inside the
-        // face, which no chamfer reaches: with an offset the row offers None and Both, and a
-        // Start chosen shows as the `tip: both` it is sent as (`sent_tip`), which chamfers the
-        // free far end the thread reaches. The choice kept is the user's own, so clearing the
-        // offset brings back what they chose.
+        // An offset still shows a previous Start as Both. Clearing it restores the user's
+        // choice, so an explicit End stays End even when both ends are free again.
         let choices = if o.has_offset(doc) { CHAMFER_AT_OFFSET } else { CHAMFER_AT };
         let labels: Vec<&str> = choices.iter().map(|c| c.0).collect();
         let shown = sent_tip(o, doc);
@@ -1609,7 +1619,7 @@ pub(crate) fn sync_inputs(
 /// Put the options into the command's parameters. Defaults are left out, so a thread without
 /// them means what it always did.
 /// The tip the command is sent: with an offset the start lies inside the face, so a chamfered
-/// start is the command's `tip: both`, the free far end (the refusal of `tip: start` advises it).
+/// start is the command's `tip: both`, which reaches only the free far end.
 pub(crate) fn sent_tip(o: &Options, doc: &Document) -> ThreadTip {
     if o.tip == ThreadTip::Start && o.has_offset(doc) { ThreadTip::Both } else { o.tip }
 }

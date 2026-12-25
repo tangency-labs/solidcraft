@@ -62,6 +62,11 @@ does the same.
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
+**Move/Copy** (M) can move several parts in succession. Select a body or component, position it
+and click **Apply**. The window stays open with the selection cleared, ready for the next part.
+To move the same part again, select it again. **Done** applies the last move and closes the
+window. **Cancel** discards the current preview and keeps moves and copies already applied.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -74,21 +79,25 @@ it with how long that feature took to build (the kernel keeps no time per face).
 its own setting, as with Component Colors. Scripts and agents use `inspect.surface_types` to turn
 it on or off and `inspect.face_kernel_info` for the same data.
 
-**Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
-faces, sketch curves or points selected, the view's bottom right corner, above History, shows
-what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's
-position, two items' distance and angle, several edges' or faces' total. A click copies it. The Measure tool
-(I) does more. With its **Spacing of several holes** option ticked, three or more round edges or
+**Quick measurement** shows the size of your selection in the bottom right corner of the view,
+above History. It is off by default. To turn it on, open Measure (**I**), tick
+**Quick measurement on selection** and close Measure. You can also use **Display › Show › Quick measurement**
+on the navigation bar, press **S** and search for **Quick Measurement**, or use
+**Preferences › Graphics › In the view › Quick measurement**. All four controls change the same setting.
+
+Select an edge for its length, a circle for its diameter (⌀) and radius (R), a face for its area and
+perimeter, or a point for its position. Select two items for their distance or angle. Click the
+readout to copy it. For a distance, the click also shows or hides the X, Y and Z offsets.
+
+The Measure tool (**I**) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
 whether the spacing is even (and the gap that differs when a hole is left out), and for a bolt
 circle its pitch-circle diameter and the angle between holes.
 
-To measure the total length of a mixed chain of three or more lines, arcs or other sketch curves,
-turn on Quick measurement, then add the curves to the selection with Shift-click. The readout
-shows their count and combined length, including arc lengths, and updates as the selection changes.
-The curves need not be connected. Selecting only faces or sketch regions instead totals their area.
-For one or two items, use the readout or the Measure tool (I); two items show their distance and
-angle rather than a cumulative path length.
+With Quick measurement on, Shift-click two or more edges or sketch curves to see their count
+and combined length, including arc lengths. The curves need not be connected. Two edges also
+show their distance or angle when available. Selecting three or more faces or sketch regions
+shows their total area.
 
 **Scale bar** (off by default; turn it on in the View menu at the right end of the navigation bar): the view's
 bottom left corner shows a bar and the length it stands for, such as `20 mm`. The length is a round
@@ -230,7 +239,11 @@ spline and conic sides the slope is approximate: the moved outline is a curve of
 within 2 % of the taper's offset (or 10 µm) of the true one, a curve that turns too much for
 that being cut into pieces first; where a curve bends tighter than the offset, the offset folds
 and is smoothed over. A taper steeper than the profile's details (a stroke, a curve or a gap
-narrower than it) is refused with that reason; a smaller taper or distance builds. A taper
+narrower than it) is refused. The refusal says as much as is known of how wide that part is, how
+far from the start it closes, a distance that builds and a taper that builds; with two sides,
+several profiles or a profile with holes it also says which part those are for. When an inward
+taper closes the whole profile before the far end, the body ends there and the feature's warning
+says how far it reached. A taper
 composes with a start offset (a drafted pocket that starts part way up a part): the offset moves
 the profile along the normal and the sides are drafted from there, so the profile is the section
 at the start whatever the offset. On a symmetric extrude the taper drafts both halves from the
@@ -299,7 +312,8 @@ another curved face) and a sketch profile. **Deboss** cuts into the face (outwar
 complete cylinder or coaxial sleeve every profile wraps round the wall by arc length: straight edges
 along the axis and round the circumference keep exact radial walls, and curves, diagonals and text
 wrap too, their edges and walls fitted within the part's tolerance. Profiles may have holes and
-concave outlines, and must stay clear of seams and ends. A partial cylinder wall bounded by two arcs
+concave outlines. A raised profile may be as tall as the wall, ending on its end faces, but must not
+run past them; a sunk one may. A partial cylinder wall bounded by two arcs
 round its axis and two lines along it (a half tube, a rounded box corner, a revolved wall) wraps the
 same way; the profiles must stay inside the picked face, and raised material that runs into another
 part of the body, or sunk material that breaks through another face, is refused. On any other
@@ -382,12 +396,12 @@ opens it as a Simple hole of that diameter.
 
 With **Hole Type** Counterbore and Clearance, **Screw head** sizes the counterbore for a cap
 screw: a socket head (ISO 4762) or a button head (ISO 7380-1) of the bolt's size. It fills
-**Counterbore Ø** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
+**Counterbore ⌀** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
 side and below; change either to use your own. Scripts use `head: "ISO 4762"` with `clearance`
 on `solid.hole`.
 
 With **Hole Type** Countersink and Clearance, **Screw head** offers a countersunk socket head
-(ISO 10642). It fills **Countersink Ø** with the head's diameter plus 0.5 mm each side and
+(ISO 10642). It fills **Countersink ⌀** with the head's diameter plus 0.5 mm each side and
 **Countersink angle** with 90°, so the head sits 0.5 mm below the face; change either to use your
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
@@ -401,8 +415,8 @@ copy, as they do to a picked point. A plane the hole runs along gives no end, so
 
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
-section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
-**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+section picture shows the seat at the bottom of the hole, with its **Far counterbore ⌀** and
+**Far counterbore depth**, or **Far countersink ⌀** and **Far countersink angle**. The seat is cut
 back into the part from the face where the hole comes out of the bodies it cuts for the last time:
 through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
 has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use
@@ -442,6 +456,19 @@ and every edge that meets there is picked, such as all three edges of a box corn
 default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
 with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
+
+To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
+**Between faces**. The faces must be adjacent on one solid. By default Fillet rounds eligible
+boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
+can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
+ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
+For a variable or spline radius, turn off **Between faces** and pick an edge to set the start point.
+
+For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
+
+```json
+{"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
+```
 
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
@@ -492,13 +519,57 @@ takes **Constant radius** and **Exact** fit. Its **Setback** is how far along ea
 corner the patch starts, one distance for every corner (`setbacks`); left empty, it is 1.5 × the
 radius.
 
+Draft leans the faces you pick by an angle to the direction of pull, about the line where each one
+crosses the neutral plane. The angle is added to the wall's own slope: a wall that already leans 5°,
+drafted 2° more, ends at 7°. To end at a known slope, give the difference. With **Tangent** on, the
+angle is measured from the direction of pull instead.
+
+In **Modify → Draft**, turn on **Tangent** to fill an undercut under a round. Pick the curved
+face and a neutral plane that touches or cuts the part. Draft finds the reflect lines where
+the new walls meet the round at the requested slope. It extends those walls to the plane,
+adds the missing material and keeps the part on the far side of the plane. The contact lines
+move when you edit the angle. At 0° they follow the silhouette.
+
+Use a version that supports **Tangent** to edit and export the design. If an older version
+offers **Undo** because it kept the saved shape, close without saving and reopen the original
+in a supporting version. Saving the recovered shape can leave a fixed copy in History
+that still replaces the drafted body after a rebuild.
+
+If you already saved the recovery, use the original file if available. Otherwise, work on
+a copy in a version that supports **Tangent**. For a body named Roll, for example,
+[suppress](timeline-2d.md#suppressing-features) **Roll Saved Model**, then the **Remove Roll**
+step immediately before it. Check any later features that depend on the saved copy.
+Before exporting, change the draft angle, confirm the final body changes, then restore
+the intended angle.
+
+Use the outer cylindrical faces of a convex, uniform extrusion with a line-and-arc profile,
+a whole sphere or a ring torus. Pull perpendicular to the plane, across the extrusion or
+along the ring axis. Other shapes, including freeform faces, are refused. Scripts can set
+`pull` to the opposite plane normal to fill the other side. This example pulls up from XY.
+
+```json
+[
+  {"command": "solid.cylinder", "params": {"base": [0, 0, 10], "axis": "X", "radius": 10, "height": 20}},
+  {"command": "solid.draft", "params": {"faces": [[10, 10, 10]], "neutral": "XY", "angle": "5 deg", "tangent": true}}
+]
+```
+
 Parting Draft drafts every wall of a body away from a parting plane, on both sides, without the
 need to pick faces. It is meant for a pattern or a casting that splits at a parting line. Walls
 are the faces that run along the direction of pull, which is square to the parting plane: flat
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
-which face along the pull, are left alone, and so are rounds the parting plane cuts through their
-axis, which have natural draft. Certain shapes are refused, including a face that leans back
-toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+which face along the pull, are left alone. Outside rounds the parting plane cuts through the
+middle (a boss's side, a bent tube, a ring lying in the plane) already draw from the sand, so
+Parting Draft leaves them as they are. It leaves a groove turned into a shaft, parted through
+the shaft's axis, as it is too. A hole whose axis lies in the parting plane has natural draft too,
+since each half is open at the parting line; a long or small one is often cored when cast. Parting
+Draft leaves it as drawn, and a groove or ball socket the plane cuts through the middle too, and
+says which features may need a core ("Bore may need a core"). A groove round a post, parted
+through its middle, doesn't draw: each half of it leans back at the parting plane, and no core
+along an axis frees it, so it's refused as a round that can't follow the drafted walls, with the
+advice to move Parting Draft before the groove in the History.
+Certain shapes are refused, including a face with negative draft
+(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, off the parting plane),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.
@@ -508,8 +579,12 @@ default) adds material: both sides grow to one outline at the parting line, H ×
 larger, where H is the height of the taller side. The far end of the taller side keeps its size,
 and the far end of a shorter side comes out larger by (H − its height) × tan(angle). **Shrink at
 far ends** removes material: the walls keep their size at the parting line and get smaller
-toward the far ends. **Split body** splits the part into two bodies at the parting plane, one for
-each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
+toward the far ends. Holes go the other way, since a hole is where there is no material. With
+**Enlarge at parting line**, a hole keeps its drawn size at the far end of the taller side and gets
+smaller toward the parting plane: an R2 hole through the taller side, 30 mm tall, drafted 1.62°,
+is R1.152 at the parting plane. With **Shrink at far ends**, a hole keeps its size at the parting
+plane and gets larger toward the far ends. **Split body** splits the part into two bodies at the
+parting plane, one for each side, named ‹body› (pos) and ‹body› (neg) unless you name them. It is not available when the
 parting plane lies on a face of the part (a flat-back pattern), since there is only one side to
 draft.
 
@@ -531,21 +606,21 @@ local segment. Preview does not change the design; OK creates one editable timel
 The plane follows later path edits. Curved paths use their sampled polyline; absolute distance,
 reference-object placement and multi-curve chains are not yet available in this dialog.
 
-## Splitting a body with a surface
+## Splitting a body with another body
 
-**Split Body** (Model › Modify, or Surface › Edit) can cut a body with an open surface body of any
-shape. You don't pick the surface body as a whole at first: you pick one of its faces, then say
-that all of it cuts.
+**Split Body** (Model › Modify, or Surface › Edit) can cut a body with a surface body of any shape,
+or with a solid.
 
 1. Start **Split Body**.
 2. For **Body to split**, pick the body you want to cut.
-3. For **Splitting tool**, click a face of the surface body.
-4. A **Cut with** choice appears. Pick **Whole surface body**.
-5. Press OK.
+3. For **Splitting tool**, pick the other body in the Browser. Or click a face of it in the view:
+   a **Cut with** choice appears, and **Whole body** makes all of it cut.
+4. Press OK.
 
-The surface cuts as it is, without being extended, so it must reach all the way through the body.
-To cut with several surface bodies at once, add the rest under **Other surface bodies**; each of
-them must cut something.
+A solid leaves two pieces: the part inside it, and the rest. The solid itself stays as it was. A
+surface cuts as it is, without being extended, so it must reach all the way through the body.
+To cut with several bodies at once, add the rest under **Other bodies**; each of them must cut
+something.
 
 The other two choices under **Cut with** are **Face, extended** (the default: the one face you
 clicked, carried on past its edges) and **Picked faces** (that face and any you add under
@@ -688,6 +763,13 @@ plane ids, `folder: false` and `folder: true` hide and show the Analysis folder,
 removes them all. `offset` moves the cut against the plane's normal,
 so a positive offset cuts more away; `at` is a world coordinate on a named plane's axis.
 
+`inspect.section.measure` takes a `plane` (with `offset` or `at`) and gives the area of the cut
+from the exact faces, without showing a section or changing the one on show. For each body it
+lists the area, the perimeter and the number of separate regions, and each region's area,
+perimeter, centroid and holes. `bodies` names the bodies to measure; without it, every visible
+body the plane cuts is measured. Mesh bodies, open bodies and sections that can't be read exactly
+are listed in `unmeasured` with the reason, and are not part of the total.
+
 A design can keep several named sections and switch between them. In the Section Analysis
 dialog, **Saved sections** lists them: click one to show it in place of the section on show,
 type a name and press **Save as…** to keep the section on show, **Rename** or **×** to rename or
@@ -809,7 +891,7 @@ still be added through `set`. The fields of the common features:
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
 | Shell | `thickness`, `faces`, `direction`, `body`, `tangent_chain` |
-| Draft | `angle`, `faces`, `neutral`, `pull`, `body` |
+| Draft | `angle`, `faces`, `neutral`, `pull`, `body`, `tangent` (fill undercuts from the reflect lines) |
 | Parting Draft | `plane`, `angle`, `method`: enlarge\|shrink, `split`, `body`, `exclude` (a point on each face to keep undrafted) |
 | Offset face | `distance`, `faces`, `body` |
 | Transform Face | `face`, `body`, `translate`, `rotate_axis`, `origin`, `angle` |

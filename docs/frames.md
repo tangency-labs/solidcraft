@@ -148,10 +148,12 @@ members and point pairs retain Auto, corner, fitting and gap behavior described 
   dimension of the profile, the **Anchor**, **Mirror** or **Angle** keeps them and moves the
   member to keep them (Bottom Middle with Offset B `50 mm` on a 40 mm tube, then a height of
   60 mm: the tube's bottom stays 50 mm from its line; Anchor **Top Middle** then puts its top
-  there). They are saved as the member's `locate` (the point of the section on the line), so
-  **Edit Feature** shows a member made with `locate` as the offsets from its anchor, and a
-  member placed by its anchor alone with both offsets empty (OK then adds no `locate`). Offsets that
-  cannot be applied (the point on the line would be past the largest profile, 10000 mm, or the
+  there). They are saved as the member's `offset`, measured from the anchor, so the member also
+  keeps them when a parameter changes the size of its section later. **Edit Feature** shows a member
+  made with `locate` as the offsets from its anchor too; it keeps its `locate` until you type an
+  offset or change its **Anchor** or the size of its profile. A member placed by its anchor alone has both offsets
+  empty. Offsets that
+  cannot be applied (more than 20000 mm, or the
   section cannot be laid out) are refused at **OK**, naming Offset A and Offset B; a value that
   is not a length yet leaves the section where it was until it is one.
 - **Hot points**: while the dialog is open, the view draws the section at the start of the first
@@ -253,6 +255,7 @@ A corner sharper than 5 degrees inside is refused: "Corner at (x, y, z) is too s
 
 **Corner Overrides** (`corners`) give single corners their own type, member order, weld gap and
 Coped (`coped` on the entry; empty: the frame's), so one butt can be coped and the next left plain.
+Where three or more members end, the corner's Coped goes for the ones fitted against its first two as well.
 Each is saved by the ids of the members that meet there, in order (a line's id, or a pair's
 `pair1`, `pair2`…; a point where three or more end takes an override only under Auto), not by the
 point, so it survives a dimension change while the members still meet. The first member runs
@@ -275,7 +278,8 @@ projected lines or arcs), and the corner points when Corner Overrides is active 
 override is one row, **Corner 1**, **Corner 2**… in pick order: its type, its **Flip** (greyed for
 None and Mitre) and a bin that removes it, with a **Gap** row and a **Coped** row under it (Coped
 greyed but for a Butt or Auto corner; left alone it follows the frame's Coped, and it is saved only
-where it differs). The arrow on the Corner
+where it differs). With two or more corners picked, **All n corners** rows above them give
+them all one type, Gap and Coped at once (the type shows a dash while they differ). The arrow on the Corner
 Overrides line folds the rows away; picking another corner opens them again. Pointing at an overridden corner in the view lights
 its row (or the Corner Overrides line while the rows are folded).
 
@@ -532,7 +536,7 @@ are its UI) sets, changes or removes one override of a Frame Member in place, as
   corner, crossing or overlap of the frame ("a corner override is not at a corner of the frame"). A
   piece of a crossing (`L>X`) is refused, as in `frame.member`: name its line.
 - `kind`: `auto` (the default), `none`, `mitre` or `butt`. `flip` and `gap` as above. `coped`: a butt
-  here copes the butting tube (default: the frame's `coped`).
+  here copes the butting tube, and every further member fitted there (default: the frame's `coped`).
 - `remove: true` takes away the override of these members (in any order), and the corner goes back
   to the frame's own rules; `kind`, `flip`, `gap` or `coped` with it is refused. It also removes an override
   whose members no longer meet after a sketch edit.
@@ -587,6 +591,10 @@ placement axes, expressions and hole-pattern limits.
   with the section when its size changes; a located point does not, so a member stays attached at
   the same point of its section (`[0, 0]` keeps an angle's heel on the line whatever its leg
   lengths). Edit Feature keeps it.
+- `offset`: `[a, b]`, how far the profile is moved from its `anchor`, in mm along its own axes as
+  drawn (Offset A and Offset B). It is measured from the anchor at every rebuild: a beam whose top is
+  30 mm below its line (`"anchor": "top", "offset": [0, -30]`) stays there when its height changes.
+  Give `locate` or `offset`, not both.
 - **Orientation**: the profile's y points up (world +Z) as far as the line allows and its x is
   square to the line and to y (x × y runs along the line, so on a line along +X the profile's x is
   world +Y); a vertical member's x is world +X. `angle` (an angle expression) turns the profile
@@ -607,10 +615,10 @@ placement axes, expressions and hole-pattern limits.
   A continuous member uses `names: {"$path": "Main hoop"}` so its name survives reversing
   the path or changing the first selected segment.
 
-- `groups` (`[{lines, anchor?, locate?, angle?, mirror?, body_name?}]`): several groups of lines
+- `groups` (`[{lines, anchor?, locate?, offset?, angle?, mirror?, body_name?}]`): several groups of lines
   in the feature's one profile, each placed and named its own way. Each group lists its lines, and
-  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `angle`, `mirror` and
-  `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
+  no line is in two groups. With `groups`, give `lines`, `anchor`, `locate`, `offset`, `angle`, `mirror`
+  and `body_name` in each group, not beside them. A feature with one group saves as before, so designs without
   groups don't change. `corner`, `corners`, `flip`, `fit_ends`, `coped` and `gap` stay beside the
   groups and finish the whole frame (a `corners` entry may list lines of different groups); with
   them every group has the same `mirror`.

@@ -405,9 +405,8 @@ native menu and activate its footer. These specimens are not persistent engine
 results; actual production sources currently supply at most three Mode items.
 
 For tests of a lost graphics device, `ui.gpu_fixture {"action":"lose_device"}` reports the
-window's graphics device lost on the next frame, as a driver reset is reported. On SolidCraft's own
-window runner the app makes a new device and keeps the designs as they are; on eframe's runner it
-closes and starts again. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
+window's graphics device lost on the next frame, as a driver reset is reported. The app makes a
+new device and keeps the designs as they are. `ui.gpu_fixture {"action":"state"}` replies with `replaced` (lost
 devices replaced this session), `software` (the session now draws on the software renderer),
 `preparing` (the 3D view's pipelines are still being built) and `drawing` (the view built its model
 scene and the pipelines took it).
@@ -472,15 +471,23 @@ channel changes neither for a normal launch.
 
 ### Finding the port
 
-Each app that opens its channel writes the port to a discovery file beside the token files,
-`control/current.port` (same folders and permissions as below), and removes it at exit if no later
-app has replaced it: it names another port, or another app now holds that port's token file (two
-Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
-the port, never the token. `solidcraft-cli mcp` with no
-arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
-other arguments still decide first. With several windows open, the most recently started one is
-the one found; use `--connect` for another.
+Each app's own files decide which app a program finds. Each app that opens its channel writes
+`<port>.token` and `<port>.pid` ([Token](#token)), and its `<port>.pid` ends with the word
+`control`. `solidcraft-cli mcp` with no arguments reads these files. It keeps the apps whose
+process still runs and whose port listens, and bridges to the one whose token file is newest: the
+app started last. Files that end without `control` (the agent chat's own endpoint) are never
+taken. With no app running, or with `--headless`, it runs a session of its own.
+`--connect HOST:PORT` (only an address on this machine: loopback or `localhost`) and the other
+arguments still decide first. With several windows open, use `--connect` for another one than the
+one started last.
+
+Each app also writes its port to a discovery file beside the token files,
+`control/current.port` (same folders and permissions as below), for programs that read it. It
+removes the file at exit if no later app has replaced it: the file names another port, or another
+app now holds that port's token file (two Flatpak windows, each with its own loopback, can listen
+on the same port number). It holds only the port, never the token. `solidcraft-cli mcp` reads it
+only when it finds no running app from the files that end with `control`, as with an app from
+before that word was written. It then checks that something listens on that port.
 
 Requests are one line `{"id": …, "method": "…", "params": {…}}`; replies are described below. Each request is one line `{"id": …, "method": "…", "params": {…}}`; each reply is one
 line `{"id": …, "ok": true, "result": …}` or `{"id": …, "ok": false, "error": "…"}`. Requests are
@@ -508,7 +515,8 @@ keeps it, but a custom folder gets no token file, and clients then need
 removed when the app exits, unless another launch has written its own token there since, and the
 next launch writes a new token. The token file's path is
 printed to stderr at start-up. Beside it, `<port>.pid` holds the app's process id (and, on Linux,
-its start time).
+its start time). For the app's control channel the line ends with the word `control`; a reader
+ignores fields it does not know.
 
 An app that is force-quit can't remove its files, so a later client may send that launch's token.
 When the app refuses it, `solidcraft-cli mcp` names the token file it read and when it was
@@ -576,11 +584,13 @@ An ordinary request still runs after the client hangs up, and a change still app
 a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
 the connection.
 
-`control.pending` answers only for its own connection, but both it and `control.running` add a
-`background` list while the app runs work no connection owns that holds others out: a plugin package
-job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
-`running_s` and `ends_by_itself_in_s`. Such a job is abandoned after five minutes and the next
-install or removal then runs. `control.running` answers for the whole
+`control.pending` answers for its own connection. When that has no pending request (nothing running, and no finished reply waiting to be collected), it also lists the
+requests of other connections in `others`, as `control.running` shows them. A finished reply that was
+not collected is returned first, without `others`; the next call lists them. Both it and
+`control.running` add a `background` list while the app runs work no connection owns that holds
+others out: a plugin package job (`plugin.install`, `plugin.remove`) with its `command`, `subject`
+(the archive or plugin), `running_s` and `ends_by_itself_in_s`. Such a job is abandoned after
+five minutes and the next install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
 answered yet, oldest first, from any connection, including one whose connection has since
@@ -610,6 +620,8 @@ an absent or false flag means there are no plugin tools to list or call.
 label metadata. The bridged MCP server checks it before requesting a labelled screenshot.
 `screenshot_shown: ["isolate", "hide", "opacity"]` advertises that `ui.render` takes those keys
 for one picture; the bridged MCP server refuses them for an app that does not advertise it.
+`screenshot_transparent: true` advertises that `ui.render` takes `transparent`; the bridged MCP
+server refuses it for an app that does not advertise it.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
@@ -658,9 +670,18 @@ reply without `param_check` as unchecked. The bridged MCP server asks once per c
 ### Cancelling a request
 
 `control.cancel {id?}` cancels the request the connection still waits for: the timed-out one
-`control.pending` reports (`id`, when given, must name it). A connection can only cancel its own
-requests; another id is refused with `nothing to cancel: request … is not running on this
-connection`. What happens depends on where the request is:
+`control.pending` reports (`id`, when given, must name it). Without `connection`, a connection
+cancels only its own requests; another id is refused with `nothing to cancel: request … is not
+running on this connection`. `control.cancel {connection, id?}` names a request another connection
+of the same app has running, as `control.running` lists it (`id` picks one when that connection has
+several; without it the oldest is taken): an agent that reconnected can stop what its old
+connection left running. Read the caller's own finished reply first (`control.pending`), or call from a fresh
+connection: a reply that was not collected is consumed by the call, which then answers for the caller's own request
+(`cancelled: null` with that reply when `id` is left out, a refusal when `id` names another request) and cancels nothing on the
+other connection. It ends as the request's own connection would end it, as described next.
+The reply is `{"cancelled": id, "connection", "by", "method", "outcome", "note"}`, or `nothing to
+cancel: connection N has no such request running` when it is not there, and that connection reads
+the result with its own `control.pending`. What happens depends on where the request is:
 
 - **Waiting its turn** (behind a design change that computes, a file opening, the agent cursor):
   it is removed and never runs. `{"cancelled": <id>, "method": …, "outcome": "removed", "note":
@@ -781,8 +802,10 @@ returns its current placement without moving it. Moving the last view out of a p
 window and sets `closed_source`. Closing a pop-out directly returns its live views to the main
 window. Window changes leave the design and its undo history untouched. A design can have eight
 pop-outs. Opening a ninth returns `too_many_windows`. Trying to move the last main-window view
-returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`. Invalid ids
-return `no_such_view` or `no_such_window`, and invalid geometry returns `bad_geometry`.
+returns `last_view_of_main_window`. Closing window `0` returns `cannot_close_main_window`, and renaming it returns
+`cannot_rename_main_window`. The window options commands return `main_window_has_no_options` for window `0` and
+`no_pop_out_window` when no window is given and none has focus. Invalid ids
+return `no_such_view` or `no_such_window` (`window_not_found` for the options commands), and invalid geometry returns `bad_geometry`.
 A browser host returns `windows_unavailable` when asked to open a native window.
 A headless tab host reports its virtual windows with `display: null`.
 
@@ -850,8 +873,7 @@ changing the design all drop it.
 A native drag reports its completed CPU pose after the drag's existing solve. Reading does not
 advance the drag. Release clears the preview and keeps the drag's one Undo step; Escape clears
 it without applying it. A drag that already writes each frame to the design (for example, with
-contact sets enabled or uncaptured moves present) has no scratch pose: use the committed joint
-queries for those frames.
+uncaptured moves present) has no scratch pose: use the committed joint queries for those frames.
 
 ### Following the design
 
@@ -1269,7 +1291,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `transparent?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). With `transparent: true` the background is left out: clear pixels around the model, as `solidcraft-cli snapshot --transparent` (not together with `labels`). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1278,7 +1300,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.home` | `open?`: bool; `sample?`: index | the start page: show or hide it, open a built-in sample (once built); returns `open` and the recent designs |
 | `ui.shortcut` | `command`, `key?`, `slot?`, `replace?` | a command's keys (`key`: the first, shown in menus; `keys`: all), or rebinds it: `key` becomes its only key, or with `slot` replaces its key there (one past the last adds a key, `""` there removes that key); `""` without `slot` clears them; key names are case-insensitive and modifiers are normalized (`shift+ctrl+t` becomes `Ctrl+Shift+T`); unknown and reserved keys are refused; a key another command uses is refused unless `replace` |
 | `ui.help` | `item?`: `about`, `updates` (checks for updates and shows the result), `shortcuts` (read only), `report` (opens a report draft for review), `crashes` (the Crash Reports window), `docs` (the documentation in the browser), `messages` (the Messages window), `install_cli` (macOS: links `solidcraft-cli` into `/usr/local/bin`); another item is an error | the version, commit, build date and diagnostic text |
-| `ui.prefs` | any of the [`ui.prefs` settings](#uiprefs-settings) below; also `open`, `button` and `stand_up` (listed there) | sets preferences (kept between runs), returns them all plus `dialog` (the open page or null), `apply_enabled` (whether the dialog's Apply has a change to keep), `dark`, `viewport_dark` (whether the 3D view is dark), `stand_up_offer` (the offered bodies, or null), `stand_up_note` (whether that offer is the note), `theme_followed`, `theme_follow_error`, `theme_option_defs`, `theme_option_values` and `theme_option_notices`, and `ignored` (the removed preferences the request named, when there are any) |
+| `ui.prefs` | any of the [`ui.prefs` settings](#uiprefs-settings) below; also `open`, `button` and `stand_up` (listed there) | sets preferences (kept between runs), returns them all plus `dialog` (the open page or null), `apply_enabled` (whether the dialog's Apply has a change to keep), `dark`, `viewport_dark` (whether the 3D view is dark), `stand_up_offer` (the offered bodies, or null), `stand_up_note` (whether that offer is the note), `theme_followed`, `theme_follow_error`, `theme_option_defs`, `theme_option_values` and `theme_option_notices`, and `ignored` (the removed preferences the request named, when there are any). A setting that can't be taken is refused by name and the others are still set: the call then fails, and the error ends with "(the other settings were applied)". Nothing changes when none can be taken, or when the call also has `button: "restart_graphics"`, `stand_up`, `forget_stand_up`, `theme_import`, `theme_remove`, `theme_follow`, `theme_options` or `custom_themes` |
 | `ui.capture` | `action?`: `capture`, `revert`, `cancel` | answers the Capture Position question (asked when a command starts or the design is saved while components were moved without capturing); without `action`, what waits |
 | `ui.recover` | `action?`: `recover`, `discard`, `later`; `id?` (a design's `id`; default: the first one listed) | answers the "Recover unsaved design?" prompt as its buttons do: `recover` opens that design's last autosave (in the background; poll `ui.inspect.file_busy`; refused while the open design has unsaved changes), `discard` deletes it (`doc.recovery_discard`), `later` closes the prompt and keeps them all for the next launch; a non-string `id` is refused, and so is `recover` while 32 designs are open and the active design is not blank (the entry stays offered); returns the prompt as `ui.inspect` reports it (`dialog`, null when no designs remain) and `file_busy`. Without `action`, returns only the current `dialog` |
 | `ui.window` | `action`: minimize, maximize, restore, toggle, close | what the title bar's caption buttons do (on Windows and Linux the application bar is the title bar); close asks about unsaved designs first |
@@ -1290,14 +1312,17 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `engine.execute` → `browser.expand_visible` | same | Open only visible Browser branches under that scope by eye state, and close hidden rows and non-visibility folders (Document Settings, Named Views, Features). Display only: not saved in the design, not an undo step. |
 | `engine.execute` → `browser.collapse_all` | same | Close those rows. The row it starts from (the design row for the whole tree) stays open. Default shortcut: `Alt+Shift+C`. |
 | `engine.execute` → `view.history_layout` | `width?`, `dock?`: `bottom`, `left`, `under_browser`, `browser`, `collapsed?` | Update the History panel in the shared layout without changing the design. `browser` shows features in the Browser in place of a separate panel. |
-| `ui.agent_chat` | `features?`, `toolbar_button?`, `connect_at_start?` and `open_at_start?` (connect the agent started last, and open the panel, when SolidCraft starts; both off by default, never with `--control`), `instructions?` (the custom instructions every new chat's system note carries, Preferences → AI; at most 8000 characters are kept), `permissions?` (`ask`, `edits`, `all`), `add_agent?` ({`name`, `kind`: `acp`, `api` or `anthropic` (`api` is OpenAI-compatible, `anthropic` Anthropic-compatible), `command` or `base_url` + `model` + `request_timeout_s?` (seconds one model request may take, 300 by default, rounded and clamped to 30 to 3600), `allow_insecure_http?` (OpenAI-compatible endpoints only; false by default; explicitly permits sending the key over unencrypted HTTP to this endpoint, without opening a confirmation dialog), `openai_responses?` (defaults to false and selects Responses for kind `api`)}; no keys), `add_dialog?` (`installed`, `custom`, `api`, `anthropic`, or `false` to close), `edit_dialog?` (the id of an agent you added: the same dialog filled with what it holds, as its **Edit** button opens it; the key is never shown), `default_agent?`, `agent?` (the conversation's agent, by id), `mode?` (the agent's own mode), `provider?` (which provider's group the model picker opens first, when the models come from several), `model?` (one of its models, or see below), `open?`, `toggle?` (true: show or hide the panel as its button does, unfolding a folded one), `side?` (`left` or `right`), `minimized?`, `width?` (placement of the open shared Assistant), `popped?` (in its own window), `picker?`, `refresh?`, `connect?`, `stop?`, `attach?`: a file's path (a picture, a text file or a CAD file, for the next message; CAD files are imported at once; to a coding agent, any file or a folder, which goes by its path), `remove_file?` (index of a file on the next message), `send?`: text (files alone make a message too), `send_input?` (true: send what is in the message box, as Enter does), `attach_view?`, `attach_selection?`, `pick?` (true: open the context picker), `pick_at?` (with `pick`: the character of the message box its pill goes to; the end by default), `permission?`: an option id or `"cancel"` (the newest question of the agent's own), `approve?`: true, false or `"always"` (the oldest request held for Allow/Deny), `cancel?` (Stop: the queue stays), `send_now?` (stop the running step, then send the queued messages), `remove_pending?` (index), `new_chat?` (clear the chat, new session), `undo?` (the last message's changes) | the chat's state: `features`, `agents` (found and added), `currentAgent`, `state` (off, starting, ready, busy, auth, exited, failed: the agent never got ready, and Connect reads Retry), `connectAtStart`, `openAtStart`, `instructions`, `lastAgent` (the agent started last), `popped`, `window` (its place and size), `agent`, `modes`, `mode`, `models`, `model`, `modelWarning` (the model capability warning text, or `null` when unknown or tool support is reported; checked asynchronously and never blocks sending), `turnWarning` (the latest completed turn's no-tool notice, otherwise `null`; cleared on the next turn or new chat), `providers` (`name` and `count` of each, empty with one provider), `provider` (the one listed), `authMethods`, `toolsPort`, `pid`, `waiting`, `turn`, `pending` (queued messages, with their `files`), `input` (the message box's text, picks as `«n: …»` marks), `pills` (what the marks in the box stand for), `picked` (the same items as one list of `label` and `detail`, as before the pills), `attachments` (the files on the next message, by name), `loading` (pictures still being read for it, by name), `stopped`, `detection` and the conversation (`items`). With `features` off only the settings apply. Desktop only; see [Agent chat](agent-chat.md) |
-| `ui.resize` | `width`, `height` | |
+| `ui.agent_chat` | `features?`, `toolbar_button?`, `connect_at_start?` and `open_at_start?` (connect the agent started last, and open the panel, when SolidCraft starts; both off by default, never with `--control`), `instructions?` (the custom instructions every new chat's system note carries, Preferences → AI; at most 8000 characters are kept), `permissions?` (`ask`, `edits`, `all`), `add_agent?` ({`name`, `kind`: `acp`, `api` or `anthropic` (`api` is OpenAI-compatible, `anthropic` Anthropic-compatible), `command` or `base_url` + `model` + `request_timeout_s?` (seconds one model request may take, 300 by default, rounded and clamped to 30 to 86400), `allow_insecure_http?` (OpenAI-compatible endpoints only; false by default; explicitly permits sending the key over unencrypted HTTP to this endpoint, without opening a confirmation dialog), `openai_responses?` (defaults to false and selects Responses for kind `api`)}; no keys), `add_dialog?` (`installed`, `custom`, `api`, `anthropic`, or `false` to close), `edit_dialog?` (the id of an agent you added: the same dialog filled with what it holds, as its **Edit** button opens it; the key is never shown), `default_agent?`, `agent?` (the conversation's agent, by id), `mode?` (the agent's own mode), `provider?` (which provider's group the model picker opens first, when the models come from several), `model?` (one of its models, or see below), `open?`, `toggle?` (true: show or hide the panel as its button does, unfolding a folded one), `side?` (`left` or `right`), `minimized?`, `width?` (placement of the open shared Assistant), `popped?` (in its own window), `picker?`, `refresh?`, `connect?`, `stop?`, `attach?`: a file's path (a picture, a text file or a CAD file, for the next message; CAD files are imported at once; to a coding agent, any file or a folder, which goes by its path), `remove_file?` (index of a file on the next message), `send?`: text (files alone make a message too), `send_input?` (true: send what is in the message box, as Enter does), `attach_view?`, `attach_selection?`, `pick?` (true: open the context picker), `pick_at?` (with `pick`: the character of the message box its pill goes to; the end by default), `permission?`: an option id or `"cancel"` (the newest question of the agent's own), `approve?`: true, false or `"always"` (the oldest request held for Allow/Deny), `cancel?` (Stop: the queue stays), `send_now?` (stop the running step, then send the queued messages), `remove_pending?` (index), `new_chat?` (clear the chat, new session), `undo?` (the last message's changes) | the chat's state: `features`, `agents` (found and added), `currentAgent`, `state` (off, starting, ready, busy, auth, exited, failed: the agent never got ready, and Connect reads Retry), `connectAtStart`, `openAtStart`, `instructions`, `lastAgent` (the agent started last), `popped`, `window` (its place and size), `agent`, `modes`, `mode`, `models`, `model`, `modelWarning` (the model capability warning text, or `null` when unknown or tool support is reported; checked asynchronously and never blocks sending), `turnWarning` (the latest completed turn's no-tool notice, otherwise `null`; cleared on the next turn or new chat), `providers` (`name` and `count` of each, empty with one provider), `provider` (the one listed), `authMethods`, `toolsPort`, `pid`, `waiting`, `turn`, `pending` (queued messages, with their `files`), `input` (the message box's text, picks as `«n: …»` marks), `pills` (what the marks in the box stand for), `picked` (the same items as one list of `label` and `detail`, as before the pills), `attachments` (the files on the next message, by name), `loading` (pictures still being read for it, by name), `stopped`, `detection` and the conversation (`items`). With `features` off only the settings apply. Desktop only; see [Agent chat](agent-chat.md) |
+| `ui.resize` | `width`, `height` | the window's inner size in points at an interface scale of 100% (`ui_scale` doesn't change it), from 320×240 to 8192×8192 |
 | `ui.library` | `open?` (bool), `size?`: `small`, `medium`, `large` or `list`, `folder?` (a folder or share path), `subfolder?` (one inside it), `insert?` (a listed part's name, or its file name, which two parts of one name need), `at?`: `[x, y, z]` mm | the parts library panel (also `view.parts_library` and the app bar's documents button, `|||`): shows or hides it, sets the card size (three, two or one across; `list` is names only), sets its folder, browses into a subfolder (folder, subfolder and size are kept in the preferences), inserts a part (a design as a linked component placed at `at`, a STEP or mesh file imported); returns `open`, `size`, `folder`, `shown` and the shown folder's `entries` (`name`, `kind`: folder / design / step / mesh, `path`) |
-| `app.quit` | `force?` (quit without asking about unsaved designs); `ask?` (default true; `false` refuses unsaved designs by name without opening a prompt). `ask: false, force: true` explicitly discards unsaved designs and their recovery copies; legacy `force: true` alone keeps recovery copies | `quitting` (the window closes), `asking` (a "save changes?" prompt is open) |
+| `app.quit` | `force?` (quit without asking about unsaved designs); `ask?` (default true; `false` refuses unsaved designs by name without opening a prompt). `ask: false, force: true` explicitly discards unsaved designs and their recovery copies; legacy `force: true` alone keeps recovery copies. With `ask: false`, background programs still at work from the installation are left running instead of asked about ([updates](book/src/guide/updates.md#programs-that-keep-running-after-solidcraft-closes)) | `quitting` (the window closes), `asking` (a "save changes?" prompt is open) |
 
 For an active Form, `ui.inspect.forms_prototype.vertices` contains each visible editing
 handle's logical `index`, evaluated `world: [x, y, z]` in millimetres, and `screen: [x, y]`.
 The world and screen positions are captured together during the last viewport paint.
+`edits` is `surface`, or `cage` while the Form's control cage is edited (`ui.set`
+`formsCage: true`, the panel's Edit: Cage): `vertices` and `edges` then give the control
+points and cage lines, whether or not the Form hides them.
 Commands can complete before that paint; poll until the released extrusion is inactive
 and the CAD display and context are settled before measuring a finished gesture. These
 positions describe the evaluated editing handles; CAD fitting has its own tolerance checks.
@@ -1422,7 +1447,6 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 
 - `accent` (retired: a `#rrggbb` is folded into the accent option of the theme in use as a Custom hue and vividness inside that theme's limits, `""` resets it; a theme that opted out or offers no Custom keeps its own colours; anything else is an error. Set the accent with `theme_options` instead: `{"theme_options": {"onyx": {"accent": 1}}}` picks a swatch by position, `{"accent": {"hue": 212, "vividness": 55}}` a Custom colour, and the reply's `theme_accent` is the resolved `#rrggbb`)
 - `angle_decimals`
-- `assembly_move_handles` (default true): explicit Assembly Move uses the permitted joint-motion handles; false keeps the previous Move panel.
 - `ask_import_options` (default true: ask for available file import options, including SVG placement when opening from the desktop File menu or its shortcut. False opens those files with their default import settings. Preferences → General → Dialogs, handle `prefs:ask_import_options`.)
 - `auto_operation` (default true: feature windows choose Join, New Body or Cut from what their material touches until one is picked; false: each keeps the operation it opens with, Extrude its own Join or Cut)
 - `background_image` (string, default empty: a picture's file, shown behind the model and covering the window from its centre; a photo stored turned by its EXIF orientation is shown upright, #19138).
@@ -1511,7 +1535,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `middle_double_click` (`home` (default), `fit`, `off`)
 - `msaa`
 - `my_library_folder` (default the `libraries` folder in SolidCraft's data folder; empty in the web app, which has no My Library): the folder new libraries are saved to, used right after the built-in library; a folder outside the caller's allowed folders is refused, #12982
-- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `touchpad`)
+- `nav` (`fusion`, `right-drag-orbit`, `solidworks`, `creo`, `catia`, `inventor`, `alias`, `maya`, `blender`, `tinkercad`, `openscad`, `freecad`, `freecad-gesture`, `touchpad`)
 - `nav_bridge_enabled` (default false) and `nav_bridge_port` (default 8765: a device's own app on this computer moves the view, [the navigation bridge](3d-mouse.md#device-apps-the-navigation-bridge))
 - `navigator_arrows` (default true: the custom view navigator has orbit and roll arrows around its body; also `view.navigator {arrows}`)
 - `navigator_fit` (default false: a view chosen on a view navigator also looks at the middle of the model from the one distance that fits its bounding sphere in the free part of the view, at `home_fit_size`; Home and an opened design use the same zoom and centre while it is on, so views chosen after them only turn; #10091)
@@ -1537,10 +1561,11 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `plugin_max_deadline_ms` (positive integer, default 30000): command plugins' guest compute deadline ceiling in milliseconds. Native host work does not consume guest time. Importers use the greater of this value and 600000 ms. This ceiling does not change a manifest's request or approve its content.
 - `plugin_max_fuel` (positive integer, default 100000000000): plugin fuel ceiling; the package must also request its budget and receive content approval.
 - `plugin_max_host_calls` (positive integer, default 256): command plugins' host-call ceiling; importers keep their separate fixed host-import count. This ceiling does not increase a manifest's request.
-- `plugin_max_memory_mib` (integer 1…4096, default 128): plugin memory ceiling in MiB, subject to memory approved for an exact package at install. Plugin ceilings persist as user preferences, never design data. The guest time, fuel and host-call fields accept exact integers through `u64::MAX`; `ui.prefs` validates all supplied values before applying changes. See [host ceilings](plugin-runtime.md#change-the-host-ceilings-without-rebuilding).
+- `plugin_max_memory_mib` (integer 1…4096, default 128): plugin memory ceiling in MiB, subject to memory approved for an exact package at install. Plugin ceilings persist as user preferences, never design data. The guest time, fuel and host-call fields accept exact integers through `u64::MAX`; `ui.prefs` checks each supplied value before applying it. See [host ceilings](plugin-runtime.md#change-the-host-ceilings-without-rebuilding).
 - `preview_reselect_modifier` (`primary_at_least` (default: Command on macOS or Control elsewhere, with extra modifiers allowed), `control` (physical Control alone), `primary` (Command on macOS or Control elsewhere, alone), `alt`, `shift`, or `disabled`: temporarily hide the feature preview for geometry reselect; see Preview Reselect Modifier below)
 - `print_face_highlight` (0…1, default 0.2: how strongly a print face is tinted and outlined in the view, #8429; 0 draws no highlight)
-- `quick_measure` (default false: the selection's length, area or distance in the view's bottom right corner, the rect `measure:quick`; #7000)
+- `quick_measure` (default false) shows measurements for the selection in the bottom right corner of the view (`measure:quick`). `view.quick_measure {"on":true}` enables it, `{"on":false}` disables it and `{}` toggles it. The Measure checkbox (`measure:quick_measure`) and Display menu (`view:quick_measure`) share the same preference.
+- `radial_tools`: custom context-ring tools as `{model: [id, ...], sketch: [id, ...]}`. Missing or null lists use the shipped tools. Each ring keeps up to eight distinct known tools clockwise from the top; an empty list removes them all. Mouse gesture lists are separate.
 - `region_pick_takes_holes` (default false: a click inside a closed profile for the Entities of Sketch Transform, Move/Copy, Scale, Mirror and the sketch patterns picks the curves of its outline, and a shape inside it is picked by a click inside that shape, #14496; true also picks the curves of its holes, as before)
 - `remember_stand_up` (default true: reuse the stand-up or Leave it answer per SHA-256 of the original file bytes, at most 500 answers with oldest-first eviction; false restores asking on every open)
 - `remember_toolbar_tab` (default true: each design tab comes back on the toolbar tab it showed when it was left, with its contextual tab and the tab a sketch returns to, also when `keep_work_on_tab_switch` is off; a new design starts on MODEL, and a tab no longer shown falls back as usual; false: a switch shows MODEL unless `keep_work_on_tab_switch` keeps the tab, as before)
@@ -1585,7 +1610,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `space_mouse_sketch_orbit` (default false: the 3D mouse and navigation bridge pan and zoom a sketch seen square on and turn it only after the view is tilted; true lets them turn it too, as the mouse can)
 - `stand_up_unknown` (`note` (default: a file whose header names no program known to save Y up and whose bodies seem to lie on their back (their flat area across Y outweighs their flat area facing down Z) gets a small note over the view, "Did this part open the wrong way up?", with Stand it up and Don't ask again as the handles `stand_up:stand` and `stand_up:never`, and its close (×) as `toast:stand_up:close` (also `stand_up:dismiss`); it goes by itself after 10 seconds and never blocks input), `ask` (the "Stand this part up?" dialog for every file from another program, SolidWorks too, without looking at how it rests, as before #7717), `off` (no offer); otherwise a SolidWorks file gets the dialog, or the note when its bodies clearly stand on Z already)
 - `status_bar` (default false: a thin bar along the window's bottom edge, below History, handle `status:bar`: what is being edited (`status:editing`), the open sketch's state in its colour (`status:sketch`) and the design's units (`status:units`, a click opens the Units menu, whose rows run `document.units`); the sketch's state then leaves the view's top-left corner, #7243)
-- `step_values` (default false: Up/Down step a focused plain-number value field, and the wheel steps a focused or hovered plain-number value field)
+- `step_values` (default false: Up/Down step a focused plain-number value field, and the wheel steps the number under the pointer subject to `wheel_focused_only`)
 - `tab_double_click_renames` (default true: a double-click on the selected design's tab edits its name in the tab, handle `tab:rename`; Enter or a click elsewhere keeps the name through `component.rename` with `component: 0`, Esc cancels, and a name left as it was or blank changes nothing. A double-click on a view's sub-tab (`tab:view:<n>`) shows the view and edits its name in the sub-tab the same way, as the view's Rename row and F2 do, kept through `tab.view.rename`; false: a double-click on a tab maximizes the window, as the bar's empty space does, and one on a sub-tab only shows the view, as before; either way a tab's right-click menu offers Rename, handle `tab_menu:ui.renameTab`, which shows that design and edits its name the same way)
 - `theme` (`dark`, `light`, `system` or a theme file's id: a built-in one such as `gruvbox-dark`, or an imported one; the reply's `theme_ids` lists them)
 - `theme_export: true` (the reply's `theme_file` is the active theme, including a followed file; themes with options retain their authored definitions, defaults and overlays, while older themes keep the complete snapshot shape; saved option values are excluded; see [colour themes](book/src/guide/window-reference.md#colour-themes))
@@ -1609,6 +1634,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `verify_opened_designs` (default false: opening a design verifies its signature and reports it, `doc.open {verify: true}`; off: opening does not read every payload again, and `file.verify` checks on request)
 - `view_confirm_corner` (default false: while a dialog or a sketch is open, a check and a cross at the view's top right, handles `view:confirm:ok` and `view:confirm:cancel`, do what the dialog's OK and Cancel do, or Finish Sketch and Cancel Sketch; the axis view or cube moves down below them, #6709)
 - `viewport_theme` (`theme` (default: the theme's own), `light`, `dark`: the 3D view in the Light or Dark theme's colours whatever the window uses, #4146)
+- `wheel_focused_only` (default false). With `step_values` enabled, set this to true to require keyboard focus and the pointer over the same field.
 - `wheel_zoom_speed` (0.25 to 4, default 1: how far each wheel step zooms; the 3D mouse keeps its own speed)
 - `window_system` (Linux: `auto` (default: XWayland whenever there is an X display, native Wayland on niri and Hyprland), `wayland`, `x11`; saved in `graphics.json`, applies at the next start; `SOLIDCRAFT_WAYLAND` overrides it)
 - `windows_smooth_window_drag` (Windows only, default false: true draws nothing while the window is dragged by its title bar, so the window follows the pointer smoothly; animations and progress pause and the picture catches up when the drag ends; false keeps drawing during the drag, every move step rendering a frame, as the window moved before; applies at once; on other systems it is not listed and setting it is an error)

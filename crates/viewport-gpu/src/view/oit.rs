@@ -10,7 +10,7 @@
 
 use super::{
     SEE_THROUGH_BIAS, TriSource, color_layout, depth_bias, depth_compare, face_push, instance_layout, planned_layout, push_options, shared_layout,
-    split_push, tri_layout,
+    slope_gain, split_push, tri_layout, with_slope_gain,
 };
 
 /// The accumulated colour (premultiplied, weighted) and alpha.
@@ -109,7 +109,7 @@ impl Pipelines {
             depth_write_enabled: Some(false),
             depth_compare: Some(depth_compare(reversed, wgpu::CompareFunction::LessEqual)),
             stencil: Default::default(),
-            bias: depth_bias(reversed, SEE_THROUGH_BIAS),
+            bias: depth_bias(reversed, with_slope_gain(SEE_THROUGH_BIAS, slope_gain(device.adapter_info().backend))),
         }));
         let push = face_push(push);
         let pipeline = |label: &str, source: TriSource| {

@@ -324,7 +324,7 @@ pub(crate) fn run_option(app: &mut crate::SolveApp, id: &str, params: serde_json
                     };
                     app.set_status(message, false);
                 }
-                Err(reason) => app.set_status(reason, true),
+                Err(reason) => app.report_layout_error(id, &reason),
             }
         }
         _ => {}

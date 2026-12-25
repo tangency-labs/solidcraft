@@ -269,6 +269,16 @@ impl EdgeLines {
         EdgeLines(lines)
     }
 
+    /// The bytes these polylines hold on the heap, by capacity: for a cache with a byte budget,
+    /// as a mesh's `heap_bytes` is.
+    #[must_use]
+    pub fn heap_bytes(&self) -> usize {
+        let list = |bytes: usize, item: usize| bytes.saturating_mul(item);
+        self.0.iter().fold(list(self.0.capacity(), std::mem::size_of::<(usize, Vec<Vec3>)>()), |n, (_, pts)| {
+            n.saturating_add(list(pts.capacity(), std::mem::size_of::<Vec3>()))
+        })
+    }
+
     /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
     /// `p` is not a finite point.
     #[must_use]
@@ -353,4 +363,17 @@ pub struct RimCircle {
     pub axis: cad_geom::UnitVec3,
     /// The circle's radius (mm).
     pub radius: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The heap edge polylines hold: the list of edges by its capacity, and each polyline's points.
+    #[test]
+    fn edge_lines_heap_bytes_counts_the_list_and_every_polyline() {
+        let lines = EdgeLines::new(vec![(0, vec![Vec3::ZERO, Vec3::X]), (3, vec![Vec3::Y])]);
+        assert_eq!(lines.heap_bytes(), 2 * size_of::<(usize, Vec<Vec3>)>() + 3 * size_of::<Vec3>());
+        assert_eq!(EdgeLines::default().heap_bytes(), 0);
+    }
 }

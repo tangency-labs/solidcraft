@@ -528,10 +528,11 @@ fn export_owned_bodies<'a>(
         if let Some(turn) = turn {
             offset = solidcraft_doc::mat_mul(&turn, &offset);
         }
+        let base = body.exchange_body().map_err(|e| EngineError::Other(format!("split: {e}")))?;
         let local = if solidcraft_doc::is_identity(&offset) {
-            body.body.clone()
+            base.into_owned()
         } else {
-            solidcraft_kernel::place_matrix(&body.body, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
+            solidcraft_kernel::place_matrix(&base, offset).map_err(|e| EngineError::Other(format!("split: {e}")))?
         };
         let color = source.doc.body_color(body);
         locals.push((bname.clone(), local, color));

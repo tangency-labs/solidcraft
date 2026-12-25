@@ -412,12 +412,25 @@ struct Turn {
     replied: bool,
     edit_requested: bool,
     label: String,
+    /// What was asked, for the design's notes (#33142): the user's own words, cut to what an entry
+    /// keeps ([`typed_request`], carried with the message: [`Outgoing`], [`Pending::request`]).
+    request: String,
+    /// The features and user parameters the agent's own requests changed in this turn (by id, by
+    /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
+    made_features: HashSet<u64>,
+    made_params: HashSet<String>,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
     /// The first running step from this turn's latest plan update.
     current_stage: Option<String>,
 }
+
+/// A message on its way to the agent: the prompt (quotes written out, the selection after the
+/// words), whether the view goes with it, its place in the conversation, its files, and what the
+/// user asked as typed, for the design's notes (#33142). The request travels with the message, so a
+/// note never reads it back from a conversation item that may have gone or been replaced.
+type Outgoing = (String, bool, Option<usize>, Vec<attach::Attachment>, String);
 
 /// A message typed while the agent works: shown in the transcript as "Queued" until it is sent.
 #[derive(Clone, Debug, PartialEq)]
@@ -429,6 +442,10 @@ pub struct Pending {
     pub files: Vec<attach::Attachment>,
     /// Quoted passages from Assistant replies referenced by quote pills in `text`.
     pub quotes: Vec<QuotePill>,
+    /// What the user asked, for the design's notes, when `text` is already the prompt sent to the
+    /// agent (a message moved here from the startup queue); `None`: `text` itself, without its quote
+    /// pills ([`typed_request`]).
+    pub request: Option<String>,
 }
 
 impl Pending {
@@ -552,6 +569,9 @@ struct ManualEdits {
     to: Option<String>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_CONVERSATION_SCROLL_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 #[derive(Default)]
 pub struct AgentChat {
     /// The panel is shown (View menu, the application bar's chat button, Ctrl+Shift+A).
@@ -596,6 +616,9 @@ pub struct AgentChat {
     pub(crate) link_hover: entity_links::LinkViewportHover,
     /// Cached index of linkable entities in the active design and open tabs.
     entity_index_cache: entity_links::EntityIndexCache,
+    /// Per-block layout heights, off-screen focus/selection tracking, and scroll targets (#chatscroll).
+    #[cfg(not(target_arch = "wasm32"))]
+    transcript_cache: panel::TranscriptLayoutCache,
     /// What was lit last, and for which entries in which design (a hash): the pointer resting on a
     /// pill asks every frame.
     lit_cache: Option<(u64, Vec<solidcraft_engine::Sel>)>,
@@ -623,9 +646,9 @@ pub struct AgentChat {
     input_chars: usize,
     auth: Vec<acp::AuthMethod>,
     auth_status: Option<String>,
-    /// A message typed before the agent was ready: its text, whether the view goes with it, its
-    /// place in the conversation, and its files.
-    queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// A message typed before the agent was ready: its prompt, whether the view goes with it, its
+    /// place in the conversation, its files and the request as typed ([`Outgoing`]).
+    queued: Option<Outgoing>,
     /// Messages typed while the agent works, in order. They go as one prompt when the turn ends
     /// (or at once with Send now); after Stop they wait for Send.
     pub pending: Vec<Pending>,
@@ -665,10 +688,10 @@ pub struct AgentChat {
     /// Select All (Ctrl+A) in the transcript took the whole conversation (#10676).
     all_selected: bool,
     /// The last message sent, kept to send again after a sign-in (its files too).
-    last: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    last: Option<Outgoing>,
     /// The task of a turn the agent could not finish (the provider's usage limit, or any other
     /// error): it waits to be continued, with its files, when the agent can work again (#16318).
-    unfinished: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    unfinished: Option<Outgoing>,
     /// Files for the next message (pictures, text files, imported parts), shown as chips.
     pub(crate) attachments: Vec<attach::Attachment>,
     /// Pictures pasted so far, to name the next one.
@@ -773,6 +796,14 @@ pub struct AgentChat {
     pending_model_probes: Vec<agents::Entry>,
     #[cfg(not(target_arch = "wasm32"))]
     active_model_probe: Option<ModelProbe>,
+    /// Stable per-conversation scroll owner and last `ScrollArea` state, carried with `AgentChat`
+    /// across tab swaps so switching design tabs never resets or rewinds scroll (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    conversation_scroll_id: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) scroll_state: Option<egui::scroll_area::State>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) last_scroll_area_id: Option<egui::Id>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -794,6 +825,25 @@ impl Drop for AgentChat {
 
 /// What the chat panel asks of the conversation while drawing, from the chat's own state.
 impl AgentChat {
+    /// Stable per-conversation identity for syncing `ScrollArea` state across tab hosts (#28309).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn ensure_conversation_scroll_id(&mut self) -> u64 {
+        if self.conversation_scroll_id == 0 {
+            self.conversation_scroll_id = NEXT_CONVERSATION_SCROLL_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.conversation_scroll_id
+    }
+
+    /// Forget saved transcript scroll state when starting a fresh conversation (#28309).
+    pub(crate) fn reset_scroll(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.conversation_scroll_id = 0;
+            self.scroll_state = None;
+            self.last_scroll_area_id = None;
+        }
+    }
+
     /// New chat would lose something: a turn running, queued messages or attached files.
     pub fn new_chat_needs_confirm(&self) -> bool {
         self.state() == State::Busy || !self.pending.is_empty() || self.files() > 0
@@ -806,25 +856,43 @@ impl AgentChat {
 
     /// The providers the models come from, with how many each, when there are two or more.
     pub fn model_providers(&self) -> Vec<(String, usize)> {
-        providers_of(&self.models)
+        self.model_providers_filtered(&[])
+    }
+
+    /// [`AgentChat::model_providers`] restricted to `allowed` when non-empty.
+    pub fn model_providers_filtered(&self, allowed: &[String]) -> Vec<(String, usize)> {
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
+        providers_of(&models)
     }
 
     /// The provider whose models the picker opens on: the chosen one, else the current model's, else the first.
     pub fn shown_provider(&self) -> Option<String> {
-        let providers = self.model_providers();
+        self.shown_provider_filtered(&[])
+    }
+
+    /// [`AgentChat::shown_provider`] restricted to `allowed` when non-empty.
+    pub fn shown_provider_filtered(&self, allowed: &[String]) -> Option<String> {
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
+        let providers = providers_of(&models);
         if let Some(p) = &self.model_provider
             && providers.iter().any(|(n, _)| n == p)
         {
             return Some(p.clone());
         }
-        let current = self.models.iter().find(|m| m.id == self.model).map(provider_of);
+        let current = models.iter().find(|m| m.id == self.model).map(provider_of);
         current.filter(|p| providers.iter().any(|(n, _)| n == p)).or_else(|| providers.first().map(|(n, _)| n.clone()))
     }
 
     /// Every model with its label, provider group and tip, as the picker lists them.
     pub fn grouped_models(&self) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
-        let rows = model_rows(&self.models);
-        self.models.iter().cloned().zip(rows).map(|(m, (label, group, tip))| (m, label, group, tip)).collect()
+        self.grouped_models_filtered(&[])
+    }
+
+    /// [`AgentChat::grouped_models`] restricted to `allowed` when non-empty.
+    pub fn grouped_models_filtered(&self, allowed: &[String]) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
+        let models = filter_visible_models(&self.models, allowed, self.custom_models_accepted());
+        let rows = model_rows(&models);
+        models.into_iter().zip(rows).map(|(m, (label, group, tip))| (m, label, group, tip)).collect()
     }
 
     /// The running agent takes a model typed in rather than picked from its list.
@@ -1096,7 +1164,7 @@ impl AgentChat {
     }
     #[cfg(test)]
     pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
-        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);
+        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None, None);
     }
     #[cfg(test)]
     pub(crate) fn is_stopped(&self) -> bool {
@@ -1119,6 +1187,8 @@ impl AgentChat {
     fn remove_item(&mut self, at: usize) {
         if at < self.items.len() {
             self.items.remove(at);
+            #[cfg(not(target_arch = "wasm32"))]
+            self.transcript_cache.invalidate_from(self.evicted_items + at as u64);
         }
         if at < self.times.len() {
             self.times.remove(at);
@@ -1354,8 +1424,8 @@ impl AgentChat {
                 }
                 // Arguments too large to show or read are left with the agent.
                 let input = input.filter(|v| serde_json::to_string(v).is_ok_and(|s| s.len() <= MAX_TOOL_INPUT));
-                let existing = self.items.iter_mut().rev().find(|i| matches!(i, Item::Tool { id: x, .. } if *x == id));
-                if let Some(Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. }) = existing {
+                let existing = self.items.iter_mut().enumerate().rev().find(|(_, i)| matches!(i, Item::Tool { id: x, .. } if *x == id));
+                if let Some((idx, Item::Tool { title: t, kind: k, status: s, input: i, output: o, .. })) = existing {
                     if let Some(v) = title {
                         *t = v;
                     }
@@ -1365,12 +1435,19 @@ impl AgentChat {
                     if status.is_some() {
                         *s = status;
                     }
+                    let payload_changed = input.is_some() || output.is_some();
                     if input.is_some() {
                         *i = input;
                     }
                     if output.is_some() {
                         *o = output;
                     }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if payload_changed {
+                        self.transcript_cache.bump_tool_payload(self.evicted_items + idx as u64);
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    let _ = (idx, payload_changed);
                 } else {
                     self.push(Item::Tool { id, title: title.unwrap_or_default(), kind: kind.unwrap_or_default(), status, input, output });
                 }
@@ -1809,7 +1886,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -2247,19 +2324,21 @@ pub(crate) fn with_tool_request<T>(
         .turn
         .as_ref()
         .filter(|_| own)
-        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone()));
+        .map(|t| (app.session.doc.clone(), app.session.document_id.clone(), t.start.clone(), t.start_undo.clone(), t.target_tab));
     let previous_turn = std::mem::replace(&mut app.agent_chat.active_tool_turn, any_turn);
     let previous = std::mem::replace(&mut app.agent_chat.following_document, own);
     let result = run(app);
     app.agent_chat.following_document = previous;
     app.agent_chat.active_tool_turn = previous_turn;
-    if let Some((doc, document, start, start_undo)) = before
+    if let Some((doc, document, start, start_undo, target_tab)) = before
         && let Some(turn) = app.agent_chat.turn.as_mut()
         && active.is_some_and(|active| Arc::ptr_eq(active, &turn.active))
     {
         if Arc::ptr_eq(&doc, &app.session.doc) {
-            turn.start = start;
-            turn.start_undo = start_undo;
+            if turn.target_tab == target_tab {
+                turn.start = start;
+                turn.start_undo = start_undo;
+            }
         } else if document == app.session.document_id {
             record_feature_changes(turn, &document, &doc, &app.session.doc);
         } else if !turn.start.same(&start)
@@ -2499,12 +2578,13 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     chat.unfinished = None;
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
-    if let Some((text, image, at, files)) = chat.queued.take() {
+    if let Some((text, image, at, files, request)) = chat.queued.take() {
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
-        // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new() });
+        // The text already carries the selection and quotes, so there is no context to show again;
+        // what the user asked stays as typed.
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request) });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3073,17 +3153,18 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files, quotes });
+        chat.pending.push(Pending { text, image, context, files, quotes, request: None });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files, quotes });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None });
         send_queue(app, ctx, false);
         return;
     }
-    submit(app, ctx, text, image, context, files, quotes, false);
+    let request = typed_request(&text);
+    submit(app, ctx, text, image, context, files, quotes, request, false);
 }
 
 /// Put `text` in the conversation and send it with its files (`interrupted`: the agent is told it
@@ -3097,6 +3178,7 @@ fn submit(
     context: Context,
     files: Vec<attach::Attachment>,
     quotes: Vec<QuotePill>,
+    request: String,
     interrupted: bool,
 ) {
     // Attached pictures show as thumbnails with the viewer, as the view's picture does; the other
@@ -3124,9 +3206,9 @@ fn submit(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
-        State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
+        State::Ready => start_turn_with(app, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE)),
         s => {
-            app.agent_chat.queued = Some((text, image, at, files));
+            app.agent_chat.queued = Some((text, image, at, files, request));
             #[cfg(not(target_arch = "wasm32"))]
             if !s.running() {
                 connect(app, ctx);
@@ -3151,6 +3233,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let mut context = Context::default();
     let mut quotes = Vec::new();
     let mut texts = Vec::new();
+    let mut requests = Vec::new();
     for p in all {
         // Each message's pills and quotes are numbered from 1: the later ones follow the earlier ones' numbers.
         let by = context.last_group();
@@ -3160,11 +3243,16 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
         for q in p.quotes {
             quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
         }
+        let request = p.request.unwrap_or_else(|| typed_request(&p.text));
+        if !request.is_empty() {
+            requests.push(request);
+        }
         if !p.text.trim().is_empty() {
             let shifted = pills::shift(&p.text, by);
             texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
+    let request = typed_request(&requests.join("\n\n"));
     // One message carries at most MAX_FILES files (MAX_ON_MESSAGE to a coding agent, of which the
     // contents of MAX_FILES go with it); the rest are named, not sent.
     let (files, left) = within_caps(files, max);
@@ -3174,7 +3262,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
-    submit(app, ctx, text, image, context, files, quotes, interrupted);
+    submit(app, ctx, text, image, context, files, quotes, request, interrupted);
 }
 
 /// The files that fit on one message, in order, and the names of those that don't: past `max` in
@@ -3214,13 +3302,13 @@ pub fn continue_task(app: &mut SolveApp) {
     if app.agent_chat.state() != State::Ready {
         return;
     }
-    let Some((text, image, at, files)) = app.agent_chat.unfinished.take() else {
+    let Some((text, image, at, files, request)) = app.agent_chat.unfinished.take() else {
         return;
     };
     // The task's place in the conversation is where its picture is kept: it is only still there
     // when the conversation has not changed since.
     let at = at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
-    start_turn_with(app, text, image, at, files, Some(CONTINUE_NOTE));
+    start_turn_with(app, text, image, at, files, Some(request), Some(CONTINUE_NOTE));
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
 /// fresh session with the selected agent; the agent and its mode stay, the design's undo
@@ -3255,6 +3343,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.export_tools = None;
     }
     chat.items.clear();
+    chat.reset_scroll();
     chat.evicted_items = 0;
     chat.model_changes_shown = None;
     chat.all_selected = false;
@@ -3277,6 +3366,8 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.ended = None;
     chat.seen = None;
     chat.seen_design = None;
+    #[cfg(not(target_arch = "wasm32"))]
+    chat.transcript_cache.clear();
     chat.discard_end |= running;
     chat.model_revert = None;
     #[cfg(not(target_arch = "wasm32"))]
@@ -3292,7 +3383,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
@@ -3302,6 +3393,41 @@ pub fn new_chat(app: &mut SolveApp) {
         }
     }
     chat.clear_config();
+}
+
+/// Add the folders an Assistant request may use to its `allow_paths`: the chat's own working
+/// folder `work`, where the agent works and saves (#34299), and the folders configured in
+/// Assistant preferences (`agent_allowed_paths`, #20326). A request without folders of its own
+/// gets just these; one from the bridged MCP server keeps its own (recovery and scratch folders)
+/// as well. Nothing else is added.
+fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[String]) {
+    let Some(o) = params.as_object_mut() else { return };
+    let mut add = vec![json!(work.to_string_lossy())];
+    add.extend(configured_allow_paths(allowed).iter().map(|p| json!(p.to_string_lossy())));
+    let has_allow_paths = o.contains_key("allow_paths");
+    match o.get_mut("allow_paths").and_then(Value::as_array_mut) {
+        Some(arr) => {
+            for path in add {
+                if !arr.contains(&path) {
+                    arr.push(path);
+                }
+            }
+        }
+        // Not a list (or missing): a malformed one is left for the scope check to refuse.
+        None if !has_allow_paths => {
+            o.insert("allow_paths".into(), Value::Array(add));
+        }
+        None => {}
+    }
+}
+
+/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
+/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
+/// folders configured in Assistant preferences (#20326).
+fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    let work = working_dir();
+    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
+    std::iter::once(work).chain(configured).collect()
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).
@@ -3344,21 +3470,34 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool)
     }
 }
 
+/// A message whose text is the user's words, as tests send it.
+#[cfg(test)]
 fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>) {
-    start_turn_with(app, text, image, at, files, None);
+    start_turn_with(app, text, image, at, files, None, None);
 }
 
 /// Start a message; `note` goes before the text for the agent, not into the conversation, and so
 /// does what changed in the design since the agent's last turn ([`changed_note`]). The
 /// files are named after the text (text files in full), and pictures go as images to an agent
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
-fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
+/// `request`: what the user asked, for the design's notes, when `text` is not just that (`None`:
+/// `text` is the user's words).
+#[allow(clippy::too_many_arguments)]
+fn start_turn_with(
+    app: &mut SolveApp,
+    text: String,
+    image: bool,
+    at: Option<usize>,
+    files: Vec<attach::Attachment>,
+    request: Option<String>,
+    note: Option<&str>,
+) {
     if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
         sync_chat_instructions(&mut app.agent_chat, &instructions);
     }
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
     let target_tab = Some(app.docs.active_tab());
-    start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, note, view_png);
+    start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, request, note, view_png);
 }
 
 fn sync_chat_instructions(chat: &mut AgentChat, instructions: &str) {
@@ -3393,6 +3532,7 @@ fn start_turn_with_on(
     image: bool,
     at: Option<usize>,
     files: Vec<attach::Attachment>,
+    request: Option<String>,
     note: Option<&str>,
     view_png: Option<Result<Vec<u8>, String>>,
 ) {
@@ -3432,6 +3572,7 @@ fn start_turn_with_on(
     // The undo step is named after the message, or its first file when it has no words.
     let first_line = text.lines().find(|l| !l.trim().is_empty()).or_else(|| files.first().map(|f| f.name.as_str())).unwrap_or("");
     let label: String = first_line.chars().take(48).collect();
+    let request = request.unwrap_or_else(|| typed_request(&text));
     chat.turn_warning = None;
     let now = crate::now_ms();
     chat.turn = Some(Turn {
@@ -3449,11 +3590,14 @@ fn start_turn_with_on(
         tool_called: false,
         replied: false,
         edit_requested: requests_edit(&text),
+        request: request.clone(),
+        made_features: HashSet::new(),
+        made_params: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
     });
-    chat.last = Some((text, image, at, files));
+    chat.last = Some((text, image, at, files, request));
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
@@ -3463,6 +3607,14 @@ fn start_turn_with_on(
     if let Some(b) = chat.backend.as_mut() {
         b.prompt(&parts);
     }
+}
+
+/// What the user asked in `text` as typed in the message box, for the design's notes (#33142): its
+/// quote pills left out (the agent gets the quoted passages written out, and the selection after the
+/// words, which are not what was asked), trimmed and cut to what an entry keeps.
+fn typed_request(text: &str) -> String {
+    let typed = pills::quote_spans(text).iter().rev().fold(text.to_owned(), |t, span| pills::remove(&t, span.start, span.end));
+    typed.trim().chars().take(solidcraft_engine::doc::design_notes::MAX_REQUEST_CHARS + 1).collect()
 }
 
 /// Add a file to the next message. A picture or text file is read and kept (see [`attach`]); a CAD
@@ -3854,7 +4006,7 @@ fn requires_foreground_in_shared_session(req: &ControlRequest) -> bool {
     };
     let id = solidcraft_engine::find_command(cmd).map_or(cmd, |spec| spec.id);
     match id {
-        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" => true,
+        "document.activate" | "view.next_tab" | "view.previous_tab" | "doc.open" | "file.import" => true,
         "file.new" => req.params.get("params").and_then(|p| p.get("new_tab")).and_then(Value::as_bool) == Some(true),
         _ => false,
     }
@@ -3944,6 +4096,7 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     let Some(turn) = chat.turn.take() else { return };
     turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
     let steps = merge_turn(&mut session.undo, &turn);
+    record_design_note(&chat.agent, session, &turn);
     // A turn the agent never answered (a sign-in, an error before its reply) showed it nothing.
     if turn.replied || turn.tool_called || turn.requests > 0 {
         chat.seen = Some(Revision::of(&session.doc));
@@ -3976,23 +4129,69 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     }
 }
 
+/// With the design's notes on (`design_notes.record`, #33142), keep one entry for a turn whose
+/// agent changed features or parameters: when it ended, the agent, the request and what changed
+/// from the turn's start to now, by id, of what the agent's own requests changed (an edit the user
+/// made by hand meanwhile is left out unless the agent changed the same thing).
+///
+/// The entry is added after the turn's steps, with no step of its own. When they were merged into
+/// one, that step's design is the one from before the turn, so undoing it takes the entry away too.
+/// When they were not (the turn changed the model and a drawing, whose steps undo in their own
+/// part), undoing any of the turn's model steps brings back a design saved before the entry, so the
+/// entry goes with the first of them; undoing a drawing step keeps it, and an entry lists no drawing
+/// changes. An entry never stays to describe model changes that were undone.
+fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, turn: &Turn) {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    if !session.doc.design_notes.record || (turn.made_features.is_empty() && turn.made_params.is_empty()) {
+        return;
+    }
+    let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
+    let changes = DesignNote::changes(&before, &session.doc).only(&turn.made_features, &turn.made_params);
+    let at = crate::now_ms().max(0.0) as u64;
+    let note = DesignNote { at, agent: agent.to_owned(), request: turn.request.clone(), ..changes };
+    if let Some(note) = note.within_caps() {
+        session.doc_mut().design_notes.push(note);
+    }
+}
+
+/// The row that deletes the design's `count` saved notes, as the panel's menu shows it.
+pub(crate) fn delete_notes_label(count: usize) -> String {
+    tr!("ui.agent_chat_delete_notes", count = &count.to_string())
+}
+
+/// Delete the notes the open design keeps (`design_notes.clear`: one undo step, so nothing is asked
+/// first), and say that its file holds them until it is saved.
+pub(crate) fn delete_saved_notes(app: &mut SolveApp) {
+    match app.run("design_notes.clear", json!({})) {
+        Ok(_) => app.set_localized_status(tr!("ui.agent_chat_notes_deleted").to_string(), false),
+        Err(e) => app.agent_chat.notice(e, true),
+    }
+}
+
 /// Collect only the features written by this request. Human edits that happened while the
 /// command computed are already part of `before`, taken on the window thread at commit time.
-fn record_feature_changes(turn: &mut Turn, document: &str, before: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
+fn record_feature_changes(turn: &mut Turn, document: &str, before_doc: &solidcraft_engine::doc::Document, after: &solidcraft_engine::doc::Document) {
     let (recorded_document, features) = &mut turn.feature_changes;
     if recorded_document != document {
         recorded_document.clear();
         recorded_document.push_str(document);
         features.clear();
+        turn.made_features.clear();
+        turn.made_params.clear();
     }
-    let before: HashMap<_, _> = before.features.iter().map(|feature| (feature.id, feature)).collect();
+    let before: HashMap<_, _> = before_doc.features.iter().map(|feature| (feature.id, feature)).collect();
     let present: HashSet<_> = after.features.iter().map(|feature| feature.id).collect();
     features.retain(|id, _| present.contains(id));
     for feature in &after.features {
         if before.get(&feature.id).is_none_or(|old| *old != feature) {
             features.insert(feature.id, feature.clone());
+            turn.made_features.insert(feature.id);
         }
     }
+    // For the design's notes: the features it deleted too, and the user parameters it changed.
+    turn.made_features.extend(before.keys().filter(|id| !present.contains(*id)));
+    let made = solidcraft_engine::doc::design_notes::parameter_changes(before_doc, after);
+    turn.made_params.extend(made.into_iter().map(|p| p.name));
 }
 
 /// The card's model targets are still present and evaluated at the end of the message.
@@ -4190,7 +4389,8 @@ fn toggle_model_changes(app: &mut SolveApp, index: usize) {
 /// The requests the agent's tools sent through the chat's endpoint: each one passes the gate.
 fn pump_tools(app: &mut SolveApp) {
     if let Some(tab) = app.agent_chat.target_tab().filter(|tab| *tab != app.docs.current_tab()) {
-        let SolveApp { agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+        let SolveApp { session: shown, agent_chat, docs, preferences, policy, control_held, chat_jobs, .. } = app;
+        let shown_unsaved = has_unsaved_changes(shown);
         if let Some(slot) = docs.slot_for_tab_mut(tab) {
             pump_tools_for(
                 agent_chat,
@@ -4201,11 +4401,18 @@ fn pump_tools(app: &mut SolveApp) {
                 Some(control_held),
                 Some(&mut chat_jobs.held),
                 false,
+                Some(shown_unsaved),
             );
         }
         return;
     }
-    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true);
+    pump_tools_for(&mut app.agent_chat, &mut app.session, &app.preferences, &app.policy, &mut app.chat_jobs.held, None, None, true, None);
+}
+
+/// Whether putting another design in place of `session`'s loses work. An import not changed
+/// since it was opened is all in its file.
+fn has_unsaved_changes(session: &solidcraft_engine::Session) -> bool {
+    session.is_dirty() && !session.unchanged_import()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4218,6 +4425,8 @@ fn pump_tools_for(
     mut foreground_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     mut document_routed_held: Option<&mut std::collections::VecDeque<ControlRequest>>,
     foreground: bool,
+    // `None` while `session` is the design shown; else whether the one shown has unsaved changes.
+    shown_unsaved: Option<bool>,
 ) {
     let Some(rx) = chat.tools_rx.take() else { return };
     let configured = preferences.agent_chat_turn_limit;
@@ -4265,22 +4474,7 @@ fn pump_tools_for(
         // reaches files only through the app (`ControlRequest::app_only`).
         req.app_only = chat.running_kind != Some(agents::Kind::Acp);
         turn.requests += 1;
-        // Requests without folders of their own stay inside the chat's working folder; folders
-        // configured in Assistant preferences (`agent_allowed_paths`, #20326) apply as well.
-        if let Some(o) = req.params.as_object_mut() {
-            let extra: Vec<Value> = preferences.agent_allowed_paths.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(|s| json!(s)).collect();
-            if !o.contains_key("allow_paths") {
-                let mut paths = vec![json!(working_dir().to_string_lossy())];
-                paths.extend(extra);
-                o.insert("allow_paths".into(), Value::Array(paths));
-            } else if let Some(arr) = o.get_mut("allow_paths").and_then(Value::as_array_mut) {
-                for path in extra {
-                    if !arr.contains(&path) {
-                        arr.push(path);
-                    }
-                }
-            }
-        }
+        add_chat_folders(&mut req.params, &working_dir(), &preferences.agent_allowed_paths);
         // Explicit review is a held, in-app-only action. It does not inherit the
         // permission setting or an Always allow answer for a normal Hole.
         if review {
@@ -4303,11 +4497,16 @@ fn pump_tools_for(
         // An ACP agent has the machine already: it is asked nothing about files, plugin runs or
         // uploads. An endpoint's model, or an agent not known, is (`gate::Reach`).
         let reach = if chat.running_kind == Some(agents::Kind::Acp) { gate::Reach::OwnFiles } else { gate::Reach::AppOnly };
-        let judged = gate::request_as(&req.method, &req.params, undo_left, reach);
+        // A request that names its design replaces the one shown, if it replaces any.
+        let unsaved = match shown_unsaved {
+            Some(shown) if names_document(&req) => shown,
+            _ => has_unsaved_changes(session),
+        };
+        let judged = gate::request_on(&req.method, &req.params, undo_left, reach, unsaved);
         // A question the gate asks is covered only by answers for each command that asks it (a
         // batch's file steps by their own ids), never by an answer for some other batch.
         let (tool, always) = if matches!(judged, gate::Verdict::Ask(_)) {
-            let keys = gate::asking_keys_as(&req.method, &req.params, undo_left, reach);
+            let keys = gate::asking_keys_on(&req.method, &req.params, undo_left, reach, unsaved);
             let always = policy_mode.is_none() && keys.iter().all(|k| agents::always_allowed(preferences, &chat.running_id, k));
             (keys.join("\n"), always)
         } else {
@@ -4515,6 +4714,13 @@ fn poll_background_events(
         }
         if ready || (config_arrived && chat.state() == State::Ready) {
             apply_saved_model_on(chat, preferences);
+        } else if models_arrived && chat.config_options.is_none() && chat.state() == State::Ready {
+            let agent_id = chat.running_id.clone();
+            sync_visible_model_selection_on(chat, preferences, &agent_id);
+        }
+        if configured && !chat.config_pending && chat.state() == State::Ready {
+            let agent_id = chat.running_id.clone();
+            sync_visible_model_selection_on(chat, preferences, &agent_id);
         }
         if (ready || configured)
             && !chat.config_pending
@@ -4529,11 +4735,11 @@ fn poll_background_events(
         }
         if (ready || configured)
             && !chat.config_pending
-            && let Some((text, image, at, files)) = chat.queued.take()
+            && let Some((text, image, at, files, request)) = chat.queued.take()
         {
             let view_png =
                 image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-            start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
+            start_turn_with_on(chat, session, None, text, image, at, files, Some(request), None, view_png);
         }
     }
     turn_ended
@@ -4569,6 +4775,7 @@ fn after_turn_background(
     let mut context = Context::default();
     let mut quotes = Vec::new();
     let mut texts = Vec::new();
+    let mut requests = Vec::new();
     for p in all {
         let by = context.last_group();
         let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
@@ -4577,11 +4784,16 @@ fn after_turn_background(
         for q in p.quotes {
             quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
         }
+        let request = p.request.unwrap_or_else(|| typed_request(&p.text));
+        if !request.is_empty() {
+            requests.push(request);
+        }
         if !p.text.trim().is_empty() {
             let shifted = pills::shift(&p.text, by);
             texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
+    let request = typed_request(&requests.join("\n\n"));
     let (files, left) = within_caps(files, max);
     if !left.is_empty() {
         let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
@@ -4608,7 +4820,7 @@ fn after_turn_background(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+    start_turn_with_on(chat, session, None, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
@@ -4642,7 +4854,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 for (endpoint, models) in chat.models_cache.drain() {
                     agent_chat.models_cache.insert(endpoint, models);
                 }
-                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false);
+                pump_tools_for(&mut chat, session, preferences, policy, &mut chat_jobs.held, Some(control_held), None, false, None);
             } else if let Some(target_slot) = docs.slot_for_tab_mut(target) {
                 release_idle |= poll_background_events(
                     &mut chat,
@@ -4670,6 +4882,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                     Some(control_held),
                     Some(&mut chat_jobs.held),
                     false,
+                    Some(has_unsaved_changes(session)),
                 );
             }
             let target_busy = if target == current_tab {
@@ -4687,7 +4900,8 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             }
             continue;
         }
-        let SolveApp { docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+        let SolveApp { session: shown, docs, preferences, policy, agent_chat, control_held, chat_jobs, .. } = app;
+        let shown_unsaved = has_unsaved_changes(shown);
         let Some(slot) = docs.slot_mut(idx) else { continue };
         take_loaded_on(&mut slot.agent_chat, ctx);
         if poll_background_events(&mut slot.agent_chat, &mut slot.session, &slot.cam, preferences, policy, &entries, viewport_dark, show_grid) {
@@ -4709,6 +4923,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             (!preferences.agent_follow_opened_tabs).then_some(control_held),
             Some(&mut chat_jobs.held),
             false,
+            Some(shown_unsaved),
         );
         if slot.jobs.chat_jobs.has_chat_work() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -4818,6 +5033,13 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if ready || (config_arrived && app.agent_chat.state() == State::Ready) {
             apply_saved_model(app);
+        } else if models_arrived && app.agent_chat.config_options.is_none() && app.agent_chat.state() == State::Ready {
+            let agent_id = app.agent_chat.running_id.clone();
+            sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, &agent_id);
+        }
+        if configured && !app.agent_chat.config_pending && app.agent_chat.state() == State::Ready {
+            let agent_id = app.agent_chat.running_id.clone();
+            sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, &agent_id);
         }
         if (ready || configured)
             && !app.agent_chat.config_pending
@@ -4832,9 +5054,9 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if (ready || configured)
             && !app.agent_chat.config_pending
-            && let Some((text, image, at, files)) = app.agent_chat.queued.take()
+            && let Some((text, image, at, files, request)) = app.agent_chat.queued.take()
         {
-            start_turn(app, text, image, at, files);
+            start_turn_with(app, text, image, at, files, Some(request), None);
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).
@@ -4885,8 +5107,97 @@ pub fn set_model(app: &mut SolveApp, model: &str) {
     set_model_on(&mut app.agent_chat, &mut app.preferences, model);
 }
 
-fn is_model_option(option: &acp::ConfigOption) -> bool {
+pub(crate) fn is_model_option(option: &acp::ConfigOption) -> bool {
     option.category == "model" || option.id == "model"
+}
+
+/// Configured visible-model allowlist for `agent_id` (empty means show every model).
+pub(crate) fn visible_models_for<'a>(preferences: &'a crate::prefs::Prefs, agent_id: &str) -> &'a [String] {
+    preferences.agent_visible_models.get(agent_id).map_or(&[], Vec::as_slice)
+}
+
+/// Filter `models` to `allowed` when non-empty, appending synthetic entries for any custom allowlist
+/// IDs not returned by the agent when it takes typed model IDs (`custom`): otherwise picking one
+/// could only fail.
+pub(crate) fn filter_visible_models(models: &[acp::ModelInfo], allowed: &[String], custom: bool) -> Vec<acp::ModelInfo> {
+    if allowed.is_empty() {
+        return models.to_vec();
+    }
+    let mut out: Vec<acp::ModelInfo> = models.iter().filter(|m| allowed.iter().any(|id| id == &m.id)).cloned().collect();
+    if !custom {
+        return out;
+    }
+    for id in allowed {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.iter().any(|m| m.id == trimmed) {
+            out.push(acp::ModelInfo { id: trimmed.to_owned(), name: trimmed.to_owned(), description: String::new() });
+        }
+    }
+    out
+}
+
+/// Filter ACP `choices` to `allowed` when non-empty, appending synthetic choices for any custom
+/// allowlist IDs not listed by the agent when it takes typed model IDs (`custom`).
+pub(crate) fn filter_visible_config_choices(choices: &[acp::ConfigChoice], allowed: &[String], custom: bool) -> Vec<acp::ConfigChoice> {
+    if allowed.is_empty() {
+        return choices.to_vec();
+    }
+    let mut out: Vec<acp::ConfigChoice> = choices.iter().filter(|c| allowed.iter().any(|id| id == &c.value)).cloned().collect();
+    if !custom {
+        return out;
+    }
+    for id in allowed {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() && !out.iter().any(|c| c.value == trimmed) {
+            out.push(acp::ConfigChoice { value: trimmed.to_owned(), name: trimmed.to_owned(), description: String::new(), group: None });
+        }
+    }
+    out
+}
+
+fn first_allowed_model(chat: &AgentChat, allowed: &[String]) -> Option<String> {
+    allowed.iter().map(|id| id.trim()).find(|id| !id.is_empty() && chat.models.iter().any(|m| m.id == *id)).map(str::to_owned).or_else(|| {
+        chat.custom_models_accepted()
+            .then(|| allowed.iter().map(|id| id.trim()).find(|id| !id.is_empty() && model_id_valid(id)).map(str::to_owned))
+            .flatten()
+    })
+}
+
+fn select_model_or_custom_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
+    if chat.models.iter().any(|m| m.id == model) {
+        set_model_on(chat, preferences, model);
+        return;
+    }
+    if !model_id_valid(model) || !chat.custom_models_accepted() {
+        return;
+    }
+    if let Some(id) = chat.config_options.as_ref().and_then(|opts| opts.iter().find(|o| is_model_option(o)).map(|o| o.id.clone())) {
+        if set_config_option_checked_on(chat, &id, model, false) {
+            chat.typed_model = Some(model.to_string());
+        }
+        return;
+    }
+    send_model_on(chat, preferences, model);
+}
+
+/// Switch a running idle session whose active model is outside `agent_visible_models` onto the first
+/// allowed model so changing Preferences takes effect immediately in the Assistant header.
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+pub(crate) fn sync_visible_model_selection(app: &mut SolveApp, agent_id: &str) {
+    sync_visible_model_selection_on(&mut app.agent_chat, &mut app.preferences, agent_id);
+}
+
+fn sync_visible_model_selection_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, agent_id: &str) {
+    if !chat.state().running() || chat.running_id != agent_id || chat.state() == State::Busy || chat.config_pending {
+        return;
+    }
+    let allowed = visible_models_for(preferences, agent_id).to_vec();
+    if allowed.is_empty() || allowed.iter().any(|id| id.trim() == chat.model) {
+        return;
+    }
+    if let Some(next) = first_allowed_model(chat, &allowed) {
+        select_model_or_custom_on(chat, preferences, &next);
+    }
 }
 
 fn set_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs, model: &str) {
@@ -5163,9 +5474,21 @@ fn apply_saved_model(app: &mut SolveApp) {
 }
 
 fn apply_saved_model_on(chat: &mut AgentChat, preferences: &mut crate::prefs::Prefs) {
-    let Some(saved) = preferences.agent_models.get(&chat.running_id).cloned() else { return };
-    if saved != chat.model && chat.models.iter().any(|m| m.id == saved) {
-        set_model_on(chat, preferences, &saved);
+    let allowed = visible_models_for(preferences, &chat.running_id).to_vec();
+    if let Some(saved) = preferences.agent_models.get(&chat.running_id).cloned()
+        && (allowed.is_empty() || allowed.iter().any(|id| id.trim() == saved))
+        && (chat.models.iter().any(|m| m.id == saved) || (!allowed.is_empty() && chat.custom_models_accepted() && model_id_valid(&saved)))
+    {
+        if saved != chat.model {
+            select_model_or_custom_on(chat, preferences, &saved);
+        }
+        return;
+    }
+    if !allowed.is_empty()
+        && !allowed.iter().any(|id| id.trim() == chat.model)
+        && let Some(next) = first_allowed_model(chat, &allowed)
+    {
+        select_model_or_custom_on(chat, preferences, &next);
     }
 }
 
@@ -5252,7 +5575,8 @@ fn provider_of(m: &acp::ModelInfo) -> String {
 /// The providers of the agent's models in the order the agent lists them, each with how many
 /// models it serves. Empty when the models come from fewer than two providers: one list is enough.
 pub fn model_providers(app: &SolveApp) -> Vec<(String, usize)> {
-    app.agent_chat.model_providers()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.model_providers_filtered(allowed)
 }
 
 /// [`AgentChat::model_providers`] of a model list.
@@ -5274,21 +5598,26 @@ fn providers_of(models: &[acp::ModelInfo]) -> Vec<(String, usize)> {
 /// The provider whose models the header lists: the one picked while the agent still offers it,
 /// else the current model's, else the first. `None` when there is no provider picker.
 pub fn shown_provider(app: &SolveApp) -> Option<String> {
-    app.agent_chat.shown_provider()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.shown_provider_filtered(allowed)
 }
 
 /// The models the header's model picker lists, each with the name it shows: with a provider picker,
 /// the shown provider's models without the provider in front; otherwise every model as it is named.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn listed_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String)> {
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    let models = filter_visible_models(&app.agent_chat.models, allowed, app.agent_chat.custom_models_accepted());
     let Some(provider) = shown_provider(app) else {
-        return app.agent_chat.models.iter().map(|m| (m.clone(), m.name.clone())).collect();
+        return models.into_iter().map(|m| (m.clone(), m.name)).collect();
     };
-    app.agent_chat
-        .models
-        .iter()
+    models
+        .into_iter()
         .filter(|m| provider_of(m) == provider)
-        .map(|m| (m.clone(), model_provider(m).map_or_else(|| m.name.clone(), |(_, n)| n)))
+        .map(|m| {
+            let label = model_provider(&m).map_or_else(|| m.name.clone(), |(_, n)| n);
+            (m, label)
+        })
         .collect()
 }
 
@@ -5296,7 +5625,8 @@ pub fn listed_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String)> {
 /// ([`model_rows`]).
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub fn grouped_models(app: &SolveApp) -> Vec<(acp::ModelInfo, String, Option<String>, String)> {
-    app.agent_chat.grouped_models()
+    let allowed = visible_models_for(&app.preferences, &app.agent_chat.running_id);
+    app.agent_chat.grouped_models_filtered(allowed)
 }
 
 /// The provider whose group the header's model picker opens first (the control channel's

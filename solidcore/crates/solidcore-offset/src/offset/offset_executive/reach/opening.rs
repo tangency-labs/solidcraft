@@ -65,7 +65,8 @@ use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::nurbs::curve_enclosure::NurbsCurve;
 use crate::surface::surface::Surface;
-use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
+use crate::topology::edgeuse::{p1 as eu, p2 as eu2, p3 as eu3};
+use crate::topology::face::p2 as face2;
 use crate::topology::{edge, loopuse, vertex, Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "offset::offset_executive::reach::opening_crossing";
@@ -168,7 +169,8 @@ enum Strip {
 /// - the face's own seam (both its uses on the face) bounds nothing;
 /// - an edge that shares no vertex with `e` must be clear of it as a whole (a dome cut off
 ///   below the crossing, or split there into a second face, is not: the wall's offset would
-///   be mated to a surface whose face ends before the crossing);
+///   be mated to a surface whose face ends before the crossing; where the second face is open
+///   too and on the same surface, the two are joined before, `open_splits`);
 /// - an edge that starts on `e` is a side of the strip (a slot's round end between its two
 ///   flat faces): its other end must be clear, unless it is another piece of `e` that a seam
 ///   splits off it, with the same wall beyond. An edge on that wall that does not meet `e`
@@ -379,7 +381,7 @@ impl Section {
         if !(binormal.x.is_finite() && binormal.y.is_finite() && binormal.z.is_finite()) {
             return Ok(None);
         }
-        let Some(open) = crate::topology::face::p2::surface(b, face)? else {
+        let Some(open) = face2::surface(b, face)? else {
             return Ok(None);
         };
         let (Some(open), Some(moved)) = (
@@ -608,6 +610,66 @@ pub(in crate::offset) fn opening_crossing(
         Strip::Near(_) | Strip::Cut => Held::No,
     };
     Ok(Some(Crossing { reach, held }))
+}
+
+/// An edge where a wall of a shell runs smoothly into a face it keeps open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::offset) struct SmoothOpening {
+    /// The open face's use of the edge.
+    pub(in crate::offset) open_use: EdgeuseId,
+    /// The edge.
+    pub(in crate::offset) edge: EdgeId,
+    /// The open face.
+    pub(in crate::offset) open: FaceId,
+    /// The wall.
+    pub(in crate::offset) wall: FaceId,
+}
+
+/// The edges of `b` between a face of `open` and one outside it that is tangent to it there,
+/// within `tangency` degrees: each edge once, in the order of `open`.
+///
+/// # Errors
+///
+/// Those of the tangency test; [`crate::error::SolidError::NotFound`] for a dangling id.
+pub(in crate::offset) fn smooth_openings(
+    k: &Kernel,
+    b: &mut Brep,
+    open: &[FaceId],
+    tangency: f64,
+) -> Result<Vec<SmoothOpening>> {
+    let mut seen: BTreeSet<EdgeId> = BTreeSet::new();
+    let mut found = Vec::new();
+    for &face in open {
+        let (primary, mate) = face2::faceuses(b, face)?;
+        for faceuse in [primary, mate].into_iter().flatten() {
+            for lu in eu::faceuse_loopuses(b, faceuse, false, None)? {
+                for open_use in loopuse::edgeuses(b, lu, None, None)? {
+                    let Some(e) = eu::edge(b, open_use)? else {
+                        continue;
+                    };
+                    let wall = match eu::radial(b, open_use)? {
+                        Some(r) if r != open_use => eu::face(b, r)?,
+                        _ => None,
+                    };
+                    let Some(wall) = wall else {
+                        continue;
+                    };
+                    if wall == face || open.contains(&wall) || !seen.insert(e) {
+                        continue;
+                    }
+                    if eu2::is_tangent_sector(k, b, open_use, tangency, false, true)? {
+                        found.push(SmoothOpening {
+                            open_use,
+                            edge: e,
+                            open: face,
+                            wall,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
