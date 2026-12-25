@@ -395,11 +395,12 @@ fn left_to_the_kernel(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet
 /// exactly whether a point of them leans back past it (`kernel::normals_past`): the range is a
 /// bound, which can reach past the threshold where a round meets an upright wall (a boss's top
 /// round, from up to square to the pull: 90.37° on the kernel since d063c1be74). One with no such
-/// point has that threshold as the top of its range, still a proved bound. A cylinder or a torus
-/// the kernel can't settle either way has no proved range, so it's judged by the faces it rounds
-/// into ([`leans_back`]), as before its range was bounded. One with such a point, or a ball not
-/// settled, keeps its range, an undercut as before. Rounds are a Fillet's cylinders, tori and
-/// balls across the pull, not kept.
+/// point has that threshold as the top of its range, still a proved bound. A torus the kernel
+/// can't settle either way has no proved range, so it's judged by the faces it rounds into
+/// ([`leans_back`]), as before its range was bounded. One with such a point, or a cylinder or a
+/// ball not settled, keeps its range, an undercut as before: a cylinder's range is read from its
+/// own arc, so one past the threshold leans back (the piece of a full round the parting plane
+/// cuts). Rounds are a Fillet's cylinders, tori and balls across the pull, not kept.
 ///
 /// # Errors
 /// The kernel's that are passed on ([`passed_on`]: a stop among them); any other leaves the
@@ -435,7 +436,7 @@ fn rounds_proved_upright(body: &kernel::Body, facts: &mut [FaceFacts], pull: &Pu
                     f.normals = Some([lo.min(threshold), threshold]);
                 }
             }
-            NormalsPast::Unknown if matches!(f.shape, Shape::Cylinder | Shape::Torus) => f.normals = None,
+            NormalsPast::Unknown if f.shape == Shape::Torus => f.normals = None,
             _ => {}
         }
     }
