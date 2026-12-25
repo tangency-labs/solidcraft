@@ -289,6 +289,12 @@ fn an_mcp_tool_call_over_http_saves_into_the_data_folder() {
     assert_ne!(saved["isError"], true, "{saved}");
     assert!(s.data.join("served.sc").is_file());
 
+    // Hidden folders are out of an agent's reach, as they are out of the API's.
+    std::fs::create_dir(s.data.join(".git")).unwrap();
+    let hidden = tool(&s.addr, &session, "save", json!({"path": ".git/served.sc"}));
+    assert_eq!(hidden["isError"], true, "{hidden}");
+    assert!(!s.data.join(".git/served.sc").exists());
+
     // The browser's API sees it.
     let listed = authed(&s.addr, "GET", "/api/v1/files", &[], b"").json();
     assert_eq!(listed["files"][0]["path"], "served.sc", "{listed}");

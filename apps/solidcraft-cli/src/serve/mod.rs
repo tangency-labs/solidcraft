@@ -136,8 +136,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let param_check = crate::parse_param_check("serve", args)?;
     crate::install_renderer();
     // The data folder and this session's scratch folder (screenshots without a path); no
-    // recovery folder, no home folder, no `--allow-any-path`.
-    let scope = solidcraft_mcp::agent_scope_with(None, [store.root().to_path_buf()]);
+    // recovery folder, no home folder, no `--allow-any-path`, and no hidden files (`.git`, `.env`).
+    let scope = solidcraft_mcp::agent_scope_with(None, [store.root().to_path_buf()]).without_hidden();
     // Agents may name designs relative to the data folder.
     std::env::set_current_dir(store.root()).map_err(|e| format!("serve: {}: {e}", store.root().display()))?;
     let session_config =

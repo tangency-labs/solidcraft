@@ -253,7 +253,8 @@ The tools, their arguments and their results are those of docs/mcp.md, headless.
 - **Files.** Tool calls reach only the folder (and the server's private scratch folder, where
   `screenshot` without a `path` draws). It is `--allow-path FOLDER` plus `--require-allow-path`,
   with the same resolution: `..` and links that lead out are refused, and a new file must go into
-  a folder that exists. `--allow-any-path` does not exist here. The recovery folder is left out,
+  a folder that exists. Hidden files and folders (`.git`, `.env`) are out of reach here too.
+  `--allow-any-path` does not exist here. The recovery folder is left out,
   so the `doc.recovery_*` commands answer that it is out of reach.
 - **Plugins** are off unless the server was started with `--allow-plugins`: `plugin.*` commands
   are refused, through `execute`, `batch` and scripts alike, no plugin tools are listed, and no
