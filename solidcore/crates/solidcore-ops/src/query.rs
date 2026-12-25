@@ -23,6 +23,25 @@ pub struct OutlineStretch {
     pub whole: bool,
 }
 
+/// The largest circle that fits on a face ([`Query::face_narrower_than`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FaceWidth {
+    /// Its diameter (mm).
+    pub width: f64,
+    /// Its centre, on the face.
+    pub at: [f64; 3],
+}
+
+impl FaceWidth {
+    /// How long a strip as wide as this circle is with `area` mm² (mm): exact for a rectangle and
+    /// for a band round a cylinder. `None` where that is no length.
+    #[must_use]
+    pub fn length(&self, area: f64) -> Option<f64> {
+        let length = area / self.width;
+        length.is_finite().then_some(length)
+    }
+}
+
 /// A record ready for exact queries (see the module docs).
 #[derive(Debug)]
 pub struct Query<'a> {
@@ -144,6 +163,26 @@ impl<'a> Query<'a> {
         self.inner
             .edge_points(e, sag)
             .map(|v| v.into_iter().map(|(t, p)| (t, record_vec3(p))).collect())
+    }
+
+    /// How wide face `f` is where it is narrower than `limit` mm: the largest circle that fits on
+    /// it, measured straight through space ([`solidcore::eval::query::Query::face_narrower_than`],
+    /// where what is proved and what is searched is set out). `None` where a circle `limit` wide
+    /// fits.
+    ///
+    /// # Errors
+    /// [`crate::Error::Refused`] for a `limit` that is not finite and above 0, a face the record
+    /// does not have, or one whose surface or trims cannot be read.
+    pub fn face_narrower_than(&self, f: usize, limit: f64) -> crate::Result<Option<FaceWidth>> {
+        self.inner
+            .face_narrower_than(f, limit)
+            .map_err(crate::error::status)
+            .map(|w| {
+                w.map(|w| FaceWidth {
+                    width: w.width,
+                    at: [w.at.x, w.at.y, w.at.z],
+                })
+            })
     }
 
     /// The stretches of the body's edges on its outline seen along `view` (a unit vector toward

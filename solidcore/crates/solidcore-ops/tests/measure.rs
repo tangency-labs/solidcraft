@@ -468,6 +468,46 @@ fn a_box_edge_largest_gap_is_its_largest_sample() {
     assert!(b.edge_face_largest_gap(&order, 99, 0).is_err());
 }
 
+/// The sample of an edge furthest from a face is given where it is past the limit, with the point
+/// of the edge it stands for: none for the two faces of a box the edge bounds. Its furthest point
+/// from the other four is one of the box's sizes away: from the two parallel to it all along, from
+/// the two at its ends at the other end.
+#[test]
+fn an_edges_farthest_sample_is_given_past_the_limit() {
+    all_fixes();
+    let size = [1.0, 2.0, 3.0];
+    let b = make_box([0.0; 3], size).unwrap();
+    let order = b.own_order();
+    let mut off = Vec::new();
+    for face in 0..order.faces.len() {
+        let largest = b.edge_face_largest_gap(&order, 0, face).unwrap();
+        let Some(far) = b.edge_face_farthest_sample(&order, 0, face, 0.01).unwrap() else {
+            assert!(largest <= 0.01, "face {face}: {largest}");
+            continue;
+        };
+        assert!((far.distance.value - largest).abs() <= 1e-12, "{far:?}");
+        let on = |x: f64, side: f64| x.abs() <= 1e-12 || (x - side).abs() <= 1e-12;
+        let on_sides = far
+            .edge_point
+            .iter()
+            .zip(size)
+            .filter(|(x, side)| on(**x, *side))
+            .count();
+        assert!(on_sides >= 2, "a point of the edge: {far:?}");
+        let past = b.edge_face_farthest_sample(&order, 0, face, largest + 1e-9);
+        assert_eq!(past.unwrap(), None);
+        off.push(largest);
+    }
+    assert_eq!(off.len(), 4, "the edge lies on the two faces it bounds");
+    for gap in off {
+        assert!(size.iter().any(|s| (gap - s).abs() <= 1e-9), "{gap}");
+    }
+    assert_eq!(
+        b.edge_face_farthest_sample(&order, 0, 0, f64::NAN),
+        Err(Error::Argument)
+    );
+}
+
 /// A check scoped to the whole body is the plain check; a valid box is valid in either scope.
 #[test]
 fn a_box_checks_the_same_in_either_scope() {

@@ -8,7 +8,7 @@ use solidcraft_kernel_api::OpKind;
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::validation::BodyChecks;
 
-pub use solidcraft_kernel_api::validation::{Crossing, SmlibCheck, Validity};
+pub use solidcraft_kernel_api::validation::{Crossing, LooseEdge, Measured, NarrowFace, SmlibCheck, Validity};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -56,5 +56,34 @@ pub fn crossing(body: &Body) -> Result<Option<Crossing>, String> {
         Which::Solidcore => Solidcore.crossing(body),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("crossing", Ok(None)),
+    }
+}
+
+/// The faces of `body` narrower than `limit` mm, by the largest circle that fits on each
+/// ([`BodyChecks::narrow_faces`]). The build without solidcore measures nothing and says so.
+///
+/// # Errors
+/// The record cannot be made, or the work was cancelled.
+pub fn narrow_faces(body: &Body, limit: f64) -> Result<Measured<NarrowFace>, String> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.narrow_faces(body, limit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(format!("narrow_faces: {NO_KERNEL}")),
+    }
+}
+
+/// The edges of `body` that lie further than `limit` mm from a face they bound, sampled along
+/// each edge ([`BodyChecks::loose_edges`]). The build without solidcore measures nothing and says
+/// so.
+///
+/// # Errors
+/// The record cannot be made, or the work was cancelled.
+pub fn loose_edges(body: &Body, limit: f64) -> Result<Measured<LooseEdge>, String> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.loose_edges(body, limit),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(format!("loose_edges: {NO_KERNEL}")),
     }
 }

@@ -400,7 +400,7 @@ fn describe_returns_both_schemas() {
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "history", "limit", "measure", "offset", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm"]);
+    assert_keys(input_schema_for::<CheckBodyParams>(), &["bodies", "tiny_mm", "tolerance_mm"]);
     assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
@@ -1878,34 +1878,40 @@ fn check_body(s: &mut Session, p: Value) -> Value {
     r
 }
 
+/// The findings of `kind` on the first body.
+fn findings<'a>(r: &'a Value, kind: &str) -> Vec<&'a Value> {
+    r["bodies"][0]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == kind).collect()
+}
+
 /// The findings of `kind` on the first body: how many, and their lengths summed.
 fn found(r: &Value, kind: &str) -> (usize, f64) {
-    let lengths: Vec<f64> =
-        r["bodies"][0]["findings"].as_array().unwrap().iter().filter(|f| f["kind"] == kind).map(|f| num(&f["length_mm"])).collect();
+    let lengths: Vec<f64> = findings(r, kind).iter().map(|f| num(&f["length_mm"])).collect();
     (lengths.len(), lengths.iter().sum())
 }
 
 /// #39289: a pad 0.01 mm thick joined to a block's front face leaves four edges 0.01 mm long, at
-/// the pad's corners (x 10 and 15, z 10 and 15) and halfway through its thickness (y -0.005). They
-/// are notes: the body is usable. Without the pad, or with a limit under 0.01 mm, it is sound.
+/// the pad's corners (x 10 and 15, z 10 and 15) and halfway through its thickness (y -0.005), and
+/// between them its four sides, 0.01 mm wide and 5 mm long. They are notes: the body is usable.
+/// Without the pad, or with a limit under 0.01 mm, it is sound.
 #[test]
-fn check_body_lists_the_short_edges_of_a_pad_a_hundredth_thick() {
+fn check_body_lists_the_short_edges_and_narrow_faces_of_a_pad_a_hundredth_thick() {
     let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
-    let sound = json!({"verdict": "sound", "complete": true, "bodies": [{"body": "Block", "closed": true, "errors": 0, "notes": 0, "findings": []}]});
+    let block = json!({"body": "Block", "closed": true, "errors": 0, "notes": 0, "findings": []});
+    let sound = json!({"verdict": "sound", "complete": true, "bodies": [block], "sampled": ["loose_edge"]});
     assert_eq!(check_body(&mut s, json!({})), sound);
     run(&mut s, "solid.box", json!({"length": 5, "width": 0.01, "height": 5, "corner": [10, -0.01, 10], "operation": "join", "targets": ["Block"]}));
     let (before, revision) = (s.doc.clone(), s.design_token());
     let r = check_body(&mut s, json!({"bodies": ["Block"], "tiny_mm": 0.05}));
     assert_eq!((&r["verdict"], &r["complete"]), (&json!("usable"), &json!(true)), "{r}");
     let body = &r["bodies"][0];
-    assert_eq!((&body["closed"], &body["errors"], &body["notes"]), (&json!(true), &json!(0), &json!(4)), "{r}");
+    assert_eq!((&body["closed"], &body["errors"], &body["notes"]), (&json!(true), &json!(0), &json!(8)), "{r}");
     let (count, total) = found(&r, "short_edge");
     assert_eq!(count, 4, "{r}");
     assert!(close(total, 0.04), "{r}");
     let edges = run(&mut s, "model.edges", json!({"body": "Block"}));
     let mut corners = Vec::new();
-    for f in body["findings"].as_array().unwrap() {
+    for f in findings(&r, "short_edge") {
         assert!(close(num(&f["length_mm"]), 0.01), "{f}");
         assert_eq!((&f["severity"], &f["why"]), (&json!("note"), &json!("shorter than 0.05 mm")), "{f}");
         let at = triple(&f["at"]);
@@ -1917,10 +1923,106 @@ fn check_body_lists_the_short_edges_of_a_pad_a_hundredth_thick() {
     }
     corners.sort_unstable();
     assert_eq!(corners, [[10, 10], [10, 15], [15, 10], [15, 15]], "{r}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Block"}));
+    let mut middles = Vec::new();
+    for f in findings(&r, "narrow_face") {
+        assert!(close(num(&f["width_mm"]), 0.01) && close(num(&f["length_mm"]), 5.0), "{f}");
+        assert_eq!((&f["severity"], &f["why"]), (&json!("note"), &json!("narrower than 0.05 mm")), "{f}");
+        let at = triple(&f["at"]);
+        assert!(close(at[1], -0.005), "{f}");
+        middles.push([at[0], at[2]].map(|x| (10.0 * x).round() as i64));
+        let listed = faces["faces"].as_array().unwrap().iter().find(|l| l["index"] == f["face"]).unwrap();
+        assert!(close(num(&listed["area"]), 0.05), "{listed}");
+    }
+    middles.sort_unstable();
+    assert_eq!(middles, [[100, 125], [125, 100], [125, 150], [150, 125]], "{r}");
     // The default limit is 0.05 mm; 0.005 mm lets the edges pass.
     assert_eq!(check_body(&mut s, json!({})), r);
     assert_eq!(check_body(&mut s, json!({"tiny_mm": 0.005})), sound);
     assert_eq!((&s.doc, s.design_token()), (&before, revision), "nothing is changed");
+}
+
+/// The largest circle that fits on a face decides, not its area: a rod's ends of 0.9 x 0.9 mm are
+/// not narrow, the sides of a sheet, 0.01 x 100 mm, are, though they are larger. At a limit of 1 mm
+/// the rod's six faces are, each 0.9 mm wide.
+#[test]
+fn check_body_goes_by_the_largest_circle_on_a_face_and_not_by_its_area() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 0.01, "height": 20, "body_name": "Sheet"}));
+    run(&mut s, "solid.box", json!({"length": 0.9, "width": 0.9, "height": 30, "corner": [0, 10, 0], "body_name": "Rod"}));
+    let r = check_body(&mut s, json!({"bodies": ["Sheet"]}));
+    let mut sides: Vec<[f64; 2]> = findings(&r, "narrow_face").iter().map(|f| [num(&f["width_mm"]), num(&f["length_mm"])]).collect();
+    sides.sort_by(|a, b| a[1].total_cmp(&b[1]));
+    assert_eq!(sides.len(), 4, "{r}");
+    for (side, length) in sides.iter().zip([20.0, 20.0, 100.0, 100.0]) {
+        assert!(close(side[0], 0.01) && close(side[1], length), "{r}");
+    }
+    assert_eq!(check_body(&mut s, json!({"bodies": ["Rod"]}))["verdict"], "sound");
+    let r = check_body(&mut s, json!({"bodies": ["Rod"], "tiny_mm": 1}));
+    assert_eq!(findings(&r, "narrow_face").len(), 6, "{r}");
+    assert!(findings(&r, "narrow_face").iter().all(|f| close(num(&f["width_mm"]), 0.9)), "{r}");
+}
+
+/// A face need not be flat to be narrow: the band round a disc 0.01 mm high and 20 mm across, as
+/// long as the circle, and a round of radius 0.02 mm along an edge. Straight through space a circle
+/// round the middle of that round reaches its sides an eighth of a turn away, 2 r sin(22.5°).
+#[test]
+fn check_body_finds_narrow_faces_that_are_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 0.01, "body_name": "Disc"}));
+    let r = check_body(&mut s, json!({"bodies": ["Disc"]}));
+    let [band] = findings(&r, "narrow_face")[..] else { panic!("one narrow face: {r}") };
+    assert!(close(num(&band["width_mm"]), 0.01), "{band}");
+    assert!((num(&band["length_mm"]) - 20.0 * std::f64::consts::PI).abs() < 1e-5, "{band}");
+    let at = triple(&band["at"]);
+    assert!(close(at[0].det_hypot(at[1]), 10.0) && close(at[2], 0.005), "{band}");
+
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [50, 0, 0], "body_name": "Rounded"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[50, 0, 10]], "radius": 0.02}));
+    let r = check_body(&mut s, json!({"bodies": ["Rounded"]}));
+    let [round] = findings(&r, "narrow_face")[..] else { panic!("one narrow face: {r}") };
+    let width = 4.0 * 0.02 * (std::f64::consts::PI / 8.0).det_sin();
+    let area = 0.5 * std::f64::consts::PI * 0.02 * 20.0;
+    assert!(close(num(&round["width_mm"]), width), "{round}");
+    assert!((num(&round["length_mm"]) - area / width).abs() < 1e-5, "{round}");
+}
+
+/// A box whose top face stands 0.05 mm above its edges, within a tolerance of 0.1 mm the edges
+/// carry: the four edges round it are loose, each by 0.05 mm, and the reply says that it sampled
+/// them. A tolerance of 0.06 mm lets them pass.
+#[cfg(feature = "solidcore")]
+#[test]
+fn check_body_lists_the_edges_that_lie_off_their_faces() {
+    use solidcraft_kernel::api::record::brep::{Loop, Surface};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Good"}));
+    let mut record = s.model.state().bodies[0].body.record().clone();
+    // The face whose own edges all lie at the top.
+    let up = |e: u32| record.edges[e as usize].vertices.iter().all(|&v| close(record.vertices[v as usize].point[2], 10.0));
+    let top =
+        record.faces.iter().position(|f| f.loops.iter().all(|l| matches!(l, Loop::Edges { edges } if edges.iter().all(|u| up(u.edge))))).unwrap();
+    match &mut record.faces[top].surface {
+        Surface::Plane { origin, .. } => origin[2] += 0.05,
+        Surface::PlaneThrough { origin, u_point, v_point } => [origin, u_point, v_point].into_iter().for_each(|p| p[2] += 0.05),
+        other => panic!("a box has flat faces: {other:?}"),
+    }
+    let round: Vec<usize> = (0..record.edges.len()).filter(|&e| record.edges[e].uses.iter().any(|u| u.face as usize == top)).collect();
+    assert_eq!(round.len(), 4);
+    for &e in &round {
+        record.edges[e].tolerance = 0.1;
+    }
+    put(&mut s, "Lifted", solidcraft_kernel::Body::from_record(record).unwrap());
+    let r = check_body(&mut s, json!({"bodies": ["Lifted"]}));
+    let loose = findings(&r, "loose_edge");
+    assert_eq!(loose.iter().map(|f| f["edge"].as_u64().unwrap() as usize).collect::<Vec<_>>(), round, "{r}");
+    for f in loose {
+        assert!(close(num(&f["gap_mm"]), 0.05) && close(triple(&f["at"])[2], 10.0), "{f}");
+        assert_eq!((&f["severity"], &f["face"]), (&json!("note"), &json!(top)), "{f}");
+        assert_eq!(f["why"], "further than 0.01 mm from the face, sampled along the edge", "{f}");
+    }
+    assert_eq!(r["sampled"], json!(["loose_edge"]), "{r}");
+    assert!(findings(&check_body(&mut s, json!({"bodies": ["Lifted"], "tolerance_mm": 0.06})), "loose_edge").is_empty());
+    assert_eq!(check_body(&mut s, json!({"bodies": ["Good"]}))["verdict"], "sound");
 }
 
 /// A body with a seam, a pole or a rounded corner has nothing wrong with it.
@@ -2066,7 +2168,11 @@ fn check_body_never_calls_a_body_sound_that_the_kernel_cannot_check() {
     let missing: Vec<(&Value, &str)> =
         r["not_checked"].as_array().unwrap().iter().map(|m| (&m["body"], m["why"].as_str().unwrap().split(": ").next().unwrap())).collect();
     let loose = json!("Loose");
-    let whys = ["the kernel's own check could not run", "whether two of its faces cross could not be checked"];
+    let whys = [
+        "how far from their faces could not be measured for its edges",
+        "the kernel's own check could not run",
+        "whether two of its faces cross could not be checked",
+    ];
     assert_eq!(missing, whys.map(|why| (&loose, why)), "{r}");
     assert_eq!(check_body(&mut s, json!({"bodies": ["Good"]}))["verdict"], "sound");
 }
@@ -2084,7 +2190,8 @@ fn check_body_never_calls_a_mesh_body_sound() {
     assert_eq!(check_body(&mut s, json!({"bodies": "Block"}))["verdict"], "sound");
 }
 
-/// A placed part is checked where it stands: the pad's edges of a copy 100 mm along X are listed there.
+/// A placed part is checked where it stands: the pad's edges and sides (the middles of two of them
+/// at x 12.5) of a copy 100 mm along X are listed there.
 #[test]
 fn check_body_places_the_findings_in_the_world() {
     let mut s = Session::default();
@@ -2096,11 +2203,11 @@ fn check_body_places_the_findings_in_the_world() {
     let r = check_body(&mut s, json!({"bodies": ["Block (Part:2)"]}));
     let mut x: Vec<i64> = r["bodies"][0]["findings"].as_array().unwrap().iter().map(|f| triple(&f["at"])[0].round() as i64).collect();
     x.sort_unstable();
-    assert_eq!(x, [110, 110, 115, 115], "{r}");
+    assert_eq!(x, [110, 110, 110, 113, 113, 115, 115, 115], "{r}");
 }
 
-/// A prism on a circle's 100 points has 300 edges, all of them under a limit of a kilometre: the
-/// first 200 are listed, and the number of all of them is given.
+/// A prism on a circle's 100 points has 300 edges and 102 faces, all of them under a limit of a
+/// kilometre: the first 200 are listed, and the number of all of them is given.
 #[test]
 fn check_body_cuts_a_long_list_and_says_how_long_it_is() {
     let mut s = Session::default();
@@ -2116,7 +2223,7 @@ fn check_body_cuts_a_long_list_and_says_how_long_it_is() {
     run(&mut s, "solid.extrude", json!({"distance": 10}));
     let r = check_body(&mut s, json!({"tiny_mm": 1.0e6}));
     let body = &r["bodies"][0];
-    assert_eq!((&r["verdict"], &body["notes"], &body["findings_total"]), (&json!("usable"), &json!(300), &json!(300)), "{r}");
+    assert_eq!((&r["verdict"], &body["notes"], &body["findings_total"]), (&json!("usable"), &json!(402), &json!(402)), "{r}");
     assert_eq!(body["findings"].as_array().unwrap().len(), 200);
 }
 
@@ -2167,6 +2274,11 @@ fn check_body_refuses_hostile_input_in_every_mode() {
         json!({"tiny_mm": "NaN"}),
         json!({"tiny_mm": 1.1e6}),
         json!({"tiny_mm": 1.0e300}),
+        json!({"tolerance_mm": 0}),
+        json!({"tolerance_mm": -0.01}),
+        json!({"tolerance_mm": "NaN"}),
+        json!({"tolerance_mm": 1.1e6}),
+        json!({"tiny_mm": 0.05, "tolerance_mm": 1.0e300}),
     ];
     for mode in ParamCheck::ALL {
         let mut s = Session { param_check: mode, ..Session::default() };
@@ -2175,7 +2287,9 @@ fn check_body_refuses_hostile_input_in_every_mode() {
         for params in &bad {
             assert!(matches!(s.execute(id, params), Err(crate::EngineError::BadParams { .. })), "{mode:?}: {params}");
         }
-        for params in [json!({}), json!({"bodies": null, "tiny_mm": null}), json!({"bodies": []}), json!({"bodies": ["Block", "Block"]})] {
+        for params in
+            [json!({}), json!({"bodies": null, "tiny_mm": null, "tolerance_mm": null}), json!({"bodies": []}), json!({"bodies": ["Block", "Block"]})]
+        {
             let r = run(&mut s, id, params);
             assert_eq!((&r["verdict"], r["bodies"].as_array().unwrap().len()), (&json!("sound"), 1), "{mode:?}: {r}");
         }
