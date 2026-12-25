@@ -510,7 +510,8 @@ fn under_a_wide_rim(k: &mut Kernel, b: &mut Brep, open: &[FaceId]) -> Result<BTr
 ///
 /// Also the part of an open face a leaning wall covers: at the angle `a` between the two it
 /// reaches `1 / sin a` walls from their edge ([`rims`], and for a plane that leans away under a
-/// flat open face [`sharp_corners`] itself, with the corner where a third face joins).
+/// flat open face [`sharp_corners`] itself, with the corner where a third face joins, which lies
+/// in the angle between the two planes or behind both).
 struct SharpCorner {
     /// The edge, for a corner all along it; else the corner is about `at`.
     edge: Option<EdgeId>,
@@ -734,12 +735,24 @@ fn sharp_corners(
             let plane = [(one.0, one.1)];
             keep(Some(*e), one.0, 1.0 / one.1.dot(two.2), &plane);
             // where it meets the inset of a third face, on the open one
-            for &(at, m, is_open, _) in &ends {
-                if !is_open && (at - one.0).length() <= near {
-                    if let Some(reach) = corner_reach([one.1, m, two.1], true) {
-                        keep(None, one.0, reach, &plane);
-                    }
+            for &(at, m, is_open, flat) in &ends {
+                if is_open || (at - one.0).length() > near {
+                    continue;
                 }
+                let Some(reach) = corner_reach([one.1, m, two.1], true) else {
+                    continue;
+                };
+                // The corner can reach far where the two run nearly along each other, and is
+                // narrow then. Where the edge runs on outside the third plane, it is the part
+                // less than a wall behind both; else it lies in the angle between the two.
+                let mut planes = plane.to_vec();
+                if flat && pairs.iter().any(|(other, _)| m.dot(other.0 - at) < -near) {
+                    planes.push((at, m));
+                } else if flat {
+                    let not_outside = |n: Vec3| (at + n * (CORNER_MARGIN * wall - near), -n);
+                    planes.extend([not_outside(one.1), not_outside(m)]);
+                }
+                keep(None, one.0, reach, &planes);
             }
         }
     }
