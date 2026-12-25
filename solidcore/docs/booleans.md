@@ -1221,9 +1221,15 @@ What the port does today:
   crescent). A torus's face between two of its circles may be either arc of the tube, so it
   must hold the middle of the short one. The ring a cylinder of radius 22000.00002 keeps of the
   30000/8000 torus was refused as empty, and the 30/8 torus cut from 7.99998 up was not a closed
-  solid. Not yet: a band that a torus's seam circle splits (the same torus inside a cylinder of
-  radius 37999.99998, which the check refuses), and a ball against a torus, whose crossing
-  circles the intersection does not find.
+  solid. A torus's own seam circle, round its outer equator, splits a band there into two faces.
+  A face and the one beside it on the same torus or sphere, over a circle they share, are read
+  as one band where that circle lies between the band's two, and each face must hold the middle
+  of its own short arc. The face takes the class of the point off its own middle. The same torus
+  inside a cylinder of radius 37999.99998 was refused: the proof passed over its two half bands,
+  the radial sector read them as coincident with the cylinder's wall, and the seam was imprinted
+  on the wall. Not yet: a cone's or a cylinder's band split by a circle; a seam within the
+  intersection tolerance of the wall (the same torus 1.2e-5 past touching), which is taken as
+  lying on the wall before the bands are read; and the cut of a torus 2e-5 deep out of a ball.
   Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
   inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
   stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
