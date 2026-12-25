@@ -1495,8 +1495,10 @@ fn fillet_as_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     let blended = || kernel::fillet_removing(body, edges, r, turn);
     // A reduced radius is searched from the size the refusal names, and the design keeps what the
-    // search ends on: the search's own size is asked for, not the size a reader is told of.
-    let made = if fit == crate::FilletFit::Reduce { kernel::with_searched_sizes(blended) } else { blended() };
+    // search ends on: the search's own size is asked for, not the size a reader is told of. A
+    // tapered round is built only where the refusal is of the size, as before a reader was told
+    // of no size where the round would lose a pin (#39519).
+    let made = if fit == crate::FilletFit::Exact { blended() } else { kernel::with_searched_sizes(blended) };
     match made {
         Ok((b, gone)) => Ok((b, None, gone)),
         Err(e @ (kernel::KernelError::TooLarge(_) | kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. }))

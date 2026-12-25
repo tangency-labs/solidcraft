@@ -36612,6 +36612,70 @@ fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
     }
 }
 
+/// tangency-labs/solidcraft#39519: a round of the step's foot of [`stepped_block`] too large for a
+/// column that stands 2.223 out of the step names a size it builds at. With a boss or a blind hole
+/// inside the band of that size (its far side 1.531 from the step), at which the round alone loses
+/// it, the refusal names no size; no face can be carried on past the hole here, since the foot
+/// ends at the column. A caller that searches on from the size named still gets it.
+#[test]
+fn a_refused_round_names_no_size_at_which_it_loses_a_boss_or_a_hole() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let column = || {
+        boolean(
+            stepped_block(),
+            make_cylinder([30.0, 9.143, 18.0], 3.08, 12.0).unwrap(),
+            BooleanOp::Union,
+        )
+        .unwrap()
+        .unwrap()
+    };
+    let named = |b: &Body, kind: Blend| {
+        let foot = edge_at(b, [5.0, 10.0, 20.0]);
+        match blend(b, kind, &[foot], &[2.894], &[], Corners::Filled) {
+            Err(Error::TooLarge { size, builds, .. }) => (size, builds),
+            other => panic!("{kind:?}: {other:?}"),
+        }
+    };
+    for kind in [Blend::Round, Blend::Curvature] {
+        let bare = column();
+        let (size, builds) = named(&bare, kind);
+        assert!(builds && size > 2.2 && size < 2.224, "{kind:?}: {size}");
+        let foot = edge_at(&bare, [5.0, 10.0, 20.0]);
+        blend(&bare, kind, &[foot], &[size], &[], Corners::Filled).unwrap();
+        for (what, from, height, op) in [
+            (blend::BandFeatureKind::Boss, 18.0, 4.006, BooleanOp::Union),
+            (blend::BandFeatureKind::Hole, 17.0, 8.0, BooleanOp::Subtract),
+        ] {
+            let b = boolean(
+                column(),
+                make_cylinder([16.0, 10.854, from], 0.677, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            assert!(
+                solidcore_ops::carried_faces(&b, foot, size)
+                    .unwrap()
+                    .is_empty(),
+                "{kind:?}, {what:?}"
+            );
+            assert_eq!(named(&b, kind), (0.0, false), "{kind:?}, {what:?}");
+            match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
+                Err(Error::BandFeatureLost { kind: lost, .. }) => assert_eq!(lost, what),
+                other => panic!("{kind:?}, {what:?}: {other:?}"),
+            }
+            let (searched, builds) = solidcore_ops::with_searched_sizes(|| named(&b, kind));
+            assert!(
+                builds && searched > 2.2 && searched < 2.224,
+                "{kind:?}, {what:?}: {searched}"
+            );
+        }
+    }
+}
+
 /// #36692: a boss and a hole clear of the band are left to the chord-length and
 /// curvature-continuous rounds as before: the step's foot of [`stepped_block`] (40 long, its
 /// band 3 wide, out to y 13) with a boss or a blind hole of radius 0.5 at y 13.6 takes the

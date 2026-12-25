@@ -3814,7 +3814,9 @@ pub fn blend_with_turns(
 /// `edge_turns` when non-empty). A blend of one size refused as too large names the kernel's
 /// estimate of the largest that fits only where the blend builds at it, built once with the
 /// same `options` (its contract: the rigor the blend asked is built at); else it names none
-/// (size 0). [`with_estimated_sizes`] skips that build.
+/// (size 0). A round is built there as asked, so a size at which it would lose a hole or a boss
+/// in its band ([`Error::BandFeatureLost`]) is not named, but for a hole that a caller can keep by
+/// carrying the face on ([`carried_faces`]). [`with_estimated_sizes`] skips that build.
 #[allow(clippy::too_many_arguments)]
 fn blend_impl(
     body: &Body,
@@ -3935,7 +3937,7 @@ fn blend_impl_tried(
     };
     // a round over a hole or boss inside its band: refused where it would lose it
     // ([`band_features`], solidcraft#33635-#33637, #36692)
-    let over = || {
+    let over = |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| {
         if matches!(kind, Blend::Round | Blend::Curvature | Blend::Chord)
             && setbacks.is_empty()
             && edge_turns.is_empty()
@@ -3956,11 +3958,13 @@ fn blend_impl_tried(
             Ok(None)
         }
     };
-    let made = or_size_carried_past(|| match over() {
-        Ok(Some(made)) => Ok(made),
-        Err(e) => Err(e),
-        Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
-    });
+    let as_asked =
+        |body: &Body, order: Option<&crate::Order>, sizes: &[f64]| match over(body, order, sizes) {
+            Ok(Some(made)) => Ok(made),
+            Err(e) => Err(e),
+            Ok(None) => held_or_one_offset(body, || build(body, order, sizes)),
+        };
+    let made = or_size_carried_past(|| as_asked(body, order, sizes));
     // (not upstream) an equal chamfer refused by all of that: the half-space it takes
     let made = match made {
         Err(refused)
@@ -4158,10 +4162,31 @@ fn blend_impl_tried(
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
         // as the blend asked was built, its retry with one offset included: a size that builds
-        // only so is one that builds. How narrow it came out is not noted: the copy is dropped
+        // only so is one that builds. How narrow it came out is not noted: the copy is dropped.
+        // A round over a hole or boss in its band too (#39519): one that would lose it is refused
+        // at that size, so the size is not named. But for two callers, which get the size the
+        // round alone builds at: one that searches on from the size named
+        // ([`with_searched_sizes`]), and, where a hole would be lost, one that can carry the face
+        // the round rolls on past the hole ([`carried_faces`]), which keeps it
         let verified = with_estimated_sizes(|| {
             not_noting_narrow_rims(|| {
-                held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each))
+                let alone = || held_or_one_offset(&copy, || build(&copy, mapped.as_ref(), &each));
+                if SEARCHED_SIZES.with(std::cell::Cell::get) {
+                    return alone();
+                }
+                match as_asked(&copy, mapped.as_ref(), &each) {
+                    Err(Error::BandFeatureLost {
+                        kind: BandFeatureKind::Hole,
+                        ..
+                    }) if edges.iter().any(|&e| {
+                        carried_faces_impl(body, order, e, size)
+                            .is_ok_and(|faces| !faces.is_empty())
+                    }) =>
+                    {
+                        alone()
+                    }
+                    made => made,
+                }
             })
         });
         tried.end(&verified);
@@ -4412,7 +4437,8 @@ thread_local! {
 /// the largest that fits starts from and ends on ([`largest_that_fits`]: the next of its sizes
 /// under the bound, or the kernel's estimate), never the bound itself: for a caller that reduces
 /// a round to fit from the size its refusal names, whose result is saved with designs and so
-/// must not follow what a refusal suggests to a reader.
+/// must not follow what a refusal suggests to a reader. The size is one the round itself builds
+/// at, though it may lose a hole or a boss in its band there ([`Error::BandFeatureLost`]).
 pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {
