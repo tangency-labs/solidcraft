@@ -452,6 +452,23 @@ fn a_parameter_bends_a_lofts_loop_and_flattens_it_again() {
     }
 }
 
+/// A bent loop drawn in a part that is then moved 10 up and turned a quarter about z, lofted at the
+/// top level to a flat square at 30: from where the loop is shown, 400 · 20 = 8000.
+#[test]
+fn a_loft_goes_through_a_bent_loop_of_a_moved_part_where_it_is_shown() {
+    let mut s = crate::session();
+    let part = run(&mut s, "component.create", json!({ "name": "Part", "grounded": false }));
+    loops_sketch(&mut s, "Lo", &[&bent_square(0.0, 2.0)], &[]);
+    run(&mut s, "component.activate", json!({ "component": "root" }));
+    let turned = json!({ "occurrence": part["occurrence"], "translate": [0, 0, 10], "axis": [0, 0, 1], "angle": "90 deg" });
+    run(&mut s, "occurrence.move", turned);
+    run(&mut s, "component.capture_position", json!({}));
+    loops_sketch(&mut s, "Level", &[&square_at(30.0, 0.0)], &[]);
+    run(&mut s, "solid.loft", json!({ "sections": [{ "sketch": "Lo" }, { "sketch": "Level" }], "operation": "new", "body_name": "B" }));
+    near_to(body_volume(&mut s, "B"), 8_000.0, 1e-6, "from the moved part's loop");
+    assert_eq!(body_faces(&mut s, "B"), (6, 5));
+}
+
 /// Two flat square loops with a round hole in each, 30 apart, lofted: 400 · 30 less 25π · 30. A
 /// parameter then bends both outlines: a loop that is not flat takes no holes, so the loft is full,
 /// 400 · 30 (both ends rise alike), and warns of the curves it leaves out in each section. Flat

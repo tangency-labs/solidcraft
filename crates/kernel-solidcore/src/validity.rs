@@ -73,11 +73,11 @@ pub(crate) fn crosses_between(body: &Body, planes: &[solidcore_record::Plane], c
 pub(crate) fn passes_through_itself(body: &Body, planes: &[solidcore_record::Plane], count: u32) -> crate::Result<bool> {
     let record = brep_record(body)?;
     let planes: Vec<_> = planes.iter().map(|p| (p.origin.into(), p.normal().into())).collect();
-    crate::watch::under_stop(|| {
+    crate::watch::under_stop(|| -> solidcore_ops::Result<bool> {
         let (decoded, order) = solidcore_ops::Body::from_record(&record, true)?;
         Ok(decoded.first_crossing(&order)?.is_some() || decoded.crosses_anywhere(&planes, count)?)
     })
-    .map_err(|e: solidcore_ops::Error| crate::body::ops_failure("looking for where the solid passes through itself", e))
+    .map_err(|e| crate::body::ops_failure("looking for where the solid passes through itself", e))
 }
 
 fn smlib_validity(body: &Body) -> Option<SmlibCheck> {
