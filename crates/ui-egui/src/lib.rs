@@ -379,6 +379,7 @@ pub mod navigation_slots;
 mod new_linked;
 pub mod new_window;
 pub use navigation::WebWheelGestures;
+mod net_tool_definitions;
 pub mod network_prompt;
 mod notice_host;
 pub mod op_auto;

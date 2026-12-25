@@ -1,0 +1,34 @@
+{
+  "en": {
+    "help.surface.convert_to_nurbs": "Turns flat, round, conical and ring-shaped faces into spline faces without changing their shape, so you can edit their control points.",
+    "select the faces to convert first": "select the faces to convert first"
+  },
+  "de": {
+    "help.surface.convert_to_nurbs": "Macht aus ebenen, runden, kegel- und ringförmigen Flächen Spline-Flächen, ohne ihre Form zu ändern, damit Sie ihre Kontrollpunkte bearbeiten können.",
+    "select the faces to convert first": "zuerst die umzuwandelnden Flächen auswählen"
+  },
+  "ar": {
+    "help.surface.convert_to_nurbs": "يحوّل الأوجه المستوية والدائرية والمخروطية والحلقية إلى أوجه سبلاين دون تغيير شكلها، لتتمكن من تعديل نقاط التحكم فيها.",
+    "select the faces to convert first": "حدد الأوجه المراد تحويلها أولًا"
+  },
+  "he": {
+    "help.surface.convert_to_nurbs": "הופך פאות שטוחות, עגולות, חרוטיות וטבעתיות לפאות ספליין בלי לשנות את צורתן, כדי שאפשר יהיה לערוך את נקודות הבקרה שלהן.",
+    "select the faces to convert first": "יש לבחור תחילה את הפאות להמרה"
+  },
+  "ja": {
+    "help.surface.convert_to_nurbs": "平面、円筒、円錐、リング状の面を、形を変えずにスプライン面にして、制御点を編集できるようにします。",
+    "select the faces to convert first": "変換する面を先に選択してください"
+  },
+  "ko": {
+    "help.surface.convert_to_nurbs": "평면, 원통, 원뿔, 고리 모양 면을 모양을 바꾸지 않고 스플라인 면으로 만들어 제어점을 편집할 수 있게 합니다.",
+    "select the faces to convert first": "변환할 면을 먼저 선택하세요"
+  },
+  "vi": {
+    "help.surface.convert_to_nurbs": "Biến các mặt phẳng, tròn, côn và hình vành thành mặt spline mà không đổi hình dạng, để bạn sửa được điểm điều khiển của chúng.",
+    "select the faces to convert first": "hãy chọn các mặt cần chuyển trước"
+  },
+  "zh": {
+    "help.surface.convert_to_nurbs": "将平面、圆柱、圆锥和环形面变为样条面而不改变形状，这样就能编辑它们的控制点。",
+    "select the faces to convert first": "请先选择要转换的面"
+  }
+}

@@ -42,7 +42,6 @@ sketch.from_section
 sketch.polygon.edit
 sketch.spline.biarc.edit
 sketch.trim.construction
-surface.convert_to_nurbs
 surface.insert_knot
 surface.remove_knots
 tab.view.preview_selection

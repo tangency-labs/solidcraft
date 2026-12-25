@@ -1,6 +1,6 @@
 //! Dialogs for the surface tools and face splitting (#19): Surface Extrude, Revolve, Sweep and
 //! Loft, Offset and Ruled Surface, Blend and Boundary Surface, Patch, Stitch, Thicken, Extend, Trim, Untrim,
-//! Fair Surface, Match Surface and Split Face. Each has a live preview and Edit Feature.
+//! Fair Surface, Match Surface, Convert to NURBS and Split Face. Each has a live preview and Edit Feature.
 
 use crate::dialogs::put;
 use crate::dialogs::tool_body::{ToolBody, render};
@@ -104,6 +104,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             order: Continuity = Continuity::G2 => *order,
             mirror: Option<crate::mirror_edges::Side> = None => None,
         } => json!({"order": order.as_str()});
+        // Nothing to set: the picked faces, as they are, on their exact NURBS forms.
+        Convert("surface.convert_to_nurbs", "cmd.surface_convert_to_nurbs", [("Faces", FACES, true)],
+            FeatureKind::SurfaceConvertToNurbs { .. }) {
+        } => json!({});
         Morph("surface.morph", "ui.morph_surface_title", [("Surface or faces", BODIES | FACES, true), ("ui.morph_base_surface", BODIES | FACES, false), ("ui.morph_target_surface", BODIES | FACES, false)],
             FeatureKind::SurfaceMorph { map_mode, scale, tolerance, flip_u, flip_v, swap_uv, keep_original, .. }) {
             map_mode: usize = 0 => usize::from(matches!(map_mode, solidcraft_engine::doc::MorphMapMode::Translate)),
@@ -1315,7 +1319,7 @@ pub(crate) fn rows(
                 );
             }
         }
-        Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal => {}
+        Surf::RefinedWeld | Surf::Unstitch | Surf::ReverseNormal | Surf::Convert {} => {}
         // Its rows ask the engine for the proposal: drawn by the dense dialog, which holds the app.
         Surf::Midsurface(_) => {}
         // Its rows go by the picked face: drawn by the dense dialog too ([`untrim_rows`]).
@@ -1578,6 +1582,17 @@ fn body_and_faces(picks: &[Sel]) -> Result<(String, Vec<Value>), String> {
     }
     let faces = picks.face_points().into_iter().map(pt).collect();
     Ok((body, faces))
+}
+
+/// A face saved in a feature that edits single faces (Convert to NURBS), on its own body: the face
+/// its saved name finds, at the saved point while that still picks it, so OK on an unchanged window
+/// sends what was saved. Only a face saved without a name is found by its point: where a named face
+/// is gone, the face at its point is another one.
+fn saved_single_face(s: &solidcraft_engine::Session, body: &str, name: Option<&String>, saved: Vec3) -> Option<Sel> {
+    match name.filter(|n| !n.is_empty()) {
+        Some(name) => crate::dialogs::named_face_pick(s, body, name, saved),
+        None => crate::dialogs::face_sel_on(s, Some(body), saved),
+    }
 }
 
 /// The body of picked edges (all of one body) and a point on each edge.
@@ -2235,6 +2250,11 @@ pub(crate) fn commands_in(
                 crate::mirror_edges::send(app, made_in, inputs, &picks, side, "order", &mut p)?;
             }
             ("surface.match", p)
+        }
+        Surf::Convert {} => {
+            need(0, "the faces to convert")?;
+            let (body, faces) = body_and_faces(items(inputs, 0))?;
+            ("surface.convert_to_nurbs", json!({"body": body, "faces": faces}))
         }
         Surf::Morph { scale, tolerance, .. } => {
             let (body, faces) = body_and_faces(items(inputs, 0))?;
@@ -3092,6 +3112,12 @@ pub fn for_feature(
                 extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(frame, d.0)));
             }
             return Some((Kind::Surface(k), ins, extra));
+        }
+        FeatureKind::SurfaceConvertToNurbs { body, faces } => {
+            // Every saved face must come back: a partial set would redefine the feature.
+            let faces =
+                faces.iter().enumerate().map(|(i, p)| saved_single_face(s, body.as_ref(), face_names.get(i), p.0)).collect::<Option<Vec<_>>>()?;
+            (Surf::simple_restore(kind)?, vec![faces])
         }
         FeatureKind::SurfaceFair { body, faces, .. } | FeatureKind::SurfaceMatch { body, faces, .. } => {
             let source = if faces.is_empty() {

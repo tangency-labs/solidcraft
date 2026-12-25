@@ -396,6 +396,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.blend",
     "surface.boundary",
     "surface.chamfer",
+    "surface.convert_to_nurbs",
     "surface.extend",
     "surface.extrude",
     "surface.fair",
