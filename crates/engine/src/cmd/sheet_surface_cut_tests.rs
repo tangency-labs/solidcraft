@@ -3321,3 +3321,26 @@ fn a_perforated_sheet_gains_no_holes_when_its_side_is_moved() {
         assert_eq!(s.execute("sheet.flat_pattern", &json!({})).is_err(), perforated);
     }
 }
+
+/// `sheet-perforated-side-moved-*.sc`, saved by 0.71.0 and 0.72.0: the perforated plate above with
+/// its side moved out 20 mm. It opens with the holes it was made with, and has the same when
+/// computed again and when the move is edited: 2 mm more adds the plate's section over 2 mm.
+#[test]
+fn a_saved_perforated_sheet_with_a_moved_side_gains_no_holes() {
+    let total = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    for release in ["0.71.0", "0.72.0"] {
+        let file = format!("src/tests/fixtures/sheet-perforated-side-moved-{release}.sc");
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let saved = 31280.632323;
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}: {}", total(&mut s));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{release}: {said:?}");
+        run(&mut s, "timeline.compute_all", json!({}));
+        assert!((total(&mut s) - saved).abs() < 1e-3, "{release}, computed: {}", total(&mut s));
+        let section = exact_volume(&s) / 120.0;
+        run(&mut s, "timeline.edit", json!({"feature": "Move", "set": {"distance": 22}}));
+        assert!((total(&mut s) - saved - 2.0 * section).abs() < 1e-3, "{release}, edited: {}", total(&mut s));
+    }
+}
