@@ -449,7 +449,8 @@ impl FilletLaw {
     /// Not upstream (T-5031): this law, read along the arc length of `curve` over the edge
     /// interval `interval` (the law running from its end when `reverse`), as a B-spline law
     /// of the edge's own parameter; `None` where the curve's parameter already runs with its
-    /// length ([`ArcLengthMap::for_edge`]), for the base law, and (for now) for a law with
+    /// length ([`ArcLengthMap::for_edge`]), for the base law, for a law that keeps its
+    /// parameter ([`FilletLaw::keeps_parameter`]), and (for now) for a law with
     /// corners ([`FilletLaw::corner_parameters`]), which keeps the edge's parameter: a
     /// law-cornered round's pieces carry each side's law on past its corner as that side's end
     /// span, and the end piece of this fitted law, a short quintic, does not continue as the
@@ -480,7 +481,7 @@ impl FilletLaw {
         reverse: bool,
         run_on: f64,
     ) -> Result<Option<Self>> {
-        if matches!(self.kind, FilletLawKind::Base) {
+        if self.keeps_parameter || matches!(self.kind, FilletLawKind::Base) {
             return Ok(None);
         }
         // a law with corners keeps the edge's parameter: a law-cornered round's pieces carry
@@ -595,6 +596,10 @@ impl FilletLaw {
             edge_arc_length: self.edge_arc_length,
             extended: self.extended.clone(),
             section: self.section,
+            run_on: self.run_on,
+            keeps_parameter: false,
+            short_proof: self.short_proof,
+            proof_work: self.proof_work.clone(),
         }))
     }
 }

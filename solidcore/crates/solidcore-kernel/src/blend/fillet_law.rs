@@ -1,6 +1,10 @@
 //! A fillet's radius law (`SmFilletLaw` and its kinds): constant, linear, B-spline, and the
 //! law of control radii (`radii`). The surface intersector names it.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use crate::blend::fillet_section::section::GN_SHORT_PIECES;
 use crate::blend::round_room;
 use crate::blend::round_room::RoundRefusal;
 use crate::error::blend::trace::defect;
@@ -71,6 +75,39 @@ pub enum RoundSection {
     SquareToEdge,
 }
 
+/// Where the trace of a variable-radius round stops past the ends of a curved edge whose
+/// law falls outward there (not upstream). Both rounds are the same between the edge's ends;
+/// they differ in how far the surface runs on before the end faces trim it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RunOn {
+    /// Both ends run on by one share of the edge, the larger that keeps every falling end
+    /// at a tenth of its radius or more.
+    #[default]
+    Held,
+    /// Each end runs on by itself and stops where its own radius reaches a tenth of the
+    /// end's, or where the trace turns back (#32976): it reaches further at the end where
+    /// the radius grows. Builds rounds the held run-on is too short for, and the reverse.
+    PerEnd,
+}
+
+/// The pieces the short proofs of one fillet have enclosed (not upstream, #32976), counted across
+/// its laws, its edges and its tries: every law of the fillet carries a clone of one counter. Its
+/// rounds are solved one after another, so what is left at each proof is the same on every machine.
+#[derive(Debug, Clone, Default)]
+pub struct ProofWork(Arc<AtomicUsize>);
+
+impl ProofWork {
+    /// The pieces left of [`GN_SHORT_PIECES`].
+    fn left(&self) -> usize {
+        GN_SHORT_PIECES.saturating_sub(self.0.load(Ordering::Relaxed))
+    }
+
+    /// Counts `pieces` more.
+    fn count(&self, pieces: usize) {
+        self.0.fetch_add(pieces, Ordering::Relaxed);
+    }
+}
+
 /// A fillet law (`SmFilletLaw`, CO-PORTED from unit `blend.fillet_executive_p1`,
 /// whose [`FilletLaw::evaluate`](crate::blend::fillet_executive::p1) lives in that
 /// unit): the radius along the filleted edge and the extended edge curve it keeps.
@@ -87,6 +124,17 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: where the round's trace stops past the edge ([`RunOn::Held`] by default).
+    pub run_on: RunOn,
+    /// Not upstream: the law stays on its edge's own parameter even where it has no corner
+    /// inside that edge ([`FilletLaw::along_arc_length`] declines it): a piece of a chain
+    /// whose law has a corner on some piece.
+    pub keeps_parameter: bool,
+    /// Not upstream: the round is one only tried since #32976, so its surface's proof takes the
+    /// short way ([`Self::proves_shortly`]).
+    pub short_proof: bool,
+    /// Not upstream: the work of the fillet's short proofs; `None`: each proof counts by itself.
+    pub proof_work: Option<ProofWork>,
 }
 
 impl FilletLaw {
@@ -100,6 +148,10 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            run_on: RunOn::Held,
+            keeps_parameter: false,
+            short_proof: false,
+            proof_work: None,
         }
     }
 
@@ -107,6 +159,51 @@ impl FilletLaw {
     #[must_use]
     pub fn with_section(mut self, section: RoundSection) -> Self {
         self.section = section;
+        self
+    }
+
+    /// This law with the round's trace stopped past the edge as `run_on` says ([`RunOn`]).
+    #[must_use]
+    pub const fn with_run_on(mut self, run_on: RunOn) -> Self {
+        self.run_on = run_on;
+        self
+    }
+
+    /// Whether the round's surface is proved with coarser pieces and a limit on the work
+    /// ([`crate::blend::fillet_section::section::GnSectionFsg::proving_shortly`], #32976): a
+    /// round that runs on per end, or along a chain that was refused before. A round tried
+    /// before is proved as it was.
+    #[must_use]
+    pub fn proves_shortly(&self) -> bool {
+        self.short_proof || self.run_on == RunOn::PerEnd
+    }
+
+    /// This law counting its short proofs in `work`, the whole fillet's.
+    #[must_use]
+    pub fn with_proof_work(mut self, work: &ProofWork) -> Self {
+        self.proof_work = Some(work.clone());
+        self
+    }
+
+    /// The pieces a short proof of this law's round may still enclose.
+    #[must_use]
+    pub fn proof_pieces_left(&self) -> usize {
+        self.proof_work
+            .as_ref()
+            .map_or(GN_SHORT_PIECES, ProofWork::left)
+    }
+
+    /// Counts the pieces a short proof of this law's round enclosed.
+    pub fn count_proof_pieces(&self, pieces: usize) {
+        if let Some(work) = &self.proof_work {
+            work.count(pieces);
+        }
+    }
+
+    /// This law staying on its edge's parameter ([`Self::keeps_parameter`]).
+    #[must_use]
+    pub fn keeping_parameter(mut self) -> Self {
+        self.keeps_parameter = true;
         self
     }
 
