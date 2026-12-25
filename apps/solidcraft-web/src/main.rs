@@ -234,6 +234,24 @@ fn suppress_recovery_after_leave(prefs: &solidcraft_ui_egui::prefs::Prefs) -> bo
     !prefs.recover_after_browser_leave && !prefs.keep_unsaved_in_browser
 }
 
+/// Seconds until the autosave may be written (`remove` false) or taken away, `now` in seconds.
+/// Writes keep their interval, whatever was taken away meanwhile. A saved design's leftover goes
+/// at once: a page closed soon after Save must not offer to recover it. Only a removal that failed
+/// waits, from when it was tried.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_wait(every: f64, now: f64, written_at: f64, removal_failed_at: Option<f64>, remove: bool) -> f64 {
+    let last = if remove { removal_failed_at } else { Some(written_at) };
+    last.map_or(0.0, |at| every - (now - at))
+}
+
+/// Whether the autosave this `meta` describes was written by a page other than `page`: tabs share
+/// the one archive, and a design saved in one tab leaves another tab's unsaved work there.
+/// Metadata that names no page is nobody else's.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_of_another_page(meta: &[u8], page: &str) -> bool {
+    serde_json::from_slice::<serde_json::Value>(meta).is_ok_and(|meta| recovery_owner(&meta).is_some_and(|owner| owner != page))
+}
+
 /// Suppress only coherent recovery from the page that left. No files are deleted: another tab
 /// may write the shared recovery while this page is starting. Reload exempts only its own prior
 /// page, identified by this tab's session storage, rather than every abandoned recovery.
@@ -532,6 +550,8 @@ mod web {
 
     struct PendingAutosave {
         revision: Option<AutosaveRevision>,
+        /// When it was started (seconds).
+        started: f64,
         done: std::sync::mpsc::Receiver<bool>,
     }
 
@@ -595,8 +615,10 @@ mod web {
         form_check_worker: Rc<crate::form_check_worker::FormCheckWorker>,
         ahead_worker: Rc<crate::ahead_worker::AheadWorker>,
         files: Rc<Files>,
-        /// When the last autosave attempt was made (seconds).
+        /// When the autosave was last written, or tried (seconds).
         autosaved_at: f64,
+        /// When taking the autosave away was tried, if the last try failed (seconds).
+        autosave_removal_failed_at: Option<f64>,
         autosaved: Option<AutosaveRevision>,
         /// The write or deletion in flight, which must succeed before tracking changes.
         autosave_pending: Option<PendingAutosave>,
@@ -821,19 +843,22 @@ mod web {
                 let design = solidcraft_engine::io::is_design_path(&name);
                 let path = if design && intent == Intent::Open {
                     // A design from the computer is kept in the browser (a copy), so Save works.
-                    let path = files::free_name(&name);
-                    if let Err(e) = vfs::write(&path, &bytes) {
+                    // It comes round again once the storage has given it an unused path.
+                    files::keep_arrival(&self.files, name, bytes);
+                    continue;
+                } else if intent == Intent::Kept {
+                    if let Err(e) = vfs::write(&name, &bytes) {
                         self.app.set_status(e.to_string(), true);
                     }
                     files::flush(&self.files);
-                    path
+                    name
                 } else {
                     let path = format!("{}{name}", files::UPLOAD);
                     vfs::insert(&path, bytes);
                     path
                 };
                 match intent {
-                    Intent::Open => self.app.open_path_async(&path),
+                    Intent::Open | Intent::Kept => self.app.open_path_async(&path),
                     Intent::Insert | Intent::Theme => self.app.drop_path(&path),
                 }
                 self.files.panel.set(false);
@@ -846,6 +871,9 @@ mod web {
             }
             if !self.files.ready.get() || !self.files.incoming.borrow().is_empty() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(100));
+            }
+            if self.files.incoming.borrow().is_empty() && !self.app.imports_waiting() {
+                files::let_go_of_passing(&self.files);
             }
             self.all_kept = self.keep_tick(Some(ctx), false);
             self.autosave_tick(ctx);
@@ -904,6 +932,9 @@ mod web {
                     Err(std::sync::mpsc::TryRecvError::Empty) => return,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => false,
                 };
+                if pending.revision.is_none() {
+                    self.autosave_removal_failed_at = (!result).then_some(pending.started);
+                }
                 if result {
                     self.autosave_exists = pending.revision.is_some();
                     self.autosaved = pending.revision.take();
@@ -929,16 +960,18 @@ mod web {
             if !remove && (desired.is_none() || self.autosaved == desired) {
                 return;
             }
-            let wait = AUTOSAVE_S - (now - self.autosaved_at);
+            let wait = crate::autosave_wait(AUTOSAVE_S, now, self.autosaved_at, self.autosave_removal_failed_at, remove);
             if wait > 0.0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             } else {
                 let (finished, done) = std::sync::mpsc::channel();
                 files::autosave(&self.files, desired.as_ref().map(|_| session), finished);
                 // If the archive succeeds and its metadata fails, it still needs removal later.
-                self.autosave_exists |= desired.is_some();
-                self.autosave_pending = Some(PendingAutosave { revision: desired, done });
-                self.autosaved_at = now;
+                if desired.is_some() {
+                    self.autosave_exists = true;
+                    self.autosaved_at = now;
+                }
+                self.autosave_pending = Some(PendingAutosave { revision: desired, started: now, done });
                 ctx.request_repaint();
             }
         }
@@ -1838,7 +1871,10 @@ mod web {
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
                         let (many_panel, many_opener) = (files.clone(), files.clone());
                         let (restorable, restorer, writer) = (files.clone(), files.clone(), files.clone());
+                        // The saving design's own files, which the browser's storage may replace.
+                        let own = std::rc::Rc::<std::cell::RefCell<Vec<String>>>::default();
                         let mut services = if !launch.persists() { Services::default() } else { Services {
+                            save_dialog_own: own.clone(),
                             // Open shows the browser's open dialog for a design where it has one
                             // (the file keeps its handle, so Save writes back to it), else the
                             // browser's files window. A command that reads another kind of file
@@ -1882,7 +1918,11 @@ mod web {
                                     SaveTarget::Disk => Box::pin(disk::pick_save(&saver, name)),
                                     SaveTarget::Browser => {
                                         saver.say("This browser saves designs in browser storage. File > Download design makes a copy on your computer.", false);
-                                        Box::pin(std::future::ready(Some(format!("{}{name}", files::OPFS))))
+                                        let (files, name, own) = (saver.clone(), name.to_string(), own.borrow().clone());
+                                        Box::pin(async move {
+                                            let path = files::unused_save_path(&files, &name, &own).await;
+                                            path.map_err(|e| files.say(format!("save: {e}"), true)).ok()
+                                        })
                                     }
                                     SaveTarget::Download => Box::pin(std::future::ready(Some(format!("{}{name}", files::DOWNLOADS)))),
                                 }
@@ -1979,6 +2019,7 @@ mod web {
                             ahead_worker,
                             files,
                             autosaved_at: f64::NEG_INFINITY,
+                            autosave_removal_failed_at: None,
                             autosaved: None,
                             autosave_pending: None,
                             autosave_exists: false,
@@ -2328,6 +2369,28 @@ mod tests {
             !autosave_given_up(&meta, b"abc", Some("a1"), None, suppress_recovery_after_leave(&prefs)),
             "turning recovery back on ignores a prior departure"
         );
+    }
+
+    #[test]
+    fn a_saved_designs_autosave_is_removed_without_waiting() {
+        let (written, failed) = (100.0, Some(110.0));
+        assert_eq!(autosave_wait(30.0, 104.0, written, None, true), 0.0, "soon after a write");
+        assert_eq!(autosave_wait(30.0, 114.0, written, failed, true), 26.0, "a removal that failed");
+        assert!(autosave_wait(30.0, 141.0, written, failed, true) <= 0.0);
+        // The next write is due by the last one, also when the archive went meanwhile.
+        assert_eq!(autosave_wait(30.0, 129.5, written, None, false), 0.5);
+        assert_eq!(autosave_wait(30.0, 129.5, written, failed, false), 0.5);
+        assert!(autosave_wait(30.0, 0.0, f64::NEG_INFINITY, None, false) <= 0.0, "nothing written yet");
+    }
+
+    #[test]
+    fn a_save_leaves_the_autosave_another_tab_wrote() {
+        let by = |owner: &str| serde_json::json!({"name": "Part", "recovery_owner": owner}).to_string();
+        assert!(autosave_of_another_page(by("b2").as_bytes(), "a1"));
+        assert!(!autosave_of_another_page(by("a1").as_bytes(), "a1"));
+        for meta in ["", "null", "{}", r#"{"recovery_owner":"../b2"}"#] {
+            assert!(!autosave_of_another_page(meta.as_bytes(), "a1"), "{meta}");
+        }
     }
 
     /// With recovery explicitly disabled, a non-cached departure suppresses its own autosave offer.

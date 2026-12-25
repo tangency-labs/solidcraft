@@ -85,7 +85,7 @@
     "cmd.sketch.group.ungroup": "Gruppierung aufheben",
     "help.sketch.group.close": "Schließt die geöffnete Gruppe und behält ihre neue Form, mit den Kurven, die gezeichnet wurden, während sie offen war. Verwende dies, wenn die Kurven der Gruppe so sind, wie du sie willst.",
     "help.sketch.group.make": "Macht die gewählten Skizzenkurven zu einer Gruppe, die beim Verschieben und Drehen ihre Form behält. Damit platzierst du ein Profil mit wenigen Abhängigkeiten an Ursprung und Achse.",
-    "help.sketch.group.open": "Öffnet eine Gruppe, um ihre Kurven an Ort und Stelle zu ändern, ohne die Gruppierung aufzuheben. Verwende dies, um die Kurven einer Gruppe zu stutzen, zu verrunden, zu bemaßen oder neu zu zeichnen, während sie bleibt, wo sie ist.",
+    "help.sketch.group.open": "Öffnet eine Gruppe, um ihre Kurven an Ort und Stelle zu ändern, ohne die Gruppierung aufzuheben. Verwende dies, um die Kurven einer Gruppe zu trimmen, zu verrunden, zu bemaßen oder neu zu zeichnen, während sie bleibt, wo sie ist.",
     "help.sketch.group.properties": "Ändert Maßstab, Namen oder Kurven einer Gruppe und übernimmt ihre jetzige Form. Verwende es, um Kurven hinzuzufügen oder zu entfernen, etwa nachdem du die Gruppierung aufgehoben und Kurven geändert hast.",
     "help.sketch.group.ungroup": "Wandelt eine Gruppe wieder in einfache Skizzengeometrie mit den Abhängigkeiten um, die sie hielt. Verwende dies, wenn die Kurven ihre Form nicht mehr behalten müssen; um sie zu ändern und die Gruppe zu behalten, verwende „Gruppeninhalt bearbeiten“.",
     "ui.close_group": "Gruppe schließen",

@@ -1,1 +1,0 @@
-sketch: Project to Surface keeps only the near side of a curve that runs right round the face (a line across a whole cylinder), not the half behind it

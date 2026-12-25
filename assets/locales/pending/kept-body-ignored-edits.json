@@ -9,10 +9,10 @@
   },
   "de": {
     "cmd.timeline.use_rebuilt": "Neu berechneten Körper verwenden",
-    "kept_body.edit_ignored_one": "{body} hat sich nicht geändert: Der Körper wird so behalten, wie er gespeichert wurde. Verwenden Sie den neu berechneten Körper, um Ihre Änderungen an früheren Features zu sehen.",
-    "kept_body.edit_ignored_other": "{bodies} haben sich nicht geändert: Die Körper werden so behalten, wie sie gespeichert wurden. Verwenden Sie die neu berechneten Körper, um Ihre Änderungen an früheren Features zu sehen.",
+    "kept_body.edit_ignored_one": "{body} hat sich nicht geändert: Der Körper wird so behalten, wie er gespeichert wurde. Verwende den neu berechneten Körper, um deine Änderungen an früheren Features zu sehen.",
+    "kept_body.edit_ignored_other": "{bodies} haben sich nicht geändert: Die Körper werden so behalten, wie sie gespeichert wurden. Verwende die neu berechneten Körper, um deine Änderungen an früheren Features zu sehen.",
     "kept_body.remove_tip": "Entfernt {body}, wie ihn diese Version von SolidCraft neu berechnet hat, damit der gespeicherte Körper an seiner Stelle bleibt.",
-    "kept_body.saved_tip": "{body}, wie er gespeichert wurde. Diese Version von SolidCraft hat ihn anders neu berechnet, deshalb wird hier der gespeicherte Körper behalten. Änderungen an früheren Features ändern ihn nicht. Um sie zu sehen, klicken Sie mit der rechten Maustaste und wählen Sie Neu berechneten Körper verwenden.",
+    "kept_body.saved_tip": "{body}, wie er gespeichert wurde. Diese Version von SolidCraft hat ihn anders neu berechnet, deshalb wird hier der gespeicherte Körper behalten. Änderungen an früheren Features ändern ihn nicht. Um sie zu sehen, klicke mit der rechten Maustaste und wähle Neu berechneten Körper verwenden.",
     "kept_body.use_rebuilt_tip": "Löscht die beiden Features, die den gespeicherten Körper behalten, und zeigt den Körper, wie ihn die Historie jetzt aufbaut. Rückgängig bringt den gespeicherten Körper zurück."
   },
   "ja": {

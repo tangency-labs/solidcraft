@@ -141,7 +141,7 @@
   },
   "de": {
     "cmd.view_review": "Prüfung",
-    "help.view.review": "Zeigt oder verbirgt die Prüfliste und die Prüfnadeln auf dem Modell. Damit markierst du mit Notiz und Bildern, was sich ändern soll, und arbeiten die Markierungen ab, die ein Agent oder eine Kollegin neben dem Entwurf hinterlassen hat.",
+    "help.view.review": "Zeigt oder verbirgt die Prüfliste und die Prüfnadeln auf dem Modell. Damit markierst du mit Notiz und Bildern, was sich ändern soll, und arbeitest die Markierungen ab, die ein Agent oder eine Kollegin neben dem Entwurf hinterlassen hat.",
     "review.add": "Hinzufügen",
     "review.ago_days": "vor {n} T",
     "review.ago_hours": "vor {n} h",

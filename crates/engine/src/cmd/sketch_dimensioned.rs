@@ -117,7 +117,11 @@ pub(super) fn draw(s: &mut Session, p: &Value) -> Result<Value> {
             Some((_, rhs)) => rhs,
             None => e.as_str(),
         };
-        let evaluated = if on_sheet { s.doc.eval(rhs, kind)? } else { s.doc.eval(&s.doc.with_design_unit(rhs, kind), kind)? };
+        let evaluated = if on_sheet {
+            crate::cmd::features::typed_value(&s.doc, rhs, kind)?
+        } else {
+            crate::cmd::features::typed_value(&s.doc, &s.doc.with_design_unit(rhs, kind), kind)?
+        };
         if role == "length" {
             overall_length = Some(evaluated);
         }

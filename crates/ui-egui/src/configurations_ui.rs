@@ -127,6 +127,7 @@ pub(super) fn configurations_rows(
                         format!("{}: {joint_name}", tr!("config.suppress_joint"))
                     }
                     "suppress_occurrence" => occurrence_header(tb, name),
+                    "suppress_weld" => tr!("config.suppress_weld", name = name),
                     "suppress_folder" => {
                         let folder_label = app
                             .session
@@ -191,7 +192,7 @@ pub(super) fn configurations_rows(
                 } else {
                     match tb.columns.get(index - 1).map(|column| column_parts(column).0) {
                         Some("param") => 0.9,
-                        Some("suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") => 1.1,
+                        Some("suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") => 1.1,
                         Some("material") => 1.2,
                         _ => 1.3,
                     }
@@ -352,7 +353,7 @@ pub(super) fn configurations_rows(
                                             .unwrap_or_default()
                                     });
                                     let (kind, _) = column_parts(column);
-                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
+                                    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") {
                                         let (response, toggled) = suppress_box(ui, column, &value);
                                         crate::scenario::publish_handle(&format!("config:new:cell:{column}"), response.rect.center());
                                         if let Some(on) = toggled {
@@ -432,6 +433,7 @@ pub(super) fn configurations_rows(
                 ("suppress", name) => format!("{} {name}", solidcraft_ui_text::tr_label("Suppress")),
                 ("suppress_joint", name) => format!("{} {name}", tr!("config.suppress_joint")),
                 ("suppress_occurrence", name) => occurrence_header(tb, name),
+                ("suppress_weld", name) => tr!("config.suppress_weld", name = name),
                 ("suppress_folder", name) => tr!("config.suppress_folder", name = name),
                 (_, name) => name.to_owned(),
             })
@@ -520,6 +522,17 @@ fn remove_column(app: &mut SolveApp, error: &mut Option<String>, column: &str) {
             })
             .unwrap_or_else(|| json!(name));
         *error = app.run("config.column", json!({"folder": id, "delete": true})).err();
+        return;
+    }
+    if kind == "suppress_weld" {
+        let id = app.session.doc.configs.columns.iter().find_map(|c| match c {
+            solidcraft_engine::doc::config::Column::SuppressWeld(id) if app.session.doc.config_key(c) == column => Some(*id),
+            _ => None,
+        });
+        *error = match id {
+            Some(id) => app.run("config.column", json!({"weld": id, "delete": true})).err(),
+            None => None,
+        };
         return;
     }
     if kind == "suppress" {
@@ -1000,7 +1013,7 @@ fn value_cell(
     };
     let tab_target = [ui_kit::CellKey::Next, ui_kit::CellKey::Previous].into_iter().any(|key| goes(key).is_some());
     let (kind, _) = column_parts(column);
-    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder") {
+    if matches!(kind, "suppress" | "suppress_joint" | "suppress_occurrence" | "suppress_folder" | "suppress_weld") {
         let (response, toggled) = suppress_box(ui, column, value);
         crate::scenario::publish_handle(&format!("config:cell:{name}:{column}"), response.rect.center());
         if let Some(on) = toggled {

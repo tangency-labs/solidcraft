@@ -382,7 +382,7 @@ fn case(name: &str) -> Case {
         // The top is square to the pull, not along it.
         "draft_a_face_across_the_pull" => c(
             Op::Draft(BLOCK, vec![TOP], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 0.1),
-            Expect::Fails(draft_refused("a drafted plane is not parallel to the pull")),
+            Expect::Fails(draft_refused("a drafted plane is square to the pull: a top or floor has no side to lean")),
         ),
         // A sphere is neither a plane nor a cone or cylinder (#18541).
         "draft_a_sphere" => c(
@@ -841,7 +841,7 @@ fn a_draft_past_the_neighbours_meeting_is_refused_as_an_edge_that_vanishes() {
     let profile: Vec<Curve> = (0..4).map(|i| Curve::Line { start: p[i], end: p[(i + 1) % 4] }).collect();
     let prism = super::sweep::extrude(&profile, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), true).unwrap();
     let (tip, z, origin, angle) = ([[10.0, 18.0, 5.0]], [0.0, 0.0, 1.0], [0.0, 0.0, -100.0], (-2f64).to_radians());
-    let vanishes = solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::EdgeVanishes };
+    let vanishes = solidcore_ops::Error::OffsetRefused { face: None, why: solidcore_ops::OffsetRefusal::EdgeVanishes { closes: None } };
     assert!(matches!(
         draft(&prism, &tip, TOL, origin, z, z, angle).err(),
         Some(Error::RefusedWithDiagnostic { refusal, .. }) if refusal == vanishes
