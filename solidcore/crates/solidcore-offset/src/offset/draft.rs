@@ -561,7 +561,8 @@ fn standing_on_end(
 /// but where the merge took the rim for a point a boss on it was gone without a word. Asked of the
 /// drafted body again, [`still_there`] tells the two apart. Only points the draft leaves are given
 /// ([`ClosedEnd::leaves`]): the cone takes a pocket in a pin's end off, whole or in part, and that
-/// is no loss.
+/// is no loss. Past a face it takes off whole the faces beside it are asked for: the floor of a
+/// pocket just as wide as the cone is there, which the merge can drop with the pocket's wall.
 ///
 /// # Errors
 ///
@@ -604,10 +605,23 @@ pub fn standing_on_closed_ends(
     // a copy, so the trims the sampling makes stay off the body
     let mut copy = b.clone_standing_for_self()?;
     let mut standing = Vec::new();
-    for (end, on) in ends {
-        for f in on {
+    for (end, mut on) in ends {
+        let mut next = 0;
+        while let Some(&f) = on.get(next) {
+            next += 1;
             let mut points = super::offset_executive::points_on(k, &mut copy, f)?;
+            let sampled = !points.is_empty();
             points.retain(|&p| end.leaves(p, reach));
+            if sampled && points.is_empty() {
+                // the cone takes the face off: what is beyond it stands there in its place
+                for e in face_edges(b, f)? {
+                    for g in edge::faces(b, e, None)? {
+                        if !faces.contains(&g) && !on.contains(&g) {
+                            on.push(g);
+                        }
+                    }
+                }
+            }
             standing.push(points);
         }
     }

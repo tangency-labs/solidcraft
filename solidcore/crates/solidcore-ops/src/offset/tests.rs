@@ -13063,6 +13063,7 @@ mod drafts {
     #[test]
     fn a_pocket_the_draft_to_a_point_takes_off_is_not_missed() {
         all_fixes();
+        let mut wrong = Vec::new();
         for wide in [3.0, 3.5, 4.5] {
             let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
             let pocket = make_cylinder([0.0, 0.0, 5.0], wide, 6.0).unwrap();
@@ -13076,11 +13077,43 @@ mod drafts {
             });
             // a radius of 1e-11 left
             let angle = atan((5.0 - 1e-11) / 10.0);
-            draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle).unwrap();
+            if let Err(e) = draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle) {
+                wrong.push(format!("{wide}: {e:?}"));
+                continue;
+            }
             let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
-            let got = volume(&pin);
-            assert!(rel(got, want) < 1e-9, "{wide}: {got} against {want}");
-            assert_eq!(pin.counts().unwrap()[0], 3, "{wide}");
+            let (got, faces) = (volume(&pin), pin.counts().unwrap()[0]);
+            if rel(got, want) >= 1e-9 || faces != 3 {
+                wrong.push(format!("{wide}: {got} against {want}, {faces} faces"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    /// A pocket just as wide as the cone is at the pocket's floor: the cone takes the pocket's
+    /// wall off, and the floor is what is left of its end. Either the frustum down to the floor,
+    /// of the volume above, or a refusal: the merge dropped the floor and gave the whole cone.
+    #[test]
+    fn a_pocket_as_wide_as_the_cone_at_its_floor_is_never_filled() {
+        all_fixes();
+        let pin = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+        let pocket = make_cylinder([0.0, 0.0, 5.0], 2.5, 6.0).unwrap();
+        let pin = crate::boolean::boolean(pin, pocket, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&pin);
+        let side = face(&pin, &o, |bx| {
+            let size = bx.max() - bx.min();
+            (size.x - 10.0).abs() < 0.1 && (size.z - 10.0).abs() < 0.1
+        });
+        let angle = atan((5.0 - 1e-11) / 10.0);
+        match draft(&pin, &o, &[side], [0.0; 3], Z, Z, angle) {
+            Ok(()) => {
+                let want = PI * 5.0 * (25.0 + 12.5 + 6.25) / 3.0;
+                let got = volume(&pin);
+                assert!(rel(got, want) < 1e-9, "{got} against {want}");
+            }
+            Err(e) => assert!(matches!(e, Error::OffsetRefused { .. }), "{e:?}"),
         }
     }
 
